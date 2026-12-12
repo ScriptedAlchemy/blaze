@@ -71,6 +71,8 @@ fn differs(a: &Checked<'_>, b: &Checked<'_>) -> Option<&'static str> {
                 && a.default_fields.column::<2>() == b.default_fields.column::<2>(),
         ),
         ("index_mut", a.index_mut == b.index_mut),
+        ("call_using_args", a.call_using_args == b.call_using_args),
+        ("local_region_owners", a.local_region_owners == b.local_region_owners),
         ("needs", a.needs == b.needs),
     ];
     same.iter().find(|(_, s)| !s).map(|(n, _)| *n)
@@ -151,15 +153,15 @@ fn the_record_refuses_by_name() {
     }
     let bytes = bytes_of(&a_call());
     let mut other = bytes[..].to_vec();
-    other[7] = b'9';
+    other[7] ^= 1;
     assert_eq!(decode(&other, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Magic));
     let cut = &bytes[..bytes.len() - 1];
     assert!(matches!(decode(cut, blaze_own::testing::heap().alloc()).map(drop), Err(CheckedRecordError::Length { .. })), "a cut record decoded");
     let rec = CheckedRecord::open(&bytes).unwrap_or_else(|e| panic!("open: {e}"));
     assert!(rec.rows(Col::TyNodes) > 0, "the body has types");
-    let header = 8 + 4 + 4 * COLS.len();
+    let ty_nodes_at = rec.col_bytes(Col::TyNodes).as_ptr() as usize - bytes.as_ptr() as usize;
     let mut tagged = bytes[..].to_vec();
-    tagged[header] = 0xee;
+    tagged[ty_nodes_at] = 0xee;
     match decode(&tagged, blaze_own::testing::heap().alloc()) {
         Err(CheckedRecordError::Tag { column: "types.nodes", row: 0, tag: 0xee }) => {}
         other => panic!("a node with tag 0xee decoded: {:?}", other.map(|_| ())),
@@ -184,9 +186,10 @@ fn captured_places_round_trip_and_refuse_by_name() {
     let back = decode(&with, blaze_own::testing::heap().alloc()).unwrap_or_else(|e| panic!("decode with places: {e}"));
     assert_eq!(differs(&d, &back), None, "the place rows decode to the rows written");
     assert!(with[..] == bytes_of(&back)[..], "the decoded place rows re-encode equal");
-    // The projection column is the last: its one row the last 13 bytes, the kind first.
+    // The projection column's first byte is the kind tag.
+    let with_rec = CheckedRecord::open(&with).unwrap_or_else(|e| panic!("open with places: {e}"));
+    let at = with_rec.col_bytes(Col::CaptureProjs).as_ptr() as usize - with.as_ptr() as usize;
     let mut kind = with[..].to_vec();
-    let at = kind.len() - 13;
     kind[at] = 3;
     match decode(&kind, blaze_own::testing::heap().alloc()) {
         Err(CheckedRecordError::Tag { column: "capture_projs", row: 0, tag: 3 }) => {}
@@ -227,7 +230,7 @@ fn every_lang_tag_decodes_to_its_item() {
         assert_eq!(LangItem::of_tag(i as u8), Some(l));
         seen = format!("{l:?}");
     }
-    assert_eq!(seen, "Request", "the list ends at the last variant");
+    assert_eq!(seen, "Provide", "the list ends at the last variant");
     assert_eq!(LangItem::of_tag(LangItem::ALL.len() as u8), None, "control: a tag past the list");
 }
 

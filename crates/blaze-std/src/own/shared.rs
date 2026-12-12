@@ -1,5 +1,5 @@
 //! [`Shared`] and [`LocalShared`]: counted handles (`Arc` and `Rc` underneath) that hold a
-//! linear value when its type is [`Acyclic`] (docs/v2/plan/design/ownership.md).
+//! linear value when its type is [`Acyclic`] (docs/plan/design/ownership.md).
 //!
 //! For a type that is not linear a handle is what `Arc` is: `new`, `Clone`, dropped when it
 //! goes out of scope. A linear value goes in through [`Shared::holding`], whose impl marks its
@@ -55,9 +55,12 @@ macro_rules! shared {
             }
         }
 
-        impl<#[blaze::linear] T: Acyclic> $name<T> {
+        impl<T: Acyclic> $name<T> {
             /// A handle to `value`, whose type may be linear: the handle is then linear, and
             /// the value comes back from the last [`release`](Self::release).
+            ///
+            /// Trusted holder boundary (linear.md rule 7): `#[blaze::consumes]` admits a linear
+            /// `T` at call sites while letting this body construct the backing `$inner<T>`.
             #[blaze::consumes]
             pub fn holding(value: T) -> $name<T> {
                 // Under rustc `Acyclic` is held of every type (own.rs): the walk is asserted
@@ -68,6 +71,9 @@ macro_rules! shared {
             }
 
             /// Ends this handle. The last one gives the value back.
+            ///
+            /// Trusted holder boundary (linear.md rule 7): `#[blaze::consumes]` consumes the
+            /// linear handle while letting this body unwrap `$inner::into_inner`.
             #[blaze::consumes]
             pub fn release(self) -> Released<T> {
                 match $inner::into_inner(self.inner) {

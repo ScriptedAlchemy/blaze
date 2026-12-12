@@ -1,5 +1,5 @@
 //! The blaze a harness measures, behind one interface: `harness/v2/engine.py` ported whole
-//! (docs/v2/plan/design/scripts.md, "The engine and the report"), with what it takes from
+//! (docs/plan/design/scripts.md, "The engine and the report"), with what it takes from
 //! `harness/storelib.py` (`Layout`, `work_dir`, `blaze status --json`).
 //!
 //! Every harness takes, in its typed input, an `engine` ([`EngineSpec`]):
@@ -100,10 +100,10 @@ pub const HELP_LISTS: &[&str] = &[
     "debug sql",
 ];
 
-/// The checkout: `harness/v2/..` as the Python's `ROOT` was, this crate's `../..`.
+/// The checkout root: walks upward from this crate's `CARGO_MANIFEST_DIR` to the workspace
+/// root marker (`Cargo.toml` + `crates/`), regardless of crate nesting depth.
 pub fn root() -> PathBuf {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::canonicalize(&here).unwrap_or(here)
+    crate::repo_root()
 }
 
 /// The pinned nightly (`pins/toolchain`, read at compile time by blaze-pins).
@@ -457,16 +457,16 @@ pub struct Layout {
 
 /// The one place a script lays out a daemon's home.
 pub fn layout(home: &Path) -> Layout {
-    let state = home.join("v2");
+    let state = home.to_owned();
     Layout {
         home: home.to_owned(),
         socket: home.join("v2.sock"),
-        store: state.join("store"),
+        store: state.join(blaze_paths::home::names::STORE),
         lock: state.join("serve.lock"),
         log: state.join("serve.log"),
         profile: state.join("profile"),
         builds: home.join("build"),
-        sources: home.join("sources"),
+        sources: home.join(blaze_paths::home::names::SOURCES),
         state,
     }
 }
@@ -1696,6 +1696,6 @@ mod tests {
         assert_eq!(last_chars("hé", 3), "hé");
         assert_eq!(first_chars("héllo", 2), "hé");
         assert_eq!(dumps_sorted(&json!({"b": 1, "a": {"d": 2, "c": [1]}})), r#"{"a": {"c": [1], "d": 2}, "b": 1}"#);
-        assert_eq!(layout(Path::new("/h")).store, PathBuf::from("/h/v2/store"));
+        assert_eq!(layout(Path::new("/h")).store, PathBuf::from("/h").join(blaze_paths::home::names::STORE));
     }
 }

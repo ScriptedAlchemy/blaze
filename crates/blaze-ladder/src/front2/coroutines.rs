@@ -1,4 +1,4 @@
-//! Coroutines, the front end's answers to the code builder (docs/v2/plan/design/coroutines.md,
+//! Coroutines, the front end's answers to the code builder (docs/plan/design/coroutines.md,
 //! "Builder writer 5's notes": the seams the front end implements; "Front-end writer 6's
 //! notes": this file). The Reference, "Async blocks": "An async block is a variant of a block
 //! expression which evaluates to a future." "Async functions": `async fn f(x: A) -> T { body }`
@@ -80,7 +80,7 @@ impl CoroutineTable {
             let facts = blaze_build::coroutine_facts(&view, done, ordinal, generics, &mut self.tys, alloc);
             let key = (function.key, ordinal);
             let at = self.rows.partition_point(|r| (r.0, r.1) < key);
-            self.rows.insert(at, (function.key, ordinal, facts));
+            self.rows.insert_shift(at, (function.key, ordinal, facts));
             added += 1;
         }
         added

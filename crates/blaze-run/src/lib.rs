@@ -1,4 +1,4 @@
-//! `blaze run` and `blaze test` (docs/v2/plan/design/run.md): a program runs from code records
+//! `blaze run` and `blaze test` (docs/plan/design/run.md): a program runs from code records
 //! placed in its own process, each function compiled on its first call and optimized across
 //! functions in the background while the program runs. There is no executable and no link.
 //!
@@ -43,8 +43,10 @@ pub mod events;
 pub mod first_call;
 pub mod head;
 pub mod heat;
+pub mod jit_sched;
 pub mod judge;
 pub mod parent;
+pub mod pgo_warmup;
 pub mod plan;
 pub mod postings;
 pub mod property;
@@ -63,6 +65,7 @@ pub mod zygote;
 pub mod offer;
 pub mod promote;
 pub mod serve_loop;
+pub mod warm_reuse;
 
 #[cfg(test)]
 mod sim;

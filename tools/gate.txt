@@ -1,11 +1,10 @@
-# The gate: every check the tree is held to without compiling the workspace, one row a check, in
-# order. Both `just lint` and blaze.yaml's `scripts` job run this exact list via
-# scripts/src/bin/gate.rs.
+# The gate: local runs and blaze.yaml's scripts job run this one list through
+# scripts/src/bin/gate.rs. Rows run in order: the fork's checks share Python and site setup.
 #
 # A row:  name | seconds | base | command
 #   name     unique, what the run prints
 #   seconds  its timeout (rule 69): an expiry is its failure, named, never retried
-#   base     `base`: appends `"base": "<sha>"` to the trailing JSON object; `-`: takes none
+#   base     `base`: appends "base": "<sha>" to the trailing JSON object; `-`: takes none
 #   command  bash, run from the checkout's root; `$BLAZE_SCRIPTS` is the built scripts' directory
 
 # The repository's Python workspace (pyproject.toml, uv.lock) lints. Some scripts
@@ -29,92 +28,30 @@ release installer and channel controls | 120 | - | uv run --frozen python -m uni
 release publication controls | 120 | - | uv run --frozen python .github/scripts/r2.py '{"kind": "selftest"}'
 native Bun preparation controls | 120 | - | uv run --frozen python -I .github/scripts/test_bunprep.py
 benchmark evidence reader controls | 120 | - | uv run --frozen python -m unittest discover -s harness -p test_bench.py
-kernel execution observation controls | 120 | - | uv run --frozen python -m unittest discover -s harness/v2 -p test_exec_observer.py
-distributed objective adapter controls | 120 | - | uv run --frozen python harness/v2/test_distributed.py
+real project smoke harness controls | 120 | - | uv run --frozen python -m unittest discover -s harness -p test_real_smoke.py
+kernel execution observation controls | 120 | - | uv run --frozen python -m unittest discover -s harness -p test_exec_observer.py
+distributed objective adapter controls | 120 | - | uv run --frozen python harness/test_distributed.py
 fork migration oracle controls | 120 | - | uv run --frozen python -m unittest discover -s harness/forkfixes -p 'test_*.py'
 fork migration receipt controls | 120 | - | uv run --frozen python -m unittest discover -s .github/scripts -p test_forkfixes_ci.py
 Nix graph process and isolation controls | 120 | - | uv run --frozen python -m unittest discover -s .github/scripts -p test_refresh_nix_graphs.py
 # The list of tests that may fail holds together and is as its recorder writes it.
 failures selftest | 120 | - | uv run --frozen python harness/failures.py selftest
-# A row or a test run counts only with proof that it ran (harness/v2/ran.py).
-ran selftest | 120 | - | uv run --frozen python harness/v2/ran.py selftest
+# A row or a test run counts only with proof that it ran (harness/ran.py).
+ran selftest | 120 | - | uv run --frozen python harness/ran.py selftest
 # library/DIGEST is the digest of library/ as it is (a stale one stops every fresh home).
 library digest | 120 | - | uv run --frozen python harness/library.py check '{}'
 # Site dependencies remain frozen for repository scripts and renderer checks.
 site packages | 300 | - | bun install --frozen-lockfile --cwd site
-# The agent rules: scripts/src/bin/rules.rs selftest and AGENTS.md / skills match what it generates.
-agent rules selftest | 120 | - | "$BLAZE_SCRIPTS/rules" selftest
-agent rules | 120 | - | "$BLAZE_SCRIPTS/rules" '{"command": "check"}'
-# The agent knowledge base: scripts/src/bin/kb.rs selftest and agents/kb/*.jsonl schema + sort check.
-kb selftest | 120 | - | "$BLAZE_SCRIPTS/kb" selftest
-kb check | 120 | - | "$BLAZE_SCRIPTS/kb" '{"command": "check"}'
-# Docs front matter, index (docs/README.md), and Python allowlist (only shrinks).
-docs selftest | 120 | - | "$BLAZE_SCRIPTS/docs" selftest
-docs | 300 | - | "$BLAZE_SCRIPTS/docs" check
-# No new place in blaze's code starts rustc, rustdoc or cargo (docs/no-rustc.md).
-rustc sites | 300 | - | "$BLAZE_SCRIPTS/rustcsites"
-# The retained objective ledger binds distributed acceptance to its actual adapter.
+# Upstream's multicall checks and single-pass ratchets.
+selftests | 180 | - | "$BLAZE_SCRIPTS/blaze_scripts" selftests
+docs & ledgers | 300 | - | "$BLAZE_SCRIPTS/blaze_scripts" ledgers
+structure & deps | 300 | base | "$BLAZE_SCRIPTS/blaze_scripts" structure '{"command": "all"}'
+code ratchets | 300 | base | "$BLAZE_SCRIPTS/blaze_scripts" ratchets '{"command": "all"}'
+ambient ratchets | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "check-all"}'
+lint ratchets | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "all"}'
+# Fork controls not part of the multicall batches.
 ledger selftest | 120 | - | "$BLAZE_SCRIPTS/ledger" selftest
 ledger | 120 | - | "$BLAZE_SCRIPTS/ledger" '{"command": "check"}'
-# Which packages a change touches.
 changed selftest | 120 | - | "$BLAZE_SCRIPTS/changed" selftest
-# Every stated invariant has a control beside it, and docs/v2/plan/invariants.md lists them.
-invariants selftest | 120 | - | "$BLAZE_SCRIPTS/invariants" selftest
-invariants | 300 | - | "$BLAZE_SCRIPTS/invariants" '{"command": "check"}'
-# The Lean proof sources (pure Rust port: zero Python).
-lean sources selftest | 120 | - | "$BLAZE_SCRIPTS/lean_gate" selftest
-lean sources | 300 | - | "$BLAZE_SCRIPTS/lean_gate" '{"command": "sources"}'
-# blaze's registry of rustc's lints matches library/UPSTREAM.
-lint table selftest | 120 | - | "$BLAZE_SCRIPTS/lint_table" selftest
-lint table | 300 | - | "$BLAZE_SCRIPTS/lint_table" '{"command": "check"}'
-# Each hash domain in crates/ is written once outside tests and documented in caches.md.
-hash domains | 300 | - | "$BLAZE_SCRIPTS/domains" '{"root": "."}'
-# The ratchets: global heap, untyped errors, third-party packages, manifests, sys imports,
-# std/alloc, sans-io, stops, clones, casts, recursion, dups, layouts.
-global heap selftest | 120 | - | "$BLAZE_SCRIPTS/allocs" selftest
-global heap | 300 | base | "$BLAZE_SCRIPTS/allocs" '{"command": "check"}'
-untyped errors selftest | 120 | - | "$BLAZE_SCRIPTS/untyped" selftest
-untyped errors | 300 | base | "$BLAZE_SCRIPTS/untyped" '{"command": "check"}'
-third party selftest | 120 | - | "$BLAZE_SCRIPTS/thirdparty" selftest
-third party (and reached) | 300 | base | "$BLAZE_SCRIPTS/thirdparty" '{"command": "check"}'
-manifests | 120 | - | "$BLAZE_SCRIPTS/thirdparty" '{"command": "manifests-check"}'
-third party reach | 300 | - | m=$(mktemp) && trap 'rm -f "$m"' EXIT && { timeout 240 cargo fetch --locked --quiet && timeout 240 cargo metadata --format-version 1 --offline --locked > "$m" || { echo 'third party reach: `cargo metadata --offline --locked` refused (its error above): a stale Cargo.lock is refused, not updated (update it with the network and commit it)' >&2; exit 1; }; } && "$BLAZE_SCRIPTS/thirdparty" "{\"command\": \"reach-check\", \"metadata\": \"$m\"}"
 sys imports selftest | 120 | - | "$BLAZE_SCRIPTS/sys_imports" selftest
-ambient selftest | 120 | - | "$BLAZE_SCRIPTS/ambient" selftest
-std and alloc | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "check"}'
-sans-io and bare | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "sansio-check"}'
-std and alloc in tests | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "tests-check"}'
-heap from nowhere | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "heap-check"}'
-ambient reach | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "reach-check"}'
-producer strings | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "producers-check"}'
-stops selftest | 120 | - | "$BLAZE_SCRIPTS/stops" selftest
-stops | 300 | base | "$BLAZE_SCRIPTS/stops" '{"command": "check"}'
-clones selftest | 120 | - | "$BLAZE_SCRIPTS/clones" selftest
-clones | 300 | base | "$BLAZE_SCRIPTS/clones" '{"command": "check"}'
-casts selftest | 120 | - | "$BLAZE_SCRIPTS/casts" selftest
-casts | 300 | base | "$BLAZE_SCRIPTS/casts" '{"command": "check"}'
-fmt selftest | 120 | - | "$BLAZE_SCRIPTS/fmts" selftest
-fmt | 300 | base | "$BLAZE_SCRIPTS/fmts" '{"command": "check"}'
-recursion selftest | 120 | - | "$BLAZE_SCRIPTS/recursion" selftest
-recursion | 300 | base | "$BLAZE_SCRIPTS/recursion" '{"command": "check"}'
-# Errors dropped where nothing says so, per crate (errors-must-be-handled.md): blaze-lint's discarded-error.
-discarded selftest | 120 | - | "$BLAZE_SCRIPTS/discarded" selftest
-discarded | 300 | base | "$BLAZE_SCRIPTS/discarded" '{"command": "check"}'
-# Identity decided by spelling, per crate and lint (identity-not-spelling.md): path-by-spelling,
-# host-target-fact, capability-shadowed, core-assert-eq.
-spelling selftest | 120 | - | "$BLAZE_SCRIPTS/spelling" selftest
-spelling | 300 | base | "$BLAZE_SCRIPTS/spelling" '{"command": "check"}'
-# One concept, one home (rules 24, 30): crates nothing uses, unfinished replacements, each concept's home.
-homes selftest | 120 | - | "$BLAZE_SCRIPTS/homes" selftest
-orphans | 300 | - | "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
-switches | 120 | base | "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
-homes | 120 | - | "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
-dups selftest | 120 | - | "$BLAZE_SCRIPTS/dups" selftest
-layouts selftest | 120 | - | "$BLAZE_SCRIPTS/layouts" selftest
-layouts | 300 | base | "$BLAZE_SCRIPTS/layouts" '{"command": "check"}'
-# harness-native-render's checked-in MSL and binding tables (shaders/gen/) name the SHA-256 of the .slang they came from;
-# CI has no slangc, so this holds the digests (`{"command": "check", "slangc": ..}` regenerates where one is).
-shaders selftest | 120 | - | "$BLAZE_SCRIPTS/shaders" selftest
-shaders stale | 120 | - | "$BLAZE_SCRIPTS/shaders" '{"command": "stale"}'
-# The runner's own selftest.
-gate selftest | 120 | - | "$BLAZE_SCRIPTS/gate" selftest
+third party reach | 300 | - | m=$(mktemp) && trap 'rm -f "$m"' EXIT && { timeout 240 cargo fetch --locked --quiet && timeout 240 cargo metadata --format-version 1 --offline --locked > "$m" || { echo 'third party reach: `cargo metadata --offline --locked` refused (its error above): a stale Cargo.lock is refused, not updated (update it with the network and commit it)' >&2; exit 1; }; } && "$BLAZE_SCRIPTS/thirdparty" "{\"command\": \"reach-check\", \"metadata\": \"$m\"}"

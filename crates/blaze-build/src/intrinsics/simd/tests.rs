@@ -18,7 +18,7 @@ use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_own::Alloc;
 use blaze_typeck::{IntTy, ItemKey, PNode, PTy, UintTy};
 
-use super::super::{Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, Which, build};
+use super::super::{Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListKind, Which, build};
 use super::{SimdOp, TABLE};
 use crate::layout::tests::{F, G, World};
 use crate::layout::{LayoutCx, Layouts, ReprAttrs};
@@ -56,7 +56,7 @@ impl Env {
     fn call(&mut self, b: &mut Builder<Alloc<'static>, Full>, c: &Call<'_>) -> Result<Out, IntrinsicError> {
         let mut cx = LayoutCx { ground: &mut self.g.t, facts: &self.w, scratch: test_alloc() };
         let needs_drop = |_: PTy| false;
-        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off };
+        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: VaListKind::Ptr };
         build(b, c, &mut icx)
     }
 }

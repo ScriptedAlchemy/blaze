@@ -48,6 +48,21 @@ fn the_table_pins_the_five_programs() {
     println!("shelf pins: {}", names.join(" "));
 }
 
+/// The pinned ARM64 shelf admits only its own program set; x86_64 has no native sysroot grant.
+#[test]
+fn linux_shelf_programs_require_the_targets_sysroot() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let arm = "aarch64-unknown-linux-gnu";
+    let x64 = "x86_64-unknown-linux-gnu";
+    let rows = shelf_programs(PIN, arm, alloc).expect("the pinned ARM64 rows");
+    let names: std::vec::Vec<&str> = rows.iter().map(|row| row.name).collect();
+    assert_eq!(names, ["clang-23", "llvm-ar", "llvm-nm"]);
+    let places: std::vec::Vec<&str> = rows.iter().map(|row| row.shelf_path).collect();
+    assert_eq!(places, ["bin/clang-23", "bin/llvm-ar", "bin/llvm-nm"]);
+    assert_eq!(shelf_program(PIN, arm, "libclang.so"), Err(ShelfPinError::NoProgram { target: arm, program: "libclang.so" }));
+    assert!(matches!(shelf_programs(PIN, x64, alloc), Err(ShelfPinError::Sysroot(crate::toolchain::PinError::NoSysroot { target })) if target == x64));
+}
+
 /// The placing step refuses an extracted member whose bytes differ from its row, naming the
 /// member, and puts nothing; the same member with its row's digest is placed at its shelf path.
 /// Prints "differs: LLVM-23.1.4-macOS-ARM64/bin/llvm-nm refused, nothing placed; pinned: placed at bin/llvm-nm".
@@ -96,7 +111,7 @@ fn a_tool_with_no_row_cannot_be_granted() {
     assert_eq!((nm.place, nm.path), (Place::Shelf, "bin/llvm-nm"));
     let table = |shelf: &str| {
         let mut text = blaze_own::String::new_in(alloc);
-        text.push_str(r#"{"shelf_programs": {"t": {"libclang.dylib": {"member": "L/lib/libclang.dylib", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}, "llvm-nm": {"member": "L/bin/llvm-nm", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}, "names": "libclang.dylib llvm-nm"}}, "host_tools": {"t": {"nm": {"shelf": ""#);
+        text.push_str(r#"{"sysroots": {"t": "macos-sdk"}, "shelf_programs": {"t": {"libclang.dylib": {"member": "L/lib/libclang.dylib", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}, "llvm-nm": {"member": "L/bin/llvm-nm", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}, "names": "libclang.dylib llvm-nm"}}, "host_tools": {"t": {"nm": {"shelf": ""#);
         text.push_str(shelf);
         text.push_str(r#"", "env": "NM", "reads": "", "runs": "", "needed_by": "x", "runs_out_dir": "no"}, "names": "nm"}}}"#);
         text

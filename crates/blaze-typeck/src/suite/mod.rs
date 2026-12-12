@@ -32,6 +32,7 @@ use crate::world::{Needs, PClause};
 use crate::{Outcome, check_with};
 use crate::fixture::{Bb, Fx, show};
 
+mod adversarial_soundness;
 mod anon_params;
 mod assoc_bound_supers;
 mod assoc_item_bounds;
@@ -49,6 +50,9 @@ mod checked_record_props;
 mod closure_identity;
 mod closures;
 mod const_args;
+/// Const-check enforcement (`E0015` and `#[rustc_const_unstable]` stability gating;
+/// `rules/const_check.rs`, issue #1440).
+mod const_check;
 mod const_enum;
 mod const_path_args;
 mod const_terms;
@@ -70,9 +74,12 @@ mod fn_item_lub;
 mod fn_lub_earlier;
 mod fn_lub_gates;
 mod fn_traits;
+mod fru_capture;
 mod gat;
+mod hmac_sha2_method;
 mod holes;
 mod impl_const_params;
+mod impl_sig;
 mod index_arg_coerce;
 mod instance_holes;
 mod infer_const_arg;
@@ -133,6 +140,7 @@ mod env_shadow_projection;
 mod promote;
 mod reborrow_capture;
 mod repeat_copy;
+mod row_poly;
 mod impl_for_object;
 mod blanket_beside_own_impl;
 mod coerce_many_lub;
@@ -147,6 +155,7 @@ mod diag_node;
 mod undecided_origin;
 mod fn_ptr_fn_traits;
 mod closure_supertrait_sig;
+mod using_regions;
 
 pub(crate) fn clauses(cs: &[PClause]) -> Vec<PClause> {
     cs.to_vec()

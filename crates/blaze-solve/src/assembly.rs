@@ -448,7 +448,9 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         let mut same = true;
         for x in buf.iter_mut() {
             let y = f(self, *x)?;
-            same &= y == *x;
+            if y != *x {
+                same = false;
+            }
             *x = y;
         }
         if same { Ok(l) } else { self.mk_list(&buf) }
@@ -663,6 +665,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         self.ask.adt(self.reads, d)
     }
 
+    pub fn adt_always_sized(&mut self, d: Def) -> Result<bool, Stop> {
+        self.ask.adt_always_sized(self.reads, d)
+    }
+
     pub fn fn_sig(&mut self, d: Def) -> Result<FnSigDef<'c>, Stop> {
         self.ask.fn_sig(self.reads, d)
     }
@@ -766,7 +772,7 @@ pub fn filter_specialized_impls(
                 || m.vars_identity(cands[j].resp)
                 || m.equal(cands[j].resp, cands[i].resp);
             if may_drop && specializes(other, victim)? {
-                cands.remove(i);
+                cands.remove_shift(i);
                 continue 'outer;
             }
         }

@@ -451,6 +451,7 @@ pub(crate) struct MachineSnapshot<S> {
     deferred_try_obs: usize,
     tail_calls: usize,
     deferred_dyn_unsizes: usize,
+    required_row_lacks: usize,
 }
 
 /// Per-match narrowing state for a structural union scrutinee (`rules/control.rs`).
@@ -548,6 +549,33 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub diverges: bool,
     /// Whether this body contains any `.do` suspension point (`expr_do`).
     pub suspends: bool,
+    /// O(1) gate for GPU `expect(device)` uniformity tracking (`rules/uniformity.rs`): `false`
+    /// for every host body so host typechecking pays zero overhead.
+    pub in_device_body: bool,
+    /// Control-flow and value uniformity tracker (used only when `in_device_body` is `true`).
+    pub uniformity: crate::rules::uniformity::UniformityTracker<'a>,
+    /// Flow-sensitive `Soa<T>` / `UnmanagedSoa<'id, T>` shared-length & bounds-elision environment.
+    pub soa_len_env: crate::rules::soa_bounds::SoaLenEnv<'a>,
+    /// Locals typed as `Soa<T, A>`, `UnmanagedSoa<'id, T>`, or `#[blaze::soa]` structs, mapping
+    /// `PatId -> SoaRowKind`.
+    pub soa_locals: Vec<(PatId, crate::rules::soa_bounds::SoaRowKind), Alloc<'a>>,
+    /// Synthesized column-slice expressions (`soa.col()` / `soa.col_mut()`), mapping
+    /// `ExprId -> (soa_pat, field_name, field_id, is_mut)`.
+    pub soa_col_exprs: Vec<(ExprId, PatId, Name, u16, bool), Alloc<'a>>,
+    /// Local slice variables bound from a `Soa` column (`let c = soa.col()` / `soa.col_mut()`),
+    /// mapping `slice_pat -> (soa_pat, field_name, field_id, is_mut)`.
+    pub soa_slice_locals: Vec<(PatId, PatId, Name, u16, bool), Alloc<'a>>,
+    /// Simultaneous column borrows live within the current expression/statement, cleared between statements.
+    pub soa_stmt_borrows: Vec<(PatId, crate::rules::soa_bounds::SoaColumnAccess), Alloc<'a>>,
+    /// Lexical column borrows held by `let`-bound slices/references in enclosing blocks:
+    /// `(soa_pat, owner_local, access)`.
+    pub soa_let_borrows: Vec<(PatId, Option<PatId>, crate::rules::soa_bounds::SoaColumnAccess), Alloc<'a>>,
+    /// Stack of `soa_let_borrows` lengths saved at block entry (`expr_block`).
+    pub soa_block_borrow_marks: Vec<usize, Alloc<'a>>,
+    /// Stack of `SoaLenEnv` scope marks pushed for `if` branches (`expr_if`).
+    pub soa_if_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
+    /// Stack of `SoaLenEnv` scope marks pushed for `for i in col.indices()` loops (`expr_loop`).
+    pub soa_loop_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
     pub frames: Vec<Frame, Alloc<'a>>,
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
@@ -583,6 +611,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// The steps of every finding's why-chain (`PendingDiag::why` ranges into it), in the
     /// order asked; exported at writeback as the record's `why` column.
     pub why_steps: Vec<crate::diag::PendingWhyStep, Alloc<'a>>,
+    alias_work: Vec<(Ty, bool), Alloc<'a>>,
+    alias_done: HashMap<Ty, Ty, Alloc<'a>>,
+    alias_items: Vec<Ty, Alloc<'a>>,
     /// Each one-segment value path that did not resolve, and its context's expectation: the
     /// holes `rules::suggest` ranks fixes for at writeback (empty in a body with none).
     pub named_holes: Vec<(ExprId, Expectation), Alloc<'a>>,
@@ -628,6 +659,16 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// `IndexMut::index_mut` (rules/mut_places.rs), in body order. Filled after the walk, so
     /// no probe sees it; written back as `Checked::index_mut`.
     pub index_mut: Vec<ExprId, Alloc<'a>>,
+    /// Resolved implicit `using` arguments at call/method sites `(call, ordinal, binding, pass, target_ty)`.
+    /// Written back sorted as `Checked::call_using_args`.
+    pub call_using_args: Vec<(ExprId, u32, PatId, crate::columns::UsingPassMode, Ty), Alloc<'a>>,
+    /// Call/method sites whose callee declared trailing `using` parameters: `(call, callee, using_tys)`.
+    /// Resolved in `rules/using_regions.rs` after `select_all()`.
+    pub pending_using_calls: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
+    /// Local binding -> owning region/allocator binding `(value_pat, region_pat)` from explicit
+    /// `T in r` annotations and unique-region inference. Written back sorted as
+    /// `Checked::local_region_owners`.
+    pub local_region_owners: Vec<(PatId, PatId), Alloc<'a>>,
     /// The typed lints' findings (rules/args_inline.rs), filed after the end sequence: written
     /// back as `Checked::findings`.
     pub typed_findings: Vec<crate::rules::args_inline::TypedFinding, Alloc<'a>>,
@@ -643,6 +684,12 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub record_schemas: Vec<(RecordSchema, List), Alloc<'a>>,
     /// Canonical sorted field names referenced by `record_schemas`.
     pub record_names: Vec<Name, Alloc<'a>>,
+    /// Owner-assumed `where R: Lacks<field>` row-polymorphism bounds (`rules/row_poly.rs`).
+    pub(crate) assumed_row_lacks: Vec<(Ty, Name), Alloc<'a>>,
+    /// Required `row: Lacks<field>` obligations from callee bounds or open-record extensions.
+    pub(crate) required_row_lacks: Vec<(Ty, Name, Cause), Alloc<'a>>,
+    /// Most recent typed row-unification failure (upgrading `DiagCode::Mismatch` in `Machine::diag`).
+    pub(crate) last_row_error: Option<(DiagCode, Name)>,
     /// What the unsafety pass could not decide (rules/unsafety.rs): written back as
     /// `Checked::undecided`, never a pass and never an error.
     pub undecided: Vec<crate::rules::unsafety::Undecided, Alloc<'a>>,
@@ -765,6 +812,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             ret: err,
             diverges: false,
             suspends: false,
+            in_device_body: false,
+            uniformity: crate::rules::uniformity::UniformityTracker::new_in(alloc),
+            soa_len_env: crate::rules::soa_bounds::SoaLenEnv::new_in(alloc),
+            soa_locals: Vec::new_in(alloc),
+            soa_col_exprs: Vec::new_in(alloc),
+            soa_slice_locals: Vec::new_in(alloc),
+            soa_stmt_borrows: Vec::new_in(alloc),
+            soa_let_borrows: Vec::new_in(alloc),
+            soa_block_borrow_marks: Vec::new_in(alloc),
+            soa_if_scopes: Vec::new_in(alloc),
+            soa_loop_scopes: Vec::new_in(alloc),
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,
@@ -782,6 +840,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             capture_proj_rows: Vec::new_in(alloc),
             diags: Vec::new_in(alloc),
             why_steps: Vec::new_in(alloc),
+            alias_work: Vec::new_in(alloc),
+            alias_done: HashMap::new_in(alloc),
+            alias_items: Vec::new_in(alloc),
             named_holes: Vec::new_in(alloc),
             dyn_seen: Vec::new_in(alloc),
             errors: 0,
@@ -800,6 +861,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             fru_fields: Vec::new_in(alloc),
             default_fields: Vec::new_in(alloc),
             index_mut: Vec::new_in(alloc),
+            call_using_args: Vec::new_in(alloc),
+            pending_using_calls: Vec::new_in(alloc),
+            local_region_owners: Vec::new_in(alloc),
             typed_findings: Vec::new_in(alloc),
             union_fields: Vec::new_in(alloc),
             union_pats: Vec::new_in(alloc),
@@ -835,6 +899,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
                 rn
             },
+            assumed_row_lacks: Vec::new_in(alloc),
+            required_row_lacks: Vec::new_in(alloc),
+            last_row_error: None,
             undecided: Vec::new_in(alloc),
             coerce_many: Vec::new_in(alloc),
             coerce_sources: Vec::new_in(alloc),
@@ -1002,7 +1069,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// Writes `e`'s type, folds divergence, and sends the result where `f.then` says.
     fn finish_expr(&mut self, f: Frame, e: ExprId, ty: Ty) -> Result<(), Stop> {
         self.expr_ty[e.ix()] = ty;
-                self.reached[e.ix()] = true;
+        self.reached[e.ix()] = true;
+        if self.in_device_body {
+            self.record_expr_uniformity(e, ty)?;
+        }
         if self.is_never(ty) {
             self.diverges = true;
         }
@@ -1013,7 +1083,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 // `demand_coerce_diag`: the target with the pending obligations selected first.
                 let to = self.resolve_with_obligations(to)?;
                 if !self.coerce(Some(e), ty, to, two_phase)? {
-                    self.diag(DiagCode::Mismatch, At::Expr(e), About::types(to, ty));
+                    let code = if self.is_uniformity_narrowing(ty, to)? {
+                        DiagCode::UniformityNarrowing
+                    } else {
+                        DiagCode::Mismatch
+                    };
+                    self.diag(code, At::Expr(e), About::types(to, ty));
                 }
                 to
             }
@@ -1181,6 +1256,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 crate::rules::coerce_lub::FnLub::Merged(t) => return Ok(Some(t)),
                 crate::rules::coerce_lub::FnLub::Mismatch => return Ok(None),
             }
+        }
+        if let Some(joined) = self.uniformity_lub(site, e, merged, ty)? {
+            return Ok(Some(joined));
         }
         if self.coerce(Some(e), ty, merged, false)? {
             return Ok(Some(merged));
@@ -1379,11 +1457,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         // first would lose the obligation's place if its output disagrees with that constraint.
         let a = self.normalize_aliases(a, AliasUse::Equality)?;
         let b = self.normalize_aliases(b, AliasUse::Equality)?;
-        Ok(self.ty.unify_at(a, b, cause)?)
+        if self.ty.unify_at(a, b, cause)? {
+            self.last_row_error = None;
+            return Ok(true);
+        }
+        self.unify_with_rows(a, b, cause, 0)
     }
 
     /// Unifies, reporting a mismatch at `at`, and what the relation defers there too.
     pub(crate) fn demand_eq(&mut self, at: At, expected: Ty, found: Ty) -> Result<bool, Stop> {
+        self.last_row_error = None;
         let ok = self.unify_at(expected, found, at.cause())?;
         if !ok {
             self.diag(DiagCode::Mismatch, at, About::types(expected, found));
@@ -1395,13 +1478,23 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// is tainted by errors from now on.
     pub(crate) fn diag(&mut self, code: DiagCode, at: At, about: About) {
         self.errors += 1;
-        let code = match (code, about) {
+        let (code, about) = match (code, about) {
             (DiagCode::Mismatch, About::Types { expected: Some(e), found: f, .. })
                 if self.pattern_over(e, f) || self.pattern_over(f, e) =>
             {
-                DiagCode::PatternNotBase
+                (DiagCode::PatternNotBase, about)
             }
-            _ => code,
+            (DiagCode::Mismatch, About::Types { expected, found, name: None })
+                if self.last_row_error.is_some()
+                    && (self.ty_involves_record(found) || expected.is_some_and(|e| self.ty_involves_record(e))) =>
+            {
+                if let Some((row_code, field_name)) = self.last_row_error.take() {
+                    (row_code, About::Types { expected, found, name: Some(field_name) })
+                } else {
+                    (code, About::Types { expected, found, name: None })
+                }
+            }
+            _ => (code, about),
         };
         self.diags.push(PendingDiag::new(code, at, about));
     }
@@ -1499,7 +1592,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
             if implied {
-                self.diags.remove(i);
+                self.diags.remove_shift(i);
             } else {
                 i += 1;
             }
@@ -1850,6 +1943,21 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(found.map(|opaque| CheckError::OpaqueHiddenUnknown { opaque, trait_ }))
     }
 
+    /// Candidate probing must distinguish a possible match from a match whose answer is
+    /// blocked on another function's hidden opaque type. In the latter case stop with the
+    /// typed gap so closure auto traits are read before choosing between the receiver and
+    /// autoref candidates (the `closure_impure` method-probe control).
+    pub(crate) fn method_goal_may_hold(&mut self, goal: Goal) -> Result<bool, Stop> {
+        let Goal::Trait { trait_, .. } = goal else { return self.ty.may_hold(goal, &mut self.reads) };
+        let defining = &self.defining;
+        let skip = |k| defining.iter().any(|&(d, _)| d == k);
+        let (answer, opaque) = self.ty.probe_answer(goal, &skip, &mut self.reads)?;
+        if let Some(opaque) = opaque {
+            return Err(CheckError::OpaqueHiddenUnknown { opaque, trait_ }.into());
+        }
+        Ok(answer != blaze_solve::Answer::No)
+    }
+
     /// [`Machine::why_chain`] for an undecided goal (`TypeCtx::why_maybe_chain`): the chain to
     /// the first goal under `goal` undecided by itself, its steps appended to `why_steps`;
     /// `None`, and no step, when the goal is decided under the walk.
@@ -2024,7 +2132,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if root != raw_root && self.ty.ty_flags(root).is_empty() {
             return Ok(root);
         }
-        let mut selected_without_progress = false;
         if flags.has(TyFlags::HAS_INFER) && matches!(self.ty.view(root), TyView::Infer(_) | TyView::ConstInfer(_)) {
             if matches!(usage, AliasUse::Equality) {
                 return Ok(root);
@@ -2037,10 +2144,34 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             root = resolved;
         }
 
-        // Keep solved projections local to this walk: a later relation may bind a variable.
-        let mut work: Vec<(Ty, bool), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut done = HashMap::new_in(self.alloc);
-        let mut items = Vec::new_in(self.alloc);
+        if let TyView::Alias { trait_, name, args } = self.ty.view(root)
+            && self.ty.list_flags(args).is_empty()
+        {
+            return self.projection_for_use(root, trait_, args, name, usage);
+        }
+        // Check out the buffers so a recursive walk entered by selection has its own state.
+        let mut work = core::mem::replace(&mut self.alias_work, Vec::new_in(self.alloc));
+        let mut done = core::mem::replace(&mut self.alias_done, HashMap::new_in(self.alloc));
+        let mut items = core::mem::replace(&mut self.alias_items, Vec::new_in(self.alloc));
+        let result = self.normalize_alias_tree(root, usage, &mut work, &mut done, &mut items);
+        work.clear();
+        done.clear();
+        items.clear();
+        self.alias_work = work;
+        self.alias_done = done;
+        self.alias_items = items;
+        result
+    }
+
+    fn normalize_alias_tree(
+        &mut self,
+        root: Ty,
+        usage: AliasUse,
+        work: &mut Vec<(Ty, bool), Alloc<'a>>,
+        done: &mut HashMap<Ty, Ty, Alloc<'a>>,
+        items: &mut Vec<Ty, Alloc<'a>>,
+    ) -> Result<Ty, Stop> {
+        let mut selected_without_progress = false;
         work.push((root, false));
         while let Some((raw, expanded)) = work.pop() {
             let t = self.ty.shallow_resolve(raw);
@@ -2069,19 +2200,19 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             if !expanded {
                 work.push((t, true));
-                self.push_normalization_children(view, &mut work);
+                self.push_normalization_children(view, work);
                 continue;
             }
             let replacement = match view {
                 TyView::Alias { trait_, name, args } => {
-                    let args = self.normalized_list(args, &done, &mut items)?;
+                    let args = self.normalized_list(args, done, items)?;
                     self.projection_for_use(t, trait_, args, name, usage)?
                 }
-                other => self.rebuild_normalized(t, other, &done, &mut items)?,
+                other => self.rebuild_normalized(t, other, done, items)?,
             };
             done.insert(t, replacement);
         }
-        Ok(self.normalized_child(root, &done))
+        Ok(self.normalized_child(root, done))
     }
 
     fn projection_for_use(&mut self, original: Ty, trait_: ItemKey, args: TyList, name: Name, usage: AliasUse) -> Result<Ty, Stop> {
@@ -2160,7 +2291,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 push(interior, work);
                 push(output, work);
             }
-            TyView::Ref(_, t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => push(t, work),
+            TyView::Ref(_, t) | TyView::OutRef(t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => push(t, work),
             TyView::Future(_, output, interior) | TyView::Array(output, interior) => {
                 push(interior, work);
                 push(output, work);
@@ -2226,6 +2357,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Record(s, l) => Record(s, self.normalized_list(l, done, items)?),
             Union(l) => Union(self.normalized_list(l, done, items)?),
             Ref(m, t) => Ref(m, self.normalized_child(t, done)),
+            OutRef(t) => OutRef(self.normalized_child(t, done)),
             Ptr(m, t) => Ptr(m, self.normalized_child(t, done)),
             Array(e, n) => Array(self.normalized_child(e, done), self.normalized_child(n, done)),
             Slice(t) => Slice(self.normalized_child(t, done)),
@@ -2340,6 +2472,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             deferred_try_obs: self.deferred_try_obs.len(),
             tail_calls: self.tail_calls.len(),
             deferred_dyn_unsizes: self.deferred_dyn_unsizes.len(),
+            required_row_lacks: self.required_row_lacks.len(),
         }
     }
 
@@ -2374,6 +2507,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.deferred_try_obs.truncate(s.deferred_try_obs);
         self.tail_calls.truncate(s.tail_calls);
         self.deferred_dyn_unsizes.truncate(s.deferred_dyn_unsizes);
+        self.required_row_lacks.truncate(s.required_row_lacks);
     }
 
     /// Runs `f` in a snapshot that is always rolled back (`probe`).
@@ -2574,7 +2708,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             return Ok(t);
         }
         match low.pool.iter().rposition(|&(n, _)| n == t.0) {
-            Some(i) => Ok(low.pool.swap_remove(i).1),
+            Some(i) => Ok(low.pool.remove_swap(i).1),
             None => Err(CheckError::Malformed(Malformed::TypeOrder { node: t.0, child: t.0 }).into()),
         }
     }
@@ -2658,6 +2792,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             PNode::Union(l) => TyView::Union(self.lowered_list(memo, types, l)?),
             PNode::Ref(m, t) => TyView::Ref(m, Self::lowered(memo, t)?),
+            PNode::OutRef(t) => TyView::OutRef(Self::lowered(memo, t)?),
             PNode::Ptr(m, t) => TyView::Ptr(m, Self::lowered(memo, t)?),
             // A hole for a length (`[u8; _]`) is a const variable, not the type variable the
             // shared `Infer` node lowered to.
@@ -2988,6 +3123,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         let preds = self.reads.predicates(item)?;
         for (nth, clause) in preds.clauses.iter().enumerate() {
+            if let PClause::RowLacks { row, field } = *clause {
+                let row_ty = self.lower(preds.types, row, Lower::Args(args), cause)?;
+                self.required_row_lacks.push((row_ty, field, cause));
+                continue;
+            }
             let Some(goal) = self.clause_goal(preds.types, *clause, args, cause)? else { continue };
             // A use's clause is filed, if unmet, where its text is (rules/obligation_site.rs).
             let ob_cause = match cause {
@@ -3021,7 +3161,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 trait_,
                 args: self.lower_list(types, l, args, cause)?,
             },
-            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => return Ok(None),
+            PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => return Ok(None),
         }))
     }
 
@@ -3165,6 +3305,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             TyView::Record(s, l) => Shape::Record(s.0, self.ty.list_len(l)),
             TyView::Union(l) => Shape::Union(self.ty.list_len(l)),
             TyView::Ref(m, _) => Shape::Ref(m),
+            TyView::OutRef(_) => Shape::OutRef,
             TyView::Ptr(m, _) => Shape::Ptr(m),
             TyView::Array(..) => Shape::Array,
             TyView::Slice(_) => Shape::Slice,
@@ -3205,7 +3346,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         steps.push(Step { ty: cur, overloaded: false });
         for _ in 0..RECURSION_LIMIT {
             let (next, overloaded) = match self.view(cur) {
-                TyView::Ref(_, t) => (t, false),
+                TyView::Ref(_, t) | TyView::OutRef(t) => (t, false),
                 TyView::Ptr(_, t) if raw_ptrs => (t, false),
                 // An object or rigid associated type projection can itself implement Deref, e.g.
                 // `impl Deref for dyn Inspector` or `type Guard<'a, T>: DerefMut<Target = T>`.
@@ -3310,7 +3451,7 @@ pub(crate) fn children(node: PNode, types: PTys<'_>, out: &mut Vec<PTy, Alloc<'_
 
 #[cfg(test)]
 #[test]
-fn normalization_follows_a_variable_bound_to_a_projection() {
+fn normalization_reuses_scratch_after_projection_bindings_change() {
     use crate::fixture::{Bb, Fx};
     use blaze_solve::Tys as _;
     use blaze_solve::term::Ty as SolverTy;
@@ -3321,7 +3462,9 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
     let boolean = world.ty(PNode::Bool);
     let byte = world.u8();
+    let word = world.u16();
     world.imp("HasOutput for bool", 0, boolean, Some((trait_, &[])), &[("Output", byte)], std::vec![]);
+    world.imp("HasOutput for u8", 0, byte, Some((trait_, &[])), &[("Output", word)], std::vec![]);
     world.finish();
 
     let mut body = Bb::new();
@@ -3338,14 +3481,30 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     // Applying a solver response structurally can bind the variable to the projection itself.
     let args = m.mk_list(&[boolean]).unwrap();
     let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args }).unwrap();
+    assert_eq!(m.try_structurally_resolve(alias), Ok(byte));
+    assert_eq!(m.alias_done.capacity(), 0, "a root alias with clean arguments needs no map");
+    let word = m.mk(TyView::Uint(crate::ids::UintTy::U16)).unwrap();
+    // Reserve more than these walks need so replacing any buffer changes its capacity.
+    m.alias_work.reserve(64);
+    m.alias_done.reserve(64);
+    m.alias_items.reserve(64);
+    let capacity = (m.alias_work.capacity(), m.alias_done.capacity(), m.alias_items.capacity());
     let mut deferred = Vec::new_in(alloc);
-    assert!(m.ty.terms.unify(SolverTy(var.0), SolverTy(alias.0), Relate::Structural, &mut deferred).unwrap());
-    assert!(deferred.is_empty());
-    assert_eq!(m.ty.shallow_resolve(var), alias);
+    for (input, output) in [(boolean, byte), (byte, word), (boolean, byte)] {
+        let snap = m.ty.snapshot();
+        let args = m.mk_list(&[input]).unwrap();
+        let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args }).unwrap();
+        assert!(m.ty.terms.unify(SolverTy(var.0), SolverTy(alias.0), Relate::Structural, &mut deferred).unwrap());
+        assert!(deferred.is_empty());
+        assert_eq!(m.ty.shallow_resolve(var), alias);
 
-    let elements = m.mk_list(&[boolean, byte, byte]).unwrap();
-    let expected = m.mk(TyView::Tuple(elements)).unwrap();
-    assert_eq!(m.try_structurally_resolve(tuple), Ok(expected));
+        let elements = m.mk_list(&[boolean, output, output]).unwrap();
+        let expected = m.mk(TyView::Tuple(elements)).unwrap();
+        assert_eq!(m.try_structurally_resolve(tuple), Ok(expected));
+        assert_eq!((m.alias_work.capacity(), m.alias_done.capacity(), m.alias_items.capacity()), capacity);
+        assert!(m.alias_work.is_empty() && m.alias_done.is_empty() && m.alias_items.is_empty());
+        m.ty.rollback_to(snap);
+    }
 }
 
 #[cfg(test)]

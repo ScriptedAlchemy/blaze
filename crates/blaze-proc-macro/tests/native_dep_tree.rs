@@ -22,7 +22,7 @@
 //! /target/debug/build/lz4-sys-0123456789abcdef/out/include; the virtual path passed through:
 //! 'lz4.h' file not found".
 
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use blaze_build_script::{
     Env,
@@ -93,7 +93,7 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
     let alloc = blaze_own::testing::heap().alloc();
     let root = std::env::temp_dir().join(format!("blaze-n8-{}-{name}", std::process::id()));
     _ = std::fs::remove_dir_all(&root);
-    for dir in ["package", "out", "shelf", "sdk", "work", "files"] {
+    for dir in ["package", "out", "shelf", "sdk/include", "work", "files"] {
         std::fs::create_dir_all(root.join(dir)).expect("a test folder");
     }
     let root = root.canonicalize().expect("the folder's real path");
@@ -108,8 +108,21 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
         DepMetadata { links: "lz4", key: "INCLUDE", value: LZ4_INCLUDE },
         DepMetadata { links: "lz4", key: "ROOT", value: "/package/inc" },
     ];
+    let io = bstd::io::Io::native(bstd::io::NativeWorld {
+        root: Path::new("/"),
+        threads: 1,
+        env: bstd::env::Vars::given(Default::default()),
+        args: bstd::args::ArgList::given(Default::default()),
+        host_name: Default::default(),
+        seed: Some(0),
+        above: 0,
+        limits: bstd::io::Limits::USUAL,
+    })
+    .expect("native root world");
+    let fs_root = io.need_fs().expect("fs").root();
+    let work_dir = blaze_proc_macro::record::subdir_for_abs(&fs_root, &work).expect("work dir");
     let (values, reads, shown): (std::vec::Vec<std::string::String>, std::vec::Vec<std::string::String>, std::vec::Vec<(std::string::String, std::string::String)>) = if resolved {
-        let laid = lay(&work, "deps/k", &producers, &deps, alloc).unwrap_or_else(|e| panic!("{e}"));
+        let laid = lay(&work_dir, &work, "deps/k", &producers, &deps, alloc).unwrap_or_else(|e| panic!("{e}"));
         (
             laid.values.iter().map(|v| v.as_str().to_owned()).collect(),
             laid.folders.iter().map(|f| f.as_str().to_owned()).collect(),
@@ -140,7 +153,14 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
     let env = Env { vars };
     let c = CInputs {
         shelf: Shelf { dir: &shelf, clang_major: "23" },
+        sysroot_kind: if cfg!(target_os = "macos") {
+            blaze_build_script::toolchain::Sysroot::MacosSdk
+        } else {
+            blaze_build_script::toolchain::Sysroot::LinuxHost
+        },
         sysroot: &sdk,
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
         out_dir: &out,
         package: &package,
         seen: blaze_expand::seen::SeenRoot::Package,
@@ -163,6 +183,7 @@ fn run_once(name: &str, resolved: bool) -> Result<std::vec::Vec<(std::string::St
         limits: RunLimits::STANDARD,
         deadline: Duration::from_secs(60),
         files: &files,
+        fs_root: &fs_root,
     };
     let ran = run_script(&script, alloc);
     // The file the script left is a stored file of the record: its bytes are in the file area

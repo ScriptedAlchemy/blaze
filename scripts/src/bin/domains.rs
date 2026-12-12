@@ -1,6 +1,6 @@
 //! domains: every hash domain written in blaze's Rust is written once. The port of
 //! `tools/v2/domains.py`, deleted once both were run on the same tree and agreed
-//! (docs/v2/plan/design/scripts.md, "Ports and their parity"). What follows says what a domain
+//! (docs/plan/design/scripts.md, "Ports and their parity"). What follows says what a domain
 //! is and the rule.
 //!
 //!     blaze run -q -p scripts --bin domains -- '{"root": "."}'
@@ -28,7 +28,7 @@
 //! domains had no version number at their end (`"blaze v2 def map pages"`, `"blaze v2 impl
 //! tables"`, `"blaze v2 serve no-op request"`), and the rule above did not see them.
 //!
-//! Two more rules, both against docs/v2/plan/design/caches.md (AGENTS.md `granular-caching`,
+//! Two more rules, both against docs/plan/design/caches.md (AGENTS.md `granular-caching`,
 //! `keys-cover-every-input`, `guard-the-cause`):
 //!
 //! - **Every domain is in the inventory.** Each domain written outside tests, less its version
@@ -197,7 +197,7 @@ fn scan(p: &Patterns, root: &Path) -> Found {
         let mut tests_from: Option<usize> = None;
         let mut test_line: Option<usize> = None;
         for (at, line) in lines.iter().enumerate() {
-            if p.cfg_test.is_match(line) {
+            if line.contains("cfg(") && p.cfg_test.is_match(line) {
                 let following = lines[at + 1..].iter().find(|it| !strip(it).starts_with("#[")).copied().unwrap_or("");
                 if p.module.is_match(following) {
                     tests_from = tests_from.or(Some(at));
@@ -210,13 +210,15 @@ fn scan(p: &Patterns, root: &Path) -> Found {
                 continue;
             }
             let test = in_test_file || tests_from.is_some_and(|from| at >= from) || test_line == Some(at);
-            for domain in p.domains_in(line) {
-                found.entry(domain.to_owned()).or_default().push(Site { path: parts.join("/"), line: at + 1, test });
+            if line.contains("\"blaze") {
+                for domain in p.domains_in(line) {
+                    found.entry(domain.to_owned()).or_default().push(Site { path: parts.join("/"), line: at + 1, test });
+                }
             }
             if !test && let Some(named) = hasher_in(line) {
                 hashers.entry(parts.join("/")).or_insert((at + 1, named));
             }
-            if !test {
+            if !test && line.contains("\"BLAZE_") {
                 for name in envs_in(line) {
                     envs.entry(name.to_owned()).or_insert_with(|| format!("{}:{}", parts.join("/"), at + 1));
                 }
@@ -289,7 +291,7 @@ fn env_problems(envs: &BTreeMap<String, String>, doc: &str) -> Vec<String> {
 }
 
 /// Where the inventory is, from the root.
-const LEDGER: &str = "docs/v2/plan/design/caches.md";
+const LEDGER: &str = "docs/plan/design/caches.md";
 /// The grains a cache's key may have, and those that have to be argued.
 const GRAINS: [&str; 8] = ["item", "file", "unit", "crate", "program", "checkout", "process", "none"];
 const COARSE: [&str; 4] = ["crate", "program", "checkout", "process"];
@@ -462,9 +464,10 @@ fn places(sites: &[&Site]) -> String {
     sites.iter().map(|it| format!("{}:{}", it.path, it.line)).collect::<Vec<_>>().join(", ")
 }
 
-fn problems(p: &Patterns, root: &Path) -> Vec<String> {
+fn problems(p: &Patterns, root: &Path) -> (Vec<String>, usize) {
     let mut out = Vec::new();
     let Found { domains: found, hashers, envs } = scan(p, root);
+    let domain_count = found.len();
     match std::fs::read(root.join(LEDGER)) {
         Ok(bytes) => {
             let doc = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
@@ -504,12 +507,12 @@ fn problems(p: &Patterns, root: &Path) -> Vec<String> {
             out.push(format!("ALLOWED[{}] ({path}): no such literal is left; remove the entry", repr_str(domain)));
         }
     }
-    out
+    (out, domain_count)
 }
 
-fn main() {
-    let first = std::env::args().nth(1).unwrap_or_default();
-    let args = input::parse::<Args>(&first, SCRIPT);
+pub(crate) fn run_cli(args: &[String]) {
+    let first = args.first().map(String::as_str).unwrap_or_default();
+    let args = input::parse::<Args>(first, SCRIPT);
     let p = Patterns::new();
     // `Path(root).resolve()`.
     let root: PathBuf =
@@ -517,16 +520,21 @@ fn main() {
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
-    let found = problems(&p, &root);
+    let (found, count) = problems(&p, &root);
     for problem in &found {
         println!("{SCRIPT}: {problem}");
     }
     if !found.is_empty() {
         std::process::exit(1);
     }
-    let count = sites(&p, &root).len();
     println!("{SCRIPT}: {count} hash domains, each written once outside tests");
     println!("{SCRIPT}: each is under a cache of {LEDGER} with its grain, and each hasher that is not BLAKE3 has its class there");
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

@@ -13,7 +13,6 @@ use blaze_own::Bump;
 use blaze_scope::apart::Apart;
 use blaze_scope::resolve::{CrateInput, Names};
 use blaze_scope::surface::BlockScopes;
-use blaze_scope::task::First;
 
 use super::{CratesError, Inputs, ScratchSerial, Shared, Texts, Toolchain, UserCrate};
 
@@ -32,7 +31,7 @@ impl<'t> Library<'t> {
     /// The names are held in `bump`, the caller's arena, alive as long as the library.
     pub fn solve(inputs: &'t Inputs<'t>, crates: &[CrateInput<'t>], bump: Bump<'t>) -> Result<Library<'t>, CratesError> {
         let par = ScratchSerial::new(BlockScopes::Modules).map_err(CratesError::NamesScratch)?;
-        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &par, First::Prefetch, bump).map_err(CratesError::names)?;
+        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &par, bump).map_err(CratesError::names)?;
         Ok(Library { inputs, apart })
     }
 

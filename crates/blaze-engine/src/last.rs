@@ -1,5 +1,5 @@
 //! The seam between a request and the answer the checkout kept from the last one
-//! (docs/v2/plan/design/runtime.md, "The answer's stored form", pieces F0 and D5): what a request
+//! (docs/plan/design/runtime.md, "The answer's stored form", pieces F0 and D5): what a request
 //! asks of the last answer ([`LastAnswer`]) and what it writes for the next ([`NextAnswer`]).
 //!
 //! Every question names one task or one cell, so an implementation answers it from the rows and
@@ -241,6 +241,13 @@ pub trait LastAnswer {
     /// The tasks whose rows read `cell`, ascending by handle: how work is found forward from a
     /// moved cell (`readers_of`, `inline_readers`).
     fn readers<'m>(&self, cell: Self::Cell, alloc: Alloc<'m>) -> Result<AVec<'m, Self::Task>, LastError>;
+
+    /// Optional 128-bit `ModBloom` filter recorded on `(cell, task)` for `ModNames`/`ModExports`
+    /// forward wake. `None` means no Bloom filter is attached (conservative wake: 0% false
+    /// negatives).
+    fn reader_bloom(&self, _cell: Self::Cell, _task: Self::Task) -> Option<crate::overlay::ModBloom> {
+        None
+    }
 
     /// The tasks whose row names `file` as the file that lists them (`Answer::by_file`: an
     /// edited file's tasks gone from its plan).

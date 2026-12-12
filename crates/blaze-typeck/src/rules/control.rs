@@ -33,7 +33,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// opened, and the body and then the parameter patterns are pushed (so the patterns run
     /// first). Returns the declared output.
     pub(crate) fn start_body(&mut self) -> Result<Ty, Stop> {
+        // Verify trait-impl method signature and where-clauses against the trait BEFORE assuming
+        // `owner`'s own method clauses into `self.ty` (rules/impl_sig.rs, E0053 / E0276).
+        self.check_trait_impl_sig()?;
         let owner = self.body.owner;
+        self.in_device_body = self.reads.attrs(owner)?.is_device();
         let preds = self.reads.predicates(owner)?;
         for clause in preds.clauses {
             let goal = match *clause {
@@ -53,6 +57,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     trait_,
                     args: self.lower_body_list(preds.types, args)?,
                 },
+                PClause::RowLacks { row, field } => {
+                    let row_ty = self.lower(preds.types, row, Lower::Assumed, Cause::Body)?;
+                    self.assumed_row_lacks.push((row_ty, field));
+                    continue;
+                }
                 // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
                 PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
             };
@@ -225,14 +234,36 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let site = self.new_coerce_many(output)?;
         self.ret_sites.push(site);
         self.async_sites.push(self.body.coroutine.is_some() && !async_root);
+        let bool_ = self.common.bool_;
+        let ensures = self.body.ensures;
+        for &ens in ensures.iter().rev() {
+            self.push_expr(ens, Expectation::HasType(bool_), Then::Coerce { to: bool_, two_phase: false })?;
+        }
+        if let Some(ret_pat) = self.body.ensures_ret {
+            self.push_pat(ret_pat, output, 0)?;
+        }
         let root = self.body.root;
         self.push_expr(root, Expectation::HasType(output), Then::CoerceMany(site))?;
+        let requires = self.body.requires;
+        for &req in requires.iter().rev() {
+            self.push_expr(req, Expectation::HasType(bool_), Then::Coerce { to: bool_, two_phase: false })?;
+        }
         let params = self.body.params;
+        for (i, &p) in params.iter().enumerate() {
+            let t = match inputs.get(i) {
+                Some(&t) => t,
+                None => self.common.err,
+            };
+            self.register_soa_binding(p, t, None)?;
+        }
         for (i, &p) in params.iter().enumerate().rev() {
             let t = match inputs.get(i) {
                 Some(&t) => t,
                 None => self.common.err,
             };
+            if self.in_device_body {
+                self.record_pat_uniformity(p, t, None)?;
+            }
             self.push_pat(p, t, 0)?;
         }
         Ok(output)
@@ -253,7 +284,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Whether any node reachable from `root` in `types` is `PNode::Infer`.
-    fn ptys_has_infer(types: crate::portable::PTys<'_>, root: crate::PTy, alloc: Alloc<'a>) -> Result<bool, Stop> {
+    pub(crate) fn ptys_has_infer(types: crate::portable::PTys<'_>, root: crate::PTy, alloc: Alloc<'a>) -> Result<bool, Stop> {
         let mut todo: blaze_own::Vec<u32, Alloc<'a>> = blaze_own::Vec::new_in(alloc);
         todo.push(root.0);
         let mut steps = 0u32;
@@ -426,12 +457,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             1 => {
                 f.b = u32::from(self.diverges);
                 self.diverges = false;
+                if self.in_device_body {
+                    let cond_u = self.uniformity.expr_uniformity(cond);
+                    self.uniformity.enter_branch(cond_u, cond);
+                }
+                let soa_scope = self.soa_len_env.push_scope();
+                self.soa_if_scopes.push(soa_scope);
+                self.narrow_if_cond_for_soa(cond)?;
                 f.expect = self.adjust_for_branches(f.expect);
                 self.resume(f, 2)?;
                 self.push_expr(then, f.expect, Then::Nothing)?;
                 Ok(Flow::Wait)
             }
             2 => {
+                if let Some(soa_scope) = self.soa_if_scopes.pop() {
+                    self.soa_len_env.pop_scope(soa_scope);
+                }
                 let then_ty = self.ret;
                 f.b |= u32::from(self.diverges) << 1;
                 self.diverges = false;
@@ -445,6 +486,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         Ok(Flow::Wait)
                     }
                     None => {
+                        if self.in_device_body {
+                            self.uniformity.leave_scope();
+                        }
                         self.if_fallback(e, f.a)?;
                         self.diverges = f.b & 1 != 0;
                         Ok(Flow::Done(self.coerce_many_complete(f.a)?))
@@ -452,6 +496,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
             _ => {
+                if self.in_device_body {
+                    self.uniformity.leave_scope();
+                }
                 let else_div = self.diverges;
                 self.diverges = (f.b & 1 != 0) || ((f.b & 2 != 0) && else_div);
                 Ok(Flow::Done(self.coerce_many_complete(f.a)?))
@@ -461,19 +508,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `if_fallback_coercion`: an `if` without `else` is `()`; otherwise E0317.
     fn if_fallback(&mut self, e: ExprId, site: u32) -> Result<(), Stop> {
-        let cm = self.coerce_many[site as usize];
+        let Some(&cm) = self.coerce_many.get(site as usize) else {
+            return Ok(());
+        };
         let merged = cm.final_ty.unwrap_or(cm.expected);
         if self.is_err(merged) {
             return Ok(());
         }
         let unit = self.common.unit;
         if self.unify(merged, unit)? {
-            let entry = &mut self.coerce_many[site as usize];
-            entry.final_ty = Some(unit);
-            entry.pushed += 1;
+            if let Some(entry) = self.coerce_many.get_mut(site as usize) {
+                entry.final_ty = Some(unit);
+                entry.pushed += 1;
+            }
         } else {
             self.diag(DiagCode::IfWithoutElse, At::Expr(e), About::types(merged, unit));
-            self.coerce_many[site as usize].final_ty = Some(self.common.err);
+            if let Some(entry) = self.coerce_many.get_mut(site as usize) {
+                entry.final_ty = Some(self.common.err);
+            }
         }
         Ok(())
     }
@@ -502,6 +554,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 f.c = u32::from(self.diverges) | 2;
                 self.diverges = false;
+                if self.in_device_body {
+                    let scr_u = self.uniformity.expr_uniformity(scrutinee);
+                    self.uniformity.enter_branch(scr_u, scrutinee);
+                }
                 f.a = 0;
                 if self.push_match_narrow(f.t)? {
                     f.c |= 4;
@@ -705,6 +761,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Arm `f.a`'s guard, or the end of the match.
     fn match_arm(&mut self, f: Frame, arms: &[crate::body::Arm]) -> Result<Flow, Stop> {
         let Some(arm) = arms.get(f.a as usize) else {
+            if self.in_device_body {
+                self.uniformity.leave_scope();
+            }
             self.diverges = f.c != 0;
             return Ok(Flow::Done(self.coerce_many_complete(f.b)?));
         };
@@ -722,9 +781,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let target = self.coercion_target(f.expect)?;
             f.a = self.new_coerce_many(target)?;
             self.breaks.push(BreakCtx { target: e, coerce: Some(f.a), may_break: false });
+            if self.in_device_body {
+                self.uniformity.enter_loop();
+            }
+            self.enter_for_indices_loop(e)?;
             self.resume(f, 1)?;
             self.push_has_type(body, self.common.unit)?;
             return Ok(Flow::Wait);
+        }
+        self.exit_for_indices_loop(e);
+        if self.in_device_body {
+            self.uniformity.leave_scope();
         }
         let ctx = self.breaks.pop();
         self.diverges = !ctx.is_some_and(|c| c.may_break);
@@ -756,6 +823,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 None => self.coerce_many_push(site, Source::Unit(e), self.common.unit)?,
             }
         }
+        if self.in_device_body {
+            self.uniformity.taint_enclosing_on_early_exit(e, false);
+        }
         if !self.diverges {
             self.breaks[f.a as usize].may_break = true;
         }
@@ -777,6 +847,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 None => self.coerce_many_push(site, Source::Unit(e), self.common.unit)?,
             }
+        }
+        if self.in_device_body {
+            self.uniformity.taint_enclosing_on_early_exit(e, true);
         }
         Ok(Flow::Done(self.common.never))
     }

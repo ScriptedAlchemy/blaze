@@ -1,4 +1,4 @@
-//! The tests' count (decision D72, docs/v2/plan/decisions.json: test code is held to bstd too).
+//! The tests' count (decision D72, docs/plan/decisions.json: test code is held to bstd too).
 //! It counts exactly the code ambient.rs's own count skips, by the same walk (`walk`) and the
 //! same definition of test code (`scan_file`, `test_path`, the modules test code declares):
 //! one definition, one home, read the other way round. `TESTS_DOC` below says what it counts.
@@ -68,11 +68,11 @@ const EXCEPTIONS: &str = "# EXCEPTIONS";
 /// The crate every rebuilt-path crate is reached from.
 const REBUILT_FROM: &str = "blaze-cli";
 /// What every message about a crate's tests over their row ends with.
-const TESTS_RULE: &str = "D72 (docs/v2/plan/decisions.json): a test's world is passed in like any other code's: \
+const TESTS_RULE: &str = "D72 (docs/plan/decisions.json): a test's world is passed in like any other code's: \
                           `blaze_core::sim::Sim` for files, the clock and crashes, `blaze_sim::check`'s tape for \
                           every choice, blaze-own's and blaze-hash's collections with a fixed seed";
 /// The exceptions the first snapshot writes, from D72's three kinds.
-const FIRST_EXCEPTIONS: [(&str, &str); 5] = [
+const FIRST_EXCEPTIONS: [(&str, &str); 4] = [
     ("blaze-build", "its native tests run the machine code it built, on this machine (D72: built machine code run natively)"),
     ("blaze-emit", "its native tests run the machine code it emitted, on this machine (D72: built machine code run natively)"),
     (
@@ -81,7 +81,6 @@ const FIRST_EXCEPTIONS: [(&str, &str); 5] = [
          its other tests are held by review until it is split by file",
     ),
     ("blaze-ladder", "its censuses build the real projects from their checkouts and the toolchain on disk (D72)"),
-    ("blaze-real", "its censuses read the real projects from their checkouts and the toolchain on disk (D72)"),
 ];
 /// The list's first lines.
 const TESTS_HEADER: &str = "# What each crate's TEST code takes from Rust's `std` and `alloc` and from the machine, by\n\
@@ -89,7 +88,7 @@ const TESTS_HEADER: &str = "# What each crate's TEST code takes from Rust's `std
                             # test targets' roots without `#![no_std]`), then lines naming the real file system, the real\n\
                             # clock, OS threads, the environment, randomness not from the test's tape, and a `std` hash\n\
                             # map. Only shrinks; a crate with no row is held to 0, except by a file moved in whole from another\n\
-                            # crate, counted as it stood at the base (decision D72, docs/v2/plan/decisions.json).\n\
+                            # crate, counted as it stood at the base (decision D72, docs/plan/decisions.json).\n\
                             # Written once by scripts/src/bin/ambient.rs (`{\"command\": \"tests-write\"}`), then lowered by\n\
                             # hand; checked by `{\"command\": \"tests-check\"}`.\n\
                             # crate\tstd\tis_std\talloc\tvec_box\tfs\tclock\tthreads\tenv\trandom\tstd_hash\n";
@@ -163,6 +162,10 @@ fn fixture(krate: &str) -> bool {
 /// Each crate's sites in test code, in file, line and column order; a crate with none is absent.
 pub(super) fn count_tests(root: &Path) -> Result<BTreeMap<String, Vec<TestSite>>, TreeError> {
     let walked = walk(root)?;
+    count_tests_from(root, &walked)
+}
+
+fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec<TestSite>>, TreeError> {
     let index: BTreeMap<String, usize> =
         walked.scanned.iter().enumerate().map(|(at, (parts, _))| (parts.join("/"), at)).collect();
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
@@ -629,38 +632,48 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             }
         }
         _ => {
-            let Some(text) = read_text(&path) else {
-                fail(SCRIPT, &format!("{TESTS_LIST} could not be read: `{{\"command\": \"tests-write\"}}` makes the first snapshot"))
-            };
-            let list = parse_tests_list(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-            let (base_rows, since, moves) = match base {
-                Some(base) => {
-                    let (_, since) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-                    let rows = base_tests_rows(root, base);
-                    let moves = match rows {
-                        Some(_) => ratchet::moves_since(root, base, &since, &test_files(&counts), |at| {
-                            test_files(&count_tests(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))))
-                        })
-                        .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
-                        None => Moves::none(),
-                    };
-                    (rows, Some(since), moves)
-                }
-                None => (None, None, Moves::none()),
-            };
-            let found = tests_problems(&counts, &list, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
-            for line in &found.notes {
-                println!("{SCRIPT}: {line}");
-            }
-            println!("{SCRIPT}: {}", totals_line(&counts));
-            if !found.wrong.is_empty() {
-                let lines: Vec<String> = found.wrong.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
-                eprintln!("{}", lines.join("\n"));
+            let walked = walk(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            if !check_with_walked(root, base, &walked) {
                 std::process::exit(1);
             }
-            println!("{SCRIPT}: each crate's tests at or under its row in {TESTS_LIST}");
         }
     }
+}
+
+pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let counts = count_tests_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let path = root.join(TESTS_LIST);
+    let Some(text) = read_text(&path) else {
+        fail(SCRIPT, &format!("{TESTS_LIST} could not be read: `{{\"command\": \"tests-write\"}}` makes the first snapshot"))
+    };
+    let list = parse_tests_list(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (base_rows, since, moves) = match base {
+        Some(base) => {
+            let (_, since) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let rows = base_tests_rows(root, base);
+            let moves = match rows {
+                Some(_) => ratchet::moves_since(root, base, &since, &test_files(&counts), |at| {
+                    test_files(&count_tests(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))))
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                None => Moves::none(),
+            };
+            (rows, Some(since), moves)
+        }
+        None => (None, None, Moves::none()),
+    };
+    let found = tests_problems(&counts, &list, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
+    for line in &found.notes {
+        println!("{SCRIPT}: {line}");
+    }
+    println!("{SCRIPT}: {}", totals_line(&counts));
+    if !found.wrong.is_empty() {
+        let lines: Vec<String> = found.wrong.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
+        eprintln!("{}", lines.join("\n"));
+        return false;
+    }
+    println!("{SCRIPT}: each crate's tests at or under its row in {TESTS_LIST}");
+    true
 }
 
 /// The tests' count on a small tree, crate `a`:

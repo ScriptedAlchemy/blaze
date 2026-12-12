@@ -624,14 +624,16 @@ pub(crate) struct FoundEdge {
 /// units may share `(root, test)` — for example a workspace library compiled for both
 /// `Side::Target` and `Side::Macro` (used by a member proc-macro) or under distinct feature sets.
 /// In `g`.
-pub(crate) fn found_units(list: &CrateList<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, g: blaze_own::Alloc<'static>) -> AVec<'static, (Name, bool, Name)> {
-    let mut units: AVec<'static, (Name, bool, Name)> = Vec::new_in(g);
-    for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
-        units.push((root_file(list, at), list.test(at), blaze_drive::key::crate_scope_name(&list.key(at))));
+pub(crate) fn found_units(list: &CrateList<'_>, scoped: Option<&crate::engine_check::ScopedUnits>, g: blaze_own::Alloc<'static>) -> crate::guarded::Scratch<'static, (Name, bool, Name)> {
+    with alloc = g {
+        let mut units = crate::guarded::Scratch::new();
+        for at in (0..CrateGraph::len(list)).filter(|at| list.member(*at) && scoped.is_none_or(|s| s.allows(*at))) {
+            units.push((root_file(list, at), list.test(at), blaze_drive::key::crate_scope_name(&list.key(at))));
+        }
+        units.sort_unstable();
+        crate::guarded::dedup_sorted(&mut units);
+        units
     }
-    units.sort_unstable();
-    units.dedup();
-    units
 }
 
 /// The edges of `unit` in `sorted` (sorted by unit, then file).
@@ -647,22 +649,24 @@ fn edges_of(sorted: &[FoundEdge], unit: Name) -> &[FoundEdge] {
 /// the edge so its reach includes the file, and any unit whose own cfg/items record does not hold
 /// it settles to `FileIs::NotHeld` (`Decision::NotHeld`). A flag whose `(root, test)` `list` no
 /// longer has is no edge (its file goes when no names row reads it). Sorted. In `g`.
-pub(crate) fn found_edges(units: &[(Name, bool, Name)], places: &[(Name, blaze_engine::pages::FilePlace)], g: blaze_own::Alloc<'static>) -> AVec<'static, FoundEdge> {
-    let mut edges: AVec<'static, FoundEdge> = Vec::new_in(g);
-    for (file, place) in places.iter() {
-        for test in [false, true] {
-            if place.flags & crate::engine_check::found_bit(test) == 0 {
-                continue;
-            }
-            let from = units.partition_point(|one| (one.0, one.1) < (place.unit, test));
-            for &(_, _, unit) in units.iter().skip(from).take_while(|one| (one.0, one.1) == (place.unit, test)) {
-                edges.push(FoundEdge { unit, file: *file });
+pub(crate) fn found_edges(units: &[(Name, bool, Name)], places: &[(Name, blaze_engine::pages::FilePlace)], g: blaze_own::Alloc<'static>) -> crate::guarded::Scratch<'static, FoundEdge> {
+    with alloc = g {
+        let mut edges = crate::guarded::Scratch::new();
+        for (file, place) in places.iter() {
+            for test in [false, true] {
+                if place.flags & crate::engine_check::found_bit(test) == 0 {
+                    continue;
+                }
+                let from = units.partition_point(|one| (one.0, one.1) < (place.unit, test));
+                for &(_, _, unit) in units.iter().skip(from).take_while(|one| (one.0, one.1) == (place.unit, test)) {
+                    edges.push(FoundEdge { unit, file: *file });
+                }
             }
         }
+        edges.sort_unstable();
+        crate::guarded::dedup_sorted(&mut edges);
+        edges
     }
-    edges.sort_unstable();
-    edges.dedup();
-    edges
 }
 
 /// Number of distinct file queries before [`LazyReach`] materializes the full sorted
@@ -682,44 +686,46 @@ enum ReachFiles {
 struct LazyReach {
     members: blaze_own::Rc<crate::engine_members_record::View<'static>, blaze_own::Alloc<'static>>,
     /// Crate-list index (`at: u32`) for each ranked unit `0..units.len()`, in rank order.
-    member_at: AVec<'static, u32>,
+    member_at: crate::guarded::Scratch<'static, u32>,
     cache: core::cell::RefCell<blaze_hash::Map<Name, &'static [(Name, u32)], blaze_hash::BuildKeyHasher, blaze_own::Alloc<'static>>>,
-    flat: core::cell::OnceCell<AVec<'static, (Name, u32)>>,
+    flat: core::cell::OnceCell<crate::guarded::Scratch<'static, (Name, u32)>>,
     alloc: blaze_own::Alloc<'static>,
 }
 
 impl LazyReach {
-    fn build_flat(&self) -> AVec<'static, (Name, u32)> {
-        let mut files: AVec<'static, (Name, u32)> = Vec::new_in(self.alloc);
-        for (rank_idx, &at) in self.member_at.iter().enumerate() {
-            let rank = u32::try_from(rank_idx).unwrap_or(u32::MAX);
-            let Some(kept) = self.members.member(at) else { continue };
-            match &kept.state {
-                crate::engine_members_record::MemberState::Held(held) => {
-                    files.extend(held.held.iter().map(|h| (h.slot, rank)));
+    fn build_flat(&self) -> crate::guarded::Scratch<'static, (Name, u32)> {
+        with alloc = self.alloc {
+            let mut files = crate::guarded::Scratch::new();
+            for (rank_idx, &at) in self.member_at.iter().enumerate() {
+                let rank = u32::try_from(rank_idx).unwrap_or(u32::MAX);
+                let Some(kept) = self.members.member(at) else { continue };
+                match &kept.state {
+                    crate::engine_members_record::MemberState::Held(held) => {
+                        files.extend_from_iter(held.held.iter().map(|h| (h.slot, rank)));
+                    }
+                    crate::engine_members_record::MemberState::CutScope(cut) => {
+                        files.extend_from_iter(cut.held.iter().map(|h| (h.slot, rank)));
+                    }
+                    crate::engine_members_record::MemberState::Refused(_) => {}
                 }
-                crate::engine_members_record::MemberState::CutScope(cut) => {
-                    files.extend(cut.held.iter().map(|h| (h.slot, rank)));
-                }
-                crate::engine_members_record::MemberState::Refused(_) => {}
+                files.extend_from_iter(kept.not_held.iter().map(|file| (*file, rank)));
             }
-            files.extend(kept.not_held.iter().map(|file| (*file, rank)));
+            files.sort_unstable();
+            crate::guarded::dedup_sorted(&mut files);
+            files
         }
-        files.sort_unstable();
-        files.dedup();
-        files
     }
 
     fn ranks(&self, file: Name) -> &[(Name, u32)] {
         if let Some(flat) = self.flat.get() {
-            return slice_ranks(flat, file);
+            return slice_ranks(flat.as_slice(), file);
         }
         if let Some(&cached) = self.cache.borrow().get(&file) {
             return cached;
         }
         if self.cache.borrow().len() >= LAZY_REACH_MATERIALIZE_AT {
             let flat = self.flat.get_or_init(|| self.build_flat());
-            return slice_ranks(flat, file);
+            return slice_ranks(flat.as_slice(), file);
         }
         let mut matched: AVec<'static, (Name, u32)> = Vec::new_in(self.alloc);
         for (rank_idx, &at) in self.member_at.iter().enumerate() {
@@ -812,8 +818,10 @@ impl Reach {
 
     /// How a printed finding names the unit at `rank` (engine_lines.rs `ViewUnit`).
     pub(crate) fn label(&self, rank: u32) -> Option<crate::engine_lines::ViewUnit<'_>> {
-        let one = self.units.get(rank as usize)?;
-        let name = core::str::from_utf8(self.names.get(one.name.0 as usize..one.name.1 as usize)?).ok()?;
+        let one = self.units.get(usize::try_from(rank).ok()?)?;
+        let start = usize::try_from(one.name.0).ok()?;
+        let end = usize::try_from(one.name.1).ok()?;
+        let name = core::str::from_utf8(self.names.get(start..end)?).ok()?;
         Some(crate::engine_lines::ViewUnit { test: one.test, name })
     }
 
@@ -839,9 +847,9 @@ impl Reach {
         let cuts = PlanCuts::of(outlined, g);
         let mut seeds: AVec<'static, FoundEdge> = Vec::new_in(g);
         for group in by_root.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let test = ranked.get(group[0].2 as usize).map_or(Tri::Unknown, |(_, one)| one.test_atom);
+            let test = usize::try_from(group[0].2).ok().and_then(|i| ranked.get(i)).map_or(Tri::Unknown, |(_, one)| one.test_atom);
             // One walk for the group while its units' found files are the same; else one each.
-            let unit_of = |rank: u32| ranked.get(rank as usize).map(|(_, one)| one.unit);
+            let unit_of = |rank: u32| usize::try_from(rank).ok().and_then(|i| ranked.get(i)).map(|(_, one)| one.unit);
             let first = unit_of(group[0].2).map_or(&[][..], found_of);
             let same = group.iter().all(|(_, _, rank)| {
                 let own = unit_of(*rank).map_or(&[][..], found_of);
@@ -905,11 +913,11 @@ impl Reach {
     ) -> Result<Reach, ReachUnknown> {
         let mut names: AVec<'static, u8> = Vec::new_in(g);
         let ranked = Reach::ranked(list, scoped, &mut names, g);
-        let mut member_at: AVec<'static, u32> = Vec::with_capacity_in(ranked.len(), g);
+        let mut member_at = with alloc = g { crate::guarded::Scratch::with_capacity(ranked.len()) };
         for (at, one) in ranked.iter() {
             let at_u32 = u32::try_from(*at).ok().ok_or(ReachUnknown { unit: one.unit })?;
             let _ = members.member(at_u32).filter(|kept| kept.unit.name == one.unit).ok_or(ReachUnknown { unit: one.unit })?;
-            member_at.push(at_u32);
+            with alloc = g { member_at.push(at_u32); }
         }
         let mut units: AVec<'static, Reacher> = Vec::with_capacity_in(ranked.len(), g);
         units.extend(ranked.iter().map(|(_, one)| *one));
@@ -951,7 +959,7 @@ impl Reach {
 
     /// The unit at `rank`.
     pub(crate) fn unit(&self, rank: u32) -> Option<Reacher> {
-        self.units.get(rank as usize).copied()
+        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).copied()
     }
 
     /// The rank of the unit whose `CrateScope` task is `unit`.
@@ -965,14 +973,14 @@ impl Reach {
     /// (engine_bodies.rs `plan_views`), the setup's ([`task_rows`], engine_bodies.rs `groups`)
     /// and the printed view of a shared body's block.
     pub(crate) fn body_ranks(&self, file: Name, cut: Cut) -> impl Iterator<Item = u32> + '_ {
-        self.ranks(file).iter().map(|one| one.1).filter(move |rank| self.units.get(*rank as usize).is_some_and(|unit| !cut.cuts(unit.test_atom)))
+        self.ranks(file).iter().map(|one| one.1).filter(move |rank| usize::try_from(*rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| !cut.cuts(unit.test_atom)))
     }
 
     /// The views of the units with a row of the body of `file` whose cut is `cut`, in rank,
     /// into `views` (cleared first): what [`ViewPlan::view_of`] is asked over.
     pub(crate) fn views_into<A: core::alloc::Allocator>(&self, file: Name, cut: Cut, views: &mut Vec<ViewKey, A>) {
         views.clear();
-        views.extend(self.body_ranks(file, cut).filter_map(|rank| self.units.get(rank as usize)).map(|one| one.view));
+        views.extend(self.body_ranks(file, cut).filter_map(|rank| usize::try_from(rank).ok().and_then(|i| self.units.get(i))).map(|one| one.view));
     }
 
     /// The view of the unit at `rank` among the rows of the body of `file` whose cut is `cut`
@@ -987,7 +995,7 @@ impl Reach {
     /// Whether the unit at `rank` keeps its row of a body whose cut is `cut` only because plan
     /// time cannot decide it: "undecided at plan time" ([`Outside::profile`]).
     pub(crate) fn undecided(&self, rank: u32, cut: Cut) -> bool {
-        self.units.get(rank as usize).is_some_and(|unit| cut.under(unit.test_atom) == Tri::Unknown)
+        usize::try_from(rank).ok().and_then(|i| self.units.get(i)).is_some_and(|unit| cut.under(unit.test_atom) == Tri::Unknown)
     }
 
     /// The first file (by name) on which unit `unit`'s module tree as walked today (`walked`,
@@ -1066,42 +1074,44 @@ pub(crate) struct TaskRow {
 /// `reach` exactly as the plan named them (engine_bodies.rs `plan_views` under the same `P`). A
 /// task that is no row of a body of its file under `reach` is the plan's and the setup's
 /// disagreement: `Err` with its name (rule 3). In `g`.
-pub(crate) fn task_rows<P: ViewPlan>(tasks: &[Task], outlined: &[Outlined<'_>], reach: &Reach, g: blaze_own::Alloc<'static>) -> Result<AVec<'static, TaskRow>, Name> {
-    let mut files: AVec<'static, Name> = Vec::with_capacity_in(tasks.len(), g);
-    files.extend(tasks.iter().map(|task| task.planned.file));
-    files.sort_unstable();
-    files.dedup();
-    let mut all: AVec<'static, TaskRow> = Vec::new_in(g);
-    let mut views: AVec<'static, ViewKey> = Vec::new_in(g);
-    let mut ranks: AVec<'static, u32> = Vec::new_in(g);
-    for file in files.iter().copied() {
-        let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&file)) else { continue };
-        let Ok(record) = &outlined[at].made else { continue };
-        let reached = !reach.ranks(file).is_empty();
-        let cuts = file_cuts(&outlined[at], g);
-        for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
-            let cut = part_cut(cuts.as_ref(), part);
-            ranks.clear();
-            ranks.extend(reach.body_ranks(file, cut));
-            reach.views_into(file, cut, &mut views);
-            let rows = u32::try_from(ranks.len()).unwrap_or(u32::MAX);
-            if !reached {
-                all.push(TaskRow { name: part.name, base: part.name, file, rank: NO_UNIT, at: 0, cut, rows: 1 });
-            }
-            for (i, rank) in ranks.iter().enumerate() {
-                all.push(TaskRow { name: at_view(part.name, P::view_of(&views, i)), base: part.name, file, rank: *rank, at: u32::try_from(i).unwrap_or(u32::MAX), cut, rows });
+pub(crate) fn task_rows<P: ViewPlan>(tasks: &[Task], outlined: &[Outlined<'_>], reach: &Reach, g: blaze_own::Alloc<'static>) -> Result<crate::guarded::Scratch<'static, TaskRow>, Name> {
+    with alloc = g {
+        let mut files = crate::guarded::Scratch::with_capacity(tasks.len());
+        files.extend_from_iter(tasks.iter().map(|task| task.planned.file));
+        files.sort_unstable();
+        crate::guarded::dedup_sorted(&mut files);
+        let mut all = crate::guarded::Scratch::new();
+        let mut views: AVec<'static, ViewKey> = Vec::new_in(g);
+        let mut ranks = crate::guarded::Scratch::new();
+        for file in files.iter().copied() {
+            let Ok(at) = outlined.binary_search_by(|one| one.name.cmp(&file)) else { continue };
+            let Ok(record) = &outlined[at].made else { continue };
+            let reached = !reach.ranks(file).is_empty();
+            let cuts = file_cuts(&outlined[at], g);
+            for part in record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))) {
+                let cut = part_cut(cuts.as_ref(), part);
+                ranks.clear();
+                ranks.extend_from_iter(reach.body_ranks(file, cut));
+                reach.views_into(file, cut, &mut views);
+                let rows = u32::try_from(ranks.len()).unwrap_or(u32::MAX);
+                if !reached {
+                    all.push(TaskRow { name: part.name, base: part.name, file, rank: NO_UNIT, at: 0, cut, rows: 1 });
+                }
+                for (i, rank) in ranks.iter().enumerate() {
+                    all.push(TaskRow { name: at_view(part.name, P::view_of(&views, i)), base: part.name, file, rank: *rank, at: u32::try_from(i).unwrap_or(u32::MAX), cut, rows });
+                }
             }
         }
+        all.sort_unstable_by_key(|row| row.name);
+        let mut rows = crate::guarded::Scratch::with_capacity(tasks.len());
+        for task in tasks.iter() {
+            let at = all.binary_search_by_key(&task.planned.name, |row| row.name).map_err(|_| task.planned.name)?;
+            rows.push(all[at]);
+        }
+        rows.sort_unstable_by_key(|row| row.name);
+        crate::guarded::dedup_sorted(&mut rows);
+        Ok(rows)
     }
-    all.sort_unstable_by_key(|row| row.name);
-    let mut rows: AVec<'static, TaskRow> = Vec::with_capacity_in(tasks.len(), g);
-    for task in tasks.iter() {
-        let at = all.binary_search_by_key(&task.planned.name, |row| row.name).map_err(|_| task.planned.name)?;
-        rows.push(all[at]);
-    }
-    rows.sort_unstable_by_key(|row| row.name);
-    rows.dedup_by_key(|row| row.name);
-    Ok(rows)
 }
 
 /// The row named `name` among `rows` (sorted by name: [`task_rows`]).
@@ -1228,7 +1238,7 @@ impl Outside {
         }
         decided.sort_unstable_by_key(|one| one.0);
         for (at, any, all, none_held) in decided.iter().copied() {
-            let Some(one) = outlined.get(at as usize) else { continue };
+            let Some(one) = usize::try_from(at).ok().and_then(|i| outlined.get(i)) else { continue };
             let name = note_name(&one.path);
             if any && files.binary_search(&at).is_ok() {
                 lines.note(name, crate::engine_lines::Class::Outside, std::format!("{}", FileWords { outlined, file: at }).as_bytes());
@@ -1270,7 +1280,7 @@ impl Outside {
             self.undecided,
         );
         for file in files.iter().take(8) {
-            let path = outlined.get(*file as usize).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
+            let path = usize::try_from(*file).ok().and_then(|i| outlined.get(i)).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
             let _ = writeln!(into, "bodies: no unit holds: {path}");
         }
     }
@@ -1284,7 +1294,7 @@ pub(crate) fn note_name(path: &[u8]) -> Name {
 
 /// How many body parts outline `file` has.
 fn bodies_of(outlined: &[Outlined<'_>], file: u32) -> usize {
-    outlined.get(file as usize).and_then(|one| one.made.as_ref().ok()).map_or(0, |record| record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))).count())
+    usize::try_from(file).ok().and_then(|i| outlined.get(i)).and_then(|one| one.made.as_ref().ok()).map_or(0, |record| record.parts.iter().filter(|part| matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))).count())
 }
 
 /// The outlines with bodies, each with its path, sorted by (path, index): a run of one path is
@@ -1313,7 +1323,7 @@ struct FileWords<'o, 'h> {
 
 impl fmt::Display for FileWords<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let path = self.outlined.get(self.file as usize).map_or(&b"?"[..], |one| one.path.as_slice());
+        let path = usize::try_from(self.file).ok().and_then(|i| self.outlined.get(i)).map_or(&b"?"[..], |one| one.path.as_slice());
         let count = bodies_of(self.outlined, self.file);
         // The files whose outlines list an outline of this file as a file part (`outlined` is
         // sorted by name): where each of its `mod`s is written, each once, in outline order.
@@ -1331,7 +1341,7 @@ impl fmt::Display for FileWords<'_, '_> {
         let mut said = 0u32;
         for (at, one) in outlined.iter().enumerate() {
             // A parent file named twice (two outlines) is said at its first.
-            if !names_it(one) || outlined[..at].iter().any(|before| before.path == one.path && names_it(before)) {
+            if !names_it(one) || outlined.get(..at).unwrap_or(&[]).iter().any(|before| before.path == one.path && names_it(before)) {
                 continue;
             }
             let parent = core::str::from_utf8(&one.path).unwrap_or("?");
@@ -1359,7 +1369,7 @@ impl<'l> Named<'l> {
     /// Body `name` of outline `file`, labelled `label` ("" when no records named it).
     pub(crate) fn of(label: &'l str, outlined: &[Outlined<'_>], file: u32, name: Name) -> Named<'l> {
         let place = match label.is_empty() {
-            true => outlined.get(file as usize).and_then(|one| one.made.as_ref().ok()).and_then(|record| record.parts.iter().find(|part| part.name == name)).map(|part| part.place),
+            true => usize::try_from(file).ok().and_then(|i| outlined.get(i)).and_then(|one| one.made.as_ref().ok()).and_then(|record| record.parts.iter().find(|part| part.name == name)).map(|part| part.place),
             false => None,
         };
         Named { label, place }
@@ -1376,10 +1386,187 @@ impl fmt::Display for Named<'_> {
     }
 }
 
+/// D189 CAS sidecar keys carried on a `CrateScope` drive record's `WholeView::parts()`:
+/// `HeldBodiesRecord` (`BZHB` v2), `TreeRecord` (`BZMT` v5), and optional `MacroEffect`-enriched
+/// `ItemsRecord` v21.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct CrateD189Parts {
+    pub(crate) held_bodies: blaze_drive::Key,
+    pub(crate) held_count: u32,
+    pub(crate) tree_record: blaze_drive::Key,
+    pub(crate) effect_items: Option<blaze_drive::Key>,
+}
+
+/// Extracts D189 sidecar CAS keys from a `CrateScope` drive record's `WholeView::parts()`.
+/// Returns `None` when the crate was not resolved with D189 `BlockScopes::Bodies` sidecars.
+pub(crate) fn d189_parts_of(crate_scope: Name, whole: &blaze_drive::record::WholeView<'_>) -> Option<CrateD189Parts> {
+    let hb_name = crate::engine_names::held_bodies_part_name(crate_scope);
+    let tree_name = crate::engine_names::tree_record_part_name(crate_scope);
+    let fx_name = crate::engine_names::effect_items_part_name(crate_scope);
+    let mut held_bodies: Option<(blaze_drive::Key, u32)> = None;
+    let mut tree_record: Option<blaze_drive::Key> = None;
+    let mut effect_items: Option<blaze_drive::Key> = None;
+    for part in whole.parts() {
+        let Locate::Source(id) = part.locate else { continue };
+        if part.name == hb_name {
+            held_bodies = Some((blaze_drive::Key(id), part.place));
+        } else if part.name == tree_name {
+            tree_record = Some(blaze_drive::Key(id));
+        } else if part.name == fx_name {
+            effect_items = Some(blaze_drive::Key(id));
+        }
+    }
+    let (held_bodies, held_count) = held_bodies?;
+    let tree_record = tree_record?;
+    Some(CrateD189Parts { held_bodies, held_count, tree_record, effect_items })
+}
+
+/// Why a crate's D189 `BZHB` v2 + `BZMT` v5 sidecars could not be opened from the store snapshot.
+#[derive(Debug)]
+pub(crate) enum HeldBodiesLoadError {
+    /// Reading a sidecar key from the committed/in-arena store snapshot failed.
+    Snapshot { key: blaze_drive::Key, error: blaze_cas::plain::SnapshotError },
+    /// The `HeldBodiesRecord` (`BZHB` v2) key named by `held_bodies_part_name` is missing.
+    MissingHeldBodies(blaze_drive::Key),
+    /// The `TreeRecord` (`BZMT` v5) key named by `tree_record_part_name` is missing.
+    MissingTreeRecord(blaze_drive::Key),
+    /// The `BZHB` v2 bytes failed header/alignment/bounds verification.
+    InvalidHeldBodies(blaze_scope::held_bodies_record::HeldBodiesError),
+}
+
+impl fmt::Display for HeldBodiesLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeldBodiesLoadError::Snapshot { key, error } => {
+                write!(f, "D189 sidecar {key:?} could not be read from store snapshot: {error} ({RULE})")
+            }
+            HeldBodiesLoadError::MissingHeldBodies(key) => {
+                write!(f, "D189 HeldBodiesRecord (BZHB v2) {key:?} is missing from store snapshot ({RULE})")
+            }
+            HeldBodiesLoadError::MissingTreeRecord(key) => {
+                write!(f, "D189 TreeRecord (BZMT v5) {key:?} is missing from store snapshot ({RULE})")
+            }
+            HeldBodiesLoadError::InvalidHeldBodies(error) => {
+                write!(f, "D189 HeldBodiesRecord (BZHB v2) verification failed: {error:?} ({RULE})")
+            }
+        }
+    }
+}
+
+/// Verified zero-copy view of one crate's D189 `HeldBodiesRecord` (`BZHB` v2) and `TreeRecord`
+/// (`BZMT` v5) sidecar bytes, ready for O(log H) body-scope lookup and record-backed solving via
+/// [`blaze_scope::body_scope::body_scope_from_records`].
+#[derive(Clone, Copy)]
+pub(crate) struct OpenedHeldBodies<'a> {
+    parts: CrateD189Parts,
+    held_bodies: blaze_scope::held_bodies_record::HeldBodiesRecord<'a>,
+    tree_bytes: &'a [u8],
+}
+
+impl<'a> OpenedHeldBodies<'a> {
+    pub(crate) fn clone_view(&self) -> Self {
+        Self { parts: self.parts, held_bodies: self.held_bodies, tree_bytes: self.tree_bytes }
+    }
+    /// Opens a verified [`OpenedHeldBodies`] directly from `parts` and `snapshot` in O(1)
+    /// (Rule 74: checks `BZHB` v2 header/alignment/bounds once without faulting row pages).
+    pub(crate) fn open_from_parts(
+        parts: CrateD189Parts,
+        snapshot: &'a crate::store::StoreSnapshot,
+        bump: blaze_own::Bump<'a>,
+    ) -> Result<OpenedHeldBodies<'a>, HeldBodiesLoadError> {
+        let hb_raw = snapshot
+            .get(parts.held_bodies)
+            .map_err(|error| HeldBodiesLoadError::Snapshot { key: parts.held_bodies, error })?
+            .ok_or_else(|| HeldBodiesLoadError::MissingHeldBodies(parts.held_bodies))?;
+        let tree_raw = snapshot
+            .get(parts.tree_record)
+            .map_err(|error| HeldBodiesLoadError::Snapshot { key: parts.tree_record, error })?
+            .ok_or_else(|| HeldBodiesLoadError::MissingTreeRecord(parts.tree_record))?;
+        let hb_aligned = if hb_raw.as_ptr().align_offset(16) == 0 {
+            hb_raw
+        } else {
+            blaze_scope::resolve::aligned(hb_raw, bump)
+        };
+        let tree_aligned = if tree_raw.as_ptr().align_offset(16) == 0 {
+            tree_raw
+        } else {
+            blaze_scope::resolve::aligned(tree_raw, bump)
+        };
+        let verified = blaze_scope::held_bodies_record::VerifiedHeldBodies::check_header(hb_aligned)
+            .map_err(HeldBodiesLoadError::InvalidHeldBodies)?;
+        let held_bodies = blaze_scope::held_bodies_record::HeldBodiesRecord::open(verified);
+        Ok(OpenedHeldBodies { parts, held_bodies, tree_bytes: tree_aligned })
+    }
+
+    /// Opens [`OpenedHeldBodies`] directly from pre-verified `BZHB` v2 + `BZMT` v5 byte slices.
+    #[allow(dead_code, reason = "used by RecordBodyScopes and unit tests")]
+    pub(crate) fn open_bytes(
+        parts: CrateD189Parts,
+        held_bodies_bytes: &'a [u8],
+        tree_bytes: &'a [u8],
+        bump: blaze_own::Bump<'a>,
+    ) -> Result<OpenedHeldBodies<'a>, HeldBodiesLoadError> {
+        let hb_aligned = if held_bodies_bytes.as_ptr().align_offset(16) == 0 {
+            held_bodies_bytes
+        } else {
+            blaze_scope::resolve::aligned(held_bodies_bytes, bump)
+        };
+        let tree_aligned = if tree_bytes.as_ptr().align_offset(16) == 0 {
+            tree_bytes
+        } else {
+            blaze_scope::resolve::aligned(tree_bytes, bump)
+        };
+        let verified = blaze_scope::held_bodies_record::VerifiedHeldBodies::check_header(hb_aligned)
+            .map_err(HeldBodiesLoadError::InvalidHeldBodies)?;
+        let held_bodies = blaze_scope::held_bodies_record::HeldBodiesRecord::open(verified);
+        Ok(OpenedHeldBodies { parts, held_bodies, tree_bytes: tree_aligned })
+    }
+
+    #[allow(dead_code, reason = "accessor for D189 sidecar CAS keys")]
+    pub(crate) fn parts(&self) -> CrateD189Parts {
+        self.parts
+    }
+
+    pub(crate) fn tree_bytes(&self) -> &'a [u8] {
+        self.tree_bytes
+    }
+
+    /// O(log H) lookup of a held body row in `BZHB` v2.
+    pub(crate) fn held_body(&self, body: blaze_id::ItemKey) -> Option<blaze_scope::held_bodies_record::HeldBodyRow<'a>> {
+        self.held_bodies.get(body)
+    }
+
+    /// Solves one held body's `BodyScope` directly from persisted records (`RecordHost` +
+    /// `HeldBodiesRecord`) via [`blaze_scope::body_scope::body_scope_from_records`].
+    /// Returns `Ok(None)` when `body` is not a held body of this crate.
+    #[expect(clippy::too_many_arguments, reason = "record-backed BodyScope inputs, each named")]
+    pub(crate) fn solve_body_scope<S: blaze_scope::resolve::SourceTexts<'a>>(
+        &self,
+        host: &blaze_scope::resolve::RecordHost<'a>,
+        body: blaze_id::ItemKey,
+        deps: &blaze_scope::resolve::BodyDeps<'_, 'a>,
+        input: blaze_scope::resolve::RecordBodyInput<'a>,
+        source: usize,
+        sources: &S,
+        prepares: &'a blaze_scope::prepares::Prepares<'a>,
+        hook: blaze_scope::task::ScratchHook<'_>,
+        bump: blaze_own::Bump<'a>,
+    ) -> Result<Option<blaze_scope::body_scope::BodyScope<'a>>, blaze_scope::body_scope::BodyScopeRefusal<'a>> {
+        let Some(row) = self.held_bodies.get(body) else {
+            return Ok(None);
+        };
+        let scope = blaze_scope::body_scope::body_scope_from_records(
+            host, row, deps, input, source, sources, prepares, hook, bump,
+        )?;
+        Ok(Some(scope))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use blaze_engine::pages::FilePlace;
+    use crate::engine_members_record as rec;
 
     #[test]
     fn found_edges_fans_out_to_all_units_sharing_root_and_kind() {
@@ -1431,7 +1618,6 @@ mod tests {
 
     #[test]
     fn lazy_reach_matches_flat_across_single_and_multi_file_queries() {
-        use crate::engine_members_record as rec;
         let g = blaze_own::testing::heap().alloc();
         let u0 = Name::new(Kind::CrateScope, ContentId([1; 32]));
         let u1 = Name::new(Kind::CrateScope, ContentId([2; 32]));
@@ -1467,9 +1653,11 @@ mod tests {
         let bytes: &'static [u8] = writer.finish().leak_static();
         let view = rec::View::open(bytes, g).expect("open members");
         let rc = blaze_own::Rc::new_in(view, g);
-        let mut member_at = AVec::new_in(g);
-        member_at.push(0);
-        member_at.push(1);
+        let member_at = with alloc = g {
+            let mut member_at = crate::guarded::Scratch::with_capacity(2);
+            member_at.extend_from_slice(&[0, 1]);
+            member_at
+        };
         let lazy = LazyReach {
             members: rc,
             member_at,
@@ -1483,13 +1671,132 @@ mod tests {
         };
         let flat = lazy.build_flat();
         // First query does NOT materialize `flat`.
-        assert_eq!(lazy.ranks(all_files[0]), slice_ranks(&flat, all_files[0]));
+        assert_eq!(lazy.ranks(all_files[0]), slice_ranks(flat.as_slice(), all_files[0]));
         assert!(lazy.flat.get().is_none(), "1-file query must stay lazy without sorting all files");
         // Querying across `LAZY_REACH_MATERIALIZE_AT` triggers materialization and keeps exact parity.
         for &file in all_files.iter() {
-            assert_eq!(lazy.ranks(file), slice_ranks(&flat, file), "lazy matches flat for {file:?}");
+            assert_eq!(lazy.ranks(file), slice_ranks(flat.as_slice(), file), "lazy matches flat for {file:?}");
         }
         assert!(lazy.flat.get().is_some(), "multi-file queries materialize flat table");
         assert_eq!(lazy.ranks(Name::file(b"crate/src/absent.rs")), &[]);
+    }
+
+    #[test]
+    fn d189_parts_and_solve_body_scope_from_records() {
+        use blaze_drive::record::{Listed, Stored, open, write_listed_head, write_plain_head};
+        use blaze_drive::{Key, Locate, Part};
+        use blaze_scope::graph::Sysroot;
+        use blaze_scope::held_bodies_record::write as write_held_bodies;
+        use blaze_scope::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
+        use blaze_scope::prepares::Prepares;
+        use blaze_scope::resolve::{BodyDeps, CrateInput, RecordHost, SourceTexts, aligned, resolve_crates};
+        use blaze_scope::surface::BlockScopes;
+        use blaze_scope::task::{Par, Serial};
+
+        struct BodiesPar;
+        impl Par for BodiesPar {
+            fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+                Serial.map(n, f, out);
+            }
+            fn block_scopes(&self) -> BlockScopes {
+                BlockScopes::Bodies
+            }
+        }
+        struct MemTexts(&'static str);
+        impl<'a> SourceTexts<'a> for MemTexts {
+            fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+                (path == "/0/src/lib.rs").then_some(self.0)
+            }
+        }
+
+        let src = "#![no_core]\npub fn outer() { struct Local; let _ = Local; }\n";
+        let frame = bstd::mem::Frame::with_reserve(16 << 20, bstd::mem::Tag::Nameres).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let krate_key = blaze_id::CrateItemKey(ContentId::of("d189-plan-test", b"demo"));
+        let input = CrateInput {
+            key: krate_key,
+            name: "demo",
+            root: "/0/src/lib.rs",
+            shown_from: "/0/",
+            edition: blaze_surface::Edition::E2021,
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            implicit: blaze_unit_graph::Implicit {
+                std: blaze_unit_graph::StdIs::Rust,
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: false,
+                entry: false,
+            },
+            script: None,
+        };
+        let texts = MemTexts(src);
+        let names = resolve_crates(&[input], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve_crates");
+        let c = names.krate(0);
+        assert!(!c.bodies.is_empty(), "outer() must be held under BlockScopes::Bodies");
+
+        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
+        let hb_key = ContentId::of("d189-test-hb", &hb_bytes);
+        let tree_key = ContentId::of("d189-test-tree", c.tree_record);
+        let fx_key = ContentId::of("d189-test-fx", b"fx");
+        let task = Name::new(Kind::CrateScope, krate_key.0);
+        let held_count = u32::try_from(c.bodies.len()).expect("held count fits u32");
+
+        // Plain record without parts yields None.
+        let plain = write_plain_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], 0, alloc);
+        let Stored::Whole(plain_whole) = open(&plain).expect("open plain") else { panic!("expected whole") };
+        assert!(d189_parts_of(task, &plain_whole).is_none());
+
+        // Listed record carries all three D189 part keys and held_count.
+        let parts = [
+            Part { name: crate::engine_names::held_bodies_part_name(task), locate: Locate::Source(hb_key), place: held_count },
+            Part { name: crate::engine_names::tree_record_part_name(task), locate: Locate::Source(tree_key), place: 0 },
+            Part { name: crate::engine_names::effect_items_part_name(task), locate: Locate::Source(fx_key), place: 0 },
+        ];
+        let listed = Listed { parts: &parts, paths: &[], findings: &[] };
+        let head = write_listed_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], &listed, 0, alloc);
+        let Stored::Whole(whole) = open(&head).expect("open listed") else { panic!("expected whole") };
+        let parsed = d189_parts_of(task, &whole).expect("d189_parts_of extracts D189 parts");
+        assert_eq!(parsed.held_bodies, Key(hb_key));
+        assert_eq!(parsed.held_count, held_count);
+        assert_eq!(parsed.tree_record, Key(tree_key));
+        assert_eq!(parsed.effect_items, Some(Key(fx_key)));
+
+        // OpenedHeldBodies::open_bytes + solve_body_scope solves via body_scope_from_records.
+        let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).expect("open_bytes");
+        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
+        let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
+        let items_bytes = blaze_scope::items_record::encode(c, alloc).expect("encode ItemsRecord");
+        let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
+            aligned(&items_bytes, bump),
+            alloc,
+            move |index, _, _, edition| {
+                (index == 0)
+                    .then(|| blaze_scope::items_record::CurrentFile::from_text(index, src, edition, bump))
+                    .transpose()
+            },
+        )
+        .expect("open ItemsRecord");
+        let files_slice = bump.alloc_slice_copy(c.files.as_slice());
+        let host = RecordHost::new(names_rec, items_rec, opened.tree_bytes(), c, files_slice, bump).expect("RecordHost::new");
+        let deps = BodyDeps::of_names(&names, 0, alloc);
+        let prepares = Prepares::new_in(bump);
+
+        let held_key = c.bodies[0].src.key;
+        assert!(opened.held_body(held_key).is_some());
+        let solved = opened
+            .solve_body_scope(&host, held_key, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
+            .expect("solve_body_scope")
+            .expect("held body solved");
+        assert!(!solved.blocks.is_empty(), "block scope must be solved from BZHB + BZMT records");
+        let absent = blaze_id::ItemKey(ContentId([0xEE; 32]));
+        assert!(
+            opened
+                .solve_body_scope(&host, absent, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
+                .expect("absent returns Ok(None)")
+                .is_none()
+        );
     }
 }

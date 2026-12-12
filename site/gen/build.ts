@@ -14,8 +14,8 @@
  *
  *    and, for renderer/serve (the wasi:http demo), site.cbor, the snapshot.
  *
- *    and dist/sitemap.xml, every page but the 404 at its full URL (origin + base + path), dist/install.sh, the
- *    repo's installer, and dist/search.json, what the sidebar's search (client/side.ts) looks through.
+ *    and dist/sitemap.xml, every page but the 404 at its full URL (origin + base + path), dist/install.sh and
+ *    dist/install.ps1, the repo's installers, and dist/search.json, what the sidebar's search (client/side.ts) looks through.
  *
  * SITE_WASM_DIR names another directory holding site.wasm and site-snapshot.wasm (default renderer/target/site/).
  *
@@ -27,8 +27,9 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import path from 'node:path';
 import { buildExplorePage } from '../explore/build';
 import { buildGraphPage } from '../graph/build';
-import { glyphSvg } from './glyphs';
 import { highlight } from './highlight';
+import { readFilm } from './film';
+import { renderCharterHtml, renderHomeHtml } from './home';
 import { Site, snapshot, type Page, type SnapshotInput } from './site-wasm';
 import { dedent, load, prose, type Node } from './tree';
 
@@ -48,13 +49,12 @@ function scripts(): string[] {
 /** The page's entity path: `/rfcs/capabilities` is `site.rfcs.capabilities`, `/` is `site.index`. */
 const entityOf = (p: Page) => (p.url === '/' ? 'site.index' : `site${p.url.replaceAll('/', '.')}`);
 
-const STYLES = ['fonts.css', 'tokens.css', 'doc-code.css', 'base.css', 'site.css', 'shell.css', 'art.css', 'learn.css', 'intro.css'];
+const STYLES = ['fonts.css', 'tokens.css', 'doc-code.css', 'base.css', 'site.css', 'shell.css'];
 
 type Baked = SnapshotInput['bakes'];
 
 /**
- * What the renderer leaves to TS: highlighting (Code and Command, set as `Highlighted {html}`) and each lesson's and
- * update's glyph (gen/glyphs.ts, set as the page's `Baked {html}`). By entity path.
+ * What the renderer leaves to TS: highlighting (Code and Command, set as `Highlighted {html}`). By entity path.
  */
 function bake(all: Map<string, Node>): Baked {
 	const baked: Baked = {};
@@ -67,14 +67,6 @@ function bake(all: Map<string, Node>): Baked {
 		}
 		const cmd = n.values.get('Command');
 		if (cmd) (baked[n.path] ??= {}).highlighted = highlight(prose(String(cmd.text ?? '')), 'bash');
-		const lesson = n.values.get('Lesson') ?? n.values.get('Update');
-		if (lesson) {
-			try {
-				(baked[n.path] ??= {}).baked = glyphSvg(String(lesson.glyph ?? ''));
-			} catch (e) {
-				throw new Error(`${n.path}: ${(e as Error).message}`);
-			}
-		}
 	}
 	return baked;
 }
@@ -136,6 +128,30 @@ function searchIndex(pages: Page[], html: Map<string, string>, tree: Map<string,
 
 const xmlEsc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+/**
+ * The file at site path `p` (built into dist/, or in static/) also under a name of its bytes, `/_/<sha-256, 16 hex>.<ext>`
+ * in dist/, which worker/http.ts serves as immutable: a visit after the first asks for it again never, not even to
+ * revalidate. Returns that path. The home page names its opening's files so (gen/home.ts `renderHomeHtml`).
+ */
+function immutable(p: string): string {
+	const built = path.join(dist, p);
+	const bytes = readFileSync(existsSync(built) ? built : path.join(root, 'static', p));
+	if (path.extname(p) === '.js') {
+		const text = bytes.toString('utf8');
+		const badRelative = /\bimport\.meta\.url\b/.test(text)
+			? 'import.meta.url'
+			: /\bimport\(\s*["']\.\.?\//.exec(text)?.[0] ?? /\bfrom\s*["']\.\.?\//.exec(text)?.[0];
+		if (badRelative) {
+			throw new Error(
+				`${p}: hashed immutable JS assets are served under /_/<hash>.js, so relative reference \`${badRelative}\` will 404 in production; pass sibling asset URLs via data-* attributes using opening(...) instead.`,
+			);
+		}
+	}
+	const named = `/_/${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}${path.extname(p)}`;
+	write(path.join(dist, named), bytes);
+	return named;
+}
+
 function write(file: string, data: string | Uint8Array) {
 	mkdirSync(path.dirname(file), { recursive: true });
 	writeFileSync(file, data);
@@ -144,7 +160,8 @@ function write(file: string, data: string | Uint8Array) {
 async function build() {
 	const t0 = performance.now();
 	const files = scripts();
-	const tree = await load(content, files.map((f) => path.join(content, f)), ['site', 'refs', 'nav']);
+	const tree = await load(content, files.map((f) => path.join(content, f)), ['site', 'refs', 'nav', 'film']);
+	const film = readFilm(tree);
 	const input: SnapshotInput = {
 		scripts: files.map((name) => ({ name, code: readFileSync(path.join(content, name), 'utf8') })),
 		bakes: bake(tree),
@@ -176,24 +193,35 @@ async function build() {
 	});
 	if (!bundled.success) throw new AggregateError(bundled.logs, 'client bundle failed');
 
+	const at = served(tree);
+	const repoRoot = path.join(root, '..');
 	const rendered = new Map<string, string>();
 	for (const p of pages) {
-		const html = site.render(p.url);
+		const html =
+			p.url === '/'
+				? renderHomeHtml(repoRoot, at.base, at.origin, film, immutable)
+				: p.url === '/charter'
+					? renderCharterHtml(repoRoot, at.base, at.origin)
+					: site.render(p.url);
 		rendered.set(p.url, html);
 		write(path.join(dist, p.file), html);
 	}
 	writeFileSync(path.join(dist, 'site.css'), STYLES.map((s) => readFileSync(path.join(root, 'styles', s), 'utf8')).join('\n'));
+	// `/` and `/charter` load this one sheet: the faces (fonts.css, their one home) and then the pages' own system.
+	writeFileSync(path.join(dist, 'blaze-home.css'), ['fonts.css', 'home.css'].map((s) => readFileSync(path.join(root, 'styles', s), 'utf8')).join('\n'));
 	cpSync(path.join(root, 'static'), dist, { recursive: true });
 	// The code graph page, at <base>/graph, standalone (graph/README.md).
 	await buildGraphPage(dist);
 	// The live explore page, at <base>/explore, standalone (site/explore/).
 	await buildExplorePage(dist);
-	// The installer, at <base>/install.sh, from site/; the worker also answers <base>/ with it for curl
-	// (`curl -fsSL https://ix.dev/blaze | sh`).
+	// The installers, at <base>/install.sh and <base>/install.ps1, from site/; the worker also answers <base>/ with
+	// install.sh for curl (`curl -fsSL https://ix.dev/blaze | sh`).
 	cpSync(path.join(root, 'install.sh'), path.join(dist, 'install.sh'));
+	cpSync(path.join(root, 'install.ps1'), path.join(dist, 'install.ps1'));
+	// <base>/paper.pdf always ships the latest compiled paper from docs/paper/blaze.pdf.
+	cpSync(path.join(repoRoot, 'docs/paper/blaze.pdf'), path.join(dist, 'paper.pdf'));
 
 	write(path.join(gen, 'site.cbor'), snap);
-	const at = served(tree);
 	write(path.join(gen, 'site.json'), JSON.stringify(at, null, '\t'));
 	if (at.origin) {
 		const urls = pages.filter((p) => p.url !== '/404').map((p) => `<url><loc>${xmlEsc(at.origin + at.base + p.url)}</loc></url>`);

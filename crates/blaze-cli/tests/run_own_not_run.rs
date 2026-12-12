@@ -1,7 +1,7 @@
 //! `blaze run` of a Rust-edition program that the run parent cannot start exits 125
 //! (`program::NOT_RUN`, decisions D86 and D103, the ladder's L6), through the new path: the
 //! program is never run inside blaze's process (LADDER.md L1b, `RunError::OwnProcess`), the
-//! parent lays its code records out under `<HOME>/.blaze/v2/run/records`
+//! parent lays its code records out under `<HOME>/.blaze/run/records`
 //! (crates/blaze-cli/src/run_parent.rs `RECORDS`, own_process.rs `run_own`), and here a FILE
 //! stands where that folder's parent should be, so the records cannot be laid out: a failure of
 //! the parent's own work before the program's first instruction.
@@ -53,8 +53,8 @@ const MAIN: &str = "fn main() {}\n";
 fn run_own_not_run_a_blocked_records_folder_exits_125() {
     let base = fresh_home("run_own_not_run", true);
     let home = base.join("home");
-    // A file where the run's folder should be: `<home>/.blaze/v2/run/records` cannot be made.
-    std::fs::write(home.join(".blaze/v2/run"), "not a folder").expect("the blocking file");
+    // A file where the run's folder should be: `<home>/.blaze/run/records` cannot be made.
+    std::fs::write(home.join(blaze_paths::home::RUN), "not a folder").expect("the blocking file");
     let dir = base.join("checkout");
     std::fs::create_dir_all(dir.join("src")).expect("the checkout's folders");
     std::fs::write(dir.join("Cargo.toml"), MANIFEST).expect("the manifest");

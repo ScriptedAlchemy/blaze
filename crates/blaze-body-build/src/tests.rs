@@ -75,6 +75,7 @@ impl Adts for World {
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
         match name {
             "panic_cannot_unwind" => Some(CANNOT_UNWIND),
+            "panic_bounds_check" => Some(PANIC),
             n if blaze_build::PanicConst::ARITHMETIC.iter().any(|p| p.lang() == n) => Some(PANIC),
             _ => None,
         }
@@ -470,6 +471,7 @@ impl Adts for RichWorld<'_> {
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
         match name {
             "panic_cannot_unwind" => Some(CANNOT_UNWIND),
+            "panic_bounds_check" => Some(PANIC),
             n if blaze_build::PanicConst::ARITHMETIC.iter().any(|p| p.lang() == n) => Some(PANIC),
             _ => None,
         }
@@ -581,6 +583,346 @@ bb1:
     let bodies24 = One { callee: c24_b.func.view() };
     let out24 = run_calls_in(r24_b.func.view(), BodyId([0; 32]), &[], 1000, &bodies24, heap()).unwrap();
     assert_eq!(returned(out24), [Val::Int(42)]);
+}
+
+/// Issue #1259: `extern "C"` functions, direct calls, `extern "C"` fn pointers (`call_indirect`),
+/// and `FnOnce` shims lower AAPCS64 HFAs (`1..=4` `f32`/`f64`, including nested `CGRect { origin:
+/// CGPoint, size: CGSize }` and `Held::Two` 2-`f64` `CGPoint`) into `v0..v3` float registers,
+/// and refuse HFA arguments straddling `v7` by name.
+#[test]
+fn c_abi_hfa_fn_ptr_and_direct_calls_execute() {
+    use blaze_typeck::{AdtKind, CtorKind, Field, FloatTy, FnPtrHeader, List, Name, Variant};
+
+    const CG_POINT: ItemKey = ItemKey(501);
+    const CG_SIZE: ItemKey = ItemKey(502);
+    const CG_RECT: ItemKey = ItemKey(503);
+
+    let mut adt_tys = PortableTys::new_in(heap());
+    let a_f64 = adt_tys.intern(PNode::Float(FloatTy::F64)).unwrap();
+    let a_empty = adt_tys.intern_list(&[]).unwrap();
+    let a_point = adt_tys.intern(PNode::Adt(CG_POINT, a_empty)).unwrap();
+    let a_size = adt_tys.intern(PNode::Adt(CG_SIZE, a_empty)).unwrap();
+
+    struct HfaWorld {
+        adt_tys: PortableTys<'static>,
+        point_fields: [Field; 2],
+        size_fields: [Field; 2],
+        rect_fields: [Field; 2],
+        point_var: [Variant; 1],
+        size_var: [Variant; 1],
+        rect_var: [Variant; 1],
+        abi: Abi,
+        callee_abi: Abi,
+    }
+    impl HfaWorld {
+        fn new(adt_tys: PortableTys<'static>, a_f64: PTy, a_point: PTy, a_size: PTy) -> Self {
+            Self {
+                adt_tys,
+                point_fields: [
+                    Field { name: Name(0), ty: a_f64 },
+                    Field { name: Name(1), ty: a_f64 },
+                ],
+                size_fields: [
+                    Field { name: Name(2), ty: a_f64 },
+                    Field { name: Name(3), ty: a_f64 },
+                ],
+                rect_fields: [
+                    Field { name: Name(4), ty: a_point },
+                    Field { name: Name(5), ty: a_size },
+                ],
+                point_var: [Variant { key: CG_POINT, name: Name(0), fields: List { start: 0, len: 2 }, ctor: CtorKind::Braces }],
+                size_var: [Variant { key: CG_SIZE, name: Name(0), fields: List { start: 0, len: 2 }, ctor: CtorKind::Braces }],
+                rect_var: [Variant { key: CG_RECT, name: Name(0), fields: List { start: 0, len: 2 }, ctor: CtorKind::Braces }],
+                abi: Abi::C,
+                callee_abi: Abi::C,
+            }
+        }
+        fn get_adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            match key {
+                CG_POINT => Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.point_var,
+                    fields: &self.point_fields,
+                    types: self.adt_tys.view(),
+                }),
+                CG_SIZE => Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.size_var,
+                    fields: &self.size_fields,
+                    types: self.adt_tys.view(),
+                }),
+                CG_RECT => Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.rect_var,
+                    fields: &self.rect_fields,
+                    types: self.adt_tys.view(),
+                }),
+                _ => None,
+            }
+        }
+    }
+    impl LayoutFacts for HfaWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.get_adt(key)
+        }
+        fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+            match key {
+                CG_POINT | CG_SIZE | CG_RECT => Ok(ReprAttrs { c: true, ..ReprAttrs::RUST }),
+                _ => Ok(ReprAttrs::RUST),
+            }
+        }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
+            Ok(None)
+        }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
+            Ok(ValidRange::default())
+        }
+    }
+    impl Adts for HfaWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.get_adt(key)
+        }
+        fn facts(&self) -> &dyn LayoutFacts {
+            self
+        }
+        fn panic(&self) -> Panic {
+            Panic::Abort
+        }
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+        fn ub_checks(&self) -> blaze_build::UbChecks {
+            blaze_build::UbChecks::Off
+        }
+        fn abi(&self, item: ItemKey) -> Option<Abi> {
+            Some(if item == CALLEE { self.callee_abi } else { self.abi })
+        }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> {
+            Ok(None)
+        }
+    }
+
+    let c_header = FnPtrHeader { abi: blaze_typeck::Abi::C, ..FnPtrHeader::RUST };
+    let mut t = PortableTys::new_in(heap());
+    let f64_ = t.intern(PNode::Float(FloatTy::F64)).unwrap(); // t0: f64
+    let f32_ = t.intern(PNode::Float(FloatTy::F32)).unwrap(); // t1: f32
+    let empty = t.intern_list(&[]).unwrap();
+    let pt_ty = t.intern(PNode::Adt(CG_POINT, empty)).unwrap(); // t2: CGPoint (2 f64, Held::Two)
+    let sz_ty = t.intern(PNode::Adt(CG_SIZE, empty)).unwrap(); // t3: CGSize (2 f64, Held::Two)
+    let rect_ty = t.intern(PNode::Adt(CG_RECT, empty)).unwrap(); // t4: CGRect (4 f64 nested HFA)
+    let fp_rect_list = t.intern_list(&[f64_, rect_ty]).unwrap();
+    let _fp_rect = t.intern(PNode::FnPtr(fp_rect_list, c_header)).unwrap(); // t5: extern "C" fn(f64) -> CGRect
+    let l_v3 = t.intern_list(&[f32_, f32_, f32_]).unwrap();
+    let _v3_ty = t.intern(PNode::Tuple(l_v3)).unwrap(); // t6: (f32, f32, f32) (3-f32 HFA)
+    let fp_pt_list = t.intern_list(&[pt_ty, pt_ty]).unwrap();
+    let _fp_pt = t.intern(PNode::FnPtr(fp_pt_list, c_header)).unwrap(); // t7: extern "C" fn(CGPoint) -> CGPoint
+    let usize_ty = t.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).unwrap();
+    let arr1_n = t.intern(PNode::ConstValue { ty: usize_ty, bits: 1 }).unwrap();
+    let _arr1 = t.intern(PNode::Array(f64_, arr1_n)).unwrap(); // t10: [f64; 1] (1-f64 HFA)
+
+    let w = HfaWorld::new(adt_tys, a_f64, a_point, a_size);
+    let build_one = |text: &str, item: ItemKey| {
+        let body = blaze_body::text::parse(text, heap()).unwrap();
+        let verified = blaze_body::verify(&body).unwrap();
+        let mut ground = PortableTys::new_in(heap());
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
+        build(verified, t.view(), item, &mut subst, &w, heap())
+    };
+
+    // 1. Direct & indirect `extern "C" fn(f64) -> CGRect` (Issue #1259 exact shape).
+    let make_rect_body = "\
+local _0: t4 return
+local _1: t0 arg 0
+local _2: t2 temp e0 value
+local _3: t3 temp e1 value
+local _4: t0 temp e2 value
+local _5: t0 temp e3 value
+local _6: t0 temp e4 value
+const c0 = scalar 0x3ff0000000000000: t0
+const c1 = scalar 0x4000000000000000: t0
+const c2 = scalar 0x4008000000000000: t0
+bb0:
+  _4 = add(copy _1, const c0)
+  _5 = add(copy _1, const c1)
+  _6 = add(copy _1, const c2)
+  _2 = adt t2 #0(copy _1, copy _4)
+  _3 = adt t3 #0(copy _5, copy _6)
+  _0 = adt t4 #0(move _2, move _3)
+  return
+";
+    let callee = build_one(make_rect_body, CALLEE).expect("extern C fn returning CGRect builds");
+    let callee_lir = printed(&callee);
+    assert!(
+        callee_lir.contains("-> (f64, f64, f64, f64)"),
+        "CGRect return must lower to 4 f64 HFA returns:\n{callee_lir}"
+    );
+
+    // Caller calling `make_rect` through an `extern "C" fn(f64) -> CGRect` fn pointer (`call_indirect`)!
+    let caller_indirect_body = "\
+local _0: t0 return
+local _1: t5 arg 0
+local _2: t0 arg 1
+local _3: t4 temp e0 value
+local _4: t0 temp e1 value
+local _5: t0 temp e2 value
+bb0:
+  call value copy _1(copy _2) -> _3 then bb1 unwind continue
+bb1:
+  _4 = add(copy _3.0:t2.0:t0, copy _3.0:t2.1:t0)
+  _5 = add(copy _3.1:t3.0:t0, copy _3.1:t3.1:t0)
+  _0 = add(copy _4, copy _5)
+  return
+";
+    let caller_ind = build_one(caller_indirect_body, ITEM).expect("call through extern C fn ptr returning CGRect builds");
+    let caller_ind_lir = printed(&caller_ind);
+    assert!(caller_ind_lir.contains("call_indirect"), "{caller_ind_lir}");
+    assert!(caller_ind_lir.contains("-> (f64, f64, f64, f64)"), "{caller_ind_lir}");
+
+    // 2. Direct call of `make_rect` + execute via LIR evaluator!
+    let caller_direct_body = "\
+local _0: t0 return
+local _1: t0 arg 0
+local _2: t4 temp e0 value
+local _3: t0 temp e1 value
+local _4: t0 temp e2 value
+bb0:
+  call fn k7<0,0>(copy _1) -> _2 then bb1 unwind continue
+bb1:
+  _3 = add(copy _2.0:t2.0:t0, copy _2.0:t2.1:t0)
+  _4 = add(copy _2.1:t3.0:t0, copy _2.1:t3.1:t0)
+  _0 = add(copy _3, copy _4)
+  return
+";
+    let caller_dir = build_one(caller_direct_body, ITEM).expect("direct extern C call returning CGRect builds");
+    let bodies = One { callee: callee.func.view() };
+    let out = run_calls_in(
+        caller_dir.func.view(),
+        BodyId([0; 32]),
+        &[Val::Int(u128::from(10.0f64.to_bits()))],
+        1000,
+        &bodies,
+        heap(),
+    )
+    .unwrap();
+    // 10 + 11 + 12 + 13 = 46.0
+    assert_eq!(returned(out), [Val::Int(u128::from(46.0f64.to_bits()))]);
+
+    // 3. 2-`f64` HFA (`CGPoint`, `Held::Two`) as BOTH argument and return via `extern "C"` fn ptr.
+    let pt_callee_body = "\
+local _0: t2 return
+local _1: t2 arg 0
+local _2: t0 temp e0 value
+local _3: t0 temp e1 value
+const c0 = scalar 0x3ff0000000000000: t0
+bb0:
+  _2 = add(copy _1.0:t0, const c0)
+  _3 = add(copy _1.1:t0, const c0)
+  _0 = adt t2 #0(copy _2, copy _3)
+  return
+";
+    let pt_callee = build_one(pt_callee_body, CALLEE).expect("extern C CGPoint(CGPoint) builds");
+    let pt_lir = printed(&pt_callee);
+    assert!(pt_lir.contains("(f64, f64) -> (f64, f64)"), "CGPoint must lower to (f64, f64) -> (f64, f64):\n{pt_lir}");
+    let pt_caller_body = "\
+local _0: t0 return
+local _1: t2 arg 0
+local _2: t2 temp e0 value
+bb0:
+  call fn k7<0,0>(move _1) -> _2 then bb1 unwind continue
+bb1:
+  _0 = add(copy _2.0:t0, copy _2.1:t0)
+  return
+";
+    let pt_caller = build_one(pt_caller_body, ITEM).expect("CGPoint direct caller builds");
+    let pt_bodies = One { callee: pt_callee.func.view() };
+    let pt_out = run_calls_in(
+        pt_caller.func.view(),
+        BodyId([0; 32]),
+        &[Val::Int(u128::from(3.5f64.to_bits())), Val::Int(u128::from(4.5f64.to_bits()))],
+        1000,
+        &pt_bodies,
+        heap(),
+    )
+    .unwrap();
+    assert_eq!(returned(pt_out), [Val::Int(u128::from(10.0f64.to_bits()))]);
+
+    // 4. 3-`f32` HFA (`(f32, f32, f32)`) as argument and return, plus 1-`f64` HFA (`[f64; 1]`).
+    let v3_callee_body = "\
+local _0: t6 return
+local _1: t6 arg 0
+local _2: t1 temp e0 value
+const c0 = scalar 0x3f800000: t1
+bb0:
+  _2 = add(copy _1.0:t1, const c0)
+  _0 = tuple t6(copy _2, copy _1.1:t1, copy _1.2:t1)
+  return
+";
+    let v3_callee = build_one(v3_callee_body, CALLEE).expect("3-f32 HFA callee builds");
+    assert!(printed(&v3_callee).contains("(f32, f32, f32) -> (f32, f32, f32)"));
+    let v3_caller_body = "\
+local _0: t1 return
+local _1: t6 arg 0
+local _2: t6 temp e0 value
+local _3: t1 temp e1 value
+bb0:
+  call fn k7<0,0>(move _1) -> _2 then bb1 unwind continue
+bb1:
+  _3 = add(copy _2.0:t1, copy _2.1:t1)
+  _0 = add(copy _3, copy _2.2:t1)
+  return
+";
+    let v3_caller = build_one(v3_caller_body, ITEM).expect("3-f32 HFA caller builds");
+    let v3_bodies = One { callee: v3_callee.func.view() };
+    let v3_out = run_calls_in(
+        v3_caller.func.view(),
+        BodyId([0; 32]),
+        &[
+            Val::Int(u128::from(1.0f32.to_bits())),
+            Val::Int(u128::from(2.0f32.to_bits())),
+            Val::Int(u128::from(3.0f32.to_bits())),
+        ],
+        1000,
+        &v3_bodies,
+        heap(),
+    )
+    .unwrap();
+    assert_eq!(returned(v3_out), [Val::Int(u128::from(7.0f32.to_bits()))]);
+
+    // 5. `FnOnce` shim calling an `extern "C" fn(f64) -> CGRect` fn pointer!
+    let mut sg = PortableTys::new_in(heap());
+    let s_f64 = sg.intern(PNode::Float(FloatTy::F64)).unwrap();
+    let s_empty = sg.intern_list(&[]).unwrap();
+    let s_rect = sg.intern(PNode::Adt(CG_RECT, s_empty)).unwrap();
+    let s_fp_list = sg.intern_list(&[s_f64, s_rect]).unwrap();
+    let s_fp = sg.intern(PNode::FnPtr(s_fp_list, c_header)).unwrap();
+    let s_tup_list = sg.intern_list(&[s_f64]).unwrap();
+    let s_tup = sg.intern(PNode::Tuple(s_tup_list)).unwrap();
+    let mut s_subst = Subst { args: &[], ground: &mut sg, scratch: heap() };
+    let shim = crate::build_fn_shim(s_fp, s_tup, blaze_build::FnTrait::FnOnce, None, &mut s_subst, &w, heap())
+        .expect("FnOnce shim for extern C fn ptr returning CGRect builds");
+    let shim_lir = printed(&shim);
+    assert!(shim_lir.contains("call_indirect"), "{shim_lir}");
+    assert!(shim_lir.contains("-> (f64, f64, f64, f64)"), "{shim_lir}");
+
+    // 6. HFA argument straddling `v7` (6 f64s + CGRect -> NSRN=6, 6+4>8) is refused loudly by name.
+    let straddle_body = "\
+local _0: t0 return
+local _1: t0 arg 0
+local _2: t0 arg 1
+local _3: t0 arg 2
+local _4: t0 arg 3
+local _5: t0 arg 4
+local _6: t0 arg 5
+local _7: t4 arg 6
+bb0:
+  _0 = copy _1
+  return
+";
+    let err = build_one(straddle_body, ITEM).err().expect("HFA straddling v7 must be refused by name");
+    assert!(matches!(err, BuildError::CAbi { .. }), "expected BuildError::CAbi, got {err:?}");
 }
 
 /// `extern "rust-call"` spreads the trailing tuple argument across individual Rust ABI parameters
@@ -1113,6 +1455,141 @@ bb1:
     );
 }
 
+/// Regression: `row_caller_site` in `term.rs` must emit the persistent source-anchor item and
+/// adjusted offset returned by `Adts::caller_site_at` (or `Adts::def_site` for spanless rows),
+/// NEVER the raw checker key `self.item` (which for impl/trait members, written locals, or
+/// specialized items does not exist in cold `Records::source_position` during `--aot-experimental`
+/// export).
+#[test]
+fn row_caller_site_preserves_source_anchor_item_and_offset() {
+    const TRACKED_INNER: ItemKey = ItemKey(0x211);
+    const MEMBER_CHECKER_KEY: ItemKey = ItemKey(0x212);
+    const MEMBER_SOURCE_KEY: ItemKey = ItemKey(0x9912);
+    const LOCAL_SOURCE_KEY: ItemKey = ItemKey(0x8812);
+    const LOC_ADT: ItemKey = ItemKey(0x213);
+
+    struct AnchorWorld {
+        loc_tys: PortableTys<'static>,
+        loc_fields: [blaze_typeck::Field; 3],
+        loc_variants: [blaze_typeck::Variant; 1],
+        override_caller_site_at: bool,
+    }
+    impl LayoutFacts for AnchorWorld {
+        fn adt(&self, k: ItemKey) -> Option<Adt<'_>> {
+            if k == LOC_ADT {
+                Some(Adt {
+                    kind: blaze_typeck::AdtKind::Struct,
+                    generics: 0,
+                    types: self.loc_tys.view(),
+                    variants: &self.loc_variants,
+                    fields: &self.loc_fields,
+                })
+            } else {
+                None
+            }
+        }
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> { Ok(ReprAttrs::RUST) }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+    }
+    impl Adts for AnchorWorld {
+        fn adt(&self, k: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, k) }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> blaze_build::UbChecks { blaze_build::UbChecks::Off }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> { Ok(None) }
+        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::Rust) }
+        fn location_adt(&self) -> Option<ItemKey> { Some(LOC_ADT) }
+        fn track_caller(&self, inst: blaze_build::Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, blaze_build::BuildError> {
+            Ok(Some(inst.item == TRACKED_INNER))
+        }
+        fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+            assert_eq!(item, MEMBER_CHECKER_KEY);
+            Ok(blaze_build::CallerSite { file: "src/lib.rs", item: MEMBER_SOURCE_KEY, offset: 14 })
+        }
+        fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+            if self.override_caller_site_at {
+                assert_eq!(owner, MEMBER_CHECKER_KEY);
+                Ok(blaze_build::CallerSite { file: "src/lib.rs", item: LOCAL_SOURCE_KEY, offset: offset - 5 })
+            } else {
+                let def = self.def_site(owner)?;
+                Ok(blaze_build::CallerSite { file: def.file, item: def.item, offset })
+            }
+        }
+    }
+
+    let mut lt = PortableTys::new_in(heap());
+    let str_t = lt.intern(PNode::Str).unwrap();
+    let ref_str = lt.intern(PNode::Ref(Mutbl::Not, str_t)).unwrap();
+    let u32_t = lt.intern(PNode::Uint(blaze_typeck::UintTy::U32)).unwrap();
+    let loc_fields = [
+        blaze_typeck::Field { name: blaze_typeck::Name::of("file"), ty: ref_str },
+        blaze_typeck::Field { name: blaze_typeck::Name::of("line"), ty: u32_t },
+        blaze_typeck::Field { name: blaze_typeck::Name::of("col"), ty: u32_t },
+    ];
+    let loc_variants = [blaze_typeck::Variant {
+        key: LOC_ADT,
+        name: blaze_typeck::Name::of("Location"),
+        fields: blaze_typeck::List { start: 0, len: 3 },
+        ctor: blaze_typeck::CtorKind::Braces,
+    }];
+    let mut t = PortableTys::new_in(heap());
+    let _i64_ = t.intern(PNode::Int(IntTy::I64)).unwrap(); // t0
+
+    let check_positions = |body_text: &str, override_caller_site_at: bool, expect_item: ItemKey, expect_site: u32| {
+        let mut lt2 = PortableTys::new_in(heap());
+        let st = lt2.intern(PNode::Str).unwrap();
+        let rs = lt2.intern(PNode::Ref(Mutbl::Not, st)).unwrap();
+        let u32t = lt2.intern(PNode::Uint(blaze_typeck::UintTy::U32)).unwrap();
+        let lf = [
+            blaze_typeck::Field { name: blaze_typeck::Name::of("file"), ty: rs },
+            blaze_typeck::Field { name: blaze_typeck::Name::of("line"), ty: u32t },
+            blaze_typeck::Field { name: blaze_typeck::Name::of("col"), ty: u32t },
+        ];
+        let w = AnchorWorld { loc_tys: lt2, loc_fields: lf, loc_variants, override_caller_site_at };
+        let parsed = blaze_body::text::parse(body_text, heap()).unwrap();
+        let verified = blaze_body::verify(&parsed).unwrap();
+        let mut g = PortableTys::new_in(heap());
+        let mut s = Subst { args: &[], ground: &mut g, scratch: heap() };
+        let built = build(verified, t.view(), MEMBER_CHECKER_KEY, &mut s, &w, heap()).unwrap();
+        let view = built.func.view();
+        let mut count = 0usize;
+        for d in (0..view.datas.len() as u32).map(blaze_lir::func::DataId) {
+            for pos in view.data_positions_of(d) {
+                assert_ne!(pos.item_key(), MEMBER_CHECKER_KEY.0, "must never emit raw checker key in DataPosition");
+                assert_eq!(pos.item_key(), expect_item.0);
+                assert_eq!(pos.site, expect_site);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2, "expected line and col DataPositions");
+    };
+
+    let spanned = "\
+local _0: t0 return
+local _1: t0 arg 0
+bb0:
+  call fn k211<0,0>(copy _1) -> _0 then bb1 unwind continue @189..200
+bb1:
+  return
+";
+    let spanless = "\
+local _0: t0 return
+local _1: t0 arg 0
+bb0:
+  call fn k211<0,0>(copy _1) -> _0 then bb1 unwind continue
+bb1:
+  return
+";
+    // 1. Spanned row through default `caller_site_at` (impl/trait member): keeps `def.item`.
+    check_positions(spanned, false, MEMBER_SOURCE_KEY, 189);
+    // 2. Spanned row through custom `caller_site_at` (written local with doc comments): keeps adjusted anchor + offset.
+    check_positions(spanned, true, LOCAL_SOURCE_KEY, 184);
+    // 3. Spanless row: uses `def_site` anchor + offset.
+    check_positions(spanless, true, MEMBER_SOURCE_KEY, 14);
+    let _ = (lt, loc_fields);
+}
+
 #[test]
 fn synthetic_drop_glue_and_shims_build_and_verify() {
     use blaze_typeck::{Adt, AdtKind, CtorKind, Field, FnPtrHeader, FnSig, List, Name, Variant};
@@ -1127,6 +1604,12 @@ fn synthetic_drop_glue_and_shims_build_and_verify() {
             header: FnPtrHeader::RUST,
             c_variadic: false,
             legacy_const_generics: &[],
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            return_regions: &[],
+            param_regions: &[],
+            param_views: &[],
             inputs,
             output,
             types,
@@ -1554,6 +2037,12 @@ fn builtin_clone_from_and_test_report_shims_build_and_verify() {
                 header: FnPtrHeader::RUST,
                 c_variadic: false,
                 legacy_const_generics: &[],
+                using_params: &[],
+                explicit_empty_using: false,
+                return_region: None,
+                return_regions: &[],
+                param_regions: &[],
+                param_views: &[],
                 inputs,
                 output,
                 types,
@@ -2681,6 +3170,358 @@ fn coroutine_state_machine_executes_poll_resume_cancel_and_panics() {
     let drop_err = crate::build_drop_glue(&mut Subst { args: &[coro_g], ground: &mut g, scratch: heap() }, &cw, heap());
     assert!(drop_err.is_err(), "build_drop_glue must refuse PNode::Coroutine rather than silently emitting a no-op");
     let _ = guard_a;
+}
+
+#[test]
+fn build_unified_bzir01_offset_of_and_cstr_zero_copy() {
+    use blaze_body::{
+        BlockKind as BodyBlockKind, BodyBuilder, LocalDecl, LocalKind, Operand, Span, StmtKind,
+        UnifiedInput, Value,
+    };
+    use blaze_typeck::{Mutbl, Name, PNode, PortableTys, UintTy};
+
+    let mut from = PortableTys::new_in(heap());
+    let u8_ty = from.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let u64_ty = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let usize_ty = from.intern(PNode::Uint(UintTy::Usize)).unwrap();
+    let pair_l = from.intern_list(&[u8_ty, u64_ty]).unwrap();
+    let pair_ty = from.intern(PNode::Tuple(pair_l)).unwrap();
+    let slice_u8 = from.intern(PNode::Slice(u8_ty)).unwrap();
+    let ref_slice_u8 = from.intern(PNode::Ref(Mutbl::Not, slice_u8)).unwrap();
+
+    // Build body computing `offset_of!((u8, u64), 1)` (8 bytes) plus materializing a `ConstKind::CStr`.
+    let mut bb = BodyBuilder::new_with_types_in(from.view(), heap());
+    let ret = bb.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+    let ctmp = bb.new_local(LocalDecl { ty: ref_slice_u8, kind: LocalKind::Temp(blaze_typeck::ExprId(0), blaze_body::Role::Value), mutbl: Mutbl::Mut });
+    let entry = bb.new_block(BodyBlockKind::Normal);
+    bb.start(entry);
+    let cstr_c = bb.new_c_str(b"hi\0", ref_slice_u8);
+    let ctmp_p = bb.local_place(ctmp);
+    bb.assign(ctmp_p, Value::Use(Operand::Const(cstr_c)), Span::default());
+    let (fs, fl) = bb.new_offset_of_fields(&[Name::of_index(1)]);
+    let ret_p = bb.local_place(ret);
+    bb.assign(ret_p, Value::OffsetOf { ty: pair_ty, fields_start: fs, fields_len: fl }, Span::default());
+    bb.terminate(StmtKind::Return, Span::default());
+    let body = bb.finish().expect("valid body");
+
+    let input = UnifiedInput {
+        owner: ITEM,
+        flags: 0,
+        tys: from.view(),
+        record_schemas: &[],
+        record_names: &[],
+        root_body: body.view(),
+        sub_bodies: &[],
+        refs: &[],
+        ref_strings: &[],
+        closures: &[],
+        coroutines: &[],
+        sub_consts: &[],
+        local_items: &[],
+        opaques: &[],
+        fmt_templates: &[],
+        fmt_data: &[],
+        item_sites: &[],
+        poly_usage: &[],
+        inline_for_tpl: &[],
+    };
+    let bytes = blaze_body::unified::encode(&input, heap()).expect("encodes BZIR01");
+    let verified = blaze_body::unified::open(&bytes).expect("opens BZIR01");
+
+    let mut g = PortableTys::new_in(heap());
+    let world = World { panic: Panic::Abort };
+    let built = crate::build_unified(
+        verified,
+        &mut Subst { args: &[], ground: &mut g, scratch: heap() },
+        &world,
+        heap(),
+    )
+    .expect("build_unified builds cleanly");
+    let out = blaze_lir::eval::run_in(built.func.view(), &[], 1_000, heap()).expect("evaluates");
+    let vals = returned(out);
+    assert_eq!(vals.len(), 1);
+    assert_eq!(vals[0], Val::Int(8), "offset_of!((u8, u64), 1) must be 8");
+}
+
+/// End-to-end LIR oracle proof for `StmtKind::Assume` (zero runtime bounds checks!):
+///
+/// 1. An elided slice index (`for i in col.indices()` lowered with `StmtKind::Assume(lt)` instead
+///    of `AssertKind::Bounds`) lowers into LIR with:
+///    - **0 `panic_bounds_check` calls** (`built.refs` contains no bounds panic callee),
+///    - **0 `BlockKind::Cold` panic blocks / 0 `Op::Br` bounds branches**,
+///    - **>= 1 `Op::Assume` instruction**, verified cleanly by `blaze_lir::verify`!
+/// 2. Control (Rule 23): the exact same slice index with `AssertKind::Bounds` emits a `BlockKind::Cold`
+///    panic block, an `Op::Br` bounds branch, and a `panic_bounds_check` call!
+#[test]
+fn lir_oracle_elided_slice_index_has_zero_bounds_checks_and_emits_op_assume() {
+    use blaze_body::{
+        AssertKind, BinOp, BlockKind as BodyBlockKind, BodyBuilder, LocalDecl, LocalKind, Operand,
+        Proj, Role, Span, StmtKind, Unwind, Value,
+    };
+    use blaze_lir::Op;
+    use blaze_typeck::{ExprId, Mutbl, PNode, PortableTys, UintTy};
+
+    let build_slice_index = |elided: bool| -> Built<Alloc<'static>> {
+        let mut from = PortableTys::new_in(heap());
+        let u64_ty = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let usize_ty = from.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let bool_ty = from.intern(PNode::Bool).unwrap();
+        let slice_u64 = from.intern(PNode::Slice(u64_ty)).unwrap();
+        let ref_slice = from.intern(PNode::Ref(Mutbl::Not, slice_u64)).unwrap();
+
+        let mut bb = BodyBuilder::new_with_types_in(from.view(), heap());
+        let ret = bb.new_local(LocalDecl { ty: u64_ty, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let slice_arg = bb.new_local(LocalDecl { ty: ref_slice, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let idx_arg = bb.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let len_tmp = bb.new_local(LocalDecl { ty: usize_ty, kind: LocalKind::Temp(ExprId(0), Role::Value), mutbl: Mutbl::Mut });
+        let lt_tmp = bb.new_local(LocalDecl { ty: bool_ty, kind: LocalKind::Temp(ExprId(1), Role::Value), mutbl: Mutbl::Mut });
+
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let slice_p = bb.local_place(slice_arg);
+        let deref_p = bb.project(slice_p, Proj::Deref);
+        let idx_p = bb.local_place(idx_arg);
+        let len_p = bb.local_place(len_tmp);
+        let lt_p = bb.local_place(lt_tmp);
+        let ret_p = bb.local_place(ret);
+
+        bb.assign(len_p, Value::Len(deref_p), Span::default());
+        bb.assign(lt_p, Value::Binary { op: BinOp::Lt, lhs: Operand::Copy(idx_p), rhs: Operand::Copy(len_p) }, Span::default());
+
+        if elided {
+            bb.push(StmtKind::Assume(Operand::Move(lt_p)), Span::default());
+            let elem_p = bb.project(deref_p, Proj::Index(idx_arg));
+            bb.assign(ret_p, Value::Use(Operand::Copy(elem_p)), Span::default());
+            bb.terminate(StmtKind::Return, Span::default());
+        } else {
+            let ok_bb = bb.new_block(BodyBlockKind::Normal);
+            let msg = bb.operands(&[Operand::Copy(len_p), Operand::Copy(idx_p)]);
+            bb.terminate(
+                StmtKind::Assert {
+                    cond: Operand::Move(lt_p),
+                    expected: true,
+                    kind: AssertKind::Bounds,
+                    msg,
+                    target: ok_bb,
+                    unwind: Unwind::Continue,
+                },
+                Span::default(),
+            );
+            bb.start(ok_bb);
+            let elem_p = bb.project(deref_p, Proj::Index(idx_arg));
+            bb.assign(ret_p, Value::Use(Operand::Copy(elem_p)), Span::default());
+            bb.terminate(StmtKind::Return, Span::default());
+        }
+
+        let body = bb.finish().expect("valid body");
+        let verified = blaze_body::verify(&body).expect("body verifies");
+
+        let mut g = PortableTys::new_in(heap());
+        let world = World { panic: Panic::Abort };
+        let built = build(
+            verified,
+            from.view(),
+            ITEM,
+            &mut Subst { args: &[], ground: &mut g, scratch: heap() },
+            &world,
+            heap(),
+        )
+        .expect("builds cleanly into LIR");
+        blaze_lir::verify(built.func.view()).expect("LIR verifies cleanly");
+        built
+    };
+
+    // 1. Elided path: ZERO bounds-check branches, ZERO cold panic blocks, ZERO panic calls, +1 Op::Assume!
+    let elided = build_slice_index(true);
+    let ev = elided.func.view();
+    let assume_count = (0..ev.len()).filter(|&i| ev.op(i) == Op::Assume).count();
+    let br_count = (0..ev.len()).filter(|&i| ev.op(i) == Op::Br).count();
+    let call_count = (0..ev.len()).filter(|&i| matches!(ev.op(i), Op::Call | Op::Invoke | Op::CallIndirect)).count();
+    let cold_blocks = (0..ev.blocks()).filter(|&b| ev.block_kind(blaze_lir::Block(b as u32)) == BlockKind::Cold).count();
+
+    // 2. Control (Rule 23): unelided AssertKind::Bounds DOES emit a branch, cold block, and panic call!
+    let unelided = build_slice_index(false);
+    let uv = unelided.func.view();
+    let u_assume_count = (0..uv.len()).filter(|&i| uv.op(i) == Op::Assume).count();
+    let u_br_count = (0..uv.len()).filter(|&i| uv.op(i) == Op::Br).count();
+    let u_cold_blocks = (0..uv.blocks()).filter(|&b| uv.block_kind(blaze_lir::Block(b as u32)) == BlockKind::Cold).count();
+
+    assert_eq!(br_count, 0, "elided slice index must emit 0 bounds-check Op::Br branches");
+    assert_eq!(call_count, 0, "elided slice index must emit 0 panic_bounds_check calls");
+    assert_eq!(cold_blocks, 0, "elided slice index must emit 0 cold panic blocks");
+    assert_eq!(assume_count, u_assume_count + 1, "elided slice index must emit exactly 1 extra Op::Assume over control");
+    assert_eq!(u_br_count, 1, "control: unelided slice index must emit 1 bounds-check Op::Br");
+    assert_eq!(u_cold_blocks, 1, "control: unelided slice index must emit 1 cold panic block");
+}
+
+/// Regression for `blaze-own` `NOT RUN` tests (`frame_vec`, `unmanaged_dod`, `unmanaged_str`):
+/// `blaze-build/src/layout.rs` lays out `PNode::Closure` as a 1-field struct `[env_tuple]`,
+/// whereas `blaze-body` constructs closures via `AggregateKind::Closure` with `N` operands and
+/// reads captures via `Proj::Field { index: 0..N }`. Capturing 2+ items (such as `(&counting,
+/// Brand)` ZST) previously failed with `"a field past its layout"` on capture index >= 1.
+#[test]
+fn closure_aggregate_and_field_proj_with_brand_zst_and_multi_capture() {
+    use blaze_body::{AggregateKind, BlockKind as BodyBlockKind, BodyBuilder, LocalDecl, LocalKind, Operand, Proj, Span, StmtKind, Value};
+    use blaze_build::layout::{ClosureFacts, LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use blaze_build::{Abi, Adts, OverflowChecks, Panic, Subst};
+    use blaze_typeck::{Adt, AdtKind, CtorKind, FnPtrHeader, ItemKey, List, Mutbl, Name, PNode, PTy, PortableTys, UintTy, Variant};
+
+    const OWNER: ItemKey = ItemKey(0xC105_0001);
+    const BRAND_ADT: ItemKey = ItemKey(0xC105_0002);
+
+    struct ClosureWorld {
+        env_tys: PortableTys<'static>,
+        env_2: PTy,
+        env_3: PTy,
+        sig_ty: PTy,
+        brand_variants: [Variant; 1],
+    }
+
+    impl LayoutFacts for ClosureWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            if key == BRAND_ADT {
+                Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.brand_variants,
+                    fields: &[],
+                    types: self.env_tys.view(),
+                })
+            } else {
+                None
+            }
+        }
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
+            Ok(ReprAttrs::RUST)
+        }
+        fn closure(&self, owner: ItemKey, ordinal: u32) -> Option<ClosureFacts<'_>> {
+            if owner != OWNER {
+                return None;
+            }
+            let env = match ordinal {
+                0 => self.env_2,
+                1 => self.env_3,
+                _ => return None,
+            };
+            Some(ClosureFacts { types: self.env_tys.view(), env, sig: self.sig_ty, kind: blaze_build::FnTrait::FnOnce })
+        }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+    }
+
+    impl Adts for ClosureWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { <Self as LayoutFacts>::adt(self, key) }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn panic(&self) -> Panic { Panic::Abort }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> blaze_build::UbChecks { blaze_build::UbChecks::Off }
+        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::Rust) }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> { Ok(None) }
+    }
+
+    let mut env_tys = PortableTys::new_in(heap());
+    let u64_e = env_tys.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let i64_e = env_tys.intern(PNode::Int(IntTy::I64)).unwrap();
+    let empty_e = env_tys.intern_list(&[]).unwrap();
+    let brand_e = env_tys.intern(PNode::Adt(BRAND_ADT, empty_e)).unwrap();
+    let unit_e = env_tys.intern(PNode::Tuple(empty_e)).unwrap();
+    let sig_list = env_tys.intern_list(&[unit_e]).unwrap();
+    let sig_ty = env_tys.intern(PNode::FnPtr(sig_list, FnPtrHeader::RUST)).unwrap();
+    let env2_list = env_tys.intern_list(&[u64_e, brand_e]).unwrap();
+    let env_2 = env_tys.intern(PNode::Tuple(env2_list)).unwrap();
+    let env3_list = env_tys.intern_list(&[u64_e, brand_e, i64_e]).unwrap();
+    let env_3 = env_tys.intern(PNode::Tuple(env3_list)).unwrap();
+
+    let world = ClosureWorld {
+        env_tys,
+        env_2,
+        env_3,
+        sig_ty,
+        brand_variants: [Variant { key: BRAND_ADT, name: Name::of("Brand"), ctor: CtorKind::Unit, fields: List::EMPTY }],
+    };
+
+    // Case 1: 2-capture value-local closure `(u64, Brand)` (Held::One, ZST at capture index 1).
+    {
+        let mut from = PortableTys::new_in(heap());
+        let u64_t = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let empty = from.intern_list(&[]).unwrap();
+        let brand_t = from.intern(PNode::Adt(BRAND_ADT, empty)).unwrap();
+        let clo_t = from.intern(PNode::Closure { owner: OWNER, ordinal: 0, args: empty }).unwrap();
+
+        let mut bb = BodyBuilder::new_in(heap());
+        let ret = bb.new_local(LocalDecl { ty: u64_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let a0 = bb.new_local(LocalDecl { ty: u64_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let a1 = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let clo = bb.new_local(LocalDecl { ty: clo_t, kind: LocalKind::Binding(blaze_typeck::PatId(0)), mutbl: Mutbl::Not });
+        let b_out = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Binding(blaze_typeck::PatId(1)), mutbl: Mutbl::Mut });
+
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let clo_p = bb.local_place(clo);
+        let a0_p = bb.local_place(a0);
+        let a1_p = bb.local_place(a1);
+        let b_out_p = bb.local_place(b_out);
+        let ret_p = bb.local_place(ret);
+        let ops = bb.operands(&[Operand::Copy(a0_p), Operand::Copy(a1_p)]);
+        bb.assign(clo_p, Value::Aggregate { kind: AggregateKind::Closure, ty: clo_t, operands: ops }, Span::default());
+        let cap0 = bb.project(clo_p, Proj::Field { index: 0, ty: u64_t });
+        let cap1 = bb.project(clo_p, Proj::Field { index: 1, ty: brand_t });
+        bb.assign(b_out_p, Value::Use(Operand::Copy(cap1)), Span::default());
+        bb.assign(ret_p, Value::Use(Operand::Copy(cap0)), Span::default());
+        bb.terminate(StmtKind::Return, Span::default());
+
+        let body = bb.finish().expect("valid 2-capture closure body");
+        let verified = blaze_body::verify(&body).expect("2-capture closure body verifies");
+        let mut g = PortableTys::new_in(heap());
+        let built = build(verified, from.view(), OWNER, &mut Subst { args: &[], ground: &mut g, scratch: heap() }, &world, heap())
+            .expect("2-capture (u64, Brand) closure must build without 'a field past its layout'");
+        blaze_lir::verify(built.func.view()).expect("2-capture closure LIR verifies");
+    }
+
+    // Case 2: 3-capture closure `(u64, Brand, i64)` (in-memory slot + ZST capture + third capture).
+    {
+        let mut from = PortableTys::new_in(heap());
+        let u64_t = from.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let i64_t = from.intern(PNode::Int(IntTy::I64)).unwrap();
+        let empty = from.intern_list(&[]).unwrap();
+        let brand_t = from.intern(PNode::Adt(BRAND_ADT, empty)).unwrap();
+        let clo_t = from.intern(PNode::Closure { owner: OWNER, ordinal: 1, args: empty }).unwrap();
+
+        let mut bb = BodyBuilder::new_in(heap());
+        let ret = bb.new_local(LocalDecl { ty: i64_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let a0 = bb.new_local(LocalDecl { ty: u64_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let a1 = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let a2 = bb.new_local(LocalDecl { ty: i64_t, kind: LocalKind::Arg(2), mutbl: Mutbl::Not });
+        let clo = bb.new_local(LocalDecl { ty: clo_t, kind: LocalKind::Binding(blaze_typeck::PatId(0)), mutbl: Mutbl::Not });
+        let b_out = bb.new_local(LocalDecl { ty: brand_t, kind: LocalKind::Binding(blaze_typeck::PatId(1)), mutbl: Mutbl::Mut });
+
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let clo_p = bb.local_place(clo);
+        let a0_p = bb.local_place(a0);
+        let a1_p = bb.local_place(a1);
+        let a2_p = bb.local_place(a2);
+        let b_out_p = bb.local_place(b_out);
+        let ret_p = bb.local_place(ret);
+        let ops = bb.operands(&[
+            Operand::Copy(a0_p),
+            Operand::Copy(a1_p),
+            Operand::Copy(a2_p),
+        ]);
+        bb.assign(clo_p, Value::Aggregate { kind: AggregateKind::Closure, ty: clo_t, operands: ops }, Span::default());
+        let cap1 = bb.project(clo_p, Proj::Field { index: 1, ty: brand_t });
+        let cap2 = bb.project(clo_p, Proj::Field { index: 2, ty: i64_t });
+        bb.assign(b_out_p, Value::Use(Operand::Copy(cap1)), Span::default());
+        bb.assign(ret_p, Value::Use(Operand::Copy(cap2)), Span::default());
+        bb.terminate(StmtKind::Return, Span::default());
+
+        let body = bb.finish().expect("valid 3-capture closure body");
+        let verified = blaze_body::verify(&body).expect("3-capture closure body verifies");
+        let mut g = PortableTys::new_in(heap());
+        let built = build(verified, from.view(), OWNER, &mut Subst { args: &[], ground: &mut g, scratch: heap() }, &world, heap())
+            .expect("3-capture (u64, Brand, i64) closure must build without 'a field past its layout'");
+        blaze_lir::verify(built.func.view()).expect("3-capture closure LIR verifies");
+    }
 }
 
 mod become_refusals;

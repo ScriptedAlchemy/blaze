@@ -11,7 +11,7 @@
 
 use core::cell::RefCell;
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
@@ -21,6 +21,8 @@ use blaze_scope::surface::{BodyAt, BodyNames, FileSurface, Plant, file_surface, 
 use blaze_scope::task::MacroSrc;
 use blaze_surface::{Namespace, PathKind};
 
+use crate::guarded::Covariant;
+
 use super::source::{MacroAt, NamesSource};
 
 /// The finished names as the surface pass reads them. A macro's source is kept from the
@@ -28,18 +30,21 @@ use super::source::{MacroAt, NamesSource};
 /// [`EffectNames::source`] reads no record of its own.
 pub struct SurfaceNames<'n, 's, S> {
     names: S,
-    sources: RefCell<HashMap<ItemKey, MacroSrc<'n>, Alloc<'s>>>,
+    sources: RefCell<Covariant<'s, Map<ItemKey, MacroSrc<'n>>>>,
 }
 
 impl<'n, 's, S: NamesSource<'n>> SurfaceNames<'n, 's, S> {
     pub fn new(names: S, alloc: Alloc<'s>) -> SurfaceNames<'n, 's, S> {
-        SurfaceNames { names, sources: RefCell::new(HashMap::new_in(alloc)) }
+        SurfaceNames { names, sources: RefCell::new(Covariant::new(Map::new(), alloc)) }
     }
 
     /// The definition `at` names, its source kept.
     fn keep(&self, at: MacroAt<'n>) -> ItemKey {
         if let Some(src) = at.src {
-            self.sources.borrow_mut().insert(at.def.key, src);
+            let mut sources = self.sources.borrow_mut();
+            with alloc = sources.get().1 {
+                sources.insert(at.def.key, src);
+            }
         }
         at.def.key
     }
@@ -62,7 +67,7 @@ impl<'n, S: NamesSource<'n>> EffectNames<'n> for SurfaceNames<'n, '_, S> {
     }
 
     fn source(&self, def: ItemKey) -> Option<MacroSrc<'n>> {
-        self.sources.borrow().get(&def).copied()
+        self.sources.borrow().get().0.get(&def).copied()
     }
 }
 
@@ -170,13 +175,13 @@ pub fn main() {}
     /// `$crate` callee writes an impl), and its twin `fine!()` (renamed `plain!`) is not.
     /// THE PLANTED BUG `Plant::SkipEffect` (the call judged by its written name, never by its
     /// definition) misses `g`: the assertion that `g` is a surface body fails under it, so the
-    /// test proves the lookup. Needs the installed toolchain under `$HOME/.blaze/v2/toolchain`.
+    /// test proves the lookup. Needs the installed toolchain under `$HOME/.blaze/toolchain`.
     /// Prints `surface: g: Emits`, `surface: h: no` and `surface: reads N`.
     #[test]
     fn a_renamed_macro_makes_a_surface_body_on_real_names() {
         let alloc = blaze_own::testing::heap().alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let shelf = format!("{home}/.blaze/v2/toolchain");
+        let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
         let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
         let edition = edition::PackageEdition::of_manifest("2021").expect("a known edition");
         let user_files = [("/user/src/main.rs".to_string(), USER.to_string())];

@@ -1,5 +1,5 @@
 //! "A cost or a guarantee the caller should decide is an argument or a type, never a default"
-//! (docs/v2/plan/design/std.md, "The second rule"): one example test for each place bstd used
+//! (docs/plan/design/std.md, "The second rule"): one example test for each place bstd used
 //! to decide for its caller, showing that the explicit form does what it says and that what
 //! was implicit is gone. The invariant across crashes is [`super::durable`]'s.
 //!
@@ -66,8 +66,11 @@ fn an_unsynced_publish_is_lost_by_a_crash_and_a_synced_one_is_not() {
         match held(&cx, &dir, "lost") {
             None => seeds_that_lost += 1,
             Some(part) => {
-                assert!(lost.starts_with(&part), "seed {seed}: an unsynced publish is lost or cut short, never other bytes");
-                if part.len() < lost.len() {
+                assert!(
+                    blaze_core::sim::appended_and_torn(&[], lost, &part),
+                    "seed {seed}: an unsynced publish is lost or torn, never other bytes"
+                );
+                if part != lost {
                     seeds_that_lost += 1;
                 }
             }

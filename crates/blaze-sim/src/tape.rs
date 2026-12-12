@@ -1,4 +1,4 @@
-//! The tape: the one source of a case's choices (docs/v2/plan/design/sim.md, "The design").
+//! The tape: the one source of a case's choices (docs/plan/design/sim.md, "The design").
 //!
 //! A tape hands out a prefix of given values, then a tail that is calm (zeros) or the stream of
 //! a seed. Every draw goes through one private function, `Tape::draw`, which takes the value
@@ -103,9 +103,9 @@ impl Record {
 
 impl<A: Allocator + Clone> RecordIn<A> {
     /// Empty, in `alloc`, allocating nothing.
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "Allocator::clone copies an allocator handle without side effects")]
+    #[blaze::nopanic(trusted = "Allocator::clone copies an allocator handle without panicking")]
+    #[blaze::nonblocking(trusted = "Allocator::clone copies an allocator handle without blocking")]
     pub fn new_in(alloc: A) -> RecordIn<A> {
         RecordIn {
             choices: blaze_own::Vec::new_in(alloc.clone()),
@@ -121,20 +121,23 @@ impl<A: Allocator + Clone> RecordIn<A> {
 }
 
 impl<A: Allocator> RecordIn<A> {
-    /// The values of `choices`, trailing zeros cut.
-    fn kept_values(&self) -> impl Iterator<Item = u64> + '_ {
-        let kept =
-            self.choices.iter().rposition(|choice| choice.value != 0).map_or(0, |last| last + 1);
-        self.choices[..kept].iter().map(|choice| choice.value)
-    }
-
     /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
     /// caller's allocator.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn values_in<B: Allocator>(&self, out: &mut blaze_own::Vec<u64, B>) {
         out.clear();
-        out.extend(self.kept_values());
+        let mut kept = self.choices.len();
+        while kept > 0 && self.choices[kept - 1].value == 0 {
+            kept -= 1;
+        }
+        if let Some(slice) = self.choices.get(..kept) {
+            let mut i = 0;
+            while i < slice.len() {
+                out.push(slice[i].value);
+                i += 1;
+            }
+        }
     }
 
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
@@ -143,7 +146,17 @@ impl<A: Allocator> RecordIn<A> {
     #[blaze::nonblocking]
     pub fn values_into(&self, out: &mut Vec<u64>) {
         out.clear();
-        out.extend(self.kept_values());
+        let mut kept = self.choices.len();
+        while kept > 0 && self.choices[kept - 1].value == 0 {
+            kept -= 1;
+        }
+        if let Some(slice) = self.choices.get(..kept) {
+            let mut i = 0;
+            while i < slice.len() {
+                out.push(slice[i].value);
+                i += 1;
+            }
+        }
     }
 }
 
@@ -257,7 +270,12 @@ impl State {
 
     fn start(&mut self, prefix: &[u64], tail: Tail) {
         self.prefix.clear();
-        self.prefix.extend(prefix.iter().rev());
+        self.prefix.reserve(prefix.len());
+        let mut i = prefix.len();
+        while i > 0 {
+            i -= 1;
+            self.prefix.push(prefix[i]);
+        }
         self.tail = tail;
         self.choices.clear();
         self.spans.clear();
@@ -785,9 +803,9 @@ impl Tape {
     }
 
     /// Any `T`, small values and the ends more often than a uniform draw gives; calm is 0.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::nopanic(trusted = "Int is sealed to primitive integers whose draw_int never panics")]
+    #[blaze::noalloc(trusted = "Int is sealed to primitive integers whose draw_int never allocates")]
+    #[blaze::nonblocking(trusted = "Int is sealed to primitive integers whose draw_int never blocks")]
     pub fn int<T: Int>(&self, label: &'static str) -> T {
         T::draw_int(self, label)
     }
@@ -919,6 +937,72 @@ impl Tape {
     /// A component's limits drawn as one span (`Limits::draw`, limits.rs).
     pub fn limits<L: crate::limits::Limits>(&self) -> L {
         self.span("limits", L::draw)
+    }
+
+    /// A hostile-scale cap inside `min..=max` biased hard to tiny boundary-crossing values (`min`,
+    /// `min + 1`, `2 * min`, `4 * min`, logarithmic/power-of-two steps, and `max`) so every DST
+    /// seed triggers rollovers, multi-segment splits, evictions, and compactions.
+    ///
+    /// Calm (`0`) is `min`, so shrinking converges to the tightest failing cap. When `min == max`,
+    /// nothing is drawn and `min` is returned. Panics naming `label` if `min > max`.
+    pub fn tiny_cap<T: Int>(&self, min: T, max: T, label: &'static str) -> T {
+        let (low, high) = (min.to_ordered(), max.to_ordered());
+        assert!(
+            low <= high,
+            "the tiny cap `{label}`: its minimum is above its maximum"
+        );
+        if low == high {
+            return min;
+        }
+        let kind = self.below(crate::limits::TINY_CAP_KINDS, label);
+        let value = match crate::limits::tiny_cap_of_kind(kind, low, high) {
+            crate::limits::TinyCapChoice::Fixed(value) => value,
+            crate::limits::TinyCapChoice::Uniform => self.ordered_in(low, high, label),
+            crate::limits::TinyCapChoice::LogScale => {
+                let span = high - low;
+                let bits = u64::from(u128::BITS - span.leading_zeros());
+                let exp = self.below(bits + 1, label);
+                if exp == 0 {
+                    low
+                } else {
+                    let band_hi = if exp >= u64::from(u128::BITS) {
+                        span
+                    } else {
+                        ((1u128 << exp) - 1).min(span)
+                    };
+                    let band_lo = if exp == 1 { 1 } else { (1u128 << (exp - 1)).min(band_hi) };
+                    low + self.ordered_in(band_lo, band_hi, label)
+                }
+            }
+        };
+        T::from_ordered(value)
+    }
+
+    /// Draws a cap biased 7/8 of the time into the hostile tiny range `min..=hostile_max` (via
+    /// [`Tape::tiny_cap`]) and 1/8 of the time at `shipped`, so production-sized limits (such as a
+    /// 4 GiB segment cap) cross rollovers on nearly every seed while `shipped` is still exercised.
+    ///
+    /// Calm (`0`) lands on `min`. Panics naming `label` unless `min <= hostile_max <= shipped`.
+    pub fn tiny_cap_or_shipped<T: Int>(
+        &self,
+        shipped: T,
+        min: T,
+        hostile_max: T,
+        label: &'static str,
+    ) -> T {
+        let (low, cap_hi, prod) = (min.to_ordered(), hostile_max.to_ordered(), shipped.to_ordered());
+        assert!(
+            low <= cap_hi && cap_hi <= prod,
+            "the limit `{label}`: expected min <= hostile_max <= shipped"
+        );
+        if low == prod {
+            return shipped;
+        }
+        if self.below(8, label) == 7 {
+            shipped
+        } else {
+            self.tiny_cap(min, hostile_max, label)
+        }
     }
 
     /// Ends the case as not counted: sets `discarded` and panics.

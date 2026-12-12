@@ -26,29 +26,32 @@ blaze-code.workspace = true
 blaze-own.workspace = true
 # The template table's form, `Pattern`, and the register descriptions (piece 0).
 blaze-tier.workspace = true
-# The template table's digest (`TableHead::digest`): BLAKE3 of its bytes.
+# BOLT basic-block hashes.
 blaze-blake3.workspace = true
 blaze-ids = { workspace = true, optional = true }
 blaze-llvm-abi = { workspace = true, features = ["native"], optional = true }
 blaze-pins = { workspace = true, optional = true }
 object = { workspace = true, optional = true }
+# Validates the final bytes of deterministic Tier-1 SFI emission.
+blaze-sfi-verify.workspace = true
 
 [build-dependencies]
-# build.rs: the committed table's BLAKE3, against table/arm64.json.
+# Retained build.rs: hashes the LLVM release emitter's source inputs.
 blaze-blake3.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()`, the handle the record tests hand `emit_record`.
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# `examples/gen_table.rs`: the files it writes, through bstd's effect layer.
-blaze-std.workspace = true
 # The reference evaluator every emitted function is compared with, and the one generator of
 # the random functions (`random::flat` with `random::BASELINE`).
 blaze-lir = { workspace = true, features = ["eval", "random"] }
 # `check`: random LIR functions run as machine code and in the evaluator.
 blaze-sim.workspace = true
 # `Executable`: emitted code made executable in the test process and called.
-blaze-inproc.workspace = true
+blaze-launch-rt.workspace = true
+
+[target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dev-dependencies]
+blaze-sys.workspace = true
 
 [lints]
 workspace = true

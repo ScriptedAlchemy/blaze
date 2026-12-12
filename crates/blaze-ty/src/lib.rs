@@ -29,8 +29,7 @@
 // first probe, so a batch's cache misses overlap.
 #![feature(hint_prefetch)]
 #![register_tool(blaze)]
-// Not yet on the blaze edition only because the tests (src/tests.rs) still build Rust std's
-// `Vec`/`String` with `vec!`/`format!`; shipped code names no `std` or `alloc` path.
+// Simulation tests use std formatting for blaze-sim's owned failure diagnostics.
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
@@ -41,6 +40,7 @@ mod cx;
 mod error;
 mod flags;
 mod fold;
+mod guarded;
 mod hash;
 mod ids;
 mod index;
@@ -49,14 +49,24 @@ mod kind;
 mod memo;
 mod print;
 mod relate;
+pub mod context_ty;
 pub mod effect_ty;
+pub mod inline_closure;
+pub mod mode_ty;
+pub mod numeric_contract;
+pub mod out_ref_ty;
 pub mod pat_ty;
+pub mod pod_ty;
 pub mod product_row;
+pub mod quant_ty;
 pub mod record_ty;
+pub mod region_ty;
+pub mod soa_ty;
 pub mod syscall_ty;
 pub mod type_desc;
 pub mod type_set;
 pub mod union_ty;
+pub mod unsafe_cap;
 pub mod view_ty;
 mod tys;
 
@@ -72,5 +82,14 @@ pub use ids::{
     Arg, ArgKind, Const, Def, FloatTy, InferTy, IntTy, List, Mutability, Node, Pred, Region, Ty, UintTy, Universe,
     VarKind, Variance,
 };
+pub use mode_ty::{
+    Aliasing, Contention, FieldModality, Linearity, Locality, ModalKind, Mode, ModeCrossBlockReason,
+    ModeCrossVerdict, Portability, can_cross_actor_spawn, can_escape_region,
+    can_project_field_escape_region,
+};
+pub use numeric_contract::{
+    AccumTy, MonoidKind, NumericContract, NumericContractError, NumericFlags, NumericProof, check_numeric_refinement,
+};
 pub use print::{DefaultNames, Names, Out, decimal, print};
+pub use quant_ty::{CastKind, NumericTy, SmallFloat, SubByteInt, classify_cast};
 pub use tys::{AliasKind, ConstKind, FnHeader, PredKind, RegionKind, TyKind, Tys};

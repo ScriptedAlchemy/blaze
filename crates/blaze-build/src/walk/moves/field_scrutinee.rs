@@ -41,7 +41,7 @@ use blaze_typeck::{ExprId, Pat, PatId};
 use super::super::{Walk, malformed};
 use crate::BuildError;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The local `e` is a part of: `e` a place path of one or more steps from a local, each a
     /// struct or tuple field or a `Box`'s contents (an overloaded `*b` of a box, a base's
     /// autoderef through boxes), through parentheses, with no adjustment on `e` itself: the
@@ -60,10 +60,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if !self.adjust_rows(e).is_empty() {
             return Ok(None);
         }
-        let mark = self.moves.steps.len();
+        let mark = self.moves.steps.0.len();
         let root = self.path_steps(e, 0)?;
-        let steps = self.moves.steps.len() - mark;
-        self.moves.steps.truncate(mark);
+        let steps = self.moves.steps.0.len() - mark;
+        self.moves.steps.0.truncate(mark);
         Ok(match root {
             Some((x, _)) if steps > 0 => Some(x),
             _ => None,
@@ -101,7 +101,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Ok(());
         }
         if self.binds_whole_by_value(pat)? || self.moves_deep(pat)? {
-            *self.partial.get_mut(x.ix()).ok_or(malformed("a local past `pats`"))? = true;
+            self.set_pat_flag(x.ix(), crate::walk::PAT_PARTIAL, true).ok_or(malformed("a local past `pats`"))?;
         }
         Ok(())
     }
@@ -122,7 +122,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             });
         };
         if drops {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Err(BuildError::UnsupportedPat { pat: p, what: "a move out of a field of a type that implements `Drop` (E0509)" });
         }
         Ok((mask, start, len))

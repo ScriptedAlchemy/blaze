@@ -1,4 +1,4 @@
-//! The launcher's run mode as a process (docs/v2/plan/design/run.md, piece 5): a fake parent on
+//! The launcher's run mode as a process (docs/plan/design/run.md, piece 5): a fake parent on
 //! a socket pair serves a folder of code records, and the program prints.
 //!
 //! Ignored until the folder exists: `BLAZE_RUN_MODE_RECORDS` names a folder written for the
@@ -19,16 +19,86 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use blaze_launch::wire::run::{Declared, Down, Failure, Needed, Symbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Tier};
+
+/// Temporary record store directory cleaned automatically on drop.
+struct TestStore(PathBuf);
+
+impl TestStore {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("blaze-launcher-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write_record(&self, id: &[u8; 32], bytes: &[u8]) {
+        std::fs::write(self.0.join(hex_of(id)), bytes).expect("write record");
+    }
+}
+
+impl Drop for TestStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn hex_of(id: &[u8; 32]) -> String {
+    blaze_hex::Hex(id).to_string()
+}
+
+/// Spawns `blaze-launcher` with its run-mode socket on fd 3 and `store` / `entry` configured.
+fn spawn_launcher(
+    store: &Path,
+    entry: &str,
+    read_timeout: Duration,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> (Child, UnixStream) {
+    let (ours, theirs) = UnixStream::pair().expect("socket pair");
+    ours.set_read_timeout(Some(read_timeout)).expect("read timeout");
+    let theirs_fd = theirs.as_raw_fd();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze-launcher"));
+    command
+        .env("BLAZE_LAUNCH_FD", "3")
+        .env("BLAZE_LAUNCH_STORE", store)
+        .env("BLAZE_LAUNCH_ENTRY", entry)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in extra_env {
+        command.env(k, v);
+    }
+    // SAFETY: between fork and exec only `dup2`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            blaze_sys::posix::io::dup2(blaze_sys::Fd::new(theirs_fd), blaze_sys::Fd::new(3))
+                .map(|_| ())
+                .map_err(|errno| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
+        });
+    }
+    let child = command.spawn().expect("spawn blaze-launcher");
+    drop(theirs);
+    (child, ours)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn pause_micros(us: u64) {
+    let ts = blaze_sys::Timespec::from_duration(Duration::from_micros(us));
+    let _ = blaze_sys::posix::io::poll(&mut [], Some(ts));
+}
 
 /// The parent's side: answers each need from the index, numbering slots as symbols first come.
 struct Parent {
@@ -39,7 +109,15 @@ struct Parent {
 }
 
 impl Parent {
-    fn answer(&mut self, need: Needed, out: &mut Vec<u8>) {
+    fn new(entries: &[([u8; 32], [u8; 32])]) -> Self {
+        let mut records = BTreeMap::new();
+        for &(sym, id) in entries {
+            records.insert(sym, id);
+        }
+        Self { records, slots: BTreeMap::new(), by_slot: BTreeMap::new(), next_id: 1 }
+    }
+
+    fn answer<O: blaze_launch::sink::Bytes>(&mut self, need: Needed, out: &mut O) {
         let symbol = match need {
             Needed::Symbol(symbol) => symbol.0,
             Needed::Slot(slot) => *self.by_slot.get(&slot.0).expect("a need of a slot this parent declared"),
@@ -69,34 +147,14 @@ fn hello_world_runs_from_first_calls() {
     let folder = PathBuf::from(std::env::var_os("BLAZE_RUN_MODE_RECORDS").expect("BLAZE_RUN_MODE_RECORDS names the records folder"));
     let entry = std::fs::read_to_string(folder.join("entry")).expect("the folder's `entry`");
     let index = std::fs::read_to_string(folder.join("index")).expect("the folder's `index`");
-    let mut parent = Parent { records: BTreeMap::new(), slots: BTreeMap::new(), by_slot: BTreeMap::new(), next_id: 1 };
+    let mut parent = Parent::new(&[]);
     for line in index.lines().filter(|line| !line.is_empty()) {
         let (symbol, record) = line.split_once(' ').expect("`<symbol hex> <record hex>`");
         let hex32 = |text: &str| blaze_hex::decode_array::<32>(text.as_bytes()).unwrap_or_else(|e| panic!("`{text}`: {e}"));
         parent.records.insert(hex32(symbol), hex32(record));
     }
 
-    let (mut ours, theirs) = UnixStream::pair().expect("a socket pair");
-    ours.set_read_timeout(Some(Duration::from_secs(60))).expect("a read deadline");
-    let theirs_fd = theirs.as_raw_fd();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze-launcher"));
-    command
-        .env("BLAZE_LAUNCH_FD", "3")
-        .env("BLAZE_LAUNCH_STORE", &folder)
-        .env("BLAZE_LAUNCH_ENTRY", entry.trim())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: between fork and exec only `dup2`, which is async-signal-safe; the new descriptor
-    // 3 is the child's end of the pair, open across the exec (dup2 clears close-on-exec).
-    unsafe {
-        command.pre_exec(move || match libc::dup2(theirs_fd, 3) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
-    let child = command.spawn().expect("the launcher starts");
-    // The child holds its end now: the parent's copy goes, so the end of the child closes it.
-    drop(theirs);
+    let (child, mut ours) = spawn_launcher(&folder, entry.trim(), Duration::from_secs(60), &[]);
 
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 1 << 16];
@@ -143,10 +201,11 @@ fn hello_world_runs_from_first_calls() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory() {
-    use blaze_code::record::{CodeRecord, Site, SiteKind, Space, Symbol as CodeSymbol, Target};
+    use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
     use blaze_code::unwind::Frame;
     use blaze_launch::wire::run::HookKind;
     use blaze_launch_rt::telemetry::{AllocOp, EventKind, MappedRing};
+    use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 
     const ADRP_X16: u32 = 0x9000_0010;
     const LDR_X16: u32 = 0xF940_0210;
@@ -158,24 +217,25 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     const MOVZ_W0_42: u32 = 0x5280_0540;
     const MOVZ_X0_256: u32 = 0xD280_2000;
 
-    let alloc = blaze_own::SharedAlloc::global().local();
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
     let main_sym = CodeSymbol([0x11; 32]);
     let work_sym = CodeSymbol([0x22; 32]);
     let malloc_sym = CodeSymbol::of_name("malloc");
     let free_sym = CodeSymbol::of_name("free");
 
     // `work`: `mov w0, #42; ret`
-    let mut work_rec = CodeRecord::new_in(alloc);
+    let mut work_rec = Emitted::new_in(alloc);
     for inst in [MOVZ_W0_42, RET] {
         work_rec.code.extend_from_slice(&inst.to_le_bytes());
     }
-    work_rec.frame = Frame::PLAIN.word().expect("plain frame");
+    work_rec.unwind_frame = Some(Frame::PLAIN);
     let mut work_bytes = blaze_own::Vec::new_in(alloc);
-    work_rec.seal().expect("work seals").encode(&mut work_bytes);
+    encode(&seal(work_rec).expect("work seals"), &mut work_bytes);
     let work_id = blaze_blake3::hash(&work_bytes);
 
     // `main`: calls `work()` twice, then `malloc(256)` and `free(ptr)`
-    let mut main_rec = CodeRecord::new_in(alloc);
+    let mut main_rec = Emitted::new_in(alloc);
     let insts: [u32; 17] = [
         STP_FP_LR_PRE32, // 0
         MOV_FP_SP,       // 4
@@ -203,48 +263,34 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     let t_free = main_rec.outside("free");
     assert_eq!(malloc_sym, CodeSymbol::of_name("malloc"));
     assert_eq!(free_sym, CodeSymbol::of_name("free"));
-    main_rec.sites.push(Site { at: 8, kind: SiteKind::Call, target: t_work, addend: 0 });
-    main_rec.sites.push(Site { at: 20, kind: SiteKind::Call, target: t_work, addend: 0 });
-    main_rec.sites.push(Site { at: 36, kind: SiteKind::Call, target: t_malloc, addend: 0 });
-    main_rec.sites.push(Site { at: 48, kind: SiteKind::Call, target: t_free, addend: 0 });
-    main_rec.frame = Frame::PLAIN.word().expect("plain frame");
+    for (at, target) in [(8u32, t_work), (20, t_work), (36, t_malloc), (48, t_free)] {
+        main_rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        main_rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    }
+    main_rec.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut main_rec, &BasicDeclares).expect("main declares");
     let mut main_bytes = blaze_own::Vec::new_in(alloc);
-    main_rec.seal().expect("main seals").encode(&mut main_bytes);
+    encode(&seal(main_rec).expect("main seals"), &mut main_bytes);
     let main_id = blaze_blake3::hash(&main_bytes);
 
-    let tmp = std::env::temp_dir().join(format!("blaze-launcher-telem-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).expect("tmp dir");
-    let hex_of = |id: &[u8; 32]| -> String { blaze_hex::Hex(id).to_string() };
-    std::fs::write(tmp.join(hex_of(&work_id)), &work_bytes).expect("write work record");
-    std::fs::write(tmp.join(hex_of(&main_id)), &main_bytes).expect("write main record");
+    let store = TestStore::new("telem");
+    store.write_record(&work_id, &work_bytes);
+    store.write_record(&main_id, &main_bytes);
 
-    let ring_path = tmp.join("telemetry.ring");
+    let ring_path = store.path().join("telemetry.ring");
     let ring_cpath = std::ffi::CString::new(ring_path.to_str().expect("utf8")).expect("cstr");
     let ring = MappedRing::create(&ring_cpath, 256).expect("create telemetry ring");
 
-    let (mut ours, theirs) = UnixStream::pair().expect("socket pair");
-    ours.set_read_timeout(Some(Duration::from_secs(15))).expect("read timeout");
-    let theirs_fd = theirs.as_raw_fd();
     let entry_line = format!("unit:{}", hex_of(&main_sym.0));
-
-    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze-launcher"));
-    command
-        .env("BLAZE_LAUNCH_FD", "3")
-        .env("BLAZE_LAUNCH_STORE", &tmp)
-        .env("BLAZE_LAUNCH_ENTRY", &entry_line)
-        .env(blaze_launch::telemetry::VAR, &ring_path)
-        .env("BLAZE_ALLOC_SAMPLE_BYTES", "0")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    unsafe {
-        command.pre_exec(move || match libc::dup2(theirs_fd, 3) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
-    let child = command.spawn().expect("spawn blaze-launcher");
-    drop(theirs);
+    let (child, mut ours) = spawn_launcher(
+        store.path(),
+        &entry_line,
+        Duration::from_secs(15),
+        &[
+            (blaze_launch::telemetry::VAR, ring_path.as_os_str()),
+            ("BLAZE_ALLOC_SAMPLE_BYTES", std::ffi::OsStr::new("0")),
+        ],
+    );
 
     // Pre-declare main (slot 0) and work (slot 1), publish work, and attach HookKind::Span to
     // work BEFORE main runs!
@@ -304,7 +350,6 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
     );
 
     drop(ring);
-    let _ = std::fs::remove_dir_all(&tmp);
     println!("real launcher e2e: 2 zero-touch SpanEnter/SpanExit + 1 Malloc(256)+Free over shared memory");
 }
 
@@ -314,8 +359,9 @@ fn real_launcher_emits_zero_touch_spans_and_alloc_telemetry_over_shared_memory()
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn real_launcher_resolves_linux_libm_math_symbols() {
-    use blaze_code::record::{CodeRecord, Site, SiteKind, Symbol as CodeSymbol};
+    use blaze_code::record::Symbol as CodeSymbol;
     use blaze_code::unwind::Frame;
+    use blaze_tier::record::{Emitted, Reloc, RelocKind, encode, seal};
 
     // 1. Verify the built `blaze-launcher` ELF binary itself has `DT_NEEDED libm.so.6`.
     let launcher_bytes = std::fs::read(env!("CARGO_BIN_EXE_blaze-launcher")).expect("read blaze-launcher binary");
@@ -388,10 +434,10 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     const CMP_W0_W1: u32 = 0x6B01_001F;
     const B_EQ_PLUS16: u32 = 0x5400_0080;
 
-    let emit = |rec: &mut CodeRecord<'_>, inst: u32| {
+    let emit = |rec: &mut Emitted<'_>, inst: u32| {
         rec.code.extend_from_slice(&inst.to_le_bytes());
     };
-    let emit_u64 = |rec: &mut CodeRecord<'_>, reg: u32, bits: u64| {
+    let emit_u64 = |rec: &mut Emitted<'_>, reg: u32, bits: u64| {
         let imm0 = u32::try_from(bits & 0xFFFF).expect("u16");
         let imm1 = u32::try_from((bits >> 16) & 0xFFFF).expect("u16");
         let imm2 = u32::try_from((bits >> 32) & 0xFFFF).expect("u16");
@@ -401,12 +447,12 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         emit(rec, 0xF2C0_0000 | (imm2 << 5) | reg);
         emit(rec, 0xF2E0_0000 | (imm3 << 5) | reg);
     };
-    let emit_f64_arg = |rec: &mut CodeRecord<'_>, reg: u32, val: f64| {
+    let emit_f64_arg = |rec: &mut Emitted<'_>, reg: u32, val: f64| {
         emit_u64(rec, reg, val.to_bits());
         // FMOV D<reg>, X<reg>
         emit(rec, 0x9E67_0000 | (reg << 5) | reg);
     };
-    let emit_check_f64 = |rec: &mut CodeRecord<'_>, name: &str, args: &[f64], want: f64, fail_code: u32| {
+    let emit_check_f64 = |rec: &mut Emitted<'_>, name: &str, args: &[f64], want: f64, fail_code: u32| {
         for (i, &arg) in args.iter().enumerate() {
             let reg = u32::try_from(i).expect("arg reg");
             emit_f64_arg(rec, reg, arg);
@@ -416,7 +462,8 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         emit(rec, ADRP_X16);
         emit(rec, LDR_X16);
         emit(rec, BLR_X16);
-        rec.sites.push(Site { at: call_at, kind: SiteKind::Call, target, addend: 0 });
+        rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         // FMOV X0, D0; load want into X1; CMP X0, X1; B.EQ +16; MOVZ W0, #fail_code; LDP; RET
         emit(rec, 0x9E66_0000);
         emit_u64(rec, 1, want.to_bits());
@@ -427,9 +474,10 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
         emit(rec, RET);
     };
 
-    let alloc = blaze_own::SharedAlloc::global().local();
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
     let main_sym = CodeSymbol([0x44; 32]);
-    let mut main_rec = CodeRecord::new_in(alloc);
+    let mut main_rec = Emitted::new_in(alloc);
     emit(&mut main_rec, STP_FP_LR_PRE16);
     emit(&mut main_rec, MOV_FP_SP);
 
@@ -453,7 +501,8 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     emit(&mut main_rec, ADRP_X16);
     emit(&mut main_rec, LDR_X16);
     emit(&mut main_rec, BLR_X16);
-    main_rec.sites.push(Site { at: call_at, kind: SiteKind::Call, target: t_log2f, addend: 0 });
+    main_rec.relocs.push(Reloc { at: call_at, in_relro: false, kind: RelocKind::GotPage21, target: t_log2f, addend: 0 });
+    main_rec.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_log2f, addend: 0 });
     emit(&mut main_rec, 0x1E26_0000); // FMOV W0, S0
     emit_u64(&mut main_rec, 1, u64::from(3.0f32.to_bits()));
     emit(&mut main_rec, CMP_W0_W1);
@@ -467,40 +516,17 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
     emit(&mut main_rec, LDP_FP_LR_POST16);
     emit(&mut main_rec, RET);
 
-    main_rec.frame = Frame::PLAIN.word().expect("plain frame");
+    main_rec.unwind_frame = Some(Frame::PLAIN);
     let mut main_bytes = blaze_own::Vec::new_in(alloc);
-    main_rec.seal().expect("main seals").encode(&mut main_bytes);
+    encode(&seal(main_rec).expect("main seals"), &mut main_bytes);
     let main_id = blaze_blake3::hash(&main_bytes);
 
-    let tmp = std::env::temp_dir().join(format!("blaze-launcher-libm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).expect("tmp dir");
-    let hex_of = |id: &[u8; 32]| -> String { blaze_hex::Hex(id).to_string() };
-    std::fs::write(tmp.join(hex_of(&main_id)), &main_bytes).expect("write main record");
-
-    let (mut ours, theirs) = UnixStream::pair().expect("socket pair");
-    ours.set_read_timeout(Some(Duration::from_secs(15))).expect("read timeout");
-    let theirs_fd = theirs.as_raw_fd();
+    let store = TestStore::new("libm");
+    store.write_record(&main_id, &main_bytes);
     let entry_line = format!("c-main:{}", hex_of(&main_sym.0));
+    let (child, mut ours) = spawn_launcher(store.path(), &entry_line, Duration::from_secs(15), &[]);
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze-launcher"));
-    command
-        .env("BLAZE_LAUNCH_FD", "3")
-        .env("BLAZE_LAUNCH_STORE", &tmp)
-        .env("BLAZE_LAUNCH_ENTRY", &entry_line)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: between fork and exec only `dup2`, which is async-signal-safe.
-    unsafe {
-        command.pre_exec(move || match libc::dup2(theirs_fd, 3) {
-            -1 => Err(std::io::Error::last_os_error()),
-            _ => Ok(()),
-        });
-    }
-    let child = command.spawn().expect("spawn blaze-launcher");
-    drop(theirs);
-
-    let mut ahead = Vec::new();
+    let mut ahead = blaze_own::Vec::new_in(alloc);
     let pairs = [Declared { symbol: Symbol(main_sym.0), slot: Slot(0) }];
     Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut ahead).expect("Declare");
     Down::Publish { slot: Slot(0), tier: Tier::Zero, record: RecordId(main_id) }
@@ -518,10 +544,649 @@ fn real_launcher_resolves_linux_libm_math_symbols() {
 
     let output = child.wait_with_output().expect("child exit");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let _ = std::fs::remove_dir_all(&tmp);
     assert!(
         output.status.success(),
         "launcher libm test exited {:?}; stderr: {stderr}",
+        output.status
+    );
+}
+
+/// Regression test for the Linux glibc teardown heap-corruption race (`SIGABRT` / exit 134,
+/// `corrupted double-linked list`):
+///
+/// While the guest's `main` returns and enters `exit(0)`, the parent may still be streaming
+/// speculative `Down::Publish` / `TierUpDown::Ready` frames on fd 3. On Linux, `blaze-run-control`
+/// processes those frames and calls libgcc's `__register_frame`, which mutates libgcc's
+/// `registered_frames` / `registered_objects` btrees. Concurrently, glibc's `exit(0)` runs
+/// `_dl_fini()` -> `libgcc_s.so.1::release_registered_frames()` -> `btree_destroy()`, which
+/// frees the exact same btree nodes without synchronization, causing double-free / use-after-free
+/// heap corruption (`corrupted double-linked list`, SIGABRT).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn linux_teardown_with_concurrent_publishes_never_corrupts_heap() {
+    use blaze_code::record::Symbol as CodeSymbol;
+    use blaze_code::unwind::Frame;
+    use blaze_tier::record::{Emitted, encode, seal};
+
+    const MOVZ_W0_0: u32 = 0x5280_0000;
+    const RET: u32 = 0xD65F_03C0;
+    const SEED_SLOTS: u32 = 1000;
+    const SLOTS: u32 = 2500;
+    const ITERS: usize = 40;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let sym_of = |idx: u32| -> CodeSymbol {
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&idx.to_le_bytes());
+        bytes[4] = 0xAB;
+        CodeSymbol(bytes)
+    };
+
+    // One tiny valid function with a DWARF `.eh_frame` entry (`Frame::PLAIN`), shared across
+    // `main` and all speculative slots so every `Down::Publish` calls `__register_frame`.
+    let mut rec = Emitted::new_in(alloc);
+    rec.code.extend_from_slice(&MOVZ_W0_0.to_le_bytes());
+    rec.code.extend_from_slice(&RET.to_le_bytes());
+    rec.unwind_frame = Some(Frame::PLAIN);
+    let mut rec_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(rec).expect("rec seals"), &mut rec_bytes);
+    let rec_id = blaze_blake3::hash(&rec_bytes);
+
+    let store = TestStore::new("teardown-race");
+    store.write_record(&rec_id, &rec_bytes);
+
+    let mut pairs = blaze_own::Vec::with_capacity_in((SLOTS + 1) as usize, alloc);
+    for idx in 0..=SLOTS {
+        pairs.push(Declared { symbol: Symbol(sym_of(idx).0), slot: Slot(idx) });
+    }
+    let mut first_batch = blaze_own::Vec::new_in(alloc);
+    let mut msg_id = 1u64;
+    Down::Declare { pairs: List::of(&pairs) }.encode(msg_id, &mut first_batch).expect("Declare");
+    msg_id += 1;
+    for idx in 1..=SEED_SLOTS {
+        Down::Publish { slot: Slot(idx), tier: Tier::Zero, record: RecordId(rec_id) }
+            .encode(msg_id, &mut first_batch)
+            .expect("Publish seed");
+        msg_id += 1;
+    }
+    Down::Publish { slot: Slot(0), tier: Tier::Zero, record: RecordId(rec_id) }
+        .encode(msg_id, &mut first_batch)
+        .expect("Publish main");
+    msg_id += 1;
+
+    let mut stream_batches = blaze_own::Vec::new_in(alloc);
+    let mut cur = blaze_own::Vec::new_in(alloc);
+    for idx in (SEED_SLOTS + 1)..=SLOTS {
+        Down::Publish { slot: Slot(idx), tier: Tier::Zero, record: RecordId(rec_id) }
+            .encode(msg_id, &mut cur)
+            .expect("Publish stream");
+        msg_id += 1;
+        if idx % 16 == 0 || idx == SLOTS {
+            stream_batches.push(core::mem::replace(&mut cur, blaze_own::Vec::new_in(alloc)));
+        }
+    }
+
+    let entry_line = format!("c-main:{}", hex_of(&sym_of(0).0));
+    for iter in 0..ITERS {
+        let (child, mut ours) = spawn_launcher(store.path(), &entry_line, Duration::from_secs(15), &[]);
+
+        let mut need_buf = [0u8; 512];
+        let _ = ours.read(&mut need_buf);
+        let _ = ours.write_all(&first_batch);
+        // Sweep different microsecond delays before streaming so batches land right on top of
+        // `exit(0)` -> `_dl_fini()` -> `release_registered_frames()` -> `btree_destroy()`.
+        let delay_us = (iter as u64 % 10) * 150;
+        if delay_us > 0 {
+            pause_micros(delay_us);
+        }
+        for batch in &stream_batches {
+            if ours.write_all(batch).is_err() {
+                break;
+            }
+            pause_micros(20);
+        }
+        let _ = ours.shutdown(Shutdown::Write);
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = ours.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+
+        let output = child.wait_with_output().expect("child exit");
+        let stderr = core::str::from_utf8(&output.stderr).unwrap_or("<non-utf8>");
+        assert!(
+            output.status.success(),
+            "iteration {iter}/{ITERS}: launcher exited {:?} under concurrent publish teardown; stderr: {stderr}",
+            output.status
+        );
+    }
+}
+
+/// Verifies that the Linux `atexit` teardown barrier preserves lazy JIT resolution inside guest
+/// `atexit` handlers (because our barrier is registered BEFORE the guest runs, so glibc's LIFO
+/// `__exit_funcs` stack executes guest `atexit` handlers first while `blaze-run-control` is still
+/// alive, and then quiesces `blaze-run-control` strictly before `_dl_fini()` destroys `libgcc_s`'s
+/// unwind btrees).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn linux_guest_atexit_resolves_lazy_jit_slot_before_quiesce() {
+    use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
+    use blaze_code::unwind::Frame;
+    use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+
+    const STP_FP_LR_PRE32: u32 = 0xA9BE_7BFD;
+    const MOV_FP_SP: u32 = 0x9100_03FD;
+    const LDP_FP_LR_POST32: u32 = 0xA8C2_7BFD;
+    const ADRP_X0: u32 = 0x9000_0000;
+    const LDR_X0_X0: u32 = 0xF940_0000;
+    const ADRP_X16: u32 = 0x9000_0010;
+    const LDR_X16: u32 = 0xF940_0210;
+    const BLR_X16: u32 = 0xD63F_0200;
+    const MOVZ_W0_0: u32 = 0x5280_0000;
+    const RET: u32 = 0xD65F_03C0;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let main_sym = CodeSymbol([0x71; 32]);
+    let cb_sym = CodeSymbol([0x72; 32]);
+
+    // `cb` (stays stubbed until `exit(0)` invokes it as a guest `atexit` handler!):
+    // writes `"atexit-ok\n"` (10 bytes) to stdout (`fd = 1`) via `write` and returns.
+    let mut cb_rec = Emitted::new_in(alloc);
+    let emit = |rec: &mut Emitted<'_>, inst: u32| {
+        rec.code.extend_from_slice(&inst.to_le_bytes());
+    };
+    let emit_u64 = |rec: &mut Emitted<'_>, reg: u32, bits: u64| {
+        let imm0 = u32::try_from(bits & 0xFFFF).expect("u16");
+        let imm1 = u32::try_from((bits >> 16) & 0xFFFF).expect("u16");
+        let imm2 = u32::try_from((bits >> 32) & 0xFFFF).expect("u16");
+        let imm3 = u32::try_from((bits >> 48) & 0xFFFF).expect("u16");
+        emit(rec, 0xD280_0000 | (imm0 << 5) | reg);
+        emit(rec, 0xF2A0_0000 | (imm1 << 5) | reg);
+        emit(rec, 0xF2C0_0000 | (imm2 << 5) | reg);
+        emit(rec, 0xF2E0_0000 | (imm3 << 5) | reg);
+    };
+    emit(&mut cb_rec, STP_FP_LR_PRE32);
+    emit(&mut cb_rec, MOV_FP_SP);
+    emit_u64(&mut cb_rec, 9, u64::from_le_bytes(*b"atexit-o"));
+    emit_u64(&mut cb_rec, 10, u64::from_le_bytes(*b"k\n\0\0\0\0\0\0"));
+    emit(&mut cb_rec, 0xA901_2BE9); // stp x9, x10, [sp, #16]
+    emit(&mut cb_rec, 0xD280_0020); // mov x0, #1 (stdout)
+    emit(&mut cb_rec, 0x9100_43E1); // add x1, sp, #16
+    emit(&mut cb_rec, 0xD280_0142); // mov x2, #10
+    let write_call_at = u32::try_from(cb_rec.code.len()).expect("site offset");
+    let t_write = cb_rec.outside("write");
+    emit(&mut cb_rec, ADRP_X16);
+    emit(&mut cb_rec, LDR_X16);
+    emit(&mut cb_rec, BLR_X16);
+    cb_rec.relocs.push(Reloc { at: write_call_at, in_relro: false, kind: RelocKind::GotPage21, target: t_write, addend: 0 });
+    cb_rec.relocs.push(Reloc { at: write_call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_write, addend: 0 });
+    emit(&mut cb_rec, LDP_FP_LR_POST32);
+    emit(&mut cb_rec, RET);
+    cb_rec.unwind_frame = Some(Frame::PLAIN);
+    let mut cb_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(cb_rec).expect("cb seals"), &mut cb_bytes);
+    let cb_id = blaze_blake3::hash(&cb_bytes);
+
+    // `main`: loads `cb`'s entry thunk address from `address_word` into `x0`, calls `atexit(x0)`,
+    // and returns 0. `cb` is NOT published before `main` returns, so its lazy stub MUST fire
+    // during `exit(0)` and be answered by `blaze-run-control` before our quiesce hook stops it.
+    let mut main_rec = Emitted::new_in(alloc);
+    emit(&mut main_rec, STP_FP_LR_PRE32);
+    emit(&mut main_rec, MOV_FP_SP);
+    let cb_addr_at = u32::try_from(main_rec.code.len()).expect("site offset");
+    let t_cb = main_rec.target(Target { space: Space::Func, symbol: cb_sym });
+    emit(&mut main_rec, ADRP_X0);
+    emit(&mut main_rec, LDR_X0_X0);
+    main_rec.relocs.push(Reloc { at: cb_addr_at, in_relro: false, kind: RelocKind::GotPage21, target: t_cb, addend: 0 });
+    main_rec.relocs.push(Reloc { at: cb_addr_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_cb, addend: 0 });
+    let atexit_at = u32::try_from(main_rec.code.len()).expect("site offset");
+    let t_atexit = main_rec.outside("atexit");
+    emit(&mut main_rec, ADRP_X16);
+    emit(&mut main_rec, LDR_X16);
+    emit(&mut main_rec, BLR_X16);
+    main_rec.relocs.push(Reloc { at: atexit_at, in_relro: false, kind: RelocKind::GotPage21, target: t_atexit, addend: 0 });
+    main_rec.relocs.push(Reloc { at: atexit_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_atexit, addend: 0 });
+    emit(&mut main_rec, MOVZ_W0_0);
+    emit(&mut main_rec, LDP_FP_LR_POST32);
+    emit(&mut main_rec, RET);
+    main_rec.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut main_rec, &BasicDeclares).expect("main declares");
+    let mut main_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(main_rec).expect("main seals"), &mut main_bytes);
+    let main_id = blaze_blake3::hash(&main_bytes);
+
+    let store = TestStore::new("atexit-lazy");
+    store.write_record(&cb_id, &cb_bytes);
+    store.write_record(&main_id, &main_bytes);
+
+    let entry_line = format!("c-main:{}", hex_of(&main_sym.0));
+    let (child, mut ours) = spawn_launcher(store.path(), &entry_line, Duration::from_secs(15), &[]);
+
+    let mut parent = Parent::new(&[(main_sym.0, main_id), (cb_sym.0, cb_id)]);
+    let mut bytes = blaze_own::Vec::new_in(alloc);
+    let mut buffer = [0u8; 4096];
+    let mut needs_answered = 0usize;
+    loop {
+        let got = ours.read(&mut buffer).expect("read from launcher");
+        if got == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..got]);
+        let mut used = 0;
+        let mut answer = blaze_own::Vec::new_in(alloc);
+        while let Some((item, took)) = split(&bytes[used..]).expect("split up frame") {
+            let (_, up) = Up::decode(item).expect("decode up frame");
+            if let Up::Need { need, .. } = up {
+                parent.answer(need, &mut answer);
+                needs_answered += 1;
+            }
+            used += took;
+        }
+        bytes.drain(..used);
+        if !answer.is_empty() {
+            ours.write_all(&answer).expect("write answer");
+        }
+    }
+
+    let output = child.wait_with_output().expect("child exit");
+    let stderr = core::str::from_utf8(&output.stderr).unwrap_or("<non-utf8>");
+    let stdout = core::str::from_utf8(&output.stdout).unwrap_or("<non-utf8>");
+    assert!(
+        output.status.success(),
+        "launcher exited {:?}; stdout={stdout:?}; stderr={stderr:?}",
+        output.status
+    );
+    bstd::test::assert_eq!(stdout, "atexit-ok\n");
+    bstd::test::assert_eq!(needs_answered, 2);
+}
+
+/// End-to-end regression test for GitHub issue #3161 (`blaze test` on any `thread_local!` exiting
+/// 125 with `thread-local root ... bit 63`):
+///
+/// Exercises the real `blaze-launcher` child process with `Down::ThreadLocals`, a `Space::Tls`
+/// template (`0x1122_3344_5566_7788`), and the exact AArch64 `tls_addr_indexed` access sequence
+/// (`and x10, x10, #0x7fff_ffff_ffff_ffff; mrs x11, tpidr_el0; add x11, x11, x10; ...`):
+/// 1. Main thread touches the thread-local (slow-path miss -> `getter` allocates table + copy from
+///    template and writes table into `*root_at`), verifies initial value, mutates it to
+///    `0xDEAD_BEEF_CAFE_BABE`, and re-reads via the inline fast path.
+/// 2. Spawns a worker pthread (`pthread_create` + `pthread_join`) that runs the exact same
+///    `tls_addr_indexed` sequence, observes the fresh template value `0x1122_3344_5566_7788`
+///    (proving true per-thread isolation via `tpidr_el0 + offset`), mutates its own copy to
+///    `0x9999`, and exits (invoking `ender` to clear its own `*root_at` and free its table).
+/// 3. Main thread re-reads its copy on the fast path and asserts it is still `0xDEAD_BEEF_CAFE_BABE`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125() {
+    use blaze_code::datum::{Datum, Place};
+    use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
+    use blaze_code::unwind::Frame;
+    use blaze_launch::wire::data::Datum as WireDatum;
+    use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
+
+    const STP_FP_LR_PRE64: u32 = 0xA9BC_7BFD;
+    const LDP_FP_LR_POST64: u32 = 0xA8C4_7BFD;
+    const MOV_FP_SP: u32 = 0x9100_03FD;
+    const STP_X19_X20_16: u32 = 0xA901_53F3;
+    const LDP_X19_X20_16: u32 = 0xA941_53F3;
+    const STP_X21_X22_32: u32 = 0xA902_5BF5;
+    const LDP_X21_X22_32: u32 = 0xA942_5BF5;
+    const STP_X23_X24_48: u32 = 0xA903_63F7;
+    const LDP_X23_X24_48: u32 = 0xA943_63F7;
+    const BLR_X16: u32 = 0xD63F_0200;
+    const RET: u32 = 0xD65F_03C0;
+    const INIT_VAL: u64 = 0x1122_3344_5566_7788;
+    const MAIN_VAL: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    const WORKER_VAL: u64 = 0x0000_0000_0000_9999;
+
+    let emit = |rec: &mut Emitted<'_>, inst: u32| {
+        rec.code.extend_from_slice(&inst.to_le_bytes());
+    };
+    let mov_rr = |rd: u32, rm: u32| -> u32 { 0xAA00_03E0 | (rm << 16) | rd };
+    let ldr_off = |rd: u32, rn: u32, off: u32| -> u32 { 0xF940_0000 | ((off / 8) << 10) | (rn << 5) | rd };
+    let str_off = |rd: u32, rn: u32, off: u32| -> u32 { 0xF900_0000 | ((off / 8) << 10) | (rn << 5) | rd };
+    let cmp_rr = |rn: u32, rm: u32| -> u32 { 0xEB00_001F | (rm << 16) | (rn << 5) };
+    let cbz = |rt: u32, words: u32| -> u32 { 0xB400_0000 | (words << 5) | rt };
+    let cbnz = |rt: u32, words: u32| -> u32 { 0xB500_0000 | (words << 5) | rt };
+    let b_eq = |words: u32| -> u32 { 0x5400_0000 | (words << 5) };
+    let b_hs = |words: u32| -> u32 { 0x5400_0002 | (words << 5) };
+    let emit_u64 = |rec: &mut Emitted<'_>, reg: u32, bits: u64| {
+        let imm0 = u32::try_from(bits & 0xFFFF).expect("u16");
+        let imm1 = u32::try_from((bits >> 16) & 0xFFFF).expect("u16");
+        let imm2 = u32::try_from((bits >> 32) & 0xFFFF).expect("u16");
+        let imm3 = u32::try_from((bits >> 48) & 0xFFFF).expect("u16");
+        emit(rec, 0xD280_0000 | (imm0 << 5) | reg);
+        emit(rec, 0xF2A0_0000 | (imm1 << 5) | reg);
+        emit(rec, 0xF2C0_0000 | (imm2 << 5) | reg);
+        emit(rec, 0xF2E0_0000 | (imm3 << 5) | reg);
+    };
+    let emit_got_load = |rec: &mut Emitted<'_>, reg: u32, target: u32| {
+        let at = u32::try_from(rec.code.len()).expect("site offset");
+        emit(rec, 0x9000_0000 | reg);
+        emit(rec, 0xF940_0000 | (reg << 5) | reg);
+        rec.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+        rec.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    };
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    let main_sym = CodeSymbol([0x81; 32]);
+    let worker_sym = CodeSymbol([0x82; 32]);
+    let access_sym = CodeSymbol([0x83; 32]);
+    let getter_sym = CodeSymbol([0x84; 32]);
+    let ender_sym = CodeSymbol([0x85; 32]);
+    let desc_sym = CodeSymbol([0x86; 32]);
+    let tls_sym = CodeSymbol([0x87; 32]);
+
+    // 1. TLS template datum (`Space::Tls`): 8 bytes holding `INIT_VAL`.
+    let mut tls_datum = Datum::new_in(Place::ReadOnly, 3, alloc);
+    tls_datum.bytes.extend_from_slice(&INIT_VAL.to_le_bytes());
+    let mut tls_datum_bytes = blaze_own::Vec::new_in(alloc);
+    tls_datum.seal().expect("tls datum seals").encode(&mut tls_datum_bytes);
+    let tls_datum_id = blaze_blake3::hash(&tls_datum_bytes);
+
+    // 2. `tls_ender(x0 = table)`: clears `*table.root_at`, frees `table.slots[0]` and `table`.
+    let mut ender_rec = Emitted::new_in(alloc);
+    let t_free = ender_rec.outside("free");
+    emit(&mut ender_rec, STP_FP_LR_PRE64);
+    emit(&mut ender_rec, MOV_FP_SP);
+    emit(&mut ender_rec, STP_X19_X20_16);
+    emit(&mut ender_rec, mov_rr(19, 0)); // x19 = table
+    emit(&mut ender_rec, ldr_off(20, 19, 24)); // x20 = table.root_at
+    emit(&mut ender_rec, str_off(31, 20, 0)); // *root_at = null
+    emit(&mut ender_rec, ldr_off(0, 19, 32)); // x0 = table.slots[0]
+    emit_got_load(&mut ender_rec, 16, t_free);
+    emit(&mut ender_rec, BLR_X16);
+    emit(&mut ender_rec, mov_rr(0, 19)); // x0 = table
+    emit_got_load(&mut ender_rec, 16, t_free);
+    emit(&mut ender_rec, BLR_X16);
+    emit(&mut ender_rec, LDP_X19_X20_16);
+    emit(&mut ender_rec, LDP_FP_LR_POST64);
+    emit(&mut ender_rec, RET);
+    ender_rec.unwind_frame = Some(Frame::PLAIN);
+    let mut ender_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(ender_rec).expect("ender seals"), &mut ender_bytes);
+    let ender_id = blaze_blake3::hash(&ender_bytes);
+
+    // 3. `tls_getter(x0 = desc, x1 = index, x2 = root_at) -> x0 = copy`:
+    //    verifies `desc.root & ROOT_OWN != 0`, allocates table (40B) + copy (8B), copies template
+    //    word from `desc.vars[0].init`, publishes `*root_at = table`, arms pthread key, returns copy.
+    let mut getter_rec = Emitted::new_in(alloc);
+    let t_calloc = getter_rec.outside("calloc");
+    let t_setspec = getter_rec.outside("pthread_setspecific");
+    emit(&mut getter_rec, STP_FP_LR_PRE64);
+    emit(&mut getter_rec, MOV_FP_SP);
+    emit(&mut getter_rec, STP_X19_X20_16);
+    emit(&mut getter_rec, STP_X21_X22_32);
+    emit(&mut getter_rec, STP_X23_X24_48);
+    emit(&mut getter_rec, mov_rr(19, 0)); // x19 = desc
+    emit(&mut getter_rec, mov_rr(20, 1)); // x20 = index (0)
+    emit(&mut getter_rec, mov_rr(21, 2)); // x21 = root_at
+    // Verify `desc.root` has `ROOT_OWN` (bit 63) set: `tbz x9, #63, fail`.
+    emit(&mut getter_rec, ldr_off(9, 19, 8));
+    emit(&mut getter_rec, 0xB6F8_0000 | (2u32 << 5) | 9); // tbz x9, #63, +2 (fail)
+    emit(&mut getter_rec, 0x1400_0007); // b +7 (skip 6-inst fail epilogue)
+    emit(&mut getter_rec, 0xD280_0000); // mov x0, #0
+    emit(&mut getter_rec, LDP_X23_X24_48);
+    emit(&mut getter_rec, LDP_X21_X22_32);
+    emit(&mut getter_rec, LDP_X19_X20_16);
+    emit(&mut getter_rec, LDP_FP_LR_POST64);
+    emit(&mut getter_rec, RET);
+    // table = calloc(1, 40)
+    emit(&mut getter_rec, 0xD280_0020); // mov x0, #1
+    emit(&mut getter_rec, 0xD280_0501); // mov x1, #40
+    emit_got_load(&mut getter_rec, 16, t_calloc);
+    emit(&mut getter_rec, BLR_X16);
+    emit(&mut getter_rec, mov_rr(22, 0)); // x22 = table
+    emit(&mut getter_rec, 0xD280_0029); // mov x9, #1
+    emit(&mut getter_rec, str_off(9, 22, 0)); // table.len = 1
+    emit(&mut getter_rec, str_off(19, 22, 16)); // table.desc = desc
+    emit(&mut getter_rec, str_off(21, 22, 24)); // table.root_at = root_at
+    // copy = calloc(1, 8)
+    emit(&mut getter_rec, 0xD280_0020); // mov x0, #1
+    emit(&mut getter_rec, 0xD280_0101); // mov x1, #8
+    emit_got_load(&mut getter_rec, 16, t_calloc);
+    emit(&mut getter_rec, BLR_X16);
+    emit(&mut getter_rec, mov_rr(23, 0)); // x23 = copy
+    // *copy = *(desc.vars[0].init)
+    emit(&mut getter_rec, ldr_off(9, 19, 32)); // x9 = desc.vars
+    emit(&mut getter_rec, ldr_off(10, 9, 16)); // x10 = row[0].init
+    emit(&mut getter_rec, ldr_off(11, 10, 0)); // x11 = *init
+    emit(&mut getter_rec, str_off(11, 23, 0)); // *copy = x11
+    emit(&mut getter_rec, str_off(23, 22, 32)); // table.slots[0] = copy
+    emit(&mut getter_rec, str_off(22, 21, 0)); // *root_at = table
+    // pthread_setspecific(desc.key, table)
+    emit(&mut getter_rec, ldr_off(0, 19, 0)); // x0 = desc.key
+    emit(&mut getter_rec, mov_rr(1, 22)); // x1 = table
+    emit_got_load(&mut getter_rec, 16, t_setspec);
+    emit(&mut getter_rec, BLR_X16);
+    emit(&mut getter_rec, mov_rr(0, 23)); // return copy
+    emit(&mut getter_rec, LDP_X23_X24_48);
+    emit(&mut getter_rec, LDP_X21_X22_32);
+    emit(&mut getter_rec, LDP_X19_X20_16);
+    emit(&mut getter_rec, LDP_FP_LR_POST64);
+    emit(&mut getter_rec, RET);
+    getter_rec.unwind_frame = Some(Frame::PLAIN);
+    let mut getter_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(getter_rec).expect("getter seals"), &mut getter_bytes);
+    let getter_id = blaze_blake3::hash(&getter_bytes);
+
+    // 4. `tls_access() -> *mut u64`: the EXACT `blaze-emit` `tls_addr_indexed` sequence on Linux AArch64.
+    let mut access_rec = Emitted::new_in(alloc);
+    let t_desc = access_rec.target(Target { space: Space::Static, symbol: desc_sym });
+    let t_tls = access_rec.target(Target { space: Space::Tls, symbol: tls_sym });
+    let t_getter = access_rec.target(Target { space: Space::Func, symbol: getter_sym });
+    emit(&mut access_rec, STP_FP_LR_PRE64);
+    emit(&mut access_rec, MOV_FP_SP);
+    emit_got_load(&mut access_rec, 9, t_desc); // x9 = desc
+    emit(&mut access_rec, ldr_off(10, 9, 8)); // x10 = desc.root
+    emit(&mut access_rec, 0x9240_F94A); // and x10, x10, #0x7fffffffffffffff
+    emit(&mut access_rec, 0xD53B_D04B); // mrs x11, tpidr_el0
+    emit(&mut access_rec, 0x8B0A_016B); // add x11, x11, x10
+    emit(&mut access_rec, ldr_off(12, 11, 0)); // x12 = *root_at (table)
+    emit_got_load(&mut access_rec, 13, t_tls); // x13 = index (0)
+    emit(&mut access_rec, cbz(12, 7)); // cbz x12, slow (+7)
+    emit(&mut access_rec, ldr_off(14, 12, 0)); // x14 = table.len
+    emit(&mut access_rec, cmp_rr(13, 14)); // cmp x13, x14
+    emit(&mut access_rec, b_hs(4)); // b.hs slow (+4)
+    emit(&mut access_rec, 0x9100_818E); // add x14, x12, #32
+    emit(&mut access_rec, 0xF86D_79C0); // ldr x0, [x14, x13, lsl #3]
+    emit(&mut access_rec, cbnz(0, 7)); // cbnz x0, done (+7)
+    // slow:
+    emit(&mut access_rec, mov_rr(0, 9));
+    emit(&mut access_rec, mov_rr(1, 13));
+    emit(&mut access_rec, mov_rr(2, 11));
+    emit_got_load(&mut access_rec, 16, t_getter);
+    emit(&mut access_rec, BLR_X16);
+    // done:
+    emit(&mut access_rec, LDP_FP_LR_POST64);
+    emit(&mut access_rec, RET);
+    access_rec.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut access_rec, &BasicDeclares).expect("access declares");
+    let mut access_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(access_rec).expect("access seals"), &mut access_bytes);
+    let access_id = blaze_blake3::hash(&access_bytes);
+
+    // 5. `worker(_arg) -> *mut c_void`: verifies fresh `INIT_VAL`, mutates to `WORKER_VAL`,
+    //    verifies fast-path returns same pointer & `WORKER_VAL`, returns 0 on success.
+    let mut worker_rec = Emitted::new_in(alloc);
+    let t_access_w = worker_rec.target(Target { space: Space::Func, symbol: access_sym });
+    emit(&mut worker_rec, STP_FP_LR_PRE64);
+    emit(&mut worker_rec, MOV_FP_SP);
+    emit(&mut worker_rec, STP_X19_X20_16);
+    emit_got_load(&mut worker_rec, 16, t_access_w);
+    emit(&mut worker_rec, BLR_X16);
+    emit(&mut worker_rec, mov_rr(19, 0));
+    emit(&mut worker_rec, ldr_off(9, 19, 0));
+    emit_u64(&mut worker_rec, 10, INIT_VAL);
+    emit(&mut worker_rec, cmp_rr(9, 10));
+    emit(&mut worker_rec, b_eq(5));
+    emit(&mut worker_rec, 0xD280_0020); // mov x0, #1
+    emit(&mut worker_rec, LDP_X19_X20_16);
+    emit(&mut worker_rec, LDP_FP_LR_POST64);
+    emit(&mut worker_rec, RET);
+    emit_u64(&mut worker_rec, 10, WORKER_VAL);
+    emit(&mut worker_rec, str_off(10, 19, 0));
+    emit_got_load(&mut worker_rec, 16, t_access_w);
+    emit(&mut worker_rec, BLR_X16);
+    emit(&mut worker_rec, cmp_rr(0, 19));
+    emit(&mut worker_rec, b_eq(5));
+    emit(&mut worker_rec, 0xD280_0040); // mov x0, #2
+    emit(&mut worker_rec, LDP_X19_X20_16);
+    emit(&mut worker_rec, LDP_FP_LR_POST64);
+    emit(&mut worker_rec, RET);
+    emit(&mut worker_rec, ldr_off(9, 0, 0));
+    emit_u64(&mut worker_rec, 10, WORKER_VAL);
+    emit(&mut worker_rec, cmp_rr(9, 10));
+    emit(&mut worker_rec, b_eq(5));
+    emit(&mut worker_rec, 0xD280_0060); // mov x0, #3
+    emit(&mut worker_rec, LDP_X19_X20_16);
+    emit(&mut worker_rec, LDP_FP_LR_POST64);
+    emit(&mut worker_rec, RET);
+    emit(&mut worker_rec, 0xD280_0000); // mov x0, #0
+    emit(&mut worker_rec, LDP_X19_X20_16);
+    emit(&mut worker_rec, LDP_FP_LR_POST64);
+    emit(&mut worker_rec, RET);
+    worker_rec.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut worker_rec, &BasicDeclares).expect("worker declares");
+    let mut worker_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(worker_rec).expect("worker seals"), &mut worker_bytes);
+    let worker_id = blaze_blake3::hash(&worker_bytes);
+
+    // 6. `main() -> i32`:
+    //    - touches TLS (sees `INIT_VAL`, writes `MAIN_VAL`, verifies fast-path)
+    //    - spawns `worker` via `pthread_create` and joins via `pthread_join`
+    //    - verifies main's TLS slot still holds `MAIN_VAL` after worker ran & tore down its table
+    let mut main_rec = Emitted::new_in(alloc);
+    let t_access_m = main_rec.target(Target { space: Space::Func, symbol: access_sym });
+    let t_worker_m = main_rec.target(Target { space: Space::Func, symbol: worker_sym });
+    let t_pcreate = main_rec.outside("pthread_create");
+    let t_pjoin = main_rec.outside("pthread_join");
+    emit(&mut main_rec, STP_FP_LR_PRE64);
+    emit(&mut main_rec, MOV_FP_SP);
+    emit(&mut main_rec, STP_X19_X20_16);
+    // First touch on main thread: expect `INIT_VAL`.
+    emit_got_load(&mut main_rec, 16, t_access_m);
+    emit(&mut main_rec, BLR_X16);
+    emit(&mut main_rec, mov_rr(19, 0));
+    emit(&mut main_rec, ldr_off(9, 19, 0));
+    emit_u64(&mut main_rec, 10, INIT_VAL);
+    emit(&mut main_rec, cmp_rr(9, 10));
+    emit(&mut main_rec, b_eq(5));
+    emit(&mut main_rec, 0x5280_0140); // mov w0, #10
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
+    // Write `MAIN_VAL` and verify fast-path returns same ptr + `MAIN_VAL`.
+    emit_u64(&mut main_rec, 10, MAIN_VAL);
+    emit(&mut main_rec, str_off(10, 19, 0));
+    emit_got_load(&mut main_rec, 16, t_access_m);
+    emit(&mut main_rec, BLR_X16);
+    emit(&mut main_rec, cmp_rr(0, 19));
+    emit(&mut main_rec, b_eq(5));
+    emit(&mut main_rec, 0x5280_0160); // mov w0, #11
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
+    // pthread_create(&[sp + 32], NULL, worker, NULL)
+    emit(&mut main_rec, 0x9100_83E0); // add x0, sp, #32
+    emit(&mut main_rec, 0xD280_0001); // mov x1, #0
+    emit_got_load(&mut main_rec, 2, t_worker_m); // x2 = worker entry thunk
+    emit(&mut main_rec, 0xD280_0003); // mov x3, #0
+    emit_got_load(&mut main_rec, 16, t_pcreate);
+    emit(&mut main_rec, BLR_X16);
+    emit(&mut main_rec, cbz(0, 5));
+    emit(&mut main_rec, 0x5280_0180); // mov w0, #12
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
+    // pthread_join([sp + 32], &[sp + 40])
+    emit(&mut main_rec, ldr_off(0, 31, 32)); // x0 = tid
+    emit(&mut main_rec, 0x9100_A3E1); // add x1, sp, #40
+    emit_got_load(&mut main_rec, 16, t_pjoin);
+    emit(&mut main_rec, BLR_X16);
+    emit(&mut main_rec, cbz(0, 5));
+    emit(&mut main_rec, 0x5280_01A0); // mov w0, #13
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
+    // Check worker return value == 0.
+    emit(&mut main_rec, ldr_off(9, 31, 40));
+    emit(&mut main_rec, cbz(9, 5));
+    emit(&mut main_rec, 0x5280_01C0); // mov w0, #14
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
+    // Re-read main's TLS slot on fast path: must still equal `MAIN_VAL`.
+    emit_got_load(&mut main_rec, 16, t_access_m);
+    emit(&mut main_rec, BLR_X16);
+    emit(&mut main_rec, ldr_off(9, 0, 0));
+    emit_u64(&mut main_rec, 10, MAIN_VAL);
+    emit(&mut main_rec, cmp_rr(9, 10));
+    emit(&mut main_rec, b_eq(5));
+    emit(&mut main_rec, 0x5280_01E0); // mov w0, #15
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
+    // All checks passed: exit 0!
+    emit(&mut main_rec, 0x5280_0000); // mov w0, #0
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
+    main_rec.unwind_frame = Some(Frame::PLAIN);
+    declare(&mut main_rec, &BasicDeclares).expect("main declares");
+    let mut main_bytes = blaze_own::Vec::new_in(alloc);
+    encode(&seal(main_rec).expect("main seals"), &mut main_bytes);
+    let main_id = blaze_blake3::hash(&main_bytes);
+
+    let store = TestStore::new("tls-3161");
+    store.write_record(&tls_datum_id, &tls_datum_bytes);
+    store.write_record(&ender_id, &ender_bytes);
+    store.write_record(&getter_id, &getter_bytes);
+    store.write_record(&access_id, &access_bytes);
+    store.write_record(&worker_id, &worker_bytes);
+    store.write_record(&main_id, &main_bytes);
+
+    let entry_line = format!("c-main:{}", hex_of(&main_sym.0));
+    let (child, mut ours) = spawn_launcher(store.path(), &entry_line, Duration::from_secs(15), &[]);
+
+    let mut ahead = blaze_own::Vec::new_in(alloc);
+    let pairs = [
+        Declared { symbol: Symbol(main_sym.0), slot: Slot(0) },
+        Declared { symbol: Symbol(worker_sym.0), slot: Slot(1) },
+        Declared { symbol: Symbol(access_sym.0), slot: Slot(2) },
+        Declared { symbol: Symbol(getter_sym.0), slot: Slot(3) },
+        Declared { symbol: Symbol(ender_sym.0), slot: Slot(4) },
+    ];
+    let data_list = [WireDatum { symbol: Symbol(tls_sym.0), record: RecordId(tls_datum_id) }];
+    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut ahead).expect("Declare");
+    Down::Data { data: List::of(&data_list) }.encode(2, &mut ahead).expect("Data");
+    Down::ThreadLocals { descriptor: Symbol(desc_sym.0), ender: Symbol(ender_sym.0) }
+        .encode(3, &mut ahead)
+        .expect("ThreadLocals");
+    Down::Publish { slot: Slot(4), tier: Tier::Zero, record: RecordId(ender_id) }.encode(4, &mut ahead).expect("Publish ender");
+    Down::Publish { slot: Slot(3), tier: Tier::Zero, record: RecordId(getter_id) }.encode(5, &mut ahead).expect("Publish getter");
+    Down::Publish { slot: Slot(2), tier: Tier::Zero, record: RecordId(access_id) }.encode(6, &mut ahead).expect("Publish access");
+    Down::Publish { slot: Slot(1), tier: Tier::Zero, record: RecordId(worker_id) }.encode(7, &mut ahead).expect("Publish worker");
+    Down::Publish { slot: Slot(0), tier: Tier::Zero, record: RecordId(main_id) }.encode(8, &mut ahead).expect("Publish main");
+    ours.write_all(&ahead).expect("write ahead frames");
+
+    let mut buf = [0u8; 4096];
+    loop {
+        match ours.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+
+    let output = child.wait_with_output().expect("child exit");
+    let stderr = core::str::from_utf8(&output.stderr).unwrap_or("<non-utf8>");
+    assert!(
+        output.status.success(),
+        "launcher TLS #3161 e2e test exited {:?} (expected 0, never 125); stderr: {stderr}",
         output.status
     );
 }

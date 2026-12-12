@@ -99,6 +99,9 @@ pub const SIGALRM: c_int = 14;
 /// `SIGTERM`: a request to end. 15 on both.
 /// replaces libc::SIGTERM
 pub const SIGTERM: c_int = 15;
+/// `SIGXCPU`: CPU time limit exceeded. 24 on both.
+/// replaces libc::SIGXCPU
+pub const SIGXCPU: c_int = 24;
 /// `SIGPROF`: a profiling timer expired. 27 on both.
 /// replaces libc::SIGPROF
 pub const SIGPROF: c_int = 27;
@@ -1061,40 +1064,56 @@ unsafe extern "C" {
     /// -1 with `errno`. Async-signal-safe. macOS only: Linux's is [`get_action`] and
     /// [`set_action`] by `rt_sigaction`.
     /// replaces libc::sigaction
+    #[blaze::noalloc(trusted = "POSIX sigaction C syscall")]
+    #[blaze::nopanic(trusted = "POSIX sigaction C syscall")]
     pub fn sigaction(sig: c_int, act: *const sigaction, oact: *mut sigaction) -> c_int;
 
     /// signal.h: `int sigaltstack(const stack_t *ss, stack_t *oss)`. The calling thread's
     /// alternate stack read into `oss` and set to `ss` (each unless null). Async-signal-safe.
     /// replaces libc::sigaltstack
+    #[blaze::noalloc(trusted = "POSIX sigaltstack C syscall")]
+    #[blaze::nopanic(trusted = "POSIX sigaltstack C syscall")]
     pub fn sigaltstack(ss: *const stack_t, oss: *mut stack_t) -> c_int;
 
     /// signal.h: `int sigemptyset(sigset_t *set)`. Async-signal-safe.
     /// replaces libc::sigemptyset
+    #[blaze::noalloc(trusted = "POSIX sigemptyset C call")]
+    #[blaze::nopanic(trusted = "POSIX sigemptyset C call")]
     pub fn sigemptyset(set: *mut sigset_t) -> c_int;
 
     /// signal.h: `int sigfillset(sigset_t *set)`: every signal. Async-signal-safe.
     /// replaces libc::sigfillset
+    #[blaze::noalloc(trusted = "POSIX sigfillset C call")]
+    #[blaze::nopanic(trusted = "POSIX sigfillset C call")]
     pub fn sigfillset(set: *mut sigset_t) -> c_int;
 
     /// signal.h: `int sigaddset(sigset_t *set, int signo)`: -1 with `EINVAL` for a number
     /// that is no signal. Async-signal-safe.
     /// replaces libc::sigaddset
+    #[blaze::noalloc(trusted = "POSIX sigaddset C call")]
+    #[blaze::nopanic(trusted = "POSIX sigaddset C call")]
     pub fn sigaddset(set: *mut sigset_t, signo: c_int) -> c_int;
 
     /// signal.h: `int sigprocmask(int how, const sigset_t *set, sigset_t *oset)`: the calling
     /// thread's mask (libSystem acts on the thread, as `pthread_sigmask`). Async-signal-safe.
     /// replaces libc::sigprocmask
+    #[blaze::noalloc(trusted = "POSIX sigprocmask C syscall")]
+    #[blaze::nopanic(trusted = "POSIX sigprocmask C syscall")]
     pub fn sigprocmask(how: c_int, set: *const sigset_t, oset: *mut sigset_t) -> c_int;
 
     /// signal.h: `int raise(int sig)`: `sig` sent to the calling thread, its handler run before
     /// the return. Async-signal-safe.
     /// replaces libc::raise
+    #[blaze::noalloc(trusted = "POSIX raise C syscall")]
+    #[blaze::nopanic(trusted = "POSIX raise C syscall")]
     pub fn raise(sig: c_int) -> c_int;
 
     /// signal.h: `void (*signal(int sig, void (*func)(int)))(int)`, with both handlers as
     /// words: BSD semantics (`SA_RESTART`, the handler kept). [`SIG_ERR`] with `errno` on
     /// failure. macOS only; [`set_handler`] is the typed form on both systems.
     /// replaces libc::signal
+    #[blaze::noalloc(trusted = "POSIX signal C syscall")]
+    #[blaze::nopanic(trusted = "POSIX signal C syscall")]
     pub fn signal(sig: c_int, func: sighandler_t) -> sighandler_t;
 }
 
@@ -1103,9 +1122,13 @@ unsafe extern "C" {
 mod ffi {
     unsafe extern "C" {
         /// unistd.h: the process ends at once, no `atexit` handler run. Async-signal-safe.
+        #[blaze::noalloc(trusted = "POSIX _exit C syscall")]
+        #[blaze::nopanic(trusted = "POSIX _exit C syscall")]
         pub(super) fn _exit(status: core::ffi::c_int) -> !;
         /// stdlib.h: `void abort(void)`: `SIGABRT` unblocked and raised, then, if the process
         /// lives, its action reset to the default and raised again. Async-signal-safe.
+        #[blaze::noalloc(trusted = "POSIX abort C call")]
+        #[blaze::nopanic(trusted = "POSIX abort C call")]
         pub(super) fn abort() -> !;
     }
 }
@@ -1124,7 +1147,7 @@ mod ffi {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn errno() -> Errno {
-    let cell = errno_cell();
+    let cell = errno_ptr();
     // SAFETY: `cell` is the calling thread's `errno`, live and aligned for the thread's life;
     // only this thread writes it.
     let code = unsafe { cell.read() };
@@ -1142,18 +1165,55 @@ pub fn errno() -> Errno {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_errno(error: Errno) {
-    let cell = errno_cell();
+    let cell = errno_ptr();
     // SAFETY: as `errno`: the calling thread's own live, aligned word.
     unsafe { cell.write(c_int::from(error.raw())) };
 }
 
-/// The calling thread's `errno` cell (macOS).
+/// The calling thread's `errno` cell pointer (macOS `__error()`). Async-signal-safe.
+/// replaces libc::__error
 #[cfg(target_os = "macos")]
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn errno_cell() -> *mut c_int {
+#[blaze::nonblocking]
+pub fn errno_ptr() -> *mut c_int {
     // SAFETY: `__error` takes nothing and returns the calling thread's cell.
     unsafe { crate::macos::ffi::__error() }
+}
+
+/// `__error` (sys/errno.h, macOS): pointer to the calling thread's `errno` cell.
+///
+/// # Safety
+///
+/// Always safe to call; marked `unsafe` to match the `libc::__error` ABI for drop-in callers
+/// (prefer [`errno_ptr`]).
+/// replaces libc::__error
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+#[blaze::nonblocking]
+pub unsafe fn __error() -> *mut c_int {
+    errno_ptr()
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `__errno_location` (errno.h, glibc): pointer to the calling thread's C-library `errno`
+    /// cell. Declaration only (never called from blaze-sys itself, so `libblaze_sys.rlib`
+    /// references no C-library symbol on Linux).
+    /// replaces libc::__errno_location
+    #[blaze::noalloc(trusted = "POSIX __errno_location thread-local errno pointer")]
+    #[blaze::nopanic(trusted = "POSIX __errno_location thread-local errno pointer")]
+    #[blaze::nonblocking(trusted = "POSIX __errno_location never blocks")]
+    pub fn __errno_location() -> *mut c_int;
+
+    /// `exit` (stdlib.h, glibc): ends the process with `status` after running `atexit` handlers
+    /// and flushing C stdio streams. Declaration only (never called from blaze-sys itself, so
+    /// `libblaze_sys.rlib` references no C-library symbol on Linux).
+    /// replaces libc::exit
+    #[blaze::noalloc(trusted = "POSIX exit C call")]
+    #[blaze::nopanic(trusted = "POSIX exit C call")]
+    pub fn exit(status: c_int) -> !;
 }
 
 /// The current action of `signal` (Linux: by `rt_sigaction`, `crate::linux::signal::get_action`).
@@ -1339,6 +1399,15 @@ pub unsafe fn set_handler(signal: c_int, handler: sighandler_t) -> Result<sighan
     action.sa_flags = SA_RESTART;
     // SAFETY: the handler's contract is the caller's, passed on unchanged.
     unsafe { set_action(signal, &action) }.map(|before| before.sa_sigaction)
+}
+
+/// Restores `signal`'s action to the default (`SIG_DFL`), returning the previous action.
+/// [`Errno::Inval`] as [`set_action`]. Async-signal-safe.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn reset_default(signal: c_int) -> Result<sigaction, Errno> {
+    // SAFETY: `sigaction::DEFAULT` installs `SIG_DFL`, which invokes no user handler pointer.
+    unsafe { set_action(signal, &sigaction::DEFAULT) }
 }
 
 /// The calling thread's alternate signal stack ([`stack_t::DISABLED`]'s flag when it has
@@ -1675,6 +1744,7 @@ mod tests {
             ("SIGCHLD", SIGCHLD, libc::SIGCHLD),
             ("SIGCONT", SIGCONT, libc::SIGCONT),
             ("SIGSTOP", SIGSTOP, libc::SIGSTOP),
+            ("SIGXCPU", SIGXCPU, libc::SIGXCPU),
             ("SIGPROF", SIGPROF, libc::SIGPROF),
             ("SIGWINCH", SIGWINCH, libc::SIGWINCH),
             ("SIGSYS", SIGSYS, libc::SIGSYS),
@@ -1711,7 +1781,7 @@ mod tests {
     }
 
     /// Each declaration has the C prototype `libc` gives it, where both take only scalars
-    /// (macOS: Linux declares none).
+    /// (macOS).
     #[cfg(target_os = "macos")]
     #[test]
     fn every_scalar_signature_is_libcs() {
@@ -1723,13 +1793,24 @@ mod tests {
         let _: unsafe extern "C" fn(c_int) -> ! = libc::_exit;
     }
 
-    /// `errno` and `set_errno` are the C library's cell, read and written both ways (macOS:
-    /// Linux has no `errno` here).
+    /// Each Linux declaration-only extern has the C prototype `libc` gives it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_linux_declaration_signature_is_libcs() {
+        let _: [unsafe extern "C" fn() -> *mut c_int; 2] = [__errno_location, libc::__errno_location];
+        let _: [unsafe extern "C" fn(c_int) -> !; 2] = [exit, libc::exit];
+    }
+
+    /// `errno`, `set_errno`, `errno_ptr`, and `__error` are the C library's cell, read and
+    /// written both ways (macOS: Linux has no `errno` wrapper here).
     #[cfg(target_os = "macos")]
     #[test]
     fn errno_is_the_c_librarys() {
         // SAFETY: the calling thread's cell.
         let theirs = unsafe { libc::__error() };
+        assert_eq!(errno_ptr(), theirs);
+        // SAFETY: `__error` returns the calling thread's cell.
+        assert_eq!(unsafe { __error() }, theirs);
         set_errno(Errno::Inval);
         // SAFETY: the calling thread's live cell.
         assert_eq!(unsafe { *theirs }, libc::EINVAL);

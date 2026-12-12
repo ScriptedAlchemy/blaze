@@ -4,7 +4,7 @@
 //! - the unit graph as blaze-unit-graph's `units` example builds it: the lock, the members'
 //!   manifests through `Layout`, every other package's manifest from the store folder's records
 //!   (`StoreSources`), the platform `aarch64-apple-darwin` for target and host;
-//! - the installed toolchain (`$HOME/.blaze/v2/toolchain`, the pinned id) and its packs;
+//! - the installed toolchain (`$HOME/.blaze/toolchain`, the pinned id) and its packs;
 //! - `SourceTexts`: a member's files from disk, a registry or git package's from its record
 //!   (`StoreSources::files`), a toolchain crate's from its pack;
 //! - one `resolve_crates` on one thread (`Serial`).
@@ -13,6 +13,10 @@
 //! counted from each finished module's scope errors (`ScopeError::Import` and `::Macro`, the
 //! solver's own verdict), its ten largest causes with one example each, the crates the
 //! unresolved paths point into, and the peak footprint. A measurement (rule 82), not a test.
+
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
 
 use std::collections::BTreeMap;
 use std::{path::{Path, PathBuf}, process::ExitCode};
@@ -209,7 +213,7 @@ impl Records<'static> for Folder {
     }
 }
 
-/// The installed toolchain's files: `<home>/.blaze/v2/toolchain/<64 hex digits>`.
+/// The installed toolchain's files: `<home>/.blaze/toolchain/<64 hex digits>`.
 struct DirShelf {
     place: String,
 }
@@ -365,7 +369,7 @@ fn main() -> ExitCode {
     // Phase 2: the toolchain and the crate list.
     let t_tc = Instant::now();
     let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set"));
-    let mut shelf = DirShelf { place: format!("{home}/.blaze/v2/toolchain") };
+    let mut shelf = DirShelf { place: format!("{home}/{}", blaze_paths::home::TOOLCHAIN) };
     let id = blaze_toolchain::PINNED;
     let manifest: &'static [u8] = Box::leak(
         blaze_toolchain::shelf::open_manifest(&mut shelf, id).unwrap_or_else(|e| panic!("the toolchain at {}: {e}", shelf.place)).into_boxed_slice(),
@@ -436,12 +440,11 @@ fn main() -> ExitCode {
     println!("time          graph {graph_ms:.0} ms, toolchain {tc_ms:.0} ms, resolve {res_ms:.0} ms (1 thread)");
 
     // What it came to, from each finished module's scope errors.
-    let (mut modules, mut items, mut imports_bad, mut macros_bad, mut failed, mut notes, mut externs_bad) = (0, 0, 0, 0, 0, 0, 0);
+    let (mut modules, mut items, mut imports_bad, mut macros_bad, mut notes, mut externs_bad) = (0, 0, 0, 0, 0, 0);
     let mut ws_imports_bad = 0;
     let mut ws_macros_bad = 0;
     let mut causes: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut into: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    let mut fails: BTreeMap<String, (usize, String)> = BTreeMap::new();
     // A proc macro's host dependencies (syn, quote, proc_macro2, proc_macro) are not in the graph
     // by design: what its paths name there is counted apart, out of the tables below.
     let (mut pm_imports, mut pm_macros) = (0, 0);
@@ -453,7 +456,6 @@ fn main() -> ExitCode {
         let (causes, into) = if pm { (&mut pm_causes, &mut pm_into) } else { (&mut causes, &mut into) };
         modules += names.modules(k).count();
         items += names.items(k).count();
-        failed += c.failed.len();
         notes += c.notes.len();
         let deps = &crates.crates[k].deps;
         // The crate a path written in `c` points into, by its first segment.
@@ -519,12 +521,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        for (module, error) in c.failed.iter() {
-            let path = c.path_of(*module).unwrap_or_default().to_string();
-            let why = error.to_string();
-            let kind = why.split(':').next().unwrap_or("").to_string();
-            add(&mut fails, format!("resolver refused: {kind}"), || format!("{}: {path}: {why}", c.name));
-        }
     }
     println!("modules       {modules}");
     println!("items         {items}");
@@ -535,13 +531,10 @@ fn main() -> ExitCode {
         imports_bad - pm_imports,
         macros_bad - pm_macros
     );
-    println!("failed        {failed} modules the resolver refused; {notes} notes");
+    println!("notes         {notes}");
     print_top("\nthe ten most common causes, outside proc-macro crates", &causes, 10);
     print_top("\nwhere the unresolved paths point (by first segment), outside proc-macro crates", &into, 20);
     print_top("\nin proc-macro crates, the five most common causes", &pm_causes, 5);
-    if !fails.is_empty() {
-        print_top("\nmodules refused", &fails, 5);
-    }
     println!("\nmemory        lifetime peak phys_footprint {:.1} MiB", max_footprint() as f64 / (1 << 20) as f64);
     ExitCode::SUCCESS
 }

@@ -205,6 +205,13 @@ pub enum DiagCode {
     /// E0391: recursive cycle while inferring a return-type `_` placeholder (e.g. `Result<T, _>`
     /// or `-> _`); add an explicit return/error type to break the cycle.
     InferredErrorSetCycle,
+    /// E0053: a trait-impl method or associated constant has an incompatible signature for the
+    /// trait (wrong parameter/return type, parameter/generic count, const-vs-type generic kind,
+    /// safety, ABI, or variadic flag).
+    MethodSignatureMismatch,
+    /// E0276: a trait-impl method has stricter where-clauses (including `impl Trait` argument
+    /// bounds) than the trait method + impl header guarantee.
+    StricterImplRequirement,
     /// `become` of what is no call (RFC 3407, rustc's check_tail_calls.rs: "`become` requires a
     /// function call"; an operator is no call): at the operand. rustc gives the `become`
     /// findings no code (rules/tail_call.rs).
@@ -223,6 +230,75 @@ pub enum DiagCode {
     /// `become` whose callee's ABI is not the caller's: at the `become`, the two signatures
     /// as `BecomeSignature`.
     BecomeAbi,
+    /// Convergent GPU call (`EffectSet::CONVERGENT`) executed inside non-uniform control flow
+    /// (`rules/uniformity.rs`); `because` is [`Because::DivergentBranch`] pointing at the
+    /// divergent branch condition range.
+    DivergentConvergentCall,
+    /// Narrowing a GPU uniformity wrapper (`Varying<T> -> Uniform<T>`, etc.;
+    /// `rules/uniformity.rs`); `expected` and `found` name the target and source wrapper types.
+    UniformityNarrowing,
+    /// Conflicting simultaneous split-column borrows on `Soa<T>`/`UnmanagedSoa<T>` (e.g.
+    /// mutating two bit-packed `bool` fields packed into the same physical word column, or
+    /// borrowing the same column mutably twice; `rules/soa_bounds.rs`).
+    SoaSplitBorrowConflict,
+    /// Definite-initialization violation on an `&out T` or `&out [T]` parameter
+    /// (`rules/out_init.rs`): uninit read, uninit exit/branch, or uninit escape.
+    OutRefInit,
+    /// Callee requires a `using` capability that is missing (or lacks `&mut`) in the active
+    /// lexical scope (or forbidden by `using {}`); `expected` names the required capability type.
+    MissingCapability,
+    /// Multiple active lexical bindings in the innermost matching scope frame satisfy the
+    /// required `using` capability ambiguously; `expected` names the ambiguous capability type.
+    AmbiguousCapability,
+    /// A value tagged with a local lexical `region` escapes its defining scope (return, block
+    /// tail, outer store, or escaping closure).
+    RegionEscape,
+    /// A `T in r` annotation names a region `r` that is not in scope.
+    UnknownRegion,
+    /// Accessing a struct field outside a partial-borrow view (`&self.{a}` reading `self.b`);
+    /// `name` is the missing field name, `found` is the struct type.
+    ViewFieldOutside,
+    /// Mutating or mutably borrowing a field that is only shared in a view (`&self.{a, mut b}`
+    /// writing `self.a`); `name` is the field name, `found` is the struct type.
+    ViewMutatingShared,
+    /// Passing a partial view where a wider view or whole `&S`/`&mut S` borrow is required.
+    ViewInvalidNarrowing,
+    /// Two call arguments borrow overlapping fields of the same base place where at least one
+    /// requires mutable access (e.g. `&self.{a}` + `&self.{mut a}` or `&self.{mut a}` + `&self.{mut a}`).
+    ViewConflict,
+    /// Unknown or duplicate field name in a `.{...}` view type annotation (signature-level).
+    ViewUnknownField,
+    /// Attempted to move an `#[blaze::immovable]` value (directly or wrapped in a struct/enum/
+    /// tuple/array) after initialization, or passed `&mut T` of an immovable type to `mem::swap`/
+    /// `mem::replace`/`mem::take`, or implemented `Copy` for an immovable type (`rules/immovable.rs`).
+    ImmovableMove,
+    /// E0015: calling a non-`const` function, method, function pointer, or closure in a constant
+    /// context (`const`, `static`, `const fn`, `const { ... }`, or array repeat count;
+    /// `rules/const_check.rs`).
+    NonConstCall,
+    /// Calling a `#[rustc_const_unstable(feature = ..)]` function or intrinsic from a constant
+    /// context without enabling its feature via `#![feature(..)]` or
+    /// `#[rustc_allow_const_fn_unstable(..)]` (`rules/const_check.rs`). rustc gives this no
+    /// error code.
+    UnstableConstFn,
+    /// Row-polymorphic structural record is missing a required field (`name`; `rules/row_poly.rs`).
+    RowMissingField,
+    /// Row-polymorphic tail violated a `Lacks<name>` disjointness constraint or duplicated an
+    /// existing field during open record extension (`name`; `rules/row_poly.rs`).
+    RowLacksViolated,
+    /// Extending or forwarding an open row variable `..R` with field `name` requires a
+    /// `where R: Lacks<name>` bound in scope (`name`; `rules/row_poly.rs`).
+    RowMissingLacksBound,
+    /// F7b `machine` state-machine verification failure (`rules/machine_check.rs`): transition
+    /// leaving an absorbing `terminal state`, dead non-terminal state, unmarked cycle, or Büchi
+    /// liveness violation.
+    MachineVerificationFailed,
+    /// F2 refinement contract (`requires` / `ensures`) or wire-offset bounds violation proved by
+    /// `blaze-formal`'s Octagon DBM solver (`rules/contracts.rs`).
+    ContractViolated,
+    /// Rule-74 `#[blaze::verified_by(verifier_fn)]` proof-token violation (`rules/verified_by.rs`):
+    /// constructing a verified proof struct outside its sole authorized `verifier_fn`.
+    VerifiedByViolation,
     /// `become` whose callee's ABI takes no guaranteed tail call ("rust-call", an interrupt
     /// ABI: `Abi::takes_guaranteed_tail_call`; rustc's "ABI does not support guaranteed tail
     /// calls"): at the `become`, the two signatures as `BecomeSignature`.
@@ -235,7 +311,14 @@ impl DiagCode {
     /// other finding points at the expression or pattern it is about; one that does not is
     /// [`crate::error::CheckError::DiagWithoutPlace`].
     pub const fn covers_the_item(self) -> bool {
-        matches!(self, DiagCode::MissingLangItem | DiagCode::DynIncompatible | DiagCode::InferredErrorSetCycle)
+        matches!(
+            self,
+            DiagCode::MissingLangItem
+                | DiagCode::DynIncompatible
+                | DiagCode::InferredErrorSetCycle
+                | DiagCode::MethodSignatureMismatch
+                | DiagCode::StricterImplRequirement
+        )
     }
 
     /// rustc's error code, for printing.
@@ -254,6 +337,8 @@ impl DiagCode {
             DiagCode::NonExhaustiveMatch => "E0004",
             DiagCode::RedundantPattern => "E0000",
             DiagCode::InferredErrorSetCycle => "E0391",
+            DiagCode::MethodSignatureMismatch => "E0053",
+            DiagCode::StricterImplRequirement => "E0276",
             DiagCode::Unsatisfied => "E0277",
             DiagCode::UnresolvedPath => "E0425",
             DiagCode::UnresolvedType => "E0412",
@@ -312,7 +397,29 @@ impl DiagCode {
             | DiagCode::BecomeOutsideFn
             | DiagCode::BecomeSignature
             | DiagCode::BecomeAbi
-            | DiagCode::BecomeAbiUnsupported => "E0000",
+            | DiagCode::BecomeAbiUnsupported
+            | DiagCode::DivergentConvergentCall
+            | DiagCode::OutRefInit
+            | DiagCode::MissingCapability
+            | DiagCode::AmbiguousCapability
+            | DiagCode::RegionEscape
+            | DiagCode::UnknownRegion
+            | DiagCode::ImmovableMove
+            | DiagCode::UnstableConstFn => "E0000",
+            DiagCode::NonConstCall => "E0015",
+            DiagCode::UniformityNarrowing => "E0308",
+            DiagCode::SoaSplitBorrowConflict => "E0499",
+            DiagCode::ViewFieldOutside => "E0609",
+            DiagCode::ViewMutatingShared => "E0596",
+            DiagCode::ViewInvalidNarrowing => "E0308",
+            DiagCode::ViewConflict => "E0499",
+            DiagCode::ViewUnknownField => "E0609",
+            DiagCode::RowMissingField => "E0609",
+            DiagCode::RowLacksViolated => "E0308",
+            DiagCode::RowMissingLacksBound => "E0277",
+            DiagCode::MachineVerificationFailed
+            | DiagCode::ContractViolated
+            | DiagCode::VerifiedByViolation => "E0000",
         }
     }
 }
@@ -361,6 +468,22 @@ pub enum Because {
     NoSegment,
     /// E0133: the operation that needs `unsafe` (rules/unsafety.rs).
     Unsafe(UnsafeOp),
+    /// A convergent GPU operation was invoked under non-uniform control flow caused by the
+    /// branch condition at `branch_range` (`rules/uniformity.rs`).
+    DivergentBranch { branch_range: Range, actual: u8, required: u8 },
+    /// E0015 or unstable const fn: a call refused inside a constant context (`rules/const_check.rs`).
+    ConstCall(ConstCallOp),
+}
+
+/// What a call inside a constant context violated (`rules/const_check.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConstCallOp {
+    /// E0015: calling a non-`const` function or method `Some(callee)`, or calling through a
+    /// function pointer or closure (`None`) in a constant context.
+    NonConst(Option<ItemKey>),
+    /// Calling a `#[rustc_const_unstable(feature = ..)]` function or intrinsic `callee` in a
+    /// constant context without enabling `feature`.
+    Unstable { callee: ItemKey, feature: Name },
 }
 
 /// An operation only `unsafe` code may do (the Reference, "Unsafety": "the following language

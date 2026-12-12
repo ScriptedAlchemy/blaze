@@ -17,14 +17,26 @@
 //!    ([`ConstSetPatTy`]), with free subset subtyping (`OLD <: ALL <: T`), flow-sensitive
 //!    exhaustiveness narrowing (`narrow_exclude` + `missing_members` witnesses), strict `&uniq`
 //!    field-and-whole write guards, and deterministic interning into `TyKind::Pat`.
+//! 4. **Symbolic length-refined indices (`u32 is 0..soa.len`) & `Soa<T>` column layouts**:
+//!    symbolic container length tokens ([`SymLen`]), zero-cost length-refined index types
+//!    ([`LenRefinedIdx`]), cross-column bounds-check elimination proofs ([`proves_in_bounds`]),
+//!    free widening back to the base integer ([`widen_to_int`]), and [`SoaColumnLayout`] proving
+//!    every column of `Soa<T>` shares one [`SymLen`].
+//! 5. **Flux-style Generic Associated Refinements (POPL '25)**:
+//!    trait-level length refinements ([`AssocRefinement`]) and indexing contracts
+//!    ([`TraitIndexRefinement`]) for `Index`/`IndexMut` over slices, fixed arrays, `Vec`, and
+//!    `Soa<C>`, statically discharging `0 <= i < Self::len(receiver)` into an unforgeable
+//!    [`IndexBoundProof`] for direct LIR `Op::Assume(i < len)` lowering with zero wrapper types.
 
 use core::fmt;
 
 use blaze_int::Cast;
 use blaze_own::{Alloc, Vec};
 
+use crate::guarded::GuardedVec;
+
 use crate::cx::TyCx;
-use crate::ids::{Arg, Ty};
+use crate::ids::{Arg, Def, IntTy, Ty, UintTy};
 
 /// Inclusive integer interval `[lo, hi]` (`lo <= hi`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -153,7 +165,7 @@ pub struct IntPatTy<'a> {
     bit_width: u8,
     signed: bool,
     /// Strictly ascending, non-overlapping, non-adjacent inclusive intervals.
-    ranges: Vec<IntInterval, Alloc<'a>>,
+    ranges: GuardedVec<'a, IntInterval>,
 }
 
 impl<'a> IntPatTy<'a> {
@@ -170,7 +182,7 @@ impl<'a> IntPatTy<'a> {
         if raw.is_empty() {
             return Err(PatTyError::EmptyPattern);
         }
-        let mut sorted = Vec::with_capacity_in(raw.len(), alloc);
+        let mut sorted = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &iv in raw {
             if iv.lo > iv.hi {
                 return Err(PatTyError::InvertedRange { lo: iv.lo, hi: iv.hi });
@@ -182,7 +194,7 @@ impl<'a> IntPatTy<'a> {
         }
         sorted.sort_unstable();
 
-        let mut merged: Vec<IntInterval, Alloc<'a>> = Vec::with_capacity_in(sorted.len(), alloc);
+        let mut merged: GuardedVec<'a, IntInterval> = GuardedVec::with_capacity_in(sorted.len(), alloc);
         for iv in sorted.iter().copied() {
             if let Some(last) = merged.last_mut() {
                 if iv.lo <= last.hi.saturating_add(1) {
@@ -320,7 +332,7 @@ impl<'a> IntPatTy<'a> {
     /// Interns this integer pattern type directly into `cx.tys` as a first-class `ty::PAT` node
     /// (`TyKind::Pat(base, ranges)`).
     pub fn intern_into(&self, cx: &mut TyCx<'_>, scratch: Alloc<'_>) -> Ty {
-        let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(self.ranges.len() * 2, scratch);
+        let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(self.ranges.len() * 2, scratch);
         for r in self.ranges.iter() {
             let lo_bits = u128::from_ne_bytes(r.lo.to_ne_bytes());
             let hi_bits = u128::from_ne_bytes(r.hi.to_ne_bytes());
@@ -584,7 +596,7 @@ pub enum ConstSetWriteKind {
 #[derive(Debug)]
 pub struct ConstSetPatTy<'a, 's> {
     base: Ty,
-    values: Vec<ConstPatMember<'s>, Alloc<'a>>,
+    values: GuardedVec<'a, ConstPatMember<'s>>,
 }
 
 impl<'a, 's> ConstSetPatTy<'a, 's> {
@@ -605,13 +617,13 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
         if raw.is_empty() {
             return Err(PatTyError::EmptyPattern);
         }
-        let mut sorted = Vec::with_capacity_in(raw.len(), alloc);
+        let mut sorted = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &m in raw {
             sorted.push(m);
         }
         sorted.sort_unstable();
 
-        let mut dedup = Vec::with_capacity_in(sorted.len(), alloc);
+        let mut dedup = GuardedVec::with_capacity_in(sorted.len(), alloc);
         for &m in sorted.iter() {
             if dedup.last().is_some_and(|prev: &ConstPatMember<'s>| prev.bytes == m.bytes) {
                 continue;
@@ -697,7 +709,7 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
         if self.values.len() == 1 {
             return Ok(None);
         }
-        let mut rem = Vec::with_capacity_in(self.values.len() - 1, alloc);
+        let mut rem = GuardedVec::with_capacity_in(self.values.len() - 1, alloc);
         for (i, &m) in self.values.iter().enumerate() {
             if i != idx {
                 rem.push(m);
@@ -738,7 +750,7 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
     /// Because `self.values` is canonically sorted and deduplicated, two sets with the same
     /// members in different declaration orders intern to the exact same `Ty` id.
     pub fn intern_into(&self, cx: &mut TyCx<'_>, scratch: Alloc<'_>) -> Ty {
-        let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(self.values.len(), scratch);
+        let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(self.values.len(), scratch);
         for &m in self.values.iter() {
             args.push(cx.tys.const_value(self.base, m.digest128()).arg());
         }
@@ -747,13 +759,822 @@ impl<'a, 's> ConstSetPatTy<'a, 's> {
     }
 }
 
+/// Symbolic container length binding (`soa.len`, `col_a.len`, `other_vec.len`).
+///
+/// Two containers or columns that carry the same canonical `SymLen` are statically known to have
+/// identical runtime lengths within the current scope.
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SymLen(pub u32);
+
+impl SymLen {
+    /// Underlying symbolic length identifier.
+    #[inline(always)]
+    pub const fn id(self) -> u32 {
+        self.0
+    }
+}
+
+impl fmt::Display for SymLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "len#{}", self.0)
+    }
+}
+
+/// Base integer type of a [`LenRefinedIdx`] (`u32 is 0..LEN`, `usize is 0..LEN`, `i32 is 0..LEN`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum IdxIntTy {
+    Uint(UintTy),
+    Int(IntTy),
+}
+
+impl IdxIntTy {
+    pub const USIZE: Self = Self::Uint(UintTy::Usize);
+    pub const U8: Self = Self::Uint(UintTy::U8);
+    pub const U16: Self = Self::Uint(UintTy::U16);
+    pub const U32: Self = Self::Uint(UintTy::U32);
+    pub const U64: Self = Self::Uint(UintTy::U64);
+    pub const U128: Self = Self::Uint(UintTy::U128);
+    pub const ISIZE: Self = Self::Int(IntTy::Isize);
+    pub const I8: Self = Self::Int(IntTy::I8);
+    pub const I16: Self = Self::Int(IntTy::I16);
+    pub const I32: Self = Self::Int(IntTy::I32);
+    pub const I64: Self = Self::Int(IntTy::I64);
+    pub const I128: Self = Self::Int(IntTy::I128);
+
+    /// Converts this index base integer kind into its primitive [`Ty`].
+    #[inline(always)]
+    pub const fn to_ty(self) -> Ty {
+        match self {
+            Self::Uint(u) => Ty::uint(u),
+            Self::Int(i) => Ty::int(i),
+        }
+    }
+
+    /// Recovers the integer kind from a primitive integer [`Ty`], returning `None` for non-integers.
+    #[inline]
+    pub const fn from_ty(ty: Ty) -> Option<Self> {
+        let idx = ty.index();
+        if idx >= Ty::INT0 && idx < Ty::UINT0 {
+            match IntTy::of_code(idx - Ty::INT0) {
+                Some(i) => Some(Self::Int(i)),
+                None => None,
+            }
+        } else if idx >= Ty::UINT0 && idx < Ty::FLOAT0 {
+            match UintTy::of_code(idx - Ty::UINT0) {
+                Some(u) => Some(Self::Uint(u)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff this integer kind is signed (`i8..i128` or `isize`).
+    #[inline(always)]
+    pub const fn is_signed(self) -> bool {
+        matches!(self, Self::Int(_))
+    }
+
+    /// Bit width of this integer kind (`isize`/`usize` match the host pointer width).
+    #[inline(always)]
+    pub const fn bit_width(self) -> u8 {
+        match self {
+            Self::Uint(UintTy::U8) | Self::Int(IntTy::I8) => 8,
+            Self::Uint(UintTy::U16) | Self::Int(IntTy::I16) => 16,
+            Self::Uint(UintTy::U32) | Self::Int(IntTy::I32) => 32,
+            Self::Uint(UintTy::U64) | Self::Int(IntTy::I64) => 64,
+            Self::Uint(UintTy::U128) | Self::Int(IntTy::I128) => 128,
+            Self::Uint(UintTy::Usize) | Self::Int(IntTy::Isize) => match usize::BITS {
+                32 => 32,
+                _ => 64,
+            },
+        }
+    }
+}
+
+impl From<UintTy> for IdxIntTy {
+    #[inline(always)]
+    fn from(u: UintTy) -> Self {
+        Self::Uint(u)
+    }
+}
+
+impl From<IntTy> for IdxIntTy {
+    #[inline(always)]
+    fn from(i: IntTy) -> Self {
+        Self::Int(i)
+    }
+}
+
+/// Symbolic length-refined index pattern type (`base is 0..bound`, e.g. `u32 is 0..soa.len`).
+///
+/// Carries the exact same runtime layout as `base` with zero wrapper overhead:
+/// - [`proves_in_bounds`] proves that indexing any slice/column with symbolic length `target_len`
+///   is statically in bounds (no runtime bounds check needed).
+/// - [`widen_to_int`] freely forgets the refinement back to the underlying integer [`Ty`].
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LenRefinedIdx {
+    pub base: IdxIntTy,
+    pub bound: SymLen,
+}
+
+/// Returns `true` iff `idx` (`base is 0..idx.bound`) statically proves an access into a
+/// container/column of symbolic length `target_len` is strictly in bounds (`0 <= idx < target_len`).
+#[inline(always)]
+pub const fn proves_in_bounds(idx: &LenRefinedIdx, target_len: SymLen) -> bool {
+    idx.bound.0 == target_len.0
+}
+
+/// Freely widens a [`LenRefinedIdx`] (`T is 0..LEN`) back to its underlying integer [`Ty`] (`T`).
+#[inline(always)]
+pub const fn widen_to_int(idx: &LenRefinedIdx) -> Ty {
+    idx.base.to_ty()
+}
+
+impl LenRefinedIdx {
+    /// Constructs `base is 0..bound`.
+    #[inline(always)]
+    pub const fn new(base: IdxIntTy, bound: SymLen) -> Self {
+        Self { base, bound }
+    }
+
+    /// Constructs an unsigned length-refined index (`u32 is 0..bound`, `usize is 0..bound`, ...).
+    #[inline(always)]
+    pub const fn uint(base: UintTy, bound: SymLen) -> Self {
+        Self { base: IdxIntTy::Uint(base), bound }
+    }
+
+    /// Constructs a signed non-negative length-refined index (`i32 is 0..bound`, ...).
+    #[inline(always)]
+    pub const fn int(base: IntTy, bound: SymLen) -> Self {
+        Self { base: IdxIntTy::Int(base), bound }
+    }
+
+    /// Checks whether this index proves an access into `target_len` is strictly in bounds.
+    #[inline(always)]
+    pub const fn proves_in_bounds(&self, target_len: SymLen) -> bool {
+        proves_in_bounds(self, target_len)
+    }
+
+    /// Freely widens `T is 0..LEN` back to its base integer type `T` (`Ty`).
+    #[inline(always)]
+    pub const fn widen_to_int(self) -> Ty {
+        widen_to_int(&self)
+    }
+
+    /// Subtyping check between two length-refined indices: `self <: other` iff both share the same
+    /// base integer type and symbolic length bound.
+    #[inline(always)]
+    pub const fn is_subtype_of(self, other: LenRefinedIdx) -> bool {
+        self.base.to_ty().index() == other.base.to_ty().index() && self.bound.0 == other.bound.0
+    }
+
+    /// Interns `base is 0..bound` into `cx.tys` as a first-class `TyKind::Pat(base, [sym_len])`.
+    ///
+    /// Uses a 1-element list holding `ConstValue(Ty::U32, bound.0)` (scalar `u32`, matching
+    /// `InferCtx::mk`'s scalar `ConstValue` invariant) so it never collides with concrete
+    /// [`IntPatTy`] ranges (even length `>= 2`) or [`ConstSetPatTy`] sets (leading `Never` tag,
+    /// length `>= 2`).
+    pub fn intern_into(&self, cx: &mut TyCx<'_>) -> Ty {
+        let sym_const = cx.tys.const_value(IdxIntTy::U32.to_ty(), u128::from(self.bound.0)).arg();
+        let list = cx.tys.mk_list(&[sym_const]);
+        cx.tys.pat(self.base.to_ty(), list)
+    }
+
+    /// Decodes a `TyKind::Pat(base, [ConstValue { ty: u32, bits }])` interned by
+    /// [`Self::intern_into`] back into a [`LenRefinedIdx`].
+    pub fn decode_from_ty(cx: &TyCx<'_>, ty: Ty) -> Option<Self> {
+        let crate::tys::TyKind::Pat(base_ty, list) = cx.tys.ty_kind(ty) else {
+            return None;
+        };
+        let base = IdxIntTy::from_ty(base_ty)?;
+        let args = cx.tys.list(list);
+        if args.len() != 1 {
+            return None;
+        }
+        let ct = args[0].konst()?;
+        let crate::tys::ConstKind::Value(ct_ty, bits) = cx.tys.const_kind(ct) else {
+            return None;
+        };
+        if ct_ty != IdxIntTy::U32.to_ty() {
+            return None;
+        }
+        let sym = u32::try_from(bits).ok()?;
+        Some(Self { base, bound: SymLen(sym) })
+    }
+}
+
+/// Errors produced when validating a [`SoaColumnLayout`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SoaLayoutError {
+    /// A `Soa<T>` row must declare at least one column.
+    EmptySoaLayout,
+    /// Two columns in the same `Soa<T>` row shared the same field name.
+    DuplicateColumn { index: u16 },
+    /// Column count exceeded `u16::MAX`.
+    TooManyColumns { count: usize },
+}
+
+impl fmt::Display for SoaLayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            SoaLayoutError::EmptySoaLayout => {
+                write!(f, "Soa<T> column layout must have at least one field")
+            }
+            SoaLayoutError::DuplicateColumn { index } => {
+                write!(f, "duplicate column name in Soa<T> layout at field index {index}")
+            }
+            SoaLayoutError::TooManyColumns { count } => {
+                write!(f, "Soa<T> layout has {count} columns, exceeding maximum {}", u16::MAX)
+            }
+        }
+    }
+}
+
+/// One column of a [`SoaColumnLayout`], carrying its element type and the parent `Soa<T>`'s
+/// shared [`SymLen`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SoaColumnField<'s> {
+    pub name: &'s str,
+    pub ordinal: u16,
+    pub elem_ty: Ty,
+    pub len: SymLen,
+}
+
+/// Compile-time column layout for `Soa<T>`, statically proving that every column shares the exact
+/// same [`SymLen`] as the parent container.
+///
+/// Any [`LenRefinedIdx`] bound to `soa.len` (or to any sibling column's length) therefore proves
+/// bounds-check elimination across **all** columns of `Soa<T>`.
+#[derive(Debug)]
+pub struct SoaColumnLayout<'a, 's> {
+    row_ty: Ty,
+    shared_len: SymLen,
+    columns: GuardedVec<'a, SoaColumnField<'s>>,
+}
+
+impl<'a, 's> SoaColumnLayout<'a, 's> {
+    /// Builds a `Soa<T>` column layout whose every column shares `shared_len`.
+    pub fn new(
+        row_ty: Ty,
+        shared_len: SymLen,
+        fields: &[(&'s str, Ty)],
+        alloc: Alloc<'a>,
+    ) -> Result<Self, SoaLayoutError> {
+        if fields.is_empty() {
+            return Err(SoaLayoutError::EmptySoaLayout);
+        }
+        if fields.len() > usize::from(u16::MAX) {
+            return Err(SoaLayoutError::TooManyColumns { count: fields.len() });
+        }
+        let mut columns = GuardedVec::with_capacity_in(fields.len(), alloc);
+        for (i, &(name, elem_ty)) in fields.iter().enumerate() {
+            let Ok(ordinal) = u16::try_from(i) else {
+                return Err(SoaLayoutError::TooManyColumns { count: fields.len() });
+            };
+            if columns.iter().any(|existing: &SoaColumnField<'s>| existing.name == name) {
+                return Err(SoaLayoutError::DuplicateColumn { index: ordinal });
+            }
+            columns.push(SoaColumnField { name, ordinal, elem_ty, len: shared_len });
+        }
+        Ok(Self { row_ty, shared_len, columns })
+    }
+
+    /// Row struct type `T` of `Soa<T>`.
+    #[inline(always)]
+    pub const fn row_ty(&self) -> Ty {
+        self.row_ty
+    }
+
+    /// The single [`SymLen`] shared by the `Soa<T>` container and every one of its columns.
+    #[inline(always)]
+    pub const fn shared_len(&self) -> SymLen {
+        self.shared_len
+    }
+
+    /// All columns in declaration order.
+    #[inline(always)]
+    pub fn columns(&self) -> &[SoaColumnField<'s>] {
+        &self.columns
+    }
+
+    /// Number of columns in this `Soa<T>` layout.
+    #[inline(always)]
+    pub fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// Looks up a column descriptor by field name.
+    #[inline]
+    pub fn column(&self, name: &str) -> Option<SoaColumnField<'s>> {
+        self.columns.iter().copied().find(|c| c.name == name)
+    }
+
+    /// Looks up a column descriptor by zero-based ordinal.
+    #[inline]
+    pub fn column_at(&self, ordinal: usize) -> Option<SoaColumnField<'s>> {
+        self.columns.get(ordinal).copied()
+    }
+
+    /// Constructs the canonical [`LenRefinedIdx`] (`base is 0..self.shared_len`) for this `Soa<T>`.
+    #[inline(always)]
+    pub const fn index_ty(&self, base: IdxIntTy) -> LenRefinedIdx {
+        LenRefinedIdx { base, bound: self.shared_len }
+    }
+
+    /// Proves whether `idx` is statically in bounds for column `column_name` of this `Soa<T>`.
+    ///
+    /// Returns `Some(field)` iff `column_name` exists in this layout AND
+    /// [`proves_in_bounds(idx, field.len)`](proves_in_bounds) holds.
+    #[inline]
+    pub fn proves_column_access(
+        &self,
+        idx: &LenRefinedIdx,
+        column_name: &str,
+    ) -> Option<SoaColumnField<'s>> {
+        let field = self.column(column_name)?;
+        if proves_in_bounds(idx, field.len) { Some(field) } else { None }
+    }
+
+    /// Structural invariant check: every column in this layout carries `self.shared_len()`.
+    #[inline]
+    pub fn all_columns_share_len(&self) -> bool {
+        self.columns.iter().all(|c| c.len == self.shared_len)
+    }
+}
+
+// ============================================================================
+// Flux POPL '25 Generic Associated Refinements (`Index` / `IndexMut`)
+// ============================================================================
+
+/// Indexing trait governed by an associated length refinement (`Index` vs `IndexMut`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IndexTraitKind {
+    /// Shared indexing (`core::ops::Index<Idx>`).
+    Index,
+    /// Mutable indexing (`core::ops::IndexMut<Idx>`).
+    IndexMut,
+}
+
+/// Collection family providing a `Self::len(receiver)` associated refinement interpretation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ContainerKind {
+    /// Dynamically sized slice `&[T]` / `&mut [T]`.
+    Slice,
+    /// Fixed-length array `[T; N]` with exact compile-time length `N`.
+    Array { exact_len: u128 },
+    /// Growable contiguous buffer `Vec<T>`.
+    Vec,
+    /// Structure-of-Arrays container `Soa<C>` whose columns all share one [`SymLen`].
+    Soa,
+}
+
+/// Flux-style Generic Associated Refinement (POPL '25) binding a trait-level length
+/// refinement `Self::len(receiver)` to a container's symbolic [`SymLen`] and optional
+/// static lower/exact bounds.
+///
+/// Generalizes [`SymLen`] onto trait-level contracts (`Index` / `IndexMut` for slices, arrays,
+/// `Vec`, and `Soa<C>`) with zero wrapper types and zero runtime layout overhead.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AssocRefinement {
+    /// Canonical trait `Def` declaring this associated refinement (e.g. `Index` / `IndexMut`).
+    pub trait_def: Def,
+    /// Receiver container type (`[T]`, `[T; N]`, `Vec<T>`, `Soa<C>`, ...).
+    pub receiver_ty: Ty,
+    /// Container family interpreting `Self::len(receiver)`.
+    pub container: ContainerKind,
+    /// Symbolic length token `Self::len(receiver)` in the current scope.
+    pub sym_len: SymLen,
+    /// Statically known inclusive lower bound on `Self::len(receiver)` (`0` when purely symbolic).
+    pub known_min_len: u128,
+    /// Optional exact compile-time length when `Self::len(receiver) == exact` is known.
+    pub known_exact_len: Option<u128>,
+}
+
+impl AssocRefinement {
+    /// Associated length refinement `Self::len` for a slice `[T]`.
+    #[inline]
+    pub const fn slice(trait_def: Def, receiver_ty: Ty, sym_len: SymLen) -> Self {
+        Self {
+            trait_def,
+            receiver_ty,
+            container: ContainerKind::Slice,
+            sym_len,
+            known_min_len: 0,
+            known_exact_len: None,
+        }
+    }
+
+    /// Associated length refinement `Self::len` for a fixed-size array `[T; exact_len]`.
+    #[inline]
+    pub const fn array(trait_def: Def, receiver_ty: Ty, sym_len: SymLen, exact_len: u128) -> Self {
+        Self {
+            trait_def,
+            receiver_ty,
+            container: ContainerKind::Array { exact_len },
+            sym_len,
+            known_min_len: exact_len,
+            known_exact_len: Some(exact_len),
+        }
+    }
+
+    /// Associated length refinement `Self::len` for a `Vec<T>`.
+    #[inline]
+    pub const fn vec(trait_def: Def, receiver_ty: Ty, sym_len: SymLen) -> Self {
+        Self {
+            trait_def,
+            receiver_ty,
+            container: ContainerKind::Vec,
+            sym_len,
+            known_min_len: 0,
+            known_exact_len: None,
+        }
+    }
+
+    /// Associated length refinement `Self::len` for a `Soa<C>` layout (shared by every column).
+    #[inline]
+    pub const fn soa(trait_def: Def, layout: &SoaColumnLayout<'_, '_>) -> Self {
+        Self {
+            trait_def,
+            receiver_ty: layout.row_ty(),
+            container: ContainerKind::Soa,
+            sym_len: layout.shared_len(),
+            known_min_len: 0,
+            known_exact_len: None,
+        }
+    }
+
+    /// Refines `known_min_len` monotonically (e.g. after `if v.len() >= k`).
+    #[inline]
+    pub const fn with_min_len(mut self, min_len: u128) -> Self {
+        if min_len > self.known_min_len {
+            self.known_min_len = min_len;
+        }
+        self
+    }
+
+    /// Refines `Self::len(receiver)` to an exact statically known length.
+    #[inline]
+    pub const fn with_exact_len(mut self, exact_len: u128) -> Self {
+        self.known_exact_len = Some(exact_len);
+        if exact_len > self.known_min_len {
+            self.known_min_len = exact_len;
+        }
+        self
+    }
+
+    /// Projects a `Soa<C>` associated refinement onto a column sharing the same [`SymLen`],
+    /// returning `None` if `field.len != self.sym_len`.
+    #[inline]
+    pub const fn for_soa_column(&self, field: SoaColumnField<'_>) -> Option<Self> {
+        if field.len.0 != self.sym_len.0 {
+            return None;
+        }
+        Some(Self {
+            trait_def: self.trait_def,
+            receiver_ty: field.elem_ty,
+            container: ContainerKind::Slice,
+            sym_len: field.len,
+            known_min_len: self.known_min_len,
+            known_exact_len: self.known_exact_len,
+        })
+    }
+}
+
+/// Loud, typed refusal when an index cannot be statically proven `< Self::len(receiver)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IndexBoundError {
+    /// Index pattern type is empty (no valid integer values).
+    EmptyIndexPattern,
+    /// Index pattern permits negative values (`min_value < 0`), violating `0 <= idx`.
+    NegativeIndex { min_value: i128 },
+    /// Symbolic index bound `idx_len` does not match receiver's `Self::len` (`receiver_len`).
+    SymbolicLenMismatch { idx_len: SymLen, receiver_len: SymLen },
+    /// Static index upper bound `max_value` is not strictly less than `Self::len`'s known
+    /// minimum length (`max_value >= known_min_len`).
+    StaticUpperOutOfBounds { max_value: u128, known_min_len: u128 },
+    /// Requested `Soa<C>` column does not exist or belongs to a different [`SymLen`].
+    UnknownSoaColumn,
+}
+
+/// Static evidence class justifying a minted [`IndexBoundProof`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundProofKind {
+    /// Discharged by matching symbolic lengths (`idx: T is 0..LEN` with `Self::len == LEN`).
+    SymbolicLenMatch,
+    /// Discharged by static interval containment (`0 <= min <= idx <= max < known_min_len <= Self::len`).
+    StaticRangeBelowMinLen { min_value: u128, max_value: u128, min_len: u128 },
+}
+
+/// Zero-overhead lowering payload derived from [`IndexBoundProof`] for emitting
+/// `Op::Assume(0 <= idx && idx < len)` directly into LIR with zero wrapper types.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AssumeBoundsHint {
+    /// Widened runtime base integer type of the index (`u32`, `usize`, ...).
+    pub index_ty: Ty,
+    /// Symbolic length `Self::len(receiver)` of the indexed container/column.
+    pub sym_len: SymLen,
+    /// Optional statically proven inclusive upper bound on the index (`idx <= max`).
+    pub known_max_idx: Option<u128>,
+    /// Statically known inclusive lower bound on `Self::len(receiver)`.
+    pub known_min_len: u128,
+}
+
+/// Unforgeable static proof token discharging `0 <= idx < Self::len(receiver)` for a trait
+/// indexing operation (`Index` / `IndexMut`) with zero wrapper types.
+///
+/// Private fields ensure this token can ONLY be constructed by [`TraitIndexRefinement`] after
+/// statically discharging the associated refinement obligation. Downstream LIR lowering consumes
+/// [`IndexBoundProof::assume_bounds_hint`] to emit `Op::Assume(idx < len)` directly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IndexBoundProof {
+    trait_kind: IndexTraitKind,
+    trait_def: Def,
+    receiver_ty: Ty,
+    container: ContainerKind,
+    output_ty: Ty,
+    index_ty: Ty,
+    sym_len: SymLen,
+    known_min_len: u128,
+    proof_kind: BoundProofKind,
+}
+
+impl IndexBoundProof {
+    /// Whether this proof discharges `Index` or `IndexMut`.
+    #[inline]
+    pub const fn trait_kind(&self) -> IndexTraitKind {
+        self.trait_kind
+    }
+
+    /// Trait `Def` whose associated refinement was discharged.
+    #[inline]
+    pub const fn trait_def(&self) -> Def {
+        self.trait_def
+    }
+
+    /// Receiver container type.
+    #[inline]
+    pub const fn receiver_ty(&self) -> Ty {
+        self.receiver_ty
+    }
+
+    /// Container family (`Slice`, `Array`, `Vec`, `Soa`).
+    #[inline]
+    pub const fn container(&self) -> ContainerKind {
+        self.container
+    }
+
+    /// Indexed element/row type (`Self::Output`).
+    #[inline]
+    pub const fn output_ty(&self) -> Ty {
+        self.output_ty
+    }
+
+    /// Widened runtime integer type of the index (zero wrapper type).
+    #[inline]
+    pub const fn index_ty(&self) -> Ty {
+        self.index_ty
+    }
+
+    /// Symbolic length `Self::len(receiver)` discharged by this proof.
+    #[inline]
+    pub const fn sym_len(&self) -> SymLen {
+        self.sym_len
+    }
+
+    /// Static evidence justifying this proof.
+    #[inline]
+    pub const fn proof_kind(&self) -> BoundProofKind {
+        self.proof_kind
+    }
+
+    /// Extracts the direct LIR `Op::Assume(0 <= idx && idx < len)` hint for bounds-check elision.
+    #[inline]
+    pub const fn assume_bounds_hint(&self) -> AssumeBoundsHint {
+        let known_max_idx = match self.proof_kind {
+            BoundProofKind::SymbolicLenMatch => None,
+            BoundProofKind::StaticRangeBelowMinLen { max_value, .. } => Some(max_value),
+        };
+        AssumeBoundsHint {
+            index_ty: self.index_ty,
+            sym_len: self.sym_len,
+            known_max_idx,
+            known_min_len: self.known_min_len,
+        }
+    }
+}
+
+/// Index refinement operand accepted by [`TraitIndexRefinement::discharge`].
+#[derive(Clone, Copy)]
+pub enum IndexRefinementArg<'r, 'a> {
+    /// Symbolic length-refined index (`base is 0..LEN`).
+    LenRefined(LenRefinedIdx),
+    /// Concrete integer range pattern type (`base is lo..=hi`).
+    IntPat(&'r IntPatTy<'a>),
+}
+
+/// Trait-level indexing refinement contract (`Index<Idx>` / `IndexMut<Idx>`) generalizing
+/// [`SymLen`] across slices, arrays, `Vec<T>`, and `Soa<C>` (Flux POPL '25).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TraitIndexRefinement {
+    /// Shared `Index` or mutable `IndexMut`.
+    pub kind: IndexTraitKind,
+    /// Receiver's associated length refinement (`Self::len(receiver)`).
+    pub receiver: AssocRefinement,
+    /// Element or row output type (`Self::Output`).
+    pub output_ty: Ty,
+}
+
+impl TraitIndexRefinement {
+    /// Builds a shared `Index` refinement contract for `receiver` returning `output_ty`.
+    #[inline]
+    pub const fn index(receiver: AssocRefinement, output_ty: Ty) -> Self {
+        Self { kind: IndexTraitKind::Index, receiver, output_ty }
+    }
+
+    /// Builds a mutable `IndexMut` refinement contract for `receiver` returning `output_ty`.
+    #[inline]
+    pub const fn index_mut(receiver: AssocRefinement, output_ty: Ty) -> Self {
+        Self { kind: IndexTraitKind::IndexMut, receiver, output_ty }
+    }
+
+    /// Switches this contract to mutable `IndexMut` while preserving the receiver refinement.
+    #[inline]
+    pub const fn as_index_mut(mut self) -> Self {
+        self.kind = IndexTraitKind::IndexMut;
+        self
+    }
+
+    /// Discharges `0 <= idx < Self::len(receiver)` against either a [`LenRefinedIdx`] or an
+    /// [`IntPatTy`], returning an unforgeable [`IndexBoundProof`] for LIR `Op::Assume` lowering.
+    pub fn discharge(
+        &self,
+        idx: IndexRefinementArg<'_, '_>,
+    ) -> Result<IndexBoundProof, IndexBoundError> {
+        match idx {
+            IndexRefinementArg::LenRefined(ref r) => self.discharge_len_refined(r),
+            IndexRefinementArg::IntPat(p) => self.discharge_int_pat(p),
+        }
+    }
+
+    /// Statically discharges `0 <= idx < Self::len(receiver)` from a symbolic [`LenRefinedIdx`]
+    /// (`base is 0..idx.bound`), proving `idx.bound == Self::len(receiver)`.
+    pub const fn discharge_len_refined(
+        &self,
+        idx: &LenRefinedIdx,
+    ) -> Result<IndexBoundProof, IndexBoundError> {
+        if idx.bound.0 != self.receiver.sym_len.0 {
+            return Err(IndexBoundError::SymbolicLenMismatch {
+                idx_len: idx.bound,
+                receiver_len: self.receiver.sym_len,
+            });
+        }
+        Ok(IndexBoundProof {
+            trait_kind: self.kind,
+            trait_def: self.receiver.trait_def,
+            receiver_ty: self.receiver.receiver_ty,
+            container: self.receiver.container,
+            output_ty: self.output_ty,
+            index_ty: idx.widen_to_int(),
+            sym_len: self.receiver.sym_len,
+            known_min_len: self.receiver.known_min_len,
+            proof_kind: BoundProofKind::SymbolicLenMatch,
+        })
+    }
+
+    /// Statically discharges `0 <= idx < Self::len(receiver)` from an [`IntPatTy`]
+    /// (`base is lo..=hi`), verifying `0 <= min(idx)` and `max(idx) < Self::len(receiver)`
+    /// via `receiver.known_min_len`.
+    pub fn discharge_int_pat(&self, idx: &IntPatTy<'_>) -> Result<IndexBoundProof, IndexBoundError> {
+        let (Some(min_val), Some(max_val)) = (idx.min_value(), idx.max_value()) else {
+            return Err(IndexBoundError::EmptyIndexPattern);
+        };
+        if min_val < 0 {
+            return Err(IndexBoundError::NegativeIndex { min_value: min_val });
+        }
+        let min_u = min_val.unsigned_abs();
+        let max_u = max_val.unsigned_abs();
+        if max_u >= self.receiver.known_min_len {
+            return Err(IndexBoundError::StaticUpperOutOfBounds {
+                max_value: max_u,
+                known_min_len: self.receiver.known_min_len,
+            });
+        }
+        Ok(IndexBoundProof {
+            trait_kind: self.kind,
+            trait_def: self.receiver.trait_def,
+            receiver_ty: self.receiver.receiver_ty,
+            container: self.receiver.container,
+            output_ty: self.output_ty,
+            index_ty: idx.base(),
+            sym_len: self.receiver.sym_len,
+            known_min_len: self.receiver.known_min_len,
+            proof_kind: BoundProofKind::StaticRangeBelowMinLen {
+                min_value: min_u,
+                max_value: max_u,
+                min_len: self.receiver.known_min_len,
+            },
+        })
+    }
+
+    /// Discharges a `Soa<C>` column indexing operation (`soa.col[idx]`) from a symbolic
+    /// [`LenRefinedIdx`], binding the proof's `output_ty` to the column's element type.
+    pub fn discharge_soa_column(
+        &self,
+        layout: &SoaColumnLayout<'_, '_>,
+        column_name: &str,
+        idx: &LenRefinedIdx,
+    ) -> Result<IndexBoundProof, IndexBoundError> {
+        let Some(field) = layout.column(column_name) else {
+            return Err(IndexBoundError::UnknownSoaColumn);
+        };
+        let Some(col_assoc) = self.receiver.for_soa_column(field) else {
+            return Err(IndexBoundError::UnknownSoaColumn);
+        };
+        TraitIndexRefinement { kind: self.kind, receiver: col_assoc, output_ty: field.elem_ty }
+            .discharge_len_refined(idx)
+    }
+
+    /// Discharges a `Soa<C>` column indexing operation (`soa.col[idx]`) from a concrete
+    /// [`IntPatTy`] against the `Soa`'s statically known minimum length.
+    pub fn discharge_soa_column_int_pat(
+        &self,
+        layout: &SoaColumnLayout<'_, '_>,
+        column_name: &str,
+        idx: &IntPatTy<'_>,
+    ) -> Result<IndexBoundProof, IndexBoundError> {
+        let Some(field) = layout.column(column_name) else {
+            return Err(IndexBoundError::UnknownSoaColumn);
+        };
+        let Some(col_assoc) = self.receiver.for_soa_column(field) else {
+            return Err(IndexBoundError::UnknownSoaColumn);
+        };
+        TraitIndexRefinement { kind: self.kind, receiver: col_assoc, output_ty: field.elem_ty }
+            .discharge_int_pat(idx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::heap;
 
     use super::*;
-    use crate::ids::{Def, IntTy, List, UintTy};
+    use crate::ids::List;
     use crate::tys::TyKind;
+
+    impl fmt::Debug for IndexTraitKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Index => f.write_str("Index"),
+                Self::IndexMut => f.write_str("IndexMut"),
+            }
+        }
+    }
+
+    impl fmt::Debug for ContainerKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Slice => f.write_str("Slice"),
+                Self::Array { exact_len } => write!(f, "Array({exact_len})"),
+                Self::Vec => f.write_str("Vec"),
+                Self::Soa => f.write_str("Soa"),
+            }
+        }
+    }
+
+    impl fmt::Debug for IndexBoundError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::EmptyIndexPattern => f.write_str("EmptyIndexPattern"),
+                Self::NegativeIndex { min_value } => write!(f, "NegativeIndex({min_value})"),
+                Self::SymbolicLenMismatch { idx_len, receiver_len } => {
+                    write!(f, "SymbolicLenMismatch({idx_len}, {receiver_len})")
+                }
+                Self::StaticUpperOutOfBounds { max_value, known_min_len } => {
+                    write!(f, "StaticUpperOutOfBounds({max_value}, {known_min_len})")
+                }
+                Self::UnknownSoaColumn => f.write_str("UnknownSoaColumn"),
+            }
+        }
+    }
+
+    impl fmt::Debug for BoundProofKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::SymbolicLenMatch => f.write_str("SymbolicLenMatch"),
+                Self::StaticRangeBelowMinLen { min_value, max_value, min_len } => {
+                    write!(f, "StaticRangeBelowMinLen({min_value}..={max_value} < {min_len})")
+                }
+            }
+        }
+    }
+
+    impl fmt::Debug for IndexBoundProof {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "IndexBoundProof({:?}, {:?})", self.trait_kind, self.container)
+        }
+    }
 
     #[test]
     fn int_pattern_type_replaces_int_wrapper_with_niche_and_interval_math() {
@@ -945,6 +1766,296 @@ mod tests {
         assert_eq!(
             ConstSetPatTy::from_values(semver, true, &[], a).unwrap_err(),
             PatTyError::EmptyPattern
+        );
+    }
+
+    #[test]
+    fn len_refined_idx_proves_cross_column_soa_bounds_and_refuses_other_vec() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+        let dom_row = cx.tys.adt(Def(101), List::EMPTY);
+        let u32_ty = Ty::uint(UintTy::U32);
+        let u64_ty = Ty::uint(UintTy::U64);
+        let i32_ty = Ty::int(IntTy::I32);
+
+        let soa_len = SymLen(1);
+        let other_vec_len = SymLen(2);
+
+        let layout = match SoaColumnLayout::new(
+            dom_row,
+            soa_len,
+            &[("col_a", u32_ty), ("col_b", u64_ty), ("idom", u32_ty)],
+            a,
+        ) {
+            Ok(l) => l,
+            Err(err) => panic!("valid SoaColumnLayout must succeed: {err}"),
+        };
+
+        assert_eq!(layout.row_ty(), dom_row);
+        assert_eq!(layout.shared_len(), soa_len);
+        assert_eq!(layout.column_count(), 3);
+        assert!(layout.all_columns_share_len());
+
+        let Some(col_a) = layout.column("col_a") else {
+            panic!("col_a must exist");
+        };
+        let Some(col_b) = layout.column("col_b") else {
+            panic!("col_b must exist");
+        };
+        assert_eq!(col_a.len, soa_len);
+        assert_eq!(col_b.len, soa_len);
+        assert_eq!(col_a.len, col_b.len);
+        assert_eq!(layout.column_at(1), Some(col_b));
+        assert_eq!(layout.column("missing"), None);
+
+        // `idx: u32 is 0..soa.len` proves BOTH `soa.col_a[idx]` and `soa.col_b[idx]` in bounds.
+        let idx = layout.index_ty(IdxIntTy::U32);
+        assert!(proves_in_bounds(&idx, col_a.len));
+        assert!(proves_in_bounds(&idx, col_b.len));
+        assert!(idx.proves_in_bounds(soa_len));
+        assert_eq!(layout.proves_column_access(&idx, "col_a"), Some(col_a));
+        assert_eq!(layout.proves_column_access(&idx, "col_b"), Some(col_b));
+        assert_eq!(layout.proves_column_access(&idx, "nonexistent"), None);
+
+        // `other_vec.len != soa.len`: refused for both `proves_in_bounds` and `proves_column_access`.
+        assert!(!proves_in_bounds(&idx, other_vec_len));
+        let other_idx = LenRefinedIdx::uint(UintTy::U32, other_vec_len);
+        assert!(!proves_in_bounds(&other_idx, col_a.len));
+        assert_eq!(layout.proves_column_access(&other_idx, "col_a"), None);
+        assert_eq!(layout.proves_column_access(&other_idx, "col_b"), None);
+
+        // Free widening back to base integer `Ty` (`u32` / `i32`).
+        assert_eq!(idx.widen_to_int(), u32_ty);
+        assert_eq!(widen_to_int(&idx), u32_ty);
+        let signed_idx = LenRefinedIdx::int(IntTy::I32, soa_len);
+        assert_eq!(signed_idx.widen_to_int(), i32_ty);
+        assert_eq!(IdxIntTy::from_ty(u32_ty), Some(IdxIntTy::U32));
+        assert_eq!(IdxIntTy::from_ty(i32_ty), Some(IdxIntTy::I32));
+        assert_eq!(IdxIntTy::from_ty(Ty::BOOL), None);
+        assert!(!IdxIntTy::U32.is_signed());
+        assert!(IdxIntTy::I32.is_signed());
+
+        // Subtyping and deterministic interning into `TyKind::Pat`.
+        assert!(idx.is_subtype_of(LenRefinedIdx::uint(UintTy::U32, soa_len)));
+        assert!(!idx.is_subtype_of(other_idx));
+        assert!(!idx.is_subtype_of(signed_idx));
+
+        let ty_soa_1 = idx.intern_into(&mut cx);
+        let ty_soa_2 = LenRefinedIdx::uint(UintTy::U32, soa_len).intern_into(&mut cx);
+        let ty_other = other_idx.intern_into(&mut cx);
+        assert_eq!(ty_soa_1, ty_soa_2);
+        assert_ne!(ty_soa_1, ty_other);
+        assert!(matches!(cx.tys.ty_kind(ty_soa_1), TyKind::Pat(base, _) if base == u32_ty));
+        assert_eq!(LenRefinedIdx::decode_from_ty(&cx, ty_soa_1), Some(idx));
+        assert_eq!(LenRefinedIdx::decode_from_ty(&cx, ty_other), Some(other_idx));
+        assert_eq!(LenRefinedIdx::decode_from_ty(&cx, u32_ty), None);
+
+        // Layout validation refuses empty layouts and duplicate column names.
+        assert_eq!(
+            SoaColumnLayout::new(dom_row, soa_len, &[], a).err(),
+            Some(SoaLayoutError::EmptySoaLayout)
+        );
+        assert_eq!(
+            SoaColumnLayout::new(dom_row, soa_len, &[("x", u32_ty), ("x", u64_ty)], a).err(),
+            Some(SoaLayoutError::DuplicateColumn { index: 1 })
+        );
+    }
+
+    #[test]
+    fn flux_assoc_refinement_proves_slice_vec_array_and_soa_index_bounds() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+
+        let index_trait = Def(200);
+        let index_mut_trait = Def(201);
+        let vec_ty = cx.tys.adt(Def(210), List::EMPTY);
+        let soa_row_ty = cx.tys.adt(Def(211), List::EMPTY);
+        let u32_ty = Ty::uint(UintTy::U32);
+        let u64_ty = Ty::uint(UintTy::U64);
+        let usize_ty = Ty::uint(UintTy::Usize);
+        let slice_u64 = cx.tys.slice(u64_ty);
+
+        // 1. Slice `&[u64]` with symbolic `LenRefinedIdx` (`usize is 0..slice.len`).
+        let slice_len = SymLen(10);
+        let slice_assoc = AssocRefinement::slice(index_trait, slice_u64, slice_len);
+        let slice_contract = TraitIndexRefinement::index(slice_assoc, u64_ty);
+        let slice_idx = LenRefinedIdx::uint(UintTy::Usize, slice_len);
+
+        let slice_proof = slice_contract
+            .discharge(IndexRefinementArg::LenRefined(slice_idx))
+            .expect("symbolic slice index must discharge");
+        assert_eq!(slice_proof.trait_kind(), IndexTraitKind::Index);
+        assert_eq!(slice_proof.trait_def(), index_trait);
+        assert_eq!(slice_proof.receiver_ty(), slice_u64);
+        assert_eq!(slice_proof.container(), ContainerKind::Slice);
+        assert_eq!(slice_proof.output_ty(), u64_ty);
+        assert_eq!(slice_proof.index_ty(), usize_ty);
+        assert_eq!(slice_proof.sym_len(), slice_len);
+        assert_eq!(slice_proof.proof_kind(), BoundProofKind::SymbolicLenMatch);
+        let slice_hint = slice_proof.assume_bounds_hint();
+        assert_eq!(slice_hint.index_ty, usize_ty);
+        assert_eq!(slice_hint.sym_len, slice_len);
+        assert_eq!(slice_hint.known_max_idx, None);
+
+        // 2. Fixed array `[u32; 16]` with concrete `IntPatTy` (`u32 is 0..=15`).
+        let arr_len = SymLen(11);
+        let arr_u32_16 = cx.tys.array_n(u32_ty, 16);
+        let arr_assoc = AssocRefinement::array(index_trait, arr_u32_16, arr_len, 16);
+        let arr_contract = TraitIndexRefinement::index(arr_assoc, u32_ty);
+        let idx_0_15 =
+            IntPatTy::from_ranges(u32_ty, 32, false, &[IntInterval { lo: 0, hi: 15 }], a).unwrap();
+        let arr_proof = arr_contract
+            .discharge(IndexRefinementArg::IntPat(&idx_0_15))
+            .expect("0..=15 must prove < 16");
+        assert_eq!(arr_proof.container(), ContainerKind::Array { exact_len: 16 });
+        assert_eq!(
+            arr_proof.proof_kind(),
+            BoundProofKind::StaticRangeBelowMinLen { min_value: 0, max_value: 15, min_len: 16 }
+        );
+        let arr_hint = arr_proof.assume_bounds_hint();
+        assert_eq!(arr_hint.known_max_idx, Some(15));
+        assert_eq!(arr_hint.known_min_len, 16);
+
+        // 3. `Vec<u32>` with both `Index` (symbolic) and `IndexMut` (refined `with_min_len(8)` + `IntPatTy`).
+        let vec_len = SymLen(12);
+        let vec_assoc = AssocRefinement::vec(index_mut_trait, vec_ty, vec_len).with_min_len(8);
+        let vec_mut_contract = TraitIndexRefinement::index_mut(vec_assoc, u32_ty);
+        let vec_idx = LenRefinedIdx::uint(UintTy::U32, vec_len);
+        let vec_sym_proof = vec_mut_contract
+            .discharge_len_refined(&vec_idx)
+            .expect("symbolic Vec IndexMut must discharge");
+        assert_eq!(vec_sym_proof.trait_kind(), IndexTraitKind::IndexMut);
+        assert_eq!(vec_sym_proof.container(), ContainerKind::Vec);
+        assert_eq!(vec_sym_proof.index_ty(), u32_ty);
+
+        let idx_0_7 =
+            IntPatTy::from_ranges(usize_ty, 64, false, &[IntInterval { lo: 0, hi: 7 }], a).unwrap();
+        let vec_pat_proof = vec_mut_contract
+            .discharge_int_pat(&idx_0_7)
+            .expect("0..=7 must discharge against Vec with min_len 8");
+        assert_eq!(vec_pat_proof.index_ty(), usize_ty);
+        assert_eq!(vec_pat_proof.assume_bounds_hint().known_max_idx, Some(7));
+
+        // 4. `Soa<Row>` generalizing `SymLen` onto `Index` / `IndexMut` across all columns!
+        let soa_len = SymLen(13);
+        let soa_layout = SoaColumnLayout::new(
+            soa_row_ty,
+            soa_len,
+            &[("pos", u32_ty), ("vel", u64_ty), ("mass", u32_ty)],
+            a,
+        )
+        .unwrap();
+        let soa_assoc = AssocRefinement::soa(index_trait, &soa_layout).with_exact_len(32);
+        let soa_index = TraitIndexRefinement::index(soa_assoc, soa_row_ty);
+        let soa_index_mut = soa_index.as_index_mut();
+        let soa_idx = soa_layout.index_ty(IdxIntTy::U32);
+
+        let pos_proof = soa_index
+            .discharge_soa_column(&soa_layout, "pos", &soa_idx)
+            .expect("Soa pos column symbolic index must discharge");
+        assert_eq!(pos_proof.trait_kind(), IndexTraitKind::Index);
+        assert_eq!(pos_proof.output_ty(), u32_ty);
+        assert_eq!(pos_proof.sym_len(), soa_len);
+
+        let vel_proof = soa_index_mut
+            .discharge_soa_column(&soa_layout, "vel", &soa_idx)
+            .expect("Soa vel column mutable symbolic index must discharge");
+        assert_eq!(vel_proof.trait_kind(), IndexTraitKind::IndexMut);
+        assert_eq!(vel_proof.output_ty(), u64_ty);
+        assert_eq!(vel_proof.sym_len(), soa_len);
+
+        let idx_0_31 =
+            IntPatTy::from_ranges(u32_ty, 32, false, &[IntInterval { lo: 0, hi: 31 }], a).unwrap();
+        let mass_pat_proof = soa_index_mut
+            .discharge_soa_column_int_pat(&soa_layout, "mass", &idx_0_31)
+            .expect("0..=31 must discharge against Soa column with exact_len 32");
+        assert_eq!(mass_pat_proof.output_ty(), u32_ty);
+        assert_eq!(mass_pat_proof.assume_bounds_hint().known_max_idx, Some(31));
+        assert_eq!(mass_pat_proof.assume_bounds_hint().known_min_len, 32);
+    }
+
+    #[test]
+    fn flux_assoc_refinement_rejects_out_of_bounds_and_mismatched_indices() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+
+        let index_trait = Def(220);
+        let vec_ty = cx.tys.adt(Def(221), List::EMPTY);
+        let soa_row_a = cx.tys.adt(Def(222), List::EMPTY);
+        let soa_row_b = cx.tys.adt(Def(223), List::EMPTY);
+        let u32_ty = Ty::uint(UintTy::U32);
+        let i32_ty = Ty::int(IntTy::I32);
+        let usize_ty = Ty::uint(UintTy::Usize);
+        let slice_u32 = cx.tys.slice(u32_ty);
+
+        let len_a = SymLen(30);
+        let len_b = SymLen(31);
+
+        // 1. Symbolic length mismatch: `idx: 0..len_b` rejected for `Vec` of `len_a`.
+        let vec_contract = TraitIndexRefinement::index(
+            AssocRefinement::vec(index_trait, vec_ty, len_a).with_min_len(8),
+            u32_ty,
+        );
+        let wrong_idx = LenRefinedIdx::uint(UintTy::U32, len_b);
+        assert_eq!(
+            vec_contract.discharge_len_refined(&wrong_idx),
+            Err(IndexBoundError::SymbolicLenMismatch { idx_len: len_b, receiver_len: len_a })
+        );
+
+        // 2. Off-by-one static upper bound: `0..=8` rejected when `known_min_len == 8`.
+        let oob_pat =
+            IntPatTy::from_ranges(usize_ty, 64, false, &[IntInterval { lo: 0, hi: 8 }], a).unwrap();
+        assert_eq!(
+            vec_contract.discharge_int_pat(&oob_pat),
+            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 8, known_min_len: 8 })
+        );
+
+        // 3. Unbounded symbolic slice (`known_min_len == 0`) refuses even `0..=0` statically.
+        let slice_contract =
+            TraitIndexRefinement::index(AssocRefinement::slice(index_trait, slice_u32, len_a), u32_ty);
+        let zero_pat =
+            IntPatTy::from_ranges(usize_ty, 64, false, &[IntInterval { lo: 0, hi: 0 }], a).unwrap();
+        assert_eq!(
+            slice_contract.discharge_int_pat(&zero_pat),
+            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 0, known_min_len: 0 })
+        );
+
+        // 4. Signed negative lower bound (`i32 is -1..=3`) rejected even when `3 < 8`.
+        let neg_pat =
+            IntPatTy::from_ranges(i32_ty, 32, true, &[IntInterval { lo: -1, hi: 3 }], a).unwrap();
+        assert_eq!(
+            vec_contract.discharge_int_pat(&neg_pat),
+            Err(IndexBoundError::NegativeIndex { min_value: -1 })
+        );
+
+        // 5. `Soa<C>` negative controls: nonexistent column, foreign index, and foreign layout.
+        let layout_a = SoaColumnLayout::new(soa_row_a, len_a, &[("x", u32_ty)], a).unwrap();
+        let layout_b = SoaColumnLayout::new(soa_row_b, len_b, &[("x", u32_ty)], a).unwrap();
+        let soa_contract = TraitIndexRefinement::index(
+            AssocRefinement::soa(index_trait, &layout_a).with_min_len(4),
+            soa_row_a,
+        );
+        let idx_a = layout_a.index_ty(IdxIntTy::U32);
+        let idx_b = layout_b.index_ty(IdxIntTy::U32);
+
+        assert_eq!(
+            soa_contract.discharge_soa_column(&layout_a, "missing", &idx_a),
+            Err(IndexBoundError::UnknownSoaColumn)
+        );
+        assert_eq!(
+            soa_contract.discharge_soa_column(&layout_a, "x", &idx_b),
+            Err(IndexBoundError::SymbolicLenMismatch { idx_len: len_b, receiver_len: len_a })
+        );
+        assert_eq!(
+            soa_contract.discharge_soa_column(&layout_b, "x", &idx_b),
+            Err(IndexBoundError::UnknownSoaColumn)
+        );
+        assert_eq!(
+            soa_contract.discharge_soa_column_int_pat(&layout_a, "x", &oob_pat),
+            Err(IndexBoundError::StaticUpperOutOfBounds { max_value: 8, known_min_len: 4 })
         );
     }
 }

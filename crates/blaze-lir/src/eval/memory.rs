@@ -1,5 +1,5 @@
 //! The reference evaluator's memory: one store of bytes for the whole run, every stack slot of
-//! every frame an allocation in it, and pointers as provenance plus offset (docs/v2/plan/design
+//! every frame an allocation in it, and pointers as provenance plus offset (docs/plan/design
 //! /lir.md, "Memory, pointers and provenance": "`ptr` [is] the target's pointer, distinct from
 //! its integer. This is what carries provenance"; "Bytes may be uninitialized and pointers carry
 //! provenance, as in Rust's abstract machine").
@@ -121,6 +121,20 @@ impl<A: Allocator + Clone> Memory<A> {
         self.bytes.resize(start, UNINIT);
         self.next = end;
         Some(base)
+    }
+
+    /// Allocates one dynamic stack allocation (`Op::DynAlloca`) in the active frame, live and
+    /// uninitialized, returning its run-wide slot id (automatically closed on frame return or
+    /// matching `Op::StackRestore`).
+    pub(super) fn dyn_alloc(&mut self, size: u32, align: u8) -> Option<u32> {
+        let id = self.next;
+        let next = id.checked_add(1).filter(|&n| n <= Val::NO_SLOT)?;
+        let start = self.bytes.len();
+        let end = start.checked_add(size as usize)?;
+        self.allocs.push(Alloc { id, start, size, align, live: true, kind: Kind::Stack });
+        self.bytes.resize(end, UNINIT);
+        self.next = next;
+        Some(id)
     }
 
     /// Closes the frame whose slot 0 is `base`, with any opened after it. Its ids stay used.

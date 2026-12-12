@@ -1,14 +1,16 @@
 //! Direct LIR Native Execution for Comptime (Tier 0 — Zero Wasm, Zero Subprocess, Zero `libc`).
 //!
 //! Compiles a pure Blaze LIR function (`blaze_lir::View`) straight through Blaze's own native
-//! optimizing tier (`blaze_emit::Sota`: SROA + Aegraph + Strength Reduction + LICM + DCE
+//! optimizing tier (`blaze_emit::Optimizer`: SROA + Aegraph + Strength Reduction + LICM + DCE
 //! + frameless AArch64 codegen), seals and places it with `blaze_tier::record::{seal, place}`
-//! into Blaze's own dual-mapped W^X [`blaze_inproc::exec::Executable`] (never RWX, never raw
+//! into Blaze's own W^X [`blaze_launch_rt::exec::Executable`] (never RWX, never raw
 //! `libc::mmap`, never `MAP_JIT`), and executes it directly in-process at native CPU speed.
 //!
 //! Together with `bstd::procs::hermetic` (Tier 1: macOS Seatbelt / Linux Landlock + seccomp for
 //! heavy ecosystem proc macros & C build scripts), this eliminates WebAssembly completely from
 //! Blaze's long-term compile-time execution architecture.
+
+#![blaze::host_glue]
 
 use core::time::Duration;
 
@@ -16,8 +18,8 @@ use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Symbol, Target};
 use blaze_core::wait::Clock;
-use blaze_emit::Sota;
-use blaze_inproc::exec::Executable;
+use blaze_emit::Optimizer;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::{VerifyError, func::View, verify};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::{
@@ -30,7 +32,7 @@ use blaze_tier::{
 pub struct DirectExecResult {
     /// Raw 64-bit return value in `x0`.
     pub value: u64,
-    /// Native code size emitted by `Sota` (bytes).
+    /// Native code size emitted by `Optimizer` (bytes).
     pub code_bytes: usize,
     /// Wall time spent optimizing + emitting + placing native machine code.
     pub compile_time: Duration,
@@ -41,12 +43,12 @@ pub struct DirectExecResult {
 /// Errors from direct native LIR comptime execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectExecError {
-    /// Current host architecture does not yet support direct in-process `Sota` execution.
+    /// Current host architecture does not yet support direct in-process `Optimizer` execution.
     UnsupportedHost,
     /// The LIR function failed verification, so it is outside the direct pure-comptime subset
     /// (route to Tier 1 `bstd::procs::hermetic` instead).
     Verify(VerifyError),
-    /// `Sota` made no code for the function (e.g., external symbols / syscalls).
+    /// `Optimizer` made no code for the function (e.g., external symbols / syscalls).
     Emit(TierError),
     /// The emitted code was not sealed into a record.
     Seal(FormError),
@@ -55,7 +57,7 @@ pub enum DirectExecError {
     /// The record was not placed into the code page.
     Place(PlaceError),
     /// Blaze's W^X `Executable` allocator failed to make the code page.
-    Exec(blaze_inproc::Error),
+    Exec(blaze_launch_rt::sys::SysError),
 }
 
 impl core::fmt::Display for DirectExecError {
@@ -66,8 +68,8 @@ impl core::fmt::Display for DirectExecError {
             Self::Emit(e) => write!(f, "LIR function requires Tier 1 hermetic execution: {e:?}"),
             Self::Seal(e) => write!(f, "LIR function requires Tier 1 hermetic execution: seal failed: {e:?}"),
             Self::Place(e) => write!(f, "LIR function requires Tier 1 hermetic execution: place failed: {e:?}"),
-            Self::Read(e) => write!(f, "blaze-inproc Executable failed: record read failed: {e:?}"),
-            Self::Exec(e) => write!(f, "blaze-inproc Executable failed: {e:?}"),
+            Self::Read(e) => write!(f, "blaze-launch-rt Executable failed: record read failed: {e:?}"),
+            Self::Exec(e) => write!(f, "blaze-launch-rt Executable failed: {e}"),
         }
     }
 }
@@ -97,7 +99,7 @@ impl Words for PureLeafWords {
     }
 }
 
-/// A compiled, executable native LIR comptime kernel backed by [`blaze_inproc::exec::Executable`]
+/// A compiled, executable native LIR comptime kernel backed by [`blaze_launch_rt::exec::Executable`]
 /// (strict W^X sealed RX memory, zero `libc`).
 #[cfg(all(target_arch = "aarch64", unix))]
 pub struct CompiledComptime {
@@ -108,14 +110,14 @@ pub struct CompiledComptime {
 
 #[cfg(all(target_arch = "aarch64", unix))]
 impl CompiledComptime {
-    /// Compiles and places a pure `blaze_lir::View` through `Sota` into a sealed W^X [`Executable`],
+    /// Compiles and places a pure `blaze_lir::View` through `Optimizer` into a sealed W^X [`Executable`],
     /// timing the compile on `clock`; the emitted code and its record live in `alloc` until placed.
     pub fn compile(view: View<'_>, clock: &dyn Clock, alloc: Alloc<'_>) -> Result<Self, DirectExecError> {
         let start = clock.now();
         let os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
         let machine = Machine { arch: Arch::Arm64, os, features: Machine::LSE };
         let verified = verify(view).map_err(DirectExecError::Verify)?;
-        let emitted = Sota::standalone().emit(verified, &PureNoNames, machine, alloc).map_err(DirectExecError::Emit)?;
+        let emitted = Optimizer::standalone().emit(verified, &PureNoNames, machine, alloc).map_err(DirectExecError::Emit)?;
 
         let sealed = seal(emitted).map_err(DirectExecError::Seal)?;
         let mut bytes: AVec<'_, u8> = Vec::new_in(alloc);
@@ -155,21 +157,21 @@ impl CompiledComptime {
 
     /// Invokes a 0-argument `() -> u64` pure comptime LIR function.
     pub fn call0(&self) -> u64 {
-        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Sota::standalone()`.
+        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Optimizer::standalone()`.
         let f: extern "C" fn() -> u64 = unsafe { self.exec.as_fn() };
         f()
     }
 
     /// Invokes a 1-argument `(u64) -> u64` pure comptime LIR function.
     pub fn call1(&self, a0: u64) -> u64 {
-        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Sota::standalone()`.
+        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Optimizer::standalone()`.
         let f: extern "C" fn(u64) -> u64 = unsafe { self.exec.as_fn() };
         f(a0)
     }
 
     /// Invokes a 2-argument `(u64, u64) -> u64` pure comptime LIR function.
     pub fn call2(&self, a0: u64, a1: u64) -> u64 {
-        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Sota::standalone()`.
+        // SAFETY: `self.exec` holds sealed AArch64 code verified by `Optimizer::standalone()`.
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { self.exec.as_fn() };
         f(a0, a1)
     }
@@ -212,9 +214,9 @@ mod tests {
     fn direct_lir_comptime_executes_loop_natively_without_wasm() {
         // Pure comptime kernel: sum(i * 8 + (n * 3)) for i in 0..n
         // Exercises SROA + Aegraph strength reduction (`* 8 -> shl 3`) + LICM (`n * 3` hoisted!)
-        // + frameless AArch64 execution through `blaze_inproc::exec::Executable` (zero Wasm, zero libc!).
+        // + frameless AArch64 execution through `blaze_launch_rt::exec::Executable` (zero Wasm, zero libc!).
         let alloc = blaze_own::testing::heap().alloc();
-        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
@@ -254,7 +256,7 @@ mod tests {
         let n_val: u64 = 10_000;
         let expected: u64 = (0..n_val).map(|k| k * 8 + n_val * 3).sum();
         let clock = blaze_core::wait::Monotonic::new();
-        let res = exec_lir_u64_1(view, n_val, &clock, alloc).expect("direct LIR Sota execution");
+        let res = exec_lir_u64_1(view, n_val, &clock, alloc).expect("direct LIR Optimizer execution");
         assert_eq!(res.value, expected);
         assert!(
             res.code_bytes <= 256,
@@ -262,7 +264,7 @@ mod tests {
             res.code_bytes
         );
         eprintln!(
-            "direct LIR Sota comptime (10k iters, zero Wasm, zero libc): value={} code={}B compile={:?} exec={:?}",
+            "direct LIR Optimizer comptime (10k iters, zero Wasm, zero libc): value={} code={}B compile={:?} exec={:?}",
             res.value, res.code_bytes, res.compile_time, res.exec_time
         );
     }

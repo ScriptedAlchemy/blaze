@@ -1,4 +1,4 @@
-//! `Io`: one handle to the process's driver (docs/v2/plan/design/std.md, "Io"). One concrete
+//! `Io`: one handle to the process's driver (docs/plan/design/std.md, "Io"). One concrete
 //! type, not a trait and not a generic parameter: inside is the target's
 //! [`blaze_core::Native`] driver or [`blaze_core::sim::Sim`], picked when the `Io` is made.
 //!
@@ -10,7 +10,7 @@
 //!
 //! **How a call waits, in S1.** Every call waits through the one wait, [`Cx::wait`]. The
 //! spec parks the calling task on the scheduler; S1's layout is `Inline` (a task runs to
-//! completion at its spawn, docs/v2/plan/design/std.md "Layouts"), so the wait polls the driver
+//! completion at its spawn, docs/plan/design/std.md "Layouts"), so the wait polls the driver
 //! on the calling thread through [`Io::poll`], the seam a fiber park replaces (it would hand the
 //! tag to the scheduler and park instead of polling). A completion of another tag that a poll brings is kept for its waiter; one of a
 //! wait that already stopped is dropped as it arrives. In the simulation a poll that brings
@@ -18,7 +18,7 @@
 //! moved to the deadline, as a real wait would sleep to it.
 //!
 //! **What the host offers** ([`Offers`]) is a table fixed when the `Io` is made
-//! (docs/v2/plan/design/std.md, "When a capability is missing"): every root accessor
+//! (docs/plan/design/std.md, "When a capability is missing"): every root accessor
 //! ([`Io::fs`], [`Io::net`], ...) is an `Option`, `None` for a capability the host withholds,
 //! and each has a `need_` form ([`Io::need_fs`], ...) for the common case where `main` requires
 //! it, whose [`Missing`] names it. A native `Io` offers what its target can
@@ -40,11 +40,15 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{fmt, time::Duration};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 use blaze_core::{
     Completion, Done, Driver, Effect, FileName, Tag,
-    lock::Lock,
+    lock::{Lock, LockGuard},
     sim::{Faults, Sim},
     wait::Deadline,
 };
@@ -105,7 +109,7 @@ pub(crate) use blaze_core::threads::inline::Lent;
 pub(crate) use fast::ReadAllLent;
 
 /// The bounds bstd would otherwise pick for its caller, said once where the [`Io`] is made
-/// (docs/v2/plan/design/std.md, "The second rule": a bound is an argument, never a default).
+/// (docs/plan/design/std.md, "The second rule": a bound is an argument, never a default).
 /// A world is made with one ([`SimWorld::limits`], [`NativeWorld::limits`]); there is no
 /// `Default`. [`Limits::USUAL`] is a named value, written at the call like any other.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,7 +167,7 @@ type NativeDriver = blaze_core::Native;
 
 /// The driver inside an [`Io`].
 enum Backend {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     // alloc: once per process, the driver.
     Native(Box<NativeDriver>),
     // alloc: once per simulated world.
@@ -176,7 +180,7 @@ enum Backend {
 impl Backend {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.submit(effects),
             Backend::Sim(sim) => sim.submit(effects),
             Backend::Guest(guest) => guest.submit(effects),
@@ -185,7 +189,7 @@ impl Backend {
 
     fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.poll(out, until),
             Backend::Sim(sim) => sim.poll(out, until),
             Backend::Guest(guest) => guest.poll(out),
@@ -194,7 +198,7 @@ impl Backend {
 
     fn now(&self) -> Duration {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.now(),
             Backend::Sim(sim) => sim.now(),
             Backend::Guest(guest) => guest.now(),
@@ -203,7 +207,7 @@ impl Backend {
 
     fn wall_ns(&self) -> u64 {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.wall_ns(),
             Backend::Sim(sim) => sim.wall_ns(),
             Backend::Guest(guest) => guest.wall_ns(),
@@ -212,7 +216,7 @@ impl Backend {
 
     fn boot(&self) -> Result<blaze_core::Boot, blaze_core::NoBoot> {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.boot(),
             Backend::Sim(sim) => Driver::boot(&**sim),
             // A guest's host table carries no boot: the guest says so, never a made-up one.
@@ -227,7 +231,7 @@ impl Backend {
     /// stream. A simulated world's streams are its [`SimHost`]'s ([`Io::write_out`]).
     fn write_out(&mut self, stream: Stream, parts: &[&[u8]]) -> Result<(), String> {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => crate::rt::write_out(stream, parts),
             // alloc: an error's message.
             Backend::Sim(_) => Err(String::from("bstd: a simulated world's streams are its host's, and it has none")),
@@ -241,7 +245,7 @@ impl Backend {
     /// [`SimWorld::ttys`]), so its backend has none; the hosted wire does not carry it yet.
     fn tty(&mut self, stream: Stream) -> crate::term::Tty {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => crate::rt::tty::read(stream),
             Backend::Sim(_) | Backend::Guest(_) => crate::term::Tty::NotTerminal,
         }
@@ -255,7 +259,7 @@ impl Backend {
     /// that every later delay overflowed).
     fn idle_until(&mut self, until: Deadline) {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => {}
             // Every escaped effect completed inside its call: nothing is left to come.
             Backend::Guest(_) => {}
@@ -273,7 +277,7 @@ impl Backend {
     /// `main` drains ([`Io::drain`]), and a test's view.
     fn in_flight(&self) -> usize {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(driver) => driver.in_flight(),
             Backend::Sim(sim) => sim.in_flight(),
             Backend::Guest(guest) => guest.in_flight(),
@@ -282,7 +286,7 @@ impl Backend {
 
     fn sim(&mut self) -> Option<&mut Sim> {
         match self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => None,
             Backend::Sim(sim) => Some(sim),
             Backend::Guest(_) => None,
@@ -361,6 +365,7 @@ struct World {
 }
 
 /// One handle to the process's driver. Cloning it copies authority it holds and adds none.
+#[blaze::capability]
 pub struct Io {
     reach: Reach,
     offers: Offers,
@@ -375,6 +380,7 @@ pub struct Io {
 // more on the hosted hello's path (ladder README, "What the hosted hello executes"); the
 // `Copy` fields are copied.
 impl Clone for Io {
+    #[blaze::nopanic(trusted = "Arc::clone only aborts on isize::MAX refcount overflow")]
     fn clone(&self) -> Io {
         Io { reach: blaze_own::Share::share(&self.reach), offers: self.offers, limits: self.limits, plant: self.plant, peer_temp: self.peer_temp }
     }
@@ -444,8 +450,8 @@ impl Escape {
 macro_rules! offers {
     ($($(#[$doc:meta])* $name:ident,)*) => {
         /// Which capabilities a host offers: a table fixed when the [`Io`] is made, never
-        /// discovered by an op failing halfway through (docs/v2/plan/design/std.md, "When a
-        /// capability is missing"). One flag a root capability; a small `Copy` value.
+        /// discovered by an op failing halfway through (docs/plan/design/std.md, "When a
+                /// capability is missing"). One flag a root capability; a small `Copy` value.
         #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
         pub struct Offers {
             $($(#[$doc])* pub $name: bool,)*
@@ -782,7 +788,7 @@ impl Io {
     /// itself. Its one home is [`Io::native_in`], which takes the root (`&blaze_core::Os`);
     /// this form goes in batch B1 (port27/bstd-capabilities.md) with its callers moved to
     /// `native_in` (an entry's `Os::process()`, a test's `bstd::test::native`).
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn native(world: NativeWorld<'_>) -> Result<Io, OpenError> {
         Io::native_in(blaze_core::Os::process(), world)
     }
@@ -831,7 +837,14 @@ impl Io {
         // clone: the world's environment and command line, `Arc`s.
         let (env, args) = (start.env.clone(), start.args.clone());
         // Chosen once, from the driver, before it moves under the lock.
-        let beside = fast::Beside::of(&start.driver, limits.trace_most);
+        #[cfg(target_os = "linux")]
+        let linux_root = start.native_root_dir.as_ref().map(blaze_own::Share::share);
+        let beside = fast::Beside::of(
+            &start.driver,
+            limits.trace_most,
+            #[cfg(target_os = "linux")]
+            linux_root,
+        );
         Io {
             // alloc: once per world.
             reach: Reach::Shared { world: Arc::new(Lock::new("bstd.io.world", World::new(start))), env, args, beside, workers },
@@ -1201,7 +1214,7 @@ impl Io {
         let mut world = self.world().lock();
         let World { driver, .. } = &mut *world;
         match driver {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Backend::Native(_) => matches!(crate::rt::tty::read_fd(0), crate::term::Tty::Terminal(_)),
             Backend::Sim(_) | Backend::Guest(_) => false,
         }
@@ -1697,7 +1710,7 @@ impl Io {
     /// ([`crate::fs::Fs::home`]): this world's limits, no environment, no arguments, nothing
     /// above its root, one file thread. `None` when this world is not native: the simulation
     /// keeps every tree under its one root, and a hosted guest has no second tree.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn beside(&self, root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         let Reach::Shared { world, .. } = &self.reach else { return None };
         if !matches!(world.lock().driver, Backend::Native(_)) {
@@ -1718,7 +1731,7 @@ impl Io {
     }
 
     /// No native driver on this target: no second tree.
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(crate) fn beside(&self, _root: &crate::rt::RootPath) -> Option<Result<Io, OpenError>> {
         None
     }
@@ -1732,7 +1745,7 @@ impl Io {
     pub(crate) fn keeps_journal(&self) -> bool {
         match &self.reach {
             Reach::Shared { world, .. } => match &world.lock().driver {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 Backend::Native(_) => cfg!(any(target_os = "macos", windows)),
                 Backend::Sim(sim) => sim.journal() != blaze_core::sim::Journal::None,
                 Backend::Guest(_) => false,
@@ -1742,9 +1755,12 @@ impl Io {
     }
 
     /// Whether this world is the simulation's.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    #[blaze::nonblocking]
     pub(crate) fn is_sim(&self) -> bool {
         match &self.reach {
-            Reach::Shared { world, .. } => matches!(world.lock().driver, Backend::Sim(_)),
+            Reach::Shared { beside, .. } => beside.has_disk,
             Reach::Hosted => false,
         }
     }
@@ -1794,9 +1810,18 @@ impl Io {
             kind = effect.metered();
             effect
         };
-        let done = match self.inline_files() {
-            Some(files) => self.call_inline(cx, files, effect),
-            None => {
+        let done = if let Some(files) = self.inline_files() {
+            self.call_inline(cx, files, effect)
+        } else {
+            #[cfg(target_os = "linux")]
+            if let Some(root_fd) = self.linux_root_fd() {
+                self.call_linux_inline(cx, root_fd, effect)
+            } else {
+                let tag = self.submit(effect);
+                cx.wait(self, tag, Ends::Once)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
                 let tag = self.submit(effect);
                 cx.wait(self, tag, Ends::Once)
             }
@@ -1819,7 +1844,7 @@ impl Io {
 
     /// `effect` of a fresh tag, handed to the driver now.
     pub(crate) fn submit(&self, effect: impl FnOnce(Tag) -> Effect) -> Tag {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         let effect = fast::stamp(&mut world, effect);
         let tag = effect.tag();
         self.hand_over(world, effect);
@@ -1831,7 +1856,7 @@ impl Io {
     /// removed). Changes by another process are not seen: blaze-core's `Meta` carries no
     /// inode or change time to compare (std.md, "still implicit").
     pub(crate) fn generation(&self, name: &FileName) -> u64 {
-        self.world().lock().changed.get(name).copied().unwrap_or(0)
+        self.lock_urgent().changed.get(name).copied().unwrap_or(0)
     }
 
     /// Reserves the next staging identity. Real worlds seed their sequence from the driver
@@ -1865,7 +1890,7 @@ impl Io {
 
     /// A world-local ordinal for a reservation's PID-qualified scratch name.
     pub(crate) fn fresh(&self) -> u64 {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         if let Some(slot) = self.peer_temp
             && let Some(entry) = world.peer_temps.get_mut(slot)
         {
@@ -1890,9 +1915,9 @@ impl Io {
         if let Some(slot) = self.peer_temp {
             return world.lock().peer_temps.get(slot).and_then(|entry| entry.1);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let is_native = matches!(world.lock().driver, Backend::Native(_));
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let is_native = false;
         if !is_native {
             return None;
@@ -2041,21 +2066,191 @@ impl Io {
         Ok(())
     }
 
+    fn poll_wake(&self) -> Option<&fast::PollWake> {
+        match &self.reach {
+            Reach::Shared { beside, .. } => beside.trace.poll_wake.as_ref(),
+            Reach::Hosted => None,
+        }
+    }
+
+    /// Acquires the world lock for a short non-polling operation (`submit`, `take`, `forget`,
+    /// `fresh`, inline-fallthrough effects): if another thread is blocked inside `driver.poll`,
+    /// wakes it via the driver's waker so submitters are never starved behind a poller's timeout.
+    pub(super) fn lock_urgent(&self) -> LockGuard<'_, World> {
+        let lock = self.world();
+        if let Some(guard) = lock.try_lock() {
+            if let Some(pw) = self.poll_wake() {
+                pw.note_acquire();
+            }
+            return guard;
+        }
+        let Some(pw) = self.poll_wake() else {
+            return lock.lock();
+        };
+        pw.urgent_waiters.fetch_add(1, Ordering::SeqCst);
+        let _dec = DecWaiter(&pw.urgent_waiters);
+        if pw.polling.load(Ordering::SeqCst) {
+            pw.wake();
+        }
+        let guard = lock.lock();
+        pw.note_acquire();
+        guard
+    }
+
+    /// Acquires the world lock for a poll up to `until`: if another thread is already blocked
+    /// inside `driver.poll` with a later deadline, wakes it so the shorter deadline is honoured.
+    fn lock_for_poll(&self, until: Deadline) -> LockGuard<'_, World> {
+        let lock = self.world();
+        if let Some(guard) = lock.try_lock() {
+            if let Some(pw) = self.poll_wake() {
+                pw.note_acquire();
+            }
+            return guard;
+        }
+        let Some(pw) = self.poll_wake() else {
+            return lock.lock();
+        };
+        let my_ns = deadline_ns(until);
+        pw.poll_waiters.fetch_add(1, Ordering::SeqCst);
+        let _dec = DecWaiter(&pw.poll_waiters);
+        pw.min_waiter_ns.fetch_min(my_ns, Ordering::SeqCst);
+        if pw.polling.load(Ordering::SeqCst) && my_ns < pw.poll_until_ns.load(Ordering::Acquire) {
+            pw.wake();
+        }
+        let guard = lock.lock();
+        pw.note_acquire();
+        guard
+    }
+
+    fn handoff_to_waiters(&self, pw: &fast::PollWake, until: Deadline, include_pollers: bool) {
+        let before = pw.acquires.load(Ordering::Acquire);
+        let waiting = pw.urgent_waiters.load(Ordering::Acquire) > 0
+            || (include_pollers && pw.poll_waiters.load(Ordering::Acquire) > 0);
+        if !waiting {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Reach::Shared { beside: fast::Beside { time: fast::Time::Native(clock), .. }, .. } = &self.reach {
+            pw.handoff_waiters.fetch_add(1, Ordering::SeqCst);
+            let _dec = DecWaiter(&pw.handoff_waiters);
+            let still_waiting = pw.urgent_waiters.load(Ordering::SeqCst) > 0
+                || (include_pollers && pw.poll_waiters.load(Ordering::SeqCst) > 0);
+            if still_waiting && pw.acquires.load(Ordering::SeqCst) == before {
+                let cap = Deadline::after(blaze_core::wait::Clock::now(clock), Duration::from_millis(2)).min(until);
+                let low = blaze_int::Int::truncate_to::<u32>(before);
+                if blaze_core::wait::wait_shared("bstd.io.world.handoff", &pw.acquires, low, cap, clock).is_err() {
+                    yield_thread();
+                }
+            }
+            return;
+        }
+        yield_thread();
+    }
+
+    fn poll_matching<T>(
+        &self,
+        until: Deadline,
+        mut find: impl FnMut(&mut World) -> Option<T>,
+    ) -> PollStep<T> {
+        let mut got_yields = 0u32;
+        loop {
+            let mut world = self.lock_for_poll(until);
+            if let Some(found) = find(&mut world) {
+                return PollStep::Found(found);
+            }
+            if let Some(pw) = self.poll_wake() {
+                let yield_for_urgent = pw.urgent_waiters.load(Ordering::Acquire) > 0;
+                let yield_for_got = !world.got.is_empty()
+                    && pw.poll_waiters.load(Ordering::Acquire) > 0
+                    && got_yields < 4;
+                if yield_for_urgent || yield_for_got {
+                    if !yield_for_urgent {
+                        got_yields += 1;
+                    }
+                    drop(world);
+                    self.handoff_to_waiters(pw, until, yield_for_got);
+                    if until.passed(self.now()) {
+                        return PollStep::Polled(0);
+                    }
+                    continue;
+                }
+                // `Beside::of` requested a waker from the native driver (`waker_given = true`),
+                // so preserve the `in_flight == 0` non-blocking contract here.
+                if world.driver.in_flight() == 0 {
+                    return PollStep::Polled(0);
+                }
+                let waiter_cap = pw.min_waiter_ns.swap(u64::MAX, Ordering::AcqRel);
+                let poll_until = if waiter_cap < deadline_ns(until) {
+                    Deadline::at(Duration::from_nanos(waiter_cap))
+                } else {
+                    until
+                };
+                pw.poll_until_ns.store(deadline_ns(poll_until), Ordering::Release);
+                pw.polling.store(true, Ordering::SeqCst);
+                if pw.urgent_waiters.load(Ordering::SeqCst) > 0 {
+                    pw.polling.store(false, Ordering::Release);
+                    drop(world);
+                    self.handoff_to_waiters(pw, until, false);
+                    if until.passed(self.now()) {
+                        return PollStep::Polled(0);
+                    }
+                    continue;
+                }
+                let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
+                let moved = driver.poll(polled, poll_until);
+                pw.polling.store(false, Ordering::Release);
+                for completion in polled.drain(..) {
+                    if let Some(disk) = disk.as_deref_mut() {
+                        disk.completed(&completion);
+                    }
+                    keep(got, abandoned, completion);
+                }
+                let found = find(&mut world);
+                let wake_others = moved > 0 || !world.got.is_empty();
+                drop(world);
+                if pw.urgent_waiters.load(Ordering::Acquire) > 0
+                    || (wake_others && pw.poll_waiters.load(Ordering::Acquire) > 0)
+                {
+                    self.handoff_to_waiters(pw, until, wake_others);
+                }
+                return match found {
+                    Some(hit) => PollStep::Found(hit),
+                    None => PollStep::Polled(moved),
+                };
+            }
+            let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
+            let moved = driver.poll(polled, until);
+            for completion in polled.drain(..) {
+                if let Some(disk) = disk.as_deref_mut() {
+                    disk.completed(&completion);
+                }
+                keep(got, abandoned, completion);
+            }
+            if moved == 0 {
+                driver.idle_until(until);
+            }
+            return match find(&mut world) {
+                Some(hit) => PollStep::Found(hit),
+                None => PollStep::Polled(moved),
+            };
+        }
+    }
+
     /// The tag's waiter is gone: its completions are dropped as they arrive.
     pub(crate) fn forget(&self, tag: Tag, ends: Ends) {
-        self.world().lock().abandoned.push((tag, ends));
+        self.lock_urgent().abandoned.push((tag, ends));
     }
 
     /// The next completion of `tag`, if one was polled: taken for its waiter.
     pub(crate) fn take(&self, tag: Tag) -> Option<Done> {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         let at = world.got.iter().position(|it| it.tag == tag)?;
         Some(world.got.remove(at).done)
     }
 
     /// The first already-polled completion matching any tag in `tags`, returning `(index, done)`.
     pub(crate) fn take_any(&self, tags: &[Tag]) -> Option<(usize, Done)> {
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         for (pos, item) in world.got.iter().enumerate() {
             if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
                 let done = world.got.remove(pos).done;
@@ -2068,26 +2263,25 @@ impl Io {
     /// Checks for an already-polled completion of `tag` and, only if none is waiting, runs one
     /// poll of the driver under the same world lock — preventing a multi-thread lost-wakeup where
     /// another task reaps `tag` between `take` and `poll`.
-    pub(crate) fn take_or_poll(&self, tag: Tag, until: Deadline) -> Result<Done, usize> {
-        let mut world = self.world().lock();
-        if let Some(at) = world.got.iter().position(|it| it.tag == tag) {
-            return Ok(world.got.remove(at).done);
-        }
-        let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
-        let moved = driver.poll(polled, until);
-        for completion in polled.drain(..) {
-            if let Some(disk) = disk.as_deref_mut() {
-                disk.completed(&completion);
+    pub(crate) fn take_or_poll(&self, tag: Tag, until: Deadline) -> PollStep<Done> {
+        self.poll_matching(until, |world| {
+            let at = world.got.iter().position(|it| it.tag == tag)?;
+            Some(world.got.remove(at).done)
+        })
+    }
+
+    /// Checks for an already-polled completion matching any tag in `tags` and, only if none is
+    /// waiting, runs one poll of the driver under the same world lock.
+    pub(crate) fn take_any_or_poll(&self, tags: &[Tag], until: Deadline) -> PollStep<(usize, Done)> {
+        self.poll_matching(until, |world| {
+            for (pos, item) in world.got.iter().enumerate() {
+                if let Some(idx) = tags.iter().position(|&t| t == item.tag) {
+                    let done = world.got.remove(pos).done;
+                    return Some((idx, done));
+                }
             }
-            keep(got, abandoned, completion);
-        }
-        if moved == 0 {
-            driver.idle_until(until);
-        }
-        if let Some(at) = world.got.iter().position(|it| it.tag == tag) {
-            return Ok(world.got.remove(at).done);
-        }
-        Err(moved)
+            None
+        })
     }
 
     /// One poll of the driver, waiting at most until `until`: what it brought kept for each
@@ -2095,20 +2289,46 @@ impl Io {
     /// moved nothing moves the simulation's clock to `until`, as a real wait sleeps to it. The
     /// step of [`Cx::wait`], the one wait.
     pub(crate) fn poll(&self, until: Deadline) -> usize {
-        let mut world = self.world().lock();
-        let World { driver, polled, got, abandoned, disk, .. } = &mut *world;
-        let moved = driver.poll(polled, until);
-        for completion in polled.drain(..) {
-            if let Some(disk) = disk.as_deref_mut() {
-                disk.completed(&completion);
-            }
-            keep(got, abandoned, completion);
+        match self.poll_matching::<()>(until, |_| None) {
+            PollStep::Found(()) => 0,
+            PollStep::Polled(moved) => moved,
         }
-        if moved == 0 {
-            driver.idle_until(until);
-        }
-        moved
     }
+}
+
+/// Outcome of one atomic check-or-poll step on an [`Io`] world.
+pub(crate) enum PollStep<T> {
+    /// A matching completion was already queued or arrived during this poll.
+    Found(T),
+    /// No matching completion arrived; this many completions moved across the driver.
+    Polled(usize),
+}
+
+struct DecWaiter<'a>(&'a AtomicU32);
+
+impl Drop for DecWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn yield_thread() {
+    #[cfg(unix)]
+    if blaze_sys::posix::proc::sched_yield().is_err() {
+        core::hint::spin_loop();
+    }
+    #[cfg(windows)]
+    blaze_sys::windows::threading::switch_to_thread();
+    #[cfg(not(any(unix, windows)))]
+    core::hint::spin_loop();
+}
+
+#[inline]
+fn deadline_ns(until: Deadline) -> u64 {
+    until
+        .finite()
+        .map_or(u64::MAX, |d| blaze_int::Int::saturate::<u64>(d.get().as_nanos()))
 }
 
 /// `completion` kept for its waiter, or dropped when its waiter stopped.
@@ -2136,6 +2356,7 @@ fn touch(touched: &mut Vec<(FileName, bool)>, effect: &Effect) {
         | Effect::Read { file, .. }
         | Effect::ReadInto { file, .. }
         | Effect::ReadLink { file, .. }
+        | Effect::ReadAdvise { file, .. }
         | Effect::Stat { file, .. }
         | Effect::Lstat { file, .. }
         | Effect::Map { file, .. } => named(file, false),
@@ -2144,11 +2365,14 @@ fn touch(touched: &mut Vec<(FileName, bool)>, effect: &Effect) {
         | Effect::Barrier { file, .. }
         | Effect::WriteBack { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::Allocate { file, .. }
+        | Effect::Discard { file, .. }
         | Effect::MapWrite { file, .. }
         | Effect::Write { file, .. }
         | Effect::WriteUnsynced { file, .. }
         | Effect::WriteAt { file, .. }
         | Effect::WriteFrom { file, .. }
+        | Effect::WriteMany { file, .. }
         | Effect::Mode { file, .. }
         | Effect::Seal { file, .. }
         | Effect::Times { file, .. }
@@ -2160,6 +2384,10 @@ fn touch(touched: &mut Vec<(FileName, bool)>, effect: &Effect) {
         | Effect::Link { from, to, .. } => {
             named(from, true);
             named(to, true);
+        }
+        Effect::Swap { a, b, .. } => {
+            named(a, true);
+            named(b, true);
         }
         // A copy of a file's data reads `from` and makes `to`.
         Effect::CopyData { from, to, .. } => {
@@ -2230,11 +2458,14 @@ fn change(changed: &mut BTreeMap<FileName, u64>, effect: &Effect, stamp: u64) {
     match effect {
         Effect::Append { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::Allocate { file, .. }
+        | Effect::Discard { file, .. }
         | Effect::MapWrite { file, .. }
         | Effect::Write { file, .. }
         | Effect::WriteUnsynced { file, .. }
         | Effect::WriteAt { file, .. }
-        | Effect::WriteFrom { file, .. } => {
+        | Effect::WriteFrom { file, .. }
+        | Effect::WriteMany { file, .. } => {
             // clone: the table's key, a refcount.
             changed.insert(file.clone(), stamp);
         }
@@ -2247,14 +2478,19 @@ fn change(changed: &mut BTreeMap<FileName, u64>, effect: &Effect, stamp: u64) {
             // clone: the table's key, a refcount.
             changed.insert(to.clone(), stamp);
         }
+        Effect::Swap { a, b, .. } => {
+            // clone: the table's keys, refcounts.
+            changed.insert(a.clone(), stamp);
+            changed.insert(b.clone(), stamp);
+        }
         Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => {
             // clone: the table's key, a refcount.
             changed.insert(to.clone(), stamp);
         }
         // Everything else leaves every file's bytes and names as they were: a barrier orders
-        // what was written and a prewarm asks the page cache to read ahead, as a sync and a
-        // write-back change no byte.
-        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::ReadLink { .. } | Effect::Sync { .. } | Effect::Barrier { .. } | Effect::Prewarm { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. } => {}
+        // what was written and a prewarm/read-advise asks the page cache to read ahead, as a sync
+        // and a write-back change no byte.
+        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::ReadLink { .. } | Effect::ReadAdvise { .. } | Effect::Sync { .. } | Effect::Barrier { .. } | Effect::Prewarm { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. } | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. } | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. } => {}
     }
 }
 

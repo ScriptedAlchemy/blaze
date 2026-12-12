@@ -13,12 +13,9 @@ blaze-core	libc
 blaze-http	bytes
 blaze-http	quinn-proto
 blaze-http	rustls
-blaze-inproc-rt	libc
 blaze-ladder	libc
 blaze-launch-rt	libc
 blaze-proc-macro	libc
 blaze-proc-macro	tracing
 blaze-proc-macro	wasmtime
 blaze-remote	ring
-blaze-wasi	wasmtime
-stdx	stacker

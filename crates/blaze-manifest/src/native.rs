@@ -1,4 +1,4 @@
-//! A workspace's pinned native inputs (docs/v2/plan/design/native-inputs.md, D232): the root
+//! A workspace's pinned native inputs (docs/plan/design/native-inputs.md, D232): the root
 //! manifest's `[workspace.metadata.blaze.native.<name>]` tables and the pin file each names,
 //! read strictly. A key the reader does not know is an error naming it, its path and the known
 //! keys (blaze-data's [`Cursor::fields`]); nothing is guessed or defaulted past what is written
@@ -25,7 +25,6 @@
 //! (rule 21). Fetching, verifying and unpacking the archive is blaze-fetch's `native`. Pure:
 //! text in, a table or a refusal out.
 
-use core::alloc::Allocator;
 use core::fmt;
 use core::ops::Range;
 
@@ -126,14 +125,14 @@ impl core::error::Error for NativeRefused<'_> {}
 impl<'a> NativeInputs<'a> {
     /// The native inputs `manifest` (the workspace root's, already read) declares; none when it
     /// has no `[workspace.metadata.blaze.native]`.
-    pub fn read<A: Allocator>(manifest: &Document<'_, A>, alloc: Alloc<'a>) -> Result<NativeInputs<'a>, NativeRefused<'a>> {
+    pub fn read(manifest: &Document<'_, '_>, alloc: Alloc<'a>) -> Result<NativeInputs<'a>, NativeRefused<'a>> {
         let mut inputs = Vec::new_in(alloc);
         let root = manifest.root();
         let Some(table) = root.get("workspace").and_then(|w| w.get("metadata")).and_then(|m| m.get("blaze")).and_then(|b| b.get("native")) else {
             return Ok(NativeInputs { inputs });
         };
         let value = table.to_value_in(alloc);
-        let refuse = |at: &blaze_toml::Item<'_, '_, A>, error: ShapeError<Alloc<'a>>| {
+        let refuse = |at: &blaze_toml::Item<'_, '_, '_>, error: ShapeError<Alloc<'a>>| {
             let (line, column) = at.line_col();
             NativeRefused { line, column, span: at.span(), error }
         };
@@ -161,11 +160,35 @@ impl<'a> NativeInputs<'a> {
     }
 
     /// Each input `package`'s script is given, `on` saying which of its features are on.
-    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> impl Iterator<Item = &'s NativeInput<'a>> + 's
+    pub fn granted<'s>(&'s self, package: &'s str, on: &'s dyn Fn(&str) -> bool) -> Granted<'s, 'a>
     where
         'a: 's,
     {
-        self.inputs.iter().filter(move |input| input.granted(package, on))
+        Granted { iter: self.inputs.iter(), package, on }
+    }
+}
+
+/// Iterator over the [`NativeInput`]s granted to a package ([`NativeInputs::granted`]).
+pub struct Granted<'s, 'a> {
+    iter: core::slice::Iter<'s, NativeInput<'a>>,
+    package: &'s str,
+    on: &'s dyn Fn(&str) -> bool,
+}
+
+impl<'s, 'a> Iterator for Granted<'s, 'a> {
+    type Item = &'s NativeInput<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(input) = self.iter.next() {
+            if input.granted(self.package, self.on) {
+                return Some(input);
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.iter.len()))
     }
 }
 

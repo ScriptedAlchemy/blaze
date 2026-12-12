@@ -1,6 +1,6 @@
 [package]
 name = "blaze-std"
-description = "bstd, blaze's own capability-based standard library (docs/v2/plan/design/std.md): one Io over blaze-core's drivers and its simulation, capabilities made only from it or by narrowing, a task context (Cx) with a deadline, cancellation, a span and a frame, and memory from named allocators; and the facade over blaze's piece crates (mem, vec, boxed, rows, soa, text, bits, paths, bytes, map, set, id, sync, cell, sort, digest, record, report, quic, http, test)"
+description = "bstd, blaze's own capability-based standard library (docs/plan/design/std.md): one Io over blaze-core's drivers and its simulation, capabilities made only from it or by narrowing, a task context (Cx) with a deadline, cancellation, a span and a frame, and memory from named allocators; and the facade over blaze's piece crates (mem, vec, boxed, rows, soa, text, bits, paths, bytes, map, set, id, sync, cell, sort, digest, record, report, quic, http, test)"
 publish = false
 
 version.workspace = true
@@ -72,9 +72,9 @@ blaze-sha1.workspace = true
 blaze-spin.workspace = true
 # Pure `#![no_std]` leaf battery crates re-exported under `bstd::*` (zero third-party deps):
 # `bstd::base64`, `bstd::toml`, `bstd::semver`, `bstd::tar`, `bstd::search`, `bstd::bitflags`,
-# `bstd::tab`, `bstd::crypto::ed25519`, `bstd::digest::sha512`, `bstd::glob`, `bstd::unicode`,
-# `bstd::math`, `bstd::units`, `bstd::int`, `bstd::h2`, `bstd::columns`, `bstd::arrow`,
-# `bstd::sort` (`blaze-sort` + `blaze-radix`), `bstd::hex`, and `bstd::compress` /
+# `bstd::tab`, `bstd::crypto::ed25519`, `bstd::crypto::pqc`, `bstd::digest::sha512`, `bstd::digest::sha3_256`,
+# `bstd::glob`, `bstd::unicode`, `bstd::math`, `bstd::units`, `bstd::int`, `bstd::h2`, `bstd::columns`,
+# `bstd::arrow`, `bstd::sort` (`blaze-sort` + `blaze-radix`), `bstd::hex`, and `bstd::compress` /
 # `bstd::digest::{Crc32, Adler32}`.
 blaze-arrow-ipc.workspace = true
 blaze-base64.workspace = true
@@ -86,11 +86,13 @@ blaze-columns.workspace = true
 blaze-deflate.workspace = true
 blaze-ecs.workspace = true
 blaze-ed25519.workspace = true
+blaze-pqc.workspace = true
 blaze-glob.workspace = true
 blaze-h2.workspace = true
 blaze-int.workspace = true
 blaze-math.workspace = true
 blaze-memchr.workspace = true
+blaze-search.workspace = true
 blaze-semver.workspace = true
 blaze-sort.workspace = true
 blaze-tab.workspace = true
@@ -102,11 +104,17 @@ blaze-unicode.workspace = true
 blaze-units.workspace = true
 # bstd::git: sans-IO Starship-class Git prompt and status core driven over bstd::fs.
 blaze-git = { workspace = true, optional = true }
+# bstd::cad: pure `#![no_std]` sans-IO implicit/mesh CAD, PBR, 3D-print DFM, and garment cloth stack.
+blaze-cad = { workspace = true, optional = true }
+blaze-cad-cloth = { workspace = true, optional = true }
+blaze-cad-field = { workspace = true, optional = true }
+blaze-cad-mesh = { workspace = true, optional = true }
+blaze-cad-out = { workspace = true, optional = true }
+blaze-cad-picture = { workspace = true, optional = true }
+blaze-cad-print = { workspace = true, optional = true }
+blaze-pbr = { workspace = true, optional = true }
 
-# bstd::video's VideoToolbox provider (src/video/videotoolbox.rs).
-# The runtime's own system calls (a stream's terminal facts; on macOS the topology and QoS,
-# through the table of calls found at first use).
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# The runtime's own system calls and pure kernel ABI layouts (`blaze-sys`: zero deps, core-only).
 blaze-sys.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -137,9 +145,28 @@ sim-draws = ["dep:blaze-sim"]
 image = []
 # `bstd::git`: fast sans-IO Starship-class Git prompt and status driven over `bstd::fs`.
 git = ["dep:blaze-git"]
+# `bstd::cad`: implicit SDF/CSG CAD, verified meshing, PBR baking/rendering, GLB/STL/SVG/PNG export.
+cad = [
+    "dep:blaze-cad",
+    "dep:blaze-cad-field",
+    "dep:blaze-cad-mesh",
+    "dep:blaze-cad-out",
+    "dep:blaze-cad-picture",
+    "dep:blaze-pbr",
+]
+# `bstd::cad::print`: deterministic 9-check 3D printing DFM, printer/material/insert tables, auto-orient & heatmaps.
+cad-print = ["cad", "dep:blaze-cad-print"]
+# `bstd::cad::cloth`: parametric garment CAD, XPBD continuum shell physics, and skinned glTF 2.0 export.
+cad-cloth = ["cad", "dep:blaze-cad-cloth"]
 # `bstd::test::native`: a test's native world, from a test's root of real-OS authority
 # (`blaze_core::testing::os()`); a crate's dev-dependencies turn it on, never its build.
 testing = ["blaze-core/testing", "blaze-own/testing"]
+# Explicit Bun-mode bridge for ordinary `std` Rust crates (`edition = "2021"`/`"2024"`):
+# exposes `bstd::bridge::StdHeap` (`impl core::alloc::Allocator` over `std::alloc::Global`)
+# and slice/buffer adapters so `std` projects can adopt audited `bstd::*` batteries
+# crate-by-crate without rewriting to `#![no_std]`. Off by default; never enabled in
+# `edition = "blaze-2026.11"` crates.
+std-bridge = ["blaze-own/std"]
 # `bstd::video`: the MP4 muxer, and the HEVC encoder on VideoToolbox on macOS, which links
 # VideoToolbox, CoreMedia, CoreVideo, CoreFoundation, IOSurface, libobjc and Foundation.
 video = [
@@ -155,6 +182,8 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["testing"] }
 # `blaze_core::testing::os()`: a test's root of real-OS authority (`bstd::test::native`).
 blaze-core = { workspace = true, features = ["testing"] }
+# Tests: canonical `.blaze` home root (`blaze_paths::ROOT`).
+blaze-paths.workspace = true
 
 [lints]
 workspace = true

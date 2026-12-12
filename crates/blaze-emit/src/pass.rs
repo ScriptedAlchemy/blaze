@@ -4,6 +4,7 @@
 
 use core::alloc::Allocator;
 use alloc::vec::Vec;
+use blaze_own::{Alloc, LinearGuard, cap};
 
 use blaze_lir::{
     Block, Flags, IntCond, Op, Scalar, Ty, Value, View,
@@ -53,7 +54,7 @@ pub(crate) const BRK_DIV_OVERFLOW: u32 = blaze_code::trap::DIV_OVERFLOW;
 pub(crate) const BRK_UNREACHABLE: u32 = blaze_code::trap::UNREACHABLE;
 
 /// The frame's bound: every `sp` offset is reached by at most two `add`s of 12 bits.
-const FRAME_LIMIT: u64 = 1 << 24;
+pub(crate) const FRAME_LIMIT: u64 = 1 << 24;
 
 /// The register a memory access past its immediate's reach is addressed through: a frame
 /// cell or slot past `sp + 32 KiB` (the 2048th value's cell on), and `mem`'s far offsets.
@@ -70,6 +71,14 @@ const FRAME_LIMIT: u64 = 1 << 24;
 pub(crate) const FAR: Reg = X16;
 /// The most alignment a stack slot may ask: a page.
 const MOST_SLOT_ALIGN: u8 = 12;
+
+/// Keeps capability-owned scratch alive until its last use, including error paths.
+pub(super) fn scratch_vec<'a, T>(
+    #[blaze::consumes] vec: cap::Vec<T>,
+) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + use<'a, T>>
+using alloc: Alloc<'a> {
+    LinearGuard::new(vec, move |vec| { with alloc = alloc { vec.free(); } })
+}
 /// The most alignment a data row may ask, as log2: a 4 KiB page, the most a code record's part
 /// may ask of its placement (blaze-code record.rs `MOST_PART_ALIGN`). A row is placed at a
 /// multiple of its alignment from its part's first byte, and the part asks the most of its
@@ -102,6 +111,17 @@ struct Patch {
     to: Label,
 }
 
+/// How a C-variadic function's `va_start` initializes its `VaList` (pass/target.rs).
+#[derive(Clone, Copy)]
+pub(super) enum VaStart {
+    /// Apple arm64 (`Os::MacOs`): `blaze.va_start() -> ptr` returns `fp + stack_off`.
+    Apple { stack_off: u32 },
+    /// Linux AAPCS64 (`Os::Linux`): `blaze.va_start_aapcs64(dst: ptr)` populates the 32-byte
+    /// `VaListInner` `{ stack, gr_top, vr_top, gr_offs, vr_offs }` from the prologue's 192-byte
+    /// register save area at `sp + save_at`.
+    Aapcs64 { stack_off: u32, save_at: u32, gr_offs: i32, vr_offs: i32 },
+}
+
 struct Pass<'a, 'c, A: Allocator> {
     view: View<'a>,
     scratch: blaze_own::Alloc<'c>,
@@ -117,33 +137,33 @@ struct Pass<'a, 'c, A: Allocator> {
     /// The source position fields of the placed data rows, filled as the data is placed.
     positions: &'c mut Vec<PositionFix, A>,
     /// The literal words placement fills, other than the fixups': each once, in order.
-    words: blaze_own::AVec<'c, RelocTo>,
+    words: cap::Vec<RelocTo>,
     /// The `add`s that make an address in the stretch of the frame where a call's `byval`
     /// copies go, placed after the staging words once their count is known: (the first of
     /// the two words, its register, the offset in the stretch).
-    byval_fixes: blaze_own::AVec<'c, (u32, Reg, u32)>,
+    byval_fixes: cap::Vec<(u32, Reg, u32)>,
     /// The most bytes one call's `byval` copies took.
     byval_most: u32,
     /// The function's own returns.
     rets: &'a [ParamRec],
-    patches: blaze_own::AVec<'c, Patch>,
+    patches: cap::Vec<Patch>,
     /// Per block, its first byte (`NONE` until placed).
-    block_at: blaze_own::AVec<'c, u32>,
+    block_at: cap::Vec<u32>,
     /// Per reference row, its literal's index (`NONE` until asked).
-    ref_literal: blaze_own::AVec<'c, u32>,
+    ref_literal: cap::Vec<u32>,
     /// Per data row, its index among `placed` (`NONE` until asked).
-    data_index: blaze_own::AVec<'c, u32>,
+    data_index: cap::Vec<u32>,
     /// The data rows `data_addr` reaches, in the order they are placed.
-    placed: blaze_own::AVec<'c, u32>,
+    placed: cap::Vec<u32>,
     /// Per value, the offset from `sp` of its cell (`NONE` for `Ty::NONE` instructions).
-    cell_at: blaze_own::AVec<'c, u32>,
+    cell_at: &'c [u32],
     /// Total bytes occupied by all cells (past the last cell's end).
     cells_end: u64,
     /// Per stack slot, its offset from `sp`.
-    slot_at: blaze_own::AVec<'c, u32>,
+    slot_at: &'c [u32],
     /// Per value, the offset from `sp` of the third word of a wide pair (lib.rs, "Pairs": an
     /// `i128` and a narrow integer, 24 bytes, past its 16-byte cell); `NONE` for any other.
-    wide_pair_at: blaze_own::AVec<'c, u32>,
+    wide_pair_at: &'c [u32],
     /// Where the staging words of a block's arguments start, from `sp`.
     staging_at: u32,
     /// The most staging words an edge took.
@@ -154,17 +174,164 @@ struct Pass<'a, 'c, A: Allocator> {
     /// The most alignment a slot asks (at least 16): the prologue rounds `sp` down to it.
     most_align: u64,
     /// Where each landing block's `sp` restore starts (pass/stack.rs), patched with the frame.
-    sp_fixes: blaze_own::AVec<'c, u32>,
+    sp_fixes: cap::Vec<u32>,
     /// Per block, its sole empty-arg `Op::Switch` default terminator (`NONE` otherwise).
-    sole_switch_default: blaze_own::AVec<'c, u32>,
+    sole_switch_default: &'c [u32],
     /// The block being lowered.
     block: Block,
     /// The short fields still to be placed in reach, and the islands' rows (pass/reach.rs).
     far: reach::Far<'c>,
-    /// For a C-variadic fn definition on Apple arm64 (`Os::Mac`), the offset from `fp` to the
-    /// first stacked variadic argument (`16 + nsaa.end().next_multiple_of(8)`), read by
-    /// `blaze.va_start` (pass/target.rs). `None` for non-variadic functions.
-    va_start_offset: Option<u32>,
+    /// For a C-variadic fn definition, how `blaze.va_start` / `blaze.va_start_aapcs64`
+    /// initializes the trailing `VaList` (pass/target.rs). `None` for non-variadic functions.
+    va_start: Option<VaStart>,
+    /// Exact byte length of this function's incoming stacked parameter area (`[fp + 16 ..]`),
+    /// computed from the prologue's `Nsaa` walk. A `tail_call` with stacked arguments reuses
+    /// this caller-allocated area in place whenever `callee_nsaa.end() <= incoming_stack_bytes`.
+    incoming_stack_bytes: u32,
+}
+
+const TBI_ADDR_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+
+fn integer_constant(view: View<'_>, value: Value) -> Option<u64> {
+    let ty = view.ty(value);
+    if !ty.is_int() || ty.bits(64) > 64 {
+        return None;
+    }
+    let mut o = view.operands(value.index());
+    match view.op(value.index()) {
+        Op::Iconst => Some(i64::from(o.imm().cast_signed()).cast_unsigned()),
+        Op::IconstWide => {
+            let words = o.constant();
+            Some(u64::from(words[0]) | (u64::from(*words.get(1).unwrap_or(&0)) << 32))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrites only the address edge of an AArch64 load or store. Arithmetic at bit 56 and
+/// above cannot affect the low 56 address bits, even when adding a signed displacement.
+fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
+    let mut o = view.operands(inst);
+    match view.op(inst) {
+        Op::Load => {}
+        Op::Store => { o.value(); }
+        _ => return None,
+    }
+    let ptr = o.value();
+    let mut off = o.offset();
+    let mut base = ptr;
+    if view.op(base.index()) == Op::PtrAdd {
+        let mut add = view.operands(base.index());
+        base = add.value();
+        let by = add.value();
+        let shift = 64u32.checked_sub(view.ty(by).bits(64))?;
+        let delta = ((integer_constant(view, by)? << shift).cast_signed()) >> shift;
+        off = i32::try_from(i64::from(off).checked_add(delta)?).ok()?;
+    }
+    if view.op(base.index()) != Op::FromExposed {
+        return None;
+    }
+    let masked = view.operands(base.index()).value();
+    if view.ty(masked) != Ty::I64 || view.op(masked.index()) != Op::And {
+        return None;
+    }
+    let mut and = view.operands(masked.index());
+    let (a, b) = (and.value(), and.value());
+    let mut raw = if integer_constant(view, b) == Some(TBI_ADDR_MASK) {
+        a
+    } else if integer_constant(view, a) == Some(TBI_ADDR_MASK) {
+        b
+    } else {
+        return None;
+    };
+    if view.op(raw.index()) == Op::PtrAddr {
+        raw = view.operands(raw.index()).value();
+    }
+    Some((ptr, raw, off))
+}
+
+/// Instruction-selection view for AArch64. Address operands may be raw 64-bit words. Result
+/// indices, value types, and every non-address use retain their LIR meaning. All three native
+/// selectors consume these same operand columns so their liveness analysis sees the raw base.
+/// This view is internal to machine lowering and is never published as verified LIR.
+pub(crate) struct A64MemOperands<'a> {
+    ops: Vec<u8, blaze_own::Alloc<'a>>,
+    data: Vec<u32, blaze_own::Alloc<'a>>,
+    extra: Vec<u32, blaze_own::Alloc<'a>>,
+}
+
+impl<'a> A64MemOperands<'a> {
+    pub(crate) fn new(view: View<'_>, kept_values: &[u32], alloc: blaze_own::Alloc<'a>) -> Option<Self> {
+        let mut matches = (0..view.len()).filter_map(|inst| {
+            tbi_mem_operand(view, inst).map(|operand| (inst, operand))
+        });
+        let first = matches.next()?;
+        let mut rewrites = Self {
+            ops: Vec::new_in(alloc),
+            data: Vec::new_in(alloc),
+            extra: Vec::new_in(alloc),
+        };
+        rewrites.ops.extend_from_slice(view.ops);
+        rewrites.data.extend_from_slice(view.data);
+        rewrites.extra.extend_from_slice(view.extra);
+        let mut uses = Vec::new_in(alloc);
+        uses.resize(view.len(), 0usize);
+        for inst in 0..view.len() {
+            view.each_value(inst, |v| uses[v as usize] += 1);
+        }
+        for &v in kept_values {
+            if let Some(uses) = uses.get_mut(v as usize) {
+                *uses += 1;
+            }
+        }
+        for (inst, (old, raw, off)) in core::iter::once(first).chain(matches) {
+            let Ok(start) = u32::try_from(rewrites.extra.len()) else { break };
+            rewrites.data[inst] = start;
+            if view.op(inst) == Op::Store {
+                rewrites.extra.push(view.operands(inst).value().0);
+            }
+            rewrites.extra.push(raw.0);
+            rewrites.extra.push(off.cast_unsigned());
+            uses[raw.index()] += 1;
+            rewrites.remove_use(view, &mut uses, old);
+        }
+        Some(rewrites)
+    }
+
+    fn remove_use(&mut self, view: View<'_>, uses: &mut [usize], value: Value) {
+        let inst = value.index();
+        uses[inst] -= 1;
+        if uses[inst] == 0
+            && matches!(
+                view.op(inst),
+                Op::PtrAdd | Op::FromExposed | Op::And | Op::PtrAddr | Op::Iconst | Op::IconstWide
+            )
+        {
+            self.ops[inst] = Op::Uninit as u8;
+            view.each_value(inst, |v| self.remove_use(view, uses, Value(v)));
+        }
+    }
+
+    pub(crate) fn view<'v>(&'v self, view: View<'v>) -> View<'v> {
+        View { ops: &self.ops, data: &self.data, extra: &self.extra, ..view }
+    }
+}
+
+impl<A: Allocator> Pass<'_, '_, A> {
+    #[blaze::consumes]
+    fn free(self) {
+        with alloc = self.scratch {
+            self.words.free();
+            self.byval_fixes.free();
+            self.patches.free();
+            self.block_at.free();
+            self.ref_literal.free();
+            self.data_index.free();
+            self.placed.free();
+            self.sp_fixes.free();
+        }
+        self.far.free();
+    }
 }
 
 /// Runs the pass (see [`crate::emit`]).
@@ -191,32 +358,41 @@ pub(crate) fn run<A: Allocator>(
     let is_naked = (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0;
     let is_variadic = sig_rec.bits & SigRec::VARIADIC != 0;
     if !is_naked {
-        if is_variadic && isa.os != crate::Os::MacOs {
-            return Err(EmitError::Signature { why: variadic::VARIADIC_DEFINITION });
-        }
         check_sig(view, isa, sig_rec, sig.params, sig.rets)
             .map_err(|why| EmitError::Signature { why })?;
     }
 
+    let original = view;
+    let addresses = if isa.arch == crate::Arch::Arm64 && !is_naked {
+        A64MemOperands::new(view, &[], scratch)
+    } else {
+        None
+    };
+    let view = addresses.as_ref().map_or(view, |a| a.view(view));
+
     // The frame: lifetime-colored value cells (8/16/32 bytes by size class; 0 bytes for `Ty::NONE`),
-    // then lifetime-colored LIR stack slots at their alignment, then the staging words; `sp`
-    // aligned to the most any slot asks (pass/frame.rs).
+    // then lifetime-colored LIR stack slots at their alignment, optional 192-byte AAPCS64
+    // variadic register save area (`x0..x7` + `q0..q7`), then the staging words; `sp` aligned to
+    // the most any slot asks (pass/frame.rs).
     let cells = frame::layout_cells(view, scratch)?;
-    let slots = frame::pack_slots(view, cells.end, scratch)?;
-    let staging_at = slots.end.next_multiple_of(8);
+    let slots = frame::pack_slots(view, cells.end, FRAME_LIMIT, scratch)?;
+    let va_save_at = if !is_naked && is_variadic && isa.os == crate::Os::Linux {
+        Some(slots.end.next_multiple_of(16))
+    } else {
+        None
+    };
+    let after_va = match va_save_at {
+        Some(at) => at + 192,
+        None => slots.end,
+    };
+    let staging_at = after_va.next_multiple_of(8);
     if staging_at >= FRAME_LIMIT {
         return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
     }
     let most_align = slots.most_align;
     let sole_switch_default = frame::sole_switch_defaults(view, scratch);
 
-    let mut block_at = blaze_own::AVec::with_capacity_in(view.blocks(), scratch);
-    block_at.resize(view.blocks(), NONE);
-    let mut ref_literal = blaze_own::AVec::with_capacity_in(view.refs.len(), scratch);
-    ref_literal.resize(view.refs.len(), NONE);
-    let mut data_index = blaze_own::AVec::with_capacity_in(view.datas.len(), scratch);
-    data_index.resize(view.datas.len(), NONE);
-    let mut pass = Pass {
+    let mut guarded_pass = LinearGuard::new(Pass {
         view,
         scratch,
         via,
@@ -226,29 +402,36 @@ pub(crate) fn run<A: Allocator>(
         fixups,
         relocs,
         positions,
-        words: blaze_own::AVec::new_in(scratch),
-        byval_fixes: blaze_own::AVec::new_in(scratch),
+        words: cap::Vec::new(),
+        byval_fixes: cap::Vec::new(),
         byval_most: 0,
         rets: sig.rets,
-        patches: blaze_own::AVec::new_in(scratch),
-        block_at,
-        ref_literal,
-        data_index,
-        cell_at: cells.cell_at,
+        patches: cap::Vec::new(),
+        block_at: cap::Vec::new(),
+        ref_literal: cap::Vec::new(),
+        data_index: cap::Vec::new(),
+        cell_at: &cells.cell_at,
         cells_end: cells.end,
-        placed: blaze_own::AVec::new_in(scratch),
-        slot_at: slots.slot_at,
-        wide_pair_at: cells.wide_pair_at,
+        placed: cap::Vec::new(),
+        slot_at: &slots.slot_at,
+        wide_pair_at: &cells.wide_pair_at,
         staging_at: staging_at as u32,
         staging: 0,
         record,
         most_align,
-        sp_fixes: blaze_own::AVec::new_in(scratch),
-        sole_switch_default,
+        sp_fixes: cap::Vec::new(),
+        sole_switch_default: &sole_switch_default,
         block: Block(0),
         far: reach::Far::new(reach, view, scratch),
-        va_start_offset: None,
-    };
+        va_start: None,
+        incoming_stack_bytes: 0,
+    }, Pass::free);
+    let pass = &mut *guarded_pass;
+    with alloc = scratch {
+        pass.block_at.resize(view.blocks(), NONE);
+        pass.ref_literal.resize(view.refs.len(), NONE);
+        pass.data_index.resize(view.datas.len(), NONE);
+    }
 
     if is_naked {
         // A `#[unsafe(naked)]` function emits ONLY its `naked_asm!` instructions from the entry
@@ -291,6 +474,29 @@ pub(crate) fn run<A: Allocator>(
         pass.put(enc::lsl_imm(X16, X16, log2));
         pass.put(enc::add_imm(SP, X16, 0, false));
     }
+    // Linux AAPCS64 C-variadic definition: save incoming `x0..x7` (64 B) and `q0..q7` (128 B)
+    // before the parameter loop so `blaze.va_start_aapcs64` can point `gr_top`/`vr_top` at them.
+    if let Some(save_at) = va_save_at {
+        let off = save_at as u32;
+        let (hi, lo) = (off >> 12, off & 0xfff);
+        match hi {
+            0 => pass.put(enc::add_imm(X10, SP, lo, false)),
+            _ => {
+                pass.put(enc::add_imm(X10, SP, hi, true));
+                if lo != 0 {
+                    pass.put(enc::add_imm(X10, X10, lo, false));
+                }
+            }
+        }
+        pass.put(enc::stp_off(0, 1, X10, 0));
+        pass.put(enc::stp_off(2, 3, X10, 16));
+        pass.put(enc::stp_off(4, 5, X10, 32));
+        pass.put(enc::stp_off(6, 7, X10, 48));
+        pass.put(enc::stp_q_off(0, 1, X10, 4));
+        pass.put(enc::stp_q_off(2, 3, X10, 6));
+        pass.put(enc::stp_q_off(4, 5, X10, 8));
+        pass.put(enc::stp_q_off(6, 7, X10, 10));
+    }
     // The parameters arrive in x0..x7, their bits above the width unspecified; an `sret`
     // pointer in x8, a `byval` one as the next integer parameter.
     // A float in the next `v` register, an `i128` in an even pair (`Regs`); past the
@@ -329,8 +535,22 @@ pub(crate) fn run<A: Allocator>(
             false => pass.st(reg, inst),
         }
     }
+    pass.incoming_stack_bytes = nsaa.end();
     if is_variadic {
-        pass.va_start_offset = Some(16 + nsaa.end().next_multiple_of(8));
+        let stack_off = 16 + nsaa.end().next_multiple_of(8);
+        pass.va_start = Some(match va_save_at {
+            Some(save_at) => {
+                let ngrn = regs.x.min(8) as i32;
+                let nsrn = regs.v.min(8) as i32;
+                VaStart::Aapcs64 {
+                    stack_off,
+                    save_at: save_at as u32,
+                    gr_offs: -((8 - ngrn) * 8),
+                    vr_offs: -((8 - nsrn) * 16),
+                }
+            }
+            None => VaStart::Apple { stack_off },
+        });
     }
 
     pass.unwind_begin()?;
@@ -344,6 +564,9 @@ pub(crate) fn run<A: Allocator>(
         let next = (block + 1 < view.blocks()).then_some(block as u32 + 1);
         let range = view.block(Block(block as u32));
         for inst in view.params(Block(block as u32)).end..range.end {
+            if view.ops[inst] != original.ops[inst] {
+                continue;
+            }
             pass.reach_point()?;
             pass.lower(inst, next)?;
         }
@@ -525,7 +748,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `word`, its `field` patched to reach `to` once that is placed.
     fn put_to(&mut self, word: u32, field: Field, to: Label) {
         let index = self.patches.len() as u32;
-        self.patches.push(Patch { at: self.here(), field, to });
+        with alloc = self.scratch { self.patches.push(Patch { at: self.here(), field, to }); }
         // A short field whose target is not placed yet waits for its block or an island.
         self.note_pending(index, field, to);
         self.put(word);
@@ -552,7 +775,15 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Scalar::I32 => Some(32),
             Scalar::I64 => Some(64),
             Scalar::Ptr => Some(self.view.head.ptr_bits),
-            Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => None,
+            Scalar::None
+            | Scalar::I128
+            | Scalar::F16
+            | Scalar::F32
+            | Scalar::F64
+            | Scalar::F128
+            | Scalar::Tex2d
+            | Scalar::Sampler
+            | Scalar::Tlas => None,
         }
     }
 
@@ -721,7 +952,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     fn place_data(&mut self, row: u32) -> u32 {
         match self.data_index[row as usize] {
             NONE => {
-                self.placed.push(row);
+                with alloc = self.scratch { self.placed.push(row); }
                 let index = self.placed.len() as u32 - 1;
                 self.data_index[row as usize] = index;
                 index
@@ -762,7 +993,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let index = match self.words.iter().position(|&it| it == to) {
             Some(it) => it as u32,
             None => {
-                self.words.push(to);
+                with alloc = self.scratch { self.words.push(to); }
                 self.words.len() as u32 - 1
             }
         };
@@ -788,24 +1019,26 @@ impl<A: Allocator> Pass<'_, '_, A> {
         ty.compound_row().is_some() && members.len() == 2 && members.iter().all(|&it| self.width(Ty(it)).is_some())
     }
 
-    /// How many 8-byte words a value takes: 3 for a wide pair, 2 for a pair, an `i128` or an
-    /// `f128`, else 1. Word `w` is at [`Self::value_word_at`].
+    /// How many 8-byte words a value takes: 3 for a wide pair, `bytes / 8` for a multi-float HFA
+    /// compound, 2 for a pair, an `i128` or an `f128`, else 1. Word `w` is at [`Self::value_word_at`].
     fn words_of(&self, value: Value) -> u32 {
         let ty = self.view.ty(value);
         match ty.compound_row() {
             Some(_) if self.wide_pair_at[value.index()] != NONE => 3,
-            Some(_) => 2,
+            Some(_) => frame::float_compound_bytes(self.view, ty).map_or(2, |b| b / 8),
             None if Self::is_wide(ty) => 2,
             None => FloatWidth::of(ty).map_or(1, FloatWidth::words),
         }
     }
 
-    /// The offset from `sp` of word `w` of value `value`: words 0 and 1 in its cell, word 2 (a
-    /// wide pair's member 1) at `wide_pair_at[value]`.
+    /// The offset from `sp` of word `w` of value `value`: words 0 and 1 (and all consecutive
+    /// words of a multi-float HFA compound) in its cell; word 2 of a wide pair at
+    /// `wide_pair_at[value]`.
     fn value_word_at(&self, value: usize, w: u32) -> u32 {
         match w {
             0 | 1 => self.cell_of(value) + 8 * w,
-            _ => self.wide_pair_at[value],
+            _ if self.wide_pair_at[value] != NONE => self.wide_pair_at[value],
+            _ => self.cell_of(value) + 8 * w,
         }
     }
 
@@ -1003,6 +1236,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor => {
                 let width = self.result_width(inst, op)?;
                 let (a, b) = (o.value(), o.value());
+                if op == Op::And && width == 64 {
+                    if let Some((src, nrs)) = [(a, b), (b, a)].into_iter().find_map(|(src, imm)| {
+                        enc::logical_imm(integer_constant(view, imm)?, 64)
+                            .map(|nrs| (src, nrs as u32))
+                    }) {
+                        self.ld(X9, src);
+                        self.put(enc::and_imm_nrs(X9, X9, nrs));
+                        self.st(X9, inst);
+                        return Ok(());
+                    }
+                }
                 self.ld(X9, a);
                 self.ld(X10, b);
                 self.put(match op {
@@ -1079,14 +1323,28 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.ld(X9, a);
                 // The amount is taken modulo the width, a power of two; at 1 bit it is 0.
                 if width > 1 {
-                    self.ld(X10, b);
-                    self.put(enc::zext(X10, X10, width.trailing_zeros()));
-                    match op {
-                        Op::Shl => self.put(enc::lslv(X9, X9, X10)),
-                        Op::Lshr => self.put(enc::lsrv(X9, X9, X10)),
-                        _ => {
-                            self.widen_signed(X9, width);
-                            self.put(enc::asrv(X9, X9, X10));
+                    if let Some(shift) = integer_constant(view, b) {
+                        let shift = (shift as u32) & (width - 1);
+                        if shift != 0 {
+                            match op {
+                                Op::Shl => self.put(enc::lsl_imm(X9, X9, shift)),
+                                Op::Lshr => self.put(enc::lsr_imm(X9, X9, shift)),
+                                _ => {
+                                    self.widen_signed(X9, width);
+                                    self.put(enc::asr_imm(X9, X9, shift));
+                                }
+                            }
+                        }
+                    } else {
+                        self.ld(X10, b);
+                        self.put(enc::zext(X10, X10, width.trailing_zeros()));
+                        match op {
+                            Op::Shl => self.put(enc::lslv(X9, X9, X10)),
+                            Op::Lshr => self.put(enc::lsrv(X9, X9, X10)),
+                            _ => {
+                                self.widen_signed(X9, width);
+                                self.put(enc::asrv(X9, X9, X10));
+                            }
                         }
                     }
                     self.narrow(X9, width);
@@ -1136,6 +1394,23 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 let (pair, k) = (o.value(), o.imm());
                 if self.wide_pair_at[pair.index()] != NONE {
                     return self.wide_project(inst, pair, k);
+                }
+                if let Some((member_off, w)) = frame::float_compound_member(view, view.ty(pair), k) {
+                    let src = self.cell_of(pair.index()) + member_off;
+                    match w {
+                        FloatWidth::Quad => {
+                            let dst = self.cell_of(inst);
+                            self.ld_sp(X9, src);
+                            self.st_sp(X9, dst);
+                            self.ld_sp(X9, src + 8);
+                            self.st_sp(X9, dst + 8);
+                        }
+                        FloatWidth::Half | FloatWidth::Single | FloatWidth::Double => {
+                            self.ld_sp(X9, src);
+                            self.st(X9, inst);
+                        }
+                    }
+                    return Ok(());
                 }
                 self.result_width(inst, op)?;
                 if !self.is_pair(view.ty(pair)) || k > 1 {
@@ -1479,7 +1754,18 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::FrameAddress | Op::ReturnAddress | Op::StackPointer => {
                 return Err(unsupported(inst, op, "a machine register read (frame or return address, stack pointer)"));
             }
+            Op::DynAlloca | Op::StackSave | Op::StackRestore => {
+                return Err(unsupported(inst, op, "dynamic stack allocation on the CPU baseline emitter"));
+            }
             Op::Memcmp => self.memcmp(inst, op)?,
+            Op::AddrSpaceCast
+            | Op::GpuBarrier
+            | Op::SubgroupOp
+            | Op::GpuBuiltin
+            | Op::GpuDiscard
+            | Op::GpuDeriv
+            | Op::TexSample
+            | Op::RayQuery => return Err(unsupported(inst, op, "a GPU operation on the CPU baseline emitter")),
         }
         Ok(())
     }
@@ -1528,7 +1814,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             _ => None,
         };
         // The copies, each at its alignment in this call's stretch of the frame.
-        let mut copies: blaze_own::AVec<'_, u32> = blaze_own::AVec::new_in(self.scratch);
+        let scratch = self.scratch;
+        let mut copies = with alloc = scratch { scratch_vec(cap::Vec::<u32>::new()) };
         let mut area = 0u32;
         for (arg, param) in args.iter().zip(sig.params) {
             if param.kind != ParamKind::Byval as u8 {
@@ -1536,7 +1823,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             let (size, align) = byval_of(view, param).map_err(|why| unsupported(inst, op, why))?;
             area = area.next_multiple_of(1 << align);
-            copies.push(area);
+            with alloc = scratch { copies.push(area); }
             self.byval_addr(X9, area);
             self.ld(X10, arg);
             self.copy(X9, X10, u64::from(size));
@@ -1545,7 +1832,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.byval_most = self.byval_most.max(area);
         let mut regs = Regs::new(isa.os);
         let mut nsaa = stack::Nsaa::new(isa.os);
-        let mut stacked: blaze_own::AVec<'_, stack::StackedArg> = blaze_own::AVec::new_in(self.scratch);
+        let mut stacked = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
         let mut copy = copies.iter();
         for (arg, param) in args.iter().zip(sig.params) {
             if param.kind == ParamKind::Sret as u8 {
@@ -1568,7 +1855,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     true => self.width_of(inst, op, arg)?,
                     false => 0,
                 };
-                stacked.push(stack::StackedArg { value: arg, slot, sext, byval });
+                with alloc = scratch { stacked.push(stack::StackedArg { value: arg, slot, sext, byval }); }
                 continue;
             };
             match (ParamKind::from_byte(param.kind), at) {
@@ -1616,19 +1903,36 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.call_row(self.here(), blocks);
         self.put(enc::blr(X16));
         self.close_varargs(area);
-        // Two returns are a pair in one cell (lib.rs, "Pairs"); one `i128` or float is the cell.
+        // Two integer returns are a pair in one cell (lib.rs, "Pairs"); 1..=4 float returns (an
+        // AAPCS64 HFA in `v0..v3`) occupy consecutive cell words; one `i128` is the cell.
         let mut regs = Regs::new(isa.os);
-        for (k, ret) in sig.rets.iter().enumerate() {
+        let mut off = 0u32;
+        for ret in sig.rets.iter() {
             let ty = Ty(ret.ty);
             match regs.next(ty).ok_or(unsupported(inst, op, "a return past the registers"))? {
                 Loc::X(reg) => {
+                    if sig.rets.len() > 1 && !self.is_pair(view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))) {
+                        return Err(unsupported(inst, op, "an integer return mixed with a non-integer return"));
+                    }
                     let width = self.width(ty).ok_or(unsupported(inst, op, "a return wider than 64 bits"))?;
                     self.narrow(reg, width);
-                    self.st_sp(reg, self.cell_of(inst) + 8 * u32::try_from(k).unwrap_or(0));
+                    self.st_sp(reg, self.cell_of(inst) + off);
+                    off += 8;
                 }
-                Loc::Pair(reg) if sig.rets.len() == 1 => self.st2(reg, reg + 1, inst),
-                Loc::V(v, w) if sig.rets.len() == 1 => self.v_in(v, inst, w),
-                _ => return Err(unsupported(inst, op, "an `i128` or float return beside another return")),
+                Loc::Pair(reg) if sig.rets.len() == 1 => {
+                    self.st2(reg, reg + 1, inst);
+                    off += 16;
+                }
+                Loc::V(v, w) => {
+                    if sig.rets.len() > 1
+                        && frame::float_compound_bytes(view, view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))).is_none()
+                    {
+                        return Err(unsupported(inst, op, "a float return mixed with a non-float return"));
+                    }
+                    self.v_in_at(v, self.cell_of(inst) + off, w);
+                    off += 8 * w.words();
+                }
+                _ => return Err(unsupported(inst, op, "an `i128` return beside another return")),
             }
         }
         Ok(())
@@ -1673,24 +1977,79 @@ impl<A: Allocator> Pass<'_, '_, A> {
             _ => None,
         };
         let mut regs = Regs::new(isa.os);
+        let mut nsaa = stack::Nsaa::new(isa.os);
+        let mut sret_arg: Option<Value> = None;
+        let scratch = self.scratch;
+        let mut reg_args = with alloc = scratch { scratch_vec(cap::Vec::<(Value, Loc, u32)>::with_capacity(args.len())) };
+        let mut stacked_args = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
         for (arg, param) in args.iter().zip(sig.params) {
-            match ParamKind::from_byte(param.kind) {
-                Some(ParamKind::Byval) => return Err(unsupported(inst, op, "a `byval` tail-call argument")),
-                Some(ParamKind::Sret) => {
-                    self.ld(X8, arg);
-                    continue;
-                }
-                _ => {}
+            if ParamKind::from_byte(param.kind) == Some(ParamKind::Sret) {
+                sret_arg = Some(arg);
+                continue;
             }
-            let Some(at) = regs.next(Ty(param.ty)) else {
-                return Err(unsupported(inst, op, "a stacked tail-call argument"));
+            // Note: on AArch64 AAPCS64, a `ParamKind::Byval` tail-call argument already points
+            // to a surviving grandcaller-owned buffer populated by the builder, so it passes
+            // through the next `x` register (or stacked pointer slot) identically to `Ty::PTR`.
+            let sext = if Ext::from_byte(param.ext) == Some(Ext::Sext) {
+                self.width_of(inst, op, arg)?
+            } else {
+                0
             };
+            match regs.next(Ty(param.ty)) {
+                Some(at) => with alloc = scratch { reg_args.push((arg, at, sext)); },
+                None => {
+                    let Some(slot) = nsaa.place(Ty(param.ty)) else {
+                        return Err(unsupported(inst, op, "a stacked tail-call argument"));
+                    };
+                    with alloc = scratch { stacked_args.push(stack::StackedArg { value: arg, slot, sext, byval: None }); }
+                }
+            }
+        }
+        if !stacked_args.is_empty() && nsaa.end() > self.incoming_stack_bytes {
+            return Err(unsupported(inst, op, "a stacked tail-call argument"));
+        }
+        // Write stacked tail-call arguments into the caller's incoming stacked parameter area
+        // (`[fp + 16 + slot.at]`) BEFORE loading register arguments (`x0..x8`/`v0..v7`) or `x16`,
+        // because every caller parameter was copied to its own cell in the prologue (`sp < fp`)
+        // and `x9`/`FAR` are free here.
+        for sarg in stacked_args.iter() {
+            let from_u32 = 16u32
+                .checked_add(sarg.slot.at)
+                .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+            let from = i32::try_from(from_u32)
+                .map_err(|_| EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+            let cell = self.cell_of(sarg.value.index());
+            if sarg.slot.bytes == 16 {
+                let from_hi = from
+                    .checked_add(8)
+                    .ok_or(EmitError::TooLarge { what: "a stacked tail-call argument's offset" })?;
+                self.ld_sp(X9, cell);
+                self.mem(false, Size::X, X9, FP, from);
+                self.ld_sp(X9, cell + 8);
+                self.mem(false, Size::X, X9, FP, from_hi);
+            } else {
+                let sz = match sarg.slot.bytes {
+                    1 => Size::B,
+                    2 => Size::H,
+                    4 => Size::W,
+                    _ => Size::X,
+                };
+                self.ld_sp(X9, cell);
+                if sarg.sext != 0 {
+                    self.widen_signed(X9, sarg.sext);
+                }
+                self.mem(false, sz, X9, FP, from);
+            }
+        }
+        if let Some(arg) = sret_arg {
+            self.ld(X8, arg);
+        }
+        for &(arg, at, sext) in reg_args.iter() {
             match at {
                 Loc::X(gpr) => {
                     self.ld(gpr, arg);
-                    if Ext::from_byte(param.ext) == Some(Ext::Sext) {
-                        let width = self.width_of(inst, op, arg)?;
-                        self.widen_signed(gpr, width);
+                    if sext != 0 {
+                        self.widen_signed(gpr, sext);
                     }
                 }
                 Loc::Pair(gpr) => self.ld2(gpr, gpr + 1, arg),
@@ -1720,7 +2079,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `rd = ` the address of byte `off` of the frame's stretch for `byval` copies, two `add`s
     /// patched once the stretch's place is known.
     fn byval_addr(&mut self, rd: Reg, off: u32) {
-        self.byval_fixes.push((self.here(), rd, off));
+        with alloc = self.scratch { self.byval_fixes.push((self.here(), rd, off)); }
         self.put(enc::add_imm(rd, SP, 0, true));
         self.put(enc::add_imm(rd, rd, 0, false));
     }
@@ -1728,7 +2087,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Writes the frame's size (and its stack-probe tail, right after the last instruction:
     /// pass/probe.rs), then places the literal words and the data after the code and patches
     /// every field.
-    fn finish(mut self, frame_at: Option<u32>, most_align: u64) -> Result<(), EmitError> {
+    fn finish(&mut self, frame_at: Option<u32>, most_align: u64) -> Result<(), EmitError> {
         if let Some(frame_at) = frame_at {
             // First: the tail is instructions, so it precedes every literal word and data row
             // (the record form counts `insts` from here on).
@@ -1760,9 +2119,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         self.code.resize(self.code.len() + 8 * self.words.len(), 0);
         // Data rows, then the rows their relocations reach (the list grows as it is walked).
-        let mut data_at = blaze_own::AVec::with_capacity_in(self.placed.len(), self.scratch);
+        let scratch = self.scratch;
+        let mut data_at = with alloc = scratch { scratch_vec(cap::Vec::with_capacity(self.placed.len())) };
         // (word, index of the data row it reaches, addend), resolved once every row is placed.
-        let mut inner: blaze_own::AVec<'_, (u32, u32, i64)> = blaze_own::AVec::new_in(self.scratch);
+        let mut inner = with alloc = scratch { scratch_vec(cap::Vec::<(u32, u32, i64)>::new()) };
         let mut at = 0;
         while at < self.placed.len() {
             let row = self.placed[at];
@@ -1772,7 +2132,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             self.pad_to(8usize.max(1 << rec.align));
             let start = self.here();
-            data_at.push(start);
+            with alloc = scratch { data_at.push(start); }
             self.code.extend_from_slice(self.view.data_bytes_of(DataId(row)));
             for p in self.view.data_positions_of(DataId(row)) {
                 if u64::from(p.offset) + 4 > u64::from(rec.bytes_len) {
@@ -1797,7 +2157,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(RefKind::Vtable) => RelocTo::Vtable(target.place),
                     Some(RefKind::Data) => {
                         let index = self.place_data(target.place);
-                        inner.push((word, index, r.addend));
+                        with alloc = scratch { inner.push((word, index, r.addend)); }
                         continue;
                     }
                     Some(RefKind::Func) => match self.via.get(target.place as usize) {
@@ -1829,7 +2189,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         if self.code.len() > u32::MAX as usize / 2 {
             return Err(EmitError::TooLarge { what: "the code (2 GiB)" });
         }
-        let patches = core::mem::replace(&mut self.patches, blaze_own::AVec::new_in(self.scratch));
+        let scratch = self.scratch;
+        let patches = with alloc = scratch {
+            scratch_vec(blaze_own::replace_linear(&mut self.patches, cap::Vec::new()))
+        };
         for patch in patches.iter() {
             let to = match patch.to {
                 Label::Block(block) => self.block_at[block as usize],
@@ -1855,7 +2218,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // The `byval` copies' stretch, after the staging words; under 16 MiB with the copies
         // (`frame_bytes` refused it otherwise, in `place_frame`, before this).
         let byval_at = self.byval_at();
-        let fixes = core::mem::replace(&mut self.byval_fixes, blaze_own::AVec::new_in(self.scratch));
+        let fixes = with alloc = scratch {
+            scratch_vec(blaze_own::replace_linear(&mut self.byval_fixes, cap::Vec::new()))
+        };
         for &(at, rd, off) in fixes.iter() {
             let to = byval_at as u32 + off;
             self.set(at, enc::add_imm(rd, SP, to >> 12, true));

@@ -195,16 +195,15 @@ fn scripts_a_side_cfg_atom_list_keeps_the_rows_order_and_values() {
 }
 
 /// A native run's key holds the macOS SDK's identity (its version) and never its folder: two
-/// SDKs of one version in two folders key one run, two versions key two, and a wasm run's key
-/// moves with neither. Prints "sdk keyed by version". Control: drop `sdk_bytes` from `parts` and
-/// the second assertion fails with "two SDK versions keyed one native run"; hash the folder in
-/// and the first fails.
+/// SDKs of one version in two folders key one run, two versions key two. Prints "sdk keyed by
+/// version". Control: drop `sdk_bytes` from `parts` and the second assertion fails with "two SDK
+/// versions keyed one native run"; hash the folder in and the first fails.
 #[test]
 fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     use blaze_apple_sdk::{Sdk, Unread, XcrunFailed, resolve};
     use blaze_ids::ContentId;
 
-    use super::{RanAs, parts};
+    use super::{NativeSysrootId, RanAs, parts, payload_parts, run_is_public};
 
     let sdk = |folder: &'static str, settings: &'static str, build: &'static str| -> Sdk<'static> {
         resolve(
@@ -229,9 +228,145 @@ fn scripts_a_native_runs_key_holds_the_sdks_version_not_its_folder() {
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, Some(&older)), "two SDK versions keyed one native run");
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, Some(&beta)), "two builds of one SDK version keyed one native run");
     assert_ne!(key(RanAs::Native, Some(&xcode)), key(RanAs::Native, None), "a native run with no SDK keyed as one with an SDK");
-    assert_eq!(key(RanAs::Wasm, Some(&xcode)), key(RanAs::Wasm, Some(&older)), "a wasm run's key moved with the SDK");
-    assert_eq!(key(RanAs::Wasm, Some(&xcode)), key(RanAs::Wasm, None), "a wasm run's key moved with the SDK's presence");
+    assert_eq!(payload_parts(&[2, b'o', b'k']), Some((RanAs::Native, &b"ok"[..])));
+    assert_eq!(payload_parts(&[1, b'o', b'k']), None, "legacy wasm tag byte 1 must return None so stale records recompute");
+    assert!(!run_is_public(true, RanAs::Native), "native script records stay local");
+    assert!(!run_is_public(false, RanAs::Native), "native script records stay local");
     println!("sdk keyed by version");
+}
+
+/// Linux `NativeSysrootId::LinuxHost` keys native `Script` tasks by the 32-byte sysroot content
+/// digest (Rule 21), moves when `sdk_version` changes, distinguishes missing Linux sysroot
+/// (`None`) cleanly, ignores macOS `SDKROOT` on Linux hosts, and refuses deferred `Ok(None)`
+/// without touching `/usr/include`.
+#[test]
+fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
+    use blaze_ids::ContentId;
+    use bstd::io::{Io, Limits, SimWorld};
+
+    use super::{NativeSysrootId, RanAs, parts, sdk_identity_for_host};
+    use crate::fetch::FetchEnv;
+    use crate::sdk::{LinuxHostSysroot, ResolvedLinuxHost};
+
+    let linux_a = NativeSysrootId::LinuxHost([0x11; 32]);
+    let linux_b = NativeSysrootId::LinuxHost([0x22; 32]);
+    let key = |ran_as: RanAs, sdk: Option<NativeSysrootId>| {
+        parts([(ContentId([1; 32]), ContentId([2; 32]), ran_as)].into_iter(), sdk)[0].1
+    };
+
+    assert_ne!(key(RanAs::Native, Some(linux_a)), key(RanAs::Native, Some(linux_b)), "changing Linux sdk_version must move the native Script key");
+    assert_ne!(key(RanAs::Native, Some(linux_a)), key(RanAs::Native, None), "missing Linux sysroot must key distinctly from a resolved Linux sysroot");
+
+    let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
+    let mut env = FetchEnv {
+        clock: io.need_clock().expect("sim clock"),
+        checkout: "",
+        served: crate::engine_script_reads::Served::Simulated,
+        cert_file: None,
+        cert_dir: None,
+        rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
+        home: Some("/h"),
+        cargo_home: None,
+        start: None,
+        toolchain: blaze_toolchain::PINNED,
+        fs: io.need_fs().expect("sim fs"),
+        sdk: crate::sdk::NONE_IN_TESTS,
+        linux_sysroot: Ok(None),
+        exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
+        lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+        shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+        target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+        target_given: false,
+        target_sysroot_env: None,
+        heap: blaze_own::testing::heap(),
+    };
+    const LINUX_HOST: &str = "aarch64-unknown-linux-gnu";
+    const MACOS_HOST: &str = "aarch64-apple-darwin";
+    assert!(sdk_identity_for_host(&env, LINUX_HOST).is_none(), "cleanly absent Linux sysroot yields None");
+    env.linux_sysroot = Err("broken nix-support/libc-cflags");
+    assert!(sdk_identity_for_host(&env, LINUX_HOST).is_none(), "failed Linux sysroot probe yields None");
+    env.linux_sysroot = Ok(Some(ResolvedLinuxHost {
+        sysroot: LinuxHostSysroot {
+            dir: "/nix/store/abc-glibc-dev",
+            lib_dir: Some("/nix/store/def-glibc/lib"),
+            dynamic_linker: Some("/nix/store/def-glibc/lib/ld-linux-aarch64.so.1"),
+            rpaths: &[],
+        },
+        canonical_sdk: "/nix/store/abc-glibc-dev",
+        sdk_extra: None,
+        sdk_lib: Some("/nix/store/def-glibc/lib"),
+        sdk_gcc_lib: None,
+        sdk_dynamic_linker: Some("/nix/store/def-glibc/lib/ld-linux-aarch64.so.1"),
+        sdk_rpaths: &[],
+        sdk_extra_reads: &[],
+        sdk_version: "1111111111111111111111111111111111111111111111111111111111111111",
+        id: [0x11; 32],
+    }));
+    assert!(sdk_identity_for_host(&env, LINUX_HOST) == Some(linux_a), "resolved Linux host sysroot yields NativeSysrootId::LinuxHost");
+
+    // Even when `SDKROOT` happens to resolve a valid macOS SDK alongside `linux_sysroot`,
+    // `sdk_identity_for_host` selects strictly by `host_sysroot(host)`: LinuxHost uses
+    // `linux_sysroot` and MacosSdk uses `env.sdk` (matching `open_shared`, Rule 21).
+    let mac_sdk = blaze_apple_sdk::resolve(
+        Some("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.0.sdk"),
+        || Err(blaze_apple_sdk::XcrunFailed::NotMacos),
+        |_| Ok(r#"{"Version":"15.0"}"#),
+        |_| Ok(r#"<plist><dict><key>ProductBuildVersion</key><string>24A335</string></dict></plist>"#),
+    )
+    .expect("valid macOS SDK");
+    env.sdk = Ok(mac_sdk);
+    assert!(
+        sdk_identity_for_host(&env, LINUX_HOST) == Some(linux_a),
+        "Linux host must key by LinuxHost sysroot even when env.sdk is populated"
+    );
+    assert!(
+        sdk_identity_for_host(&env, MACOS_HOST) == Some(NativeSysrootId::Macos(mac_sdk.identity())),
+        "macOS host must key by MacosSdk even when env.linux_sysroot is populated"
+    );
+    assert!(
+        sdk_identity_for_host(&env, "riscv64gc-unknown-linux-gnu").is_none(),
+        "unpinned host yields None"
+    );
+    // Cross-target builds (`target != host`) must NEVER fall back to the host's `/usr` sysroot.
+    assert!(
+        super::sdk_identity_for(&env, LINUX_HOST, "x86_64-unknown-linux-gnu").is_none(),
+        "cross-target without pinned sysroot must yield None, never host LinuxHost"
+    );
+    let cross_root = std::env::temp_dir().join(std::format!(
+        "blaze-cross-sysroot-test-{}-{}",
+        std::process::id(),
+        0u32
+    ));
+    let _ = std::fs::remove_dir_all(&cross_root);
+    std::fs::create_dir_all(cross_root.join("include")).expect("create cross include dir");
+    std::fs::write(cross_root.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("write features.h");
+    let cross_root_str = cross_root.to_str().expect("utf8 cross_root");
+    env.target_sysroot_env = Some(cross_root_str);
+    assert!(
+        matches!(
+            super::sdk_identity_for(&env, LINUX_HOST, "x86_64-unknown-linux-gnu"),
+            Some(NativeSysrootId::Pinned(_))
+        ),
+        "cross-target with BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU must key by NativeSysrootId::Pinned"
+    );
+    drop(env);
+    let _ = std::fs::remove_dir_all(&cross_root);
+
+    // Commands that did not resolve a Linux host sysroot leave `env.linux_sysroot = Ok(None)`:
+    // `linux_native_setting_for_env` MUST refuse immediately without touching `/usr/include`.
+    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+    let deferred_err = super::linux_native_setting_for_env(
+        "/nonexistent-home",
+        Ok(None),
+        LINUX_HOST,
+        blaze_own::testing::heap().alloc(),
+        &frame,
+    )
+    .expect_err("deferred Ok(None) linux_sysroot must skip native setting construction");
+    assert!(
+        deferred_err.contains("Linux host sysroot was not resolved"),
+        "unexpected deferred error: {deferred_err}"
+    );
 }
 
 /// The refusal a native script fails with when the command has no SDK is the resolution's own

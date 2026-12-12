@@ -20,19 +20,57 @@
 //! core's side of it).
 
 use core::ffi::c_void;
+#[cfg(target_os = "linux")]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-#[cfg(target_os = "macos")]
 use blaze_sys::posix::thread;
 
 use crate::table::{Birth, Mutator, Shared};
 
-/// The launcher's `Shared`, leaked by [`adopt`]: what [`create`] announces births to.
-static SHARED: AtomicPtr<Shared> = AtomicPtr::new(core::ptr::null_mut());
+/// Process-wide launcher thread state: the leaked [`Shared`] (`adopt`), the pthread destructor
+/// key (`+ 1`, 0 until `adopt`), and (on Linux) whether the `__cxa_atexit` quiesce hook has been
+/// registered.
+struct ThreadState {
+    shared: AtomicPtr<Shared>,
+    key: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    exit_quiesce_registered: AtomicBool,
+}
 
-/// The key whose destructor says a thread ended, plus one; 0 until [`adopt`] made it.
-static KEY: AtomicUsize = AtomicUsize::new(0);
+static STATE: ThreadState = ThreadState {
+    shared: AtomicPtr::new(core::ptr::null_mut()),
+    key: AtomicUsize::new(0),
+    #[cfg(target_os = "linux")]
+    exit_quiesce_registered: AtomicBool::new(false),
+};
+
+/// Returns the launcher's adopted [`Shared`] once [`adopt`] has run, or `None` before adoption.
+#[cfg(target_os = "linux")]
+pub(crate) fn adopted_shared() -> Option<&'static Shared> {
+    let ptr = STATE.shared.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `adopt` stored a leaked `Arc::into_raw` count that lives for the process.
+    Some(unsafe { &*ptr })
+}
+
+/// Claims the one-time Linux `__cxa_atexit` quiesce registration slot.
+#[cfg(target_os = "linux")]
+pub(crate) fn claim_exit_quiesce_registration() -> bool {
+    STATE
+        .exit_quiesce_registered
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Releases the one-time Linux `__cxa_atexit` registration slot if `__cxa_atexit` failed.
+#[cfg(target_os = "linux")]
+pub(crate) fn unclaim_exit_quiesce_registration() {
+    STATE.exit_quiesce_registered.store(false, Ordering::Release);
+}
 
 /// A thread's [`Mutator`] and how many destructor rounds have passed.
 struct Ending {
@@ -54,18 +92,18 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
     let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
     #[cfg(not(target_os = "macos"))]
     let key = {
-        let mut key: libc::pthread_key_t = 0;
+        let mut key: thread::pthread_key_t = 0;
         // SAFETY: `key` is a live local the call fills; `ended` has the destructor's signature
         // and lives as long as the process.
-        let refused = unsafe { libc::pthread_key_create(&mut key, Some(ended)) };
+        let refused = unsafe { thread::pthread_key_create(&mut key, Some(ended)) };
         if refused != 0 {
             return Err(refused);
         }
         key
     };
-    KEY.store(key as usize + 1, Ordering::Release);
+    STATE.key.store(key as usize + 1, Ordering::Release);
     // One count of the `Arc` is leaked: threads announce to it for the life of the process.
-    SHARED.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
+    STATE.shared.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
     let me = shared.birth().begin();
     // The main thread is sampled for the life of the process (D100 point 4).
     crate::sample::register::enter_main(me.thread().0);
@@ -80,14 +118,14 @@ unsafe extern "C" fn ended(ending: *mut c_void) {
     let rounds = unsafe { &mut (*ending).rounds };
     *rounds += 1;
     if *rounds < ROUNDS {
-        let key = KEY.load(Ordering::Acquire) - 1;
+        let key = STATE.key.load(Ordering::Acquire) - 1;
+        #[cfg(target_os = "macos")]
         // SAFETY: the key is this module's; the value is this thread's own `Ending`. Set
         // again, the system calls this destructor again in its next round.
-        #[cfg(target_os = "macos")]
         let armed = unsafe { thread::set_specific(key as thread::pthread_key_t, ending.cast()) }.is_ok();
         #[cfg(not(target_os = "macos"))]
-        // SAFETY: the same live key and its own Ending.
-        let armed = unsafe { libc::pthread_setspecific(key as libc::pthread_key_t, ending.cast()) } == 0;
+        // SAFETY: the same live key and its own `Ending`.
+        let armed = unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) } == 0;
         if armed {
             return;
         }
@@ -132,14 +170,14 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
     ));
     // alloc: one `Ending` a thread, freed by the key's destructor as the thread ends.
     let ending = Box::into_raw(Box::new(Ending { me, rounds: 0, sampled }));
-    let key = KEY.load(Ordering::Acquire) - 1;
+    let key = STATE.key.load(Ordering::Acquire) - 1;
     #[cfg(target_os = "macos")]
     // SAFETY: adopt created this live key with ended as its destructor for this boxed Ending.
     let _ = unsafe { thread::set_specific(key as thread::pthread_key_t, ending.cast()) };
     #[cfg(not(target_os = "macos"))]
     // SAFETY: the key was made by `adopt` before any thread could be created through
     // `create`; the value is this thread's own.
-    unsafe { libc::pthread_setspecific(key as libc::pthread_key_t, ending.cast()) };
+    unsafe { thread::pthread_setspecific(key as thread::pthread_key_t, ending.cast()) };
     start(arg)
 }
 
@@ -151,12 +189,12 @@ extern "C" fn run(born: *mut c_void) -> *mut c_void {
 /// As `pthread_create`'s: `thread` and `attr` as it takes them, `start` a function the new
 /// thread may run with `arg`. [`adopt`] has been called.
 pub unsafe extern "C" fn create(
-    thread: *mut libc::pthread_t,
-    attr: *const libc::pthread_attr_t,
+    thread: *mut thread::pthread_t,
+    attr: *const thread::pthread_attr_t,
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
 ) -> core::ffi::c_int {
-    let shared = SHARED.load(Ordering::Acquire);
+    let shared = STATE.shared.load(Ordering::Acquire);
     // SAFETY: `adopt` leaked a count of the `Arc` this points to (the caller's contract), so
     // it lives as long as the process; a count is taken for the borrow below and given
     // back, so the leaked one stays.
@@ -168,13 +206,9 @@ pub unsafe extern "C" fn create(
     let parent_tid = crate::telemetry::current_thread_id();
     let spawn_frames = crate::telemetry::capture_caller_frames(1);
     let born = Box::into_raw(Box::new(Born { birth: shared.birth(), start, arg, parent_tid, spawn_frames }));
-    #[cfg(target_os = "macos")]
-    // SAFETY: thread is writable and attr is null or initialized, as guaranteed by the caller.
-    // The macOS pointers name the same pthread ABI types, and run takes ownership of the box.
-    let refused = unsafe { thread::pthread_create(thread.cast(), attr.cast(), run, born.cast()) };
-    #[cfg(not(target_os = "macos"))]
-    // SAFETY: the caller's contract for `thread`, `attr`; `run` takes the box.
-    let refused = unsafe { libc::pthread_create(thread, attr, run, born.cast()) };
+    // SAFETY: `thread` is writable and `attr` is null or initialized per the caller's contract;
+    // `run` takes ownership of `born`.
+    let refused = unsafe { thread::pthread_create(thread, attr, run, born.cast()) };
     if refused != 0 {
         // No thread took the box: dropped, its `Birth` says the thread ended.
         // SAFETY: boxed above and handed to no thread.

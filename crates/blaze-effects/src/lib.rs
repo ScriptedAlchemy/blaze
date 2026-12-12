@@ -1,4 +1,4 @@
-//! The effect summary and the checks on it (docs/v2/plan/design/effect-check.md).
+//! The effect summary and the checks on it (docs/plan/design/effect-check.md).
 //!
 //! One summary per body instance says which of the five effect words
 //! ([`EffectSet`]: `panic`, `alloc`, `block`, `diverge`, `state`) the body can have through
@@ -49,7 +49,10 @@ pub use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet};
 pub use check::{
     ArgViolation, Declared, Judged, Step, Violation, chain, check_bound_args, check_declared, judge,
 };
-pub use facts::{Answer, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen};
-pub use marks::{Args, ItemRow, MarkError, MarksReader};
+pub use facts::{
+    Answer, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen, core_arch_intrinsic_effect_row,
+    foreign_effect_row, intrinsic_effect_row,
+};
+pub use marks::{Args, EffectCapBridge, EffectCapSummary, ItemRow, MarkError, MarksReader};
 pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};
 pub use solve::{Known, SolveError, Solver, Source, Summary};

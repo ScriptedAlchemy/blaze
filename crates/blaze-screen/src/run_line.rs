@@ -22,11 +22,20 @@ use core::fmt;
 
 use crate::caps::Caps;
 use crate::command::Command;
+use crate::core_meter::CoreUtilization;
+use crate::dashboard::{DashboardFrame, DashboardSnapshot, FixedStr, LayoutMode, ThroughputRing};
+use crate::test_tui::{TestTuiFrame, TestTuiLayout, TestTuiSnapshot, compact_inline_rows};
 
 /// Nothing is drawn before the work has gone on this long: a fast command (< 150 ms,
 /// such as warm `blaze check` or warm `blaze run hello-world`) prints nothing at all,
 /// and once a program runs, a need answered quicker than this shows nothing.
 pub const RUN_QUIET_MS: u64 = 150;
+/// Nothing is drawn on the alternate screen before the work has gone on this long: prevents
+/// flashing the full-screen TUI on fast (< 200 ms) runs.
+pub const ALT_SCREEN_QUIET_MS: u64 = 200;
+/// Emergency raw escape sequence restoring the primary screen, cursor visibility, autowrap,
+/// and clearing OSC 9;4 progress (for signal handlers and panic hooks without a `Terminal`).
+pub const LEAVE_ALT_EMERGENCY: &[u8] = b"\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07";
 /// The live status is redrawn at most this often.
 pub const RUN_EVERY_MS: u64 = 50;
 /// The bytes of an item's path the single-line status keeps: its end, the part that names the item.
@@ -34,9 +43,11 @@ pub const PATH_BYTES: usize = 192;
 /// Maximum active items rendered per category row (longest-running first).
 pub const MAX_GROUP_ITEMS: usize = 3;
 /// Maximum UTF-8 bytes kept for one active item's label.
-pub const ITEM_LABEL_BYTES: usize = 64;
+pub const ITEM_LABEL_BYTES: usize = 96;
 /// Maximum UTF-8 bytes kept for the concise stage hint (e.g. `names / bodies`).
 pub const HINT_BYTES: usize = 48;
+/// Maximum UTF-8 bytes kept for the persistent target/profile header (e.g. `rg (release)`).
+pub const TARGET_BYTES: usize = 64;
 /// Number of distinct work categories in [`WorkKind`].
 pub const WORK_KINDS: usize = 4;
 /// A terminal narrower than this gets no status: the glyph and a word would not fit.
@@ -50,7 +61,7 @@ pub enum WorkKind {
     BuildScript = 0,
     /// Downloading or adopting crate sources (`fetch`).
     Fetch = 1,
-    /// Proc-macro module lookup or Wasmtime expansion (`proc-macro`).
+    /// Proc-macro module lookup or native in-process expansion (`proc-macro`).
     ProcMacro = 2,
     /// Blaze's own compiler/runner work (checking, building, linking, testing).
     Blaze = 3,
@@ -133,6 +144,10 @@ pub enum Stage {
     Roots,
     /// Linking the native image for `blaze run` / `blaze test`.
     Linking,
+    /// Whole-program ThinLTO optimization (`blaze build --release`).
+    Lto,
+    /// Assembling compiled records and datums before linking (`blaze build --release`).
+    Assembling,
     /// Running test suites (`blaze test`).
     Testing,
 }
@@ -147,6 +162,8 @@ impl Stage {
             Stage::Names => "opening names",
             Stage::Roots => "finding roots",
             Stage::Linking => "linking",
+            Stage::Lto => "lto",
+            Stage::Assembling => "assembling",
             Stage::Testing => "testing",
         }
     }
@@ -188,6 +205,19 @@ pub enum Step<'a> {
     /// Structured live activity snapshot grouped by [`WorkKind`] (`build.rs`, `fetch`,
     /// `proc-macro`, Blaze).
     Activity(Activity<'a>),
+    /// Persistent target/profile label shown on line 0 of [`StatusBlock`] (e.g. `"rg (release)"`,
+    /// `"rg (dev)"`). Preserved across stage transitions and [`Step::Activity`] snapshots.
+    Target(&'a str),
+    /// Upper bound (`0..=10` bar segments) on the rendered progress bar while downstream stages
+    /// remain unplanned (e.g. `blaze check` before `Bodies`/`Lints` are planned). `10` removes the
+    /// cap.
+    ProgressCap(u8),
+    /// Full-screen adaptive dashboard snapshot (fixed-capacity, zero-allocation).
+    Dashboard(&'a DashboardSnapshot),
+    /// Live `blaze test` TUI snapshot (fixed-capacity, zero-allocation).
+    TestTui(&'a TestTuiSnapshot),
+    /// Total worker pool size / core count for the current build.
+    Workers(u16),
     /// The command is about to write a line of its own: nothing live until the next event.
     Says,
 }
@@ -259,10 +289,15 @@ pub struct StatusGroup<'a> {
 pub struct StatusBlock<'a> {
     /// Command word shown on the summary line (`"check"`, `"run"`, `"test"`, `"build"`).
     pub command: &'static str,
-    /// Concise verb for Blaze's own work (`"checking"`, `"building"`, `"linking"`, `"testing"`).
+    /// Optional persistent target/profile header (e.g. `"rg (release)"`, `"rg (dev)"`).
+    pub target: Option<&'a str>,
+    /// Concise verb for Blaze's own work (`"checking"`, `"building"`, `"lto"`, `"assembling"`, `"linking"`, `"testing"`).
     pub verb: &'static str,
     /// Overall `(done, total)` progress bar counts, when known.
     pub progress: Option<(u32, u32)>,
+    /// Maximum filled segments out of 10 (`10` = uncapped; `< 10` caps bar below 100% while
+    /// downstream stages are still unplanned).
+    pub progress_cap: u8,
     /// Total currently active tasks across all categories.
     pub active: u32,
     /// Optional concise sub-stage hint for Blaze's category row (e.g. `"names / bodies"`).
@@ -294,6 +329,22 @@ pub enum StatusFrame<'a> {
     Draw(StatusLine<'a>),
     /// Multi-line inline TUI block drawn in-place over `prev_rows`, leaving the cursor at row 0.
     DrawBlock(StatusBlock<'a>),
+    /// Enters the alternate screen, renders the adaptive full-screen dashboard, and updates
+    /// OSC 9;4 progress.
+    EnterAltScreen(DashboardFrame<'a>),
+    /// Redraws the adaptive full-screen dashboard in place on the alternate screen and updates
+    /// OSC 9;4 progress.
+    DrawDashboard(DashboardFrame<'a>),
+    /// Enters the alternate screen, renders the live `blaze test` split-pane TUI, and updates
+    /// OSC 9;4 progress.
+    EnterTestTui(TestTuiFrame<'a>),
+    /// Redraws the live `blaze test` split-pane TUI in place on the alternate screen and updates
+    /// OSC 9;4 progress.
+    DrawTestTui(TestTuiFrame<'a>),
+    /// Compact inline multi-line `blaze test` TUI block for narrow terminals or `BLAZE_UI=inline`.
+    DrawTestInline { frame: TestTuiFrame<'a>, prev_rows: u16 },
+    /// Leaves the alternate screen, restores cursor/autowrap, and clears OSC 9;4 progress.
+    LeaveAltScreen,
     /// Single-line erase (`\x1b[K`), preserving any text before the cursor.
     Erase,
     /// Multi-line erase (`rows >= 2` rows cleared with EL and cursor returned to row 0).
@@ -431,6 +482,25 @@ fn copy_prefix(src: &str, dst: &mut [u8]) -> usize {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct StoredDashboard {
+    snapshot: DashboardSnapshot,
+    recorded_at_ms: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct StoredTestTui {
+    snapshot: TestTuiSnapshot,
+    recorded_at_ms: u64,
+}
+
+/// Active and total worker slot counts currently observed by [`RunStatus`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WorkerCounts {
+    pub active: u16,
+    pub total: u16,
+}
+
 /// The live status's core (the module's doc). Times are the injected clock's milliseconds since
 /// the command began; a time earlier than one already seen is taken as that one.
 #[derive(Clone, Debug)]
@@ -443,6 +513,21 @@ pub struct RunStatus {
     progress: Option<(&'static str, u32, u32)>,
     /// Structured grouped activity snapshot when reporting live build tasks.
     activity: Option<StoredActivity>,
+    /// Full-screen adaptive dashboard snapshot when reporting rich telemetry.
+    dashboard: Option<StoredDashboard>,
+    /// Live `blaze test` TUI snapshot when running tests.
+    test_tui: Option<StoredTestTui>,
+    /// Latest live per-core CPU and per-worker-slot utilization telemetry.
+    core_util: CoreUtilization,
+    /// 24-bucket throughput ring tracking recent items/s and sparkline history.
+    throughput: ThroughputRing,
+    /// Total worker pool size / cores from [`Step::Workers`] or [`DashboardSnapshot`].
+    total_workers: u16,
+    /// Persistent target/profile label (e.g. `rg (release)`), preserved across stages.
+    target: [u8; TARGET_BYTES],
+    target_len: u8,
+    /// Maximum filled bar segments out of 10 (`10` = uncapped).
+    progress_cap: u8,
     /// A function is being answered (since the last stage began).
     item: bool,
     path: [u8; PATH_BYTES],
@@ -458,8 +543,10 @@ pub struct RunStatus {
     held: bool,
     /// The command is over: nothing more is drawn.
     over: bool,
-    /// How many terminal rows are currently drawn (`0` when nothing is on the terminal).
+    /// How many inline terminal rows are currently drawn (`0` when nothing is on the primary screen).
     drawn_rows: u16,
+    /// Whether the alternate screen is currently active.
+    in_alt_screen: bool,
     last_draw: Option<u64>,
     /// Something to say has changed since the last draw.
     changed: bool,
@@ -476,6 +563,14 @@ impl RunStatus {
             stage: None,
             progress: None,
             activity: None,
+            dashboard: None,
+            test_tui: None,
+            core_util: CoreUtilization::EMPTY,
+            throughput: ThroughputRing::EMPTY,
+            total_workers: 0,
+            target: [0; TARGET_BYTES],
+            target_len: 0,
+            progress_cap: 10,
             item: false,
             path: [0; PATH_BYTES],
             path_len: 0,
@@ -487,6 +582,7 @@ impl RunStatus {
             held: false,
             over: false,
             drawn_rows: 0,
+            in_alt_screen: false,
             last_draw: None,
             changed: false,
             tenth: 0,
@@ -496,6 +592,9 @@ impl RunStatus {
     /// Time has passed: it is `now_ms`.
     pub fn at(&mut self, now_ms: u64) {
         self.now = self.now.max(now_ms);
+        if self.dashboard.is_some() {
+            self.throughput.advance(self.now);
+        }
     }
 
     /// The terminal is now `cols` wide.
@@ -515,9 +614,63 @@ impl RunStatus {
         }
     }
 
-    /// Whether any live status rows are currently drawn on the terminal.
+    /// Whether any live status rows or the alternate-screen dashboard are currently drawn.
     pub fn is_drawn(&self) -> bool {
-        self.drawn_rows > 0
+        self.drawn_rows > 0 || self.in_alt_screen
+    }
+
+    /// Whether the alternate screen is currently active.
+    pub fn in_alt_screen(&self) -> bool {
+        self.in_alt_screen
+    }
+
+    /// The 24-bucket throughput ring accumulated from [`Step::Dashboard`] snapshots.
+    pub fn throughput(&self) -> &ThroughputRing {
+        &self.throughput
+    }
+
+    /// Updates live per-core CPU / worker-slot utilization telemetry and merges it into any
+    /// active dashboard or Test TUI snapshot.
+    pub fn set_core_utilization(&mut self, util: CoreUtilization) {
+        let mut merged = self.core_util;
+        merged.merge_from(&util);
+        if merged != self.core_util {
+            self.core_util = merged;
+            self.changed = true;
+        }
+        if let Some(stored) = &mut self.dashboard {
+            let mut next = stored.snapshot.core_util;
+            next.merge_from(&self.core_util);
+            if next != stored.snapshot.core_util {
+                stored.snapshot.core_util = next;
+                self.changed = true;
+            }
+        }
+        if let Some(stored) = &mut self.test_tui {
+            let mut next = stored.snapshot.core_util;
+            next.merge_from(&self.core_util);
+            if next != stored.snapshot.core_util {
+                stored.snapshot.core_util = next;
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Returns active and total worker slot counts when a dashboard or Test TUI is live.
+    pub fn worker_counts(&self) -> Option<WorkerCounts> {
+        if let Some(stored) = &self.dashboard {
+            let total = if stored.snapshot.total_workers > 0 {
+                stored.snapshot.total_workers
+            } else {
+                self.total_workers.max(stored.snapshot.active_workers)
+            };
+            return Some(WorkerCounts { active: stored.snapshot.active_workers, total });
+        }
+        if let Some(stored) = &self.test_tui {
+            let total = stored.snapshot.worker_slots.max(stored.snapshot.running_count);
+            return Some(WorkerCounts { active: stored.snapshot.running_count, total });
+        }
+        None
     }
 
     /// One event, at `now_ms`.
@@ -530,21 +683,49 @@ impl RunStatus {
                 self.stage = Some(stage);
                 self.progress = None;
                 self.activity = None;
+                self.dashboard = None;
+                self.test_tui = None;
+                self.progress_cap = 10;
                 self.item = false;
                 self.path_len = 0;
             }
-            Step::Placed { rows } => self.found = self.found.saturating_add(rows),
-            Step::Resolving { path } => {
-                self.progress = None;
-                self.activity = None;
-                self.item = true;
-                self.keep_path(path.unwrap_or(""));
+            Step::Placed { rows } => {
+                self.found = self.found.saturating_add(rows);
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_found = stored.snapshot.jit_found.saturating_add(rows).max(self.found);
+                }
             }
-            Step::Answered(Answered::Found) => self.found = self.found.saturating_add(1),
-            Step::Answered(Answered::Made | Answered::Unkeyed) => self.made = self.made.saturating_add(1),
+            Step::Resolving { path } => {
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_active = true;
+                    if let Some(sym) = path {
+                        stored.snapshot.jit_symbol = FixedStr::new(sym);
+                    }
+                } else {
+                    self.progress = None;
+                    self.activity = None;
+                    self.dashboard = None;
+                    self.item = true;
+                    self.keep_path(path.unwrap_or(""));
+                }
+            }
+            Step::Answered(Answered::Found) => {
+                self.found = self.found.saturating_add(1);
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_found = stored.snapshot.jit_found.saturating_add(1).max(self.found);
+                }
+            }
+            Step::Answered(Answered::Made | Answered::Unkeyed) => {
+                self.made = self.made.saturating_add(1);
+                if let Some(stored) = &mut self.test_tui {
+                    stored.snapshot.jit_made = stored.snapshot.jit_made.saturating_add(1).max(self.made);
+                }
+            }
             Step::Started => {
                 self.progress = None;
                 self.activity = None;
+                self.dashboard = None;
+                self.test_tui = None;
                 self.started = true;
                 self.waiting_since = None;
             }
@@ -553,16 +734,83 @@ impl RunStatus {
             Step::Progress { stage, done, total, detail } => {
                 self.progress = Some((stage, done, total));
                 self.activity = None;
+                self.dashboard = None;
+                self.test_tui = None;
                 self.item = false;
                 self.keep_path(detail.unwrap_or(""));
             }
             Step::Activity(activity) => {
                 self.activity = Some(StoredActivity::from_ref(activity, self.now));
+                self.dashboard = None;
+                self.test_tui = None;
                 self.progress = None;
                 self.item = false;
             }
+            Step::Target(label) => {
+                self.target_len = u8::try_from(copy_prefix(label, &mut self.target)).unwrap_or(0);
+            }
+            Step::ProgressCap(cap) => {
+                self.progress_cap = cap.min(10);
+            }
+            Step::Dashboard(snapshot) => {
+                if snapshot.total_workers > 0 {
+                    self.total_workers = snapshot.total_workers;
+                }
+                let mut snap = *snapshot;
+                if !snap.core_util.is_empty() {
+                    self.core_util.merge_from(&snap.core_util);
+                }
+                if !self.core_util.is_empty() {
+                    let mut merged = self.core_util;
+                    merged.merge_from(&snap.core_util);
+                    snap.core_util = merged;
+                }
+                self.throughput.record(self.now, snap.done);
+                self.dashboard = Some(StoredDashboard { snapshot: snap, recorded_at_ms: self.now });
+                self.test_tui = None;
+                self.activity = None;
+                self.progress = None;
+                self.item = false;
+            }
+            Step::TestTui(snapshot) => {
+                let mut snap = *snapshot;
+                snap.jit_made = snap.jit_made.max(self.made);
+                snap.jit_found = snap.jit_found.max(self.found);
+                if !snap.core_util.is_empty() {
+                    self.core_util.merge_from(&snap.core_util);
+                }
+                if !self.core_util.is_empty() {
+                    let mut merged = self.core_util;
+                    merged.merge_from(&snap.core_util);
+                    snap.core_util = merged;
+                }
+                if let Some(prev) = &self.test_tui {
+                    if !snap.jit_active {
+                        snap.jit_active = prev.snapshot.jit_active;
+                    }
+                    if snap.jit_symbol.is_empty() {
+                        snap.jit_symbol = prev.snapshot.jit_symbol;
+                    }
+                }
+                self.test_tui = Some(StoredTestTui { snapshot: snap, recorded_at_ms: self.now });
+                self.dashboard = None;
+                self.activity = None;
+                self.progress = None;
+                self.item = false;
+            }
+            Step::Workers(count) => {
+                self.total_workers = count;
+            }
             Step::Says => self.held = true,
         }
+    }
+
+    fn target_str(&self) -> Option<&str> {
+        let len = usize::from(self.target_len);
+        if len == 0 {
+            return None;
+        }
+        self.target.get(..len).and_then(|slice| core::str::from_utf8(slice).ok()).filter(|s| !s.is_empty())
     }
 
     /// The end of `path` that fits [`PATH_BYTES`], cut at a character's start.
@@ -577,10 +825,36 @@ impl RunStatus {
         self.path_cut = from > 0;
     }
 
+    /// Whether the current state wants the full-screen alt-screen dashboard or Test TUI.
+    fn wants_alt_screen(&self) -> bool {
+        if self.started {
+            return false;
+        }
+        if self.test_tui.is_some() {
+            return TestTuiLayout::for_size(self.caps.cols, self.caps.rows).uses_alt_screen();
+        }
+        self.dashboard.is_some() && LayoutMode::for_size(self.caps.cols, self.caps.rows).uses_alt_screen()
+    }
+
+    fn quiet_ms(&self) -> u64 {
+        if self.test_tui.is_some() {
+            RUN_QUIET_MS
+        } else if self.wants_alt_screen() {
+            ALT_SCREEN_QUIET_MS
+        } else {
+            RUN_QUIET_MS
+        }
+    }
+
+    fn effective_progress_cap(&self, snap: &DashboardSnapshot) -> u8 {
+        snap.progress_cap.min(100).min(self.progress_cap.saturating_mul(10))
+    }
+
     /// Whether the status may be on the terminal now.
     fn visible(&self) -> bool {
+        let quiet = self.quiet_ms();
         let quiet_over = match (self.started, self.waiting_since) {
-            (false, _) => self.now >= RUN_QUIET_MS,
+            (false, _) => self.now >= quiet,
             (true, Some(since)) => self.now.saturating_sub(since) >= RUN_QUIET_MS,
             (true, None) => false,
         };
@@ -604,12 +878,68 @@ impl RunStatus {
         usize::from(self.caps.rows.saturating_sub(2)).min(WORK_KINDS)
     }
 
+    fn dashboard_group_count(&self, stored: &StoredDashboard) -> usize {
+        let workers = stored.snapshot.workers();
+        let mut count = 0usize;
+        for kind in WorkKind::ALL {
+            if workers.iter().any(|w| w.kind == kind) {
+                count += 1;
+            }
+        }
+        count.min(self.max_group_rows())
+    }
+
+    /// The live `blaze test` TUI frame as it would be drawn now, when a [`Step::TestTui`]
+    /// snapshot is active.
+    pub fn test_tui_frame(&self, prev_inline_rows: u16) -> Option<TestTuiFrame<'_>> {
+        let stored = self.test_tui.as_ref()?;
+        let drift_ms = self.now.saturating_sub(stored.recorded_at_ms);
+        Some(TestTuiFrame {
+            snapshot: &stored.snapshot,
+            elapsed_ms: self.now.max(stored.snapshot.elapsed_ms),
+            drift_ms,
+            prev_inline_rows,
+            cols: self.caps.cols,
+            rows: self.caps.rows,
+            unicode: self.caps.unicode,
+        })
+    }
+
+    /// The full-screen dashboard frame as it would be drawn now, when a [`Step::Dashboard`]
+    /// snapshot is active.
+    pub fn dashboard_frame(&self, prev_inline_rows: u16) -> Option<DashboardFrame<'_>> {
+        let stored = self.dashboard.as_ref()?;
+        let drift_ms = self.now.saturating_sub(stored.recorded_at_ms);
+        let progress_cap = self.effective_progress_cap(&stored.snapshot);
+        Some(DashboardFrame {
+            command: self.command.word(),
+            target: self.target_str(),
+            snapshot: &stored.snapshot,
+            throughput: &self.throughput,
+            elapsed_ms: self.now.max(stored.snapshot.elapsed_ms),
+            drift_ms,
+            progress_cap,
+            total_workers: self.total_workers,
+            prev_inline_rows,
+            cols: self.caps.cols,
+            rows: self.caps.rows,
+            unicode: self.caps.unicode,
+        })
+    }
+
     /// What to write now, if anything: erased the moment it may no longer show (the
     /// program started, a need's answer about to be sent, the command about to write), drawn
     /// when it may show and was not, or redrawn when what it says changed, at most once a
     /// [`RUN_EVERY_MS`].
     pub fn frame(&mut self) -> Option<StatusFrame<'_>> {
         if !self.visible() {
+            if self.in_alt_screen {
+                self.in_alt_screen = false;
+                self.drawn_rows = 0;
+                self.changed = true;
+                self.last_draw = None;
+                return Some(StatusFrame::LeaveAltScreen);
+            }
             let prev = core::mem::replace(&mut self.drawn_rows, 0);
             if prev == 0 {
                 return None;
@@ -617,20 +947,66 @@ impl RunStatus {
             self.changed = true;
             return Some(Self::erase_frame(prev));
         }
+        if self.in_alt_screen && !self.wants_alt_screen() {
+            self.in_alt_screen = false;
+            self.drawn_rows = 0;
+            self.changed = true;
+            self.last_draw = None;
+            return Some(StatusFrame::LeaveAltScreen);
+        }
         let tenth = self.now / 100;
-        let rested = self.last_draw.is_none_or(|at| self.now.saturating_sub(at) >= RUN_EVERY_MS);
-        if !rested || (self.drawn_rows > 0 && !self.changed && tenth == self.tenth) {
+        let entering_alt = self.wants_alt_screen() && !self.in_alt_screen;
+        let rested = entering_alt || self.last_draw.is_none_or(|at| self.now.saturating_sub(at) >= RUN_EVERY_MS);
+        let on_screen = self.drawn_rows > 0 || self.in_alt_screen;
+        if !rested || (on_screen && !self.changed && tenth == self.tenth) {
             return None;
         }
-        let prev_rows = self.drawn_rows;
         self.last_draw = Some(self.now);
         self.changed = false;
         self.tenth = tenth;
-        // Use structured inline TUI block when activity is present and no child owns the terminal.
-        if !self.started && let Some(act) = &self.activity {
-            let kept = usize::from(act.group_count).min(self.max_group_rows());
-            self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
-            return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
+
+        if self.wants_alt_screen() {
+            let entering = !self.in_alt_screen;
+            let prev_inline_rows = core::mem::replace(&mut self.drawn_rows, 0);
+            self.in_alt_screen = true;
+            let inline_to_erase = if entering { prev_inline_rows } else { 0 };
+            if let Some(tui) = self.test_tui_frame(inline_to_erase) {
+                return Some(if entering {
+                    StatusFrame::EnterTestTui(tui)
+                } else {
+                    StatusFrame::DrawTestTui(tui)
+                });
+            }
+            if let Some(dash) = self.dashboard_frame(inline_to_erase) {
+                return Some(if entering {
+                    StatusFrame::EnterAltScreen(dash)
+                } else {
+                    StatusFrame::DrawDashboard(dash)
+                });
+            }
+        }
+
+        let prev_rows = self.drawn_rows;
+        // Use structured inline TUI block when activity is present (or Compact fallback of
+        // `Step::Dashboard` / `Step::TestTui`) and no child owns the terminal.
+        if !self.started {
+            if let Some(stored) = &self.test_tui {
+                let new_rows = compact_inline_rows(&stored.snapshot, self.caps.rows);
+                self.drawn_rows = new_rows;
+                if let Some(frame) = self.test_tui_frame(prev_rows) {
+                    return Some(StatusFrame::DrawTestInline { frame, prev_rows });
+                }
+            }
+            if let Some(act) = &self.activity {
+                let kept = usize::from(act.group_count).min(self.max_group_rows());
+                self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
+                return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
+            }
+            if let Some(stored) = &self.dashboard {
+                let kept = self.dashboard_group_count(stored);
+                self.drawn_rows = 1u16.saturating_add(u16::try_from(kept).unwrap_or(0));
+                return Some(StatusFrame::DrawBlock(self.block(prev_rows)));
+            }
         }
         // If transitioning from a multi-line block back to single-line without an intervening erase,
         // emit a 1-row StatusBlock so stale bottom lines are cleared atomically in the same frame.
@@ -639,8 +1015,10 @@ impl RunStatus {
             let line = self.line();
             let block = StatusBlock {
                 command: self.command.word(),
+                target: self.target_str(),
                 verb: line.word,
                 progress: line.progress,
+                progress_cap: self.progress_cap,
                 active: 0,
                 hint: line.path,
                 groups: [None; WORK_KINDS],
@@ -656,14 +1034,107 @@ impl RunStatus {
         Some(StatusFrame::Draw(self.line()))
     }
 
+    /// Synthesizes a compact inline [`StatusBlock`] from a [`StoredDashboard`] snapshot when
+    /// the terminal is too small (`cols < 60 || rows < 14`) for alt-screen mode.
+    fn dashboard_block<'a>(&'a self, stored: &'a StoredDashboard, prev_rows: u16) -> StatusBlock<'a> {
+        let snap = &stored.snapshot;
+        let drift = self.now.saturating_sub(stored.recorded_at_ms);
+        let workers = snap.workers();
+        let limit = self.max_group_rows();
+        let mut groups: [Option<StatusGroup<'_>>; WORK_KINDS] = [None; WORK_KINDS];
+        let mut group_count = 0usize;
+
+        for kind in WorkKind::ALL {
+            if group_count >= limit {
+                break;
+            }
+            // Pick up to `MAX_GROUP_ITEMS` slowest workers of this `WorkKind`.
+            let mut top_idx: [Option<usize>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
+            let mut matching = 0usize;
+            for (idx, worker) in workers.iter().enumerate() {
+                if worker.kind != kind {
+                    continue;
+                }
+                matching += 1;
+                let mut pos = MAX_GROUP_ITEMS;
+                for (slot, existing) in top_idx.iter().enumerate() {
+                    let beats = match *existing {
+                        None => true,
+                        Some(existing_idx) => worker.elapsed_ms > workers[existing_idx].elapsed_ms,
+                    };
+                    if beats {
+                        pos = slot;
+                        break;
+                    }
+                }
+                if pos < MAX_GROUP_ITEMS {
+                    top_idx[pos..].rotate_right(1);
+                    top_idx[pos] = Some(idx);
+                }
+            }
+            if matching == 0 {
+                continue;
+            }
+            let mut items: [Option<StatusItem<'_>>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
+            let mut item_count = 0usize;
+            for maybe_idx in top_idx {
+                if let Some(idx) = maybe_idx
+                    && let Some(worker) = workers.get(idx)
+                {
+                    let label = if !worker.label.is_empty() {
+                        worker.label.as_str()
+                    } else {
+                        worker.crate_name.as_str()
+                    };
+                    items[item_count] = Some(StatusItem {
+                        label,
+                        elapsed_ms: worker.elapsed_ms.saturating_add(drift),
+                    });
+                    item_count += 1;
+                }
+            }
+            let extra = u16::try_from(matching.saturating_sub(item_count)).unwrap_or(u16::MAX);
+            groups[group_count] = Some(StatusGroup {
+                kind,
+                items,
+                count: u8::try_from(item_count).unwrap_or(0),
+                extra,
+            });
+            group_count += 1;
+        }
+
+        let progress = if snap.total > 0 { Some((snap.done, snap.total)) } else { None };
+        let cap_segs = (self.effective_progress_cap(snap) / 10).min(10);
+        StatusBlock {
+            command: self.command.word(),
+            target: self.target_str(),
+            verb: snap.verb,
+            progress,
+            progress_cap: cap_segs,
+            active: u32::from(snap.active_workers),
+            hint: snap.top_root_cause(),
+            groups,
+            group_count: u8::try_from(group_count).unwrap_or(0),
+            prev_rows,
+            elapsed_ms: self.now.max(snap.elapsed_ms),
+            cols: self.caps.cols,
+            unicode: self.caps.unicode,
+        }
+    }
+
     /// The structured block as it would be drawn now (given `prev_rows` on screen).
     pub fn block(&self, prev_rows: u16) -> StatusBlock<'_> {
         let Some(act) = &self.activity else {
+            if let Some(stored) = &self.dashboard {
+                return self.dashboard_block(stored, prev_rows);
+            }
             let line = self.line();
             return StatusBlock {
                 command: self.command.word(),
+                target: self.target_str(),
                 verb: line.word,
                 progress: line.progress,
+                progress_cap: self.progress_cap,
                 active: 0,
                 hint: line.path,
                 groups: [None; WORK_KINDS],
@@ -696,8 +1167,10 @@ impl RunStatus {
         }
         StatusBlock {
             command: self.command.word(),
+            target: self.target_str(),
             verb: act.verb,
             progress: act.progress,
+            progress_cap: self.progress_cap,
             active: act.active,
             hint: act.hint_str(),
             groups,
@@ -714,7 +1187,7 @@ impl RunStatus {
         let has_path = self.item || self.progress.is_some();
         let path = core::str::from_utf8(&self.path[..self.path_len]).ok().filter(|path| has_path && !path.is_empty());
         let (word, progress) = match (self.item, self.progress, self.stage) {
-            (true, _, _) => ("compiling", None),
+            (true, _, _) => (if self.made == 0 && self.found > 0 { "loading cached" } else { "compiling" }, None),
             (false, Some((stage, done, total)), _) => (stage, Some((done, total))),
             (false, None, Some(stage)) => (stage.word(), None),
             (false, None, None) => ("starting", None),
@@ -729,8 +1202,11 @@ impl RunStatus {
         if self.over || self.held || !self.caps.live || self.caps.cols < MIN_COLS {
             return None;
         }
+        if self.in_alt_screen && !self.wants_alt_screen() {
+            return Some(self.now);
+        }
         let shows_at = match (self.started, self.waiting_since) {
-            (false, _) => RUN_QUIET_MS,
+            (false, _) => self.quiet_ms(),
             (true, Some(since)) => since.saturating_add(RUN_QUIET_MS),
             (true, None) => return None,
         };
@@ -738,16 +1214,21 @@ impl RunStatus {
         if let Some(last) = self.last_draw {
             at = at.max(last.saturating_add(RUN_EVERY_MS));
         }
-        if self.drawn_rows > 0 && !self.changed {
+        if (self.drawn_rows > 0 || self.in_alt_screen) && !self.changed {
             // The timer's next tenth.
             at = at.max((self.now / 100 + 1) * 100);
         }
         Some(at)
     }
 
-    /// The command is over: every drawn row erased if on the terminal, and nothing drawn again.
+    /// The command is over: every drawn row erased (or alternate screen left) if on the
+    /// terminal, and nothing drawn again.
     pub fn finish(&mut self) -> Option<StatusFrame<'static>> {
         self.over = true;
+        if core::mem::replace(&mut self.in_alt_screen, false) {
+            self.drawn_rows = 0;
+            return Some(StatusFrame::LeaveAltScreen);
+        }
         let prev = core::mem::replace(&mut self.drawn_rows, 0);
         if prev > 0 {
             Some(Self::erase_frame(prev))
@@ -1398,5 +1879,193 @@ mod tests {
         dur.clear();
         write_elapsed_secs(&mut dur, 65_230).expect("dur fits");
         assert_eq!(dur.as_str(), "1m 05.23s");
+    }
+
+    /// `ITEM_LABEL_BYTES` (96) preserves long live per-item progress labels (including inner
+    /// phase, `(done/total)` counts, and function name) without premature 64-byte truncation,
+    /// while cleanly truncating labels exceeding 96 bytes on a UTF-8 character boundary.
+    #[test]
+    fn active_item_label_keeps_up_to_96_utf8_bytes() {
+        assert_eq!(ITEM_LABEL_BYTES, 96);
+        let mut tui = check_status(140, 24);
+        // 78 UTF-8 bytes (> 64, <= 96): must be retained intact.
+        let long_fit = "serde_derive · compiling 412/1240 · serde_derive::de::deserialize_identifier";
+        assert!(long_fit.len() > 64 && long_fit.len() <= ITEM_LABEL_BYTES);
+        // > 96 UTF-8 bytes with multi-byte `·` crossing the 96-byte boundary: must truncate cleanly.
+        let over = concat!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "·tail"
+        );
+        assert_eq!(over.len(), 95 + "·tail".len());
+        let items = [
+            ActiveItemRef { label: long_fit, elapsed_ms: 4_200 },
+            ActiveItemRef { label: over, elapsed_ms: 1_100 },
+        ];
+        let groups = [ActiveGroupRef { kind: WorkKind::ProcMacro, items: &items, extra: 0 }];
+        tui.see(5_000, Step::Activity(Activity {
+            verb: "checking",
+            progress: Some((10, 20)),
+            active: 2,
+            hint: None,
+            groups: &groups,
+        }));
+        let block = tui.block(0);
+        let group = block.groups[0].expect("proc-macro group");
+        assert_eq!(group.items[0].expect("first item").label, long_fit);
+        let truncated = group.items[1].expect("second item").label;
+        assert_eq!(truncated.len(), 95, "must stop before 2-byte char crossing 96-byte limit");
+        assert!(truncated.bytes().all(|b| b == b'a'));
+    }
+
+    #[test]
+    fn target_header_persists_across_stages_and_fits_every_width() {
+        let colour = Terminal { caps: blaze_report::Caps { color: true, links: false, width: Some(100) }, ..Terminal::PIPE };
+        let mut tui = RunStatus::new(RunStatusOpts { caps: caps(100), command: Command::Build });
+        tui.see(0, Step::Target("rg (release)"));
+        tui.see(10, Step::Began(Stage::Checking));
+        let blaze_items = [ActiveItemRef { label: "rg::main", elapsed_ms: 1_200 }];
+        let groups = [ActiveGroupRef { kind: WorkKind::Blaze, items: &blaze_items, extra: 4 }];
+        tui.see(500, Step::Activity(Activity {
+            verb: "lto",
+            progress: Some((400, 1000)),
+            active: 5,
+            hint: Some("thin-lto"),
+            groups: &groups,
+        }));
+        let block = tui.block(0);
+        assert_eq!(block.target, Some("rg (release)"));
+        let (rows, count) = shown_block(block, &Terminal::PIPE);
+        assert_eq!(count, 2);
+        assert!(
+            rows[0].as_str().contains("blaze build rg (release)  [████░░░░░░] 400/1000"),
+            "line 0 should include target/profile and progress bar, got: {:?}",
+            rows[0].as_str()
+        );
+        assert!(rows[1].as_str().contains("lto") && rows[1].as_str().contains("rg::main"), "row 1: {:?}", rows[1].as_str());
+
+        // Width sweep 1..=200 must strictly stay < cols with target header set.
+        for cols in 1..=200u16 {
+            let mut narrow = RunStatus::new(RunStatusOpts { caps: caps(cols), command: Command::Build });
+            narrow.see(0, Step::Target("ripgrep-very-long-binary-name (release)"));
+            narrow.see(500, Step::Activity(Activity {
+                verb: "lto",
+                progress: Some((14_210, 17_444)),
+                active: 15,
+                hint: Some("thin-lto"),
+                groups: &groups,
+            }));
+            let b = narrow.block(0);
+            for term in [&Terminal::PIPE, &colour] {
+                let (r, c) = shown_block(b, term);
+                for row in r.iter().take(c) {
+                    let w = blaze_unicode::str_width(row.as_str());
+                    assert!(w < usize::from(cols).max(1), "{cols} cols: width {w} for {:?}", row.as_str());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn progress_cap_prevents_premature_full_bar_while_downstream_unplanned() {
+        let mut tui = check_status(100, 24);
+        let blaze_items = [ActiveItemRef { label: "core", elapsed_ms: 400 }];
+        let groups = [ActiveGroupRef { kind: WorkKind::Blaze, items: &blaze_items, extra: 0 }];
+        tui.see(500, Step::ProgressCap(7));
+        tui.see(500, Step::Activity(Activity {
+            verb: "checking",
+            progress: Some((174_332, 174_332)),
+            active: 1,
+            hint: Some("heads"),
+            groups: &groups,
+        }));
+        let block = tui.block(0);
+        let (rows, _) = shown_block(block, &Terminal::PIPE);
+        assert!(
+            rows[0].as_str().contains("[███████░░░] 174332/174332"),
+            "capped check bar must not show 100% full before Bodies/Lints are planned: {:?}",
+            rows[0].as_str()
+        );
+        // Active tasks with cap=10 and done==total also stay below 100% until active==0.
+        tui.see(600, Step::ProgressCap(10));
+        tui.see(600, Step::Activity(Activity {
+            verb: "checking",
+            progress: Some((100, 100)),
+            active: 2,
+            hint: Some("lints"),
+            groups: &groups,
+        }));
+        let (rows2, _) = shown_block(tui.block(0), &Terminal::PIPE);
+        assert!(
+            rows2[0].as_str().contains("[█████████░] 100/100"),
+            "bar must not show 100% while tasks are still active: {:?}",
+            rows2[0].as_str()
+        );
+    }
+
+    #[test]
+    fn loading_cached_jit_label_and_test_tui_step_lifecycle() {
+        // 1. Single-line StatusLine shows "loading cached" when made == 0 && found > 0, and
+        // "compiling" once made > 0.
+        let mut line = status(100);
+        line.see(200, Step::Answered(Answered::Found));
+        line.see(200, Step::Resolving { path: Some("ripgrep::flags::parse") });
+        let cached = shown(line.line(), &Terminal::PIPE);
+        assert!(cached.as_str().contains("loading cached"), "expected loading cached, got: {:?}", cached.as_str());
+        assert!(!cached.as_str().contains("compiling"), "must not say compiling when made == 0: {:?}", cached.as_str());
+
+        line.see(250, Step::Answered(Answered::Made));
+        let compiling = shown(line.line(), &Terminal::PIPE);
+        assert!(compiling.as_str().contains("compiling"), "expected compiling when made > 0: {:?}", compiling.as_str());
+
+        // 2. Step::TestTui through RunStatus respects < 150 ms zero-flash, enters alt-screen,
+        // carries JIT counters, emits OSC 9;4, and leaves cleanly on Step::Says and finish().
+        let mut rs = RunStatus::new(RunStatusOpts {
+            caps: Caps { live: true, cols: 140, rows: 24, unicode: true },
+            command: Command::Test,
+        });
+        let mut snap = TestTuiSnapshot::EMPTY;
+        snap.target = FixedStr::new("ripgrep");
+        snap.total_tests = 10;
+        snap.worker_slots = 8;
+        snap.push_suite(crate::SuiteRow::new("ripgrep/bin/rg", 10));
+        rs.see(100, Step::TestTui(&snap));
+        assert_eq!(rs.frame(), None, "must stay silent below 150ms");
+
+        rs.see(160, Step::Answered(Answered::Found));
+        rs.see(160, Step::Resolving { path: Some("rg::main") });
+        let Some(StatusFrame::EnterTestTui(enter)) = rs.frame() else {
+            panic!("expected EnterTestTui at 160ms");
+        };
+        assert_eq!(enter.snapshot.jit_found, 1);
+        assert_eq!(enter.snapshot.jit_made, 0);
+        assert_eq!(enter.snapshot.jit_phase_label(), "loading cached");
+
+        let ghostty = Terminal {
+            caps: blaze_report::Caps { color: true, links: false, width: Some(140) },
+            progress: true,
+            ..Terminal::PIPE
+        };
+        let mut raw = LineBuf::<65_536>::new();
+        encode_status(&StatusFrame::EnterTestTui(enter), &ghostty, &mut raw).expect("fits");
+        assert!(raw.as_str().contains("\x1b[?1049h"));
+        assert!(raw.as_str().contains("\x1b]9;4;1;0\x07"));
+
+        rs.see(220, Step::Says);
+        let leave = rs.frame().expect("LeaveAltScreen on Says");
+        assert_eq!(leave, StatusFrame::LeaveAltScreen);
+        let mut leave_raw = LineBuf::<256>::new();
+        encode_status(&leave, &ghostty, &mut leave_raw).expect("fits");
+        assert_eq!(leave_raw.as_str(), "\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07");
+
+        // 3. Narrow terminal (< 60 cols) uses compact inline DrawTestInline without alt-screen.
+        let mut narrow = RunStatus::new(RunStatusOpts {
+            caps: Caps { live: true, cols: 52, rows: 10, unicode: true },
+            command: Command::Test,
+        });
+        narrow.see(200, Step::TestTui(&snap));
+        assert!(matches!(narrow.frame(), Some(StatusFrame::DrawTestInline { .. })));
+        assert!(!narrow.in_alt_screen());
+        assert!(matches!(narrow.finish(), Some(StatusFrame::Erase | StatusFrame::EraseLines(_))));
     }
 }

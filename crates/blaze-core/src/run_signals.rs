@@ -67,6 +67,12 @@ pub trait ParentSignals {
     /// Whether a SIGTERM came by `now` that the parent has not acted on: reading it clears it.
     /// SIGINT and SIGQUIT never show here: they are ignored while held.
     fn take_terminate(&mut self, now: Duration) -> bool;
+
+    /// Whether a SIGWINCH (terminal window resize) came that the parent has not acted on:
+    /// reading it clears it.
+    fn take_winch(&mut self) -> bool {
+        false
+    }
 }
 
 /// What the parent does on this turn of its loop ([`Relay::turn`]).
@@ -291,11 +297,14 @@ impl Requests {
     }
 
     /// Nothing asked: a new hold's start.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.stop.store(0, Ordering::Release);
         self.status.store(0, Ordering::Release);
     }
 }
+
+#[cfg(unix)]
+pub(crate) use self::native::{release_holder, try_acquire_holder};
 
 #[cfg(unix)]
 pub use self::native::{Asked, Held};
@@ -308,24 +317,38 @@ mod native {
 
     use super::{By, ParentSignals, Requests, SignalError};
 
-    #[cfg(target_os = "macos")]
     type Action = sig::sigaction;
-    // On Linux blaze-sys installs its own restorer even when putting back an action
-    // read from libc. Keep libc's install semantics for these saved dispositions.
-    #[cfg(target_os = "linux")]
-    type Action = libc::sigaction;
 
     /// A SIGTERM came while held and was not taken yet. Written by [`on_terminate`] (a
     /// lock-free store, async-signal-safe), read and cleared by [`Held::take_terminate`].
     static TERMINATE: AtomicBool = AtomicBool::new(false);
 
-    /// A [`Held`] lives.
+    /// A SIGWINCH came while held and was not taken yet. Written by [`on_winch`] (a lock-free
+    /// store, async-signal-safe), read and cleared by [`Held::take_winch`].
+    static WINCH: AtomicBool = AtomicBool::new(false);
+
+    /// A [`Held`], [`Asked`], or [`crate::interrupt::CommandInterrupt`] lives.
     static HELD: AtomicBool = AtomicBool::new(false);
+
+    /// Acquires the process-wide signal-holder lock; returns `false` if already held.
+    pub(crate) fn try_acquire_holder() -> bool {
+        HELD.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// Releases the process-wide signal-holder lock.
+    pub(crate) fn release_holder() {
+        HELD.store(false, Ordering::Release);
+    }
 
     /// SIGTERM's handler while held: notes it, nothing else (signal-safety(7): only
     /// async-signal-safe work in a handler; a lock-free atomic store is).
     extern "C" fn on_terminate(_: c_int) {
         TERMINATE.store(true, Ordering::Release);
+    }
+
+    /// SIGWINCH's handler while held: notes a terminal resize, nothing else.
+    extern "C" fn on_winch(_: c_int) {
+        WINCH.store(true, Ordering::Release);
     }
 
     /// A bug a test plants in [`Held`]: [`Plant::None`] but in the test's own control.
@@ -345,11 +368,12 @@ mod native {
         /// ignored already (this process was started with SIGTERM ignored, so it stays so: the
         /// one who started it asked for that).
         terminate: Option<Action>,
+        /// SIGWINCH's disposition before, restored on drop.
+        winch: Action,
         plant: Plant,
     }
 
     /// One `sigaction(signal, new, old)`: `new` none reads only.
-    #[cfg(target_os = "macos")]
     fn sigaction(signal: c_int, new: Option<&Action>) -> Result<Action, SignalError> {
         match new {
             None => sig::get_action(signal),
@@ -360,28 +384,11 @@ mod native {
         .map_err(|error| SignalError::Sigaction { signal, os: i32::from(error.raw()) })
     }
 
-    #[cfg(target_os = "linux")]
-    fn sigaction(signal: c_int, new: Option<&Action>) -> Result<Action, SignalError> {
-        // SAFETY: zero is a valid disposition with an empty mask and no flags.
-        let mut old: Action = unsafe { core::mem::zeroed() };
-        let new = new.map_or(core::ptr::null(), core::ptr::from_ref);
-        // SAFETY: old is writable, new is null or live, and each handler is either the
-        // previously installed one or a static async-signal-safe function with matching flags.
-        match unsafe { libc::sigaction(signal, new, &mut old) } {
-            0 => Ok(old),
-            _ => Err(SignalError::Sigaction { signal, os: std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }),
-        }
-    }
-
     /// A disposition of `handler` (SIG_IGN, or a function's address), restarting interrupted
     /// calls (SA_RESTART: a read of another thread's is not cut by the parent's SIGTERM), with
     /// no signal blocked while it runs.
     fn disposition(handler: sighandler_t) -> Action {
-        #[cfg(target_os = "macos")]
         let mut action = Action::DEFAULT;
-        #[cfg(target_os = "linux")]
-        // SAFETY: the all-zero libc action has an empty mask, a default handler and no flags.
-        let mut action: Action = unsafe { core::mem::zeroed() };
         action.sa_sigaction = handler;
         action.sa_flags = sig::SA_RESTART;
         action
@@ -399,6 +406,7 @@ mod native {
                 return Err(SignalError::AlreadyHeld);
             }
             TERMINATE.store(false, Ordering::Release);
+            WINCH.store(false, Ordering::Release);
             let ignore = disposition(sig::SIG_IGN);
             let interrupt = match sigaction(sig::SIGINT, Some(&ignore)) {
                 Ok(old) => old,
@@ -429,7 +437,17 @@ mod native {
                     Some(sigaction(sig::SIGTERM, Some(&catch)).map_err(undo)?)
                 }
             };
-            Ok(Held { interrupt, quit, terminate, plant })
+            let catch_winch = disposition(on_winch as extern "C" fn(c_int) as sighandler_t);
+            let winch = match sigaction(sig::SIGWINCH, Some(&catch_winch)) {
+                Ok(old) => old,
+                Err(error) => {
+                    if let Some(term) = &terminate {
+                        put_back(sig::SIGTERM, term);
+                    }
+                    return Err(undo(error));
+                }
+            };
+            Ok(Held { interrupt, quit, terminate, winch, plant })
         }
     }
 
@@ -447,10 +465,15 @@ mod native {
         fn take_terminate(&mut self, _now: core::time::Duration) -> bool {
             TERMINATE.swap(false, Ordering::AcqRel)
         }
+
+        fn take_winch(&mut self) -> bool {
+            WINCH.swap(false, Ordering::AcqRel)
+        }
     }
 
     impl Drop for Held {
         fn drop(&mut self) {
+            put_back(sig::SIGWINCH, &self.winch);
             if let Some(terminate) = &self.terminate {
                 put_back(sig::SIGTERM, terminate);
             }
@@ -458,6 +481,7 @@ mod native {
                 put_back(sig::SIGQUIT, &self.quit);
             }
             put_back(sig::SIGINT, &self.interrupt);
+            WINCH.store(false, Ordering::Release);
             TERMINATE.store(false, Ordering::Release);
             HELD.store(false, Ordering::Release);
         }

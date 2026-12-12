@@ -21,7 +21,7 @@ use std::alloc::Global;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_emit::{Code, Isa, Os, RelocTo, Via, emit};
-use blaze_inproc::exec::Executable;
+use blaze_launch_rt::exec::Executable;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Func, RefKind};
 use blaze_lir::{Block, Builder, Flags, Full, Op, Ty, Value};
@@ -34,9 +34,9 @@ use super::index::{
 
 /// This host's: every Apple M-series core has FEAT_LSE; the Linux arm64 hosts blaze runs on too.
 #[cfg(target_os = "macos")]
-const ISA: Isa = Isa { lse: true, os: Os::MacOs };
+const ISA: Isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
 #[cfg(target_os = "linux")]
-const ISA: Isa = Isa { lse: true, os: Os::Linux };
+const ISA: Isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::Linux };
 
 /// `_SC_THREAD_DESTRUCTOR_ITERATIONS`: macOS `<unistd.h>` 85, glibc `<bits/confname.h>` 73.
 #[cfg(target_os = "macos")]

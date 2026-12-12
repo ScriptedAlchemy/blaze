@@ -1,11 +1,11 @@
-//! LIR, blaze's low-level IR (docs/v2/plan/design/lir.md): one monomorphized function after
+//! LIR, blaze's low-level IR (docs/plan/design/lir.md): one monomorphized function after
 //! layout, the calling convention, drop elaboration and the UB checks, before instruction
-//! selection. It is the one input of code generation: the copy-and-patch stencils, LLVM and
-//! blaze's wasm emitter each read it, and none of them needs the front end.
+//! selection. It is the one input of code generation: the baseline/Optimizer emitters, copy-and-patch
+//! stencils and LLVM each read it, and none of them needs the front end.
 //!
 //! # Encoding
 //!
-//! A function ([`Func`]) is columns, Zig's tag plus one word ([docs/v2/plan/design/bottom.md] section 13):
+//! A function ([`Func`]) is columns, Zig's tag plus one word ([docs/plan/design/bottom.md] section 13):
 //! per instruction an [`Op`] (`ops`, a byte), its [`Flags`] (`flags`, a byte), its result
 //! type ([`Ty`], `tys`, two bytes) and one word (`data`): an operand, an immediate, or where
 //! its operands start in `extra`. Cold per-instruction columns sit apart: the memory-attribute
@@ -67,17 +67,24 @@ mod arith;
 /// Bodies by identity and what a direct call reaches: the evaluator's and the inliner's seam.
 pub mod body;
 pub mod builder;
+/// Canonical flat deduplicated CSR CFG, Cooper-Harvey-Kennedy dominator tree, post-dominators,
+/// and loop analysis.
+pub mod cfg;
 /// The coroutine pass (decision D73): a body with `suspend`s to its `poll`, its state's drop
 /// glue and the state's layout.
 pub mod coroutine;
 /// The zero-`Pin` sans-IO Machine ABI lowering and verification pass for one-shot lexical `.do`
-/// coroutines (docs/v2/plan/design/sans-io-machines.md).
+/// coroutines (docs/plan/design/sans-io-machines.md).
 pub mod coroutine_machine;
+/// Whole-program defunctionalization of closed indirect-call sets into direct `Call` / dense `Switch`.
+pub mod defunc;
 /// The reference evaluator backends are tested against: in this crate's tests, and for a
 /// backend's tests through the `eval` feature. Never in a build.
 #[cfg(any(test, feature = "eval"))]
 pub mod eval;
 pub mod flags;
+/// Deterministic fuel-accounting and cooperative-preemption pass for multi-tenant serverless LIR.
+pub mod fuel;
 pub mod func;
 /// The one generator of random LIR functions for tests (rule 30): the tier fuzzer's flat
 /// programs and the simplify passes' structured inputs, each drawn from a `blaze_sim` tape.
@@ -94,46 +101,68 @@ pub mod legalize;
 pub mod loop_entry;
 /// Cross-function bottom-up Tarjan SCC ThinLTO and JIT tier-up planning.
 pub mod lto;
+/// Numeric contract lowering, promise-drop refinement, and float-flag verification.
+pub mod numeric;
 pub mod op;
 pub mod parse;
 pub mod persist;
 /// PGO site and body weight tables for guided inlining, LTO, and JIT tier-up.
 pub mod pgo;
+/// Portable, content-addressed, join-semilattice `.blzpgo` (`BLZPGO01`) profile format.
+pub mod portable_pgo;
+/// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
+pub mod pre;
 pub mod print;
 /// The linear simplify stage in front of the Fast tier (backend-next.md D100 point 1): scalar
 /// replacement of slots that do not escape, then (S2) propagation and dead code.
 pub mod simplify;
 /// ThinLTO function summaries for cost-model inlining and incremental early cutoff.
 pub mod summary;
+/// Proof-Carrying Native Serverless isolation gate (`TenantCert`, fuel cycle coverage, SLH).
+pub mod tenant_cert;
 pub mod ty;
 pub mod verify;
 
-pub use builder::{BuildError, Builder, DataPosition, Full, Requests, RequestsOnly, Sink};
+pub use builder::{
+    BuildError, Builder, DataPosition, DefaultSink, Full, FuncSink, LirSink, Requests,
+    RequestsOnly, RequestsSink, Sink,
+};
 pub use func::PositionField;
 pub use flags::{AtomicRmw, FlagClass, FlagKind, Flags, FloatCond, IntCond, Ordering};
-pub use func::{Block, BlockKind, Func, Head, Value, View};
-pub use op::{End, Field, Info, Layout, Op, Operands, Res};
+pub use func::{Block, BlockKind, Func, Head, LirTables, LirTablesView, Value, View};
+pub use op::{
+    End, Field, GpuBuiltinKind, GpuDerivKind, Info, Layout, Op, Operands, RayQueryKind, Res, SubgroupKind,
+    TexSampleKind, gpu_barrier,
+};
 pub use parse::{ParseError, parse, parse_in};
 pub use print::print;
 pub use simplify::{
-    amac, bce, bce_hoist, coldsplit, coro_opt, devirt, egraph, escape, gemm, ifconv, jump_thread, loopnest,
-    mach_egraph, memopt, modulo_sched, prefetch, rvsdg, sched, semproof, simd_idioms, slp, soa, speculate, superopt,
-    taildup, thread_jumps, unroll, unswitch, vectorize,
+    BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, ParamProof, RewriteRuleReport,
+    SemProofOutput, SemProofStats, aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto,
+    bce, bce_hoist, cert_validate, certified_opt, coldsplit, coro_opt, devirt, escape, gemm,
+    ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget,
+    rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
+    unroll, unswitch, validate_pass_bv_lrat, vectorize, verify_optimizer_rewrite_suite,
 };
 #[cfg(any(test, feature = "eval"))]
 pub use simplify::validate;
-pub use ty::{Scalar, Ty};
+pub use ty::{AddrSpace, Scalar, Ty};
 pub use verify::{Verified, VerifiedFunc, VerifyError, verify, verify_in};
 
 /// The version of what LIR's bytes mean: its operations, their operands and flags, its types
 /// and tables. Part of the record's schema ([`persist::SCHEMA`]) and of every key of a LIR, so
 /// a change to any of them is a new version. 3: data rows hold source positions
 /// (`DataRec::positions_first`/`positions_len`, the `data_positions` column), filled when the
-/// program is placed (rule 71); 2 had none.
-pub const VERSION: u64 = 3;
+/// program is placed (rule 71); 2 had none. 4: GPU zero-growth core (`AddrSpace`, opaque GPU
+/// resource scalars, `Conv::Gpu*`, `FnAttrs::GPU_CONVERGENT`, `SlotKind::WorkgroupShared`, and
+/// GPU ops `148..=155`). 5: verified `#[blaze::pure]` function attribute (`FnAttrs::PURE`) and
+/// call-site purity promise flag (`Flags::PURE`).
+pub const VERSION: u64 = 5;
 
 #[cfg(test)]
 mod coroutine_tests;
+#[cfg(test)]
+mod gpu_tests;
 #[cfg(test)]
 mod inline_tests;
 #[cfg(test)]

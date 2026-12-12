@@ -1,6 +1,6 @@
 //! `blaze test`'s runner: what the drive loop's [`Effect::Run`] and [`Effect::Kill`] need, between
 //! the loop (test_loop.rs, a sans-IO machine) and one zygote process per suite
-//! (docs/v2/plan/design/test.md, "End state", "One process per test"; decision D81; bottom.md
+//! (docs/plan/design/test.md, "End state", "One process per test"; decision D81; bottom.md
 //! section 11: a test run is a program run, code is records, no executable is written). This is
 //! the zygote half of piece 16 (the drive loop), over pieces 9 (the zygote: blaze-run zygote.rs
 //! `Pool`, driven in the zygote by blaze-launch-rt zygote.rs `run`) and 10 (the child's report).
@@ -45,8 +45,9 @@
 //! stepped in row order (a timed-out one after the others, by its plan deadline), so a batch
 //! never prints in an order the pipe's timing chose.
 //!
-//! **Refused by name, never guessed.** On a host with no test sandbox (Linux: blaze-launch-rt
-//! zygote.rs `run` stops with `NoSandbox`), every run is answered [`CannotRun::NoSandbox`]
+//! **Refused by name, never guessed.** On a host with no test sandbox (`Host::Other`; macOS
+//! uses Seatbelt and Linux uses `blaze_sys::linux::confine::enter_test_sandbox` via
+//! `test_sandbox.rs` and `start_served_test`), every run is answered [`CannotRun::NoSandbox`]
 //! without starting anything (rule 9). A suite whose program the code builder cannot build is
 //! answered per test by what [`Zygotes::start`] says ([`Unbuilt`], this build's only zygote
 //! source: [`CannotRun::BodiesNotBuilt`], today's `NOT RUN <path>: cannot be run yet: ...`
@@ -67,6 +68,8 @@
 use core::fmt;
 
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, Scratch, guard};
 use blaze_run::head::ReadDigest;
 use blaze_run::plan::{Address, Config, Exit, NotKept, Ran};
 use blaze_run::postings::{Ask, FnName, ReadName};
@@ -123,6 +126,8 @@ pub(crate) struct ChildEnd<'e> {
     pub micros: u64,
     pub how: How,
     pub keep: Result<(), NotKept>,
+    /// Optional finer detail when `keep.is_err()` (e.g. exact offending foreign C symbol).
+    pub not_kept_detail: Option<&'e str>,
     /// The panic message or what was refused; empty otherwise.
     pub text: &'e str,
     /// The functions it entered, sorted, once each (empty unless its report counted).
@@ -141,6 +146,7 @@ impl<'e> ChildEnd<'e> {
             micros: finished.micros,
             how: finished.how,
             keep: finished.keep,
+            not_kept_detail: None,
             text: finished.text(),
             entered: finished.entered.as_slice(),
             reads: finished.reads.as_slice(),
@@ -163,12 +169,14 @@ impl<'e> ChildEnd<'e> {
     /// What a failure's report says beyond the exit. The printed place (`src/lib.rs:3:5`) is
     /// made where the report is printed from the item-relative one (rule 71); not here.
     fn detail(&self) -> Detail<'e> {
-        match self.how {
+        let mut detail = match self.how {
             How::Reported(Said::Panicked { at }) => Detail { place: at, ..Detail::NONE },
             How::Reported(Said::Refused { refusal }) => Detail { refusal: Some((refusal, self.text)), ..Detail::NONE },
             How::NoReport { torn, .. } => Detail { torn, ..Detail::NONE },
             How::Reported(Said::Returned) | How::Signal { .. } | How::TimedOut { .. } => Detail::NONE,
-        }
+        };
+        detail.not_kept_detail = self.not_kept_detail;
+        detail
     }
 }
 
@@ -227,6 +235,10 @@ pub(crate) trait Zygotes {
     /// new tests, stop/reap only already-running children, and exit promptly.
     fn terminated(&mut self) -> Result<bool, RunError> {
         Ok(false)
+    }
+    /// The specific stop signal observed (default: `By::Interrupt` when unspecified).
+    fn stopped_by(&self) -> Option<bstd::procs::By> {
+        None
     }
 }
 
@@ -490,7 +502,7 @@ struct Timeout<'b> {
     micros: u64,
     digest: [u8; 32],
     total: u64,
-    tail: AVec<'b, u8>,
+    tail: Guarded<'b, CapVec<u8>>,
 }
 
 /// The latest of (the zygote's ready, the run's ask) plus the allowance, the time the run was
@@ -537,14 +549,14 @@ pub(crate) struct Runner<'b, Z: Zygotes> {
     phase: Phase,
     closed: bool,
     exited: Option<(ZygoteExit, Nanos)>,
-    flights: AVec<'b, Flight>,
-    timeouts: AVec<'b, Timeout<'b>>,
+    flights: Scratch<'b, Flight>,
+    timeouts: Scratch<'b, Timeout<'b>>,
     /// Runs to answer "cannot be run", in the order the plan started them.
-    owed: AVec<'b, (TestId, CannotRun)>,
-    asks: AVec<'b, Ask>,
+    owed: Scratch<'b, (TestId, CannotRun)>,
+    asks: Scratch<'b, Ask>,
     digests: AVec<'b, (ReadName, ReadDigest)>,
     /// One wake's batch: (rank, plan deadline, row, index heard).
-    order: AVec<'b, (u8, u64, u32, usize)>,
+    order: Scratch<'b, (u8, u64, u32, usize)>,
     answered: u32,
     pub(crate) plant: RunPlant,
 }
@@ -561,12 +573,12 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
             phase: Phase::Idle,
             closed: false,
             exited: None,
-            flights: Vec::new_in(alloc),
-            timeouts: Vec::new_in(alloc),
-            owed: Vec::new_in(alloc),
-            asks: Vec::new_in(alloc),
+            flights: with alloc = alloc { Scratch::new() },
+            timeouts: with alloc = alloc { Scratch::new() },
+            owed: with alloc = alloc { Scratch::new() },
+            asks: with alloc = alloc { Scratch::new() },
             digests: Vec::new_in(alloc),
-            order: Vec::new_in(alloc),
+            order: with alloc = alloc { Scratch::new() },
             answered: 0,
             plant: RunPlant::None,
         }
@@ -609,6 +621,11 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
         self.zygotes.terminated()
     }
 
+    /// Which signal triggered termination (`SIGINT` or `SIGTERM`), if observed.
+    pub(crate) fn stopped_by(&self) -> bstd::procs::By {
+        self.zygotes.stopped_by().unwrap_or(bstd::procs::By::Interrupt)
+    }
+
     /// Stops and reaps only the currently-running children on command termination (SIGINT/SIGTERM),
     /// returning how many active runs were stopped. Never starts new runs.
     pub(crate) fn abort(&mut self) -> Result<u32, RunError> {
@@ -626,12 +643,15 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
     }
 
     fn run(&mut self, suite: SuiteId, test: TestId, row: u32, deadline: Nanos) -> Result<(), RunError> {
+        let alloc = self.alloc;
         if self.suite != Some(suite) {
             self.end_zygote()?;
             self.begin_suite(suite)?;
         }
         if let Phase::Cannot(why) = self.phase {
-            self.owed.push((test, why));
+            with alloc = alloc {
+                self.owed.push((test, why));
+            }
             return Ok(());
         }
         if self.closed {
@@ -647,12 +667,16 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
             // held out so the death, decided at the channel's end ([`Runner::take`]) or past
             // [`CHANNEL_GRACE`] ([`Runner::watch`]), counts it as not answered.
             let asked = self.zygotes.now();
-            self.flights.push(Flight { test, row, deadline, asked, killed: false, expired: false });
+            with alloc = alloc {
+                self.flights.push(Flight { test, row, deadline, asked, killed: false, expired: false });
+            }
             return Ok(());
         }
         self.zygotes.ask(row, test, self.budget)?;
         let asked = self.zygotes.now();
-        self.flights.push(Flight { test, row, deadline, asked, killed: false, expired: false });
+        with alloc = alloc {
+            self.flights.push(Flight { test, row, deadline, asked, killed: false, expired: false });
+        }
         Ok(())
     }
 
@@ -720,7 +744,8 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
     pub(crate) fn step<'a, 'r>(&mut self, machine: &mut TestLoop<'a, 'r>, answers: &mut dyn Answers, out: &mut AVec<'_, Effect<'a>>) -> Result<(), RunError> {
         if !self.owed.is_empty() {
             let now = self.zygotes.now();
-            let mut owed = core::mem::replace(&mut self.owed, Vec::new_in(self.alloc));
+            let empty = with alloc = self.alloc { Scratch::new() };
+            let mut owed = core::mem::replace(&mut self.owed, empty);
             for &(test, why) in owed.iter() {
                 machine.step(Event::CannotRun { test, why }, now, out)?;
                 self.answered += 1;
@@ -791,7 +816,9 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                 Heard::Closed => (3, 0, 0),
                 Heard::Exited(_) => (4, 0, 0),
             };
-            self.order.push((rank, deadline, row, at));
+            with alloc = self.alloc {
+                self.order.push((rank, deadline, row, at));
+            }
         }
         let drain_first = self.plant != RunPlant::ExitBeforeDrain;
         if drain_first {
@@ -813,11 +840,14 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
                         return Err(RunError::WrongTest { suite, row: end.row });
                     }
                     flight.expired = true;
-                    self.timeouts.push(Timeout {
-                        row: end.row, test: end.test, deadline: flight.deadline, after, keep: end.keep,
-                        micros: end.micros, digest: end.output.digest, total: end.output.total,
-                        tail: Vec::from_slice_in(end.output.tail, self.alloc),
-                    });
+                    let alloc = self.alloc;
+                    with alloc = alloc {
+                        self.timeouts.push(Timeout {
+                            row: end.row, test: end.test, deadline: flight.deadline, after, keep: end.keep,
+                            micros: end.micros, digest: end.output.digest, total: end.output.total,
+                            tail: guard(CapVec::from_slice(end.output.tail), alloc),
+                        });
+                    }
                 }
                 Heard::Ended(end) => {
                     ended(&end, &mut self.flights, &mut self.asks, &mut self.digests, suite, machine, answers, out, now, self.alloc)?;
@@ -863,7 +893,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
             flight.expired = false;
             let end = ChildEnd {
                 row: due.row, test: due.test, micros: due.micros, how: How::TimedOut { after: due.after }, keep: due.keep,
-                text: "", entered: &[], reads: &[], output: Captured { digest: due.digest, total: due.total, tail: &due.tail },
+                not_kept_detail: None, text: "", entered: &[], reads: &[], output: Captured { digest: due.digest, total: due.total, tail: due.tail.0.as_slice() },
             };
             ended(&end, &mut self.flights, &mut self.asks, &mut self.digests, suite, machine, answers, out, now, self.alloc)?;
             self.answered += 1;
@@ -959,7 +989,7 @@ impl<'b, Z: Zygotes> Runner<'b, Z> {
     }
 }
 
-fn take_flight(flights: &mut AVec<'_, Flight>, suite: SuiteId, row: u32, test: TestId) -> Result<Flight, RunError> {
+fn take_flight(flights: &mut CapVec<Flight>, suite: SuiteId, row: u32, test: TestId) -> Result<Flight, RunError> {
     let Some(at) = flights.iter().position(|flight| flight.row == row && !flight.expired) else { return Err(RunError::Unasked { suite, row }) };
     if flights[at].test != test {
         return Err(RunError::WrongTest { suite, row });
@@ -971,8 +1001,8 @@ fn take_flight(flights: &mut AVec<'_, Flight>, suite: SuiteId, row: u32, test: T
 #[expect(clippy::too_many_arguments, reason = "the runner's fields, borrowed apart from the zygote's batch")]
 fn ended<'a, 'r>(
     end: &ChildEnd<'_>,
-    flights: &mut AVec<'_, Flight>,
-    asks: &mut AVec<'_, Ask>,
+    flights: &mut CapVec<Flight>,
+    asks: &mut CapVec<Ask>,
     digests: &mut AVec<'_, (ReadName, ReadDigest)>,
     suite: SuiteId,
     machine: &mut TestLoop<'a, 'r>,
@@ -1007,11 +1037,9 @@ fn ended<'a, 'r>(
     asks.clear();
     digests.clear();
     if !killed && matches!(end.how, How::Reported(_)) {
-        for name in end.entered {
-            asks.push(Ask::Fn(*name));
-        }
-        for name in end.reads {
-            asks.push(Ask::Read(*name));
+        with alloc = alloc {
+            asks.extend_from_iter(end.entered.iter().copied().map(Ask::Fn));
+            asks.extend_from_iter(end.reads.iter().copied().map(Ask::Read));
         }
         let (address, held) = answers.answer(suite, end.test, end.entered, end.reads, digests)?;
         let ended = TestEnded {
@@ -1037,3 +1065,86 @@ fn ended<'a, 'r>(
 #[cfg(test)]
 #[path = "tests/test_run_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod host_sandbox_tests {
+    use super::*;
+    use crate::test_loop::CannotRun;
+
+    /// Counts how many times `Runner` starts a suite zygote on a given `Host`.
+    struct CountingZygotes {
+        starts: u32,
+    }
+
+    impl Zygotes for CountingZygotes {
+        fn start(&mut self, _suite: SuiteId, _width: u32) -> Result<Start, RunError> {
+            self.starts += 1;
+            Ok(Start::Cannot(CannotRun::BodiesNotBuilt))
+        }
+        fn ask(&mut self, _row: u32, _test: TestId, _budget: Nanos) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "ask" })
+        }
+        fn end(&mut self) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "end" })
+        }
+        fn kill(&mut self) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "kill" })
+        }
+        fn wait(&mut self, _until: Nanos) -> Result<(), RunError> {
+            Err(RunError::NotStarted { call: "wait" })
+        }
+        fn heard_len(&self) -> usize {
+            0
+        }
+        fn heard(&self, _at: usize) -> Option<Heard<'_>> {
+            None
+        }
+        fn clear(&mut self) {}
+        fn now(&self) -> Nanos {
+            Nanos(0)
+        }
+        fn parked(&self, _row: u32) -> Nanos {
+            Nanos(0)
+        }
+    }
+
+    /// Both macOS (Seatbelt) and Linux (`enter_test_sandbox` via `test_sandbox.rs`) have a test
+    /// sandbox and proceed to `Zygotes::start`; unsupported hosts (`Host::Other`) refuse every
+    /// run with `CannotRun::NoSandbox` without starting anything.
+    #[test]
+    fn linux_and_macos_start_behind_test_sandbox_while_other_hosts_refuse() {
+        assert!(Host::Macos.has_sandbox());
+        assert!(Host::Linux.has_sandbox());
+        assert!(!Host::Other.has_sandbox());
+
+        let plan = Config {
+            width: 2,
+            deadline: Nanos(5_000_000_000),
+            run_all: false,
+            ignored: blaze_run::plan::Ignored::Skip,
+            benches: false,
+            filter: blaze_run::plan::Filter::All,
+            skip: &[],
+            fail_fast: blaze_run::plan::FailFast::Off,
+        };
+        let alloc = Alloc::global();
+        let effect = Effect::Run {
+            suite: SuiteId(0),
+            test: TestId([1; 32]),
+            row: 0,
+            deadline: Nanos(5_000_000_000),
+        };
+
+        let mut linux_runner = Runner::new(CountingZygotes { starts: 0 }, &plan, Host::Linux, alloc);
+        if let Err(err) = linux_runner.effect(&effect) {
+            panic!("Linux runner starts suite: {err}");
+        }
+        assert_eq!(linux_runner.zygotes().starts, 1, "Linux must start behind the test sandbox");
+
+        let mut other_runner = Runner::new(CountingZygotes { starts: 0 }, &plan, Host::Other, alloc);
+        if let Err(err) = other_runner.effect(&effect) {
+            panic!("Other host queues CannotRun::NoSandbox: {err}");
+        }
+        assert_eq!(other_runner.zygotes().starts, 0, "unsupported host must never start without sandbox");
+    }
+}

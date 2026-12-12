@@ -249,7 +249,10 @@ impl BlockLike {
     }
 
     fn is_blocklike(kind: SyntaxKind) -> bool {
-        matches!(kind, BLOCK_EXPR | IF_EXPR | WHILE_EXPR | FOR_EXPR | LOOP_EXPR | MATCH_EXPR | DEFER_EXPR)
+        matches!(
+            kind,
+            BLOCK_EXPR | IF_EXPR | WHILE_EXPR | FOR_EXPR | LOOP_EXPR | MATCH_EXPR | DEFER_EXPR | WITH_EXPR
+        )
     }
 }
 
@@ -343,7 +346,7 @@ fn opt_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     if p.at(T![->]) {
         let m = p.start();
         p.bump(T![->]);
-        types::type_no_bounds(p);
+        p.with_ret_type(types::type_no_bounds);
         m.complete(p, RET_TYPE);
         true
     } else {
@@ -389,6 +392,16 @@ fn err_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
         p.error(message);
     } else {
         p.err_and_bump(message);
+    }
+}
+
+fn name_ref<S: Sink>(p: &mut Parser<'_, S>) {
+    if p.at(IDENT) {
+        let m = p.start();
+        p.bump(IDENT);
+        m.complete(p, NAME_REF);
+    } else {
+        err_name(p, "expected identifier");
     }
 }
 
@@ -470,6 +483,30 @@ fn error_let_stmt<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
     p.error(message);
     expressions::let_stmt(p, expressions::Semicolon::Optional);
     m.complete(p, ERROR);
+}
+
+/// Reports that the parser reached its recursion depth limit and skips the current token (or
+/// balanced delimiter group, iteratively in O(1) stack) inside an `ERROR` node so enclosing
+/// loops always make forward progress without overflowing the stack.
+///
+/// `EOF` and `}` are left untouched: every loop inside a nested construct stops on `EOF` or `}`
+/// (or breaks when the next token is outside its `FIRST` set, which never includes `}`), allowing
+/// enclosing blocks to close cleanly.
+fn depth_limit_error<S: Sink>(p: &mut Parser<'_, S>) {
+    match p.current() {
+        EOF | T!['}'] => {
+            p.error("recursion limit exceeded");
+        }
+        T!['{'] | T!['('] | T!['['] => {
+            let m = p.start();
+            p.error("recursion limit exceeded");
+            items::token_tree(p);
+            m.complete(p, ERROR);
+        }
+        _ => {
+            p.err_and_bump("recursion limit exceeded");
+        }
+    }
 }
 
 /// The `parser` passed this is required to at least consume one token if it returns `true`.

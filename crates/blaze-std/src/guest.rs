@@ -1,4 +1,4 @@
-//! The program's side of the hosted world (docs/v2/plan/design/run.md, "The hosted world"):
+//! The program's side of the hosted world (docs/plan/design/run.md, "The hosted world"):
 //! the driver of an [`Io`] whose every reach is a call through the host's
 //! [`HostTable`] ([`crate::wire`]), and [`start`], what `bstd_hosted_start` runs.
 //!
@@ -181,6 +181,9 @@ impl Run {
     ///
     /// When it is inside none: a hosted world's `Io` used on another thread than its run's,
     /// or after the run ended.
+    #[blaze::nopanic(trusted = "hosted Cx is only valid inside its bstd_hosted_start run")]
+    #[blaze::noalloc(trusted = "reads the thread-local current run pointer without allocating")]
+    #[blaze::nonblocking(trusted = "reads the thread-local current run pointer without blocking")]
     pub(crate) fn current<'a>() -> &'a Run {
         let run = CURRENT.get();
         if run.is_null() {

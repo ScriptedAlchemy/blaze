@@ -235,8 +235,12 @@ pub fn args_shown(v: PTys<'_>, args: List, name: &dyn Fn(ItemKey) -> Option<Box<
             PNode::Char => out.push_str("char"),
             PNode::Str => out.push_str("str"),
             PNode::Never => out.push('!'),
-            PNode::Foreign(k) if k == crate::front2::poly_canon::OPAQUE_THIN_FOREIGN_KEY => {
+            PNode::Foreign(k) if k == blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY => {
                 out.push_str("poly::OpaqueThin");
+            }
+            PNode::Foreign(k) if blaze_build::vtable::witness_byval_param_index(k).is_some() => {
+                let idx = blaze_build::vtable::witness_byval_param_index(k).unwrap_or(0);
+                let _ = write!(out, "poly::WitnessByVal<{idx}>");
             }
             // Every other form (an integer or float type, a pointer to a fn, a `dyn`, a
             // pattern type, a projection, a constant) by the table's own words for it.

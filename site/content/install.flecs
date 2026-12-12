@@ -1,34 +1,48 @@
-// /install: the fork's prebuilt installation path, kept with docs/install.md.
+// /install: the merged fork installation page. The fork's verified GitHub release path is
+// authoritative for ScriptedAlchemy/blaze; upstream Windows/R2 copy is retained only as context.
 site {
   install : Page {
     Title: {"Install"}
     Nav: {"Install", 1}
     Icon: {"download"}
     (InGroup, nav.reference)
-    Description: {"Install a verified Blaze release from GitHub on Apple silicon or Linux ARM64, without Rust."}
+    Description: {"Install a verified Blaze fork release on Apple silicon macOS 15 or Linux ARM64, without Rust."}
 
-    Lede lede("Install this fork's prebuilt compiler and matching toolchain:")
+    Lede lede("Install this fork's prebuilt compiler and matching toolchain shelf:")
     Command curl("curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh")
     P then("Add `~/.cargo/bin` to your PATH if needed, then run `blaze --version` and, inside a Rust project, `blaze run`.")
     Code first(lang: "bash", text: "blaze run")
 
     Section needs(title: "What you need") {
       Ul list {
-        Li platform("**Apple silicon with macOS 15, or Linux ARM64 with glibc 2.35 or newer and Linux 7.3 or a qualified kernel backport.** The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md#what-you-need) lists the exact supported backport. Linux x86-64 is unsupported by the current native image and export paths. Windows, Intel Macs and Alpine/musl do not have release bundles.")
-        Li python("**Python 3.9+ and curl.** The installer verifies archives and manifests before activation. Rust, Cargo and rustup are not required.")
+        Li platform("**Apple silicon with macOS 15, or Linux ARM64 with glibc 2.35 or newer and Linux 7.3 or a qualified kernel backport.** The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md#what-you-need) lists the exact supported backport. The current fork native image and export paths support ARM64 only; Linux x86-64, Windows, Intel Macs and Alpine/musl do not have fork release bundles.")
+        Li python("**Python 3.9+ and curl.** The installer verifies archives, manifests, source identity and every payload before activation. Rust, Cargo and rustup are not required.")
         Li native("**Your project's native prerequisites.** Projects using C libraries or platform SDKs still need those development tools.")
+        Li bootstrap("**Pinned bootstrap distinction.** `.github/blaze-cli-version` is `0.20261205.0`; verified upstream `v0.20261205.0` has Linux ARM64 assets but no macOS ARM64 asset. The checksum-verified macOS ARM64 bootstrap `v0.20261203.1` reports `nightly-2026-10-27`; the fork's own macOS ARM64 release and clean-install smoke are the supported Mac route.")
       }
     }
 
     Section installer(title: "What the installer does") {
-      P what("It downloads the native archive from [this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases), checks its checksum, source identity and every payload file, then installs all five executables together with the generated toolchain shelf. Commands live in `~/.cargo/bin`; toolchain records live in `~/.blaze/v2/toolchain`.")
-      P versions("The default stable channel is selected by the maintainer. Canary follows fully successful main CI and clean-install checks on both platforms. Add `--channel canary` for the newest canary or `--version 0.YYYYMMDD.N` for a published version. Run the installer again to upgrade or select an older version.")
+      P what("It downloads the native archive from [this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases), checks its checksum, repository/version/target identity, source provenance and every payload file, then installs all five executables together with the generated toolchain shelf. Commands live in `~/.cargo/bin`; fork toolchain records live in `~/.blaze/v2/toolchain`.")
+      P versions("The default stable channel is selected by the maintainer. Canary follows fully successful main CI and clean-install checks on macOS ARM64 and Linux ARM64. Add `--channel canary` for the newest canary or `--version 0.YYYYMMDD.N` for a published version. Run the installer again to upgrade or select an older version.")
       Code canary(lang: "bash", text: "curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh -s -- --channel canary")
-      P details("The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md) covers offline archives, another fork, installation paths and rollback. The [release guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/release.md) explains how to publish.")
+      P hostcheck("Before activation, the verified candidate runs bounded `blaze host-check`; failure leaves the previous commands and active selector in place. Release CI additionally runs the canonical smoke and native export checks in fresh homes.")
+      P details("The [installation guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/install.md) covers offline archives, another fork, installation paths, bootstrap compatibility and rollback. The [release guide](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/release.md) explains publication and the Mac exact-tree smoke requirement.")
+    }
+
+    Section upstream(title: "Upstream experimental routes") {
+      P upstream("The upstream `indexable-inc/blaze` site documents an `ix.dev` installer, an R2-backed release layout and an experimental Windows PowerShell route. Those routes target the upstream repository and its broader experimental matrix; they are not the default `ScriptedAlchemy/blaze` installer or a substitute for this fork's macOS/Linux ARM64 provenance gates.")
+      Command ps1("irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 | iex")
+    }
+
+    Section nix(title: "With Nix") {
+      Code profile(lang: "bash", text: `nix profile install github:ScriptedAlchemy/blaze
+        nix run github:ScriptedAlchemy/blaze -- build   # try it without installing`)
+      Dim cache("The merged flake keeps the fork's Nix graph/process controls and source-built `blaze-dist` package, including the pinned LLVM environment and optional Life demo guards. The prebuilt GitHub installer remains the verified no-Rust route; Nix builds from the checkout and is covered by the Nix graph/process gate controls.")
     }
 
     Section from_source(title: "Building blaze itself") {
-      P what("For the source build and its pinned inputs, see [contributing](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/contributing.md).")
+      P what("For the source build, pinned inputs, retained script bootstrap and Mac exact-tree smoke, see [contributing](https://github.com/ScriptedAlchemy/blaze/blob/main/docs/contributing.md).")
     }
   }
 }

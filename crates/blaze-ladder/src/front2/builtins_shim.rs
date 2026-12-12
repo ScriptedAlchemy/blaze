@@ -29,18 +29,21 @@
 
 use core::fmt;
 
-use blaze_code::record::{RecordError, Symbol};
+use blaze_code::record::Symbol;
+use blaze_tier::record::FormError;
 use blaze_emit::{RecordEmitError, RoutinePlaces};
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lower::head;
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{ItemKey, List, PortableTys};
 
 use super::heads::CrateCfg;
 use super::keys::checker_of;
 use super::source::NamesSource;
 use crate::code_records::{Callee, CodeRecordError, Declared};
-use crate::symbols::{SymbolError, encode_instance, fn_symbol_of_name};
+use crate::guarded::{Covariant, guard};
+use crate::symbols::{SymbolError, encode_instance_into, fn_symbol_of_name};
 
 /// The crate whose exports the routines are.
 pub const CRATE: &str = "compiler_builtins";
@@ -48,14 +51,16 @@ pub const CRATE: &str = "compiler_builtins";
 /// The C ABI entry called by Rust std's outline-atomics constructor.
 const ENABLE_LSE: &str = "__rust_enable_lse";
 
+/// Whether `krate` is the program's `compiler_builtins` crate (root module path `"compiler_builtins"`).
+pub(crate) fn is_compiler_builtins_crate<'n, S: NamesSource<'n>>(names: S, krate: usize) -> bool {
+    names.root_module(krate).and_then(|m| names.module_path(m)) == Some(CRATE)
+}
+
 /// Unlike the weak math wrappers, the Rust outline-atomics initializer has no
 /// system-library provider. Its definition owns the Rust helpers' dispatch flag.
 pub(super) fn owns_runtime_symbol<'n, S: NamesSource<'n>>(names: S, krate: usize, symbol: &str) -> bool {
-    symbol == ENABLE_LSE && is_builtins(names, krate)
+    symbol == ENABLE_LSE && is_compiler_builtins_crate(names, krate)
 }
-
-fn is_builtins<'n, S: NamesSource<'n>>(names: S, krate: usize) -> bool {
-    names.root_module(krate).and_then(|root| names.module_path(root)) == Some(CRATE)
 }
 
 const COUNT: usize = SoftFloat::ALL.len();
@@ -172,7 +177,7 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
             Some(false) => {}
             None => return all(Found::Unanswered),
         }
-        if !is_builtins(names, k) {
+        if !is_compiler_builtins_crate(names, k) {
             continue;
         }
         if krate.replace(k).is_some() {
@@ -184,21 +189,21 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
         return all(Found::Unanswered);
     };
     // Every fn of the crate named a routine's symbol: (routine, key).
-    let mut named: AVec<'_, (SoftFloat, blaze_id::ItemKey)> = AVec::new_in(alloc);
+    let mut named = guard(CapVec::new(), alloc);
     let read = names.each_item(krate, &mut |key, _| {
         if names.kind_of_item(key) != Some(blaze_surface::ItemKind::Function) {
             return;
         }
         let Some(name) = names.name_of(key) else { return };
         if let Some(r) = SoftFloat::ALL.into_iter().find(|r| r.symbol() == name) {
-            named.push((r, key));
+            with alloc = alloc { named.0.push((r, key)) };
         }
     });
     if !read {
         return all(Found::Unanswered);
     }
     let mut out = all(Found::Missing);
-    for &(r, key) in named.iter() {
+    for &(r, key) in named.0.iter() {
         let at = r as usize;
         let exported = match no_mangle(names, krate, key, atoms, edition, alloc) {
             Ok(exported) => exported,
@@ -253,18 +258,25 @@ pub struct Bound {
     found: Builtins,
     symbols: [Option<Symbol>; COUNT],
     spans: [(u32, u32); COUNT],
-    text: AVec<'static, u8>,
+    text: Covariant<'static, CapVec<u8>>,
 }
 
 impl Bound {
     /// Each found routine's instance: its fn with no generic arguments (`List::EMPTY`), named
     /// by symbols.rs `encode_instance` as every declared instance is.
     pub fn new(found: Builtins, ground: &PortableTys<'_>, alloc: Alloc<'static>) -> Result<Bound, SymbolError> {
-        let mut bound = Bound { found, symbols: [None; COUNT], spans: [(0, 0); COUNT], text: AVec::new_in(alloc) };
+        let mut bound = Bound {
+            found,
+            symbols: [None; COUNT],
+            spans: [(0, 0); COUNT],
+            text: Covariant::new(CapVec::new(), alloc),
+        };
         for r in SoftFloat::ALL {
             let Found::Key(item) = found.found(r) else { continue };
             let at = bound.text.len();
-            encode_instance(item, List::EMPTY, ground.view(), alloc, &mut bound.text)?;
+            with alloc = alloc {
+                encode_instance_into(item, List::EMPTY, ground.view(), &mut bound.text)?;
+            }
             let (Ok(start), Ok(len)) = (u32::try_from(at), u32::try_from(bound.text.len() - at)) else {
                 return Err(SymbolError::NotGround { what: "a soft-float routine's instance name past 4 GiB" });
             };
@@ -326,7 +338,7 @@ impl<'a> BoundRef<'a> {
             let place = u32::try_from(funcs.len())
                 .ok()
                 .filter(|&p| p != u32::MAX)
-                .ok_or(CodeRecordError::Seal(RecordError::TooLarge { what: "an instance's function references" }))?;
+                .ok_or(CodeRecordError::Seal(FormError::TooLarge { what: "an instance's function references" }))?;
             places.bind(r, place);
             funcs.push(Callee::Symbol(symbol));
         }
@@ -484,7 +496,7 @@ mod tests {
         assert_eq!(funcs.len(), COUNT, "one function reference per routine");
         let names = InstanceNames { funcs: &funcs, statics: &[], c_statics: &[], vtables: &[], tls: &[] };
         let mut declared: AVec<'_, Declared<'_>> = AVec::new_in(alloc);
-        let isa = Isa { lse: true, os: Os::MacOs };
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs };
         let func = add_f128(alloc);
         let entry = make_entry(blaze_lir::verify(func.view()).expect("the f128 add is valid LIR"), &names, routines, &mut declared, isa, alloc)
             .unwrap_or_else(|why| panic!("an f128 add with every routine bound makes an entry: {why}"));

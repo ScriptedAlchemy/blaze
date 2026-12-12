@@ -1,35 +1,45 @@
 #!/usr/bin/env bash
-# `bins.sh JOB`: prints the sorted, deduplicated list of `scripts/src/bin/<name>.rs` binaries
-# needed by caller job JOB (`scripts`, `lean`, or `release`). One home shared by key.sh,
-# build.sh and check.sh so cache keys, builds and cache checks never drift.
+# bins.sh JOB prints PACKAGE TARGET EXPOSED_NAME rows. The build, key and cache check
+# consume this selection; release helpers do not come from scripts/.
 set -euo pipefail
-die() { echo "::error::$*" >&2; echo "bins.sh: $*" >&2; exit 1; }
-[ $# = 1 ] || die "takes JOB (scripts, lean, or release), not: $*"
+export LC_ALL=C
+die() { echo "bins.sh: $*" >&2; exit 1; }
+[ "$#" = 1 ] || die "takes one caller job, not: $*"
 job=$1
 
 case "$job" in
-  lean)
-    bins="lean_gate"
-    ;;
-  release)
-    bins="toolchain_cut"
-    ;;
+  changes) rows='scripts gate_changes' ;;
+  lean) rows='scripts lean_gate' ;;
+  cargo) rows=$(printf 'scripts %s\n' ci_storage ci_test sys_imports; echo 'scripts-release toolchain_cut') ;;
+  source-compiler|native-release-build) rows='scripts-release toolchain_cut' ;;
+  production-acceptance) rows='scripts proc_macro_modules' ;;
+  native-release-smoke) rows='scripts smoke' ;;
+  release) rows=$(printf 'scripts-release %s\n' library_archive r2_put toolchain_cut) ;;
   scripts)
-    [ -f tools/gate.txt ] || die "no tools/gate.txt in $(pwd -P): run from the checkout's top"
-    bins=$(
+    [ -f tools/gate.txt ] && [ ! -L tools/gate.txt ] || die "missing or symlinked input tools/gate.txt"
+    rows=$(
       {
-        echo gate
-        sed -nE 's/.*\$BLAZE_SCRIPTS\/([A-Za-z0-9_-]+).*/\1/p' tools/gate.txt
-      } | LC_ALL=C sort -u
+        # Workflow inventory generators are inputs even when not named by a gate row.
+        printf 'scripts %s\n' gate allocs docs invariants ledger untyped
+        awk '!/^[[:space:]]*#/ {
+          row = $0
+          while (match(row, /\$BLAZE_SCRIPTS\/[A-Za-z0-9_-]+/)) {
+            print "scripts " substr(row, RSTART + length("$BLAZE_SCRIPTS/"), RLENGTH - length("$BLAZE_SCRIPTS/"))
+            row = substr(row, RSTART + RLENGTH)
+          }
+        }' tools/gate.txt
+      } | sort -u
     )
     ;;
-  *)
-    die "unknown job '$job' (expected scripts, lean, or release)"
-    ;;
+  *) die "unknown caller job '$job'" ;;
 esac
 
-[ -n "$bins" ] || die "job '$job' resolved to no scripts"
-while IFS= read -r name; do
-  [ -f "scripts/src/bin/$name.rs" ] || die "job '$job' requires '$name', which has no scripts/src/bin/$name.rs"
-  printf '%s\n' "$name"
-done <<< "$bins"
+selected=()
+while read -r pkg bin; do
+  [ -f "$pkg/src/bin/$bin.rs" ] || die "$job requires $pkg/src/bin/$bin.rs"
+  case "$pkg/$bin" in
+    scripts/blaze_scripts) selected+=("$pkg blaze-scripts $bin") ;;
+    *) selected+=("$pkg $bin $bin") ;;
+  esac
+done <<< "$rows"
+printf '%s\n' "${selected[@]}"

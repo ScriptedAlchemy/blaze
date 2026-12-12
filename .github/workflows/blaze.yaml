@@ -90,16 +90,17 @@ jobs:
       - uses: ./.github/actions/apt
         with:
           packages: strace
-      # Cargo with pins/toolchain builds the canonical scripts independently of Blaze.
+      # The pinned Cargo bootstrap builds native validation scripts independently of Blaze.
+      # This job also retains Cargo metadata for the resolved-dependency reach control.
       - uses: ./.github/actions/script
         with:
           job: scripts
-      # The gate: every row of tools/gate.txt, the one list `just lint` runs too, through the one
-      # runner (scripts/src/bin/gate.rs), which first checks that this job runs no check beside it
+      # The gate: every row of tools/gate.txt, run through scripts/src/bin/gate.rs,
+      # which first checks that this job runs no check beside it
       # (each step but this one is a `uses:` or a row of its CI_ONLY_STEPS). The Python and bun
       # checks, the docs, the ledger and the ratchets are its rows, each with its timeout; a ratchet
       # row is held to the base's rows too. Against the base itself: the checkout is shallow.
-      - name: the gate (tools/gate.txt, as `just lint`)
+      - name: the gate (tools/gate.txt)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
@@ -241,9 +242,9 @@ jobs:
 
   # The buildable workspace (every crate but those parked, docs/v2/plan/parked.md, and
   # blaze-std, its own world) type-checks with its test targets, and its unit tests pass, with
-  # cargo and the pinned nightly (pins/toolchain): cargo builds blaze in the dev loop until
-  # blaze builds blaze again (AGENTS.md rule blaze-builds-blaze). No LLVM: no buildable crate
-  # links it. Each hosted job starts from its checked-out source and the pinned toolchain.
+  # Cargo and the pinned nightly (pins/toolchain). ci_test consumes Cargo's complete test
+  # executable inventory and rustc's target sysroot; the object import audit also uses those
+  # target libraries. Keep these existing checks until Blaze can replace their inputs and evidence.
   cargo:
     name: cargo check and test, linux arm64 (${{ matrix.partition }}/9)
     needs: changes
@@ -651,13 +652,15 @@ jobs:
           input=$(timeout 10 jq -nc --arg prefix "$prefix" '{command:"fetch",target:"aarch64-unknown-linux-gnu",dir:$prefix}')
           timeout -k 15 600 python3 .github/scripts/llvm.py "$input"
           echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
+      # The candidate is always built from this exact checkout, not from the script bootstrap
+      # outputs or a prebuilt Blaze release. Keep the existing LLVM release-tier requirement.
       - name: build the source CLI and retained services
         run: |
           mkdir -p "$RUNNER_TEMP/source-evidence"
           tc="$(cat pins/toolchain)"
           git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/source-evidence/source.txt"
           cp pins/toolchain "$RUNNER_TEMP/source-evidence/toolchain-pin.txt"
-          timeout -k 30 5400 cargo +"$tc" build --release --locked --keep-going --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
+          timeout -k 30 5400 cargo +"$tc" build --release --locked --keep-going --bins -p blaze-cli -p blaze-launcher -p blaze-fact-shim -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
             2>&1 | tee "$RUNNER_TEMP/source-evidence/build.log"
           mkdir "$RUNNER_TEMP/source-binaries"
           for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
@@ -867,7 +870,7 @@ jobs:
           jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" --arg home "$RUNNER_TEMP/blaze-fs/protocol-home" --arg out "$RUNNER_TEMP/dist-evidence/exec" --arg shelf "$RUNNER_TEMP/source-shelf/toolchain" \
             '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,command_seconds:3300,commands:(["blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"] | map({name:.,args:["test","-p",.,"--view","json","--","--run-all","--format","json"]}))}' \
             > "$RUNNER_TEMP/dist-evidence/exec-input.json"
-          timeout -k 30 3500 python3 harness/v2/exec_observer.py "$RUNNER_TEMP/dist-evidence/exec-input.json"
+          timeout -k 30 3500 python3 harness/exec_observer.py "$RUNNER_TEMP/dist-evidence/exec-input.json"
       - name: complete source protocol receipt with unchanged executables
         id: protocol
         if: ${{ !cancelled() && steps.observed.outcome == 'success' }}

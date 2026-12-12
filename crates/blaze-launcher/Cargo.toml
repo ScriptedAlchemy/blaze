@@ -1,6 +1,6 @@
 [package]
 name = "blaze-launcher"
-description = "blaze's launcher (docs/v2/plan/design/launcher.md): the process a program runs in under `blaze run` and `blaze test`. The file it runs from is a clone of this binary beside a sidecar naming the program and the socket that serves its code records; it asks for a function's code at its first call"
+description = "blaze's launcher (docs/plan/design/launcher.md): the process a program runs in under `blaze run` and `blaze test`. The file it runs from is a clone of this binary beside a sidecar naming the program and the socket that serves its code records; it asks for a function's code at its first call"
 publish = false
 
 version.workspace = true
@@ -19,14 +19,20 @@ doctest = false
 # The launcher's own start is on `std`; a hosted program's host is bstd's (`Hosting` over the
 # process's world, run.md "Every program runs in the child"). The old reason for keeping bstd
 # out, that cargo could not build it, no longer holds: blaze-cli links blaze-std under cargo.
-[dependencies]
+# On Windows (experimental v0.2), `blaze-launcher.exe` prints a typed refusal naming #1389 and
+# exits 127 without pulling Unix-only runtime dependencies.
+[target.'cfg(unix)'.dependencies]
 blaze-launch.workspace = true
 blaze-launch-rt.workspace = true
+# The bundle trailer is also read by the CLI that writes it.
+blaze-export.workspace = true
 # A hosted entry's host table: `bstd::hosting::Hosting` over a native `Io`, made only for one.
 blaze-std.workspace = true
 # The sidecar's hex fields (`store_hex`, `program`) and the JIT manifest passed as hex. Already
 # below blaze-std.
 blaze-hex.workspace = true
+# Fixed-stack bundle diagnostics.
+blaze-text.workspace = true
 # The process's wait driver, chosen first in `main` (direct system calls: THREADS.md D6).
 blaze-core.workspace = true
 # The run mode's allocator, named once in `main` and handed down.
@@ -37,20 +43,15 @@ blaze-own = { workspace = true, features = ["std"] }
 blaze-comptime-sys = { workspace = true, features = ["child"] }
 blaze-comptime.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-# LEFT (main.rs): `fflush(NULL)`, `execv` and `exit`, which blaze-sys has no form of on both
-# systems (C stdio's flush; `execv` with the process's own environment on Linux; the C
-# library's `exit` on Linux).
-libc.workspace = true
 # comptime.rs: the host's descriptor read, written and polled to a deadline, the clock, the
 # page size and the process's end; main.rs: standard error, the descriptor checks, the wall
-# clock, the pid, the viewer wait's sleep and `_exit`: through the one wrapper (no new
-# `libc::` use).
+# clock, the pid, the viewer wait's sleep, `fflush`, `execv`/`execve_raw`, `exit`, and `_exit`.
 blaze-sys.workspace = true
 
 [dev-dependencies]
 blaze-blake3.workspace = true
 blaze-code.workspace = true
+blaze-tier.workspace = true
 
 [lints]
 workspace = true

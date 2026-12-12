@@ -3,6 +3,7 @@
 //! groups and renames, written here. `const`s, which the registry's perfect hash of names is
 //! built from.
 
+pub(super) use super::clippy::CLIPPY_GROUPS;
 use super::rustc;
 pub(super) use super::rustc::{ALIASES, GROUPS, IGNORED, INTERNAL_GROUP};
 
@@ -80,6 +81,11 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::capability_in_sans_io",
             "blaze::local_borrow_across_do",
             "blaze::suspend_in_sans_io",
+            "blaze::coarse_key_in_item_query",
+            "blaze::unsafe_disallowed",
+            "blaze::unused_dependency",
+            "blaze::pod_invariant",
+            "blaze::zeroable_invariant",
             "blaze::todo",
             "blaze::undeclared_effect",
             "blaze::unfulfilled_effect",
@@ -98,6 +104,34 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::core_assert_eq",
             "blaze::thread_bound_cache",
             "blaze::raw_key_bytes",
+            "blaze::fmt_idiom",
+            "blaze::string_dispatch",
+            "blaze::parallel_same_key_maps",
+            "blaze::parallel_buckets",
+            "blaze::no_expect_too_many_args",
+            "blaze::shared_lock",
+            "blaze::alloc_in_loop",
+            "blaze::pointer_chasing_collection",
+            "blaze::clone_in_loop",
+            "blaze::indexed_slice_loop",
+            "blaze::zip_truncating",
+            "blaze::compile_in_loop",
+            "blaze::collect_then_iter",
+            "blaze::prefer_bstd_battery",
+            "blaze::sequential_float_accum",
+            "blaze::assert_instead_of_refinement",
+            "blaze::raw_thread_math",
+            "blaze::branch_divergent_inner_loop",
+            "blaze::dyn_dispatch_in_hot_loop",
+            "blaze::aos_hot_traversal",
+            "blaze::unproven_unsafe",
+            "blaze::manual_any_all_find",
+            "blaze::manual_map_filter_push",
+            "blaze::manual_fold_reduce",
+            "blaze::temp_vec_between_loops",
+            "blaze::impure_combinator_capture",
+            "blaze::manual_option_result_combinator",
+            "blaze::prefer_expect_over_allow",
         ],
     ),
     (
@@ -111,7 +145,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::vecreport",
         ],
     ),
-    // What the blaze edition removes or respells (docs/v2/plan/design/edition.md): the code blaze
+    // What the blaze edition removes or respells (docs/plan/design/edition.md): the code blaze
     // cannot analyse, what blaze's standard library replaces (`std_use`), `as_cast`,
     // `implicit_overflow`,
     // `global_state`, `async_fn`, `mut_ref`, and the marks it writes at a crate's border
@@ -140,7 +174,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::manual_slice_idioms",
             "blaze::test_ambient_leak",
             "blaze::mut_for_uniq_borrow",
-            // Code written the way the edition wants it (docs/v2/plan/design/facts.md).
+            // Code written the way the edition wants it (docs/plan/design/facts.md).
             "blaze::program_lifetime",
         ],
     ),
@@ -316,6 +350,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::raw_sync",
             "blaze::anon_tuple_return",
             "blaze::parallel_vecs",
+            "blaze::linear_in_loop",
             // blaze-lint's module rules a crate turns on (`#![deny(blaze::<lint>)]`).
             "blaze::discarded_error",
             "blaze::path_by_spelling",
@@ -325,7 +360,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::freestanding_bound",
         ],
     ),
-    // The cross-configuration reachability lints (docs/v2/plan/design/conditions.md), also in
+    // The cross-configuration reachability lints (docs/plan/design/conditions.md), also in
     // `blaze::general`: one name to make them strict, `reach = "deny"`.
     ("blaze::reach", &["blaze::dead", "blaze::test_only", "blaze::cfg_only"]),
     // The three kinds of procedural macro a workspace crate defines, also in `blaze::edition`:

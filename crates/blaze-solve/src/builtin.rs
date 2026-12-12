@@ -541,6 +541,7 @@ fn is_known_rigid(k: TyKind) -> bool {
             | TyKind::Pat(..)
             | TyKind::RawPtr(..)
             | TyKind::Ref(..)
+            | TyKind::OutRef(..)
             | TyKind::FnDef(..)
             | TyKind::FnPtr(..)
             | TyKind::Dynamic(..)
@@ -920,6 +921,7 @@ fn step_sizedness<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, meta
         | TyKind::RawPtr(..)
         | TyKind::Char
         | TyKind::Ref(..)
+        | TyKind::OutRef(..)
         | TyKind::Array(..)
         | TyKind::Closure(..)
         | TyKind::Coroutine(..)
@@ -953,11 +955,18 @@ fn step_sizedness<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, meta
         }
         // impl {Meta,}Sized for Adt<..> where its tail field: {Meta,}Sized (the reference's
         // `sizedness_constraint` is the deepest such tail; its nested goal reaches it).
+        // Check `adt_always_sized` first so ADTs syntactically guaranteed `Sized` (enums, unions,
+        // empty structs, or structs with array/ref/ptr/fn-ptr/!/() tails) avoid forcing field
+        // lowering when `Sized` is checked while evaluating a const inside the ADT's own fields.
         TyKind::Adt(d, args) => {
-            let adt = cx.adt(d)?;
-            match adt.sized_tail {
-                Some(t) => Some(cx.import_head(ParamHead::SizedTail { adt: d }, adt.portable, t, args)?),
-                None => None,
+            if cx.adt_always_sized(d)? {
+                None
+            } else {
+                let adt = cx.adt(d)?;
+                match adt.sized_tail {
+                    Some(t) => Some(cx.import_head(ParamHead::SizedTail { adt: d }, adt.portable, t, args)?),
+                    None => None,
+                }
             }
         }
         TyKind::Infer(Var { kind: VarKind::Ty, .. }) => return Ok(Step::Done(Certainty::Ambiguous)),
@@ -991,6 +1000,7 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
         | TyKind::Slice(_)
         | TyKind::Foreign(_)
         | TyKind::Ref(_, _, Mutbl::Mut)
+        | TyKind::OutRef(..)
         | TyKind::Alias(..)
         | TyKind::Param(_)
         | TyKind::Placeholder(..) => return Ok(Step::No),
@@ -1005,6 +1015,7 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
             if !adt.flags.has(AdtFlags::STRUCT)
                 || !adt.flags.has(AdtFlags::AUTO_COPY_PUB)
                 || adt.flags.has(AdtFlags::HAS_DROP)
+                || adt.flags.has(AdtFlags::IMMOVABLE)
             {
                 return Ok(Step::No);
             }

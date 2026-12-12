@@ -126,7 +126,7 @@ fn the_record_is_bytes_and_relocations_and_its_key_covers_the_shape() {
     let mut g = PortableTys::new_in(alloc);
     let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
     let alone = g.intern_list(&[u32_]).unwrap();
-    let build = |g: &mut PortableTys<'_>, drop: Option<Instance>| Vtable::build(&s, u32_, &[], 4, 4, drop, g, &NoFacts, alloc, alloc).unwrap();
+    let build = |g: &mut PortableTys<'_>, drop: Option<Instance>| Vtable::build(&s, u32_, &[], 4, 4, drop, None, g, &NoFacts, alloc, alloc).unwrap();
     let t1 = build(&mut g, None);
     let t2 = build(&mut g, None);
     assert_eq!(t1.bytes.len() as u32, 8 * (HEADER_WORDS + 5));
@@ -137,7 +137,7 @@ fn the_record_is_bytes_and_relocations_and_its_key_covers_the_shape() {
     assert_eq!(&t1.bytes[..], &t2.bytes[..]);
     let relocs: Vec<(u32, VtableTarget)> = t1.relocs.iter().copied().collect();
     let at = |item: u128| VtableTarget::Fn(Instance { item: ItemKey(item), args: alone });
-    let sup_b = VtableTarget::Super(VtableRef { concrete: u32_, principal: B, args: List::EMPTY });
+    let sup_b = VtableTarget::Super(VtableRef { concrete: u32_, principal: B, args: List::EMPTY, slot_mask: None });
     assert_eq!(relocs, [(24, at(0x11)), (32, at(0x21)), (40, at(0x31)), (48, sup_b), (56, at(0x41))]);
     assert_eq!(&t1.relocs[..], &t2.relocs[..]);
     let glue = Instance { item: ItemKey(0x5), args: alone };
@@ -220,7 +220,7 @@ fn a_generic_supertrait_is_laid_out_at_the_principals_arguments() {
     let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
     let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
     let at_args = g.intern_list(&[u32_, u64_]).unwrap();
-    let table = Vtable::build(&s, u32_, &[u64_], 4, 4, None, &mut g, &NoFacts, alloc, alloc).expect("Fn_'s table at (u32, u64)");
+    let table = Vtable::build(&s, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Fn_'s table at (u32, u64)");
     let relocs: Vec<(u32, VtableTarget)> = table.relocs.iter().copied().collect();
     let shown: Vec<String> = relocs
         .iter()
@@ -239,16 +239,16 @@ fn a_generic_supertrait_is_laid_out_at_the_principals_arguments() {
     assert_eq!(off.upcast(PLAIN), Some(Upcast::Prefix));
     assert_eq!(off.upcast(ONCE), Some(Upcast::Load(1)));
     assert_eq!(off.upcast(MUT), Some(Upcast::Load(3)));
-    let off_table = Vtable::build(&off, u32_, &[u64_], 4, 4, None, &mut g, &NoFacts, alloc, alloc).expect("Off's table");
+    let off_table = Vtable::build(&off, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Off's table");
     let just_u64 = g.intern_list(&[u64_]).unwrap();
     let just_u32 = g.intern_list(&[u32_]).unwrap();
     assert_eq!(
         &off_table.relocs[..],
         &[
             (24, VtableTarget::Fn(Instance { item: ItemKey(0x81), args: just_u32 })),
-            (32, VtableTarget::Super(VtableRef { concrete: u32_, principal: ONCE, args: just_u64 })),
+            (32, VtableTarget::Super(VtableRef { concrete: u32_, principal: ONCE, args: just_u64, slot_mask: None })),
             (40, VtableTarget::Fn(Instance { item: ItemKey(0x61), args: at_args })),
-            (48, VtableTarget::Super(VtableRef { concrete: u32_, principal: MUT, args: just_u64 })),
+            (48, VtableTarget::Super(VtableRef { concrete: u32_, principal: MUT, args: just_u64, slot_mask: None })),
         ]
     );
     assert_eq!(Shape::of(PAST, fn_facts, alloc).err(), Some(VtableError::SuperArg { trait_: PAST, super_: MUT }));
@@ -355,13 +355,13 @@ fn concrete_compound_and_transitive_supertrait_args() {
     let buf_shape = Shape::of(BUFFER, facts, alloc).expect("Buffer shape");
     assert_eq!(buf_shape.upcast(AS_REF), Some(Upcast::Prefix));
     assert_eq!(buf_shape.upcast(AS_MUT), Some(Upcast::Load(2)));
-    let buf_vt = Vtable::build(&buf_shape, conc, &[], 4, 4, None, &mut g, &NoFacts, alloc, alloc).expect("Buffer vtable");
+    let buf_vt = Vtable::build(&buf_shape, conc, &[], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Buffer vtable");
     assert_eq!(
         &buf_vt.relocs[..],
         &[
             (24, VtableTarget::Fn(Instance { item: ItemKey(0x1001), args: g_conc_slice })),
             (32, VtableTarget::Fn(Instance { item: ItemKey(0x1002), args: g_conc_slice })),
-            (40, VtableTarget::Super(VtableRef { concrete: conc, principal: AS_MUT, args: g_just_slice })),
+            (40, VtableTarget::Super(VtableRef { concrete: conc, principal: AS_MUT, args: g_just_slice, slot_mask: None })),
             (48, VtableTarget::Fn(Instance { item: ItemKey(0x1003), args: g_conc_only })),
         ]
     );
@@ -373,8 +373,8 @@ fn concrete_compound_and_transitive_supertrait_args() {
     let g_opt_u32 = g.intern(PNode::Adt(OPT_ADT, g_u32_l)).unwrap();
     let g_u64_l = g.intern_list(&[gu64]).unwrap();
     let g_opt_u64 = g.intern(PNode::Adt(OPT_ADT, g_u64_l)).unwrap();
-    let sub_vt_32 = Vtable::build(&sub_shape, conc, &[conc], 4, 4, None, &mut g, &NoFacts, alloc, alloc).expect("Sub<u32>");
-    let sub_vt_64 = Vtable::build(&sub_shape, conc, &[gu64], 4, 4, None, &mut g, &NoFacts, alloc, alloc).expect("Sub<u64>");
+    let sub_vt_32 = Vtable::build(&sub_shape, conc, &[conc], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Sub<u32>");
+    let sub_vt_64 = Vtable::build(&sub_shape, conc, &[gu64], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Sub<u64>");
     assert_eq!(sub_vt_32.relocs[0].1, VtableTarget::Fn(Instance { item: ItemKey(0x1101), args: g.intern_list(&[conc, g_opt_u32]).unwrap() }));
     assert_eq!(sub_vt_64.relocs[0].1, VtableTarget::Fn(Instance { item: ItemKey(0x1101), args: g.intern_list(&[conc, g_opt_u64]).unwrap() }));
 
@@ -383,7 +383,7 @@ fn concrete_compound_and_transitive_supertrait_args() {
     assert_eq!(top_shape.upcast(LEAF_REF), Some(Upcast::Prefix));
     assert_eq!(top_shape.upcast(MID), Some(Upcast::Prefix));
     assert_eq!(top_shape.upcast(LEAF_OPT), Some(Upcast::Load(2)));
-    let top_vt = Vtable::build(&top_shape, conc, &[], 4, 4, None, &mut g, &NoFacts, alloc, alloc).expect("Top vtable");
+    let top_vt = Vtable::build(&top_shape, conc, &[], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Top vtable");
     let g_ref_slice = g.intern(PNode::Ref(Mutbl::Not, g_slice_u8)).unwrap();
     let g_opt_slice = g.intern(PNode::Adt(OPT_ADT, g_just_slice)).unwrap();
     let g_just_opt_slice = g.intern_list(&[g_opt_slice]).unwrap();
@@ -392,7 +392,7 @@ fn concrete_compound_and_transitive_supertrait_args() {
         &[
             (24, VtableTarget::Fn(Instance { item: ItemKey(0x1201), args: g.intern_list(&[conc, g_ref_slice]).unwrap() })),
             (32, VtableTarget::Fn(Instance { item: ItemKey(0x1202), args: g.intern_list(&[conc, g_opt_slice]).unwrap() })),
-            (40, VtableTarget::Super(VtableRef { concrete: conc, principal: LEAF_OPT, args: g_just_opt_slice })),
+            (40, VtableTarget::Super(VtableRef { concrete: conc, principal: LEAF_OPT, args: g_just_opt_slice, slot_mask: None })),
             (48, VtableTarget::Fn(Instance { item: ItemKey(0x1203), args: g_conc_slice })),
             (56, VtableTarget::Fn(Instance { item: ItemKey(0x1204), args: g_conc_only })),
         ]
@@ -411,7 +411,7 @@ fn concrete_compound_and_transitive_supertrait_args() {
 fn place_table(f: &Fixture, t: ItemKey, concrete: blaze_typeck::PTy, size: u64, align: u64, g: &mut PortableTys<'_>) -> u64 {
     let alloc = blaze_own::testing::heap().alloc();
     let shape = Shape::of(t, |x| f.facts(x), alloc).unwrap();
-    let table = Vtable::build(&shape, concrete, &[], size, align, None, g, &NoFacts, alloc, alloc).unwrap();
+    let table = Vtable::build(&shape, concrete, &[], size, align, None, None, g, &NoFacts, alloc, alloc).unwrap();
     let words: Vec<u64> = table.bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     let words: &'static mut [u64] = Vec::leak(words);
     for &(offset, to) in table.relocs.iter() {
@@ -433,7 +433,7 @@ fn place_table(f: &Fixture, t: ItemKey, concrete: blaze_typeck::PTy, size: u64, 
 #[cfg(target_arch = "aarch64")]
 fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     use blaze_emit::{Code, Isa, Os, RelocTo, emit};
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
     use blaze_lir::builder::{Param, Variadic};
     use blaze_lir::func::{BlockKind, Conv, RefKind};
     use blaze_lir::{Builder, Full, Ty};
@@ -453,7 +453,7 @@ fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     let func = b.finish_checked().expect("builds");
     assert!(blaze_lir::print(func.view()).contains("= vtable 0"), "{}", blaze_lir::print(func.view()));
     let mut code = Code::new_in(Global);
-    emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], Isa { lse: true, os: Os::MacOs }, &mut code).expect("emits");
+    emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut code).expect("emits");
     let named: Vec<RelocTo> = code.relocs.iter().map(|r| r.to).collect();
     assert_eq!(named, [RelocTo::Vtable(0)], "one literal word, the table's");
     let table = place_table(&f, C, concrete, 24, 8, &mut g);
@@ -517,7 +517,7 @@ fn by_value_shim_method_gets_slot_and_by_value_target() {
     let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
     let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
     let at_args = g.intern_list(&[u32_, u64_]).unwrap();
-    let vt = Vtable::build(&s_fn, u32_, &[u64_], 4, 4, None, &mut g, &NoFacts, alloc, alloc).expect("Fn vtable");
+    let vt = Vtable::build(&s_fn, u32_, &[u64_], 4, 4, None, None, &mut g, &NoFacts, alloc, alloc).expect("Fn vtable");
     assert_eq!(
         &vt.relocs[..],
         &[
@@ -539,9 +539,112 @@ fn auto_only_principal_builds_header_only_vtable() {
     let mut g = PortableTys::new_in(alloc);
     let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
     let drop_fn = Instance { item: ItemKey(0xdd), args: g.intern_list(&[u32_]).unwrap() };
-    let vt = Vtable::build(&shape, u32_, &[], 16, 8, Some(drop_fn), &mut g, &NoFacts, alloc, alloc).expect("auto-only vtable");
+    let vt = Vtable::build(&shape, u32_, &[], 16, 8, Some(drop_fn), None, &mut g, &NoFacts, alloc, alloc).expect("auto-only vtable");
     assert_eq!(vt.bytes.len(), 24);
     assert_eq!(u64::from_le_bytes(vt.bytes[8..16].try_into().unwrap()), 16);
     assert_eq!(u64::from_le_bytes(vt.bytes[16..24].try_into().unwrap()), 8);
     assert_eq!(&vt.relocs[..], &[(0, VtableTarget::Fn(drop_fn))]);
+}
+
+#[test]
+fn poly_witness_descriptor_matches_header_words_and_keys_slot_mask() {
+    use super::{
+        PolyWitness, PolyWitnessBound, SinglePayloadTagSpec, VwtEnumTag, WITNESS_ALIGN_OFFSET,
+        WITNESS_DROP_OFFSET, WITNESS_EXTRA_INHABITANTS_OFFSET, WITNESS_GET_TAG_OFFSET,
+        WITNESS_HEADER_WORDS, WITNESS_SIZE_OFFSET, WITNESS_STORE_TAG_OFFSET, poly_witness_key,
+    };
+    use crate::layout::{LayoutCx, Layouts};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let f = Fixture::new(false);
+    let shape = Shape::of(C, |t| f.facts(t), alloc).expect("C shape");
+    let desc = PolyWitness::of_shape(&shape, f.facts(C).unwrap().shape).expect("PolyWitness descriptor");
+    assert_eq!(HEADER_WORDS, 3);
+    assert_eq!(WITNESS_HEADER_WORDS, 6);
+    assert_eq!(WITNESS_DROP_OFFSET, 0);
+    assert_eq!(WITNESS_SIZE_OFFSET, 8);
+    assert_eq!(WITNESS_ALIGN_OFFSET, 16);
+    assert_eq!(WITNESS_EXTRA_INHABITANTS_OFFSET, 24);
+    assert_eq!(WITNESS_GET_TAG_OFFSET, 32);
+    assert_eq!(WITNESS_STORE_TAG_OFFSET, 40);
+    assert_eq!(desc.header_words, 6);
+    assert_eq!(desc.body_words as usize, shape.words.len());
+    assert_eq!(desc.byte_len(), 8 * (6 + shape.words.len() as u64));
+    assert_eq!(PolyWitness::method_offset(0).unwrap(), 48);
+    assert_eq!(PolyWitness::method_offset(1).unwrap(), 56);
+
+    let mut g = PortableTys::new_in(alloc);
+    let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
+    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let bound = PolyWitnessBound { param_index: 1, principal: C, args: List::EMPTY };
+    let vref = PolyWitness::vtable_ref_for(bound, Some(0b1), &[u32_, u64_]).expect("vtable ref for param 1");
+    assert_eq!(vref, VtableRef { concrete: u64_, principal: C, args: List::EMPTY, slot_mask: Some(0b1) });
+    let k_witness = poly_witness_key(u64_, C, &[], desc.shape, 1, &mut g, alloc).expect("witness key");
+    let k_vtable = vtable_key(u64_, C, &[], desc.shape, &mut g, alloc).expect("vtable key");
+    assert_ne!(k_witness, k_vtable);
+    assert_ne!(k_witness, poly_witness_key(u64_, C, &[], desc.shape, 0, &mut g, alloc).unwrap());
+
+    let full_vt = Vtable::build(&shape, u64_, &[], 8, 8, None, None, &mut g, &NoFacts, alloc, alloc).expect("full C vtable");
+    let mut layouts = Layouts::new_in(alloc);
+    let id = layouts.of(u64_, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }).unwrap();
+    let masked_vt = Vtable::build(&shape, u64_, &[], 8, 8, None, Some((1, *layouts.get(id))), &mut g, &NoFacts, alloc, alloc)
+        .expect("masked C vtable");
+    assert_eq!(masked_vt.bytes.len(), full_vt.bytes.len() + 24);
+    assert_eq!(full_vt.relocs[0].0, 24);
+    let [(32, VtableTarget::Fn(get)), (40, VtableTarget::Fn(store)), (48, _)] = &masked_vt.relocs[..] else {
+        panic!("unexpected witness relocations {:?}", masked_vt.relocs);
+    };
+    let spec = SinglePayloadTagSpec::Direct { tag_bytes: 8 };
+    assert_eq!(VwtEnumTag::of(*get, g.view()), Some(VwtEnumTag { is_store: false, spec }));
+    assert_eq!(VwtEnumTag::of(*store, g.view()), Some(VwtEnumTag { is_store: true, spec }));
+}
+
+#[test]
+fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
+    use super::{SinglePayloadTagSpec::{self, Direct, Niche}, VwtEnumTag, WITNESS_LAYOUT_PRINCIPAL};
+    use crate::layout::{LayoutCx, Layouts};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut g = PortableTys::new_in(alloc);
+    let u8_ = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let align16 = g.intern(PNode::Uint(UintTy::U128)).unwrap();
+    let zst = g.intern(PNode::Tuple(List::EMPTY)).unwrap();
+    let ref_u64 = g.intern(PNode::Ref(Mutbl::Not, u64_)).unwrap();
+    let ref_u8 = g.intern(PNode::Ref(Mutbl::Not, u8_)).unwrap();
+    let bool_ = g.intern(PNode::Bool).unwrap();
+    let char_ = g.intern(PNode::Char).unwrap();
+    let null = Niche { offset: 0, prim_bytes: 8, start: 0 };
+    let mut layouts = Layouts::new_in(alloc);
+    let shape = Shape::of(WITNESS_LAYOUT_PRINCIPAL, |_| None, alloc).unwrap();
+    let mut pointer_tag = None;
+    for (ty, expected, extra) in [
+        (ref_u64, null, 1),
+        (ref_u8, null, 1),
+        (bool_, Niche { offset: 0, prim_bytes: 1, start: 2 }, 254),
+        (char_, Niche { offset: 0, prim_bytes: 4, start: 0xFFFF_FFFF }, 0xFFEF_0000),
+        (zst, Direct { tag_bytes: 1 }, 0),
+        (u8_, Direct { tag_bytes: 1 }, 0),
+        (u64_, Direct { tag_bytes: 8 }, 0),
+        (align16, Direct { tag_bytes: 16 }, 0),
+    ] {
+        let id = layouts.of(ty, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }).unwrap();
+        let layout = *layouts.get(id);
+        assert_eq!(SinglePayloadTagSpec::of(&layout).unwrap(), expected);
+        let table = Vtable::build(&shape, ty, &[], layout.size, layout.align_bytes(), None, Some((0, layout)), &mut g, &NoFacts, alloc, alloc).unwrap();
+        assert_eq!(u64::from_le_bytes(table.bytes[24..32].try_into().unwrap()), extra);
+        let [(32, VtableTarget::Fn(get)), (40, VtableTarget::Fn(store))] = &table.relocs[..] else {
+            panic!("unexpected value-only witness relocations {:?}", table.relocs);
+        };
+        for (f, is_store) in [(*get, false), (*store, true)] {
+            let tag = VwtEnumTag::of(f, g.view()).unwrap();
+            assert_eq!(tag, VwtEnumTag { is_store, spec: expected });
+            let _ = tag.build(alloc).expect("verified tag LIR");
+        }
+        if ty == ref_u64 {
+            pointer_tag = Some((*get, *store));
+        } else if ty == ref_u8 {
+            assert_eq!(pointer_tag, Some((*get, *store)), "references share the same tag functions");
+        }
+    }
 }

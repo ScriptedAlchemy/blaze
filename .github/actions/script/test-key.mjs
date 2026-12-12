@@ -36,8 +36,8 @@ function run(command, args, options = {}) {
   assert.notEqual(result.status, null, `${command} exited by signal ${result.signal}`);
   return result;
 }
-function key(env = environment) {
-  return run("bash", [".github/actions/script/key.sh"], { env });
+function key(env = environment, job = "lean") {
+  return run("bash", [".github/actions/script/key.sh", job], { env });
 }
 function successful(result) {
   assert.equal(result.status, 0, result.stderr);
@@ -96,7 +96,7 @@ try {
     ".cargo/config.toml": "[env]\nTEST_INPUT = \"one\"\n",
     "blaze.lock": "version = 1\n",
     "Cargo.toml": `[workspace]
-members = ["scripts", "crates/*"]
+members = ["scripts", "scripts-release", "crates/*"]
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
@@ -113,6 +113,13 @@ version.workspace = true
 direct.workspace = true
 registry-pkg.workspace = true
 `,
+    "scripts-release/Cargo.toml": `[package]
+name = "scripts-release"
+version.workspace = true
+[dependencies]
+release-only = { path = "../crates/release-only" }
+`,
+    "crates/release-only/Cargo.toml": '[package]\nname = "release-only"\nversion = "1.0.0"\n',
     "crates/direct/Cargo.toml": `[package]
 name = "direct"
 version.workspace = true
@@ -155,6 +162,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "scripts-release"
+version = "1.0.0"
+dependencies = [
+ "release-only",
+]
+
+[[package]]
+name = "release-only"
+version = "1.0.0"
+
+[[package]]
 name = "direct"
 version = "1.0.0"
 dependencies = [
@@ -194,8 +212,10 @@ name = "unused-patch"
 version = "1.0.0"
 `,
   };
+  write(".github/actions/toolchain/action.yml", "# fixture toolchain action\n", base);
+  write(".github/actions/rustup/action.yml", "# fixture rustup action\n", base);
   for (const [path, content] of Object.entries(fixture)) write(path, content, base);
-  for (const path of ["scripts/src/main.rs", "crates/direct/src/lib.rs", "crates/shared/src/lib.rs", "nested/deep/src/lib.rs", "vendor/leaf/src/lib.rs", "vendor/leaf/c/native.c"]) {
+  for (const path of ["scripts/src/main.rs", "scripts/src/bin/lean_gate.rs", "scripts/src/bin/ci_test.rs", "scripts/src/bin/ci_storage.rs", "scripts/src/bin/sys_imports.rs", "scripts-release/src/bin/toolchain_cut.rs", "crates/release-only/src/lib.rs", "crates/direct/src/lib.rs", "crates/shared/src/lib.rs", "nested/deep/src/lib.rs", "vendor/leaf/src/lib.rs", "vendor/leaf/c/native.c"]) {
     write(path, "// initial source\n", base);
   }
   assert.equal(run("git", ["init", "-q"], { cwd: base }).status, 0);
@@ -203,6 +223,35 @@ version = "1.0.0"
   reset();
   baseline = successful(key());
   check("stable key and unused patch record", () => assert.equal(successful(key()), baseline));
+  check("release-only source changes the release and mixed-job keys, not Lean's", () => {
+    const release = successful(key(environment, "native-release-build"));
+    const mixed = successful(key(environment, "cargo"));
+    write("crates/release-only/src/lib.rs", "// changed release-only input\n");
+    assert.equal(successful(key()), baseline);
+    assert.notEqual(successful(key(environment, "native-release-build")), release);
+    assert.notEqual(successful(key(environment, "cargo")), mixed);
+  });
+  check("mixed job binds both roots; release does not borrow the scripts root", () => {
+    const release = successful(key(environment, "native-release-build"));
+    const mixed = successful(key(environment, "cargo"));
+    write("crates/shared/src/lib.rs", "// changed scripts-only input\n");
+    assert.equal(successful(key(environment, "native-release-build")), release);
+    assert.notEqual(successful(key(environment, "cargo")), mixed);
+  });
+  check("release package and dependencies cannot borrow same-name files", () => {
+    write("scripts/src/bin/toolchain_cut.rs", "// decoy in the old package\n");
+    rmSync(join(checkout, "scripts-release/src/bin/toolchain_cut.rs"));
+    const missing = key(environment, "native-release-build");
+    assert.notEqual(missing.status, 0);
+    assert.equal(missing.stdout, "");
+    assert.match(missing.stderr, /requires scripts-release\/src\/bin\/toolchain_cut\.rs/);
+    write("scripts-release/src/bin/toolchain_cut.rs", "// restored release helper\n");
+    decoy("release-only");
+    const ambiguous = key(environment, "native-release-build");
+    assert.notEqual(ambiguous.status, 0);
+    assert.equal(ambiguous.stdout, "");
+    assert.match(ambiguous.stderr, /ambiguous declared local package/);
+  });
   for (const path of ["scripts/src/main.rs", "crates/direct/src/lib.rs", "crates/shared/src/lib.rs", "nested/deep/src/lib.rs", "vendor/leaf/c/native.c"]) {
     changes(`source input ${path}`, () => write(path, "// changed source\n"));
   }
@@ -211,6 +260,11 @@ version = "1.0.0"
   changes("published CLI version", () => write(".github/blaze-cli-version", "0.test.other\n"));
   changes("pinned Cargo toolchain", () => write("pins/toolchain", "nightly-other\n"));
   changes("pinned LLVM recipe", () => write("pins/llvm.json", '{"revision":"fixture-two"}\n'));
+  changes("toolchain setup source", () => write(".github/actions/toolchain/action.yml", "# changed setup\n"));
+  check("runner images cannot share compiled native scripts", () => {
+    const before = successful(key({ ...environment, ImageOS: "fixture-linux", ImageVersion: "1" }));
+    assert.notEqual(successful(key({ ...environment, ImageOS: "fixture-linux", ImageVersion: "2" })), before);
+  });
   changes("selected package manifest", () => write("crates/shared/Cargo.toml", read("crates/shared/Cargo.toml") + "# package input\n"));
   changes("ancestor workspace manifest", () => replace("nested/Cargo.toml", 'edition = "2024"', 'edition = "2021"'));
   check("literal identity still hashes ignored ancestor workspace", () => {
@@ -324,7 +378,7 @@ version = "1.0.0"
   check("actual action propagates failure; old echo wrapper fails the oracle", () => {
     replace("Cargo.lock", `checksum = "${"a".repeat(64)}"\n`, "");
     const output = join(temporary, "github-output");
-    const env = { ...environment, GITHUB_ACTION_PATH: join(checkout, ".github/actions/script"), GITHUB_OUTPUT: output, RUNNER_TEMP: temporary };
+    const env = { ...environment, SCRIPT_JOB: "lean", GITHUB_ACTION_PATH: join(checkout, ".github/actions/script"), GITHUB_OUTPUT: output, RUNNER_TEMP: temporary };
     const step = read(".github/actions/script/action.yml").match(/    - id: key\n([\s\S]*?)(?=\n    - )/);
     assert(step, "actual composite key step exists");
     const body = step[1].match(/      run: \|\n([\s\S]*)/);
@@ -333,7 +387,7 @@ version = "1.0.0"
     const actual = run("bash", ["-euo", "pipefail", "-c", code], { env });
     assert.notEqual(actual.status, 0, actual.stderr);
     assert(!existsSync(output) || readFileSync(output, "utf8") === "", "failed key must not enter restore outputs");
-    const old = run("bash", ["-euo", "pipefail", "-c", 'echo "key=$("$GITHUB_ACTION_PATH/key.sh")" >> "$GITHUB_OUTPUT"'], { env });
+    const old = run("bash", ["-euo", "pipefail", "-c", 'echo "key=$("$GITHUB_ACTION_PATH/key.sh" "$SCRIPT_JOB")" >> "$GITHUB_OUTPUT"'], { env });
     assert.equal(old.status, 0, "the planted old wrapper masks the failure");
     assert.equal(readFileSync(output, "utf8"), "key=\n", "the planted wrapper violates the refusal oracle");
   });

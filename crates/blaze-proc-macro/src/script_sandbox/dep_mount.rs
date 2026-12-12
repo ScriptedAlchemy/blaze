@@ -39,8 +39,9 @@ use blaze_build_script::env::DepMetadata;
 use blaze_build_script::producer_outputs::{self, Binding};
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc};
-use blaze_wasi::{Answer, Errno, Filestat, Filetype, Open, Stop};
+use blaze_own::{AString, AVec, Alloc, cap::String as CapString};
+use crate::guarded::{Scratch, guard};
+use crate::vfs::{Answer, Errno, Filestat, Filetype, Open, Stop};
 
 use super::{Node, Opened, Place, RealRoot, Refusal, ScriptRoot, ScriptSandbox, Tree, filestat};
 
@@ -318,6 +319,100 @@ impl DepViews {
         self
     }
 
+    pub(crate) fn with_file_area(mut self, file_area: PathBuf) -> Self {
+        self.file_area = Some(file_area);
+        self
+    }
+
+    pub(crate) fn mount_count(&self) -> usize {
+        self.mounts.len()
+    }
+
+    pub(crate) fn mount_at(&self, index: usize) -> Option<String> {
+        self.mounts.get(index).map(Mounted::at)
+    }
+
+    pub(crate) fn mount_links(&self, index: usize) -> Option<&str> {
+        self.mounts.get(index).map(|m| m.owner.name())
+    }
+
+    pub(crate) fn mount_is_reader_tree(&self, index: usize) -> bool {
+        matches!(self.mounts.get(index).map(|m| &m.served), Some(Served::ReaderTree))
+    }
+
+    /// Looks up `rel` inside mount `index` (used by `comptime_script` to answer `Effect::Look`
+    /// without duplicating `Served` dispatch).
+    pub(crate) fn lookup_mount(&self, index: usize, rel: &str, reader_tree: &Tree) -> Result<Option<Node<'static>>, String> {
+        let Some(mounted) = self.mounts.get(index) else {
+            return Ok(None);
+        };
+        match &mounted.served {
+            Served::Keyed { files, submodules } => {
+                let tree = Tree::Mem { files: Arc::clone(files), submodules: Arc::clone(submodules), git: None };
+                tree.node(rel).map(|found| found.map(owned)).map_err(|why| why.to_string())
+            }
+            Served::Stored { inline, stored } => {
+                if !rel.is_empty() {
+                    if let Ok(i) = inline.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
+                        return Ok(Some(Node::File(Cow::Owned(inline[i].1.to_vec()))));
+                    }
+                    if let Ok(i) = stored.binary_search_by(|(p, _)| p.as_str().cmp(rel)) {
+                        let Some(area) = self.file_area.as_deref() else {
+                            return Err(format!(
+                                "a `links = \"{}\"` OUT_DIR stored file `{rel}` was read with no file area configured",
+                                mounted.owner.name()
+                            ));
+                        };
+                        let mut hex_buf = [0u8; 64];
+                        let hex = match stored.get(i).map(|(_, digest)| blaze_hex::encode_into(&digest[..], &mut hex_buf)) {
+                            Some(Ok(hex)) => hex,
+                            Some(Err(_)) | None => "",
+                        };
+                        let area_root = RealRoot::resolve(area).map_err(|err| {
+                            format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}` ({}): {err}", mounted.owner.name(), area.join(hex).display())
+                        })?;
+                        return match Tree::Dir(area_root).node(hex) {
+                            Ok(Some(Node::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes.into_owned())))),
+                            Ok(_) => Err(format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`: not found", mounted.owner.name())),
+                            Err(err) => Err(format!("reading `links = \"{}\"` stored OUT_DIR file `{rel}`: {err}", mounted.owner.name())),
+                        };
+                    }
+                }
+                let mut entries: Vec<(Vec<u8>, Filetype)> = Vec::new();
+                for path in inline.iter().map(|(p, _)| p.as_str()).chain(stored.iter().map(|(p, _)| p.as_str())) {
+                    let Some(rest) = (if rel.is_empty() {
+                        Some(path)
+                    } else {
+                        path.strip_prefix(rel).and_then(|s| s.strip_prefix('/'))
+                    }) else {
+                        continue;
+                    };
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    let (name, kind) = match rest.split_once('/') {
+                        Some((head, _)) => (head.as_bytes().to_vec(), Filetype::Directory),
+                        None => (rest.as_bytes().to_vec(), Filetype::RegularFile),
+                    };
+                    entries.push((name, kind));
+                }
+                if entries.is_empty() && !rel.is_empty() {
+                    return Ok(None);
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                entries.dedup_by(|a, b| a.0 == b.0);
+                Ok(Some(Node::Folder(entries)))
+            }
+            Served::ReaderTree => reader_tree.node(rel).map(|found| found.map(owned)).map_err(|why| why.to_string()),
+            Served::Native { files, .. } => match files.node(rel) {
+                Ok(None) => Ok(None),
+                Ok(Some(NativeNode::File(bytes))) => Ok(Some(Node::File(Cow::Owned(bytes)))),
+                Ok(Some(NativeNode::Folder(entries))) => Ok(Some(Node::Folder(entries))),
+                Err(why) => Err(format!("the native input `{}` at `{rel}`: {why}", mounted.owner.name())),
+            },
+        }
+    }
+
     /// These mounts and `native` (each at `/native/<name>`), the content digest made again over
     /// all of them, so each input's tree digest moves the run's key ([`DepViews::key`]). Two
     /// inputs of one name, or one at a `links` mount's place, is refused naming it.
@@ -478,10 +573,10 @@ fn view_inner<'a>(
     allow_stored: bool,
     alloc: Alloc<'a>,
 ) -> Result<Viewed<'a>, DepViewError> {
-    let resolved = resolve(Sight::Wasm, producers, deps, alloc)?;
+    let resolved = with alloc = alloc { resolve(Sight::Wasm, producers, deps) }?;
     let mut mounts: Vec<Mounted> = Vec::new();
     for &(mount, producer) in resolved.serve.iter() {
-        mounts.push(mounted(mount, producer, reader, allow_stored, alloc)?);
+        mounts.push(with alloc = alloc { mounted(mount, producer, reader, allow_stored) }?);
     }
     mounts.sort_by(|a, b| a.parts.cmp(&b.parts));
     // One mount serves every pair under it (two pairs under one `OUT_DIR`, say).
@@ -496,16 +591,16 @@ pub(crate) struct Resolved<'p, 'a> {
     pub(crate) values: AVec<'a, AString<'a>>,
     /// Each tree a value is under, with the producer that serves it, in the order met (one
     /// tree may be named twice; the callers sort and keep each once).
-    pub(crate) serve: Vec<(DepMount<'p>, &'p DepProducer)>,
+    pub(crate) serve: Scratch<'a, (DepMount<'p>, &'p DepProducer)>,
 }
 
 /// THE one resolution of a reader's `DEP_*` values (D112, brief N8): each value's tree (a
 /// producer's `OUT_DIR` tree or its served tree) and its place in it, written where a run of
 /// `sight` sees that tree. Used by the wasm sandbox ([`view`]) and the native run
 /// ([`native::lay`]) alike; a value under neither tree of any candidate is refused by name.
-pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepProducer)], deps: &[DepMetadata<'p>], alloc: Alloc<'a>) -> Result<Resolved<'p, 'a>, DepViewError> {
-    let mut values: AVec<'a, AString<'a>> = AVec::with_capacity_in(deps.len(), alloc);
-    let mut serve: Vec<(DepMount<'p>, &'p DepProducer)> = Vec::new();
+pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepProducer)], deps: &[DepMetadata<'p>]) -> Result<Resolved<'p, 'a>, DepViewError> using alloc: Alloc<'a> {
+    let mut values = blaze_own::Vec::with_capacity_in(deps.len(), alloc);
+    let mut serve = Scratch::new();
     for dep in deps {
         let direct = find(producers, dep.links).map_err(|_| DepViewError::NoProducer { links: dep.links.to_owned(), key: dep.key.to_owned() })?;
         // The direct producer first, then each script upstream of it in `links` order (brief
@@ -525,17 +620,13 @@ pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepPr
                 Err(error) => return Err(error.into()),
             }
         }
-        let Some((plan, producer)) = planned else {
+        let Some((mut plan, producer)) = planned else {
             return Err(DepViewError::Outside { links: dep.links.to_owned(), key: dep.key.to_owned(), path: dep.value.to_owned() });
         };
         for mount in plan.mounts.iter() {
             serve.push((*mount, producer));
         }
-        let mut value = AString::new_in(alloc);
-        if let Some(seen) = plan.values.first() {
-            value.push_str(seen.as_str());
-        }
-        values.push(value);
+        values.push(plan.values.pop().unwrap_or_else(|| blaze_own::String::new_in(alloc)));
     }
     Ok(Resolved { values, serve })
 }
@@ -545,7 +636,7 @@ pub(crate) fn resolve<'p, 'a>(sight: Sight<'_>, producers: &[(&'p str, &'p DepPr
 /// `dir` (workspace root), refuses any symlink escaping `root/dir`, skips `.git`/`target`,
 /// bounds total files/bytes (Rule 18), and returns paths sorted under `"{dir}/{rel}"` so every
 /// file read is covered by `DepViews::key` (Rule 21, Rule 25).
-fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>) -> Result<Served, DepViewError> {
+fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str) -> Result<Served, DepViewError> using alloc: Alloc<'_> {
     let other = || DepViewError::OtherWorkspace { links: links.to_owned() };
     if dir.is_empty() {
         return Err(other());
@@ -557,16 +648,16 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>
     let tree = Tree::Dir(base);
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total_bytes: usize = 0;
-    let mut stack = AVec::new_in(alloc);
-    stack.push(AString::new_in(alloc));
+    let mut stack = Scratch::new();
+    stack.push(guard(CapString::new(), alloc));
     let outside = |rel: &str| DepViewError::Outside {
         links: links.to_owned(),
         key: "tree".into(),
         path: format!("{dir}/{rel}"),
     };
     while let Some(rel_dir) = stack.pop() {
-        let Some(Node::Folder(entries)) = tree.node(rel_dir.as_str()).map_err(|why| match why {
-            super::TreeFault::Outside(_) => outside(rel_dir.as_str()),
+        let Some(Node::Folder(entries)) = tree.node(rel_dir.0.as_str()).map_err(|why| match why {
+            super::TreeFault::Outside(_) => outside(rel_dir.0.as_str()),
             _ => other(),
         })?
         else {
@@ -577,20 +668,20 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>
             if name == ".git" || name == "target" {
                 continue;
             }
-            let mut rel = AString::new_in(alloc);
-            if !rel_dir.is_empty() {
-                rel.push_str(rel_dir.as_str());
-                rel.push('/');
+            let mut rel = guard(CapString::new(), alloc);
+            if !rel_dir.0.is_empty() {
+                rel.0.push_str(rel_dir.0.as_str());
+                rel.0.push('/');
             }
-            rel.push_str(name);
+            rel.0.push_str(name);
             if kind == Filetype::Directory {
                 stack.push(rel);
             } else if kind == Filetype::RegularFile {
                 if files.len() >= MAX_MEMBER_MOUNT_FILES {
                     return Err(other());
                 }
-                let node = tree.node(rel.as_str()).map_err(|why| match why {
-                    super::TreeFault::Outside(_) => outside(rel.as_str()),
+                let node = tree.node(rel.0.as_str()).map_err(|why| match why {
+                    super::TreeFault::Outside(_) => outside(rel.0.as_str()),
                     _ => other(),
                 })?;
                 let Some(Node::File(bytes)) = node else { continue };
@@ -599,11 +690,11 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>
                 if total_bytes > MAX_MEMBER_MOUNT_BYTES {
                     return Err(other());
                 }
-                let mut full = AString::new_in(alloc);
-                full.push_str(dir);
-                full.push('/');
-                full.push_str(rel.as_str());
-                files.push((full.as_str().into(), bytes));
+                let mut full = guard(CapString::new(), alloc);
+                full.0.push_str(dir);
+                full.0.push('/');
+                full.0.push_str(rel.0.as_str());
+                files.push((full.0.as_str().into(), bytes));
             }
         }
     }
@@ -612,7 +703,7 @@ fn snapshot_member_dir(root: &RealRoot, dir: &str, links: &str, alloc: Alloc<'_>
 }
 
 /// The mount `mount` of a plan made against `producer`, as `reader`'s sandbox serves it.
-fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_stored: bool, alloc: Alloc<'_>) -> Result<Mounted, DepViewError> {
+fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_stored: bool) -> Result<Mounted, DepViewError> using alloc: Alloc<'_> {
     let (links, at, served) = match mount {
         DepMount::Out { links, at } => {
             if let Some(file) = producer.stored.first() {
@@ -629,7 +720,7 @@ fn mounted(mount: DepMount<'_>, producer: &DepProducer, reader: &Tree, allow_sto
                 (Tree::Mem { files, submodules, .. }, _) => Served::Keyed { files: Arc::clone(files), submodules: Arc::clone(submodules) },
                 (Tree::Dir(theirs), Tree::Dir(ours)) if theirs == ours => Served::ReaderTree,
                 (Tree::Dir(theirs), _) => match producer.root.seen() {
-                    SeenRoot::Member { dir } if !dir.is_empty() => snapshot_member_dir(theirs, dir, links, alloc)?,
+                    SeenRoot::Member { dir } if !dir.is_empty() => snapshot_member_dir(theirs, dir, links)?,
                     _ => return Err(DepViewError::OtherWorkspace { links: links.to_owned() }),
                 },
             };
@@ -859,7 +950,7 @@ impl ScriptSandbox {
 #[cfg(test)]
 mod tests {
     use blaze_build_script::key::{CMode, RunLimits};
-    use blaze_wasi::{ROOT_FD, System};
+    use crate::vfs::{ROOT_FD, System};
 
     use super::*;
     use crate::script_sandbox::Script;

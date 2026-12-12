@@ -11,8 +11,10 @@
 //! macOS Seatbelt profile and the Linux Landlock ruleset from one [`bstd::procs::hermetic::HermeticSpec`].
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_unit_graph::{UnitGraph, UnitId};
+
+use crate::guarded::Scratch;
 
 /// The crates that make a build script start a compiler or load libclang: `cc` (a C or C++
 /// compiler and `ar`), `cmake` (cmake, then the compiler), `bindgen` and `clang-sys` (libclang
@@ -43,10 +45,9 @@ pub struct Closure {
 /// Where a build script runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Runner {
-    /// `wasm32-wasip1` in Wasmtime.
-    Wasm,
     /// Native, in the OS sandbox: `because` is the unit of [`TOOLCHAIN_CLASS`] in its closure
-    /// with the least id (one answer for one graph).
+    /// with the least id, or the build-script unit itself when none is present (one answer for one
+    /// graph).
     Native { because: UnitId },
 }
 
@@ -59,12 +60,16 @@ pub fn runner(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Runner
 /// [`TOOLCHAIN_CLASS`] or [`NO_WASM_CLASS`] is in it, else wasm; and its least
 /// [`NO_WASM_CLASS`] unit. The walk keeps its own stack (no recursion) and visits each unit once.
 pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closure {
-    let count = graph.units.len();
-    let mut seen: AVec<'_, bool> = Vec::with_capacity_in(count, alloc);
-    for _ in 0..count {
-        seen.push(false);
+    with alloc = alloc {
+        classify_closure(graph, script)
     }
-    let mut stack: AVec<'_, UnitId> = Vec::new_in(alloc);
+}
+
+fn classify_closure(graph: &UnitGraph<'_>, script: UnitId) -> Closure using alloc: Alloc<'_> {
+    let count = graph.units.len();
+    let mut seen = Scratch::with_capacity(count);
+    seen.resize(count, false);
+    let mut stack = Scratch::new();
     for dep in graph.units[script.0 as usize].deps.iter() {
         stack.push(dep.unit);
     }
@@ -95,9 +100,47 @@ pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closu
             stack.push(dep.unit);
         }
     }
-    let runner = match because {
-        Some(because) => Runner::Native { because },
-        None => Runner::Wasm,
-    };
+    let runner = Runner::Native { because: because.unwrap_or(script) };
     Closure { runner, no_wasm }
+}
+
+/// Whether `script`'s transitive dependency closure contains a unit of package `target_name`
+/// (e.g. `"cmake"`). Iterative walk with a visited set; sans-IO.
+pub fn closure_has_crate(graph: &UnitGraph<'_>, script: UnitId, target_name: &str, alloc: Alloc<'_>) -> bool {
+    with alloc = alloc {
+        contains_crate(graph, script, target_name)
+    }
+}
+
+fn contains_crate(graph: &UnitGraph<'_>, script: UnitId, target_name: &str) -> bool using alloc: Alloc<'_> {
+    let Some(root) = graph.units.get(script.index()) else {
+        return false;
+    };
+    let count = graph.units.len();
+    let mut seen = Scratch::with_capacity(count);
+    seen.resize(count, false);
+    let mut stack = Scratch::new();
+    for dep in root.deps.iter() {
+        stack.push(dep.unit);
+    }
+    while let Some(at) = stack.pop() {
+        let index = at.index();
+        let Some(flag) = seen.get_mut(index) else {
+            continue;
+        };
+        if *flag {
+            continue;
+        }
+        *flag = true;
+        let Some(unit) = graph.units.get(index) else {
+            continue;
+        };
+        if unit.name.as_str() == target_name {
+            return true;
+        }
+        for dep in unit.deps.iter() {
+            stack.push(dep.unit);
+        }
+    }
+    false
 }

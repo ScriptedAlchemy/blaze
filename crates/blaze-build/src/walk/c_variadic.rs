@@ -41,7 +41,7 @@ const UNSAID: &str = "a call of a C-variadic fn whose unwind category (\"C\" or 
 const UNPROMOTED: &str = "a variable argument narrower than `c_int`, a `bool` or an `f32` (C's default promotions; the checker refuses it, E0617)";
 const AGGREGATE: &str = "an aggregate, a wide pointer or a value-less type passed to `...` (not built)";
 
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
+impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// Whether a C-variadic callee of `abi` whose unwind category is `nounwind`
     /// ([`crate::Adts::nounwind`]) is built (as a plain call: module doc), or its refusal by name.
     /// The builder's `Abi` has no `system` or unwinding form (the front end maps "C", "C-unwind",
@@ -78,8 +78,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Some(_) => return Err(malformed("a C-variadic call with fewer arguments than declared parameters (the checker's E0061)")),
             None => passes,
         };
+        crate::abi::check_c_hfa_args(named).map_err(|why| BuildError::CAbi { item: None, why })?;
         let (params, rets) = self.sig_of(named, rpass);
-        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
+        let mut values = Vec::with_capacity_in(params.0.len(), self.alloc);
         // The result's slot, the callee's to write.
         let result = match rpass {
             Pass::Ref | Pass::Memory { .. } => {
@@ -90,20 +91,24 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             _ => None,
         };
         let n = reprs.len();
-        let base = self.vals.len().checked_sub(n).ok_or(malformed("a call's arguments missing from the value stack (a build bug)"))?;
-        let mut arg_temps: blaze_own::Vec<blaze_lir::func::SlotId, A> = blaze_own::Vec::new_in(self.alloc);
+        let base = self.vals.0.len().checked_sub(n).ok_or(malformed("a call's arguments missing from the value stack (a build bug)"))?;
+        let mut arg_temps = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         for i in 0..n {
-            let (&v, &repr, &pass) = match (self.vals.get(base + i), reprs.get(i), passes.get(i)) {
+            let (&v, &repr, &pass) = match (self.vals.0.get(base + i), reprs.get(i), passes.get(i)) {
                 (Some(v), Some(r), Some(p)) => (v, r, p),
                 _ => return Err(malformed("a call's arguments missing from the value stack (a build bug)")),
             };
             if let super::V::Place(p, off) = v
                 && let Some(slot) = self.whole_slot((p, off))
             {
-                arg_temps.push(slot);
+                with alloc = self.cap_alloc {
+                    arg_temps.0.push(slot);
+                }
             }
             if let Some(slot) = self.pass_arg(v, repr, pass, &mut values)? {
-                arg_temps.push(slot);
+                with alloc = self.cap_alloc {
+                    arg_temps.0.push(slot);
+                }
             }
         }
         self.truncate_vals(base);
@@ -111,38 +116,42 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             None if callee_nounwind => {
                 // A non-unwinding callee (`extern "C"`, `#[rustc_nounwind]`) cannot unwind: a plain
                 // call, no landing pad or terminate block.
-                let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+                let sig = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
                 match callee {
                     Callee::Direct(reference) => self.b.call(Flags::NONE, reference, sig, &values),
                     Callee::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, &values),
                 }
             }
             None => {
-                let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+                let sig = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
                 self.call_unwinding(callee, sig, &values)?
             }
             // A "C" callee does not unwind (module doc): a plain call, no landing pad.
             Some(_) => {
-                let sig = self.b.sig(Conv::C, Variadic::Yes, &params, &rets);
+                let sig = self.b.sig(Conv::C, Variadic::Yes, &params.0, &rets.0);
                 match callee {
                     Callee::Direct(reference) => self.b.call(Flags::NONE, reference, sig, &values),
                     Callee::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, &values),
                 }
             }
         };
-        for slot in arg_temps {
+        for slot in arg_temps.0.iter().copied() {
             self.end_temp_slot(slot);
         }
-        let v = match (result, rets.len()) {
+        let v = match (result, rets.0.len()) {
             (Some(at), _) => V::Place(at.0, at.1),
             (None, 0) => self.take_passed(rrepr, rpass, &mut core::iter::empty())?,
             (None, 1) => self.take_passed(rrepr, rpass, &mut core::iter::once(r))?,
             (None, k) => {
-                let mut parts = Vec::with_capacity_in(k, self.alloc);
+                let mut parts = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(k), self.cap_alloc)
+                };
                 for i in 0..k as u32 {
-                    parts.push(self.b.project(r, i));
+                    with alloc = self.cap_alloc {
+                        parts.0.push(self.b.project(r, i));
+                    }
                 }
-                self.take_passed(rrepr, rpass, &mut parts.iter().copied())?
+                self.take_passed(rrepr, rpass, &mut parts.0.iter().copied())?
             }
         };
         self.push_val(v, None);
@@ -167,7 +176,7 @@ mod tests {
     /// Line: `c variadic abi: C nounwind built; C-unwind, unsaid, Rust refused`.
     #[test]
     fn a_c_variadic_callee_of_an_unwinding_abi_is_refused() {
-        type W<'x, 'c, 't> = Walk<'x, 'c, 't, blaze_own::testing::TestHeap>;
+        type W<'x, 'c, 't, 'id> = Walk<'x, 'c, 't, 'id, blaze_own::testing::TestHeap>;
         let e = ExprId(0);
         assert!(W::c_variadic_abi(e, Abi::C, Some(true)).is_ok(), "\"C\" (nounwind) is built");
         assert!(W::c_variadic_abi(e, Abi::C, Some(false)).is_err(), "\"C-unwind\" is refused");

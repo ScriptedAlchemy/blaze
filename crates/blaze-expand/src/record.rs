@@ -1,5 +1,5 @@
 //! An [`Expansion`] as a stored record, and read back: one blaze-format buffer of columns
-//! (docs/v2/plan/design/bottom.md, "Layout: columns"), written once and read in one pass.
+//! (docs/plan/design/bottom.md, "Layout: columns"), written once and read in one pass.
 //!
 //! The root is one [`Slice`] of bytes per [`RecordColumn`]. A token is a packed 4-byte entry of its
 //! kind ([`RecordColumn::Tokens`]); its text is in one side table ([`RecordColumn::Text`]), in token order,
@@ -17,6 +17,8 @@ use core::fmt;
 use core::mem::size_of;
 
 use blaze_own::{AVec, Alloc, Arena, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::guard;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts};
 use blaze_leb128::LebError;
@@ -900,13 +902,22 @@ fn read_tokens<'a>(
     r: &mut Reader<'_>,
     alloc: Alloc<'a>,
 ) -> Result<TokenStream<'a>, RecordError> {
+    with alloc = alloc {
+        read_tokens_in(r)
+    }
+}
+
+fn read_tokens_in<'a>(
+    r: &mut Reader<'_>,
+) -> Result<TokenStream<'a>, RecordError> using alloc: Alloc<'a> {
     let mut stream = TokenStream::new_in(alloc);
-    let mut nodes: AVec<'a, Ctx> = Vec::new_in(alloc);
+    let mut node_storage = guard(CapVec::new(), alloc);
+    let nodes = &mut node_storage.0;
     let contexts = r.col(RecordColumn::Contexts);
     while contexts.more() {
         let parent = contexts.u64()?;
         let parent =
-            ctx_of(parent, &nodes).ok_or_else(|| contexts.bad("a parent context not before it"))?;
+            ctx_of(parent, nodes).ok_or_else(|| contexts.bad("a parent context not before it"))?;
         let flags = contexts.byte()?;
         let transparency = Transparency::from_byte(flags >> 1 & 0b11)
             .ok_or_else(|| contexts.bad("a mark of no transparency"))?;
@@ -953,7 +964,7 @@ fn read_tokens<'a>(
         let text = r.col(RecordColumn::Text).str(len)?;
         let ctxs = r.col(RecordColumn::Ctxs);
         let raw_ctx = ctxs.u64()?;
-        let ctx = ctx_of(raw_ctx, &nodes)
+        let ctx = ctx_of(raw_ctx, nodes)
             .ok_or_else(|| ctxs.bad("a token's context its table does not have"))?;
         if let TokenKind::Literal { kind: lit, spacing, .. } = kind {
             let suffixes = r.col(RecordColumn::Suffixes);

@@ -73,8 +73,8 @@
 use core::fmt;
 
 use blaze_code::record::{
-    DecodeError, Held, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, MOST_PART_ALIGN, OWN_CODE, OWN_RELRO, Pad, PositionField, PositionPart,
-    PositionRow, RecordError, SUBJECT_SHOWN, Space, Subject, Symbol, Target, TrapKind, TrapRow, Word,
+    Held, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, MOST_PART_ALIGN, OWN_CODE, OWN_RELRO, Pad, PositionField, PositionPart,
+    PositionRow, SUBJECT_SHOWN, Space, Subject, Symbol, Target, TrapKind, TrapRow, Word,
 };
 use blaze_code::unwind::cfi::{Cfi, CfiError};
 use blaze_code::unwind::{self, Action, Frame, INST, Row, UnwindError};
@@ -105,6 +105,11 @@ const SECTIONS: usize = 19;
 const FLAGS_AT: usize = 16 + 4 * SECTIONS;
 const ALIGNS_AT: usize = FLAGS_AT + 4;
 const RESERVED_AT: usize = ALIGNS_AT + 4;
+
+/// Flag bit in the `bzcode10` header `flags` word marking a variable-length x86-64 code record
+/// (1-byte instruction granularity for loops, polls, unwind rows, and 2-byte `ud2` traps;
+/// ARM64 records keep `flags == 0` and strict 4-byte `INST` alignment).
+pub const FLAG_X86_64: u32 = 1 << 0;
 
 /// The digest that ends every record: its bytes and its hash domain.
 const DIGEST: usize = 32;
@@ -308,10 +313,6 @@ pub enum FormError {
     SlotsUnsorted { part: PositionPart, at: u32 },
     /// The `part`'s source-position slot at `at` shares a byte with a relocation or relro word.
     SlotOverlapsReference { part: PositionPart, at: u32 },
-    /// [`super::from_v1`]: the `bzcode01` record did not seal.
-    V1Record(RecordError),
-    /// [`super::from_v1`]: the sealed `bzcode01` record did not read back.
-    V1Decode(DecodeError),
 }
 
 impl fmt::Display for FormError {
@@ -426,8 +427,6 @@ impl fmt::Display for FormError {
             FormError::SlotOverlapsReference { part, at } => {
                 write!(f, "a code record's {part:?} source-position slot at {at} shares a byte with a relocation or relro word {rule}")
             }
-            FormError::V1Record(error) => write!(f, "{error} (turning a bzcode07 record into this form)"),
-            FormError::V1Decode(error) => write!(f, "{error} (turning a bzcode07 record into this form)"),
         }
     }
 }
@@ -439,6 +438,8 @@ pub struct Sealed<'a> {
     record: Emitted<'a>,
     /// The unwind frame's word (`Frame::word`), 0 for none: computed once by the seal.
     unwind_word: u32,
+    /// Header flags word (`0` for ARM64, [`FLAG_X86_64`] for variable-length x86-64).
+    flags: u32,
 }
 
 impl<'a> Sealed<'a> {
@@ -449,12 +450,32 @@ impl<'a> Sealed<'a> {
     pub fn into_record(self) -> Emitted<'a> {
         self.record
     }
+
+    /// Whether this sealed record carries [`FLAG_X86_64`] (variable-length x86-64 instructions).
+    pub fn is_x86_64(&self) -> bool {
+        self.flags & FLAG_X86_64 != 0
+    }
 }
 
 /// `e` in its one canonical form: the module's documentation lists what is sorted and what is
 /// refused. Every rule of the form is checked here once, so a [`Sealed`] needs no check again
 /// (rule 74). The scratch lists are in the record's own allocator (the one its lists are in).
+///
+/// Records containing `x86_64` relocations (`Pc32` / `GotPc32`) are automatically tagged with
+/// [`FLAG_X86_64`] so variable-length instruction offsets are accepted for loops, polls, unwind
+/// rows, and traps; ARM64 records keep strict 4-byte alignment verification.
 pub fn seal<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
+    let is_x64 = e.is_x86_64 || e.relocs.iter().any(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32));
+    seal_with_flags(e, if is_x64 { FLAG_X86_64 } else { 0 })
+}
+
+/// Like [`seal`], explicitly marking a record as variable-length x86-64 ([`FLAG_X86_64`]) even
+/// when it contains zero relocations (e.g. a leaf function with `ud2` traps or loop headers).
+pub fn seal_x86_64<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
+    seal_with_flags(e, FLAG_X86_64)
+}
+
+fn seal_with_flags<'a>(e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormError> {
     let mut e = e;
     let alloc: Alloc<'a> = *e.code.allocator();
     let lens = [
@@ -567,8 +588,8 @@ pub fn seal<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
     } else {
         Some(Cfi::read(&e.machine_cfi, e.code.len() as u32).map_err(|error| FormError::Unwind(UnwindError::Cfi(error)))?)
     };
-    check(&Mem(&e), cfi)?;
-    Ok(Sealed { record: e, unwind_word })
+    check(&Mem(&e, flags), cfi)?;
+    Ok(Sealed { record: e, unwind_word, flags })
 }
 
 /// `s`'s bytes, appended to `out` (the module's documentation says the layout). Equal sealed
@@ -603,8 +624,8 @@ pub fn encode(s: &Sealed<'_>, out: &mut AVec<'_, u8>) {
     for count in counts {
         put32(out, count as u32);
     }
-    // The flags, the alignments' word, the machine CFI length (zero in bzcode08).
-    put32(out, 0);
+    // The flags, the alignments' word, the machine CFI length (zero without CFI).
+    put32(out, s.flags);
     out.extend_from_slice(&[r.code_align, r.relro_align, 0, 0]);
     put32(out, r.machine_cfi.len() as u32);
     out.extend_from_slice(&r.code);
@@ -929,6 +950,7 @@ pub struct RecordView<'b> {
     frame: u32,
     unwind_frame: Option<Frame>,
     cfi: Option<Cfi<'b>>,
+    flags: u32,
     code_align: u8,
     relro_align: u8,
     /// Each section's used bytes (the byte sections without their padding).
@@ -959,7 +981,7 @@ pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     let frame = get32(bytes, 8);
     let unwind_frame = Frame::of_word(get32(bytes, 12)).map_err(FormError::Unwind)?;
     let flags = get32(bytes, FLAGS_AT);
-    if flags != 0 {
+    if flags & !FLAG_X86_64 != 0 {
         return Err(FormError::Flags { flags });
     }
     // The alignments' word: code, relro, two zero bytes (their range is `check`'s rule).
@@ -1046,7 +1068,7 @@ pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     // Each subject row after the one before it and at a trap row's offset, so the view's
     // `trap` finds a row's subject by halving and none is left over. The trap rows' order is
     // `check`'s; a subject row is searched among them only after it held.
-    let view = RecordView { bytes, frame, unwind_frame, cfi, code_align, relro_align, parts };
+    let view = RecordView { bytes, frame, unwind_frame, cfi, flags, code_align, relro_align, parts };
     for row in 0..view.rows_of(SUBJECTS) {
         let at = get32(view.row_of(SUBJECTS, row), 0);
         if row > 0 && get32(view.row_of(SUBJECTS, row - 1), 0) >= at {
@@ -1080,6 +1102,11 @@ impl<'b> RecordView<'b> {
 
     pub fn cfi(&self) -> Option<Cfi<'b>> {
         self.cfi
+    }
+
+    /// Whether this record carries [`FLAG_X86_64`] (variable-length x86-64 instructions).
+    pub fn is_x86_64(&self) -> bool {
+        self.flags & FLAG_X86_64 != 0
     }
 
     pub fn code(&self) -> &'b [u8] {
@@ -1301,10 +1328,16 @@ impl<'b> RecordView<'b> {
         slot_of_bytes(self.row_of(SLOTS, i))
     }
 
+    /// Zero-copy [`Unwind`] view over this record's unwind frame and rows (AArch64 or x86-64).
+    pub fn unwind(&self) -> Result<Unwind<'b>, UnwindError> {
+        from_raw_rows(self.unwind_frame, self.parts[ROWS], self.parts[CODE].len() as u32, self.is_x86_64())
+    }
+
     /// The record back in memory, in `alloc`: what was sealed, so sealing it again encodes to
     /// these bytes.
     pub fn to_emitted<'a>(&self, alloc: Alloc<'a>) -> Emitted<'a> {
         let mut e = Emitted::new_in(alloc);
+        e.is_x86_64 = self.is_x86_64();
         e.code.extend_from_slice(self.code());
         e.relro.extend_from_slice(self.relro());
         e.frame = self.frame;
@@ -1381,6 +1414,7 @@ fn search<T: Ord>(n: usize, get: impl Fn(usize) -> T, key: &T) -> Option<usize> 
 /// A record's rows as the form's rules read them: a sealed record in memory ([`Mem`]) and an
 /// encoded one ([`RecordView`]) are checked by the one [`check`].
 trait Rows {
+    fn is_x86_64(&self) -> bool;
     fn code_len(&self) -> u32;
     fn relro_len(&self) -> u32;
     fn frame_of_unwind(&self) -> Option<Frame>;
@@ -1422,9 +1456,12 @@ trait Rows {
 }
 
 /// A record in memory after the seal's sorting; every length fits a `u32` (checked first).
-struct Mem<'r, 'a>(&'r Emitted<'a>);
+struct Mem<'r, 'a>(&'r Emitted<'a>, u32);
 
 impl Rows for Mem<'_, '_> {
+    fn is_x86_64(&self) -> bool {
+        self.1 & FLAG_X86_64 != 0
+    }
     fn code_len(&self) -> u32 {
         self.0.code.len() as u32
     }
@@ -1539,6 +1576,9 @@ impl Rows for Mem<'_, '_> {
 }
 
 impl Rows for RecordView<'_> {
+    fn is_x86_64(&self) -> bool {
+        RecordView::is_x86_64(self)
+    }
     fn code_len(&self) -> u32 {
         self.parts[CODE].len() as u32
     }
@@ -1655,6 +1695,7 @@ impl Rows for RecordView<'_> {
 /// Every rule of the form (the module's documentation lists them), once, in one place: the seal
 /// runs it on the sorted record, [`read`] on the bytes.
 fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
+    let is_x64 = r.is_x86_64();
     let code = r.code_len();
     let relro = r.relro_len();
     for i in 1..r.targets() {
@@ -1682,6 +1723,18 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
         if x.in_relro != (x.kind == RelocKind::Abs64) {
             return Err(FormError::RelocPart { at: x.at, kind: x.kind });
         }
+        if is_x64
+            && matches!(
+                x.kind,
+                RelocKind::Page21
+                    | RelocKind::PageOff12 { .. }
+                    | RelocKind::Branch26
+                    | RelocKind::GotPage21
+                    | RelocKind::GotPageOff12
+            )
+        {
+            return Err(FormError::RelocPart { at: x.at, kind: x.kind });
+        }
         if let RelocKind::PageOff12 { scale } = x.kind
             && scale > 4
         {
@@ -1706,6 +1759,13 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
         }
         ends[slot] = end;
         let import = is_import(x.kind);
+        // x86-64 `Pc32`/`GotPc32` relocations follow ELF's `S + A - P` convention where the
+        // 4-byte displacement sits at the end of the instruction (`RIP = P + 4`), so a zero
+        // symbol offset is encoded as `addend == -4` (as emitted by `blaze-emit/src/opt/x86_64.rs`).
+        let zero_addend: i64 = match x.kind {
+            RelocKind::Pc32 | RelocKind::GotPc32 => -4,
+            _ => 0,
+        };
         match x.target {
             OWN_CODE | OWN_RELRO => {
                 if import {
@@ -1714,13 +1774,13 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
             }
             index => {
                 let target = target_of(x.at, index)?;
-                if import && x.addend != 0 {
+                if import && x.addend != zero_addend {
                     return Err(FormError::RelocImport { at: x.at });
                 }
                 if target.space == Space::Tls && !import && x.kind != RelocKind::Abs64 {
                     return Err(FormError::RelocTlsAddress { at: x.at });
                 }
-                if target.space.is_outside() && x.addend != 0 {
+                if target.space.is_outside() && x.addend != zero_addend {
                     return Err(FormError::OutsideAddend { at: x.at });
                 }
             }
@@ -1769,10 +1829,16 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
             return Err(FormError::PadOutside { start: pad.start });
         }
     }
-    unwind::check(r.frame_of_unwind(), cfi, r.unwind_rows(), u64::from(code), |i| r.unwind_row(i).pad())
-        .map_err(FormError::Unwind)?;
-    if cfi.is_some() && r.polls() != 0 {
-        return Err(FormError::CfiPolls);
+    if cfi.is_some() {
+        // Machine CFI is the AArch64 position-independent form and is mutually exclusive with
+        // a compact frame; the shared checker validates CFI extents and pad rows.
+        unwind::check(r.frame_of_unwind(), cfi, r.unwind_rows(), u64::from(code), |i| r.unwind_row(i).pad())
+            .map_err(FormError::Unwind)?;
+        if r.polls() != 0 {
+            return Err(FormError::CfiPolls);
+        }
+    } else {
+        check_unwind(r, code, is_x64)?;
     }
     // The loop map.
     for i in 0..r.loops() {
@@ -1780,7 +1846,7 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
         if i > 0 && r.loop_header(i - 1).at >= h.at {
             return Err(FormError::LoopsUnsorted { at: h.at });
         }
-        if h.at >= code || h.at % INST != 0 {
+        if h.at >= code || (!is_x64 && h.at % INST != 0) {
             return Err(FormError::LoopOutside { at: h.at });
         }
         let from = h.first as u64;
@@ -1799,7 +1865,12 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
         if i > 0 && r.poll(i - 1).at >= p.at {
             return Err(FormError::PollsUnsorted { at: p.at });
         }
-        if p.at % INST != 0 || u64::from(p.at) + 2 * u64::from(INST) > u64::from(code) {
+        let poll_outside = if is_x64 {
+            p.at >= code
+        } else {
+            p.at % INST != 0 || u64::from(p.at) + 2 * u64::from(INST) > u64::from(code)
+        };
+        if poll_outside {
             return Err(FormError::PollOutside { at: p.at });
         }
         if p.header as usize >= r.loops() {
@@ -1843,7 +1914,7 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
     if !(LEAST_RELRO_ALIGN..=MOST_PART_ALIGN).contains(&relro_align) {
         return Err(FormError::Align { part: "relro part", align: relro_align });
     }
-    check_traps(r, code)?;
+    check_traps(r, code, is_x64)?;
     check_slots(r)?;
     check_names(r)?;
     declared::check(
@@ -1857,15 +1928,57 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
     )
 }
 
-/// Trap rows: by offset, one a `brk`, each a whole instruction of the code, no site the form's
-/// word for none, no held register past `x30`, no subject discriminant kept past its count.
-fn check_traps(r: &impl Rows, code: u32) -> Result<(), FormError> {
+/// The unwind frame and rows by blaze-code unwind.rs's rules (its `read`, on this form's rows).
+/// On variable-length x86-64 (`is_x64`), 1-byte instruction granularity replaces ARM64's 4-byte
+/// `INST` alignment and the minimum prologue is `push rbp; mov rbp, rsp` (4B) plus saved GPRs.
+fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> {
+    let rows = r.unwind_rows();
+    let Some(frame) = r.frame_of_unwind() else {
+        return match rows {
+            0 => Ok(()),
+            n => Err(FormError::Unwind(UnwindError::PadsWithoutFrame { pads: n as u32 })),
+        };
+    };
+    let prologue = if is_x64 { frame.x64_prologue() } else { frame.prologue() };
+    let mut end = 0u64;
+    for i in 0..rows {
+        let row = r.unwind_row(i);
+        if row.len == 0 || (!is_x64 && (row.start % INST != 0 || row.len % INST != 0)) {
+            return Err(FormError::Unwind(UnwindError::PadShape { start: row.start, len: row.len }));
+        }
+        if row.start < prologue {
+            return Err(FormError::Unwind(UnwindError::PadInPrologue { start: row.start, prologue }));
+        }
+        let past = u64::from(row.start) + u64::from(row.len);
+        if past > u64::from(code) {
+            return Err(FormError::Unwind(UnwindError::PadOutside { start: row.start, len: row.len, code }));
+        }
+        if u64::from(row.start) < end {
+            return Err(FormError::Unwind(UnwindError::PadsOverlap { start: row.start }));
+        }
+        end = past;
+        let landing_ok = match row.action {
+            Action::Continue => row.landing == 0,
+            _ => row.landing >= prologue && (is_x64 || row.landing % INST == 0) && row.landing < code,
+        };
+        if !landing_ok {
+            return Err(FormError::Unwind(UnwindError::PadLanding { start: row.start, landing: row.landing, action: row.action }));
+        }
+    }
+    Ok(())
+}
+
+/// Trap rows: by offset, one a `brk` (ARM64, 4B aligned) or `ud2` (x86-64, 2B unaligned), each
+/// inside the code, no site the form's word for none, no held register past `x30`, no subject
+/// discriminant kept past its count.
+fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> {
+    let min_trap_len = if is_x64 { 2u64 } else { u64::from(INST) };
     for i in 0..r.traps() {
         let t = r.trap(i);
         if i > 0 && r.trap(i - 1).at >= t.at {
             return Err(FormError::TrapsUnsorted { at: t.at });
         }
-        if t.at % INST != 0 || u64::from(t.at) + u64::from(INST) > u64::from(code) {
+        if (!is_x64 && t.at % INST != 0) || u64::from(t.at) + min_trap_len > u64::from(code) {
             return Err(FormError::TrapOutside { at: t.at });
         }
         if let Some((_, NO_SITE)) = t.site {

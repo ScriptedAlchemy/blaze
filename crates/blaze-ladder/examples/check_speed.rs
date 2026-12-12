@@ -17,6 +17,10 @@
 //! and splits the time between the world's answers, hashing them and the rest; each pass prints
 //! the sums. Fills per round (the records front2 makes between rounds) are not counted.
 
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
+
 use core::fmt::Write as _;
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -46,7 +50,7 @@ const MAIN: &str = "fn main(cx: &Cx, io: Io) -> Result<(), Error> {
 }
 ";
 const MOST_LENS: u32 = 64;
-/// The no-world rate of docs/v2/plan/design/typeck.md (bstd, every name unknown): the floor.
+/// The no-world rate of docs/plan/design/typeck.md (bstd, every name unknown): the floor.
 const FLOOR_BODIES_PER_S: f64 = 71_747.0;
 
 // Send/Sync probes by inherent-over-trait resolution (the `impls` crate's method): a type's
@@ -222,29 +226,21 @@ fn heads_of(s: &Store<'_>) -> usize {
     s.adts.len() + s.impls.len() + s.fns.len() + s.maps.traits.len()
 }
 
-fn kinds<'a, 'b>(s: &'a Store<'b>) -> impl core::fmt::Display + use<'a, 'b> {
-    struct Show<'a, 'b>(&'a Store<'b>);
-    impl core::fmt::Display for Show<'_, '_> {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            let s = self.0;
-            write!(
-                f,
-                "adts {}, impls {}, fns {}, traits {}, trait members {}, preds {}, generics {}, aliases {}, ctors {}, fn gaps {}, table nodes {}",
-                s.adts.len(),
-                s.impls.len(),
-                s.fns.len(),
-                s.maps.traits.len(),
-                s.trait_defs.len(),
-                s.preds.len(),
-                s.maps.generics.len(),
-                s.maps.aliases.len(),
-                s.ctors.len(),
-                s.fn_gaps.len(),
-                s.tys.len()
-            )
-        }
-    }
-    Show(s)
+fn kinds(s: &Store<'_>) -> String {
+    format!(
+        "adts {}, impls {}, fns {}, traits {}, trait members {}, preds {}, generics {}, aliases {}, ctors {}, fn gaps {}, table nodes {}",
+        s.adts.len(),
+        s.impls.len(),
+        s.fns.len(),
+        s.maps.traits.len(),
+        s.trait_defs.loaded_keys().count(),
+        s.preds.len(),
+        s.maps.generics.len(),
+        s.maps.aliases.len(),
+        s.ctors.len(),
+        s.fn_gaps.len(),
+        s.tys.len()
+    )
 }
 
 fn ns(t: Instant) -> u64 {
@@ -286,13 +282,7 @@ fn maxrss_mb() -> f64 {
 }
 
 fn load() -> f64 {
-    let mut l = [0f64; 3];
-    // SAFETY: getloadavg writes at most 3 doubles into the array.
-    #[cfg(target_os = "macos")]
-    let n = unsafe { blaze_sys::posix::proc::getloadavg(l.as_mut_ptr(), 3) };
-    #[cfg(not(target_os = "macos"))]
-    let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
-    if n < 1 { -1.0 } else { l[0] }
+    blaze_sys::posix::proc::load_average().map_or(-1.0, |[one, _, _]| one)
 }
 
 /// p-th percentile (nearest rank) of sorted values.
@@ -480,7 +470,7 @@ fn main() {
 
     // Phase 0: names (not the subject).
     let home = std::env::var("HOME").expect("HOME is set");
-    let shelf = format!("{home}/.blaze/v2/toolchain");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let t0 = Instant::now();
     let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];

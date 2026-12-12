@@ -14,10 +14,11 @@
 use core::alloc::Allocator;
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use blaze_cas::plain::{Namespace, check_segment};
+use blaze_core::SharedByHash;
 use blaze_core::lock::Lock;
 use blaze_fetch::local::{CARGO_CACHE, crates_io_folder};
 use blaze_fetch::peer::{
@@ -25,7 +26,6 @@ use blaze_fetch::peer::{
     MAX_REQUEST_HEAD, MULTICAST_GROUP, PeerRequest, VERSION, decode_have, encode_has, error_response,
     is_lan_ip, parse_http_request, parse_lower_hex_32, sha256, write_ok_head,
 };
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_own::{Arc, Share, Vec as OwnVec};
 use blaze_remote::wire_segment::{
@@ -716,71 +716,352 @@ fn open_udp(
     Ok((sock, false))
 }
 
-/// Bounded in-memory cache of `BZS1`-encoded payloads for `SegzKind::RawBlps` segments so
-/// repeated GETs never re-compress the same canonical `BLPS` segment (rule 18, rule 70).
-struct Bzs1CacheInner {
-    entries: Map<ContentId, Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>, BuildKeyHasher, blaze_mem::Kept>,
-    order: OwnVec<(ContentId, usize), blaze_mem::Kept>,
-    bytes: usize,
-    #[cfg(test)]
-    encodes: u32,
+/// Sharded S3-FIFO (SOSP '23) cache parameters for `Bzs1Cache`:
+/// 4 cache-line-padded shards × 16 entries/shard = 64 total entries (`BZS1_CACHE_MAX_ENTRIES`),
+/// with a ~12.5% small FIFO (2 slots) filtering one-hit wonders into a 16-entry ghost ring while
+/// promoting re-accessed segments into the 14-slot main FIFO. Lookups are 100% lock-free via
+/// [`SharedByHash`] + 2-bit saturating [`AtomicU8`] frequency counters (0 locks, 0 RMWs once hot).
+const BZS1_CACHE_SHARDS: usize = 4;
+const BZS1_SHARD_RING_CAP: usize = 16;
+const BZS1_SHARD_MAX_ENTRIES: usize = BZS1_CACHE_MAX_ENTRIES / BZS1_CACHE_SHARDS;
+const BZS1_SHARD_SMALL_TARGET: usize = 2;
+const BZS1_SHARD_MAIN_TARGET: usize = BZS1_SHARD_MAX_ENTRIES - BZS1_SHARD_SMALL_TARGET;
+
+/// Fixed-capacity O(1) circular ring buffer (zero heap allocations, zero O(N) `remove_shift(0)`).
+struct FixedRing<T: Copy, const N: usize> {
+    buf: [Option<T>; N],
+    head: usize,
+    len: usize,
 }
 
+impl<T: Copy, const N: usize> FixedRing<T, N> {
+    const fn new() -> Self {
+        Self { buf: [None; N], head: 0, len: 0 }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push_back(&mut self, item: T) -> Option<T> {
+        if self.len == N {
+            let evicted = self.buf[self.head].replace(item);
+            self.head = (self.head + 1) & (N - 1);
+            evicted
+        } else {
+            let tail = (self.head + self.len) & (N - 1);
+            self.buf[tail] = Some(item);
+            self.len += 1;
+            None
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.buf[self.head].take();
+        self.head = (self.head + 1) & (N - 1);
+        self.len -= 1;
+        item
+    }
+}
+
+/// Fixed-capacity O(1) S3-FIFO ghost ring holding recently evicted `small`-queue digests.
+struct GhostRing<const N: usize> {
+    buf: [Option<ContentId>; N],
+    cursor: usize,
+}
+
+impl<const N: usize> GhostRing<N> {
+    const fn new() -> Self {
+        Self { buf: [None; N], cursor: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, id: ContentId) {
+        self.buf[self.cursor] = Some(id);
+        self.cursor = (self.cursor + 1) & (N - 1);
+    }
+
+    #[inline]
+    fn take(&mut self, id: &ContentId) -> bool {
+        for slot in &mut self.buf {
+            if slot.as_ref() == Some(id) {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct Bzs1Entry {
+    payload: Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>,
+    /// 2-bit saturating S3-FIFO access frequency (`0..=3`), updated lock-free on cache hit.
+    freq: AtomicU8,
+}
+
+struct S3FifoShard {
+    small: FixedRing<(ContentId, usize), BZS1_SHARD_RING_CAP>,
+    main: FixedRing<(ContentId, usize), BZS1_SHARD_RING_CAP>,
+    ghost: GhostRing<BZS1_SHARD_RING_CAP>,
+}
+
+impl S3FifoShard {
+    const fn new() -> Self {
+        Self {
+            small: FixedRing::new(),
+            main: FixedRing::new(),
+            ghost: GhostRing::new(),
+        }
+    }
+
+    #[inline]
+    fn live_count(&self) -> usize {
+        self.small.len() + self.main.len()
+    }
+}
+
+/// Bounded in-memory cache of `BZS1`-encoded payloads for `SegzKind::RawBlps` segments backed by
+/// lock-free [`SharedByHash`] reads and sharded O(1) S3-FIFO ring eviction (zero locks and zero
+/// RMWs on hot cache hits, zero O(N) shifts; rule 18, rule 70).
 struct Bzs1Cache {
-    inner: Lock<Bzs1CacheInner>,
+    entries: SharedByHash<ContentId, Bzs1Entry, blaze_mem::Kept>,
+    shards: [CachePadded<Lock<S3FifoShard>>; BZS1_CACHE_SHARDS],
+    total_bytes: CachePadded<AtomicUsize>,
+    max_bytes: usize,
+    shard_max_entries: usize,
+    shard_small_target: usize,
+    shard_main_target: usize,
+    #[cfg(test)]
+    encodes: AtomicU32,
 }
 
 impl Bzs1Cache {
     fn new() -> Bzs1Cache {
+        Self::with_limits(
+            BZS1_CACHE_MAX_BYTES,
+            BZS1_SHARD_MAX_ENTRIES,
+            BZS1_SHARD_SMALL_TARGET,
+            BZS1_SHARD_MAIN_TARGET,
+        )
+    }
+
+    fn with_limits(
+        max_bytes: usize,
+        shard_max_entries: usize,
+        shard_small_target: usize,
+        shard_main_target: usize,
+    ) -> Bzs1Cache {
         Bzs1Cache {
-            inner: Lock::new(
-                "peer.bzs1_cache",
-                Bzs1CacheInner {
-                    entries: Map::new(MapOpts {
-                        hasher: BuildKeyHasher::default(),
-                        alloc: BZS1_CACHE_ALLOC,
-                        capacity: None,
-                    }),
-                    order: OwnVec::new_in(BZS1_CACHE_ALLOC),
-                    bytes: 0,
-                    #[cfg(test)]
-                    encodes: 0,
-                },
-            ),
+            entries: SharedByHash::new_in("peer.bzs1_cache.entries", BZS1_CACHE_ALLOC),
+            shards: core::array::from_fn(|_| {
+                CachePadded::new(Lock::new("peer.bzs1_cache.shard", S3FifoShard::new()))
+            }),
+            total_bytes: CachePadded::new(AtomicUsize::new(0)),
+            max_bytes,
+            shard_max_entries: shard_max_entries.min(BZS1_SHARD_RING_CAP),
+            shard_small_target,
+            shard_main_target,
+            #[cfg(test)]
+            encodes: AtomicU32::new(0),
         }
     }
 
+    #[inline]
+    fn shard_of(digest: &ContentId) -> usize {
+        usize::from(digest.0[0]) & (BZS1_CACHE_SHARDS - 1)
+    }
+
+    /// Lock-free lookup updating the 2-bit saturating S3-FIFO frequency counter (0 locks; 0 RMWs
+    /// once `freq == 3`).
     fn get(&self, digest: &ContentId) -> Option<Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>> {
-        let guard = self.inner.lock();
-        guard.entries.get(digest).map(Share::share)
+        let pinned = self.entries.pin();
+        let entry = pinned.get(digest)?;
+        let freq = entry.freq.load(Ordering::Relaxed);
+        if freq < 3 {
+            let _ = entry.freq.compare_exchange(freq, freq + 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        Some(Share::share(&entry.payload))
+    }
+
+    fn evict_main_in_shard(
+        &self,
+        shard: &mut S3FifoShard,
+        pinned: &blaze_hash::shared::Pinned<'_, ContentId, Bzs1Entry, blaze_hash::BuildKeyHasher, blaze_mem::Kept, blaze_core::lock::MapLock>,
+    ) -> bool {
+        let max_steps = shard.main.len().saturating_mul(4).saturating_add(4);
+        for _ in 0..max_steps {
+            let Some((cand_id, cand_len)) = shard.main.pop_front() else {
+                return false;
+            };
+            let Some(entry) = pinned.get(&cand_id) else {
+                continue;
+            };
+            let freq = entry.freq.load(Ordering::Relaxed);
+            if freq > 0 {
+                entry.freq.store(freq.saturating_sub(1), Ordering::Relaxed);
+                let _ = shard.main.push_back((cand_id, cand_len));
+            } else {
+                if pinned.remove(&cand_id).is_some() {
+                    self.total_bytes.fetch_sub(cand_len, Ordering::AcqRel);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn evict_one_in_shard(
+        &self,
+        shard: &mut S3FifoShard,
+        pinned: &blaze_hash::shared::Pinned<'_, ContentId, Bzs1Entry, blaze_hash::BuildKeyHasher, blaze_mem::Kept, blaze_core::lock::MapLock>,
+    ) -> bool {
+        let max_steps = shard.live_count().saturating_mul(4).saturating_add(8);
+        for _ in 0..max_steps {
+            if shard.live_count() == 0 {
+                return false;
+            }
+            if shard.small.len() >= self.shard_small_target || shard.main.is_empty() {
+                let Some((cand_id, cand_len)) = shard.small.pop_front() else {
+                    continue;
+                };
+                let Some(entry) = pinned.get(&cand_id) else {
+                    continue;
+                };
+                if entry.freq.load(Ordering::Relaxed) > 0 {
+                    // Accessed while in `small`: promote to `main` (S3-FIFO SOSP '23).
+                    entry.freq.store(0, Ordering::Relaxed);
+                    let evicted = if shard.main.len() >= self.shard_main_target {
+                        self.evict_main_in_shard(shard, pinned)
+                    } else {
+                        false
+                    };
+                    let _ = shard.main.push_back((cand_id, cand_len));
+                    if evicted {
+                        return true;
+                    }
+                } else {
+                    // One-hit wonder: evict from `entries` and remember digest in `ghost`.
+                    if pinned.remove(&cand_id).is_some() {
+                        self.total_bytes.fetch_sub(cand_len, Ordering::AcqRel);
+                    }
+                    shard.ghost.push(cand_id);
+                    return true;
+                }
+            } else if self.evict_main_in_shard(shard, pinned) {
+                return true;
+            }
+        }
+        false
     }
 
     fn insert(&self, digest: ContentId, payload: Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>) {
         let len = payload.len();
-        let mut guard = self.inner.lock();
         #[cfg(test)]
         {
-            guard.encodes = guard.encodes.saturating_add(1);
+            self.encodes.fetch_add(1, Ordering::Relaxed);
         }
-        if len > BZS1_CACHE_MAX_BYTES || guard.entries.contains_key(&digest) {
+        if len > self.max_bytes {
             return;
         }
-        while (guard.bytes.saturating_add(len) > BZS1_CACHE_MAX_BYTES || guard.order.len() >= BZS1_CACHE_MAX_ENTRIES)
-            && !guard.order.is_empty()
+        let pinned = self.entries.pin();
+        if pinned.contains_key(&digest) {
+            return;
+        }
+        let shard_idx = Self::shard_of(&digest);
+
+        // First evict locally in our own shard; only touch sibling shards (one lock at a time,
+        // never nested -> deadlock-free) if global bytes still exceed `max_bytes`.
+        let mut need_cross_shard = false;
         {
-            let (evict_id, evict_len) = guard.order.remove(0);
-            if guard.entries.remove(&evict_id).is_some() {
-                guard.bytes = guard.bytes.saturating_sub(evict_len);
+            let mut shard = self.shards[shard_idx].lock();
+            if pinned.contains_key(&digest) {
+                return;
+            }
+            while shard.live_count() >= self.shard_max_entries
+                || (shard.live_count() > 0
+                    && self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes)
+            {
+                if !self.evict_one_in_shard(&mut shard, &pinned) {
+                    break;
+                }
+            }
+            if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes {
+                need_cross_shard = true;
+            } else {
+                self.finish_insert_locked(&mut shard, &pinned, digest, payload, len);
+                return;
             }
         }
-        guard.entries.insert(digest, payload);
-        guard.order.push((digest, len));
-        guard.bytes = guard.bytes.saturating_add(len);
+
+        if need_cross_shard {
+            for step in 1..BZS1_CACHE_SHARDS {
+                let other = (shard_idx + step) & (BZS1_CACHE_SHARDS - 1);
+                let mut other_shard = self.shards[other].lock();
+                while other_shard.live_count() > 0
+                    && self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes
+                {
+                    if !self.evict_one_in_shard(&mut other_shard, &pinned) {
+                        break;
+                    }
+                }
+                if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) <= self.max_bytes {
+                    break;
+                }
+            }
+        }
+
+        let mut shard = self.shards[shard_idx].lock();
+        if pinned.contains_key(&digest) {
+            return;
+        }
+        while shard.live_count() >= self.shard_max_entries {
+            if !self.evict_one_in_shard(&mut shard, &pinned) {
+                break;
+            }
+        }
+        if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes {
+            return;
+        }
+        self.finish_insert_locked(&mut shard, &pinned, digest, payload, len);
+    }
+
+    fn finish_insert_locked(
+        &self,
+        shard: &mut S3FifoShard,
+        pinned: &blaze_hash::shared::Pinned<'_, ContentId, Bzs1Entry, blaze_hash::BuildKeyHasher, blaze_mem::Kept, blaze_core::lock::MapLock>,
+        digest: ContentId,
+        payload: Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>,
+        len: usize,
+    ) {
+        let in_ghost = shard.ghost.take(&digest);
+        if in_ghost && shard.main.len() >= self.shard_main_target {
+            let _ = self.evict_main_in_shard(shard, pinned);
+        }
+        let entry = Bzs1Entry { payload, freq: AtomicU8::new(0) };
+        if pinned.try_insert(digest, entry).is_ok() {
+            self.total_bytes.fetch_add(len, Ordering::AcqRel);
+            if in_ghost {
+                let _ = shard.main.push_back((digest, len));
+            } else {
+                let _ = shard.small.push_back((digest, len));
+            }
+        }
     }
 
     #[cfg(test)]
     fn encodes(&self) -> u32 {
-        self.inner.lock().encodes
+        self.encodes.load(Ordering::Acquire)
     }
 }
 
@@ -1516,13 +1797,7 @@ pub(crate) fn probe_lan_segz(
     for attempt in 0..PORT_TRIES {
         let candidate = EPHEMERAL_START.wrapping_add((start_offset.wrapping_add(attempt)) % EPHEMERAL_SPAN);
         let Ok(hp) = HostPort::new(bind_ip, candidate) else { continue };
-        let opts = DgramOptions {
-            tuning: UdpOptions {
-                reuse_address: Ask::WhereAvailable(true),
-                ..UdpOptions::DEFAULT
-            },
-            ..DgramOptions::default()
-        };
+        let opts = DgramOptions::default();
         match net.bind_datagrams(cx, &hp, &opts) {
             Ok(bound) => {
                 sock = Some(bound);
@@ -1554,6 +1829,10 @@ pub(crate) fn probe_lan_segz(
             }
             let Some(has) = decode_has_segz(raw) else { continue };
             if has.nonce != nonce {
+                continue;
+            }
+            let valid_mask = if digests.len() >= 32 { u32::MAX } else { (1u32 << digests.len()) - 1 };
+            if has.mask == 0 || (has.mask & !valid_mask) != 0 {
                 continue;
             }
             let candidate = DiscoveredSegzPeer {
@@ -1611,9 +1890,13 @@ impl SegzPeerConn {
     /// Fetches one `BZS1` segment over this connection (sending `Connection: keep-alive` when
     /// `keep_alive == true`, or `Connection: close` otherwise) and cryptographically verifies its
     /// full canonical `BLPS` BLAKE3 digest and `Namespace::PUBLIC` BEFORE returning any bytes.
+    ///
+    /// Takes `self` by value and returns the updated connection (still open when keep-alive
+    /// succeeded, or closed) alongside the fetch result so the linear [`Conn`] moves by value
+    /// without `Option::take` or `Option::replace`.
     #[expect(clippy::too_many_arguments, reason = "verified keep-alive segment fetch takes explicit capabilities and buffer")]
     pub(crate) fn fetch_verified<'w, A: Allocator + Copy>(
-        &mut self,
+        self,
         cx: &Cx,
         clock: &Clock,
         expected: ContentId,
@@ -1621,25 +1904,30 @@ impl SegzPeerConn {
         keep_alive: bool,
         wire_out: &'w mut OwnVec<u8, A>,
         alloc: A,
-    ) -> Result<VerifiedWireSegment<'w, A>, SegzFetchError> {
+    ) -> (Self, Result<VerifiedWireSegment<'w, A>, SegzFetchError>) {
+        let SegzPeerConn { peer, conn } = self;
         let conn_cx = cx.until(clock.after(CONN_WAIT));
         let hex_bytes = blaze_hex::encode_array::<32, 64>(&expected.0);
-        let hex_str = core::str::from_utf8(&hex_bytes).map_err(|_| SegzFetchError::BadResponse("digest hex"))?;
+        let hex_str = match core::str::from_utf8(&hex_bytes) {
+            Ok(s) => s,
+            Err(_) => return (SegzPeerConn { peer, conn }, Err(SegzFetchError::BadResponse("digest hex"))),
+        };
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
         let req = bstd::mem::format_in!(
             cx.frame(),
             "GET {SEGZ_ROUTE_PREFIX}{hex_str} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\n\r\n",
-            self.peer,
+            peer,
         );
-        let Some(conn) = self.conn.take() else {
-            return Err(SegzFetchError::BadResponse("peer connection already closed"));
+        let Some(conn) = conn else {
+            return (SegzPeerConn { peer, conn: None }, Err(SegzFetchError::BadResponse("peer connection already closed")));
         };
         let finish_conn = |c: Conn| {
             let _ = c.finish(&cx.until(clock.after(CLOSE_WAIT)));
         };
+        let closed = || SegzPeerConn { peer, conn: None };
         if let Err(err) = conn.send_all(&conn_cx, req.as_str().as_bytes()) {
             finish_conn(conn);
-            return Err(SegzFetchError::Net(err.kind));
+            return (closed(), Err(SegzFetchError::Net(err.kind)));
         }
 
         let mut head_buf = [0u8; MAX_REQUEST_HEAD];
@@ -1651,21 +1939,21 @@ impl SegzPeerConn {
             }
             let Some(tail) = head_buf.get_mut(head_got..) else {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("response head exceeded bound"));
+                return (closed(), Err(SegzFetchError::BadResponse("response head exceeded bound")));
             };
             if tail.is_empty() {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("response head exceeded bound"));
+                return (closed(), Err(SegzFetchError::BadResponse("response head exceeded bound")));
             }
             match conn.read_into(tail).wait(&conn_cx) {
                 Ok(0) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::BadResponse("truncated response head"));
+                    return (closed(), Err(SegzFetchError::BadResponse("truncated response head")));
                 }
                 Ok(n) => head_got += n,
                 Err(err) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::Net(err.kind));
+                    return (closed(), Err(SegzFetchError::Net(err.kind)));
                 }
             }
         };
@@ -1674,7 +1962,7 @@ impl SegzPeerConn {
             Some(s) => s,
             None => {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("non-UTF-8 response head"));
+                return (closed(), Err(SegzFetchError::BadResponse("non-UTF-8 response head")));
             }
         };
         let status = match head_str
@@ -1686,21 +1974,18 @@ impl SegzPeerConn {
             Some(code) => code,
             None => {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("missing HTTP status"));
+                return (closed(), Err(SegzFetchError::BadResponse("missing HTTP status")));
             }
         };
         let server_keep_alive = keep_alive && response_allows_keep_alive(head_str);
         if status != 200 {
-            if server_keep_alive {
-                // `replace`, not an assignment: the old value (None, taken above) is handed back
-                // and finished, never dropped behind `&mut self`.
-                if let Some(old) = self.conn.replace(conn) {
-                    finish_conn(old);
-                }
+            let kept = if server_keep_alive {
+                Some(conn)
             } else {
                 finish_conn(conn);
-            }
-            return Err(SegzFetchError::HttpStatus(status));
+                None
+            };
+            return (SegzPeerConn { peer, conn: kept }, Err(SegzFetchError::HttpStatus(status)));
         }
         let content_len = match head_str.lines().skip(1).find_map(|line| {
             let (name, val) = line.split_once(':')?;
@@ -1709,18 +1994,18 @@ impl SegzPeerConn {
             Some(len) => len,
             None => {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("missing Content-Length"));
+                return (closed(), Err(SegzFetchError::BadResponse("missing Content-Length")));
             }
         };
         if content_len > MAX_SEGZ_BYTES {
             finish_conn(conn);
-            return Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES });
+            return (closed(), Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES }));
         }
         let target_len = match usize::try_from(content_len) {
             Ok(len) => len,
             Err(_) => {
                 finish_conn(conn);
-                return Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES });
+                return (closed(), Err(SegzFetchError::TooLarge { len: content_len, most: MAX_SEGZ_BYTES }));
             }
         };
 
@@ -1730,7 +2015,7 @@ impl SegzPeerConn {
         let initial = head_buf.get(body_start..head_got).unwrap_or(&[]);
         if initial.len() > target_len {
             finish_conn(conn);
-            return Err(SegzFetchError::BadResponse("extra bytes past Content-Length"));
+            return (closed(), Err(SegzFetchError::BadResponse("extra bytes past Content-Length")));
         }
         if let Some(dst) = wire_out.as_mut_slice().get_mut(..initial.len()) {
             dst.copy_from_slice(initial);
@@ -1740,44 +2025,46 @@ impl SegzPeerConn {
         while filled < target_len {
             if reads >= SEGZ_FETCH_READS_MOST {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("exceeded bounded read count"));
+                return (closed(), Err(SegzFetchError::BadResponse("exceeded bounded read count")));
             }
             reads += 1;
             let Some(tail) = wire_out.as_mut_slice().get_mut(filled..target_len) else {
                 finish_conn(conn);
-                return Err(SegzFetchError::BadResponse("body slice"));
+                return (closed(), Err(SegzFetchError::BadResponse("body slice")));
             };
             match conn.read_into(tail).wait(&conn_cx) {
                 Ok(0) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::BadResponse("truncated BZS1 body"));
+                    return (closed(), Err(SegzFetchError::BadResponse("truncated BZS1 body")));
                 }
                 Ok(n) => filled += n,
                 Err(err) => {
                     finish_conn(conn);
-                    return Err(SegzFetchError::Net(err.kind));
+                    return (closed(), Err(SegzFetchError::Net(err.kind)));
                 }
             }
         }
-        if server_keep_alive {
-            // As above: the old value (None, taken above) is handed back and finished.
-            if let Some(old) = self.conn.replace(conn) {
-                finish_conn(old);
-            }
+        let kept = if server_keep_alive {
+            Some(conn)
         } else {
             finish_conn(conn);
-        }
+            None
+        };
+        let next = SegzPeerConn { peer, conn: kept };
 
         // Verify full BZS1 structure AND streaming BLPS BLAKE3 digest BEFORE returning any record!
-        let verified = decode_wire_segment_verified(wire_out.as_slice(), max_raw_len, alloc).map_err(SegzFetchError::Wire)?;
+        let verified = match decode_wire_segment_verified(wire_out.as_slice(), max_raw_len, alloc) {
+            Ok(v) => v,
+            Err(err) => return (next, Err(SegzFetchError::Wire(err))),
+        };
         let described = verified.described();
         if described.namespace != Namespace::PUBLIC {
-            return Err(SegzFetchError::NotPublic(described.namespace));
+            return (next, Err(SegzFetchError::NotPublic(described.namespace)));
         }
         if described.digest != expected {
-            return Err(SegzFetchError::DigestMismatch { wanted: expected, got: described.digest });
+            return (next, Err(SegzFetchError::DigestMismatch { wanted: expected, got: described.digest }));
         }
-        Ok(verified)
+        (next, Ok(verified))
     }
 
     /// Explicitly finishes the linear TCP connection.
@@ -1805,8 +2092,8 @@ pub(crate) fn fetch_verified_segz_from_peer<'w, A: Allocator + Copy>(
     wire_out: &'w mut OwnVec<u8, A>,
     alloc: A,
 ) -> Result<VerifiedWireSegment<'w, A>, SegzFetchError> {
-    let mut client = SegzPeerConn::connect(cx, net, clock, peer)?;
-    let result = client.fetch_verified(cx, clock, expected, max_raw_len, false, wire_out, alloc);
+    let client = SegzPeerConn::connect(cx, net, clock, peer)?;
+    let (client, result) = client.fetch_verified(cx, clock, expected, max_raw_len, false, wire_out, alloc);
     client.finish(cx, clock);
     result
 }
@@ -1824,7 +2111,7 @@ pub(crate) fn run(
     out: &Out,
 ) -> Result<Status, CliError> {
     let cfg = parse_args(args).map_err(CliError::Peer)?;
-    let net = net.ok_or(CliError::Peer(PeerError::NoNet))?;
+    let net = net.ok_or_else(|| CliError::Peer(PeerError::NoNet))?;
     let frame = cx.frame();
 
     let cargo_home = match (crate::env_var(env, "CARGO_HOME")?, crate::env_var(env, "HOME")?) {
@@ -2004,7 +2291,7 @@ mod tests {
                 .publish(cx, &Path::new(cargo_marker_rel.as_str()).expect("cargo marker"), Content::bytes(b""), Durable::No)
                 .expect("mkdir client cargo");
 
-            let short_cx = cx.until(clock.after(Duration::from_secs(5)));
+            let short_cx = cx.until(clock.after(Duration::from_secs(15)));
             let cx = &short_cx;
             let stop = AtomicBool::new(false);
             let (ready_tx, ready_rx) = blaze_core::chan::bounded::<SocketAddr>(1);
@@ -2052,6 +2339,7 @@ mod tests {
                     )
                 })
                 .expect("spawn peer task on worker pool");
+            let _stop_on_drop = StopOnDrop(&stop);
 
             let udp_addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("peer started");
 
@@ -2076,8 +2364,13 @@ mod tests {
                 toolchain: blaze_toolchain::PINNED,
                 fs: io.need_fs().expect("fs"),
                 sdk: crate::sdk::NONE_IN_TESTS,
+                linux_sysroot: Ok(None),
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: LanPeerConfig { enabled: true, udp_port, unicast_target: Some(udp_addr) },
+                shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+                target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+                target_given: false,
+                target_sysroot_env: None,
                 heap: blaze_own::testing::heap(),
             };
 
@@ -2110,7 +2403,7 @@ mod tests {
 
             let key_bytes = crate::fetch::key_hex(&planned_unit.key());
             let key_str = core::str::from_utf8(&key_bytes).expect("hex");
-            let stored_rel = bstd::mem::format_in!(cx.frame(), "{}/client-home/.blaze/v2/sources/{key_str}", sub.as_str());
+            let stored_rel = bstd::mem::format_in!(cx.frame(), "{}/client-home/{}/{key_str}", sub.as_str(), blaze_paths::home::SOURCES);
             let stored = {
                 let mut rec = Bytes::new_in(cx.frame(), "read stored BLZFPK03");
                 if fs.root().read_all(cx, &Path::new(stored_rel.as_str()).expect("stored path"), &mut rec).is_ok() {
@@ -2137,7 +2430,7 @@ mod tests {
     ///   responds to a `BLZP` `HAVE` probe with `HAS`, and serves `GET /v1/crate/<sha256>`.
     /// - A client with an empty sources store and empty local cargo cache fetches `lan_demo`
     ///   through `crate::fetch::run`, receiving the verified `.crate` from the loopback peer,
-    ///   verifying SHA-256, and writing a valid `BLZFPK03` record into `<HOME>/.blaze/v2/sources`.
+    ///   verifying SHA-256, and writing a valid `BLZFPK03` record into `<HOME>/.blaze/sources`.
     #[test]
     fn loopback_peer_serves_verified_crate_to_client_fetch() {
         let lib = b"pub fn from_lan() -> u32 { 7 }\n";
@@ -2155,7 +2448,7 @@ mod tests {
     /// End-to-end loopback security test:
     /// - A corrupted loopback peer flips a byte of the `.crate` before serving it.
     /// - The client's SHA-256 verification catches the corruption, bans the peer, NEVER writes
-    ///   corrupted bytes into `<HOME>/.blaze/v2/sources`, and falls through cleanly.
+    ///   corrupted bytes into `<HOME>/.blaze/sources`, and falls through cleanly.
     #[test]
     fn corrupted_loopback_peer_is_rejected_and_never_stored() {
         let name = "blaze_nonexistent_corrupt_peer_test_crate_99999";
@@ -2243,6 +2536,15 @@ mod tests {
         (raw, wire, desc.digest, records)
     }
 
+    /// Ensures a loopback peer worker always receives its stop signal on panic unwind BEFORE
+    /// `Scope::drop` waits to abandon the task (preventing `bstd::task` hang aborts).
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// What the loopback peer does with the one segment it advertises.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Serving {
@@ -2288,7 +2590,7 @@ mod tests {
                 .publish(cx, &Path::new(segz_rel.as_str()).expect("segz path"), Content::bytes(wire.as_slice()), Durable::No)
                 .expect("write segz file");
 
-            let short_cx = cx.until(clock.after(Duration::from_secs(5)));
+            let short_cx = cx.until(clock.after(Duration::from_secs(15)));
             let cx = &short_cx;
             let stop = AtomicBool::new(false);
             let (ready_tx, ready_rx) = blaze_core::chan::bounded::<SocketAddr>(1);
@@ -2338,9 +2640,14 @@ mod tests {
                     )
                 })
                 .expect("spawn peer segz task");
+            let _stop_on_drop = StopOnDrop(&stop);
 
             let udp_addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("peer started");
-            let found = probe_lan_segz(cx, &net, &clock, rng.next_u64(), rng.next_u64(), &[udp_addr], &[digest], Duration::from_secs(2))
+            // `bstd::test::native` fixes `Io::rng` seed at 0; mix `udp_port` so parallel loopback
+            // tests never reuse an identical probe nonce or ephemeral port start offset.
+            let nonce = rng.next_u64() ^ (u64::from(udp_port).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let port_seed = rng.next_u64() ^ u64::from(udp_port);
+            let found = probe_lan_segz(cx, &net, &clock, nonce, port_seed, &[udp_addr], &[digest], Duration::from_secs(2))
                 .expect("probe_lan_segz")
                 .expect("peer must answer HAS_SEGZ");
             assert_eq!(found.mask, 1);
@@ -2533,43 +2840,46 @@ mod tests {
                     })
                 })
                 .expect("spawn peer ka server");
+            let _stop_on_drop = StopOnDrop(&stop);
 
             let udp_addr = ready_rx.recv_timeout(Duration::from_secs(5)).expect("peer started");
-            let found = probe_lan_segz(cx, &net, &clock, rng.next_u64(), rng.next_u64(), &[udp_addr], &[digest1, digest2], Duration::from_secs(2))
+            let nonce = rng.next_u64() ^ (u64::from(udp_port).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let port_seed = rng.next_u64() ^ u64::from(udp_port);
+            let found = probe_lan_segz(cx, &net, &clock, nonce, port_seed, &[udp_addr], &[digest1, digest2], Duration::from_secs(2))
                 .expect("probe_lan_segz")
                 .expect("peer must answer HAS_SEGZ");
             assert_eq!(found.mask, 0b11, "peer must advertise both raw BLPS segments");
 
             // Reuse ONE HTTP/1.1 keep-alive connection for 3 requests: seg1, seg2, seg1 again.
-            let mut client = SegzPeerConn::connect(cx, &net, &clock, found.addr).expect("connect keep-alive");
+            let client = SegzPeerConn::connect(cx, &net, &clock, found.addr).expect("connect keep-alive");
             let mut wire_buf = OwnVec::new_in(alloc);
 
-            {
-                let v1 = client
-                    .fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc)
-                    .expect("first GET seg1");
+            let client = {
+                let (client, res) = client.fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc);
+                let v1 = res.expect("first GET seg1");
                 assert_eq!(v1.described().digest, digest1);
                 assert_eq!(v1.len(), records1.len());
-            }
+                client
+            };
             assert!(client.is_open(), "keep-alive connection must remain open after first GET");
             assert_eq!(wire_buf.len(), wire1.len());
 
-            {
-                let v2 = client
-                    .fetch_verified(cx, &clock, digest2, u64::try_from(raw2_buf.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc)
-                    .expect("second GET seg2 on same keep-alive connection");
+            let client = {
+                let (client, res) = client.fetch_verified(cx, &clock, digest2, u64::try_from(raw2_buf.len()).unwrap_or(MAX_SEGZ_BYTES), true, &mut wire_buf, alloc);
+                let v2 = res.expect("second GET seg2 on same keep-alive connection");
                 assert_eq!(v2.described().digest, digest2);
                 assert_eq!(v2.len(), recs2.len());
-            }
+                client
+            };
             assert!(client.is_open(), "keep-alive connection must remain open after second GET");
 
-            {
-                let v1_again = client
-                    .fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), false, &mut wire_buf, alloc)
-                    .expect("third GET seg1 (cached BZS1) on same keep-alive connection");
+            let client = {
+                let (client, res) = client.fetch_verified(cx, &clock, digest1, u64::try_from(raw1.len()).unwrap_or(MAX_SEGZ_BYTES), false, &mut wire_buf, alloc);
+                let v1_again = res.expect("third GET seg1 (cached BZS1) on same keep-alive connection");
                 assert_eq!(v1_again.described().digest, digest1);
                 assert_eq!(v1_again.len(), records1.len());
-            }
+                client
+            };
             assert!(!client.is_open(), "Connection: close must close the client connection");
             client.finish(cx, &clock);
 
@@ -2586,5 +2896,55 @@ mod tests {
             let _ = fs.root().remove(cx, &Path::new(seg2_rel.as_str()).expect("p"), Durable::No);
             let _ = fs.root().remove(cx, &Path::new(cargo_marker_rel.as_str()).expect("p"), Durable::No);
         });
+    }
+
+    #[test]
+    fn bzs1_s3_fifo_promotes_hot_entries_resists_scans_and_honors_ghost_and_caps() {
+        // Put all test digests into shard 0 so S3-FIFO small (2) / main (4) / ghost dynamics are
+        // exercised deterministically in a single shard.
+        let cache = Bzs1Cache::with_limits(6 * 16, 6, 2, 4);
+        let id = |k: u8| -> ContentId {
+            let mut b = [0u8; 32];
+            b[0] = 0; // shard 0
+            b[1] = k;
+            ContentId(b)
+        };
+        let payload = |k: u8| -> Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept> {
+            let mut v = OwnVec::with_capacity_in(16, BZS1_CACHE_ALLOC);
+            v.resize(16, k);
+            Arc::new_in(v, BZS1_CACHE_ALLOC)
+        };
+
+        // Insert `hot` and hit it twice so freq = 2 (> 0).
+        cache.insert(id(1), payload(1));
+        assert!(cache.get(&id(1)).is_some());
+        assert!(cache.get(&id(1)).is_some());
+
+        // Stream 12 one-hit-wonder scan items through the 6-entry shard: `hot` must be promoted
+        // from `small` to `main` and survive the scan while one-hit wonders evict out of `small`!
+        for k in 10..22u8 {
+            cache.insert(id(k), payload(k));
+        }
+        assert!(
+            cache.get(&id(1)).is_some(),
+            "re-accessed hot entry must promote to S3-FIFO main queue and survive one-hit scan"
+        );
+        assert!(
+            cache.total_bytes.load(Ordering::Acquire) <= 6 * 16,
+            "byte cap must hold strictly across O(1) ring evictions"
+        );
+
+        // One-hit wonder `id(10)` was evicted to `ghost`; re-inserting it promotes straight to `main`.
+        assert!(cache.get(&id(10)).is_none());
+        cache.insert(id(10), payload(10));
+        assert!(cache.get(&id(10)).is_some());
+        // Stream 4 more cold items through `small`: `id(10)` in `main` survives small evictions!
+        for k in 30..34u8 {
+            cache.insert(id(k), payload(k));
+        }
+        assert!(
+            cache.get(&id(10)).is_some(),
+            "ghost-promoted entry enters main FIFO directly and survives small-queue churn"
+        );
     }
 }

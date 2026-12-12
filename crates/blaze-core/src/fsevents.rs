@@ -16,7 +16,7 @@
 //! was saved with (`FSEventsCopyUUIDForDevice`) and the system's IDs have not passed below it
 //! (wrapped).
 //!
-//! Memory (docs/v2/plan/design/memory.md): a [`Watch`] is made once and runs one stream after
+//! Memory (docs/plan/design/memory.md): a [`Watch`] is made once and runs one stream after
 //! another. Its directory of cookies, its dispatch queue, the CFString of its cookies and every
 //! buffer the callback uses are kept across streams, so a warm watch's start, batches and stop
 //! allocate only what a completion carries (its `Vec` and each name told once). Completions go
@@ -40,6 +40,7 @@ use std::{
     time::Duration,
 };
 
+use blaze_own::FixedVec;
 use blaze_sys::posix::{proc, thread::{self, RtldFlags}, types::dev_t};
 use crate::lock::{Lock, LockGuard};
 
@@ -148,7 +149,7 @@ const ROOM: Duration = Duration::from_millis(1);
 
 /// CoreFoundation's and FSEvents' calls this driver makes, found when the first watch is made
 /// ([`Frameworks::get`]), never linked: a program that never watches loads neither framework at
-/// start (docs/v2/plan/design/std.md, "What a program pays for at start"). dyld would otherwise
+/// start (docs/plan/design/std.md, "What a program pays for at start"). dyld would otherwise
 /// load and initialise both, with everything they depend on, on every run of every program
 /// with blaze-core in it. A `Watch` holds the `&'static Frameworks` it was made with, so every
 /// call below is made only once they are loaded.
@@ -181,6 +182,10 @@ struct Frameworks {
         flags: u32,
     ) -> FSEventStreamRef,
     stream_set_dispatch_queue: unsafe extern "C" fn(stream: FSEventStreamRef, queue: DispatchQueue),
+    /// `FSEventStreamSetExclusionPaths` (macOS 10.9+): excludes noisy subtrees (`target/`, `.git/`,
+    /// non-cookie `.blaze/` subdirs, top-level `.gitignore` dirs; capped at Apple's 8-path limit).
+    stream_set_exclusion_paths:
+        Option<unsafe extern "C" fn(stream: FSEventStreamRef, paths_to_exclude: CFRef) -> u8>,
     stream_start: unsafe extern "C" fn(stream: FSEventStreamRef) -> u8,
     stream_stop: unsafe extern "C" fn(stream: FSEventStreamRef),
     stream_invalidate: unsafe extern "C" fn(stream: FSEventStreamRef),
@@ -250,6 +255,12 @@ impl Frameworks {
                 release: symbol(cf, CORE_FOUNDATION, c"CFRelease")?,
                 stream_create: symbol(cs, CORE_SERVICES, c"FSEventStreamCreate")?,
                 stream_set_dispatch_queue: symbol(cs, CORE_SERVICES, c"FSEventStreamSetDispatchQueue")?,
+                stream_set_exclusion_paths: symbol(
+                    cs,
+                    CORE_SERVICES,
+                    c"FSEventStreamSetExclusionPaths",
+                )
+                .ok(),
                 stream_start: symbol(cs, CORE_SERVICES, c"FSEventStreamStart")?,
                 stream_stop: symbol(cs, CORE_SERVICES, c"FSEventStreamStop")?,
                 stream_invalidate: symbol(cs, CORE_SERVICES, c"FSEventStreamInvalidate")?,
@@ -438,7 +449,7 @@ fn trace<S: Tell>(shared: &Shared<S>, journal: &Journal, flag: u32, path: *const
 type Span = (u32, u32);
 
 /// The callback's buffers, grown once to their most and reused, so a batch allocates only what
-/// its completion carries (docs/v2/plan/design/memory.md: scratch reused per worker).
+/// its completion carries (docs/plan/design/memory.md: scratch reused per worker).
 struct Heard {
     /// The cookies a batch named.
     cookies: Vec<u64>,
@@ -487,10 +498,10 @@ fn with_cookie<R>(dir: &mut PathBuf, tag: Tag, f: impl FnOnce(&Path) -> R) -> R 
 static WATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Where under a driver's root every watch's cookies are: [`cookies`].
-const COOKIE_AREA: &str = ".blaze/v2/fsevents";
+const COOKIE_AREA: &str = blaze_paths::checkout::FSEVENTS;
 
 /// The cookie area under `root` and a directory of cookies for one watch in it, made empty,
-/// both with their symlinks resolved: `<root>/.blaze/v2/fsevents/<pid>-<n>`.
+/// both with their symlinks resolved: `<root>/.blaze/fsevents/<pid>-<n>`.
 ///
 /// Under the root, never the temporary directory: a journal's stream names its cookies beside
 /// its watched folder, and fseventsd answers a stream started `sinceWhen` a place from the
@@ -1075,6 +1086,13 @@ impl<S: Tell> Watch<S> {
         }
         // SAFETY: a stream not yet started and the watch's queue, which outlives it.
         unsafe { (fw.stream_set_dispatch_queue)(stream, self.queue) };
+        if let Some(set_exclusions) = fw.stream_set_exclusion_paths {
+            let excluded = collect_exclusion_paths(
+                &self.shared.get().real_dir,
+                &self.shared.get().cookies,
+            );
+            self.apply_exclusion_paths(set_exclusions, stream, &excluded);
+        }
         before();
         // SAFETY: the stream is scheduled on the queue.
         if unsafe { (fw.stream_start)(stream) } == 0 {
@@ -1087,6 +1105,61 @@ impl<S: Tell> Watch<S> {
         }
         self.stream = stream;
         Ok(())
+    }
+
+    /// Calls `FSEventStreamSetExclusionPaths` on `stream` before `FSEventStreamStart`, releasing all
+    /// temporary CoreFoundation handles immediately afterward.
+    fn apply_exclusion_paths(
+        &mut self,
+        set_exclusions: unsafe extern "C" fn(stream: FSEventStreamRef, paths_to_exclude: CFRef) -> u8,
+        stream: FSEventStreamRef,
+        excluded: &[PathBuf],
+    ) {
+        if excluded.is_empty() {
+            return;
+        }
+        let mut cf_strings: [CFRef; MAX_FSEVENTS_EXCLUSIONS] = [core::ptr::null(); MAX_FSEVENTS_EXCLUSIONS];
+        let mut count = 0usize;
+        for path in excluded.iter().take(MAX_FSEVENTS_EXCLUSIONS) {
+            if !path.exists() {
+                continue;
+            }
+            if c_string(path, &mut self.c_path).is_err() {
+                continue;
+            }
+            // SAFETY: `self.c_path` is NUL-terminated; the returned CFString is released below.
+            let s = unsafe {
+                (self.fw.string_create_with_file_system_representation)(
+                    core::ptr::null(),
+                    self.c_path.as_ptr().cast(),
+                )
+            };
+            if !s.is_null() {
+                cf_strings[count] = s;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            // SAFETY: `count` valid CFStrings retained by `CFArrayCreate` using `kCFTypeArrayCallBacks`.
+            let array = unsafe {
+                (self.fw.array_create)(
+                    core::ptr::null(),
+                    cf_strings.as_ptr(),
+                    count as CFIndex,
+                    self.fw.type_array_callbacks,
+                )
+            };
+            if !array.is_null() {
+                // SAFETY: `stream` is not yet started and `array` is a valid CFArray of CFStrings.
+                let _ok = unsafe { (set_exclusions)(stream, array) };
+                // SAFETY: `array` was created above; FSEvents retained its own copy of the paths.
+                unsafe { (self.fw.release)(array) };
+            }
+            for &s in &cf_strings[..count] {
+                // SAFETY: each non-null CFString was created above and is released once.
+                unsafe { (self.fw.release)(s) };
+            }
+        }
     }
 
     /// Stops and releases the stream; nothing is told once this returns, and each flush not
@@ -1172,6 +1245,74 @@ impl<S> Drop for Watch<S> {
         unsafe { (self.fw.release)(self.cookie_string) };
         _ = std::fs::remove_dir_all(&self.shared.get().cookies);
     }
+}
+
+/// Hard maximum number of paths accepted by macOS `FSEventStreamSetExclusionPaths` (FSEvents.h).
+const MAX_FSEVENTS_EXCLUSIONS: usize = 8;
+
+/// Collects up to [`MAX_FSEVENTS_EXCLUSIONS`] absolute paths under `real_dir` to hand to
+/// `FSEventStreamSetExclusionPaths`: `target`, `.git`, non-cookie `.blaze` paths, and top-level
+/// literal directory entries parsed from `<real_dir>/.gitignore`.
+///
+/// Invariant: never excludes `cookies` or any ancestor of `cookies` so sync-cookie flushes always
+/// arrive.
+fn push_exclusion_if_safe(
+    out: &mut FixedVec<PathBuf, MAX_FSEVENTS_EXCLUSIONS>,
+    cookies: &Path,
+    candidate: PathBuf,
+) {
+    if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
+        return;
+    }
+    if cookies.starts_with(&candidate) {
+        return;
+    }
+    if !out.iter().any(|existing: &PathBuf| existing == &candidate) {
+        out.push(candidate).expect("comparing the exclusion count reserved one slot");
+    }
+}
+
+fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> FixedVec<PathBuf, MAX_FSEVENTS_EXCLUSIONS> {
+    let mut out = FixedVec::new();
+    push_exclusion_if_safe(&mut out, cookies, real_dir.join("target"));
+    push_exclusion_if_safe(&mut out, cookies, real_dir.join(".git"));
+    let blaze_dir = real_dir.join(blaze_paths::checkout::STATE);
+    if !cookies.starts_with(&blaze_dir) {
+        push_exclusion_if_safe(&mut out, cookies, blaze_dir);
+    } else {
+        // Sync cookies live under `.blaze/fsevents/<owner>`; exclude noisy sibling dirs instead.
+        push_exclusion_if_safe(&mut out, cookies, real_dir.join(blaze_paths::home::STORE));
+        push_exclusion_if_safe(&mut out, cookies, blaze_dir.join("codedb"));
+    }
+
+    if out.len() < MAX_FSEVENTS_EXCLUSIONS
+        && let Ok(raw) = std::fs::read_to_string(real_dir.join(".gitignore"))
+    {
+        for line in raw.lines() {
+            if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('!')
+                || trimmed.contains('*')
+                || trimmed.contains('?')
+                || trimmed.contains('[')
+            {
+                continue;
+            }
+            let stripped = trimmed.trim_start_matches('/').trim_end_matches('/');
+            if stripped.is_empty() || stripped == "." || stripped == ".." || stripped.contains('/') {
+                continue;
+            }
+            let candidate = real_dir.join(stripped);
+            if candidate.is_dir() {
+                push_exclusion_if_safe(&mut out, cookies, candidate);
+            }
+        }
+    }
+    out
 }
 
 /// What [`end_on_queue`] is handed: the stream to end, and the frameworks to end it with.
@@ -2145,5 +2286,92 @@ mod tests {
             assert_eq!(of, volume);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exclusion_paths_skip_cookies_respect_limit_and_include_gitignore_dirs() {
+        let root = root("exclusions");
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join(".venv")).unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::create_dir_all(root.join("extra1")).unwrap();
+        std::fs::create_dir_all(root.join("extra2")).unwrap();
+        std::fs::create_dir_all(root.join("extra3")).unwrap();
+        let cookies_in_blaze = root.join(COOKIE_AREA).join("owner");
+        std::fs::create_dir_all(&cookies_in_blaze).unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "# comment\n!keep/\n*.log\nnode_modules/\n.venv/\ndist/\nextra1/\nextra2/\nextra3/\n",
+        )
+        .unwrap();
+
+        let excl = collect_exclusion_paths(&root, &cookies_in_blaze);
+        assert!(excl.len() <= MAX_FSEVENTS_EXCLUSIONS, "must respect macOS 8-path cap: {excl:?}");
+        assert!(excl.contains(&root.join("target")), "must exclude target/");
+        assert!(excl.contains(&root.join(".git")), "must exclude .git/");
+        assert!(excl.contains(&root.join(blaze_paths::home::STORE)), "must exclude the store");
+        assert!(excl.contains(&root.join("node_modules")), "must exclude .gitignore dir node_modules/");
+        for p in &excl {
+            assert!(
+                !cookies_in_blaze.starts_with(p),
+                "exclusion {} must never suppress sync cookies at {}",
+                p.display(),
+                cookies_in_blaze.display()
+            );
+        }
+
+        let cookies_outside = PathBuf::from("/tmp/other-cookies");
+        let excl_outside = collect_exclusion_paths(&root, &cookies_outside);
+        assert!(excl_outside.contains(&root.join(".blaze")), "when cookies are outside .blaze, exclude .blaze whole");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    blaze_sim::kind_test! {
+        process fn fsevents_exclusion_paths_suppress_target_and_git_events_while_keeping_src_and_cookies() {
+            let root = root("excl-live");
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(root.join("target/debug")).unwrap();
+            std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+
+            let (mut watch, heard) = watch(&root);
+            watch.start(&root, DirName::Root, Tag(1)).unwrap();
+            watch.flush(Tag(2)).unwrap();
+            loop {
+                let c = heard.recv_timeout(Duration::from_secs(5)).expect("initial flush timed out");
+                if c.tag == Tag(2) && matches!(c.done, Done::Flushed) {
+                    break;
+                }
+            }
+
+            std::fs::write(root.join("target/debug/noise.o"), b"noise").unwrap();
+            std::fs::write(root.join(".git/objects/noise"), b"git-noise").unwrap();
+            std::fs::write(root.join("src/lib.rs"), b"pub fn kept() {}\n").unwrap();
+
+            watch.flush(Tag(3)).unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let c = heard
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("second flush timed out (cookie suppressed?)");
+                if let Done::Changed { files, .. } = c.done {
+                    for f in files {
+                        seen.push(f.as_str().to_owned());
+                    }
+                } else if c.tag == Tag(3) && matches!(c.done, Done::Flushed) {
+                    break;
+                }
+            }
+            watch.stop(|_| {});
+            assert!(
+                seen.iter().any(|p| p == "src/lib.rs"),
+                "src/lib.rs write MUST be delivered by FSEvents: {seen:?}"
+            );
+            assert!(
+                !seen.iter().any(|p| p.starts_with("target/") || p.starts_with(".git/")),
+                "FSEventStreamSetExclusionPaths MUST suppress target/ and .git/ events: {seen:?}"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }

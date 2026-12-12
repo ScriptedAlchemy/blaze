@@ -268,6 +268,7 @@ impl P {
                 default_features: d.default_features,
                 features: fs,
                 source: DepSource::Registry { req: d.req.as_ref().map(|r| t(r)) },
+                artifact: None,
             });
         }
         let mut bins = Vec::new_in(a());
@@ -1499,6 +1500,7 @@ version = \"0.1.0\"
         default_features: true,
         features: Vec::new_in(a()),
         source,
+        artifact: None,
     };
 
     let app_pkg = empty_pkg(
@@ -1624,6 +1626,7 @@ version = \"0.0.0\"
         default_features: true,
         features: Vec::new_in(a()),
         source,
+        artifact: None,
     };
     let shell = |bgit: DepSource<'static>| {
         pkg(
@@ -1669,6 +1672,148 @@ version = \"0.0.0\"
 }
 
 #[test]
+fn outside_patch_refuses_when_unanswered_and_resolves_when_answered_and_registry_cannot_escape() {
+    use crate::input::OutsidePatch;
+
+    const LOCK: &str = r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "cfg-if",
+ "inner",
+ "remote",
+]
+
+[[package]]
+name = "cfg-if"
+version = "1.0.4"
+
+[[package]]
+name = "inner"
+version = "0.1.0"
+
+[[package]]
+name = "remote"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+dependencies = [
+ "inner",
+]
+"#;
+    let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
+    let app_id = lock.named("app").next().expect("app");
+    let cfg_if_id = lock.named("cfg-if").next().expect("cfg-if");
+    let inner_id = lock.named("inner").next().expect("inner");
+    let remote_id = lock.named("remote").next().expect("remote");
+    let make_pkg = |name: &str, deps: Vs<Dep<'static>>| Package {
+        name: t(name),
+        edition: PackageEdition { syntax: Edition::Edition2021, blaze: None },
+        lib: Some(Lib { crate_name: t(name), root: t("src/lib.rs"), proc_macro: false }),
+        bins: Vec::new_in(a()),
+        extras: Vec::new_in(a()),
+        build: None,
+        links: None,
+        features: Vec::new_in(a()),
+        deps,
+        meta: crate::PackageMeta::unstated(a()),
+        patched_from: Vec::new_in(a()),
+    };
+    let dep_line = |key: &str, source: DepSource<'static>| Dep {
+        key: t(key),
+        package: t(key),
+        kind: DepKind::Normal,
+        platform: None,
+        optional: false,
+        default_features: true,
+        features: Vec::new_in(a()),
+        source,
+        artifact: None,
+    };
+    let target = mac();
+    let ask = || {
+        let mut roots = Vec::new_in(a());
+        roots.push(app_id);
+        Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: false }
+    };
+
+    // 1. Unanswered `[patch.crates-io]` outside anchor refuses with `UnitError::PathOutsideAnchor`
+    //    naming `[patch.crates-io]`, package, and path (never falling through to `StoreSources`).
+    let asked = ask();
+    let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
+    res.outside_patch(OutsidePatch { source: t("crates-io"), package: t("cfg-if"), path: t("../vendor/cfg-if") });
+    res.member(
+        app_id,
+        make_pkg(
+            "app",
+            vec_t![
+                dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
+                dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") }),
+                dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
+            ],
+        ),
+    )
+    .expect("app");
+    res.package(inner_id, Some(make_pkg("inner", vec_t![]))).expect("inner");
+    res.package(remote_id, Some(make_pkg("remote", vec_t![]))).expect("remote");
+    match res.pass() {
+        Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
+            assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../vendor/cfg-if"));
+        }
+        Err(other) => panic!("expected PathOutsideAnchor for outside [patch.crates-io], got {other}"),
+        Ok(Pass::Need(ids)) => panic!("expected PathOutsideAnchor, got Need({} ids)", ids.len()),
+        Ok(Pass::Done(_) | Pass::Partial(_)) => panic!("expected PathOutsideAnchor, got Done/Partial"),
+    }
+
+    // 2. Local package with answered `DepSource::OutsideAnchor` (`../../../libs/inner`) AND
+    //    answered `[patch.crates-io]` (`cfg-if`) resolves cleanly!
+    res.package(cfg_if_id, Some(make_pkg("cfg-if", vec_t![]))).expect("cfg-if");
+    let graph = match res.pass().expect("pass with answered external path packages") {
+        Pass::Done(graph) => graph,
+        Pass::Need(ids) => panic!("unexpected Need: {ids:?}"),
+        Pass::Partial(partial) => panic!("unexpected Partial: {partial:?}"),
+    };
+    let names: Vs<&str> = graph.units.iter().map(|u| u.name.as_str()).collect_in(a());
+    assert!(names.contains(&"cfg-if"), "cfg-if unit missing: {names:?}");
+    assert!(names.contains(&"inner"), "inner unit missing: {names:?}");
+
+    // 3. Security invariant: a fetched Registry package with `DepSource::OutsideAnchor` MUST
+    //    NEVER resolve to a local `LockSource::Path` package, even when that local package IS
+    //    answered in `Resolution`.
+    let asked = ask();
+    let mut sec = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
+    sec.member(
+        app_id,
+        make_pkg(
+            "app",
+            vec_t![
+                dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
+                dep_line("inner", DepSource::Path),
+                dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
+            ],
+        ),
+    )
+    .expect("app");
+    sec.package(cfg_if_id, Some(make_pkg("cfg-if", vec_t![]))).expect("cfg-if");
+    sec.package(inner_id, Some(make_pkg("inner", vec_t![]))).expect("inner");
+    sec.package(
+        remote_id,
+        Some(make_pkg("remote", vec_t![dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })])),
+    )
+    .expect("remote");
+    match sec.pass() {
+        Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
+            assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("remote", "inner", "../../../libs/inner"));
+        }
+        Err(other) => panic!("registry crate must NOT escape its archive via OutsideAnchor, got {other}"),
+        Ok(Pass::Need(ids)) => panic!("registry crate must NOT escape its archive, got Need({} ids)", ids.len()),
+        Ok(Pass::Done(_) | Pass::Partial(_)) => panic!("registry crate must NOT escape its archive, got Done/Partial"),
+    }
+}
+
+#[test]
 fn disambiguates_same_name_git_deps_patched_to_different_paths() {
     const LOCK: &str = r#"version = 4
 
@@ -1702,6 +1847,7 @@ version = "2.0.0"
         default_features: true,
         features: Vec::new_in(a()),
         source: DepSource::Git { url: t(url) },
+        artifact: None,
     };
     let make_pkg = |name: &str, deps: Vs<Dep<'static>>, patched_from: Option<&str>| -> Package<'static> {
         let mut d = Vec::new_in(a());
@@ -1802,12 +1948,12 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
 }
 
 /// Blocker C4 regression: `Resolution::for_host_units` resolves a `BuildScript` against
-/// `wasm64-blaze-wasip1` rather than host Linux, activating `[target.'cfg(target_os = "wasi")'.dependencies]`
+/// `wasm32-wasip1` rather than host Linux, activating `[target.'cfg(target_os = "wasi")'.dependencies]`
 /// (including renamed deps `libc_errno = { package = "errno" }`, weak dep features `libc?/std` and
 /// `libc_errno?/std`, and newly-included dep build scripts like `libc/build.rs`), while excluding
 /// Linux-only deps (`linux-raw-sys`) and normal `[dependencies]` of the root package.
 #[test]
-fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep_build_scripts() {
+fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_scripts() {
     let linux_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::flag("unix", a()));
@@ -1820,8 +1966,8 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
         cfg.push(CfgAtom::pair("target_family", "wasm", a()));
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
         cfg.push(CfgAtom::pair("target_env", "p1", a()));
-        cfg.push(CfgAtom::pair("target_arch", "wasm64", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        cfg.push(CfgAtom::pair("target_arch", "wasm32", a()));
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -1831,7 +1977,7 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
             .build()
             .dep(dep("normal_only"))
             .dep(dep("rustix_like").build()),
-        // 1: normal_only (must NEVER be pulled into app's BuildScript wasm64 resolution)
+        // 1: normal_only (must NEVER be pulled into app's BuildScript host-unit resolution)
         pkg("normal_only"),
         // 2: rustix_like (on Linux: bitflags + linux_raw_sys, optional libc/libc_errno;
         //    on WASI: bitflags + non-optional libc + renamed libc_errno -> errno; weak std features)
@@ -1883,20 +2029,20 @@ fn host_units_resolves_wasm64_target_specific_renamed_deps_weak_features_and_dep
     assert_eq!(host_dep_names.as_slice(), ["bitflags", "linux_raw_sys"]);
     assert!(!host_graph.units.iter().any(|u| u.name.as_str() == "errno" || u.name.as_str() == "libc"));
 
-    // 2. Host-unit resolution for `wasm64-blaze-wasip1` resolves rustix_like -> (bitflags, libc, libc_errno -> errno),
+    // 2. Host-unit resolution for `wasm32-wasip1` resolves rustix_like -> (bitflags, libc, libc_errno -> errno),
     //    propagates `std` via `libc?/std` and `libc_errno?/std`, includes `libc`'s BuildScript,
     //    and omits `linux_raw_sys` and `normal_only`.
     let mut wasm_roots = Vec::new_in(a());
     wasm_roots.push(HostUnitAsk { package: LockId(0), kind: HostUnitKind::BuildScript, side: HostFeatureSide::Target, features: Vec::new_in(a()) });
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "normal_only"), "BuildScript must not pull in normal deps");
-    assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "linux_raw_sys"), "wasm64 must not pull in Linux-only deps");
+    assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "linux_raw_sys"), "wasi must not pull in Linux-only deps");
 
     let wasm_rustix = wasm_graph
         .units
@@ -1939,7 +2085,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -1990,9 +2136,9 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
 
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     let mut shared_bs_feats = Vec::new_in(a());
@@ -2016,7 +2162,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2050,7 +2196,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     for i in 1..ps.len() {
         wasm_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
     }
-    let wasm_graph = match wasm_res.pass().expect("wasm64 resolver 1 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi resolver 1 pass") {
         Pass::Done(g) => g,
         _ => panic!("expected Done"),
     };
@@ -2068,15 +2214,15 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     assert_eq!(feats.as_slice(), ["feat_a", "feat_b"], "resolver 1 must unify inactive Linux `feat_a` with active WASI `feat_b`");
 }
 
-/// Regression for Wave 14 PR 3 (`libc 0.2.191` wasm64 failure): a package (`libc`) reached on the
+/// Regression for Wave 14 PR 3 (`libc 0.2.191` cross-platform failure): a package (`libc`) reached on the
 /// host graph ONLY through a `cfg(unix)` proc-macro dependency has a `Host`-side `BuildScript`
-/// (`features = ["default", "std"]`). Under `wasm64-blaze-wasip1` (`cfg(unix)` is false), no
+/// (`features = ["default", "std"]`). Under `wasm32-wasip1` (`cfg(unix)` is false), no
 /// server unit points `server.build_script = Some(libc_bs)` (`saw_server == false`).
 /// Storing `feature_side: HostFeatureSide` explicitly on `Unit` (and persisting it in `BUG5`
 /// records) must keep `host_unit_side` returning `HostFeatureSide::Host` both before and after
 /// `record::encode`/`record::decode`.
 #[test]
-fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_and_across_record() {
+fn host_only_build_script_preserves_host_feature_side_without_server_and_across_record() {
     let linux_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::flag("unix", a()));
@@ -2086,7 +2232,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2123,7 +2269,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
     assert_eq!(host_graph.host_unit_side(UnitId(host_libc_idx as u32)), HostFeatureSide::Host);
     assert!(host_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
-    // Seed wasm64 host-unit resolution from all BuildScript/ProcMacro units of host_graph.
+    // Seed cross-platform host-unit resolution from all BuildScript/ProcMacro units of host_graph.
     let mut wasm_roots = Vec::new_in(a());
     for (idx, unit) in host_graph.units.iter().enumerate() {
         let kind = match unit.kind {
@@ -2144,9 +2290,9 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     // On WASI (`cfg(unix)` false), `libc` has NO Lib server unit (`saw_server == false`).
@@ -2159,7 +2305,7 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
         .iter()
         .enumerate()
         .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
-        .expect("wasm64 libc build script");
+        .expect("wasi libc build script");
     assert_eq!(wasm_libc_bs.feature_side, HostFeatureSide::Host);
     assert_eq!(wasm_graph.host_unit_side(UnitId(wasm_libc_idx as u32)), HostFeatureSide::Host);
     assert!(wasm_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
@@ -2177,10 +2323,10 @@ fn host_only_build_script_preserves_host_feature_side_in_wasm64_without_server_a
 }
 
 /// Dual-side build script with identical features on BOTH `Target` and `Host` sides, where NEITHER
-/// side has a server unit in the `wasm64-blaze-wasip1` graph: both units must remain distinct,
+/// side has a server unit in the secondary graph: both units must remain distinct,
 /// keep their exact `HostFeatureSide`, and survive `record::encode`/`record::decode`.
 #[test]
-fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers() {
+fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     let linux_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::flag("unix", a()));
@@ -2190,7 +2336,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2237,9 +2383,9 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V2, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     let encoded = record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()).expect("encode wasm graph");
@@ -2261,7 +2407,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_in_wasm64_without_servers(
 
 /// Under resolver 1, `ProcMacro` units must still report `HostFeatureSide::Host` from
 /// `host_unit_side` (so `Resolution::for_host_units` walks their normal dependencies), while
-/// unified `BuildScript` units consistently carry `HostFeatureSide::Target` across host and wasm64.
+/// unified `BuildScript` units consistently carry `HostFeatureSide::Target` across host and cross graphs.
 #[test]
 fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let linux_desc = {
@@ -2273,7 +2419,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let wasi_desc = {
         let mut cfg = Vec::new_in(a());
         cfg.push(CfgAtom::pair("target_os", "wasi", a()));
-        TargetDesc::new("wasm64-blaze-wasip1", cfg, a())
+        TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
     let ps = vec_t![
@@ -2323,9 +2469,9 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     }
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V1, a());
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
-    let wasm_graph = match wasm_res.pass().expect("wasm64 pass") {
+    let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasm64"),
+        _ => panic!("expected Done on wasi"),
     };
 
     let pm_wasm = wasm_graph
@@ -2343,4 +2489,215 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         .find(|(_, u)| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript)
         .expect("wasm pm build script");
     assert_eq!(wasm_graph.host_unit_side(UnitId(pm_bs_idx as u32)), HostFeatureSide::Target);
+}
+
+/// Issue #601 (`-Z bindeps`): a workspace containing a member with an artifact dependency loads
+/// cleanly through `blaze_manifest::layout::Layout` + `Package::from_member`, unrelated members
+/// resolve and build normally, and selecting the artifact-dep member returns a narrow typed
+/// `UnitError::ArtifactDependency` naming the crate, dependency, table, and artifact kind (never
+/// silently compiling it as a normal library dependency).
+#[test]
+fn artifact_dependency_workspace_loads_and_refuses_narrowly() {
+    use blaze_manifest::layout::{ArtifactKind, Entry, Layout, Need, Pass as LayoutPass};
+
+    const ROOT_TOML: &str = "[workspace]\nmembers = [\"app\", \"tool\", \"other\", \"helper\", \"lib-and-bin\", \"app-lib\", \"app-dev\", \"app-opt\", \"app-win\"]\nresolver = \"2\"\n";
+    const TOOL_TOML: &str = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const APP_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[build-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+    const OTHER_TOML: &str = "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n";
+    const HELPER_TOML: &str = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const LIB_AND_BIN_TOML: &str = "[package]\nname = \"lib-and-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const APP_LIB_TOML: &str = "[package]\nname = \"app-lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib-and-bin = { path = \"../lib-and-bin\", artifact = [\"bin:cli\", \"cdylib\"], lib = true, target = \"wasm32-unknown-unknown\" }\n";
+    const APP_DEV_TOML: &str = "[package]\nname = \"app-dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+    const APP_OPT_TOML: &str = "[package]\nname = \"app-opt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntool = { path = \"../tool\", artifact = \"bin\", optional = true }\n";
+    const APP_WIN_TOML: &str = "[package]\nname = \"app-win\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[target.'cfg(windows)'.dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+
+    let files: &[(&str, &str)] = &[
+        ("Cargo.toml", ROOT_TOML),
+        ("app/Cargo.toml", APP_TOML),
+        ("app/build.rs", "fn main() {}\n"),
+        ("app/src/main.rs", "fn main() {}\n"),
+        ("tool/Cargo.toml", TOOL_TOML),
+        ("tool/src/main.rs", "fn main() {}\n"),
+        ("other/Cargo.toml", OTHER_TOML),
+        ("other/src/lib.rs", "pub fn ok() {}\n"),
+        ("helper/Cargo.toml", HELPER_TOML),
+        ("helper/src/lib.rs", "pub fn help() {}\n"),
+        ("lib-and-bin/Cargo.toml", LIB_AND_BIN_TOML),
+        ("lib-and-bin/src/lib.rs", "pub fn lib() {}\n"),
+        ("lib-and-bin/src/bin/cli.rs", "fn main() {}\n"),
+        ("app-lib/Cargo.toml", APP_LIB_TOML),
+        ("app-lib/src/lib.rs", "pub fn use_it() {}\n"),
+        ("app-dev/Cargo.toml", APP_DEV_TOML),
+        ("app-dev/src/lib.rs", "pub fn dev_only() {}\n"),
+        ("app-opt/Cargo.toml", APP_OPT_TOML),
+        ("app-opt/src/lib.rs", "pub fn opt_only() {}\n"),
+        ("app-win/Cargo.toml", APP_WIN_TOML),
+        ("app-win/src/lib.rs", "pub fn win_only() {}\n"),
+    ];
+
+    let mut layout = Layout::new("", a()).expect("layout new");
+    let units = loop {
+        match layout.pass().expect("layout pass") {
+            LayoutPass::Done(u) => break u,
+            LayoutPass::Need(needs) => {
+                for need in needs.iter() {
+                    match need {
+                        Need::Manifest(path) => {
+                            let text = files.iter().find(|(p, _)| *p == path.as_str()).map(|(_, s)| *s);
+                            layout.manifest(path, text).expect("manifest");
+                        }
+                        Need::Listing(dir) => {
+                            let mut entries: Vs<Entry<'_>> = Vec::new_in(a());
+                            for (p, _) in files {
+                                let rest = if dir.is_empty() {
+                                    *p
+                                } else if let Some(r) = p.strip_prefix(dir.as_str()).and_then(|r| r.strip_prefix('/')) {
+                                    r
+                                } else {
+                                    continue;
+                                };
+                                let (name, is_dir) = match rest.find('/') {
+                                    Some(i) => (&rest[..i], true),
+                                    None => (rest, false),
+                                };
+                                if !entries.iter().any(|e| e.name == name) {
+                                    entries.push(Entry { name, is_dir });
+                                }
+                            }
+                            let opt = (!entries.is_empty()).then_some(entries.as_slice());
+                            layout.listing(dir, opt);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const LOCK: &str = r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "app-dev"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "app-lib"
+version = "0.1.0"
+dependencies = ["lib-and-bin"]
+
+[[package]]
+name = "app-opt"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "app-win"
+version = "0.1.0"
+dependencies = ["tool"]
+
+[[package]]
+name = "helper"
+version = "0.1.0"
+
+[[package]]
+name = "lib-and-bin"
+version = "0.1.0"
+
+[[package]]
+name = "other"
+version = "0.1.0"
+dependencies = ["helper"]
+
+[[package]]
+name = "tool"
+version = "0.1.0"
+"#;
+    let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
+    let id_of = |name: &str| lock.named(name).next().unwrap_or_else(|| panic!("lock missing {name}"));
+    let target = mac();
+    let resolve_root = |root_name: &str, tests: bool, features: &[&str], target_desc: &TargetDesc<'static>| {
+        let mut roots = Vec::new_in(a());
+        roots.push(id_of(root_name));
+        let mut feats = Vec::new_in(a());
+        for f in features {
+            feats.push(t(f));
+        }
+        let ask = Ask { roots, features: feats, all_features: false, no_default_features: false, tests };
+        let mut res = Resolution::new(&lock, target_desc, &target, &ask, Resolver::V2, a());
+        for member in units.members.iter() {
+            let id = id_of(member.name.as_str());
+            res.member(id, Package::from_member(member, a())).expect("register workspace member");
+        }
+        res.pass()
+    };
+
+    // 1. Unrelated member `other` resolves cleanly even though `app` has artifact deps!
+    let other_graph = match resolve_root("other", true, &[], &target).expect("other must resolve") {
+        Pass::Done(g) => g,
+        Pass::Need(_) | Pass::Partial(_) => panic!("other should finish without needing anything"),
+    };
+    let other_names: Vs<&str> = other_graph.units.iter().map(|u| u.name.as_str()).collect_in(a());
+    assert!(other_names.contains(&"other"));
+    assert!(other_names.contains(&"helper"));
+
+    // 2. Selecting `app` fails narrowly with `UnitError::ArtifactDependency` naming `app`, `tool`,
+    //    `DepKind::Build`, and `ArtifactKind::Bin`.
+    match resolve_root("app", false, &[], &target) {
+        Err(err @ UnitError::ArtifactDependency { .. }) => {
+            let msg = format_t!("{err}");
+            assert!(msg.as_str().contains("app"), "error should name crate `app`: {msg}");
+            assert!(msg.as_str().contains("tool"), "error should name dep `tool`: {msg}");
+            assert!(msg.as_str().contains("build-dependencies"), "error should name table: {msg}");
+            assert!(msg.as_str().contains("artifact = \"bin\""), "error should name artifact kind: {msg}");
+            if let UnitError::ArtifactDependency { package, dep, kind, artifact } = err {
+                assert_eq!((package.as_str(), dep.as_str(), kind), ("app", "tool", DepKind::Build));
+                assert_eq!(artifact.kinds.as_slice(), &[ArtifactKind::Bin]);
+                assert!(!artifact.lib);
+                assert!(artifact.target.is_none());
+            }
+        }
+        other => panic!("expected narrow ArtifactDependency error for `app`, got {}", matches!(other, Ok(_))),
+    }
+
+    // 3. Selecting `app-lib` (depends on a crate that ALSO has `src/lib.rs` with `lib = true`)
+    //    still refuses narrowly — never silently compiling it as a plain library dependency!
+    match resolve_root("app-lib", false, &[], &target) {
+        Err(UnitError::ArtifactDependency { package, dep, kind, artifact }) => {
+            assert_eq!((package.as_str(), dep.as_str(), kind), ("app-lib", "lib-and-bin", DepKind::Normal));
+            assert_eq!(artifact.kinds.len(), 2);
+            assert!(artifact.lib);
+            assert_eq!(artifact.target.as_ref().map(|s| s.as_str()), Some("wasm32-unknown-unknown"));
+        }
+        other => panic!("expected narrow ArtifactDependency error for `app-lib`, got {}", matches!(other, Ok(_))),
+    }
+
+    // 4. Dev-only artifact dep succeeds when `tests = false`, fails narrowly when `tests = true`.
+    assert!(matches!(resolve_root("app-dev", false, &[], &target), Ok(Pass::Done(_))));
+    assert!(matches!(
+        resolve_root("app-dev", true, &[], &target),
+        Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Dev, .. })
+            if package.as_str() == "app-dev" && dep.as_str() == "tool"
+    ));
+
+    // 5. Optional artifact dep succeeds when disabled, fails narrowly when enabled via `--features`.
+    assert!(matches!(resolve_root("app-opt", false, &[], &target), Ok(Pass::Done(_))));
+    assert!(matches!(
+        resolve_root("app-opt", false, &["tool"], &target),
+        Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Normal, .. })
+            if package.as_str() == "app-opt" && dep.as_str() == "tool"
+    ));
+
+    // 6. Platform-gated artifact dep (`cfg(windows)`) succeeds on macOS, fails narrowly on Windows.
+    assert!(matches!(resolve_root("app-win", false, &[], &target), Ok(Pass::Done(_))));
+    let windows = TargetDesc::new("x86_64-pc-windows-msvc", vec_t![CfgAtom::flag("windows", a())], a());
+    assert!(matches!(
+        resolve_root("app-win", false, &[], &windows),
+        Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Normal, .. })
+            if package.as_str() == "app-win" && dep.as_str() == "tool"
+    ));
 }

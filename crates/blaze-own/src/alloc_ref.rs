@@ -1,5 +1,5 @@
 //! The allocator as a value of one type: [`Alloc<'a>`], one machine word, `Copy`, an
-//! [`Allocator`] (docs/v2/plan/design/std.md, "Memory is explicit", "One handle, not a type
+//! [`Allocator`] (docs/plan/design/std.md, "Memory is explicit", "One handle, not a type
 //! parameter").
 //!
 //! A function that allocates takes `alloc: Alloc<'_>`, not `<A: Allocator>(alloc: A)`: it is
@@ -48,8 +48,8 @@ use core::{
 };
 
 use crate::{
-    Arc, BTreeMap, BTreeSet, Box, Lists, Paths, Rc, Soa, SortedMap, SortedSet, String, Texts, ThinArc, ThinArcSlice,
-    ThinStr, ThinVec, Vec, VecDeque, brand::Arena,
+    Arc, BTreeMap, BTreeSet, Box, Rc, String, ThinArc, ThinArcSlice, ThinStr, Vec, VecDeque,
+    brand::Arena,
 };
 #[cfg(test)]
 use crate::plant::{self, Plant};
@@ -139,7 +139,7 @@ pub struct Parent {
 
 /// An allocator ran out of its bound: `used` of `bound` bytes were in use when `wanted` more
 /// were asked. For a child, its bound is the share its parent gave it, so this is the parent's
-/// budget for it running out (docs/v2/plan/design/bounds-have-parents.md).
+/// budget for it running out (docs/plan/design/bounds-have-parents.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Full {
     pub who: Who,
@@ -335,6 +335,21 @@ unsafe fn extend_top<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: 
     unsafe { ExtendTop::extend_top(this::<T>(header), ptr, old, new) }
 }
 
+/// Compiler-recognized capability provider trait (`#[blaze::provide]`, Wave 0A Gate G2):
+/// lets an owned or borrowed allocator capability (`Frame`, `Arena`, `Heap`, `Erased<A>`,
+/// `Bump`, `SharedAlloc`, `SharedBump`, `ArenaLocal`, `bstd::mem::Arena`) satisfy a callee's
+/// `using (alloc: Alloc<'_>)` (or `using alloc: Alloc<'_>`) requirement automatically with zero
+/// thread-local storage and zero ambient global state.
+///
+/// The lifetime `'a` binds the provided handle (`Alloc<'a>`, `Bump<'a>`, `Arena<'a>`) to the
+/// borrow of `self`, so owned regions (`region tmp = Frame::new(..);`) and borrowed capabilities
+/// (`with (alloc = frame)`) both coerce soundly with compile-time lifetime checking.
+#[blaze::provide]
+pub trait Provide<'a, C> {
+    /// Extracts capability `C` borrowed from `self` for `'a`.
+    fn provide(&'a self) -> C;
+}
+
 /// The allocator as a value: one word, `Copy`, borrowing the allocator it stands for for `'a`
 /// (see the module).
 #[derive(Clone, Copy)]
@@ -346,6 +361,23 @@ pub struct Alloc<'a> {
 
 const _: () = assert!(size_of::<Alloc<'static>>() == size_of::<usize>());
 const _: () = assert!(size_of::<Option<Alloc<'static>>>() == size_of::<usize>());
+
+impl<'a, 'b> Provide<'a, Alloc<'b>> for Alloc<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        *self
+    }
+}
+
+/// Runs `f` with an explicit [`Alloc`] capability handle derived from any [`Provide<'a, Alloc<'a>>`]
+/// allocator (`Frame`, `Arena`, `Heap`, `Erased<A>`, `Bump`, `SharedAlloc`, etc.) with zero TLS.
+#[inline]
+pub fn with_alloc<'a, P: Provide<'a, Alloc<'a>> + ?Sized, R>(
+    provider: &'a P,
+    f: impl FnOnce(Alloc<'a>) -> R,
+) -> R {
+    f(provider.provide())
+}
 
 impl<'a> Alloc<'a> {
     /// The handle of an allocator that carries its own header.
@@ -500,6 +532,20 @@ mod global {
             f.write_str("Heap")
         }
     }
+
+    impl<'a> super::Provide<'a, Alloc<'a>> for Heap {
+        #[inline(always)]
+        fn provide(&'a self) -> Alloc<'a> {
+            self.alloc()
+        }
+    }
+
+    impl<'a> super::Provide<'a, SharedAlloc<'a>> for Heap {
+        #[inline(always)]
+        fn provide(&'a self) -> SharedAlloc<'a> {
+            self.shared()
+        }
+    }
 }
 
 #[cfg(any(test, feature = "std"))]
@@ -516,36 +562,43 @@ impl fmt::Debug for Alloc<'_> {
 // is passed on unchanged, and every copy of the handle is the same allocator.
 unsafe impl Allocator for Alloc<'_> {
     #[inline]
+    #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     fn allocate(&self, layout: Layout) -> Grant {
         // SAFETY: the handle's invariants are the entry's contract.
         unsafe { (self.table().allocate)(self.header, layout) }
     }
 
     #[inline]
+    #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     fn allocate_zeroed(&self, layout: Layout) -> Grant {
         // SAFETY: the handle's invariants are the entry's contract.
         unsafe { (self.table().allocate_zeroed)(self.header, layout) }
     }
 
     #[inline]
+    #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
+    #[blaze::noalloc(trusted = "erased Allocator::deallocate vtable entry never allocates")]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the handle's invariants, and the caller's contract for `deallocate`.
         unsafe { (self.table().deallocate)(self.header, ptr, layout) }
     }
 
     #[inline]
+    #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the handle's invariants, and the caller's contract for `grow`.
         unsafe { (self.table().grow)(self.header, ptr, old, new) }
     }
 
     #[inline]
+    #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the handle's invariants, and the caller's contract for `grow_zeroed`.
         unsafe { (self.table().grow_zeroed)(self.header, ptr, old, new) }
     }
 
     #[inline]
+    #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the handle's invariants, and the caller's contract for `shrink`.
         unsafe { (self.table().shrink)(self.header, ptr, old, new) }
@@ -556,12 +609,16 @@ unsafe impl Allocator for Alloc<'_> {
 // notes). The handle's allocator answers through its table.
 impl Describe for Alloc<'_> {
     #[inline]
+    #[blaze::pure(trusted = "erased Describe vtable entry only reads allocator metadata")]
+    #[blaze::noalloc(trusted = "erased Describe vtable entry never allocates")]
     fn refusal(&self) -> Option<Full> {
         // SAFETY: the handle's invariants are the entry's contract.
         unsafe { (self.table().refusal)(self.header) }
     }
 
     #[inline]
+    #[blaze::pure(trusted = "erased Describe vtable entry only reads allocator metadata")]
+    #[blaze::noalloc(trusted = "erased Describe vtable entry never allocates")]
     fn who(&self) -> Option<Who> {
         // SAFETY: the handle's invariants are the entry's contract.
         unsafe { (self.table().who)(self.header) }
@@ -572,6 +629,7 @@ impl Describe for Alloc<'_> {
 // table.
 impl ExtendTop for Alloc<'_> {
     #[inline]
+    #[blaze::pure(trusted = "erased ExtendTop vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
         // SAFETY: the handle's invariants are the entry's contract; `extend_top`'s own is the
         // caller's.
@@ -646,6 +704,13 @@ impl<'a> From<SharedAlloc<'a>> for Alloc<'a> {
     }
 }
 
+impl<'a, 'b> Provide<'a, Alloc<'b>> for SharedAlloc<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc
+    }
+}
+
 impl fmt::Debug for SharedAlloc<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("SharedAlloc").field(&self.alloc.header).finish()
@@ -700,6 +765,7 @@ unsafe impl AllocatorClone for SharedAlloc<'_> {}
 /// slices/references via [`crate::Vec::into_bump_slice`], [`crate::String::into_bump_str`], and
 /// [`crate::Box::into_bump_ref`] with compile-time proof that memory is reclaimed in bulk when the
 /// arena drops.
+#[blaze::bump_alloc]
 #[derive(Clone, Copy)]
 pub struct Bump<'a> {
     alloc: Alloc<'a>,
@@ -779,6 +845,13 @@ impl<'a> From<Bump<'a>> for Alloc<'a> {
     #[inline]
     fn from(bump: Bump<'a>) -> Alloc<'a> {
         bump.alloc
+    }
+}
+
+impl<'a, 'b> Provide<'a, Alloc<'b>> for Bump<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc
     }
 }
 
@@ -1003,6 +1076,34 @@ unsafe impl<A: Allocator> Headed for Erased<A> {}
 // reclamation holds identically.
 unsafe impl<A: BumpAlloc> BumpAlloc for Erased<A> {}
 
+impl<'a, A: Allocator> Provide<'a, Alloc<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'a> {
+        self.handle()
+    }
+}
+
+impl<'a, A: Allocator + Sync> Provide<'a, SharedAlloc<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> SharedAlloc<'a> {
+        self.shared()
+    }
+}
+
+impl<'a, A: BumpAlloc> Provide<'a, Bump<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'a> {
+        self.bump()
+    }
+}
+
+impl<'a, A: BumpAlloc> Provide<'a, Arena<'a>> for Erased<A> {
+    #[inline(always)]
+    fn provide(&'a self) -> Arena<'a> {
+        self.arena()
+    }
+}
+
 /// A [`Vec`] over a [`Bump`] arena handle.
 pub type BVec<'a, T> = Vec<T, Bump<'a>>;
 /// A [`String`] over a [`Bump`] arena handle.
@@ -1022,27 +1123,13 @@ pub type ABox<'a, T> = Box<T, Alloc<'a>>;
 pub type AArc<'a, T> = Arc<T, Alloc<'a>>;
 /// An [`Rc`] over the handle.
 pub type ARc<'a, T> = Rc<T, Alloc<'a>>;
-/// A [`SortedMap`] over the handle.
-pub type ASortedMap<'a, K, V> = SortedMap<K, V, Alloc<'a>>;
-/// A [`SortedSet`] over the handle.
-pub type ASortedSet<'a, T> = SortedSet<T, Alloc<'a>>;
 /// A [`BTreeMap`] over the handle.
 pub type ABTreeMap<'a, K, V> = BTreeMap<K, V, Alloc<'a>>;
 /// A [`BTreeSet`] over the handle.
 pub type ABTreeSet<'a, T> = BTreeSet<T, Alloc<'a>>;
-/// A [`Soa`] over the handle; a table made by `soa!` is `Rows<Alloc<'a>>`.
-pub type ASoa<'a, C> = Soa<C, Alloc<'a>>;
-/// A [`Lists`] over the handle: rows of `T` in one item array and one array of row ends.
-pub type ALists<'a, T> = Lists<T, Alloc<'a>>;
-/// A [`Texts`] over the handle: short strings in one byte buffer.
-pub type ATexts<'a> = Texts<Alloc<'a>>;
-/// A [`Paths`] over the handle: directories and files as rows, each name once a directory.
-pub type APaths<'a> = Paths<Alloc<'a>>;
 /// A [`ThinArc`] over the handle (still one pointer, 8 bytes: the handle lives in the heap header).
 pub type AThinArc<'a, H, T> = ThinArc<H, T, Alloc<'a>>;
 /// A [`ThinArcSlice`] over the handle (one pointer, 8 bytes).
 pub type AThinArcSlice<'a, T> = ThinArcSlice<T, Alloc<'a>>;
 /// A [`ThinStr`] over the handle (one pointer, 8 bytes).
 pub type AThinStr<'a> = ThinStr<Alloc<'a>>;
-/// A [`ThinVec`] over the handle.
-pub type AThinVec<'a, T> = ThinVec<T, Alloc<'a>>;

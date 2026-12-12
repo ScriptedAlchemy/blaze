@@ -1,6 +1,6 @@
 [package]
 name = "blaze-engine"
-description = "The execution engine (docs/v2/plan/design/end-state.md, D157, D131) as a sans-IO core: a plan made from text in phases, a phase's results merged in bulk sorted by key, an edit dirtying forward by cell, one generation per moved cell for what a scoped request does not run, the certificate when nothing moved"
+description = "The execution engine (docs/plan/design/end-state.md, D157, D131) as a sans-IO core: a plan made from text in phases, a phase's results merged in bulk sorted by key, an edit dirtying forward by cell, one generation per moved cell for what a scoped request does not run, the certificate when nothing moved"
 publish = false
 
 version.workspace = true
@@ -25,6 +25,9 @@ blaze-answer.workspace = true
 # `DigestKey` for `CellId`: a cell's table hash is its digest's word, its other fields folded
 # in (blaze-hash digest.rs). No cycle: blaze-hash depends on blaze-own and blaze-swiss only.
 blaze-hash.workspace = true
+# LSD radix sort (`sort_in`, `sort_by_key_in`) for `Paired::seal` and `Paired::finish`.
+# No cycle: blaze-sort depends only on blaze-own, blaze-hash and blaze-memchr.
+blaze-sort.workspace = true
 
 [dev-dependencies]
 # `check` and `control`: the history simulations and their planted-bug controls.

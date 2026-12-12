@@ -12,7 +12,7 @@
 //! functions (rule 30), so the census's records never drift from the command's:
 //! - the setting: blaze-world `script_setting::ScriptSetup::open_recorded` over the world of
 //!   the graph, its library-features records held for this process alone ([`ONE_RUN_TOOL`])
-//!   (the toolchain from `$HOME/.blaze/v2/toolchain`, `blaze_toolchain::PINNED`): each side's
+//!   (the toolchain from `$HOME/.blaze/toolchain`, `blaze_toolchain::PINNED`): each side's
 //!   probe table (pinned rows, ships facts, the toolchain's library-feature listings), the spawn
 //!   setting and the native runner;
 //! - the run: `script_unit::outputs_given`, served the records of its `links` closure's runs
@@ -58,11 +58,11 @@ const MACRO_TARGET: &str = "wasm32-wasip1";
 const ONE_RUN_TOOL: blaze_ids::ContentId = blaze_ids::ContentId([0; 32]);
 
 /// The runtime over the folder `store` (its compiled modules).
-fn script_runtime(store: &Path) -> ScriptRuntime {
-    ScriptRuntime::new(store).unwrap_or_else(|error| panic!("the script runtime: {error}"))
+fn script_runtime(store: &Path, fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>) -> ScriptRuntime {
+    ScriptRuntime::new(store, fs_root).unwrap_or_else(|error| panic!("the script runtime: {error}"))
 }
 
-/// The installed toolchain's files (`$HOME/.blaze/v2/toolchain`, by 64-hex name), read whole
+/// The installed toolchain's files (`$HOME/.blaze/toolchain`, by 64-hex name), read whole
 /// and kept for the run, as blaze-world's `names` example reads them.
 struct DirShelf(String);
 
@@ -195,7 +195,11 @@ impl Records<'static> for Folder {
 }
 
 /// The module record of `name version`'s script in `store`: its folder.
-fn main() {
+fn main() -> bstd::entry::Exit {
+    bstd::entry::run_with(bstd::entry::Os::process(), run_tempo_scripts)
+}
+
+fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs::HomeError> {
     let args: Vec<String> = std::env::args().collect();
     let [_, checkout, fetch_store, store, wanted @ ..] = &args[..] else {
         eprintln!(
@@ -277,17 +281,18 @@ fn main() {
     // The world of the graph, as `blaze check` makes it (blaze-world `open_list` and `world`):
     // the crate list, both sides' toolchain crates from the pinned toolchain, and their texts,
     // over which the probe tables are made.
-    let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set: the pinned toolchain is read from $HOME/.blaze/v2/toolchain"));
+    let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set: the pinned toolchain is read from $HOME/{}", blaze_paths::home::TOOLCHAIN));
     let checkout: &'static blaze_world::Checkout = Box::leak(Box::new(blaze_world::Checkout::new(root.clone())));
     let world: &'static blaze_world::World<'static> = {
         let mut packages = blaze_world::Fetched { store: &mut sources, paths: &paths, lock, alloc: bump };
-        let mut shelf = DirShelf(format!("{home}/.blaze/v2/toolchain"));
+        let mut shelf = DirShelf(format!("{home}/{}", blaze_paths::home::TOOLCHAIN));
         let listed = blaze_world::open_list(&mut shelf, blaze_toolchain::PINNED, TARGET, graph, lock, &mut packages, bump).unwrap_or_else(|e| panic!("the crate list: {e}"));
         let listed: &'static blaze_world::Listed<'static, &'static [u8]> = Box::leak(Box::new(listed));
         Box::leak(Box::new(blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).unwrap_or_else(|e| panic!("the world: {e}"))))
     };
 
-    let runtime = script_runtime(&store);
+    let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
+    let runtime = script_runtime(&store, blaze_own::Share::share(&fs_root));
     // `check`'s placement: C requests deferred; the bindgen class (D69's NATIVE_EVERY_MODE)
     // runs native with `native <shelf> <sdk> <fact shim>` (D112), and is refused by name
     // without it. The runner (the shim placed, the jobserver with a token for each core but the
@@ -301,7 +306,7 @@ fn main() {
         Some((shelf, sdk, shim)) => {
             let owned = native_setting(shelf, sdk, &work, TARGET, alloc).unwrap_or_else(|e| panic!("{e}"));
             println!("native: shelf {}, SDK {} (version {}), work {}", owned.shelf.as_str(), owned.sdk.as_str(), owned.sdk_version.as_str(), owned.work.as_str());
-            Ok(NativeRunOpts { setting: owned, shim, workers })
+            Ok(NativeRunOpts { setting: owned, shim, workers, fs_root })
         }
     };
     let mut features = blaze_world::lib_features_record::FeatureMemory::new(alloc);
@@ -326,6 +331,7 @@ fn main() {
         spawn_setting: Arc::clone(&setup.spawn),
         files_digest: None,
         deps_digest: None,
+        producer: None,
     };
     let units = &graph.units;
     let mut trees: BTreeMap<LockId, (Tree, ScriptRoot)> = BTreeMap::new();
@@ -347,7 +353,7 @@ fn main() {
             let all = seen.iter().filter(|s| **s).count();
             println!("{name}: {libs} library units depend on it ({all} units of any kind)");
         }
-        return;
+        return Ok(());
     }
     // No package named: every build script of the graph.
     let every: Vec<String> = if wanted.is_empty() {
@@ -476,6 +482,7 @@ fn main() {
     {
         println!("native: {error}");
     }
+    Ok(())
 }
 
 /// `export <dir>`: the run's outputs record written as `<dir>/<name>@<version>@<side>.outputs`

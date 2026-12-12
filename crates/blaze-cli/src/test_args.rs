@@ -1,4 +1,4 @@
-//! `blaze test`'s own arguments into the plan's settings (docs/v2/plan/design/test.md, "End
+//! `blaze test`'s own arguments into the plan's settings (docs/plan/design/test.md, "End
 //! state", "Filters"; piece 7): a pure function from the argument list to [`TestArgs`] (which
 //! gives [`blaze_run::plan::Config`]) or a typed [`TestArgsError`] naming the word.
 //!
@@ -15,36 +15,103 @@
 //! | `--list` | the tests the filters let through are listed, none runs |
 //! | `--format json`, `--format pretty` | one JSON object a line, or lines (the default) |
 //! | `--test-threads N` | at most N tests at once (the default: the machine's cores) |
-//! | `--nocapture`, `--no-capture` | one test at a time, its output not captured |
+//! | `--nocapture`, `--no-capture` | one test at a time, showing its output |
+//! | `--show-output` | show output from passing and cached tests |
 //! | `--benches` | blaze's: each `#[bench]` runs once as a test |
 //! | `--run-all` | blaze's: every test let through runs; no kept result is used |
 //! | `--deadline D` | blaze's: each test's bound from its start: `30`, `30s` or `500ms` (default 60 s) |
 //!
 //! Every other word that starts with `-` is refused BY NAME, with its text: libtest's
-//! `--shuffle`, `--show-output`, `-q`, `--format terse`, `--bench`, `--logfile`, `--color` (a
+//! `--shuffle`, `-q`, `--format terse`, `--bench`, `--logfile`, `--color` (a
 //! flag of blaze's before `--`), `-Z ..` and any other; nothing is ignored (rule 3). A
 //! `harness = false` target is given the same words as its own arguments ([`TestArgs::passed`]),
 //! which are in its result's key.
 
 #![cfg_attr(not(test), allow(dead_code, reason = "wired by the driver's lane: main.rs `command`'s test arm calls `parse` on the words after `--`"))]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_run::Nanos;
-use blaze_run::plan::{Config, Filter, Ignored};
+use blaze_run::plan::{Config, FailFast, Filter, Ignored};
 use blaze_run::report::Format;
-use blaze_run::zygote::{self, PoolError};
+use blaze_run::zygote::{self, PoolError, ProcessMode};
+
+use crate::guarded::Scratch;
 
 /// A test's bound when `--deadline` is not given (test.md, "One process per test": 60 s).
 pub(crate) const DEFAULT_DEADLINE: Nanos = Nanos(60_000_000_000);
 
+/// Target-level filter for `blaze test` before `--` (`--lib`, `--doc`, `--test <name>`, `--bin <name>`).
+/// Empty (`!lib && !doc && tests.is_empty() && bins.is_empty()`) selects every test target and
+/// library doctest of the chosen package(s); non-empty selects ONLY the union of the named
+/// target(s) so unchecked sibling targets in the same package are never checked, walked, or built.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct TestTargetFilter<'w> {
+    pub lib: bool,
+    pub doc: bool,
+    pub tests: &'w [&'w str],
+    pub bins: &'w [&'w str],
+}
+
+impl<'w> TestTargetFilter<'w> {
+    pub(crate) const ALL: TestTargetFilter<'static> = TestTargetFilter { lib: false, doc: false, tests: &[], bins: &[] };
+
+    pub(crate) const fn is_empty(self) -> bool {
+        !self.lib && !self.doc && self.tests.is_empty() && self.bins.is_empty()
+    }
+
+    /// Whether doctests for selected library crates should run: true by default (when no explicit
+    /// target flag narrows the run) or whenever `--doc` is passed. Explicitly passing `--lib`,
+    /// `--test <name>`, or `--bin <name>` without `--doc` excludes doctests.
+    pub(crate) const fn include_doctests(self) -> bool {
+        self.is_empty() || self.doc
+    }
+
+    /// Whether ONLY doctests were requested (`--doc` without `--lib`, `--test`, or `--bin`).
+    pub(crate) const fn doc_only(self) -> bool {
+        self.doc && !self.lib && self.tests.is_empty() && self.bins.is_empty()
+    }
+
+    /// Single `--bin <name>` tag preserved for `CheckScope::Test::bin` when only one binary target
+    /// is asked (no `--lib`, no `--doc`, no `--test`, one `--bin`); `None` otherwise (where
+    /// `bin_roots` carries the exact sorted target root paths).
+    pub(crate) const fn single_bin(self) -> Option<&'w str> {
+        if !self.lib && !self.doc && self.tests.is_empty() && self.bins.len() == 1 {
+            Some(self.bins[0])
+        } else {
+            None
+        }
+    }
+
+    /// Whether a Cargo test target `(kind, name)` (`"lib"`, `"bin"`, `"test"`, `"example"`,
+    /// `"bench"`) passes this target filter.
+    pub(crate) fn matches_target(self, kind: &str, name: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        match kind {
+            "lib" => self.lib || self.doc,
+            "test" => self.tests.contains(&name),
+            "bin" => self.bins.contains(&name),
+            _ => false,
+        }
+    }
+}
+
 /// The words the design takes, for the refusal's text.
-const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --benches, --run-all, --deadline";
+const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --show-output, --benches, --run-all, --no-cache, --deadline, --fail-fast, --no-fail-fast";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum OutputMode {
+    Quiet,
+    Show,
+    NoCapture,
+}
 
 /// `blaze test`'s arguments, parsed. Borrows the words (`'w`); the skip list is in `'a`.
-#[derive(Debug)]
 pub(crate) struct TestArgs<'w, 'a> {
     pub filter: Filter<'w>,
-    pub skip: AVec<'a, &'w str>,
+    pub skip: Scratch<'a, &'w str>,
     pub ignored: Ignored,
     pub benches: bool,
     pub run_all: bool,
@@ -52,20 +119,40 @@ pub(crate) struct TestArgs<'w, 'a> {
     pub format: Format,
     /// `--test-threads`: at most this many at once.
     pub threads: Option<u32>,
-    /// `--nocapture`: one at a time, output straight through.
+    /// `--nocapture`: one at a time, showing output.
     pub nocapture: bool,
+    /// `--show-output`: show output from passing and cached tests.
+    pub show_output: bool,
     pub deadline: Nanos,
+    /// Whether `--deadline` was explicitly given on the command line (overrides `BLAZE_TEST_TIMEOUT`).
+    pub deadline_explicit: bool,
+    /// `--fail-fast` / `--no-fail-fast`: whether a failure stops starting queued tests.
+    pub fail_fast: FailFast,
+    /// Explicitly chosen `--fail-fast` / `--no-fail-fast` after `--`, for cross-checking against
+    /// pre-`--` CLI flags.
+    pub fail_fast_explicit: Option<FailFast>,
+    /// Process isolation mode (default: [`ProcessMode::PerTest`]; `BLAZE_TEST_PROCESSES=one` opts out).
+    pub process_mode: ProcessMode,
     /// Every word, as given: a `harness = false` target's own arguments, in its key.
     pub passed: &'w [&'w str],
 }
 
 impl TestArgs<'_, '_> {
-    /// The width asked for: `--nocapture` asks for one at a time, `--test-threads N` for `N`,
-    /// else nothing (`parse` refuses the two together when they disagree).
+    pub(crate) fn output_mode(&self) -> OutputMode {
+        match (self.nocapture, self.show_output) {
+            (true, _) => OutputMode::NoCapture,
+            (false, true) => OutputMode::Show,
+            (false, false) => OutputMode::Quiet,
+        }
+    }
+
+    /// The width asked for: `--nocapture` or `BLAZE_TEST_PROCESSES=one` asks for one at a time,
+    /// `--test-threads N` for `N`, else nothing (`parse` / `apply_env` refuse conflicting settings).
     pub(crate) fn asked_width(&self) -> Option<u32> {
-        match self.nocapture {
-            true => Some(1),
-            false => self.threads,
+        if self.nocapture || self.process_mode == ProcessMode::One {
+            Some(1)
+        } else {
+            self.threads
         }
     }
 
@@ -80,6 +167,7 @@ impl TestArgs<'_, '_> {
             benches: self.benches,
             filter: self.filter,
             skip: self.skip.as_slice(),
+            fail_fast: self.fail_fast,
         })
     }
 }
@@ -93,6 +181,8 @@ pub(crate) enum TestArgsError<'w> {
     MissingValue { flag: &'static str },
     /// A flag's value is not one it takes.
     BadValue { flag: &'static str, value: &'w str, want: &'static str },
+    /// An environment variable's value is not one it takes (rule 3: never silently ignored).
+    BadEnv { var: &'static str, value: &'w str, want: &'static str },
     /// A flag that takes one value was given twice.
     TwoValues { flag: &'static str },
     /// Two filters: the plan takes one (libtest's "any of them" is not taken).
@@ -101,8 +191,12 @@ pub(crate) enum TestArgsError<'w> {
     ExactWithoutFilter,
     /// `--ignored` and `--include-ignored` together: one says only, the other says too.
     IgnoredBoth,
+    /// `--fail-fast` and `--no-fail-fast` together.
+    FailFastBoth,
     /// `--nocapture` runs one at a time, and `--test-threads` asked for more.
     NocaptureThreads { threads: u32 },
+    /// `BLAZE_TEST_PROCESSES=one` caps execution to one process slot, and `--test-threads` asked for more.
+    ProcessesOneThreads { threads: u32 },
 }
 
 impl core::fmt::Display for TestArgsError<'_> {
@@ -111,14 +205,19 @@ impl core::fmt::Display for TestArgsError<'_> {
             TestArgsError::NotTaken { flag } => write!(f, "`blaze test` does not take `{flag}`: it takes {TAKEN} (test.md, \"Filters\"; rule 3: no flag is ignored)"),
             TestArgsError::MissingValue { flag } => write!(f, "`blaze test`'s `{flag}` takes a value, and none follows it"),
             TestArgsError::BadValue { flag, value, want } => write!(f, "`blaze test`'s `{flag}` takes {want}, not `{value}`"),
+            TestArgsError::BadEnv { var, value, want } => write!(f, "`{var}` takes {want}, not `{value}` (rule 3: no setting is ignored)"),
             TestArgsError::TwoValues { flag } => write!(f, "`blaze test`'s `{flag}` is given twice; it takes one value"),
             TestArgsError::TwoFilters { first, second } => {
                 write!(f, "`blaze test` takes one filter, and was given `{first}` and `{second}` (test.md, \"Filters\")")
             }
             TestArgsError::ExactWithoutFilter => f.write_str("`blaze test`'s `--exact` needs a filter to match exactly"),
             TestArgsError::IgnoredBoth => f.write_str("`blaze test` takes `--ignored` (only the ignored tests) or `--include-ignored` (them too), not both"),
+            TestArgsError::FailFastBoth => f.write_str("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"),
             TestArgsError::NocaptureThreads { threads } => {
                 write!(f, "`blaze test`'s `--nocapture` runs one test at a time, and `--test-threads {threads}` asks for more")
+            }
+            TestArgsError::ProcessesOneThreads { threads } => {
+                write!(f, "`BLAZE_TEST_PROCESSES=one` runs one test process at a time, and `--test-threads {threads}` asks for more")
             }
         }
     }
@@ -142,7 +241,7 @@ fn value<'w>(words: &'w [&'w str], at: &mut usize, word: &'w str, flag: &'static
 }
 
 /// `30`, `30s` (seconds) or `500ms`: at least one millisecond.
-fn deadline(text: &str) -> Option<Nanos> {
+pub(crate) fn parse_deadline(text: &str) -> Option<Nanos> {
     let (digits, unit) = match (text.strip_suffix("ms"), text.strip_suffix('s')) {
         (Some(digits), _) => (digits, 1_000_000u64),
         (None, Some(digits)) => (digits, 1_000_000_000),
@@ -172,9 +271,11 @@ fn once<'w, T>(slot: &mut Option<T>, value: T, flag: &'static str) -> Result<(),
 pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<TestArgs<'w, 'a>, TestArgsError<'w>> {
     let mut filter: Option<&'w str> = None;
     let mut exact = false;
-    let mut skip: AVec<'a, &'w str> = Vec::new_in(alloc);
+    let mut skip = with alloc = alloc { Scratch::new() };
     let (mut only_ignored, mut include_ignored) = (false, false);
+    let (mut fail_fast, mut no_fail_fast) = (false, false);
     let (mut benches, mut run_all, mut list, mut nocapture) = (false, false, false, false);
+    let mut show_output = false;
     let mut format: Option<Format> = None;
     let mut threads: Option<u32> = None;
     let mut bound: Option<Nanos> = None;
@@ -185,17 +286,22 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
             "--exact" => exact = true,
             "--ignored" => only_ignored = true,
             "--include-ignored" => include_ignored = true,
+            "--fail-fast" => fail_fast = true,
+            "--no-fail-fast" => no_fail_fast = true,
             "--list" => list = true,
             "--nocapture" | "--no-capture" => nocapture = true,
+            "--show-output" => show_output = true,
             "--benches" => benches = true,
-            "--run-all" => run_all = true,
+            "--run-all" | "--no-cache" => run_all = true,
             _ if !word.starts_with('-') => match filter {
                 Some(first) => return Err(TestArgsError::TwoFilters { first, second: word }),
                 None => filter = Some(word),
             },
             _ => {
                 if let Some(text) = value(words, &mut at, word, "--skip")? {
-                    skip.push(text);
+                    with alloc = alloc {
+                        skip.push(text);
+                    }
                 } else if let Some(text) = value(words, &mut at, word, "--format")? {
                     let chosen = match text {
                         "json" => Format::Json,
@@ -210,7 +316,7 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
                     };
                     once(&mut threads, n, "--test-threads")?;
                 } else if let Some(text) = value(words, &mut at, word, "--deadline")? {
-                    let Some(nanos) = deadline(text) else {
+                    let Some(nanos) = parse_deadline(text) else {
                         return Err(TestArgsError::BadValue { flag: "--deadline", value: text, want: "a time of at least 1 ms: `30`, `30s` or `500ms`" });
                     };
                     once(&mut bound, nanos, "--deadline")?;
@@ -225,6 +331,12 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         (true, false) => Ignored::Only,
         (false, true) => Ignored::Include,
         (false, false) => Ignored::Skip,
+    };
+    let fail_fast_explicit = match (fail_fast, no_fail_fast) {
+        (true, true) => return Err(TestArgsError::FailFastBoth),
+        (true, false) => Some(FailFast::On),
+        (false, true) => Some(FailFast::Off),
+        (false, false) => None,
     };
     let filter = match (filter, exact) {
         (None, true) => return Err(TestArgsError::ExactWithoutFilter),
@@ -247,18 +359,70 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
         format: format.unwrap_or(Format::Text),
         threads,
         nocapture,
+        show_output,
         deadline: bound.unwrap_or(DEFAULT_DEADLINE),
+        deadline_explicit: bound.is_some(),
+        fail_fast: fail_fast_explicit.unwrap_or(FailFast::Off),
+        fail_fast_explicit,
+        process_mode: ProcessMode::PerTest,
         passed: words,
     })
+}
+
+/// Applies command-edge environment variables (`BLAZE_TEST_PROCESSES`, `BLAZE_TEST_TIMEOUT`) and
+/// pre-`--` CLI `--fail-fast` / `--no-fail-fast` flags to parsed [`TestArgs`] (Rule 75: read once
+/// at the command edge, never ambiently). Refuses invalid env values and conflicting flags by name
+/// (Rule 3).
+pub(crate) fn apply_env<'w>(
+    args: &mut TestArgs<'_, '_>,
+    processes_env: Option<&'w str>,
+    timeout_env: Option<&'w str>,
+    cli_fail_fast: Option<FailFast>,
+) -> Result<ProcessMode, TestArgsError<'w>> {
+    let mode = match processes_env {
+        None => ProcessMode::PerTest,
+        Some(raw) => ProcessMode::parse(raw).ok_or(TestArgsError::BadEnv {
+            var: "BLAZE_TEST_PROCESSES",
+            value: raw,
+            want: "`per-test` or `one`",
+        })?,
+    };
+    if mode == ProcessMode::One {
+        if let Some(n) = args.threads
+            && n > 1
+        {
+            return Err(TestArgsError::ProcessesOneThreads { threads: n });
+        }
+        args.process_mode = ProcessMode::One;
+    }
+    if let Some(raw) = timeout_env
+        && !raw.is_empty()
+    {
+        let nanos = parse_deadline(raw).ok_or(TestArgsError::BadEnv {
+            var: "BLAZE_TEST_TIMEOUT",
+            value: raw,
+            want: "a time of at least 1 ms: `30`, `30s` or `500ms`",
+        })?;
+        if !args.deadline_explicit {
+            args.deadline = nanos;
+        }
+    }
+    match (cli_fail_fast, args.fail_fast_explicit) {
+        (Some(a), Some(b)) if a != b => return Err(TestArgsError::FailFastBoth),
+        (Some(chosen), _) | (None, Some(chosen)) => args.fail_fast = chosen,
+        (None, None) => {}
+    }
+    Ok(mode)
 }
 
 #[cfg(test)]
 mod tests {
     use blaze_run::Nanos;
-    use blaze_run::plan::{Filter, Ignored};
+    use blaze_run::plan::{FailFast, Filter, Ignored};
     use blaze_run::report::Format;
+    use blaze_run::zygote::ProcessMode;
 
-    use super::{DEFAULT_DEADLINE, TestArgsError, parse};
+    use super::{DEFAULT_DEADLINE, OutputMode, TestArgsError, apply_env, parse};
 
     /// What one argument list must give: the settings that matter, or the refusal.
     struct Row {
@@ -275,9 +439,11 @@ mod tests {
         run_all: bool,
         list: bool,
         format: Format,
+        output: OutputMode,
         /// The plan's width on an 8-core machine.
         width: u32,
         deadline: Nanos,
+        fail_fast: FailFast,
     }
 
     const PLAIN: Want = Want {
@@ -288,8 +454,10 @@ mod tests {
         run_all: false,
         list: false,
         format: Format::Text,
+        output: OutputMode::Quiet,
         width: 8,
         deadline: DEFAULT_DEADLINE,
+        fail_fast: FailFast::Off,
     };
 
     /// The table: every word the design takes, in each spelling, and a refusal by name for each
@@ -319,21 +487,27 @@ mod tests {
             Row { words: &["--format=pretty"], want: Ok(PLAIN) },
             Row { words: &["--test-threads", "3"], want: Ok(Want { width: 3, ..PLAIN }) },
             Row { words: &["--test-threads=1"], want: Ok(Want { width: 1, ..PLAIN }) },
-            Row { words: &["--nocapture"], want: Ok(Want { width: 1, ..PLAIN }) },
-            Row { words: &["--no-capture", "--test-threads", "1"], want: Ok(Want { width: 1, ..PLAIN }) },
+            Row { words: &["--nocapture"], want: Ok(Want { width: 1, output: OutputMode::NoCapture, ..PLAIN }) },
+            Row { words: &["--show-output"], want: Ok(Want { output: OutputMode::Show, ..PLAIN }) },
+            Row { words: &["--no-capture", "--test-threads", "1"], want: Ok(Want { width: 1, output: OutputMode::NoCapture, ..PLAIN }) },
             Row { words: &["--benches"], want: Ok(Want { benches: true, ..PLAIN }) },
             Row { words: &["--run-all"], want: Ok(Want { run_all: true, ..PLAIN }) },
+            Row { words: &["--no-cache"], want: Ok(Want { run_all: true, ..PLAIN }) },
             Row { words: &["--deadline", "5"], want: Ok(Want { deadline: Nanos(5_000_000_000), ..PLAIN }) },
             Row { words: &["--deadline=2s"], want: Ok(Want { deadline: Nanos(2_000_000_000), ..PLAIN }) },
             Row { words: &["--deadline", "250ms"], want: Ok(Want { deadline: Nanos(250_000_000), ..PLAIN }) },
+            Row { words: &["--fail-fast"], want: Ok(Want { fail_fast: FailFast::On, ..PLAIN }) },
+            Row { words: &["--no-fail-fast"], want: Ok(Want { fail_fast: FailFast::Off, ..PLAIN }) },
             // Refused by name, each with its own text.
             Row { words: &["--shuffle"], want: Err(TestArgsError::NotTaken { flag: "--shuffle" }) },
-            Row { words: &["--show-output"], want: Err(TestArgsError::NotTaken { flag: "--show-output" }) },
             Row { words: &["-q"], want: Err(TestArgsError::NotTaken { flag: "-q" }) },
             Row { words: &["--color", "never"], want: Err(TestArgsError::NotTaken { flag: "--color" }) },
             Row { words: &["-Zunstable-options"], want: Err(TestArgsError::NotTaken { flag: "-Zunstable-options" }) },
             Row { words: &["--bench"], want: Err(TestArgsError::NotTaken { flag: "--bench" }) },
             Row { words: &["--skipper"], want: Err(TestArgsError::NotTaken { flag: "--skipper" }) },
+            Row { words: &["--lib"], want: Err(TestArgsError::NotTaken { flag: "--lib" }) },
+            Row { words: &["--test", "smoke"], want: Err(TestArgsError::NotTaken { flag: "--test" }) },
+            Row { words: &["--bin", "app"], want: Err(TestArgsError::NotTaken { flag: "--bin" }) },
             Row { words: &["--format", "terse"], want: Err(TestArgsError::BadValue { flag: "--format", value: "terse", want: "`json` or `pretty`" }) },
             Row { words: &["--format=junit"], want: Err(TestArgsError::BadValue { flag: "--format", value: "junit", want: "`json` or `pretty`" }) },
             Row { words: &["--format", "json", "--format", "json"], want: Err(TestArgsError::TwoValues { flag: "--format" }) },
@@ -351,6 +525,7 @@ mod tests {
             Row { words: &["a", "b"], want: Err(TestArgsError::TwoFilters { first: "a", second: "b" }) },
             Row { words: &["--exact"], want: Err(TestArgsError::ExactWithoutFilter) },
             Row { words: &["--ignored", "--include-ignored"], want: Err(TestArgsError::IgnoredBoth) },
+            Row { words: &["--fail-fast", "--no-fail-fast"], want: Err(TestArgsError::FailFastBoth) },
             Row { words: &["--nocapture", "--test-threads", "4"], want: Err(TestArgsError::NocaptureThreads { threads: 4 }) },
         ];
         for row in rows {
@@ -366,8 +541,10 @@ mod tests {
                     run_all: config.run_all,
                     list: args.list,
                     format: args.format,
+                    output: args.output_mode(),
                     width: config.width,
                     deadline: config.deadline,
+                    fail_fast: config.fail_fast,
                 }
                 .with_skip(args.skip.as_slice(), row.words)
             });
@@ -379,9 +556,8 @@ mod tests {
         assert_eq!(args.passed, words);
         // A refusal's words name the flag.
         let refused = parse(&["--shuffle"], alloc).map(|_| ()).unwrap_err();
-        let mut text = blaze_own::Vec::new_in(alloc);
-        core::fmt::write(&mut Utf8(&mut text), format_args!("{refused}")).unwrap_or_else(|_| panic!("a refusal's words"));
-        let text = core::str::from_utf8(text.as_slice()).unwrap_or_else(|_| panic!("UTF-8"));
+        let text = crate::guarded::format_scratch(alloc, format_args!("{refused}"));
+        let text = text.0.as_str();
         assert!(text.starts_with("`blaze test` does not take `--shuffle`"), "{text}");
     }
 
@@ -399,13 +575,158 @@ mod tests {
         }
     }
 
-    /// A `fmt::Write` into bytes.
-    struct Utf8<'v, 'a>(&'v mut blaze_own::AVec<'a, u8>);
+    #[test]
+    fn test_target_filter_parses_cli_flags_and_matches_targets() {
+        use super::TestTargetFilter;
+        use bstd::io::{Io, Limits, SimWorld};
 
-    impl core::fmt::Write for Utf8<'_, '_> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.0.extend_from_slice(s.as_bytes());
-            Ok(())
-        }
+        let args_of = |words: &[&str]| {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
+        let a = args_of(&[
+            "blaze",
+            "test",
+            "-p",
+            "blaze-ladder",
+            "--lib",
+            "--test",
+            "it_a",
+            "--test",
+            "it_b",
+            "--bin",
+            "tool",
+            "--",
+            "poly_canon",
+        ]);
+        let mut pkgs = blaze_own::Vec::new_in(&frame);
+        let parsed = match crate::parse_flags_in(&a, &frame, |p| pkgs.push(p)) {
+            Ok(p) => p,
+            Err(e) => panic!("test target flags: {e}"),
+        };
+        assert_eq!(pkgs.as_slice(), &["blaze-ladder"]);
+        assert!(parsed.test_lib);
+        assert_eq!(parsed.test_targets.as_slice(), &["it_a", "it_b"]);
+        assert_eq!(parsed.test_bins.as_slice(), &["tool"]);
+        assert_eq!(parsed.select.bin, Some("tool"));
+        assert_eq!(parsed.program.as_slice(), &["poly_canon"]);
+
+        let filter = TestTargetFilter {
+            lib: parsed.test_lib,
+            doc: parsed.test_doc,
+            tests: parsed.test_targets.as_slice(),
+            bins: parsed.test_bins.as_slice(),
+        };
+        assert!(!filter.is_empty());
+        assert!(!filter.include_doctests());
+        assert!(!filter.doc_only());
+        assert_eq!(filter.single_bin(), None);
+        assert!(filter.matches_target("lib", ""));
+        assert!(filter.matches_target("test", "it_a"));
+        assert!(filter.matches_target("test", "it_b"));
+        assert!(!filter.matches_target("test", "it_other"));
+        assert!(filter.matches_target("bin", "tool"));
+        assert!(!filter.matches_target("bin", "other"));
+        assert!(!filter.matches_target("example", "ex"));
+
+        let only_lib = TestTargetFilter { lib: true, doc: false, tests: &[], bins: &[] };
+        assert!(only_lib.matches_target("lib", ""));
+        assert!(!only_lib.matches_target("test", "it_a"));
+        assert!(!only_lib.matches_target("bin", "tool"));
+        assert!(!only_lib.include_doctests());
+        assert!(!only_lib.doc_only());
+        assert_eq!(only_lib.single_bin(), None);
+
+        let only_doc = TestTargetFilter { lib: false, doc: true, tests: &[], bins: &[] };
+        assert!(only_doc.matches_target("lib", ""));
+        assert!(!only_doc.matches_target("test", "it_a"));
+        assert!(!only_doc.matches_target("bin", "tool"));
+        assert!(only_doc.include_doctests());
+        assert!(only_doc.doc_only());
+
+        let only_bin = TestTargetFilter { lib: false, doc: false, tests: &[], bins: &["tool"] };
+        assert_eq!(only_bin.single_bin(), Some("tool"));
+        assert!(only_bin.matches_target("bin", "tool"));
+        assert!(!only_bin.matches_target("lib", ""));
+        assert!(!only_bin.include_doctests());
+
+        assert!(TestTargetFilter::ALL.is_empty());
+        assert!(TestTargetFilter::ALL.include_doctests());
+        assert!(!TestTargetFilter::ALL.doc_only());
+        assert!(TestTargetFilter::ALL.matches_target("lib", ""));
+        assert!(TestTargetFilter::ALL.matches_target("test", "anything"));
+        assert!(TestTargetFilter::ALL.matches_target("example", "ex"));
+    }
+
+    #[test]
+    fn blaze_test_processes_and_timeout_env_apply_and_refuse_conflicts() {
+        let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("test frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+
+        // Default: process-per-test across all 8 cores, keep-going (FailFast::Off).
+        let mut args = parse(&[], alloc).expect("empty");
+        let mode = apply_env(&mut args, None, None, None).expect("default env");
+        assert_eq!(mode, ProcessMode::PerTest);
+        let cfg = args.config(8).expect("config");
+        assert_eq!(cfg.width, 8);
+        assert_eq!(cfg.fail_fast, FailFast::Off);
+        assert_eq!(cfg.deadline, DEFAULT_DEADLINE);
+
+        // Explicit `BLAZE_TEST_PROCESSES=per-test` keeps full multi-core width.
+        let mut args = parse(&[], alloc).expect("empty");
+        let mode = apply_env(&mut args, Some("per-test"), None, None).expect("per-test");
+        assert_eq!(mode, ProcessMode::PerTest);
+        assert_eq!(args.config(8).expect("config").width, 8);
+
+        // Opt-out `BLAZE_TEST_PROCESSES=one` caps execution to width 1.
+        let mut args = parse(&[], alloc).expect("empty");
+        let mode = apply_env(&mut args, Some("one"), Some("15s"), Some(FailFast::On)).expect("one");
+        assert_eq!(mode, ProcessMode::One);
+        let cfg = args.config(8).expect("config");
+        assert_eq!(cfg.width, 1);
+        assert_eq!(cfg.deadline, Nanos(15_000_000_000));
+        assert_eq!(cfg.fail_fast, FailFast::On);
+
+        // Explicit `--deadline` overrides `BLAZE_TEST_TIMEOUT`, while invalid `BLAZE_TEST_TIMEOUT` is still refused (Rule 3).
+        let mut args = parse(&["--deadline", "500ms"], alloc).expect("deadline");
+        apply_env(&mut args, None, Some("15s"), None).expect("explicit deadline wins");
+        assert_eq!(args.deadline, Nanos(500_000_000));
+        assert_eq!(
+            apply_env(&mut args, None, Some("0ms"), None),
+            Err(TestArgsError::BadEnv {
+                var: "BLAZE_TEST_TIMEOUT",
+                value: "0ms",
+                want: "a time of at least 1 ms: `30`, `30s` or `500ms`",
+            })
+        );
+
+        // `BLAZE_TEST_PROCESSES=one` + `--test-threads 4` is refused by name, never silently ignored.
+        let mut args = parse(&["--test-threads", "4"], alloc).expect("threads 4");
+        assert_eq!(
+            apply_env(&mut args, Some("one"), None, None),
+            Err(TestArgsError::ProcessesOneThreads { threads: 4 })
+        );
+
+        // Unknown `BLAZE_TEST_PROCESSES` value is refused by name.
+        let mut args = parse(&[], alloc).expect("empty");
+        assert_eq!(
+            apply_env(&mut args, Some("threads"), None, None),
+            Err(TestArgsError::BadEnv {
+                var: "BLAZE_TEST_PROCESSES",
+                value: "threads",
+                want: "`per-test` or `one`",
+            })
+        );
+
+        // Conflicting pre-`--` `--fail-fast` and post-`--` `--no-fail-fast` is refused by name.
+        let mut args = parse(&["--no-fail-fast"], alloc).expect("no-fail-fast");
+        assert_eq!(
+            apply_env(&mut args, None, None, Some(FailFast::On)),
+            Err(TestArgsError::FailFastBoth)
+        );
     }
 }

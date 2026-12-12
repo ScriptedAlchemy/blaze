@@ -1,0 +1,3384 @@
+//! Native fixed-width Bitvector CDCL + LRAT proof-carrying verification kernel.
+//!
+//! # Architecture (Zero TCB Expansion)
+//! 1. **Tiny Independent LRAT/RUP Checker ([`verify_lrat_text`]):** zero search, zero heuristics,
+//!    strict DIMACS CNF + LRAT parser and linear Reverse Unit Propagation (RUP) verifier.
+//! 2. **Exact 2's-Complement Bit-Blaster:** AIG / Tseitin CNF lowering for `1..=64`-bit
+//!    bitvectors with algebraic simplification, structural gate CSE, shared restoring `UDiv`/`URem`,
+//!    and fast paths for power-of-2 multiply/divide/remainder and constant shifts.
+//! 3. **Proof-Producing CDCL SAT Solver:** 2-watched-literal BCP with blocker literals, VSIDS
+//!    binary max-heap, phase saving, 1-UIP conflict analysis with iterative clause minimization,
+//!    Luby restarts, and unified topological LRAT hint generation.
+//! 4. **Self-Check Gate (Rule 74):** before [`prove_bv`] returns [`BvVerdict::Proved`], it runs
+//!    [`verify_lrat_text`] on the emitted CNF + LRAT text when `opts.verify_fresh` is set.
+
+use blaze_int::{Int, idx, len32};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AString, AVec, Alloc, format_in};
+
+use crate::guarded::{Guarded, guard};
+
+// =================================================================================================
+// Public Bitvector IR & Builder API
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BvId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PredId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BvBinOp {
+    Add,
+    Sub,
+    Mul,
+    UDiv,
+    URem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    LShr,
+    AShr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BvUnOp {
+    Not,
+    Neg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BvCmp {
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Ugt,
+    Uge,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BvTerm {
+    Var { idx: u32, width: u8 },
+    Const { val: u64, width: u8 },
+    BinOp { op: BvBinOp, lhs: BvId, rhs: BvId, width: u8 },
+    UnOp { op: BvUnOp, inner: BvId, width: u8 },
+    Ite { cond: PredId, then_v: BvId, else_v: BvId, width: u8 },
+    ZExt { inner: BvId, to_width: u8 },
+    SExt { inner: BvId, to_width: u8 },
+    Trunc { inner: BvId, to_width: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BvPred {
+    BoolVar(u32),
+    Const(bool),
+    Not(PredId),
+    And(PredId, PredId),
+    Or(PredId, PredId),
+    Xor(PredId, PredId),
+    Implies(PredId, PredId),
+    Iff(PredId, PredId),
+    Cmp { op: BvCmp, lhs: BvId, rhs: BvId },
+}
+
+pub struct BvBuilder<'a> {
+    alloc: Alloc<'a>,
+    names: Guarded<'a, String>,
+    bv_var_names: Guarded<'a, Vec<core::ops::Range<usize>>>,
+    bv_var_widths: Guarded<'a, Vec<u8>>,
+    bool_var_names: Guarded<'a, Vec<core::ops::Range<usize>>>,
+    terms: Guarded<'a, Vec<BvTerm>>,
+    preds: Guarded<'a, Vec<BvPred>>,
+    assumes: Guarded<'a, Vec<PredId>>,
+    goal: Option<PredId>,
+}
+
+impl<'a> BvBuilder<'a> {
+    pub fn new_in(alloc: Alloc<'a>) -> Self {
+        Self {
+            alloc,
+            names: guard(String::new(), alloc),
+            bv_var_names: guard(Vec::new(), alloc),
+            bv_var_widths: guard(Vec::new(), alloc),
+            bool_var_names: guard(Vec::new(), alloc),
+            terms: guard(Vec::new(), alloc),
+            preds: guard(Vec::new(), alloc),
+            assumes: guard(Vec::new(), alloc),
+            goal: None,
+        }
+    }
+
+    pub fn add_bv_var(&mut self, name: &str, width: u8) -> BvId {
+        with alloc = self.alloc {
+            let var_idx = count32(self.bv_var_names.0.len());
+            let start = self.names.0.len();
+            self.names.0.push_str(name);
+            self.bv_var_names.0.push(start..self.names.0.len());
+            self.bv_var_widths.0.push(width);
+            self.push_term(BvTerm::Var { idx: var_idx, width })
+        }
+    }
+
+    pub fn add_bool_var(&mut self, name: &str) -> PredId {
+        with alloc = self.alloc {
+            let var_idx = count32(self.bool_var_names.0.len());
+            let start = self.names.0.len();
+            self.names.0.push_str(name);
+            self.bool_var_names.0.push(start..self.names.0.len());
+            self.push_pred(BvPred::BoolVar(var_idx))
+        }
+    }
+
+    pub fn bv_const(&mut self, val: u64, width: u8) -> BvId {
+        let masked = val & width_mask(width);
+        self.push_term(BvTerm::Const { val: masked, width })
+    }
+
+    pub fn bv_bin(&mut self, op: BvBinOp, lhs: BvId, rhs: BvId) -> BvId {
+        let width = self.term_width(lhs);
+        self.push_term(BvTerm::BinOp { op, lhs, rhs, width })
+    }
+
+    pub fn bv_un(&mut self, op: BvUnOp, inner: BvId) -> BvId {
+        let width = self.term_width(inner);
+        self.push_term(BvTerm::UnOp { op, inner, width })
+    }
+
+    pub fn bv_ite(&mut self, cond: PredId, then_v: BvId, else_v: BvId) -> BvId {
+        let width = self.term_width(then_v);
+        self.push_term(BvTerm::Ite { cond, then_v, else_v, width })
+    }
+
+    pub fn bv_zext(&mut self, inner: BvId, to_width: u8) -> BvId {
+        self.push_term(BvTerm::ZExt { inner, to_width })
+    }
+
+    pub fn bv_sext(&mut self, inner: BvId, to_width: u8) -> BvId {
+        self.push_term(BvTerm::SExt { inner, to_width })
+    }
+
+    pub fn bv_trunc(&mut self, inner: BvId, to_width: u8) -> BvId {
+        self.push_term(BvTerm::Trunc { inner, to_width })
+    }
+
+    pub fn pred_const(&mut self, v: bool) -> PredId {
+        self.push_pred(BvPred::Const(v))
+    }
+
+    pub fn pred_not(&mut self, p: PredId) -> PredId {
+        self.push_pred(BvPred::Not(p))
+    }
+
+    pub fn pred_and(&mut self, a: PredId, b: PredId) -> PredId {
+        self.push_pred(BvPred::And(a, b))
+    }
+
+    pub fn pred_or(&mut self, a: PredId, b: PredId) -> PredId {
+        self.push_pred(BvPred::Or(a, b))
+    }
+
+    pub fn pred_xor(&mut self, a: PredId, b: PredId) -> PredId {
+        self.push_pred(BvPred::Xor(a, b))
+    }
+
+    pub fn pred_implies(&mut self, a: PredId, b: PredId) -> PredId {
+        self.push_pred(BvPred::Implies(a, b))
+    }
+
+    pub fn pred_iff(&mut self, a: PredId, b: PredId) -> PredId {
+        self.push_pred(BvPred::Iff(a, b))
+    }
+
+    pub fn cmp(&mut self, op: BvCmp, lhs: BvId, rhs: BvId) -> PredId {
+        self.push_pred(BvPred::Cmp { op, lhs, rhs })
+    }
+
+    pub fn add_assume(&mut self, p: PredId) {
+        with alloc = self.alloc {
+            self.assumes.0.push(p);
+        }
+    }
+
+    pub fn set_goal(&mut self, p: PredId) {
+        self.goal = Some(p);
+    }
+
+    pub fn term_width(&self, id: BvId) -> u8 {
+        match self.terms.0[idx(id.0)] {
+            BvTerm::Var { width, .. }
+            | BvTerm::Const { width, .. }
+            | BvTerm::BinOp { width, .. }
+            | BvTerm::UnOp { width, .. }
+            | BvTerm::Ite { width, .. } => width,
+            BvTerm::ZExt { to_width, .. }
+            | BvTerm::SExt { to_width, .. }
+            | BvTerm::Trunc { to_width, .. } => to_width,
+        }
+    }
+
+    pub fn num_bv_vars(&self) -> u32 {
+        count32(self.bv_var_names.0.len())
+    }
+
+    pub fn num_bool_vars(&self) -> u32 {
+        count32(self.bool_var_names.0.len())
+    }
+
+    pub fn eval_term(&self, id: BvId, bv_env: &[u64], bool_env: &[bool]) -> u64 {
+        match self.terms.0[idx(id.0)] {
+            BvTerm::Var { idx: v, width } => bv_env[idx(v)] & width_mask(width),
+            BvTerm::Const { val, width } => val & width_mask(width),
+            BvTerm::BinOp { op, lhs, rhs, width } => {
+                let mask = width_mask(width);
+                let a = self.eval_term(lhs, bv_env, bool_env) & mask;
+                let b = self.eval_term(rhs, bv_env, bool_env) & mask;
+                match op {
+                    BvBinOp::Add => a.wrapping_add(b) & mask,
+                    BvBinOp::Sub => a.wrapping_sub(b) & mask,
+                    BvBinOp::Mul => a.wrapping_mul(b) & mask,
+                    BvBinOp::UDiv => {
+                        if b == 0 {
+                            0
+                        } else {
+                            (a / b) & mask
+                        }
+                    }
+                    BvBinOp::URem => {
+                        if b == 0 {
+                            a
+                        } else {
+                            (a % b) & mask
+                        }
+                    }
+                    BvBinOp::BitAnd => (a & b) & mask,
+                    BvBinOp::BitOr => (a | b) & mask,
+                    BvBinOp::BitXor => (a ^ b) & mask,
+                    BvBinOp::Shl => {
+                        if b >= u64::from(width) {
+                            0
+                        } else {
+                            let shift: u32 = b.truncate_to();
+                            a.wrapping_shl(shift) & mask
+                        }
+                    }
+                    BvBinOp::LShr => {
+                        if b >= u64::from(width) {
+                            0
+                        } else {
+                            let shift: u32 = b.truncate_to();
+                            a.wrapping_shr(shift) & mask
+                        }
+                    }
+                    BvBinOp::AShr => {
+                        let sign_set = width > 0 && ((a >> (width - 1)) & 1) != 0;
+                        if b >= u64::from(width) {
+                            if sign_set { mask } else { 0 }
+                        } else {
+                            let shift: u32 = b.truncate_to();
+                            let signed = sign_extend_u64(a, width);
+                            (signed >> shift).cast_unsigned() & mask
+                        }
+                    }
+                }
+            }
+            BvTerm::UnOp { op, inner, width } => {
+                let mask = width_mask(width);
+                let a = self.eval_term(inner, bv_env, bool_env) & mask;
+                match op {
+                    BvUnOp::Not => (!a) & mask,
+                    BvUnOp::Neg => a.wrapping_neg() & mask,
+                }
+            }
+            BvTerm::Ite { cond, then_v, else_v, width } => {
+                let mask = width_mask(width);
+                if self.eval_pred(cond, bv_env, bool_env) {
+                    self.eval_term(then_v, bv_env, bool_env) & mask
+                } else {
+                    self.eval_term(else_v, bv_env, bool_env) & mask
+                }
+            }
+            BvTerm::ZExt { inner, to_width } => {
+                let in_w = self.term_width(inner);
+                let a = self.eval_term(inner, bv_env, bool_env) & width_mask(in_w);
+                a & width_mask(to_width)
+            }
+            BvTerm::SExt { inner, to_width } => {
+                let in_w = self.term_width(inner);
+                let a = self.eval_term(inner, bv_env, bool_env) & width_mask(in_w);
+                sign_extend_u64(a, in_w).cast_unsigned() & width_mask(to_width)
+            }
+            BvTerm::Trunc { inner, to_width } => {
+                self.eval_term(inner, bv_env, bool_env) & width_mask(to_width)
+            }
+        }
+    }
+
+    pub fn eval_pred(&self, id: PredId, bv_env: &[u64], bool_env: &[bool]) -> bool {
+        match self.preds.0[idx(id.0)] {
+            BvPred::BoolVar(v) => bool_env[idx(v)],
+            BvPred::Const(c) => c,
+            BvPred::Not(p) => !self.eval_pred(p, bv_env, bool_env),
+            BvPred::And(a, b) => {
+                self.eval_pred(a, bv_env, bool_env) && self.eval_pred(b, bv_env, bool_env)
+            }
+            BvPred::Or(a, b) => {
+                self.eval_pred(a, bv_env, bool_env) || self.eval_pred(b, bv_env, bool_env)
+            }
+            BvPred::Xor(a, b) => {
+                self.eval_pred(a, bv_env, bool_env) ^ self.eval_pred(b, bv_env, bool_env)
+            }
+            BvPred::Implies(a, b) => {
+                !self.eval_pred(a, bv_env, bool_env) || self.eval_pred(b, bv_env, bool_env)
+            }
+            BvPred::Iff(a, b) => {
+                self.eval_pred(a, bv_env, bool_env) == self.eval_pred(b, bv_env, bool_env)
+            }
+            BvPred::Cmp { op, lhs, rhs } => {
+                let w = self.term_width(lhs);
+                let mask = width_mask(w);
+                let a = self.eval_term(lhs, bv_env, bool_env) & mask;
+                let b = self.eval_term(rhs, bv_env, bool_env) & mask;
+                match op {
+                    BvCmp::Eq => a == b,
+                    BvCmp::Ne => a != b,
+                    BvCmp::Ult => a < b,
+                    BvCmp::Ule => a <= b,
+                    BvCmp::Ugt => a > b,
+                    BvCmp::Uge => a >= b,
+                    BvCmp::Slt => sign_extend_u64(a, w) < sign_extend_u64(b, w),
+                    BvCmp::Sle => sign_extend_u64(a, w) <= sign_extend_u64(b, w),
+                    BvCmp::Sgt => sign_extend_u64(a, w) > sign_extend_u64(b, w),
+                    BvCmp::Sge => sign_extend_u64(a, w) >= sign_extend_u64(b, w),
+                }
+            }
+        }
+    }
+
+    fn push_term(&mut self, term: BvTerm) -> BvId {
+        with alloc = self.alloc {
+            let id = count32(self.terms.0.len());
+            self.terms.0.push(term);
+            BvId(id)
+        }
+    }
+
+    fn push_pred(&mut self, pred: BvPred) -> PredId {
+        with alloc = self.alloc {
+            let id = count32(self.preds.0.len());
+            self.preds.0.push(pred);
+            PredId(id)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BvOpts {
+    pub max_conflicts: u32,
+    pub max_vars: u32,
+    pub verify_fresh: bool,
+}
+
+impl BvOpts {
+    #[must_use]
+    pub const fn default_fast() -> Self {
+        Self { max_conflicts: 20_000, max_vars: 250_000, verify_fresh: true }
+    }
+}
+
+impl Default for BvOpts {
+    fn default() -> Self {
+        Self::default_fast()
+    }
+}
+
+/// Telemetry from [`trim_lrat_proof`] (OOPSLA '25 `bv_decide`-style backward-mark LRAT trim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LratTrimStats {
+    pub original_steps: u32,
+    pub trimmed_steps: u32,
+}
+
+#[derive(Debug)]
+pub struct LratCert<'a> {
+    pub num_vars: u32,
+    pub num_orig_clauses: u32,
+    pub num_proof_steps: u32,
+    pub trim_stats: LratTrimStats,
+    pub cnf_text: AString<'a>,
+    pub lrat_text: AString<'a>,
+    pub fresh_verified: bool,
+    pub conflicts: u32,
+}
+
+#[derive(Debug)]
+pub struct BvCounterexample<'a> {
+    pub bv_values: AVec<'a, (AString<'a>, u8, u64)>,
+    pub bool_values: AVec<'a, (AString<'a>, bool)>,
+}
+
+#[derive(Debug)]
+pub enum BvVerdict<'a> {
+    Proved(LratCert<'a>),
+    Refuted(BvCounterexample<'a>),
+    BudgetExceeded { conflicts: u32 },
+    Refused { reason: AString<'a> },
+}
+
+#[inline]
+const fn width_mask(width: u8) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else if width == 0 {
+        0
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+#[inline]
+const fn sign_extend_u64(val: u64, from_width: u8) -> i64 {
+    if from_width == 0 {
+        return 0;
+    }
+    let mask = width_mask(from_width);
+    let masked = val & mask;
+    if from_width >= 64 {
+        return masked.cast_signed();
+    }
+    let sign_bit = 1u64 << (from_width - 1);
+    if (masked & sign_bit) != 0 {
+        (masked | !mask).cast_signed()
+    } else {
+        masked.cast_signed()
+    }
+}
+
+#[inline]
+fn count32(len: usize) -> u32 {
+    match len32(len) {
+        Ok(n) => n,
+        Err(e) => e.stop(),
+    }
+}
+
+// =================================================================================================
+// === TCB START: Independent LRAT/RUP Checker (Zero Search, Zero Heuristics) ===
+// =================================================================================================
+
+/// Maximum clause ID gap in a single LRAT step (guards against OOM on corrupt inputs).
+const MAX_LRAT_ID_GAP: u32 = 1_048_576;
+
+/// Independent trusted LRAT/RUP proof verifier over standard DIMACS CNF and LRAT proof text.
+/// Returns `Ok(steps_verified)` iff every addition passes RUP and derives the empty clause `[]`.
+pub fn verify_lrat_text<'a>(
+    cnf_text: &str,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> Result<u32, AString<'a>> {
+    with alloc = alloc {
+        let mut num_vars: Option<u32> = None;
+        let mut declared_clauses: u32 = 0;
+        let mut lit_pool: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
+        let mut clauses: Guarded<'a, Vec<Option<(u32, u32)>>> = guard(Vec::new(), alloc);
+        clauses.0.push(None); // 1-indexed ClauseIds
+        let mut cur_start: u32 = 0;
+        let mut in_clause = false;
+
+        for raw_line in cnf_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
+            }
+            if line.starts_with('p') {
+                if num_vars.is_some() {
+                    return Err(format_in!(alloc, "duplicate DIMACS header"));
+                }
+                let mut it = line.split_ascii_whitespace();
+                let (p_tok, cnf_tok, v_tok, c_tok) = (it.next(), it.next(), it.next(), it.next());
+                if p_tok != Some("p") || cnf_tok != Some("cnf") || it.next().is_some() {
+                    return Err(format_in!(alloc, "malformed DIMACS header: {line}"));
+                }
+                let nv = parse_u32_tok(v_tok, alloc)?;
+                let nc = parse_u32_tok(c_tok, alloc)?;
+                if nv > i32::MAX.cast_unsigned() {
+                    return Err(format_in!(alloc, "CNF num_vars {nv} exceeds i32::MAX"));
+                }
+                num_vars = Some(nv);
+                declared_clauses = nc;
+                clauses.0.reserve(idx(nc));
+                continue;
+            }
+            let Some(nv) = num_vars else {
+                return Err(format_in!(alloc, "CNF literals appeared before `p cnf` header"));
+            };
+            for tok in line.split_ascii_whitespace() {
+                let lit = parse_i32_tok(Some(tok), alloc)?;
+                if lit == 0 {
+                    let end = count32(lit_pool.0.len());
+                    clauses.0.push(Some((cur_start, end - cur_start)));
+                    cur_start = end;
+                    in_clause = false;
+                } else {
+                    let var = lit.unsigned_abs();
+                    if var == 0 || var > nv {
+                        return Err(format_in!(alloc, "CNF literal {lit} out of range 1..={nv}"));
+                    }
+                    lit_pool.0.push(lit);
+                    in_clause = true;
+                }
+            }
+        }
+        if in_clause {
+            return Err(format_in!(alloc, "unterminated clause at end of CNF"));
+        }
+        let Some(nv) = num_vars else {
+            return Err(format_in!(alloc, "missing `p cnf` header"));
+        };
+        let parsed_clauses = count32(clauses.0.len()) - 1;
+        if parsed_clauses != declared_clauses {
+            return Err(format_in!(alloc, "CNF declared {declared_clauses} clauses, found {parsed_clauses}"));
+        }
+        verify_lrat_unsat(nv, parsed_clauses, lit_pool, clauses, lrat_text, alloc)
+    }
+}
+
+fn verify_lrat_unsat<'a>(
+    num_vars: u32,
+    num_orig_clauses: u32,
+    mut lit_pool: Guarded<'a, Vec<i32>>,
+    mut clauses: Guarded<'a, Vec<Option<(u32, u32)>>>,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> Result<u32, AString<'a>> {
+    with alloc = alloc {
+        let mut vals: Guarded<'a, Vec<i8>> = guard(Vec::from_elem(0i8, idx(num_vars) + 1), alloc);
+        let mut trail: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
+        let mut step_lits: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
+        let mut step_hints: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
+        let mut max_id = num_orig_clauses;
+        let mut steps_verified: u32 = 0;
+        let mut derived_empty = false;
+
+        for raw_line in lrat_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
+            }
+            let mut it = line.split_ascii_whitespace();
+            let id = parse_u32_tok(it.next(), alloc)?;
+            if id == 0 {
+                return Err(format_in!(alloc, "LRAT step ID must be positive"));
+            }
+            let Some(second) = it.next() else {
+                return Err(format_in!(alloc, "truncated LRAT line for step {id}"));
+            };
+            if second == "d" {
+                let mut saw_zero = false;
+                for tok in it.by_ref() {
+                    let del_id = parse_u32_tok(Some(tok), alloc)?;
+                    if del_id == 0 {
+                        saw_zero = true;
+                        break;
+                    }
+                    if idx(del_id) >= clauses.0.len() || clauses.0[idx(del_id)].is_none() {
+                        return Err(format_in!(alloc, "LRAT delete {id}: inactive clause {del_id}"));
+                    }
+                    clauses.0[idx(del_id)] = None;
+                }
+                if !saw_zero || it.next().is_some() {
+                    return Err(format_in!(alloc, "LRAT delete {id}: malformed terminator"));
+                }
+                continue;
+            }
+
+            if id <= max_id || id - max_id > MAX_LRAT_ID_GAP {
+                return Err(format_in!(alloc, "LRAT clause ID {id} invalid (max {max_id})"));
+            }
+
+            step_lits.0.clear();
+            step_hints.0.clear();
+            let mut saw_clause_zero = false;
+            for tok in core::iter::once(second).chain(it.by_ref()) {
+                let lit = parse_i32_tok(Some(tok), alloc)?;
+                if lit == 0 {
+                    saw_clause_zero = true;
+                    break;
+                }
+                let var = lit.unsigned_abs();
+                if var == 0 || var > num_vars {
+                    return Err(format_in!(alloc, "LRAT literal {lit} out of range"));
+                }
+                step_lits.0.push(lit);
+            }
+            if !saw_clause_zero {
+                return Err(format_in!(alloc, "LRAT step {id} missing clause terminator 0"));
+            }
+
+            let mut saw_hint_zero = false;
+            for tok in it.by_ref() {
+                let h = parse_i32_tok(Some(tok), alloc)?;
+                if h == 0 {
+                    saw_hint_zero = true;
+                    break;
+                }
+                if h < 0 {
+                    return Err(format_in!(alloc, "LRAT step {id}: RAT hint {h} unsupported"));
+                }
+                step_hints.0.push(h.cast_unsigned());
+            }
+            if !saw_hint_zero || it.next().is_some() {
+                return Err(format_in!(alloc, "LRAT step {id}: malformed hint list"));
+            }
+
+            // RUP check: assume every literal in `step_lits` is FALSE and verify conflict via hints.
+            trail.0.clear();
+            for &lit in step_lits.0.as_slice() {
+                let v = tcb_lit_val(&vals.0, lit);
+                if v == 1 {
+                    tcb_undo(&mut vals.0, &mut trail.0);
+                    return Err(format_in!(alloc, "LRAT step {id}: tautological literal pair"));
+                }
+                if v == 0 {
+                    tcb_assign(&mut vals.0, &mut trail.0, -lit);
+                }
+            }
+
+            let mut conflict = false;
+            for &hint_id in step_hints.0.as_slice() {
+                if conflict {
+                    tcb_undo(&mut vals.0, &mut trail.0);
+                    return Err(format_in!(alloc, "LRAT step {id}: extra hint after conflict"));
+                }
+                let Some((start, len)) =
+                    (if idx(hint_id) < clauses.0.len() { clauses.0[idx(hint_id)] } else { None })
+                else {
+                    tcb_undo(&mut vals.0, &mut trail.0);
+                    return Err(format_in!(alloc, "LRAT step {id}: missing hint clause {hint_id}"));
+                };
+                let mut unit_lit: i32 = 0;
+                let mut unassigned: u32 = 0;
+                for &hlit in &lit_pool.0.as_slice()[idx(start)..idx(start + len)] {
+                    let v = tcb_lit_val(&vals.0, hlit);
+                    if v == 1 {
+                        tcb_undo(&mut vals.0, &mut trail.0);
+                        return Err(format_in!(alloc, "LRAT step {id}: satisfied hint {hint_id}"));
+                    }
+                    if v == 0 {
+                        if unassigned == 0 {
+                            unit_lit = hlit;
+                            unassigned = 1;
+                        } else if hlit != unit_lit {
+                            tcb_undo(&mut vals.0, &mut trail.0);
+                            return Err(format_in!(alloc, "LRAT step {id}: non-unit hint {hint_id}"));
+                        }
+                    }
+                }
+                if unassigned == 0 {
+                    conflict = true;
+                } else {
+                    tcb_assign(&mut vals.0, &mut trail.0, unit_lit);
+                }
+            }
+            tcb_undo(&mut vals.0, &mut trail.0);
+            if !conflict {
+                return Err(format_in!(alloc, "LRAT step {id}: RUP did not reach conflict"));
+            }
+
+            while clauses.0.len() <= idx(id) {
+                clauses.0.push(None);
+            }
+            let start = count32(lit_pool.0.len());
+            for &lit in step_lits.0.as_slice() {
+                lit_pool.0.push(lit);
+            }
+            clauses.0[idx(id)] = Some((start, count32(step_lits.0.len())));
+            max_id = id;
+            steps_verified += 1;
+            if step_lits.0.is_empty() {
+                derived_empty = true;
+            }
+        }
+
+        if !derived_empty {
+            return Err(format_in!(alloc, "LRAT proof did not derive the empty clause"));
+        }
+        Ok(steps_verified)
+    }
+}
+
+#[inline]
+fn tcb_lit_val(vals: &[i8], lit: i32) -> i8 {
+    let v = vals[idx(lit.unsigned_abs())];
+    if lit > 0 { v } else { -v }
+}
+
+#[inline]
+fn tcb_assign(vals: &mut [i8], trail: &mut Vec<u32>, lit: i32) using alloc: Alloc<'_> {
+    let var = lit.unsigned_abs();
+    vals[idx(var)] = if lit > 0 { 1 } else { -1 };
+    trail.push(var);
+}
+
+#[inline]
+fn tcb_undo(vals: &mut [i8], trail: &mut Vec<u32>) {
+    for &var in trail.as_slice() {
+        vals[idx(var)] = 0;
+    }
+    trail.clear();
+}
+
+fn parse_u32_tok<'a>(tok: Option<&str>, alloc: Alloc<'a>) -> Result<u32, AString<'a>> {
+    match tok {
+        Some(s) => s.parse::<u32>().map_err(|_| format_in!(alloc, "invalid u32 `{s}`")),
+        None => Err(format_in!(alloc, "unexpected end of line expecting u32")),
+    }
+}
+
+fn parse_i32_tok<'a>(tok: Option<&str>, alloc: Alloc<'a>) -> Result<i32, AString<'a>> {
+    match tok {
+        Some(s) => s.parse::<i32>().map_err(|_| format_in!(alloc, "invalid i32 `{s}`")),
+        None => Err(format_in!(alloc, "unexpected end of line expecting i32")),
+    }
+}
+
+// =================================================================================================
+// === TCB END ===
+// =================================================================================================
+
+// =================================================================================================
+// Untrusted Backward-Mark LRAT Proof Trimming (OOPSLA '25 `bv_decide` / `lrat-trim`, Zero TCB)
+// =================================================================================================
+
+#[derive(Clone, Copy)]
+struct ParsedLratStep {
+    orig_id: u32,
+    lit_start: u32,
+    lit_len: u32,
+    hint_start: u32,
+    hint_len: u32,
+}
+
+/// Parses `num_orig_clauses` from a DIMACS CNF header (`p cnf <num_vars> <num_clauses>`).
+fn parse_dimacs_clause_count<'a>(cnf_text: &str, alloc: Alloc<'a>) -> Result<u32, AString<'a>> {
+    for raw_line in cnf_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('c') {
+            continue;
+        }
+        if line.starts_with('p') {
+            let mut it = line.split_ascii_whitespace();
+            let (p_tok, cnf_tok, v_tok, c_tok) = (it.next(), it.next(), it.next(), it.next());
+            if p_tok != Some("p") || cnf_tok != Some("cnf") || it.next().is_some() {
+                return Err(format_in!(alloc, "malformed DIMACS header: {line}"));
+            }
+            let _nv = parse_u32_tok(v_tok, alloc)?;
+            return parse_u32_tok(c_tok, alloc);
+        }
+        return Err(format_in!(alloc, "CNF literals appeared before `p cnf` header"));
+    }
+    Err(format_in!(alloc, "missing `p cnf` header"))
+}
+
+/// Untrusted OOPSLA '25 (`bv_decide`-style) backward-mark LRAT proof trimmer.
+///
+/// Starting from the first empty-clause derivation step `[]`, walks LRAT hint dependencies
+/// backward to mark the exact reachable clause DAG, drops all unused derived clauses, deletion
+/// lines, and post-empty trailing steps, and compacts surviving clause IDs into a dense sequential
+/// range `num_orig_clauses + 1 ..= num_orig_clauses + trimmed_steps` (remapping every derived hint
+/// ID while preserving exact RUP propagation order).
+///
+/// Completely outside the TCB: the unmodified [`verify_lrat_text`] checker validates the trimmed
+/// proof identically with zero TCB expansion.
+pub fn trim_lrat_proof<'a>(
+    num_orig_clauses: u32,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, LratTrimStats), AString<'a>> {
+    with alloc = alloc {
+        let mut lit_pool: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
+        let mut hint_pool: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
+        let mut steps: Guarded<'a, Vec<ParsedLratStep>> = guard(Vec::new(), alloc);
+        let mut max_id = num_orig_clauses;
+        let mut first_empty_step: Option<usize> = None;
+
+        for raw_line in lrat_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('c') {
+                continue;
+            }
+            let mut it = line.split_ascii_whitespace();
+            let id = parse_u32_tok(it.next(), alloc)?;
+            if id == 0 {
+                return Err(format_in!(alloc, "trim_lrat_proof: LRAT step ID must be positive"));
+            }
+            let Some(second) = it.next() else {
+                return Err(format_in!(alloc, "trim_lrat_proof: truncated LRAT line for step {id}"));
+            };
+            if second == "d" {
+                let mut saw_zero = false;
+                for tok in it.by_ref() {
+                    let del_id = parse_u32_tok(Some(tok), alloc)?;
+                    if del_id == 0 {
+                        saw_zero = true;
+                        break;
+                    }
+                }
+                if !saw_zero || it.next().is_some() {
+                    return Err(format_in!(
+                        alloc,
+                        "trim_lrat_proof: LRAT delete {id}: malformed terminator"
+                    ));
+                }
+                continue;
+            }
+
+            if id <= max_id || id - max_id > MAX_LRAT_ID_GAP {
+                return Err(format_in!(
+                    alloc,
+                    "trim_lrat_proof: LRAT clause ID {id} invalid (max {max_id})"
+                ));
+            }
+
+            let lit_start = count32(lit_pool.0.len());
+            let mut saw_clause_zero = false;
+            for tok in core::iter::once(second).chain(it.by_ref()) {
+                let lit = parse_i32_tok(Some(tok), alloc)?;
+                if lit == 0 {
+                    saw_clause_zero = true;
+                    break;
+                }
+                lit_pool.0.push(lit);
+            }
+            if !saw_clause_zero {
+                return Err(format_in!(
+                    alloc,
+                    "trim_lrat_proof: LRAT step {id} missing clause terminator 0"
+                ));
+            }
+            let lit_len = count32(lit_pool.0.len()) - lit_start;
+
+            let hint_start = count32(hint_pool.0.len());
+            let mut saw_hint_zero = false;
+            for tok in it.by_ref() {
+                let h = parse_i32_tok(Some(tok), alloc)?;
+                if h == 0 {
+                    saw_hint_zero = true;
+                    break;
+                }
+                if h < 0 {
+                    return Err(format_in!(
+                        alloc,
+                        "trim_lrat_proof: LRAT step {id}: RAT hint {h} unsupported"
+                    ));
+                }
+                hint_pool.0.push(h.cast_unsigned());
+            }
+            if !saw_hint_zero || it.next().is_some() {
+                return Err(format_in!(
+                    alloc,
+                    "trim_lrat_proof: LRAT step {id}: malformed hint list"
+                ));
+            }
+            let hint_len = count32(hint_pool.0.len()) - hint_start;
+
+            let step_idx = steps.0.len();
+            steps.0.push(ParsedLratStep { orig_id: id, lit_start, lit_len, hint_start, hint_len });
+            max_id = id;
+            if lit_len == 0 && first_empty_step.is_none() {
+                first_empty_step = Some(step_idx);
+            }
+        }
+
+        let original_steps = count32(steps.0.len());
+        let Some(empty_idx) = first_empty_step else {
+            return Err(format_in!(
+                alloc,
+                "trim_lrat_proof: LRAT proof did not derive the empty clause"
+            ));
+        };
+
+        // Backward-mark reachable derived clauses starting from the first empty-clause derivation.
+        let mut used: Guarded<'a, Vec<bool>> = guard(Vec::from_elem(false, empty_idx + 1), alloc);
+        let mut work: Guarded<'a, Vec<usize>> = guard(Vec::new(), alloc);
+        if let Some(slot) = used.0.get_mut(empty_idx) {
+            *slot = true;
+        }
+        work.0.push(empty_idx);
+
+        while let Some(si) = work.0.pop() {
+            let Some(&step) = steps.0.get(si) else {
+                return Err(AString::from_str_in("trim_lrat_proof: step index out of bounds", alloc));
+            };
+            let h_start = idx(step.hint_start);
+            let h_end = h_start + idx(step.hint_len);
+            let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
+                return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
+            };
+            let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
+            for &h in hints {
+                if h <= num_orig_clauses {
+                    continue;
+                }
+                let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
+                    return Err(format_in!(
+                        alloc,
+                        "trim_lrat_proof: step {} references missing or non-preceding hint clause {h}",
+                        step.orig_id
+                    ));
+                };
+                if let Some(slot) = used.0.get_mut(dep_idx)
+                    && !*slot
+                {
+                    *slot = true;
+                    work.0.push(dep_idx);
+                }
+            }
+        }
+
+        // Assign dense sequential clause IDs starting at `num_orig_clauses + 1`.
+        let mut new_ids: Guarded<'a, Vec<u32>> = guard(Vec::from_elem(0u32, empty_idx + 1), alloc);
+        let mut next_id = num_orig_clauses;
+        let mut trimmed_steps: u32 = 0;
+        for (&is_used, id_slot) in used.0.iter().zip(new_ids.0.iter_mut()) {
+            if is_used {
+                let Some(assigned) = next_id.checked_add(1) else {
+                    return Err(format_in!(alloc, "trim_lrat_proof: LRAT clause ID overflow"));
+                };
+                next_id = assigned;
+                *id_slot = assigned;
+                trimmed_steps += 1;
+            }
+        }
+
+        let mut out = AString::with_capacity_in(lrat_text.len(), alloc);
+        for (si, ((&is_used, &new_id), &step)) in
+            used.0.iter().zip(new_ids.0.iter()).zip(steps.0.iter()).enumerate()
+        {
+            if !is_used {
+                continue;
+            }
+            push_u32(|ch| out.push(ch), new_id);
+            out.push(' ');
+            let l_start = idx(step.lit_start);
+            let l_end = l_start + idx(step.lit_len);
+            let Some(lits) = lit_pool.0.as_slice().get(l_start..l_end) else {
+                return Err(AString::from_str_in("trim_lrat_proof: literal slice out of bounds", alloc));
+            };
+            for &lit in lits {
+                push_i32(|ch| out.push(ch), lit);
+                out.push(' ');
+            }
+            out.push_str("0 ");
+            let h_start = idx(step.hint_start);
+            let h_end = h_start + idx(step.hint_len);
+            let Some(hints) = hint_pool.0.as_slice().get(h_start..h_end) else {
+                return Err(AString::from_str_in("trim_lrat_proof: hint slice out of bounds", alloc));
+            };
+            let prefix = steps.0.as_slice().get(..si).unwrap_or(&[]);
+            for &h in hints {
+                let mapped = if h <= num_orig_clauses {
+                    h
+                } else {
+                    let Ok(dep_idx) = prefix.binary_search_by_key(&h, |s| s.orig_id) else {
+                        return Err(AString::from_str_in(
+                            "trim_lrat_proof: marked derived hint must precede step",
+                            alloc,
+                        ));
+                    };
+                    let Some(&mapped_id) = new_ids.0.get(dep_idx) else {
+                        return Err(AString::from_str_in(
+                            "trim_lrat_proof: mapped hint index out of bounds",
+                            alloc,
+                        ));
+                    };
+                    mapped_id
+                };
+                push_u32(|ch| out.push(ch), mapped);
+                out.push(' ');
+            }
+            out.push_str("0\n");
+        }
+
+        Ok((out, LratTrimStats { original_steps, trimmed_steps }))
+    }
+}
+
+/// Convenience wrapper around [`trim_lrat_proof`] that reads `num_orig_clauses` directly from
+/// `cnf_text`'s DIMACS `p cnf` header.
+pub fn trim_lrat_for_cnf<'a>(
+    cnf_text: &str,
+    lrat_text: &str,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, LratTrimStats), AString<'a>> {
+    let num_orig_clauses = parse_dimacs_clause_count(cnf_text, alloc)?;
+    trim_lrat_proof(num_orig_clauses, lrat_text, alloc)
+}
+
+// =================================================================================================
+// Internal Literals, Wires & Compact Formatting
+// =================================================================================================
+
+/// Internal SAT literal: `var = raw >> 1`, `is_neg = (raw & 1) != 0`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Lit(u32);
+
+impl Lit {
+    #[inline]
+    const fn pos(var: u32) -> Self {
+        Self(var << 1)
+    }
+
+    #[inline]
+    const fn neg(var: u32) -> Self {
+        Self((var << 1) | 1)
+    }
+
+    #[inline]
+    const fn var(self) -> u32 {
+        self.0 >> 1
+    }
+
+    #[inline]
+    const fn is_neg(self) -> bool {
+        (self.0 & 1) != 0
+    }
+
+    #[inline]
+    const fn not(self) -> Self {
+        Self(self.0 ^ 1)
+    }
+
+    #[inline]
+    const fn to_dimacs(self) -> i32 {
+        let v = (self.var() + 1).cast_signed();
+        if self.is_neg() { -v } else { v }
+    }
+}
+
+/// Bit-blaster wire: either constant `TRUE`/`FALSE` or an active SAT literal.
+/// Encoding guarantees `Wire::not` is a branchless `^ 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Wire(u32);
+
+impl Wire {
+    const TRUE: Self = Self(u32::MAX - 1);
+    const FALSE: Self = Self(u32::MAX);
+
+    #[inline]
+    const fn from_bool(b: bool) -> Self {
+        if b { Self::TRUE } else { Self::FALSE }
+    }
+
+    #[inline]
+    const fn from_lit(lit: Lit) -> Self {
+        Self(lit.0)
+    }
+
+    #[inline]
+    const fn as_const(self) -> Option<bool> {
+        if self.0 == Self::TRUE.0 {
+            Some(true)
+        } else if self.0 == Self::FALSE.0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    const fn as_lit(self) -> Option<Lit> {
+        if self.0 >= Self::TRUE.0 { None } else { Some(Lit(self.0)) }
+    }
+
+    #[inline]
+    const fn not(self) -> Self {
+        Self(self.0 ^ 1)
+    }
+}
+
+/// Stack-allocated fixed-width bitvector of up to 64 wires (zero heap allocation per term).
+#[derive(Clone, Copy)]
+struct BitVec {
+    bits: [Wire; 64],
+    width: u8,
+}
+
+impl BitVec {
+    #[inline]
+    const fn zero(width: u8) -> Self {
+        Self { bits: [Wire::FALSE; 64], width }
+    }
+
+    #[inline]
+    fn from_const(val: u64, width: u8) -> Self {
+        let mut out = Self::zero(width);
+        let w = usize::from(width);
+        for i in 0..w {
+            if ((val >> i) & 1) != 0 {
+                out.bits[i] = Wire::TRUE;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn as_const(&self) -> Option<u64> {
+        let mut val = 0u64;
+        let w = usize::from(self.width);
+        for i in 0..w {
+            match self.bits[i].as_const() {
+                Some(true) => val |= 1u64 << i,
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        Some(val)
+    }
+}
+
+fn push_u32(mut push: impl FnMut(char), mut n: u32) {
+    if n == 0 {
+        push('0');
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = 0usize;
+    while n > 0 {
+        let digit = (n % 10).truncate_to::<u8>();
+        buf[i] = b'0' + digit;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        push(char::from(buf[i]));
+    }
+}
+
+fn push_i32(mut push: impl FnMut(char), n: i32) {
+    if n < 0 {
+        push('-');
+    }
+    push_u32(push, n.unsigned_abs());
+}
+
+// =================================================================================================
+// Structural Gate CSE Table (Open-Addressed Hash Table, Zero External Deps)
+// =================================================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GateKey {
+    tag: u8,
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+impl GateKey {
+    const EMPTY: Self = Self { tag: 0, a: 0, b: 0, c: 0 };
+
+    #[inline]
+    fn hash(self) -> usize {
+        let mut h = u64::from(self.tag).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= u64::from(self.a).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = h.rotate_left(27).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= u64::from(self.b).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        h = h.rotate_left(31).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= u64::from(self.c);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        idx(h.truncate_to::<u32>())
+    }
+}
+
+struct GateTable<'a> {
+    alloc: Alloc<'a>,
+    keys: Guarded<'a, Vec<GateKey>>,
+    vals: Guarded<'a, Vec<Lit>>,
+    len: usize,
+}
+
+impl<'a> GateTable<'a> {
+    fn new_in(alloc: Alloc<'a>) -> Self {
+        with alloc = alloc {
+            let cap = 1024usize;
+            Self {
+                alloc,
+                keys: guard(Vec::from_elem(GateKey::EMPTY, cap), alloc),
+                vals: guard(Vec::from_elem(Lit(0), cap), alloc),
+                len: 0,
+            }
+        }
+    }
+
+    fn get(&self, key: GateKey) -> Option<Lit> {
+        let mask = self.keys.0.len() - 1;
+        let mut slot = key.hash() & mask;
+        loop {
+            let existing = self.keys.0[slot];
+            if existing.tag == 0 {
+                return None;
+            }
+            if existing == key {
+                return Some(self.vals.0[slot]);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: GateKey, val: Lit) {
+        if (self.len + 1) * 10 >= self.keys.0.len() * 7 {
+            self.grow();
+        }
+        let mask = self.keys.0.len() - 1;
+        let mut slot = key.hash() & mask;
+        loop {
+            let existing = self.keys.0[slot];
+            if existing.tag == 0 {
+                self.keys.0[slot] = key;
+                self.vals.0[slot] = val;
+                self.len += 1;
+                return;
+            }
+            if existing == key {
+                self.vals.0[slot] = val;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        with alloc = self.alloc {
+            let new_cap = self.keys.0.len() * 2;
+            let mut new_keys = guard(Vec::from_elem(GateKey::EMPTY, new_cap), self.alloc);
+            let mut new_vals = guard(Vec::from_elem(Lit(0), new_cap), self.alloc);
+            let mask = new_cap - 1;
+            for i in 0..self.keys.0.len() {
+                let k = self.keys.0[i];
+                if k.tag == 0 {
+                    continue;
+                }
+                let mut slot = k.hash() & mask;
+                while new_keys.0[slot].tag != 0 {
+                    slot = (slot + 1) & mask;
+                }
+                new_keys.0[slot] = k;
+                new_vals.0[slot] = self.vals.0[i];
+            }
+            self.keys = new_keys;
+            self.vals = new_vals;
+        }
+    }
+}
+
+// =================================================================================================
+// Exact 2's-Complement Bit-Blaster (AIG / Tseitin CNF)
+// =================================================================================================
+
+struct BitBlaster<'a> {
+    alloc: Alloc<'a>,
+    max_vars: u32,
+    num_vars: u32,
+    clause_lits: Guarded<'a, Vec<Lit>>,
+    clause_spans: Guarded<'a, Vec<(u32, u32)>>,
+    gates: GateTable<'a>,
+    bv_var_bits: Guarded<'a, Vec<BitVec>>,
+    bool_var_wires: Guarded<'a, Vec<Wire>>,
+    term_memo: Guarded<'a, Vec<Option<BitVec>>>,
+    pred_memo: Guarded<'a, Vec<Option<Wire>>>,
+    divrem_cache: Guarded<'a, Vec<(BvId, BvId, BitVec, BitVec)>>,
+    overflowed: bool,
+}
+
+impl<'a> BitBlaster<'a> {
+    fn new_in(b: &BvBuilder<'_>, max_vars: u32, alloc: Alloc<'a>) -> Self {
+        with alloc = alloc {
+            let num_bv = b.bv_var_widths.0.len();
+            let num_bool = b.bool_var_names.0.len();
+            let mut bb = Self {
+                alloc,
+                max_vars,
+                num_vars: 0,
+                clause_lits: guard(Vec::new(), alloc),
+                clause_spans: guard(Vec::new(), alloc),
+                gates: GateTable::new_in(alloc),
+                bv_var_bits: guard(Vec::with_capacity(num_bv), alloc),
+                bool_var_wires: guard(Vec::with_capacity(num_bool), alloc),
+                term_memo: guard(Vec::from_elem(None, b.terms.0.len()), alloc),
+                pred_memo: guard(Vec::from_elem(None, b.preds.0.len()), alloc),
+                divrem_cache: guard(Vec::new(), alloc),
+                overflowed: false,
+            };
+            for i in 0..num_bv {
+                let width = b.bv_var_widths.0[i];
+                let mut bv = BitVec::zero(width);
+                let w = usize::from(width);
+                for bit in 0..w {
+                    let lit = bb.fresh_lit();
+                    bv.bits[bit] = Wire::from_lit(lit);
+                }
+                bb.bv_var_bits.0.push(bv);
+            }
+            for _ in 0..num_bool {
+                let lit = bb.fresh_lit();
+                bb.bool_var_wires.0.push(Wire::from_lit(lit));
+            }
+            bb
+        }
+    }
+
+    fn fresh_lit(&mut self) -> Lit {
+        if self.num_vars >= self.max_vars {
+            self.overflowed = true;
+            return Lit::pos(0);
+        }
+        let v = self.num_vars;
+        self.num_vars += 1;
+        Lit::pos(v)
+    }
+
+    fn emit_clause(&mut self, lits: &[Lit]) {
+        with alloc = self.alloc {
+            if self.overflowed {
+                return;
+            }
+            let start = count32(self.clause_lits.0.len());
+            let mut count: u32 = 0;
+            for &l in lits {
+                let mut dup = false;
+                for k in 0..count {
+                    let prev = self.clause_lits.0[idx(start + k)];
+                    if prev == l {
+                        dup = true;
+                        break;
+                    }
+                    if prev == l.not() {
+                        // Tautological clause: discard completely.
+                        self.clause_lits.0.truncate(idx(start));
+                        return;
+                    }
+                }
+                if !dup {
+                    self.clause_lits.0.push(l);
+                    count += 1;
+                }
+            }
+            self.clause_spans.0.push((start, count));
+        }
+    }
+
+    fn assert_true(&mut self, w: Wire) {
+        match w.as_const() {
+            Some(true) => {}
+            Some(false) => {
+                // Emit an explicit 1-variable contradiction `x /\ ~x` so CNF & LRAT are uniform.
+                let lit = if self.num_vars == 0 { self.fresh_lit() } else { Lit::pos(0) };
+                self.emit_clause(&[lit]);
+                self.emit_clause(&[lit.not()]);
+            }
+            None => {
+                if let Some(lit) = w.as_lit() {
+                    self.emit_clause(&[lit]);
+                }
+            }
+        }
+    }
+
+    fn mk_and(&mut self, a: Wire, b: Wire) -> Wire {
+        if a == Wire::FALSE || b == Wire::FALSE || a == b.not() {
+            return Wire::FALSE;
+        }
+        if a == Wire::TRUE {
+            return b;
+        }
+        if b == Wire::TRUE || a == b {
+            return a;
+        }
+        let la = a.as_lit().expect("non-const wire");
+        let lb = b.as_lit().expect("non-const wire");
+        let (x, y) = if la.0 <= lb.0 { (la, lb) } else { (lb, la) };
+        let key = GateKey { tag: 1, a: x.0, b: y.0, c: 0 };
+        if let Some(z) = self.gates.get(key) {
+            return Wire::from_lit(z);
+        }
+        let z = self.fresh_lit();
+        self.gates.insert(key, z);
+        self.emit_clause(&[z.not(), x]);
+        self.emit_clause(&[z.not(), y]);
+        self.emit_clause(&[z, x.not(), y.not()]);
+        Wire::from_lit(z)
+    }
+
+    fn mk_or(&mut self, a: Wire, b: Wire) -> Wire {
+        self.mk_and(a.not(), b.not()).not()
+    }
+
+    fn mk_xor(&mut self, a: Wire, b: Wire) -> Wire {
+        if a == Wire::FALSE {
+            return b;
+        }
+        if b == Wire::FALSE {
+            return a;
+        }
+        if a == Wire::TRUE {
+            return b.not();
+        }
+        if b == Wire::TRUE {
+            return a.not();
+        }
+        if a == b {
+            return Wire::FALSE;
+        }
+        if a == b.not() {
+            return Wire::TRUE;
+        }
+        let la = a.as_lit().expect("non-const wire");
+        let lb = b.as_lit().expect("non-const wire");
+        let flip = la.is_neg() ^ lb.is_neg();
+        let pa = Lit::pos(la.var());
+        let pb = Lit::pos(lb.var());
+        let (x, y) = if pa.0 <= pb.0 { (pa, pb) } else { (pb, pa) };
+        let key = GateKey { tag: 2, a: x.0, b: y.0, c: 0 };
+        let z = if let Some(cached) = self.gates.get(key) {
+            cached
+        } else {
+            let fresh = self.fresh_lit();
+            self.gates.insert(key, fresh);
+            self.emit_clause(&[fresh.not(), x, y]);
+            self.emit_clause(&[fresh.not(), x.not(), y.not()]);
+            self.emit_clause(&[fresh, x.not(), y]);
+            self.emit_clause(&[fresh, x, y.not()]);
+            fresh
+        };
+        let out = Wire::from_lit(z);
+        if flip { out.not() } else { out }
+    }
+
+    fn mk_ite(&mut self, c: Wire, t: Wire, e: Wire) -> Wire {
+        if c == Wire::TRUE || t == e {
+            return t;
+        }
+        if c == Wire::FALSE {
+            return e;
+        }
+        if t == Wire::TRUE {
+            return self.mk_or(c, e);
+        }
+        if t == Wire::FALSE {
+            return self.mk_and(c.not(), e);
+        }
+        if e == Wire::TRUE {
+            return self.mk_or(c.not(), t);
+        }
+        if e == Wire::FALSE {
+            return self.mk_and(c, t);
+        }
+        if t == e.not() {
+            return self.mk_xor(c, e);
+        }
+        let lc = c.as_lit().expect("non-const cond");
+        let lt = t.as_lit().expect("non-const then");
+        let le = e.as_lit().expect("non-const else");
+        let (nc, nt, ne) = if lc.is_neg() { (lc.not(), le, lt) } else { (lc, lt, le) };
+        let key = GateKey { tag: 3, a: nc.0, b: nt.0, c: ne.0 };
+        if let Some(cached) = self.gates.get(key) {
+            return Wire::from_lit(cached);
+        }
+        let z = self.fresh_lit();
+        self.gates.insert(key, z);
+        self.emit_clause(&[nc.not(), nt.not(), z]);
+        self.emit_clause(&[nc.not(), nt, z.not()]);
+        self.emit_clause(&[nc, ne.not(), z]);
+        self.emit_clause(&[nc, ne, z.not()]);
+        // Consensus clauses strengthen BCP when `nt == ne`.
+        self.emit_clause(&[nt.not(), ne.not(), z]);
+        self.emit_clause(&[nt, ne, z.not()]);
+        Wire::from_lit(z)
+    }
+
+    fn mk_maj(&mut self, a: Wire, b: Wire, c: Wire) -> Wire {
+        if a == b || a == c {
+            return a;
+        }
+        if b == c {
+            return b;
+        }
+        if a == b.not() {
+            return c;
+        }
+        if a == c.not() {
+            return b;
+        }
+        if b == c.not() {
+            return a;
+        }
+        if a == Wire::TRUE {
+            return self.mk_or(b, c);
+        }
+        if a == Wire::FALSE {
+            return self.mk_and(b, c);
+        }
+        if b == Wire::TRUE {
+            return self.mk_or(a, c);
+        }
+        if b == Wire::FALSE {
+            return self.mk_and(a, c);
+        }
+        if c == Wire::TRUE {
+            return self.mk_or(a, b);
+        }
+        if c == Wire::FALSE {
+            return self.mk_and(a, b);
+        }
+        let mut arr = [
+            a.as_lit().expect("non-const"),
+            b.as_lit().expect("non-const"),
+            c.as_lit().expect("non-const"),
+        ];
+        if arr[0].0 > arr[1].0 {
+            arr.swap(0, 1);
+        }
+        if arr[1].0 > arr[2].0 {
+            arr.swap(1, 2);
+        }
+        if arr[0].0 > arr[1].0 {
+            arr.swap(0, 1);
+        }
+        let key = GateKey { tag: 4, a: arr[0].0, b: arr[1].0, c: arr[2].0 };
+        if let Some(cached) = self.gates.get(key) {
+            return Wire::from_lit(cached);
+        }
+        let z = self.fresh_lit();
+        self.gates.insert(key, z);
+        self.emit_clause(&[arr[0].not(), arr[1].not(), z]);
+        self.emit_clause(&[arr[0].not(), arr[2].not(), z]);
+        self.emit_clause(&[arr[1].not(), arr[2].not(), z]);
+        self.emit_clause(&[arr[0], arr[1], z.not()]);
+        self.emit_clause(&[arr[0], arr[2], z.not()]);
+        self.emit_clause(&[arr[1], arr[2], z.not()]);
+        Wire::from_lit(z)
+    }
+
+    fn mk_full_adder(&mut self, a: Wire, b: Wire, cin: Wire) -> (Wire, Wire) {
+        if cin == Wire::FALSE {
+            let sum = self.mk_xor(a, b);
+            let cout = self.mk_and(a, b);
+            return (sum, cout);
+        }
+        if a == Wire::FALSE {
+            let sum = self.mk_xor(b, cin);
+            let cout = self.mk_and(b, cin);
+            return (sum, cout);
+        }
+        if b == Wire::FALSE {
+            let sum = self.mk_xor(a, cin);
+            let cout = self.mk_and(a, cin);
+            return (sum, cout);
+        }
+        if a == b.not() {
+            return (cin.not(), cin);
+        }
+        if cin == Wire::TRUE {
+            let sum = self.mk_xor(a, b).not();
+            let cout = self.mk_or(a, b);
+            return (sum, cout);
+        }
+        let p = self.mk_xor(a, b);
+        let sum = self.mk_xor(p, cin);
+        let cout = self.mk_maj(a, b, cin);
+        (sum, cout)
+    }
+
+    fn bv_add(&mut self, a: BitVec, b: BitVec, cin_init: Wire) -> (BitVec, Wire) {
+        let mut out = BitVec::zero(a.width);
+        let mut carry = cin_init;
+        let w = usize::from(a.width);
+        for i in 0..w {
+            let (s, c) = self.mk_full_adder(a.bits[i], b.bits[i], carry);
+            out.bits[i] = s;
+            carry = c;
+        }
+        (out, carry)
+    }
+
+    fn bv_not(&self, a: BitVec) -> BitVec {
+        let mut out = BitVec::zero(a.width);
+        let w = usize::from(a.width);
+        for i in 0..w {
+            out.bits[i] = a.bits[i].not();
+        }
+        out
+    }
+
+    fn bv_sub(&mut self, a: BitVec, b: BitVec) -> (BitVec, Wire) {
+        let nb = self.bv_not(b);
+        self.bv_add(a, nb, Wire::TRUE)
+    }
+
+    fn bv_shl_const(&self, a: BitVec, shift: usize) -> BitVec {
+        let mut out = BitVec::zero(a.width);
+        let w = usize::from(a.width);
+        if shift < w {
+            for j in shift..w {
+                out.bits[j] = a.bits[j - shift];
+            }
+        }
+        out
+    }
+
+    fn bv_lshr_const(&self, a: BitVec, shift: usize) -> BitVec {
+        let mut out = BitVec::zero(a.width);
+        let w = usize::from(a.width);
+        if shift < w {
+            for j in 0..(w - shift) {
+                out.bits[j] = a.bits[j + shift];
+            }
+        }
+        out
+    }
+
+    fn bv_ashr_const(&self, a: BitVec, shift: usize) -> BitVec {
+        let mut out = BitVec::zero(a.width);
+        let w = usize::from(a.width);
+        let sign = a.bits[w - 1];
+        for j in 0..w {
+            out.bits[j] = if shift < w && j + shift < w { a.bits[j + shift] } else { sign };
+        }
+        out
+    }
+
+    fn bv_shift(&mut self, op: BvBinOp, a: BitVec, b: BitVec) -> BitVec {
+        let w = usize::from(a.width);
+        let w_u64 = u64::from(a.width);
+        if let Some(k) = b.as_const() {
+            let shift = if k >= w_u64 { w } else { idx(k.truncate_to::<u32>()) };
+            return match op {
+                BvBinOp::Shl => self.bv_shl_const(a, shift),
+                BvBinOp::LShr => self.bv_lshr_const(a, shift),
+                BvBinOp::AShr => self.bv_ashr_const(a, shift),
+                BvBinOp::Add
+                | BvBinOp::Sub
+                | BvBinOp::Mul
+                | BvBinOp::UDiv
+                | BvBinOp::URem
+                | BvBinOp::BitAnd
+                | BvBinOp::BitOr
+                | BvBinOp::BitXor => unreachable!("non-shift op in bv_shift"),
+            };
+        }
+        let mut s_bits: usize = 0;
+        while (1usize << s_bits) < w {
+            s_bits += 1;
+        }
+        let w_const = BitVec::from_const(w_u64, a.width);
+        let in_range = self.bv_ult(b, w_const);
+        let ovf = in_range.not();
+        let sign = a.bits[w - 1];
+        let mut cur = a;
+        for stage in 0..s_bits {
+            let step = 1usize << stage;
+            let sel = b.bits[stage];
+            let mut next = BitVec::zero(a.width);
+            for j in 0..w {
+                let shifted = match op {
+                    BvBinOp::Shl => {
+                        if j >= step {
+                            cur.bits[j - step]
+                        } else {
+                            Wire::FALSE
+                        }
+                    }
+                    BvBinOp::LShr => {
+                        if j + step < w {
+                            cur.bits[j + step]
+                        } else {
+                            Wire::FALSE
+                        }
+                    }
+                    BvBinOp::AShr => {
+                        if j + step < w {
+                            cur.bits[j + step]
+                        } else {
+                            sign
+                        }
+                    }
+                    BvBinOp::Add
+                    | BvBinOp::Sub
+                    | BvBinOp::Mul
+                    | BvBinOp::UDiv
+                    | BvBinOp::URem
+                    | BvBinOp::BitAnd
+                    | BvBinOp::BitOr
+                    | BvBinOp::BitXor => unreachable!("non-shift op in bv_shift"),
+                };
+                next.bits[j] = self.mk_ite(sel, shifted, cur.bits[j]);
+            }
+            cur = next;
+        }
+        let fill = if op == BvBinOp::AShr { sign } else { Wire::FALSE };
+        let mut out = BitVec::zero(a.width);
+        for j in 0..w {
+            out.bits[j] = self.mk_ite(ovf, fill, cur.bits[j]);
+        }
+        out
+    }
+
+    fn bv_mul_const(&mut self, a: BitVec, c: u64) -> BitVec {
+        let masked = c & width_mask(a.width);
+        if masked == 0 {
+            return BitVec::zero(a.width);
+        }
+        if masked == 1 {
+            return a;
+        }
+        if masked.is_power_of_two() {
+            let shift = idx(masked.trailing_zeros());
+            return self.bv_shl_const(a, shift);
+        }
+        let mut acc = BitVec::zero(a.width);
+        let w = usize::from(a.width);
+        for i in 0..w {
+            if ((masked >> i) & 1) != 0 {
+                let shifted = self.bv_shl_const(a, i);
+                let (sum, _) = self.bv_add(acc, shifted, Wire::FALSE);
+                acc = sum;
+            }
+        }
+        acc
+    }
+
+    fn bv_mul(&mut self, a: BitVec, b: BitVec) -> BitVec {
+        if let Some(c) = b.as_const() {
+            return self.bv_mul_const(a, c);
+        }
+        if let Some(c) = a.as_const() {
+            return self.bv_mul_const(b, c);
+        }
+        let mut acc = BitVec::zero(a.width);
+        let w = usize::from(a.width);
+        for i in 0..w {
+            let mut partial = BitVec::zero(a.width);
+            for j in i..w {
+                partial.bits[j] = self.mk_and(a.bits[j - i], b.bits[i]);
+            }
+            let (sum, _) = self.bv_add(acc, partial, Wire::FALSE);
+            acc = sum;
+        }
+        acc
+    }
+
+    fn bv_udiv_urem(&mut self, lhs: BvId, rhs: BvId, a: BitVec, b: BitVec) -> (BitVec, BitVec) {
+        with alloc = self.alloc {
+            for i in 0..self.divrem_cache.0.len() {
+                let (cl, cr, cq, crem) = self.divrem_cache.0[i];
+                if cl == lhs && cr == rhs {
+                    return (cq, crem);
+                }
+            }
+            let w = usize::from(a.width);
+            let (q_res, r_res) = if let Some(c) = b.as_const() {
+                let masked = c & width_mask(a.width);
+                if masked == 0 {
+                    (BitVec::zero(a.width), a)
+                } else if masked == 1 {
+                    (a, BitVec::zero(a.width))
+                } else if masked.is_power_of_two() {
+                    let k = idx(masked.trailing_zeros());
+                    let q = self.bv_lshr_const(a, k);
+                    let mut r = BitVec::zero(a.width);
+                    for j in 0..k.min(w) {
+                        r.bits[j] = a.bits[j];
+                    }
+                    (q, r)
+                } else {
+                    self.bv_restoring_divrem(a, b, false)
+                }
+            } else {
+                self.bv_restoring_divrem(a, b, true)
+            };
+            self.divrem_cache.0.push((lhs, rhs, q_res, r_res));
+            (q_res, r_res)
+        }
+    }
+
+    fn bv_restoring_divrem(&mut self, a: BitVec, b: BitVec, check_zero: bool) -> (BitVec, BitVec) {
+        let w = usize::from(a.width);
+        let mut q = BitVec::zero(a.width);
+        let mut rem = BitVec::zero(a.width);
+        // Perform `w` restoring division steps using a (w + 1)-bit subtractor (`cand - b_ext`).
+        let mut b_not_ext = [Wire::TRUE; 65];
+        for j in 0..w {
+            b_not_ext[j] = b.bits[j].not();
+        }
+        for rev_i in 0..w {
+            let bit_idx = w - 1 - rev_i;
+            let mut cand = [Wire::FALSE; 65];
+            cand[0] = a.bits[bit_idx];
+            for j in 0..w {
+                cand[j + 1] = rem.bits[j];
+            }
+            let mut diff = [Wire::FALSE; 65];
+            let mut carry = Wire::TRUE;
+            for j in 0..=w {
+                let (s, c) = self.mk_full_adder(cand[j], b_not_ext[j], carry);
+                diff[j] = s;
+                carry = c;
+            }
+            // `carry == TRUE` iff `cand >= zext(b, w + 1)`.
+            q.bits[bit_idx] = carry;
+            let mut next_rem = BitVec::zero(a.width);
+            for j in 0..w {
+                next_rem.bits[j] = self.mk_ite(carry, diff[j], cand[j]);
+            }
+            rem = next_rem;
+        }
+
+        if !check_zero {
+            return (q, rem);
+        }
+        // Handle `b == 0` -> `UDiv(a, 0) = 0`, `URem(a, 0) = a`.
+        let mut any_b = Wire::FALSE;
+        for j in 0..w {
+            any_b = self.mk_or(any_b, b.bits[j]);
+        }
+        let b_is_zero = any_b.not();
+        let mut q_final = BitVec::zero(a.width);
+        let mut r_final = BitVec::zero(a.width);
+        for j in 0..w {
+            q_final.bits[j] = self.mk_and(any_b, q.bits[j]);
+            r_final.bits[j] = self.mk_ite(b_is_zero, a.bits[j], rem.bits[j]);
+        }
+        (q_final, r_final)
+    }
+
+    fn bv_eq(&mut self, a: BitVec, b: BitVec) -> Wire {
+        let w = usize::from(a.width);
+        let mut acc = [Wire::TRUE; 64];
+        for i in 0..w {
+            acc[i] = self.mk_xor(a.bits[i], b.bits[i]).not();
+        }
+        // Balanced reduction tree keeps circuit depth O(log w).
+        let mut count = w;
+        while count > 1 {
+            let mut next = 0usize;
+            let mut i = 0usize;
+            while i + 1 < count {
+                acc[next] = self.mk_and(acc[i], acc[i + 1]);
+                next += 1;
+                i += 2;
+            }
+            if i < count {
+                acc[next] = acc[i];
+                next += 1;
+            }
+            count = next;
+        }
+        if w == 0 { Wire::TRUE } else { acc[0] }
+    }
+
+    fn bv_ult(&mut self, a: BitVec, b: BitVec) -> Wire {
+        let w = usize::from(a.width);
+        let mut borrow = Wire::FALSE;
+        for i in 0..w {
+            borrow = self.mk_maj(a.bits[i].not(), b.bits[i], borrow);
+        }
+        borrow
+    }
+
+    fn bv_slt(&mut self, mut a: BitVec, mut b: BitVec) -> Wire {
+        let msb = usize::from(a.width) - 1;
+        a.bits[msb] = a.bits[msb].not();
+        b.bits[msb] = b.bits[msb].not();
+        self.bv_ult(a, b)
+    }
+
+    fn blast_term(&mut self, b: &BvBuilder<'_>, id: BvId) -> BitVec {
+        if let Some(cached) = self.term_memo.0[idx(id.0)] {
+            return cached;
+        }
+        let res = match b.terms.0[idx(id.0)] {
+            BvTerm::Var { idx: v, .. } => self.bv_var_bits.0[idx(v)],
+            BvTerm::Const { val, width } => BitVec::from_const(val, width),
+            BvTerm::BinOp { op, lhs, rhs, width } => {
+                let a = self.blast_term(b, lhs);
+                let rhs_bv = self.blast_term(b, rhs);
+                match op {
+                    BvBinOp::Add => {
+                        let (sum, _) = self.bv_add(a, rhs_bv, Wire::FALSE);
+                        sum
+                    }
+                    BvBinOp::Sub => {
+                        let (diff, _) = self.bv_sub(a, rhs_bv);
+                        diff
+                    }
+                    BvBinOp::Mul => self.bv_mul(a, rhs_bv),
+                    BvBinOp::UDiv => {
+                        let (q, _) = self.bv_udiv_urem(lhs, rhs, a, rhs_bv);
+                        q
+                    }
+                    BvBinOp::URem => {
+                        let (_, r) = self.bv_udiv_urem(lhs, rhs, a, rhs_bv);
+                        r
+                    }
+                    BvBinOp::BitAnd => {
+                        let mut out = BitVec::zero(width);
+                        for i in 0..usize::from(width) {
+                            out.bits[i] = self.mk_and(a.bits[i], rhs_bv.bits[i]);
+                        }
+                        out
+                    }
+                    BvBinOp::BitOr => {
+                        let mut out = BitVec::zero(width);
+                        for i in 0..usize::from(width) {
+                            out.bits[i] = self.mk_or(a.bits[i], rhs_bv.bits[i]);
+                        }
+                        out
+                    }
+                    BvBinOp::BitXor => {
+                        let mut out = BitVec::zero(width);
+                        for i in 0..usize::from(width) {
+                            out.bits[i] = self.mk_xor(a.bits[i], rhs_bv.bits[i]);
+                        }
+                        out
+                    }
+                    BvBinOp::Shl | BvBinOp::LShr | BvBinOp::AShr => {
+                        self.bv_shift(op, a, rhs_bv)
+                    }
+                }
+            }
+            BvTerm::UnOp { op, inner, width } => {
+                let a = self.blast_term(b, inner);
+                match op {
+                    BvUnOp::Not => self.bv_not(a),
+                    BvUnOp::Neg => {
+                        let na = self.bv_not(a);
+                        let (neg, _) = self.bv_add(BitVec::zero(width), na, Wire::TRUE);
+                        neg
+                    }
+                }
+            }
+            BvTerm::Ite { cond, then_v, else_v, width } => {
+                let c = self.blast_pred(b, cond);
+                let tv = self.blast_term(b, then_v);
+                let ev = self.blast_term(b, else_v);
+                let mut out = BitVec::zero(width);
+                for i in 0..usize::from(width) {
+                    out.bits[i] = self.mk_ite(c, tv.bits[i], ev.bits[i]);
+                }
+                out
+            }
+            BvTerm::ZExt { inner, to_width } => {
+                let a = self.blast_term(b, inner);
+                let mut out = BitVec::zero(to_width);
+                let copy_n = usize::from(a.width.min(to_width));
+                for i in 0..copy_n {
+                    out.bits[i] = a.bits[i];
+                }
+                out
+            }
+            BvTerm::SExt { inner, to_width } => {
+                let a = self.blast_term(b, inner);
+                let mut out = BitVec::zero(to_width);
+                let in_w = usize::from(a.width);
+                let dst_w = usize::from(to_width);
+                let sign = a.bits[in_w - 1];
+                for i in 0..dst_w {
+                    out.bits[i] = if i < in_w { a.bits[i] } else { sign };
+                }
+                out
+            }
+            BvTerm::Trunc { inner, to_width } => {
+                let a = self.blast_term(b, inner);
+                let mut out = BitVec::zero(to_width);
+                let copy_n = usize::from(a.width.min(to_width));
+                for i in 0..copy_n {
+                    out.bits[i] = a.bits[i];
+                }
+                out
+            }
+        };
+        self.term_memo.0[idx(id.0)] = Some(res);
+        res
+    }
+
+    fn blast_pred(&mut self, b: &BvBuilder<'_>, id: PredId) -> Wire {
+        if let Some(cached) = self.pred_memo.0[idx(id.0)] {
+            return cached;
+        }
+        let res = match b.preds.0[idx(id.0)] {
+            BvPred::BoolVar(v) => self.bool_var_wires.0[idx(v)],
+            BvPred::Const(c) => Wire::from_bool(c),
+            BvPred::Not(p) => self.blast_pred(b, p).not(),
+            BvPred::And(a, rhs) => {
+                let wa = self.blast_pred(b, a);
+                let wb = self.blast_pred(b, rhs);
+                self.mk_and(wa, wb)
+            }
+            BvPred::Or(a, rhs) => {
+                let wa = self.blast_pred(b, a);
+                let wb = self.blast_pred(b, rhs);
+                self.mk_or(wa, wb)
+            }
+            BvPred::Xor(a, rhs) => {
+                let wa = self.blast_pred(b, a);
+                let wb = self.blast_pred(b, rhs);
+                self.mk_xor(wa, wb)
+            }
+            BvPred::Implies(a, rhs) => {
+                let wa = self.blast_pred(b, a);
+                let wb = self.blast_pred(b, rhs);
+                self.mk_or(wa.not(), wb)
+            }
+            BvPred::Iff(a, rhs) => {
+                let wa = self.blast_pred(b, a);
+                let wb = self.blast_pred(b, rhs);
+                self.mk_xor(wa, wb).not()
+            }
+            BvPred::Cmp { op, lhs, rhs } => {
+                let a = self.blast_term(b, lhs);
+                let rhs_bv = self.blast_term(b, rhs);
+                match op {
+                    BvCmp::Eq => self.bv_eq(a, rhs_bv),
+                    BvCmp::Ne => self.bv_eq(a, rhs_bv).not(),
+                    BvCmp::Ult => self.bv_ult(a, rhs_bv),
+                    BvCmp::Ule => self.bv_ult(rhs_bv, a).not(),
+                    BvCmp::Ugt => self.bv_ult(rhs_bv, a),
+                    BvCmp::Uge => self.bv_ult(a, rhs_bv).not(),
+                    BvCmp::Slt => self.bv_slt(a, rhs_bv),
+                    BvCmp::Sle => self.bv_slt(rhs_bv, a).not(),
+                    BvCmp::Sgt => self.bv_slt(rhs_bv, a),
+                    BvCmp::Sge => self.bv_slt(a, rhs_bv).not(),
+                }
+            }
+        };
+        self.pred_memo.0[idx(id.0)] = Some(res);
+        res
+    }
+
+    fn format_dimacs(&self) -> AString<'a> {
+        let num_clauses = count32(self.clause_spans.0.len());
+        let mut out = AString::with_capacity_in(self.clause_lits.0.len() * 6 + 32, self.alloc);
+        out.push_str("p cnf ");
+        push_u32(|ch| out.push(ch), self.num_vars);
+        out.push(' ');
+        push_u32(|ch| out.push(ch), num_clauses);
+        out.push('\n');
+        for &(start, len) in self.clause_spans.0.as_slice() {
+            let slice = &self.clause_lits.0.as_slice()[idx(start)..idx(start + len)];
+            for &lit in slice {
+                push_i32(|ch| out.push(ch), lit.to_dimacs());
+                out.push(' ');
+            }
+            out.push_str("0\n");
+        }
+        out
+    }
+}
+
+// =================================================================================================
+// Proof-Producing CDCL SAT Solver (2-Watched Literals, 1-UIP, Minimization, Exact LRAT Hints)
+// =================================================================================================
+
+#[derive(Clone, Copy)]
+struct Watch {
+    clause: u32,
+    blocker: Lit,
+}
+
+#[derive(Clone, Copy)]
+struct ClauseMeta {
+    start: u32,
+    len: u32,
+    lrat_id: u32,
+}
+
+/// Binary max-heap indexed by variable ID for O(log n) VSIDS bumps and pops.
+struct VarHeap<'a> {
+    heap: Guarded<'a, Vec<u32>>,
+    pos: Guarded<'a, Vec<u32>>,
+}
+
+const NOT_IN_HEAP: u32 = u32::MAX;
+
+impl<'a> VarHeap<'a> {
+    fn new_in(num_vars: u32, alloc: Alloc<'a>) -> Self {
+        with alloc = alloc {
+            let n = idx(num_vars);
+            let mut heap = guard(Vec::with_capacity(n), alloc);
+            let mut pos = guard(Vec::with_capacity(n), alloc);
+            for v in 0..num_vars {
+                heap.0.push(v);
+                pos.0.push(v);
+            }
+            Self { heap, pos }
+        }
+    }
+
+    #[inline]
+    fn in_heap(&self, v: u32) -> bool {
+        self.pos.0[idx(v)] != NOT_IN_HEAP
+    }
+
+    fn insert(&mut self, v: u32, act: &[f64]) using alloc: Alloc<'_> {
+        if self.in_heap(v) {
+            return;
+        }
+        let slot = count32(self.heap.0.len());
+        self.heap.0.push(v);
+        self.pos.0[idx(v)] = slot;
+        self.sift_up(idx(slot), act);
+    }
+
+    fn increase(&mut self, v: u32, act: &[f64]) {
+        let p = self.pos.0[idx(v)];
+        if p != NOT_IN_HEAP {
+            self.sift_up(idx(p), act);
+        }
+    }
+
+    fn pop_max(&mut self, act: &[f64]) -> Option<u32> {
+        if self.heap.0.is_empty() {
+            return None;
+        }
+        let top = self.heap.0[0];
+        let last = self.heap.0.pop().expect("non-empty heap");
+        self.pos.0[idx(top)] = NOT_IN_HEAP;
+        if !self.heap.0.is_empty() {
+            self.heap.0[0] = last;
+            self.pos.0[idx(last)] = 0;
+            self.sift_down(0, act);
+        }
+        Some(top)
+    }
+
+    fn sift_up(&mut self, mut i: usize, act: &[f64]) {
+        let v = self.heap.0[i];
+        let v_act = act[idx(v)];
+        while i > 0 {
+            let parent = (i - 1) >> 1;
+            let pv = self.heap.0[parent];
+            if v_act <= act[idx(pv)] {
+                break;
+            }
+            self.heap.0[i] = pv;
+            self.pos.0[idx(pv)] = count32(i);
+            i = parent;
+        }
+        self.heap.0[i] = v;
+        self.pos.0[idx(v)] = count32(i);
+    }
+
+    fn sift_down(&mut self, mut i: usize, act: &[f64]) {
+        let v = self.heap.0[i];
+        let v_act = act[idx(v)];
+        let len = self.heap.0.len();
+        loop {
+            let left = (i << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            if right < len && act[idx(self.heap.0[right])] > act[idx(self.heap.0[left])] {
+                best = right;
+            }
+            let bv = self.heap.0[best];
+            if act[idx(bv)] <= v_act {
+                break;
+            }
+            self.heap.0[i] = bv;
+            self.pos.0[idx(bv)] = count32(i);
+            i = best;
+        }
+        self.heap.0[i] = v;
+        self.pos.0[idx(v)] = count32(i);
+    }
+}
+
+enum SolveOutcome<'a> {
+    Sat(Guarded<'a, Vec<bool>>),
+    Unsat { lrat_text: Guarded<'a, String>, num_proof_steps: u32, conflicts: u32 },
+    BudgetExceeded { conflicts: u32 },
+}
+
+struct CdclSolver<'a> {
+    alloc: Alloc<'a>,
+    num_vars: u32,
+    clause_lits: Guarded<'a, Vec<Lit>>,
+    clauses: Guarded<'a, Vec<ClauseMeta>>,
+    watches: Guarded<'a, Vec<Guarded<'a, Vec<Watch>>>>,
+    /// `0` = unassigned, `1` = positive literal TRUE, `-1` = positive literal FALSE.
+    assigns: Guarded<'a, Vec<i8>>,
+    saved_phase: Guarded<'a, Vec<bool>>,
+    level: Guarded<'a, Vec<u32>>,
+    reason: Guarded<'a, Vec<Option<u32>>>,
+    trail: Guarded<'a, Vec<Lit>>,
+    trail_pos: Guarded<'a, Vec<u32>>,
+    trail_lim: Guarded<'a, Vec<u32>>,
+    qhead: usize,
+    activity: Guarded<'a, Vec<f64>>,
+    var_inc: f64,
+    order: VarHeap<'a>,
+    // Analysis & LRAT hint scratch buffers (reused across conflicts, zero per-conflict allocs)
+    seen: Guarded<'a, Vec<bool>>,
+    seen_vars: Guarded<'a, Vec<u32>>,
+    min_status: Guarded<'a, Vec<u8>>,
+    min_touched: Guarded<'a, Vec<u32>>,
+    kept_mark: Guarded<'a, Vec<bool>>,
+    elim_mark: Guarded<'a, Vec<bool>>,
+    elim_vars: Guarded<'a, Vec<u32>>,
+    elim_work: Guarded<'a, Vec<u32>>,
+    // LRAT output state
+    next_lrat_id: u32,
+    lrat_text: Guarded<'a, String>,
+    num_proof_steps: u32,
+    conflicts: u32,
+    init_conflict: Option<u32>,
+}
+
+impl<'a> CdclSolver<'a> {
+    fn new_in(
+        num_vars: u32,
+        orig_lits: &[Lit],
+        orig_spans: &[(u32, u32)],
+        alloc: Alloc<'a>,
+    ) -> Self {
+        with alloc = alloc {
+            let nv = idx(num_vars);
+            let num_lits = nv * 2;
+            let mut watches = guard(Vec::with_capacity(num_lits), alloc);
+            for _ in 0..num_lits {
+                watches.0.push(guard(Vec::new(), alloc));
+            }
+            let mut solver = Self {
+                alloc,
+                num_vars,
+                clause_lits: guard(Vec::with_capacity(orig_lits.len() * 2 + 64), alloc),
+                clauses: guard(Vec::with_capacity(orig_spans.len() + 256), alloc),
+                watches,
+                assigns: guard(Vec::from_elem(0i8, nv), alloc),
+                saved_phase: guard(Vec::from_elem(false, nv), alloc),
+                level: guard(Vec::from_elem(0u32, nv), alloc),
+                reason: guard(Vec::from_elem(None, nv), alloc),
+                trail: guard(Vec::with_capacity(nv), alloc),
+                trail_pos: guard(Vec::from_elem(0u32, nv), alloc),
+                trail_lim: guard(Vec::new(), alloc),
+                qhead: 0,
+                activity: guard(Vec::from_elem(0.0f64, nv), alloc),
+                var_inc: 1.0,
+                order: VarHeap::new_in(num_vars, alloc),
+                seen: guard(Vec::from_elem(false, nv), alloc),
+                seen_vars: guard(Vec::new(), alloc),
+                min_status: guard(Vec::from_elem(0u8, nv), alloc),
+                min_touched: guard(Vec::new(), alloc),
+                kept_mark: guard(Vec::from_elem(false, nv), alloc),
+                elim_mark: guard(Vec::from_elem(false, nv), alloc),
+                elim_vars: guard(Vec::new(), alloc),
+                elim_work: guard(Vec::new(), alloc),
+                next_lrat_id: count32(orig_spans.len()) + 1,
+                lrat_text: guard(String::with_capacity(4096), alloc),
+                num_proof_steps: 0,
+                conflicts: 0,
+                init_conflict: None,
+            };
+
+            // Load all original clauses (1-based LRAT IDs) before running initial BCP.
+            for (i, &(start, len)) in orig_spans.iter().enumerate() {
+                let lrat_id = count32(i) + 1;
+                let slice = &orig_lits[idx(start)..idx(start + len)];
+                let c_start = count32(solver.clause_lits.0.len());
+                for &lit in slice {
+                    solver.clause_lits.0.push(lit);
+                }
+                let c_idx = count32(solver.clauses.0.len());
+                solver.clauses.0.push(ClauseMeta { start: c_start, len, lrat_id });
+                if solver.init_conflict.is_some() {
+                    continue;
+                }
+                if len == 0 {
+                    solver.init_conflict = Some(c_idx);
+                } else if len == 1 {
+                    let unit = slice[0];
+                    let v = solver.lit_val(unit);
+                    if v < 0 {
+                        solver.init_conflict = Some(c_idx);
+                    } else if v == 0 {
+                        solver.enqueue(unit, Some(c_idx));
+                    }
+                } else {
+                    let l0 = slice[0];
+                    let l1 = slice[1];
+                    solver.watches.0[idx(l0.0)].0.push(Watch { clause: c_idx, blocker: l1 });
+                    solver.watches.0[idx(l1.0)].0.push(Watch { clause: c_idx, blocker: l0 });
+                }
+            }
+            solver
+        }
+    }
+
+    #[inline]
+    fn decision_level(&self) -> u32 {
+        count32(self.trail_lim.0.len())
+    }
+
+    #[inline]
+    fn lit_val(&self, lit: Lit) -> i8 {
+        let v = self.assigns.0[idx(lit.var())];
+        if lit.is_neg() { -v } else { v }
+    }
+
+    #[inline]
+    fn enqueue(&mut self, lit: Lit, reason: Option<u32>) {
+        with alloc = self.alloc {
+            let var = lit.var();
+            let pos = count32(self.trail.0.len());
+            self.assigns.0[idx(var)] = if lit.is_neg() { -1 } else { 1 };
+            self.level.0[idx(var)] = self.decision_level();
+            self.reason.0[idx(var)] = reason;
+            self.trail_pos.0[idx(var)] = pos;
+            self.trail.0.push(lit);
+        }
+    }
+
+    fn backtrack(&mut self, target_level: u32) {
+        if self.decision_level() <= target_level {
+            return;
+        }
+        let cut = idx(self.trail_lim.0[idx(target_level)]);
+        while self.trail.0.len() > cut {
+            let lit = self.trail.0.pop().expect("trail above cut");
+            let var = lit.var();
+            self.saved_phase.0[idx(var)] = !lit.is_neg();
+            self.assigns.0[idx(var)] = 0;
+            self.reason.0[idx(var)] = None;
+            let act = self.activity.0.as_slice();
+            with alloc = self.alloc {
+                self.order.insert(var, act);
+            }
+        }
+        self.qhead = cut;
+        self.trail_lim.0.truncate(idx(target_level));
+    }
+
+    fn bump_var_activity(&mut self, v: u32) {
+        let vi = idx(v);
+        self.activity.0[vi] += self.var_inc;
+        if self.activity.0[vi] > 1e100 {
+            for a in self.activity.0.as_mut_slice() {
+                *a *= 1e-100;
+            }
+            self.var_inc *= 1e-100;
+        }
+        let act = self.activity.0.as_slice();
+        self.order.increase(v, act);
+    }
+
+    fn decay_var_activity(&mut self) {
+        self.var_inc *= 1.0 / 0.95;
+    }
+
+    fn propagate(&mut self) -> Option<u32> {
+        with alloc = self.alloc {
+            while self.qhead < self.trail.0.len() {
+                let p = self.trail.0[self.qhead];
+                self.qhead += 1;
+                let false_lit = p.not();
+                let false_idx = idx(false_lit.0);
+                let mut ws = core::mem::replace(&mut self.watches.0[false_idx], guard(Vec::new(), self.alloc));
+                let mut i = 0usize;
+                let mut j = 0usize;
+                let mut conflict: Option<u32> = None;
+
+                while i < ws.0.len() {
+                    let w = ws.0[i];
+                    i += 1;
+                    if self.lit_val(w.blocker) > 0 {
+                        ws.0[j] = w;
+                        j += 1;
+                        continue;
+                    }
+                    let meta = self.clauses.0[idx(w.clause)];
+                    let start = idx(meta.start);
+                    let len = idx(meta.len);
+                    if self.clause_lits.0[start] == false_lit {
+                        self.clause_lits.0.swap(start, start + 1);
+                    }
+                    let first = self.clause_lits.0[start];
+                    if self.lit_val(first) > 0 {
+                        ws.0[j] = Watch { clause: w.clause, blocker: first };
+                        j += 1;
+                        continue;
+                    }
+                    let mut moved = false;
+                    for k in 2..len {
+                        let cand = self.clause_lits.0[start + k];
+                        if self.lit_val(cand) >= 0 {
+                            self.clause_lits.0.swap(start + 1, start + k);
+                            self.watches.0[idx(cand.0)].0.push(Watch { clause: w.clause, blocker: first });
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if moved {
+                        continue;
+                    }
+                    ws.0[j] = Watch { clause: w.clause, blocker: first };
+                    j += 1;
+                    if self.lit_val(first) < 0 {
+                        conflict = Some(w.clause);
+                        self.qhead = self.trail.0.len();
+                        while i < ws.0.len() {
+                            ws.0[j] = ws.0[i];
+                            i += 1;
+                            j += 1;
+                        }
+                        break;
+                    }
+                    self.enqueue(first, Some(w.clause));
+                }
+                ws.0.truncate(j);
+                self.watches.0[false_idx] = ws;
+                if conflict.is_some() {
+                    return conflict;
+                }
+            }
+            None
+        }
+    }
+
+    fn lit_redundant(&mut self, root: u32) -> bool {
+        with alloc = self.alloc {
+            if self.reason.0[idx(root)].is_none() {
+                return false;
+            }
+            let mut stack = guard(Vec::new(), self.alloc);
+            let mut added = guard(Vec::new(), self.alloc);
+            stack.0.push(root);
+            while let Some(cur) = stack.0.pop() {
+                let Some(c_idx) = self.reason.0[idx(cur)] else {
+                    for &u in added.0.as_slice() {
+                        self.min_status.0[idx(u)] = 0;
+                    }
+                    self.min_status.0[idx(root)] = 2;
+                    self.min_touched.0.push(root);
+                    return false;
+                };
+                let meta = self.clauses.0[idx(c_idx)];
+                let start = idx(meta.start);
+                let end = start + idx(meta.len);
+                for pos in start..end {
+                    let q = self.clause_lits.0[pos];
+                    let u = q.var();
+                    if u == cur || self.level.0[idx(u)] == 0 || self.seen.0[idx(u)] {
+                        continue;
+                    }
+                    let st = self.min_status.0[idx(u)];
+                    if st == 1 || st == 3 {
+                        continue;
+                    }
+                    if st == 2 || self.reason.0[idx(u)].is_none() {
+                        for &a in added.0.as_slice() {
+                            self.min_status.0[idx(a)] = 0;
+                        }
+                        self.min_status.0[idx(root)] = 2;
+                        self.min_touched.0.push(root);
+                        return false;
+                    }
+                    self.min_status.0[idx(u)] = 3;
+                    added.0.push(u);
+                    stack.0.push(u);
+                }
+            }
+            for &u in added.0.as_slice() {
+                self.min_status.0[idx(u)] = 1;
+                self.min_touched.0.push(u);
+            }
+            self.min_status.0[idx(root)] = 1;
+            self.min_touched.0.push(root);
+            true
+        }
+    }
+
+    fn emit_lrat_step(&mut self, learned: &[Lit], c_conf: u32, initial_elim: &[u32]) -> u32 {
+        with alloc = self.alloc {
+            // Unified Topological Hint Theorem:
+            // Collect transitive closure over `reason[v]` for all non-kept variables reachable from
+            // `c_conf` and `initial_elim`, then sort ascending by `trail_pos[v]`.
+            for &lit in learned {
+                self.kept_mark.0[idx(lit.var())] = true;
+            }
+            self.elim_vars.0.clear();
+            self.elim_work.0.clear();
+
+            let conf_meta = self.clauses.0[idx(c_conf)];
+            let conf_start = idx(conf_meta.start);
+            let conf_end = conf_start + idx(conf_meta.len);
+            for pos in conf_start..conf_end {
+                let u = self.clause_lits.0[pos].var();
+                if !self.kept_mark.0[idx(u)] && !self.elim_mark.0[idx(u)] {
+                    self.elim_mark.0[idx(u)] = true;
+                    self.elim_vars.0.push(u);
+                    self.elim_work.0.push(u);
+                }
+            }
+            for &v in initial_elim {
+                if !self.kept_mark.0[idx(v)] && !self.elim_mark.0[idx(v)] {
+                    self.elim_mark.0[idx(v)] = true;
+                    self.elim_vars.0.push(v);
+                    self.elim_work.0.push(v);
+                }
+            }
+            while let Some(v) = self.elim_work.0.pop() {
+                let c_idx = self.reason.0[idx(v)].expect("eliminated variable must have reason clause");
+                let meta = self.clauses.0[idx(c_idx)];
+                let start = idx(meta.start);
+                let end = start + idx(meta.len);
+                for pos in start..end {
+                    let u = self.clause_lits.0[pos].var();
+                    if u != v && !self.kept_mark.0[idx(u)] && !self.elim_mark.0[idx(u)] {
+                        self.elim_mark.0[idx(u)] = true;
+                        self.elim_vars.0.push(u);
+                        self.elim_work.0.push(u);
+                    }
+                }
+            }
+
+            // Sort eliminated variables by ascending trail position so every reason clause is
+            // strictly unit when verified in order by the TCB LRAT checker.
+            let tpos = self.trail_pos.0.as_slice();
+            self.elim_vars.0.as_mut_slice().sort_unstable_by_key(|&v| tpos[idx(v)]);
+
+            let lrat_id = self.next_lrat_id;
+            self.next_lrat_id += 1;
+            push_u32(|ch| self.lrat_text.0.push(ch), lrat_id);
+            self.lrat_text.0.push(' ');
+            for &lit in learned {
+                push_i32(|ch| self.lrat_text.0.push(ch), lit.to_dimacs());
+                self.lrat_text.0.push(' ');
+            }
+            self.lrat_text.0.push_str("0 ");
+            for &v in self.elim_vars.0.as_slice() {
+                let rc = self.reason.0[idx(v)].expect("eliminated variable has reason");
+                let rid = self.clauses.0[idx(rc)].lrat_id;
+                push_u32(|ch| self.lrat_text.0.push(ch), rid);
+                self.lrat_text.0.push(' ');
+            }
+            let conf_lrat = self.clauses.0[idx(c_conf)].lrat_id;
+            push_u32(|ch| self.lrat_text.0.push(ch), conf_lrat);
+            self.lrat_text.0.push_str(" 0\n");
+            self.num_proof_steps += 1;
+
+            for &lit in learned {
+                self.kept_mark.0[idx(lit.var())] = false;
+            }
+            for &v in self.elim_vars.0.as_slice() {
+                self.elim_mark.0[idx(v)] = false;
+            }
+            lrat_id
+        }
+    }
+
+    fn analyze_and_learn(&mut self, c_conf: u32) -> (Guarded<'a, Vec<Lit>>, u32, u32) {
+        with alloc = self.alloc {
+            let cur_level = self.decision_level();
+            let mut learned = guard(Vec::new(), self.alloc);
+            learned.0.push(Lit(0)); // slot 0 reserved for 1-UIP literal
+            let mut resolved_vars = guard(Vec::new(), self.alloc);
+            self.seen_vars.0.clear();
+
+            let mut path_c: u32 = 0;
+            let mut cur_clause = c_conf;
+            let mut trail_idx = self.trail.0.len();
+
+            loop {
+                let meta = self.clauses.0[idx(cur_clause)];
+                let start = idx(meta.start);
+                let end = start + idx(meta.len);
+                for pos in start..end {
+                    let q = self.clause_lits.0[pos];
+                    let v = q.var();
+                    if !self.seen.0[idx(v)] {
+                        self.seen.0[idx(v)] = true;
+                        self.seen_vars.0.push(v);
+                        self.bump_var_activity(v);
+                        let lv = self.level.0[idx(v)];
+                        if lv == cur_level {
+                            path_c += 1;
+                        } else if lv > 0 {
+                            learned.0.push(q);
+                        } else {
+                            resolved_vars.0.push(v);
+                        }
+                    }
+                }
+                let pivot = loop {
+                    trail_idx -= 1;
+                    let tlit = self.trail.0[trail_idx];
+                    if self.seen.0[idx(tlit.var())] {
+                        break tlit;
+                    }
+                };
+                path_c -= 1;
+                if path_c == 0 {
+                    learned.0[0] = pivot.not();
+                    break;
+                }
+                let pv = pivot.var();
+                resolved_vars.0.push(pv);
+                cur_clause = self.reason.0[idx(pv)].expect("non-UIP at conflict level has reason");
+            }
+
+            // Iterative recursive clause minimization (1-UIP self-subsumption).
+            self.min_touched.0.clear();
+            let mut write_idx = 1usize;
+            for read_idx in 1..learned.0.len() {
+                let lit = learned.0[read_idx];
+                let v = lit.var();
+                if self.lit_redundant(v) {
+                    resolved_vars.0.push(v);
+                } else {
+                    learned.0[write_idx] = lit;
+                    write_idx += 1;
+                }
+            }
+            learned.0.truncate(write_idx);
+
+            for &u in self.min_touched.0.as_slice() {
+                self.min_status.0[idx(u)] = 0;
+            }
+            for &v in self.seen_vars.0.as_slice() {
+                self.seen.0[idx(v)] = false;
+            }
+            self.decay_var_activity();
+
+            // Compute backjump level and place highest-level non-UIP literal at index 1.
+            let bt_level = if learned.0.len() == 1 {
+                0
+            } else {
+                let mut max_i = 1usize;
+                let mut max_lv = self.level.0[idx(learned.0[1].var())];
+                for i in 2..learned.0.len() {
+                    let lv = self.level.0[idx(learned.0[i].var())];
+                    if lv > max_lv {
+                        max_lv = lv;
+                        max_i = i;
+                    }
+                }
+                learned.0.swap(1, max_i);
+                max_lv
+            };
+
+            let lrat_id = self.emit_lrat_step(learned.0.as_slice(), c_conf, resolved_vars.0.as_slice());
+            (learned, bt_level, lrat_id)
+        }
+    }
+
+    fn pick_branch_var(&mut self) -> Option<u32> {
+        loop {
+            let act = self.activity.0.as_slice();
+            let Some(v) = self.order.pop_max(act) else {
+                return None;
+            };
+            if self.assigns.0[idx(v)] == 0 {
+                return Some(v);
+            }
+        }
+    }
+
+    fn solve(mut self, max_conflicts: u32) -> SolveOutcome<'a> {
+        with alloc = self.alloc {
+            if let Some(conf) = self.init_conflict {
+                let _ = self.emit_lrat_step(&[], conf, &[]);
+                return SolveOutcome::Unsat {
+                    lrat_text: self.lrat_text,
+                    num_proof_steps: self.num_proof_steps,
+                    conflicts: 0,
+                };
+            }
+
+            let mut restart_idx: u32 = 1;
+            let mut restart_limit: u32 = luby(restart_idx) * 100;
+            let mut conflicts_since_restart: u32 = 0;
+
+            loop {
+                if let Some(conf) = self.propagate() {
+                    if self.decision_level() == 0 {
+                        let _ = self.emit_lrat_step(&[], conf, &[]);
+                        return SolveOutcome::Unsat {
+                            lrat_text: self.lrat_text,
+                            num_proof_steps: self.num_proof_steps,
+                            conflicts: self.conflicts,
+                        };
+                    }
+                    self.conflicts += 1;
+                    conflicts_since_restart += 1;
+                    if self.conflicts >= max_conflicts {
+                        return SolveOutcome::BudgetExceeded { conflicts: self.conflicts };
+                    }
+
+                    let (learned, bt_level, lrat_id) = self.analyze_and_learn(conf);
+                    self.backtrack(bt_level);
+
+                    let c_start = count32(self.clause_lits.0.len());
+                    let c_len = count32(learned.0.len());
+                    for &lit in learned.0.as_slice() {
+                        self.clause_lits.0.push(lit);
+                    }
+                    let c_idx = count32(self.clauses.0.len());
+                    self.clauses.0.push(ClauseMeta { start: c_start, len: c_len, lrat_id });
+                    if c_len >= 2 {
+                        let l0 = learned.0[0];
+                        let l1 = learned.0[1];
+                        self.watches.0[idx(l0.0)].0.push(Watch { clause: c_idx, blocker: l1 });
+                        self.watches.0[idx(l1.0)].0.push(Watch { clause: c_idx, blocker: l0 });
+                    }
+                    self.enqueue(learned.0[0], Some(c_idx));
+                } else {
+                    if conflicts_since_restart >= restart_limit {
+                        self.backtrack(0);
+                        restart_idx += 1;
+                        restart_limit = luby(restart_idx).saturating_mul(100);
+                        conflicts_since_restart = 0;
+                        continue;
+                    }
+                    match self.pick_branch_var() {
+                        Some(v) => {
+                            let trail_len = count32(self.trail.0.len());
+                            self.trail_lim.0.push(trail_len);
+                            let lit = if self.saved_phase.0[idx(v)] {
+                                Lit::pos(v)
+                            } else {
+                                Lit::neg(v)
+                            };
+                            self.enqueue(lit, None);
+                        }
+                        None => {
+                            let mut model = guard(Vec::with_capacity(idx(self.num_vars)), self.alloc);
+                            for v in 0..idx(self.num_vars) {
+                                model.0.push(self.assigns.0[v] > 0);
+                            }
+                            return SolveOutcome::Sat(model);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Classic Luby restart sequence (`1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, ...`).
+fn luby(mut i: u32) -> u32 {
+    let mut size: u32 = 1;
+    let mut seq: u32 = 0;
+    while size < i + 1 {
+        seq += 1;
+        size = size.saturating_mul(2).saturating_add(1);
+    }
+    while size - 1 != i {
+        size = (size - 1) >> 1;
+        seq -= 1;
+        if i >= size {
+            i -= size;
+        }
+    }
+    1u32.checked_shl(seq).unwrap_or(1 << 20)
+}
+
+// =================================================================================================
+// Public Driver: `prove_bv`
+// =================================================================================================
+
+fn validate_builder<'a>(b: &BvBuilder<'_>, alloc: Alloc<'a>) -> Result<PredId, AString<'a>> {
+    let goal = match b.goal {
+        Some(g) => g,
+        None => return Err(format_in!(alloc, "no goal set on BvBuilder")),
+    };
+    for (i, &w) in b.bv_var_widths.0.as_slice().iter().enumerate() {
+        if w == 0 || w > 64 {
+            return Err(format_in!(alloc, "bitvector var {i} has invalid width {w} (must be 1..=64)"));
+        }
+    }
+    for (i, &term) in b.terms.0.as_slice().iter().enumerate() {
+        let w = b.term_width(BvId(count32(i)));
+        if w == 0 || w > 64 {
+            return Err(format_in!(alloc, "term {i} has invalid width {w} (must be 1..=64)"));
+        }
+        match term {
+            BvTerm::BinOp { lhs, rhs, width, .. } => {
+                if b.term_width(lhs) != width || b.term_width(rhs) != width {
+                    return Err(format_in!(alloc, "term {i} has mismatched binary operand widths"));
+                }
+            }
+            BvTerm::Ite { then_v, else_v, width, .. } => {
+                if b.term_width(then_v) != width || b.term_width(else_v) != width {
+                    return Err(format_in!(alloc, "term {i} has mismatched ite branch widths"));
+                }
+            }
+            BvTerm::Var { .. }
+            | BvTerm::Const { .. }
+            | BvTerm::UnOp { .. }
+            | BvTerm::ZExt { .. }
+            | BvTerm::SExt { .. }
+            | BvTerm::Trunc { .. } => {}
+        }
+    }
+    for (i, &pred) in b.preds.0.as_slice().iter().enumerate() {
+        if let BvPred::Cmp { lhs, rhs, .. } = pred
+            && b.term_width(lhs) != b.term_width(rhs)
+        {
+            return Err(format_in!(alloc, "pred {i} compares mismatched bitvector widths"));
+        }
+    }
+    Ok(goal)
+}
+
+pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerdict<'a> {
+    with alloc = alloc {
+        let goal = match validate_builder(b, alloc) {
+            Ok(g) => g,
+            Err(reason) => return BvVerdict::Refused { reason },
+        };
+
+        let mut blaster = BitBlaster::new_in(b, opts.max_vars, alloc);
+        for &assume in b.assumes.0.as_slice() {
+            let w = blaster.blast_pred(b, assume);
+            blaster.assert_true(w);
+        }
+        let goal_wire = blaster.blast_pred(b, goal);
+        blaster.assert_true(goal_wire.not());
+
+        if blaster.overflowed {
+            return BvVerdict::Refused {
+                reason: format_in!(
+                    alloc,
+                    "bit-blaster exceeded max_vars limit ({})",
+                    opts.max_vars
+                ),
+            };
+        }
+
+        let num_vars = blaster.num_vars;
+        let num_orig_clauses = count32(blaster.clause_spans.0.len());
+        let cnf_text = blaster.format_dimacs();
+
+        let solver = CdclSolver::new_in(
+            num_vars,
+            blaster.clause_lits.0.as_slice(),
+            blaster.clause_spans.0.as_slice(),
+            alloc,
+        );
+
+        match solver.solve(opts.max_conflicts) {
+            SolveOutcome::Unsat { lrat_text: raw_lrat_text, num_proof_steps: _raw_steps, conflicts } => {
+                let (lrat_text, trim_stats) =
+                    match trim_lrat_proof(num_orig_clauses, raw_lrat_text.0.as_str(), alloc) {
+                        Ok(trimmed) => trimmed,
+                        Err(err) => {
+                            return BvVerdict::Refused {
+                                reason: format_in!(
+                                    alloc,
+                                    "internal error: backward-mark lrat-trim failed on emitted proof: {err}"
+                                ),
+                            };
+                        }
+                    };
+                let num_proof_steps = trim_stats.trimmed_steps;
+                let fresh_verified = if opts.verify_fresh {
+                    match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str(), alloc) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            return BvVerdict::Refused {
+                                reason: format_in!(
+                                    alloc,
+                                    "internal error: trimmed LRAT proof failed independent TCB check: {err}"
+                                ),
+                            };
+                        }
+                    }
+                } else {
+                    false
+                };
+                BvVerdict::Proved(LratCert {
+                    num_vars,
+                    num_orig_clauses,
+                    num_proof_steps,
+                    trim_stats,
+                    cnf_text,
+                    lrat_text,
+                    fresh_verified,
+                    conflicts,
+                })
+            }
+            SolveOutcome::Sat(model) => {
+                let mut bv_env = guard(Vec::with_capacity(b.bv_var_widths.0.len()), alloc);
+                let mut bv_values = AVec::with_capacity_in(b.bv_var_widths.0.len(), alloc);
+                for i in 0..b.bv_var_widths.0.len() {
+                    let width = b.bv_var_widths.0[i];
+                    let bv = blaster.bv_var_bits.0[i];
+                    let mut val = 0u64;
+                    for bit in 0..usize::from(width) {
+                        let is_true = match bv.bits[bit].as_const() {
+                            Some(c) => c,
+                            None => {
+                                let lit = bv.bits[bit].as_lit().expect("var bit lit");
+                                let v = model.0[idx(lit.var())];
+                                if lit.is_neg() { !v } else { v }
+                            }
+                        };
+                        if is_true {
+                            val |= 1u64 << bit;
+                        }
+                    }
+                    bv_env.0.push(val);
+                    let name = AString::from_str_in(
+                        &b.names.0.as_str()[b.bv_var_names.0[i].clone()],
+                        alloc,
+                    );
+                    bv_values.push((name, width, val));
+                }
+                let mut bool_env = guard(Vec::with_capacity(b.bool_var_names.0.len()), alloc);
+                let mut bool_values = AVec::with_capacity_in(b.bool_var_names.0.len(), alloc);
+                for i in 0..b.bool_var_names.0.len() {
+                    let w = blaster.bool_var_wires.0[i];
+                    let val = match w.as_const() {
+                        Some(c) => c,
+                        None => {
+                            let lit = w.as_lit().expect("bool var lit");
+                            let v = model.0[idx(lit.var())];
+                            if lit.is_neg() { !v } else { v }
+                        }
+                    };
+                    bool_env.0.push(val);
+                    let name = AString::from_str_in(
+                        &b.names.0.as_str()[b.bool_var_names.0[i].clone()],
+                        alloc,
+                    );
+                    bool_values.push((name, val));
+                }
+                // Self-check the counterexample against the exact concrete evaluator.
+                for &assume in b.assumes.0.as_slice() {
+                    if !b.eval_pred(assume, bv_env.0.as_slice(), bool_env.0.as_slice()) {
+                        return BvVerdict::Refused {
+                            reason: format_in!(
+                                alloc,
+                                "internal error: SAT model violated assumption under concrete eval_pred"
+                            ),
+                        };
+                    }
+                }
+                if b.eval_pred(goal, bv_env.0.as_slice(), bool_env.0.as_slice()) {
+                    return BvVerdict::Refused {
+                        reason: format_in!(
+                            alloc,
+                            "internal error: SAT model satisfied goal under concrete eval_pred"
+                        ),
+                    };
+                }
+                BvVerdict::Refuted(BvCounterexample { bv_values, bool_values })
+            }
+            SolveOutcome::BudgetExceeded { conflicts } => BvVerdict::BudgetExceeded { conflicts },
+        }
+    }
+}
+
+// =================================================================================================
+// Unit Tests
+// =================================================================================================
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::Alloc;
+
+    use super::{
+        BvBinOp, BvBuilder, BvCmp, BvOpts, BvUnOp, BvVerdict, prove_bv, trim_lrat_for_cnf,
+        trim_lrat_proof, verify_lrat_text,
+    };
+
+    fn alloc() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn lrat_checker_accepts_valid_proof_and_rejects_planted_tampering() {
+        let a = alloc();
+        // Unsatisfiable 2-var CNF:
+        // (1)  1  2 0
+        // (2)  1 -2 0
+        // (3) -1  2 0
+        // (4) -1 -2 0
+        let cnf = "p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n";
+        let valid_lrat = "\
+5 1 0 1 2 0
+5 d 1 2 0
+6 -1 0 3 4 0
+7 0 5 6 0
+";
+        let steps = verify_lrat_text(cnf, valid_lrat, a).expect("valid LRAT proof must pass");
+        assert_eq!(steps, 3);
+
+        // Tamper 1: flip a hint ID to a deleted clause.
+        let bad_deleted_hint = "\
+5 1 0 1 2 0
+5 d 1 2 0
+6 -1 0 3 4 0
+7 0 1 6 0
+";
+        assert!(verify_lrat_text(cnf, bad_deleted_hint, a).is_err());
+
+        // Tamper 2: drop a required hint.
+        let dropped_hint = "\
+5 1 0 1 0
+6 -1 0 3 4 0
+7 0 5 6 0
+";
+        assert!(verify_lrat_text(cnf, dropped_hint, a).is_err());
+
+        // Tamper 3: corrupt a literal in a derived clause.
+        let bad_lit = "\
+5 2 0 1 2 0
+6 -1 0 3 4 0
+7 0 5 6 0
+";
+        assert!(verify_lrat_text(cnf, bad_lit, a).is_err());
+
+        // Tamper 4: omit final empty clause.
+        let no_empty = "\
+5 1 0 1 2 0
+6 -1 0 3 4 0
+";
+        assert!(verify_lrat_text(cnf, no_empty, a).is_err());
+
+        // Tamper 5: tautological clause attempt.
+        let tautology = "\
+5 1 -1 0 1 0
+6 0 5 0
+";
+        assert!(verify_lrat_text(cnf, tautology, a).is_err());
+    }
+
+    #[test]
+    fn proves_64bit_wrapping_identities_with_lrat() {
+        let a = alloc();
+        let opts = BvOpts::default_fast();
+
+        // 1. (x + y) - y == x
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 64);
+            let y = b.add_bv_var("y", 64);
+            let sum = b.bv_bin(BvBinOp::Add, x, y);
+            let diff = b.bv_bin(BvBinOp::Sub, sum, y);
+            let eq = b.cmp(BvCmp::Eq, diff, x);
+            b.set_goal(eq);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => {
+                    assert!(cert.fresh_verified);
+                    assert!(cert.num_proof_steps >= 1);
+                }
+                other => panic!("expected (x + y) - y == x proved, got {other:?}"),
+            }
+        }
+
+        // 2. (x ^ y) ^ y == x
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 64);
+            let y = b.add_bv_var("y", 64);
+            let xy = b.bv_bin(BvBinOp::BitXor, x, y);
+            let xyy = b.bv_bin(BvBinOp::BitXor, xy, y);
+            let eq = b.cmp(BvCmp::Eq, xyy, x);
+            b.set_goal(eq);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => assert!(cert.fresh_verified),
+                other => panic!("expected (x ^ y) ^ y == x proved, got {other:?}"),
+            }
+        }
+
+        // 3. (x & y) | (x & !y) == x
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 64);
+            let y = b.add_bv_var("y", 64);
+            let ny = b.bv_un(BvUnOp::Not, y);
+            let lhs = b.bv_bin(BvBinOp::BitAnd, x, y);
+            let rhs = b.bv_bin(BvBinOp::BitAnd, x, ny);
+            let combined = b.bv_bin(BvBinOp::BitOr, lhs, rhs);
+            let eq = b.cmp(BvCmp::Eq, combined, x);
+            b.set_goal(eq);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => assert!(cert.fresh_verified),
+                other => panic!("expected (x & y) | (x & !y) == x proved, got {other:?}"),
+            }
+        }
+
+        // 4. x - x == 0
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 64);
+            let zero = b.bv_const(0, 64);
+            let diff = b.bv_bin(BvBinOp::Sub, x, x);
+            let eq = b.cmp(BvCmp::Eq, diff, zero);
+            b.set_goal(eq);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => assert!(cert.fresh_verified),
+                other => panic!("expected x - x == 0 proved, got {other:?}"),
+            }
+        }
+
+        // 5. x * 2 == x + x
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 64);
+            let two = b.bv_const(2, 64);
+            let mul2 = b.bv_bin(BvBinOp::Mul, x, two);
+            let add2 = b.bv_bin(BvBinOp::Add, x, x);
+            let eq = b.cmp(BvCmp::Eq, mul2, add2);
+            b.set_goal(eq);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => assert!(cert.fresh_verified),
+                other => panic!("expected x * 2 == x + x proved, got {other:?}"),
+            }
+        }
+
+        // 6. x << 1 == x + x
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 64);
+            let one = b.bv_const(1, 64);
+            let shl1 = b.bv_bin(BvBinOp::Shl, x, one);
+            let add2 = b.bv_bin(BvBinOp::Add, x, x);
+            let eq = b.cmp(BvCmp::Eq, shl1, add2);
+            b.set_goal(eq);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => assert!(cert.fresh_verified),
+                other => panic!("expected x << 1 == x + x proved, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn catches_exact_u32_overflow_and_proves_guarded_next() {
+        let a = alloc();
+        let opts = BvOpts::default_fast();
+
+        // Unguarded: x: u32 => x + 1 > x MUST be refuted with x == u32::MAX.
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 32);
+            let one = b.bv_const(1, 32);
+            let next = b.bv_bin(BvBinOp::Add, x, one);
+            let gt = b.cmp(BvCmp::Ugt, next, x);
+            b.set_goal(gt);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Refuted(ce) => {
+                    assert_eq!(ce.bv_values.len(), 1);
+                    assert_eq!(ce.bv_values[0].0.as_str(), "x");
+                    assert_eq!(ce.bv_values[0].1, 32);
+                    assert_eq!(ce.bv_values[0].2, u64::from(u32::MAX));
+                }
+                other => panic!("expected u32::MAX counterexample, got {other:?}"),
+            }
+        }
+
+        // Guarded: x: u32, x < 10 => x + 1 > x MUST be proved with fresh LRAT verification.
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 32);
+            let one = b.bv_const(1, 32);
+            let ten = b.bv_const(10, 32);
+            let lt10 = b.cmp(BvCmp::Ult, x, ten);
+            b.add_assume(lt10);
+            let next = b.bv_bin(BvBinOp::Add, x, one);
+            let gt = b.cmp(BvCmp::Ugt, next, x);
+            b.set_goal(gt);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => assert!(cert.fresh_verified),
+                other => panic!("expected guarded x < 10 => x + 1 > x proved, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn proves_u32_half_contract_exact() {
+        let a = alloc();
+        let mut b = BvBuilder::new_in(a);
+        let x = b.add_bv_var("x", 32);
+        let zero = b.bv_const(0, 32);
+        let two = b.bv_const(2, 32);
+        let rem2 = b.bv_bin(BvBinOp::URem, x, two);
+        let even = b.cmp(BvCmp::Eq, rem2, zero);
+        b.add_assume(even);
+        let half = b.bv_bin(BvBinOp::UDiv, x, two);
+        let back = b.bv_bin(BvBinOp::Mul, half, two);
+        let goal = b.cmp(BvCmp::Eq, back, x);
+        b.set_goal(goal);
+
+        match prove_bv(&b, BvOpts::default_fast(), a) {
+            BvVerdict::Proved(cert) => {
+                assert!(cert.fresh_verified);
+                assert!(cert.num_proof_steps >= 1);
+            }
+            other => panic!("expected half contract proved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn proves_signed_comparisons_and_catches_i32_min_negation() {
+        let a = alloc();
+        let opts = BvOpts::default_fast();
+
+        // Unguarded: x: i32, x < 0 => -x > 0 MUST be refuted with x == i32::MIN (0x8000_0000).
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 32);
+            let zero = b.bv_const(0, 32);
+            let neg_cond = b.cmp(BvCmp::Slt, x, zero);
+            b.add_assume(neg_cond);
+            let neg_x = b.bv_un(BvUnOp::Neg, x);
+            let pos_goal = b.cmp(BvCmp::Sgt, neg_x, zero);
+            b.set_goal(pos_goal);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Refuted(ce) => {
+                    assert_eq!(ce.bv_values.len(), 1);
+                    assert_eq!(ce.bv_values[0].2, 0x8000_0000);
+                }
+                other => panic!("expected i32::MIN counterexample, got {other:?}"),
+            }
+        }
+
+        // Guarded: x: i32, x < 0 && x != i32::MIN => -x > 0 MUST be proved.
+        {
+            let mut b = BvBuilder::new_in(a);
+            let x = b.add_bv_var("x", 32);
+            let zero = b.bv_const(0, 32);
+            let i32_min = b.bv_const(0x8000_0000, 32);
+            let neg_cond = b.cmp(BvCmp::Slt, x, zero);
+            let not_min = b.cmp(BvCmp::Ne, x, i32_min);
+            let assume = b.pred_and(neg_cond, not_min);
+            b.add_assume(assume);
+            let neg_x = b.bv_un(BvUnOp::Neg, x);
+            let pos_goal = b.cmp(BvCmp::Sgt, neg_x, zero);
+            b.set_goal(pos_goal);
+            match prove_bv(&b, opts, a) {
+                BvVerdict::Proved(cert) => assert!(cert.fresh_verified),
+                other => panic!("expected guarded signed negation proved, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn proves_non_power_of_two_div_rem_identity() {
+        let a = alloc();
+        let mut b = BvBuilder::new_in(a);
+        let x = b.add_bv_var("x", 8);
+        let y = b.add_bv_var("y", 8);
+        let zero = b.bv_const(0, 8);
+        let y_nz = b.cmp(BvCmp::Ne, y, zero);
+        b.add_assume(y_nz);
+        let q = b.bv_bin(BvBinOp::UDiv, x, y);
+        let r = b.bv_bin(BvBinOp::URem, x, y);
+        let qy = b.bv_bin(BvBinOp::Mul, q, y);
+        let recon = b.bv_bin(BvBinOp::Add, qy, r);
+        let eq = b.cmp(BvCmp::Eq, recon, x);
+        b.set_goal(eq);
+
+        match prove_bv(&b, BvOpts::default_fast(), a) {
+            BvVerdict::Proved(cert) => {
+                assert!(cert.fresh_verified);
+                assert!(cert.num_proof_steps >= 1);
+                assert_eq!(cert.num_proof_steps, cert.trim_stats.trimmed_steps);
+                assert!(cert.trim_stats.trimmed_steps <= cert.trim_stats.original_steps);
+            }
+            other => panic!("expected 8-bit div/rem identity proved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lrat_trim_shrinks_synthetic_redundant_proof_and_passes_zero_tcb_checker() {
+        let a = alloc();
+        let cnf = "p cnf 2 4\n1 2 0\n1 -2 0\n-1 2 0\n-1 -2 0\n";
+        // Valid 7-step LRAT proof containing 4 dead/redundant steps (5, 7, 8, 11) + a delete line.
+        let redundant_lrat = "\
+5 2 0 1 3 0
+6 1 0 1 2 0
+7 1 2 0 5 0
+7 d 5 7 0
+8 -2 0 2 4 0
+9 -1 0 3 4 0
+10 0 6 9 0
+11 0 6 9 0
+";
+        let orig_checked =
+            verify_lrat_text(cnf, redundant_lrat, a).expect("untrimmed proof must pass TCB");
+        assert_eq!(orig_checked, 7);
+
+        let (trimmed, stats) =
+            trim_lrat_proof(4, redundant_lrat, a).expect("lrat-trim must succeed");
+        assert_eq!(stats.original_steps, 7);
+        assert_eq!(stats.trimmed_steps, 3);
+        assert!(
+            stats.trimmed_steps < stats.original_steps,
+            "trimmed steps ({}) must be strictly fewer than original ({})",
+            stats.trimmed_steps,
+            stats.original_steps
+        );
+        assert!(
+            trimmed.len() < redundant_lrat.len(),
+            "trimmed LRAT bytes ({}) must shrink below untrimmed ({})",
+            trimmed.len(),
+            redundant_lrat.len()
+        );
+
+        let trimmed_checked = verify_lrat_text(cnf, trimmed.as_str(), a)
+            .expect("trimmed proof must pass unmodified zero-TCB LRAT checker");
+        assert_eq!(trimmed_checked, stats.trimmed_steps);
+
+        // `trim_lrat_for_cnf` must agree and be idempotent on an already-trimmed proof.
+        let (trimmed_via_cnf, cnf_stats) =
+            trim_lrat_for_cnf(cnf, redundant_lrat, a).expect("trim_lrat_for_cnf must succeed");
+        assert_eq!(cnf_stats, stats);
+        assert_eq!(trimmed_via_cnf.as_str(), trimmed.as_str());
+
+        let (retrimmed, retrim_stats) =
+            trim_lrat_proof(4, trimmed.as_str(), a).expect("re-trimming must be idempotent");
+        assert_eq!(retrim_stats.original_steps, 3);
+        assert_eq!(retrim_stats.trimmed_steps, 3);
+        assert_eq!(retrimmed.as_str(), trimmed.as_str());
+    }
+
+    #[test]
+    fn prove_bv_emits_trimmed_lrat_verified_by_zero_tcb_checker() {
+        let a = alloc();
+        let mut b = BvBuilder::new_in(a);
+        // Nontrivial 16-bit wrapping identity exercising CDCL conflict learning + lrat-trim.
+        let x = b.add_bv_var("x", 16);
+        let y = b.add_bv_var("y", 16);
+        let sum = b.bv_bin(BvBinOp::Add, x, y);
+        let diff = b.bv_bin(BvBinOp::Sub, sum, y);
+        let eq = b.cmp(BvCmp::Eq, diff, x);
+        b.set_goal(eq);
+
+        match prove_bv(&b, BvOpts::default_fast(), a) {
+            BvVerdict::Proved(cert) => {
+                assert!(cert.fresh_verified);
+                assert!(cert.trim_stats.trimmed_steps >= 1);
+                assert_eq!(cert.num_proof_steps, cert.trim_stats.trimmed_steps);
+                assert!(cert.trim_stats.trimmed_steps <= cert.trim_stats.original_steps);
+                let checked =
+                    verify_lrat_text(cert.cnf_text.as_str(), cert.lrat_text.as_str(), a)
+                        .expect("trimmed prove_bv LRAT must pass unmodified TCB checker");
+                assert_eq!(checked, cert.trim_stats.trimmed_steps);
+            }
+            other => panic!("expected 16-bit (x + y) - y == x proved, got {other:?}"),
+        }
+    }
+}

@@ -11,7 +11,7 @@
 //! - a **hint** may be dropped (`cold`, `expect_true`, `unpredictable`, `nontemporal`).
 //!
 //! The bits are those rustc's LLVM backend sets for the pinned nightly, and no more
-//! (docs/v2/plan/design/lir.md, "Rust's facts, and where each goes").
+//! (docs/plan/design/lir.md, "Rust's facts, and where each goes").
 //!
 //! [`Op::info`]: crate::Op::info
 
@@ -81,6 +81,10 @@ impl Flags {
     pub const UNPREDICTABLE: Flags = Flags(1 << 2);
     /// The callee is `#[cold]`.
     pub const COLD: Flags = Flags(1 << 0);
+    /// The callee carries a verified `#[blaze::pure]` witness (`FnAttrs::PURE`, Rule 74):
+    /// `EffectSet::PURE` (no panic/trap, no diverge, no alloc, no block, no mutable statics,
+    /// no memory writes), deterministic and safe for CSE, LICM, PRE, and DCE.
+    pub const PURE: Flags = Flags(1 << 1);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -488,7 +492,7 @@ impl FlagClass {
                 (Flags::UNPREDICTABLE, "unpredictable", H),
             ],
             FlagClass::Select => &[(Flags::UNPREDICTABLE, "unpredictable", H)],
-            FlagClass::Call => &[(Flags::COLD, "cold", H)],
+            FlagClass::Call => &[(Flags::COLD, "cold", H), (Flags::PURE, "pure", P)],
         }
     }
 
@@ -557,7 +561,7 @@ impl FlagClass {
         mask
     }
 
-    /// `flags` with every promise and hint dropped: what stencils and the wasm emitter keep,
+    /// `flags` with every promise and hint dropped: what the baseline tier and stencils keep,
     /// and what a fact-masking bisect gives LLVM.
     pub const fn meanings_only(self, flags: Flags) -> Flags {
         Flags(flags.0 & self.of_kind(FlagKind::Meaning).0)

@@ -1,10 +1,10 @@
-//! The roster: which blaze binaries on this machine are live (docs/v2/plan/design/remote-read.md,
+//! The roster: which blaze binaries on this machine are live (docs/plan/design/remote-read.md,
 //! "End state: what a record's key says about its producer, and a home that stays bounded",
 //! section 3 "Liveness", piece 8; D87, D93 (6)).
 //!
 //! A record is kept while its producer belongs to a live binary. The roster is the fact that
 //! says which binaries those are: one file a binary that ran,
-//! `<home>/.blaze/v2/roster/<hex16 of H(exe path)>`, holding the binary's path, its linker
+//! `<home>/.blaze/roster/<hex16 of H(exe path)>`, holding the binary's path, its linker
 //! build id and the day it last ran (days since 1970, from the clock the caller passes in:
 //! rule 75). It is beside the packs and never in a key.
 //!
@@ -14,7 +14,7 @@
 //! - [`live`]: every entry, each with its [`State`]. An entry lives while it ran within
 //!   [`WINDOW_DAYS`] AND the file at its path still carries its build id (Mach-O `LC_UUID`, ELF
 //!   `NT_GNU_BUILD_ID`, read by bstd's `build_id_in` from the file's first [`EXE_HEAD`] bytes).
-//!   `blaze` and `blaze-old` both installed: both live. A rebuild replacing `~/.cargo/bin/blaze`:
+//!   `blaze` and `blaze-old` both installed: both live. A rebuild replacing `~/.blaze/bin/blaze`:
 //!   the old entry is dead at once ([`State::Replaced`]). A dead entry is LISTED, never deleted
 //!   here: the collector (piece 10) decides what goes.
 //!
@@ -34,7 +34,7 @@
     reason = "wave 2: the DRIVER lane's main.rs call writes the entry and the collector (piece 10) reads `live` and `Row::day`; remove with those calls"
 )]
 
-use blaze_own::{Alloc, Texts, Vec};
+use blaze_own::{Alloc, Vec};
 use bstd::cx::Cx;
 use bstd::digest::blake3;
 use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, HomeError, HomeWhy, ReadWrite, SizedError};
@@ -49,7 +49,7 @@ mod tests;
 /// The roster's folder beneath blaze's folder in the home (store.rs `HOME_FOLDER`, `.blaze`),
 /// beside the store root (store/plain_place.rs `STORE_ROOT`, `v2/store`; this blaze's store is
 /// the folder of its forms in it, `STORE_DIR`: [`crate::store::Home::open_store`]).
-pub(crate) const ROSTER: &str = "v2/roster";
+pub(crate) const ROSTER: &str = "roster";
 /// An entry lives while its binary ran within this many days (remote-read.md section 3).
 pub const WINDOW_DAYS: u32 = 30;
 /// How much of a binary's file is read for its build id.
@@ -114,7 +114,8 @@ pub struct Row {
 /// Every roster entry, sorted by file name (the listing's order: deterministic), with its
 /// path and state.
 pub struct Live<'a> {
-    paths: Texts<Alloc<'a>>,
+    path_bytes: Vec<u8, Alloc<'a>>,
+    path_ends: Vec<u32, Alloc<'a>>,
     rows: Vec<Row, Alloc<'a>>,
 }
 
@@ -138,7 +139,13 @@ impl<'a> Live<'a> {
     /// Entry `i`'s binary path.
     #[must_use]
     pub fn path(&self, i: usize) -> &str {
-        self.paths.text(i)
+        let start = if i == 0 {
+            0
+        } else {
+            usize::try_from(self.path_ends[i - 1]).expect("roster path start fits in usize")
+        };
+        let end = usize::try_from(self.path_ends[i]).expect("roster path end fits in usize");
+        core::str::from_utf8(&self.path_bytes[start..end]).expect("roster paths are UTF-8")
     }
 
     /// The build ids of the live entries, in the roster's order (an id twice when two live
@@ -273,7 +280,11 @@ pub(crate) fn live_with<'a>(
     alloc: Alloc<'a>,
     plant: RosterPlant,
 ) -> Result<Live<'a>, RosterError> {
-    let mut out = Live { paths: Texts::new_in(alloc), rows: Vec::new_in(alloc) };
+    let mut out = Live {
+        path_bytes: Vec::new_in(alloc),
+        path_ends: Vec::new_in(alloc),
+        rows: Vec::new_in(alloc),
+    };
     let folder = Path::new(ROSTER)?;
     let Some(entries) = home.entries(cx, &folder).map_err(RosterError::Fs)? else {
         return Ok(out);
@@ -316,7 +327,11 @@ pub(crate) fn live_with<'a>(
                 },
             }
         };
-        out.paths.try_push(entry.path).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_ends.try_reserve(1).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_bytes.try_reserve(entry.path.len()).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_bytes.extend_from_slice(entry.path.as_bytes());
+        let end = u32::try_from(out.path_bytes.len()).map_err(|_| RosterError::OutOfMemory)?;
+        out.path_ends.push(end);
         out.rows.push(Row { name, build_id: entry.id, day: entry.day, state });
     }
     Ok(out)

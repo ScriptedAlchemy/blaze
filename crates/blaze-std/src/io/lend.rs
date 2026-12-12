@@ -98,6 +98,7 @@ impl LentDriver {
             Effect::ReadAll { file, .. }
             | Effect::Read { file, .. }
             | Effect::ReadInto { file, .. }
+            | Effect::ReadAdvise { file, .. }
             | Effect::Stat { file, .. }
             | Effect::Lstat { file, .. }
             | Effect::Map { file, .. }
@@ -106,12 +107,17 @@ impl LentDriver {
             | Effect::Barrier { file, .. }
             | Effect::WriteBack { file, .. }
             | Effect::Truncate { file, .. }
+            | Effect::Allocate { file, .. }
+            | Effect::Discard { file, .. }
             | Effect::Write { file, .. }
             | Effect::WriteUnsynced { file, .. }
             | Effect::WriteAt { file, .. }
+            | Effect::WriteMany { file, .. }
             | Effect::Remove { file, .. }
             | Effect::Lock { file, .. } => (!under(file)).then(|| outside(file)).flatten(),
             Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => [from, to].into_iter().find(|it| !under(it)).and_then(outside),
+            Effect::Swap { a, b, .. } => [a, b].into_iter().find(|it| !under(it)).and_then(outside),
+            Effect::Prewarm { like, file, .. } => [like, file].into_iter().find(|it| !under(it)).and_then(outside),
             Effect::MakeDir { dir, .. } => (!under(dir)).then(|| outside(dir)).flatten(),
             Effect::List { dir, .. } | Effect::SyncDir { dir, .. } => match dir.name() {
                 Some(name) if under(name) => None,
@@ -131,7 +137,7 @@ impl LentDriver {
         out.append(&mut self.refused);
         #[cfg(test)]
         if self.plant == LendPlant::ReturnsOthers {
-            let mut world = self.io.world().lock();
+            let mut world = self.io.lock_urgent();
             for completion in world.got.drain(..) {
                 let tag = self.flight.iter().find(|(world_tag, _)| *world_tag == completion.tag).map_or(completion.tag, |(_, own)| *own);
                 self.flight.retain(|(world_tag, _)| *world_tag != completion.tag);

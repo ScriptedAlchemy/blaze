@@ -127,8 +127,10 @@ fn a_workspace_from_a_member() {
     assert_eq!(spanned(&units, &tree, app.span), "[package]");
     let lib = app.lib.as_ref().unwrap();
     assert_eq!((lib.name.as_str(), lib.root.as_str(), lib.found), ("app", "ws/crates/app/src/lib.rs", true));
+    assert!(lib.doctest && lib.crate_types.is_empty(), "inferred library uses both defaults");
     let bins: std::vec::Vec<(&str, &str)> = app.bins.iter().map(|b| (b.name.as_str(), b.root.as_str())).collect();
     assert_eq!(bins, [("app", "ws/crates/app/src/main.rs"), ("two", "ws/crates/app/src/bin/two.rs")]);
+    assert!(app.bins.iter().all(|bin| !bin.doctest && bin.crate_types.is_empty()));
 
     let deps = &app.dependencies;
     assert_eq!(deps.len(), 4);
@@ -154,6 +156,22 @@ fn a_workspace_from_a_member() {
     assert_eq!(other.bins[0].root.as_str(), "ws/crates/other/src/run.rs");
     let shared = &units.members[1];
     assert_eq!(shared.lib.as_ref().unwrap().name.as_str(), "shared_lib");
+}
+
+#[test]
+fn library_product_and_doctest_are_independent() {
+    for (manifest, doctest, product) in [
+        ("[package]\nname = \"pkg\"\n[lib]\ncrate-type = [\"cdylib\"]\ndoctest = false\n", false, Some("cdylib")),
+        ("[package]\nname = \"pkg\"\n[lib]\ncrate-type = [\"cdylib\"]\n", true, Some("cdylib")),
+        ("[package]\nname = \"pkg\"\n[lib]\ndoctest = false\n", false, None),
+    ] {
+        let tree = Tree { files: &[("pkg/Cargo.toml", manifest), ("pkg/src/lib.rs", "")] };
+        let (units, _) = tree.read("pkg").unwrap();
+        let lib = units.members[0].lib.as_ref().unwrap();
+        assert_eq!(lib.doctest, doctest, "{manifest}");
+        let kinds: std::vec::Vec<_> = lib.crate_types.iter().map(|kind| kind.as_str()).collect();
+        assert!(kinds.iter().copied().eq(product), "{manifest}: {kinds:?}");
+    }
 }
 
 #[test]
@@ -529,4 +547,431 @@ absent-dep = { path = "../does-not-exist" }
     assert_eq!(units.path_packages[0].name.as_str(), "unused-patch");
     assert_eq!(units.path_packages[0].patched_from.len(), 1);
     assert_eq!(units.path_packages[0].patched_from[0].as_str(), "crates-io");
+}
+
+#[test]
+fn patch_crates_io_excluded_vendor_and_outside_anchor_patch_recorded() {
+    const ROOT_TOML: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cfg-if = "1"
+
+[workspace]
+members = ["."]
+exclude = ["vendor/cfg-if"]
+
+[patch.crates-io]
+cfg-if = { path = "vendor/cfg-if" }
+"#;
+    const CFG_IF_TOML: &str = "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\n";
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", ROOT_TOML),
+            ("src/main.rs", "fn main() {}\n"),
+            ("vendor/cfg-if/Cargo.toml", CFG_IF_TOML),
+            ("vendor/cfg-if/src/lib.rs", ""),
+        ],
+    };
+    let (units, _) = tree.read_opts("", true, true).expect("excluded [patch.crates-io] vendor crate resolves");
+    assert_eq!(units.members.len(), 1);
+    assert_eq!(units.members[0].name.as_str(), "app");
+    assert_eq!(units.path_packages.len(), 1);
+    assert_eq!(units.path_packages[0].dir.as_str(), "vendor/cfg-if");
+    assert_eq!(units.path_packages[0].name.as_str(), "cfg-if");
+    assert_eq!(units.path_packages[0].patched_from.len(), 1);
+    assert_eq!(units.path_packages[0].patched_from[0].as_str(), "crates-io");
+    assert!(units.outside_patches.is_empty());
+
+    // A `[patch.*]` path leaving the anchor is recorded in `outside_patches`, never quietly dropped.
+    const OUTSIDE_PATCH_ROOT: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cfg-if = "1"
+
+[patch.crates-io]
+cfg-if = { path = "../vendor/cfg-if" }
+aliased = { package = "real-crate", path = "/abs/real-crate" }
+"#;
+    let outside_tree = Tree {
+        files: &[("Cargo.toml", OUTSIDE_PATCH_ROOT), ("src/main.rs", "fn main() {}\n")],
+    };
+    let (units, _) = outside_tree.read_opts("", true, true).expect("outside patch recorded");
+    assert!(units.path_packages.is_empty());
+    assert_eq!(units.outside_patches.len(), 2);
+    assert_eq!(
+        (units.outside_patches[0].source.as_str(), units.outside_patches[0].package.as_str(), units.outside_patches[0].path.as_str()),
+        ("crates-io", "cfg-if", "../vendor/cfg-if")
+    );
+    assert_eq!(
+        (units.outside_patches[1].source.as_str(), units.outside_patches[1].package.as_str(), units.outside_patches[1].path.as_str()),
+        ("crates-io", "real-crate", "/abs/real-crate")
+    );
+
+    // Security / negative: a missing `[patch.crates-io]` path fails cleanly with `LayoutError::NoManifest`.
+    let missing_tree = Tree {
+        files: &[("Cargo.toml", ROOT_TOML), ("src/main.rs", "fn main() {}\n")],
+    };
+    assert!(
+        matches!(missing_tree.read_opts("", true, true), Err(LayoutError::NoManifest { ref path }) if path.as_str() == "vendor/cfg-if/Cargo.toml"),
+        "missing patch manifest must return NoManifest"
+    );
+}
+
+#[test]
+fn nested_workspace_member_path_dep_above_workspace_root_and_parent_patch() {
+    const OUTER_WS: &str = r#"[workspace]
+members = ["libs/*"]
+exclude = ["workspaces/w"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+"#;
+    const INNER_TOML: &str = r#"[package]
+name = "inner"
+version.workspace = true
+edition.workspace = true
+"#;
+    const NESTED_WS: &str = r#"[workspace]
+members = ["app"]
+
+[patch.crates-io]
+cfg-if = { path = "../../vendor/cfg-if" }
+"#;
+    const APP_TOML: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+inner = { path = "../../../libs/inner" }
+cfg-if = "1"
+"#;
+    const CFG_IF_TOML: &str = "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nedition = \"2018\"\n";
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", OUTER_WS),
+            ("libs/inner/Cargo.toml", INNER_TOML),
+            ("libs/inner/src/lib.rs", "pub fn inner() {}\n"),
+            ("vendor/cfg-if/Cargo.toml", CFG_IF_TOML),
+            ("vendor/cfg-if/src/lib.rs", ""),
+            ("workspaces/w/Cargo.toml", NESTED_WS),
+            ("workspaces/w/app/Cargo.toml", APP_TOML),
+            ("workspaces/w/app/src/lib.rs", "pub fn app() {}\n"),
+        ],
+    };
+    let (units, _) = tree.read_opts("workspaces/w", true, true).expect("nested workspace resolves parent path dep and patch");
+    assert_eq!(units.manifests[units.root.0 as usize].as_str(), "workspaces/w/Cargo.toml");
+    assert_eq!(units.members.len(), 1);
+    assert_eq!(units.members[0].dir.as_str(), "workspaces/w/app");
+    assert!(units.outside_patches.is_empty());
+    let mut path_pkgs = std::vec::Vec::new();
+    for pkg in units.path_packages.iter() {
+        path_pkgs.push((pkg.dir.as_str(), pkg.name.as_str(), pkg.version.as_ref().map(|v| v.as_str())));
+    }
+    assert_eq!(
+        path_pkgs,
+        [("libs/inner", "inner", Some("0.2.0")), ("vendor/cfg-if", "cfg-if", Some("1.0.4"))]
+    );
+}
+
+#[test]
+fn artifact_dependencies_parse_and_validate() {
+    use super::{ArtifactKind, ArtifactSpec};
+
+    const ROOT_TOML: &str = r#"[workspace]
+members = ["app", "tool", "other"]
+resolver = "2"
+
+[workspace.dependencies]
+ws-tool = { path = "tool", artifact = "bin", target = "target" }
+plain-tool = { path = "tool" }
+"#;
+    const TOOL_TOML: &str = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const OTHER_TOML: &str = "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    const APP_TOML: &str = r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+tool = { path = "../tool", artifact = "bin" }
+multi = { package = "tool", path = "../tool", artifact = ["bin:cli", "cdylib", "staticlib"], lib = true, target = "wasm32-unknown-unknown" }
+ws-tool.workspace = true
+plain-tool = { workspace = true, artifact = "cdylib", lib = false }
+"#;
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", ROOT_TOML),
+            ("app/Cargo.toml", APP_TOML),
+            ("app/build.rs", "fn main() {}\n"),
+            ("app/src/main.rs", "fn main() {}\n"),
+            ("tool/Cargo.toml", TOOL_TOML),
+            ("tool/src/main.rs", "fn main() {}\n"),
+            ("other/Cargo.toml", OTHER_TOML),
+            ("other/src/lib.rs", "pub fn ok() {}\n"),
+        ],
+    };
+    let alloc = blaze_own::testing::heap().alloc();
+    let (units, _) = tree.read("").expect("workspace with artifact deps loads cleanly");
+    assert_eq!(units.members.len(), 3);
+    assert_eq!(units.members[0].name.as_str(), "app");
+    assert_eq!(units.members[1].name.as_str(), "tool");
+    assert_eq!(units.members[2].name.as_str(), "other");
+
+    let app = &units.members[0];
+    assert_eq!(app.dependencies.len(), 4);
+
+    let tool_dep = &app.dependencies[0];
+    assert_eq!(tool_dep.name.as_str(), "tool");
+    assert_eq!(tool_dep.kind, DepKind::Build);
+    let spec: &ArtifactSpec<'_> = tool_dep.artifact.as_ref().expect("tool artifact spec");
+    assert_eq!(spec.kinds.as_slice(), &[ArtifactKind::Bin]);
+    assert!(!spec.lib);
+    assert!(spec.target.is_none());
+    assert_eq!(spec.describe_in(alloc).as_str(), "artifact = \"bin\"");
+
+    let multi_dep = &app.dependencies[1];
+    let multi_spec = multi_dep.artifact.as_ref().expect("multi artifact spec");
+    assert_eq!(multi_spec.kinds.len(), 3);
+    assert_eq!(multi_spec.kinds[0].describe_in(alloc).as_str(), "bin:cli");
+    assert_eq!(multi_spec.kinds[1], ArtifactKind::Cdylib);
+    assert_eq!(multi_spec.kinds[2], ArtifactKind::Staticlib);
+    assert!(multi_spec.lib);
+    assert_eq!(multi_spec.target.as_ref().map(|s| s.as_str()), Some("wasm32-unknown-unknown"));
+    assert_eq!(
+        multi_spec.describe_in(alloc).as_str(),
+        "artifact = [\"bin:cli\", \"cdylib\", \"staticlib\"], lib = true, target = \"wasm32-unknown-unknown\""
+    );
+
+    let ws_dep = &app.dependencies[2];
+    let ws_spec = ws_dep.artifact.as_ref().expect("inherited workspace artifact spec");
+    assert_eq!(ws_spec.kinds.as_slice(), &[ArtifactKind::Bin]);
+    assert!(!ws_spec.lib);
+    assert_eq!(ws_spec.target.as_ref().map(|s| s.as_str()), Some("target"));
+
+    let plain_dep = &app.dependencies[3];
+    let plain_spec = plain_dep.artifact.as_ref().expect("member-added artifact spec on ws dep");
+    assert_eq!(plain_spec.kinds.as_slice(), &[ArtifactKind::Cdylib]);
+    assert!(!plain_spec.lib);
+    assert!(plain_spec.target.is_none());
+
+    // Malformed artifact specs must fail loudly at manifest parse time (Rule 3).
+    let invalid_cases: &[(&str, &str)] = &[
+        ("unknown kind rlib", "tool = { path = \"../tool\", artifact = \"rlib\" }"),
+        ("unknown kind lib", "tool = { path = \"../tool\", artifact = \"lib\" }"),
+        ("empty string", "tool = { path = \"../tool\", artifact = \"\" }"),
+        ("empty bin name", "tool = { path = \"../tool\", artifact = \"bin:\" }"),
+        ("whitespace bin name", "tool = { path = \"../tool\", artifact = \"bin:a b\" }"),
+        ("extra colon in bin name", "tool = { path = \"../tool\", artifact = \"bin:a:b\" }"),
+        ("wrong type int", "tool = { path = \"../tool\", artifact = 42 }"),
+        ("wrong type bool", "tool = { path = \"../tool\", artifact = true }"),
+        ("empty array", "tool = { path = \"../tool\", artifact = [] }"),
+        ("array with int", "tool = { path = \"../tool\", artifact = [\"bin\", 1] }"),
+        ("duplicate kind", "tool = { path = \"../tool\", artifact = [\"bin\", \"bin\"] }"),
+        ("bin and bin:name conflict", "tool = { path = \"../tool\", artifact = [\"bin\", \"bin:cli\"] }"),
+        ("lib without artifact", "tool = { path = \"../tool\", lib = true }"),
+        ("target without artifact", "tool = { path = \"../tool\", target = \"wasm32-unknown-unknown\" }"),
+        ("empty target", "tool = { path = \"../tool\", artifact = \"bin\", target = \"\" }"),
+        ("lib non-bool", "tool = { path = \"../tool\", artifact = \"bin\", lib = \"yes\" }"),
+    ];
+    for &(label, dep_line) in invalid_cases {
+        let mut bad_manifest = blaze_own::String::from_str_in(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+            alloc,
+        );
+        bad_manifest.push_str(dep_line);
+        bad_manifest.push('\n');
+        let bad_tree = Tree {
+            files: &[
+                ("app/Cargo.toml", bad_manifest.as_str()),
+                ("app/src/lib.rs", ""),
+                ("tool/Cargo.toml", TOOL_TOML),
+                ("tool/src/main.rs", ""),
+            ],
+        };
+        let err = bad_tree.read("app").err().unwrap_or_else(|| panic!("expected parse refusal for `{label}`"));
+        assert!(matches!(err, LayoutError::Expected { .. }), "`{label}` expected LayoutError::Expected, got {err}");
+    }
+
+    // Inherited workspace dep without `artifact` must also refuse stray `lib = true`.
+    let bad_inherit_tree = Tree {
+        files: &[
+            ("Cargo.toml", ROOT_TOML),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n[dependencies]\nplain-tool = { workspace = true, lib = true }\n"),
+            ("app/src/lib.rs", ""),
+            ("tool/Cargo.toml", TOOL_TOML),
+            ("tool/src/main.rs", ""),
+            ("other/Cargo.toml", OTHER_TOML),
+            ("other/src/lib.rs", ""),
+        ],
+    };
+    assert!(
+        matches!(bad_inherit_tree.read(""), Err(LayoutError::Expected { key: "lib", .. })),
+        "lib = true on inherited dep without artifact must be refused"
+    );
+}
+
+#[test]
+fn profile_opt_level_settings_overrides_and_inherits() {
+    use core::num::NonZeroU32;
+    use super::ManifestId;
+    use super::profile::{DebugInfo, Lto, OptLevel, PackageScope, ProfileError, Profiles, UnknownProfileError};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let parse = |text: &str| Profiles::parse(text, ManifestId(0), "Cargo.toml", alloc);
+
+    // 1. Defaults when no `[profile]` table is present.
+    let empty = match parse("[package]\nname = \"app\"\n") {
+        Ok(p) => p,
+        Err(err) => panic!("empty profile manifest: {}", err.describe_in(alloc).as_str()),
+    };
+    assert!(empty.resolve_opt_level("dev", "any") == Ok(OptLevel::Zero));
+    assert!(empty.resolve_opt_level("test", "any") == Ok(OptLevel::Zero));
+    assert!(empty.resolve_opt_level("release", "any") == Ok(OptLevel::Three));
+    assert!(empty.resolve_opt_level("bench", "any") == Ok(OptLevel::Three));
+    assert!(empty.resolve_debug("dev", "any") == Ok(DebugInfo::Full));
+    assert!(empty.resolve_debug("release", "any") == Ok(DebugInfo::None));
+    assert!(empty.resolve_lto("release") == Ok(Lto::ThinLocal));
+    assert!(empty.resolve_overflow_checks("dev", "any") == Ok(true));
+    assert!(empty.resolve_overflow_checks("release", "any") == Ok(false));
+    assert!(empty.resolve_codegen_units("release", "any") == Ok(None));
+    assert!(
+        empty.resolve_opt_level("nonexistent", "any")
+            == Err(UnknownProfileError::UnknownProfile { profile: "nonexistent" })
+    );
+
+    // 2. All valid `opt-level` forms (`0..=3`, `"0".."3"`, `"s"`, `"z"`), `debug`, `lto`,
+    //    `codegen-units`, per-package overrides, and `inherits` chains.
+    const FULL: &str = r#"[workspace]
+members = ["app"]
+
+[profile.dev]
+opt-level = 1
+debug = "limited"
+overflow-checks = true
+codegen-units = 16
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0
+
+[profile.dev.package.foo]
+opt-level = "2"
+codegen-units = 1
+
+[profile.release]
+opt-level = "s"
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 4
+
+[profile.release.package."*"]
+opt-level = "z"
+
+[profile.release.package.hot-crate]
+opt-level = "3"
+
+[profile.fast-dev]
+inherits = "dev"
+opt-level = "0"
+lto = "off"
+
+[profile.fast-dev.package.bar]
+opt-level = "1"
+
+[profile.fast-dev-child]
+inherits = "fast-dev"
+debug = false
+
+[profile.release-fat]
+inherits = "release"
+lto = true
+opt-level = 3
+"#;
+    let profiles = match parse(FULL) {
+        Ok(p) => p,
+        Err(err) => panic!("full profiles parse: {}", err.describe_in(alloc).as_str()),
+    };
+
+    // `[profile.dev]` + overrides + workspace member vs dependency scope.
+    assert!(profiles.resolve_opt_level("dev", "foo") == Ok(OptLevel::Two));
+    assert!(profiles.resolve_opt_level("dev", "some-dep") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level_for("dev", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::One));
+    assert!(profiles.resolve_opt_level_for("dev", "foo", PackageScope::WorkspaceMember) == Ok(OptLevel::Two));
+    assert!(profiles.resolve_debug("dev", "some-dep") == Ok(DebugInfo::None));
+    assert!(profiles.resolve_debug_for("dev", "app", PackageScope::WorkspaceMember) == Ok(DebugInfo::Limited));
+    assert!(profiles.resolve_codegen_units("dev", "foo") == Ok(NonZeroU32::new(1)));
+    assert!(profiles.resolve_codegen_units("dev", "some-dep") == Ok(NonZeroU32::new(16)));
+
+    // Built-in `test` inherits `dev` automatically!
+    assert!(profiles.resolve_opt_level("test", "foo") == Ok(OptLevel::Two));
+    assert!(profiles.resolve_opt_level("test", "some-dep") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level_for("test", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::One));
+
+    // `[profile.release]` + `"s"` / `"z"` / `"3"` + built-in `bench`.
+    assert!(profiles.resolve_opt_level("release", "hot-crate") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level("release", "other-dep") == Ok(OptLevel::MinSize));
+    assert!(profiles.resolve_opt_level_for("release", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Size));
+    assert!(profiles.resolve_lto("release") == Ok(Lto::Thin));
+    assert!(profiles.resolve_debug("release", "app") == Ok(DebugInfo::LineTablesOnly));
+    assert!(profiles.resolve_opt_level("bench", "other-dep") == Ok(OptLevel::MinSize));
+
+    // Multi-level `inherits`: `fast-dev-child -> fast-dev -> dev`.
+    assert!(profiles.resolve_opt_level("fast-dev", "bar") == Ok(OptLevel::One));
+    assert!(profiles.resolve_opt_level("fast-dev", "foo") == Ok(OptLevel::Two));
+    assert!(profiles.resolve_opt_level("fast-dev", "dep") == Ok(OptLevel::Three));
+    assert!(profiles.resolve_opt_level_for("fast-dev", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Zero));
+    assert!(profiles.resolve_lto("fast-dev") == Ok(Lto::Off));
+    assert!(profiles.resolve_opt_level("fast-dev-child", "bar") == Ok(OptLevel::One));
+    assert!(profiles.resolve_opt_level_for("fast-dev-child", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Zero));
+    assert!(profiles.resolve_debug_for("fast-dev-child", "app", PackageScope::WorkspaceMember) == Ok(DebugInfo::None));
+    assert!(profiles.resolve_lto("release-fat") == Ok(Lto::Fat));
+    assert!(profiles.resolve_opt_level_for("release-fat", "app", PackageScope::WorkspaceMember) == Ok(OptLevel::Three));
+
+    // 3. Loud refusals for invalid values, bad inherits, cycles, and forbidden package keys.
+    assert!(matches!(parse("[profile.dev]\nopt-level = 4\n"), Err(ProfileError::InvalidOptLevel { .. })));
+    assert!(matches!(parse("[profile.dev]\nopt-level = -1\n"), Err(ProfileError::InvalidOptLevel { .. })));
+    assert!(matches!(parse("[profile.dev]\nopt-level = \"fast\"\n"), Err(ProfileError::InvalidOptLevel { .. })));
+    assert!(matches!(parse("[profile.dev]\nopt-level = \"S\"\n"), Err(ProfileError::InvalidOptLevel { .. })));
+    assert!(matches!(parse("[profile.dev]\nopt-level = true\n"), Err(ProfileError::Layout(_))));
+    assert!(matches!(
+        parse("[profile.dev.package.foo]\nopt-level = 4\n"),
+        Err(ProfileError::InvalidOptLevel { package: Some(ref p), .. }) if p.as_str() == "foo"
+    ));
+    assert!(matches!(parse("[profile.dev]\ndebug = 3\n"), Err(ProfileError::InvalidDebug { .. })));
+    assert!(matches!(parse("[profile.dev]\ndebug = \"verbose\"\n"), Err(ProfileError::InvalidDebug { .. })));
+    assert!(matches!(parse("[profile.release]\nlto = \"turbo\"\n"), Err(ProfileError::InvalidLto { .. })));
+    assert!(matches!(parse("[profile.release]\ncodegen-units = 0\n"), Err(ProfileError::InvalidCodegenUnits { .. })));
+    assert!(matches!(parse("[profile.release]\ncodegen-units = -2\n"), Err(ProfileError::InvalidCodegenUnits { .. })));
+    assert!(matches!(parse("[profile.dev]\ninherits = \"release\"\n"), Err(ProfileError::InheritsInRoot { .. })));
+    assert!(matches!(parse("[profile.release]\ninherits = \"dev\"\n"), Err(ProfileError::InheritsInRoot { .. })));
+    assert!(matches!(parse("[profile.custom]\nopt-level = 2\n"), Err(ProfileError::MissingInherits { .. })));
+    assert!(matches!(parse("[profile.custom]\ninherits = \"ghost\"\n"), Err(ProfileError::UnknownInherits { .. })));
+    assert!(matches!(
+        parse("[profile.a]\ninherits = \"b\"\n[profile.b]\ninherits = \"a\"\n"),
+        Err(ProfileError::InheritsCycle { .. })
+    ));
+    assert!(matches!(
+        parse("[profile.selfloop]\ninherits = \"selfloop\"\n"),
+        Err(ProfileError::InheritsCycle { .. })
+    ));
+    assert!(matches!(
+        parse("[profile.dev.package.foo]\nlto = \"thin\"\n"),
+        Err(ProfileError::ForbiddenInPackageOverride { key: "lto", .. })
+    ));
+    assert!(matches!(
+        parse("[profile.dev.package.foo]\ninherits = \"dev\"\n"),
+        Err(ProfileError::ForbiddenInPackageOverride { key: "inherits", .. })
+    ));
+    assert!(matches!(
+        parse("[profile.dev.package.\"\"]\nopt-level = 1\n"),
+        Err(ProfileError::EmptyPackageSpec { .. })
+    ));
 }

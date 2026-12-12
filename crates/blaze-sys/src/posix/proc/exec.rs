@@ -22,38 +22,79 @@ unsafe extern "C" {
     /// thread; 0 in the child, its pid in the parent, -1 and `errno`. Until it execs or exits
     /// the child may call only what is async-signal-safe.
     /// replaces libc::fork
+    #[blaze::noalloc(trusted = "POSIX fork C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fork C syscall")]
     pub fn fork() -> pid_t;
 
     /// `int execve(const char *path, char *const argv[], char *const envp[])` (unistd.h): this
     /// process replaced by `path`; returns only when refused (-1 and `errno`).
     /// replaces libc::execve
+    #[blaze::noalloc(trusted = "POSIX execve C syscall")]
+    #[blaze::nopanic(trusted = "POSIX execve C syscall")]
     pub fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
 
     /// `int execv(const char *path, char *const argv[])` (unistd.h): `execve` with this
     /// process's environment.
     /// replaces libc::execv
+    #[blaze::noalloc(trusted = "POSIX execv C syscall")]
+    #[blaze::nopanic(trusted = "POSIX execv C syscall")]
     pub fn execv(path: *const c_char, argv: *const *const c_char) -> c_int;
 
     /// `int chdir(const char *path)` (unistd.h): the working directory changed.
     /// replaces libc::chdir
+    #[blaze::noalloc(trusted = "POSIX chdir C syscall")]
+    #[blaze::nopanic(trusted = "POSIX chdir C syscall")]
     pub fn chdir(path: *const c_char) -> c_int;
 
     /// `int pause(void)` (unistd.h): sleeps until a signal's handler has run; always -1 with
     /// `EINTR`.
     /// replaces libc::pause
+    #[blaze::noalloc(trusted = "POSIX pause C syscall")]
+    #[blaze::nopanic(trusted = "POSIX pause C syscall")]
     pub fn pause() -> c_int;
 }
 
 /// The kernel's forms on Linux, by raw system call: `fork` (`clone(SIGCHLD)`: unsafe, its
-/// child's limits in `crate::linux::task`'s doc), `execve` (with the environment handed over:
-/// the replacement of `execv` too, as Linux has no `environ` here), `chdir`, `pause`.
+/// child's limits in `crate::linux::task`'s doc), `execve` and `execve_raw` (with the environment
+/// handed over: the replacement of `execv` too, as Linux has no `environ` here), `chdir`, `pause`.
 /// replaces libc::fork
 /// replaces libc::execve
 /// replaces libc::execv
 /// replaces libc::chdir
 /// replaces libc::pause
 #[cfg(target_os = "linux")]
-pub use crate::linux::task::{chdir, execve, fork, pause};
+pub use crate::linux::task::{chdir, execve, execve_raw, fork, pause};
+
+/// `getenv(name)` (stdlib.h), from the table of calls found at first use on macOS: returns a
+/// pointer to the environment value for `name` or null if unset, without allocating.
+/// replaces libc::getenv
+#[cfg(target_os = "macos")]
+pub use crate::macos::cold::getenv;
+
+/// `unsetenv(name)` (stdlib.h), from the table of calls found at first use on macOS: removes
+/// `name` from the process environment; returns 0 on success or -1 and sets `errno`.
+/// replaces libc::unsetenv
+#[cfg(target_os = "macos")]
+pub use crate::macos::cold::unsetenv;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// `char *getenv(const char *name)` (stdlib.h): returns a pointer to the environment value
+    /// for `name` or null if unset, without allocating. Declaration only (never called from
+    /// blaze-sys itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    /// replaces libc::getenv
+    #[blaze::noalloc(trusted = "POSIX getenv C query")]
+    #[blaze::nopanic(trusted = "POSIX getenv C query")]
+    pub fn getenv(name: *const core::ffi::c_char) -> *mut core::ffi::c_char;
+
+    /// `int unsetenv(const char *name)` (stdlib.h): removes `name` from the process environment;
+    /// returns 0 on success or -1 and sets `errno`. Declaration only (never called from
+    /// blaze-sys itself, so `libblaze_sys.rlib` references no C-library symbol on Linux).
+    /// replaces libc::unsetenv
+    #[blaze::noalloc(trusted = "POSIX unsetenv C call")]
+    #[blaze::nopanic(trusted = "POSIX unsetenv C call")]
+    pub fn unsetenv(name: *const core::ffi::c_char) -> c_int;
+}
 
 /// `chdir`: the working directory made `path`. Used by a spawned child between its fork and
 /// its exec (async-signal-safe: one call, no memory). On Linux the system call itself.
@@ -145,6 +186,8 @@ unsafe extern "C" {
     /// const posix_spawnattr_t *, char *const argv[], char *const envp[])` (spawn.h): the
     /// program `path` started as a child; returns the error (no `errno`).
     /// replaces libc::posix_spawn
+    #[blaze::noalloc(trusted = "POSIX posix_spawn C syscall")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn C syscall")]
     pub fn posix_spawn(
         pid: *mut pid_t,
         path: *const c_char,
@@ -156,35 +199,51 @@ unsafe extern "C" {
 
     /// `int posix_spawnattr_init(posix_spawnattr_t *)` (spawn.h); returns the error.
     /// replaces libc::posix_spawnattr_init
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_init C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_init C call")]
     pub fn posix_spawnattr_init(attr: *mut posix_spawnattr_t) -> c_int;
 
     /// `int posix_spawnattr_destroy(posix_spawnattr_t *)` (spawn.h); returns the error.
     /// replaces libc::posix_spawnattr_destroy
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_destroy C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_destroy C call")]
     pub fn posix_spawnattr_destroy(attr: *mut posix_spawnattr_t) -> c_int;
 
     /// `int posix_spawnattr_setflags(posix_spawnattr_t *, short)` (spawn.h): `POSIX_SPAWN_*`.
     /// replaces libc::posix_spawnattr_setflags
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_setflags C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_setflags C call")]
     pub fn posix_spawnattr_setflags(attr: *mut posix_spawnattr_t, flags: core::ffi::c_short) -> c_int;
 
     /// `int posix_spawnattr_setsigdefault(posix_spawnattr_t *, const sigset_t *)` (spawn.h).
     /// replaces libc::posix_spawnattr_setsigdefault
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_setsigdefault C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_setsigdefault C call")]
     pub fn posix_spawnattr_setsigdefault(attr: *mut posix_spawnattr_t, signals: *const crate::posix::signal::sigset_t) -> c_int;
 
     /// `int posix_spawnattr_setsigmask(posix_spawnattr_t *, const sigset_t *)` (spawn.h).
     /// replaces libc::posix_spawnattr_setsigmask
+    #[blaze::noalloc(trusted = "POSIX posix_spawnattr_setsigmask C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawnattr_setsigmask C call")]
     pub fn posix_spawnattr_setsigmask(attr: *mut posix_spawnattr_t, mask: *const crate::posix::signal::sigset_t) -> c_int;
 
     /// `int posix_spawn_file_actions_init(posix_spawn_file_actions_t *)` (spawn.h).
     /// replaces libc::posix_spawn_file_actions_init
+    #[blaze::noalloc(trusted = "POSIX posix_spawn_file_actions_init C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn_file_actions_init C call")]
     pub fn posix_spawn_file_actions_init(actions: *mut posix_spawn_file_actions_t) -> c_int;
 
     /// `int posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *)` (spawn.h).
     /// replaces libc::posix_spawn_file_actions_destroy
+    #[blaze::noalloc(trusted = "POSIX posix_spawn_file_actions_destroy C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn_file_actions_destroy C call")]
     pub fn posix_spawn_file_actions_destroy(actions: *mut posix_spawn_file_actions_t) -> c_int;
 
     /// `int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *, int fd, int newfd)`
     /// (spawn.h): the child's `newfd` is this process's `fd`.
     /// replaces libc::posix_spawn_file_actions_adddup2
+    #[blaze::noalloc(trusted = "POSIX posix_spawn_file_actions_adddup2 C call")]
+    #[blaze::nopanic(trusted = "POSIX posix_spawn_file_actions_adddup2 C call")]
     pub fn posix_spawn_file_actions_adddup2(actions: *mut posix_spawn_file_actions_t, fd: c_int, new_fd: c_int) -> c_int;
 }
 
@@ -307,3 +366,127 @@ pub use crate::macos::cold::_NSGetArgv;
 /// replaces libc::_NSGetEnviron
 #[cfg(target_os = "macos")]
 pub use crate::macos::cold::_NSGetEnviron;
+
+/// Forks an isolated child process that atomically swaps `target` to `new` (observing its
+/// prior and post values), writes both `usize` words to a pipe, and terminates immediately
+/// via `SIGKILL` without allocating or taking locks.
+///
+/// Pre-warms every function executed in the child before `fork()` so this works cleanly under
+/// lazy slot JIT as well as AOT.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fork_atomic_swap(
+    target: &core::sync::atomic::AtomicUsize,
+    new: usize,
+) -> Result<(usize, usize), crate::Errno> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use crate::posix::{io as sys_io, proc as sys_proc, signal as sys_sig};
+
+    const WORD: usize = core::mem::size_of::<usize>();
+    const LEN: usize = WORD * 2;
+
+    let (rd, wr) = sys_io::pipe()?;
+    let wr_fd = wr.fd();
+    // Pre-warm every function executed in the child before `fork()` (lazy slot JIT) using a
+    // local atomic so `target` is never written in the parent.
+    let _ = sys_io::write(wr_fd, &[]);
+    let _ = sys_sig::raise_signal(0);
+    let warm = AtomicUsize::new(0);
+    let _ = warm.load(Ordering::SeqCst);
+    let _ = warm.swap(0, Ordering::SeqCst);
+
+    #[cfg(target_os = "macos")]
+    let pid = {
+        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
+        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
+        let pid = unsafe { fork() };
+        if pid < 0 {
+            return Err(sys_sig::errno());
+        }
+        pid
+    };
+    #[cfg(target_os = "linux")]
+    let pid = {
+        // SAFETY: the child executes only pre-warmed lock-free atomics and async-signal-safe
+        // syscalls (`write` and `raise_signal(SIGKILL)`), never allocating or taking locks.
+        match unsafe { fork() }? {
+            crate::linux::Cloned::Child => 0,
+            crate::linux::Cloned::Parent(pid) => pid,
+        }
+    };
+
+    if pid == 0 {
+        let prev = target.swap(new, Ordering::SeqCst);
+        let after = target.load(Ordering::SeqCst);
+        let prev_bytes = prev.to_ne_bytes();
+        let after_bytes = after.to_ne_bytes();
+        let mut msg = [0u8; LEN];
+        let mut i = 0;
+        while i < WORD {
+            if let (Some(dst), Some(&b)) = (msg.get_mut(i), prev_bytes.get(i)) {
+                *dst = b;
+            }
+            if let (Some(dst), Some(&b)) = (msg.get_mut(WORD.wrapping_add(i)), after_bytes.get(i)) {
+                *dst = b;
+            }
+            i = i.wrapping_add(1);
+        }
+        let mut sent = 0;
+        while sent < LEN {
+            let Some(rest) = msg.get(sent..) else { break };
+            match sys_io::write(wr_fd, rest) {
+                Ok(0) => break,
+                Ok(n) => sent = sent.saturating_add(n),
+                Err(crate::Errno::Intr) => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = sys_sig::raise_signal(sys_sig::SIGKILL);
+        loop {}
+    }
+
+    drop(wr);
+    let mut buf = [0u8; LEN];
+    let mut got = 0usize;
+    let mut read_err = None;
+    while got < LEN {
+        let Some(dst) = buf.get_mut(got..) else { break };
+        match sys_io::read(rd.fd(), dst) {
+            Ok(0) => break,
+            Ok(n) => got = got.saturating_add(n),
+            Err(crate::Errno::Intr) => continue,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
+        }
+    }
+    drop(rd);
+    loop {
+        match sys_proc::wait_pid(pid, sys_proc::WaitFlags::NONE) {
+            Ok(Some(_)) => break,
+            Ok(None) => continue,
+            Err(crate::Errno::Intr) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    if got != LEN {
+        return Err(crate::Errno::Io);
+    }
+    let mut prev_bytes = [0u8; WORD];
+    let mut after_bytes = [0u8; WORD];
+    let mut i = 0;
+    while i < WORD {
+        if let (Some(dst), Some(&b)) = (prev_bytes.get_mut(i), buf.get(i)) {
+            *dst = b;
+        }
+        if let (Some(dst), Some(&b)) = (after_bytes.get_mut(i), buf.get(WORD.wrapping_add(i))) {
+            *dst = b;
+        }
+        i = i.wrapping_add(1);
+    }
+    Ok((usize::from_ne_bytes(prev_bytes), usize::from_ne_bytes(after_bytes)))
+}

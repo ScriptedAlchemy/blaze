@@ -1,4 +1,4 @@
-//! Eval: who decides how a pure function is computed (docs/v2/plan/design/std.md, "Eval").
+//! Eval: who decides how a pure function is computed (docs/plan/design/std.md, "Eval").
 //!
 //! A call of a pure function equals its value, so how the value is got is free to choose: run
 //! the body, look it up, record where it came from. [`Eval`] makes that choice a value a
@@ -59,7 +59,7 @@
 //! shared state written on every call, where `Nested` is a value on the caller's stack.
 //!
 //! **Why `&mut Nested`, and not `&Eval`.** A memo point is checked `#[blaze::pure]`, and that
-//! check scans the point's own parameter types (docs/v2/plan/design/effects.md): state with
+//! check scans the point's own parameter types (docs/plan/design/effects.md): state with
 //! interior mutability behind a shared reference is refused, as another thread could change it
 //! during the call. An evaluator that remembers is such state. What the check lets through is
 //! the kernel's door: a `&mut dyn` of a trait marked `#[blaze::pure(trusted = "..")]`. `Nested`
@@ -129,6 +129,10 @@ impl<F: ?Sized> MemoPoint for F {}
 /// two, not the content of the code, so it says nothing across builds; and a point that calls
 /// itself is not refused. Enough for `Eval::memo`, which keeps nothing past the process.
 #[cfg(not(blaze))]
+#[blaze::pure(trusted = "hashes static TypeInfo metadata under a fixed domain key")]
+#[blaze::nopanic(trusted = "Feed::write_str is infallible and POINT_DOMAIN fits DOMAIN_SLOTS")]
+#[blaze::noalloc(trusted = "hashes into a fixed-size stack BLAKE3 state")]
+#[blaze::nonblocking(trusted = "reads the static domain key cache without blocking")]
 fn code_id_of<F: ?Sized>() -> ContentId {
     struct Feed(ContentHasher);
     impl fmt::Write for Feed {
@@ -222,10 +226,6 @@ impl PartialEq for Point {
 impl Eq for Point {}
 
 impl core::hash::Hash for Point {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.code.hash(state);
     }
@@ -313,9 +313,6 @@ pub trait EvalKey {
     fn write_key(&self, into: &mut KeyWriter);
 
     /// `items` one after another, without their count. `u8` writes them as one run of bytes.
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn write_keys(items: &[Self], into: &mut KeyWriter)
     where
         Self: Sized,
@@ -399,9 +396,6 @@ impl<T: EvalKey> EvalKey for [T] {
 
 /// An array: its elements; its length is its type's.
 impl<T: EvalKey, const N: usize> EvalKey for [T; N] {
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn write_key(&self, into: &mut KeyWriter) {
         T::write_keys(self, into);
     }
@@ -409,10 +403,6 @@ impl<T: EvalKey, const N: usize> EvalKey for [T; N] {
 
 /// A reference is what it refers to: never its address.
 impl<T: EvalKey + ?Sized> EvalKey for &T {
-    #[blaze::pure]
-    #[blaze::nopanic]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     fn write_key(&self, into: &mut KeyWriter) {
         (**self).write_key(into);
     }
@@ -863,7 +853,7 @@ where
         let this = self.key.map(|key| Called { point: self.point, key });
         let parent = match self.cx.plant() {
             Plant::NestedUnderGrandparent => self.parent,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded => this,
+            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => this,
         };
         let mut running = Running { eval: self.top, cx: self.cx, parent };
         self.out = Some((self.f)(&mut Nested { door: &mut running }, args));
@@ -1003,7 +993,7 @@ impl Memo {
         let plant = cx.plant();
         let point = match plant {
             Plant::MemoSharesPoints => Point::none(),
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded => call.point(),
+            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => call.point(),
         };
         let slot = Called { point, key: call.key() };
         {
@@ -1077,8 +1067,8 @@ pub struct Graph<'m> {
 
 impl<'m> Graph<'m> {
     /// An empty graph in `arena`.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "capacity is None (0), so Map::new creates an empty table without calling Frame::allocate")]
+    #[blaze::nonblocking(trusted = "capacity is None (0), so Map::new never grows or locks Region")]
     pub fn new_in(arena: &'m Arena) -> Graph<'m> {
         Graph {
             arena,
@@ -1092,8 +1082,6 @@ impl<'m> Graph<'m> {
     /// order it first made them: `None` when no such call was recorded. An error when the
     /// arena ran out while recording: the graph is then not whole, and says so rather than
     /// answer with what it has.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn inputs_of<T>(
         &self,
         point: Point,
@@ -1106,8 +1094,6 @@ impl<'m> Graph<'m> {
     }
 
     /// The calls the program made itself, read by `read`, in the order it first made them.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
     pub fn roots<T>(&self, read: impl FnOnce(&[Called]) -> T) -> Result<T, Stopped> {
         self.whole()?;
         let roots = self.roots.borrow();

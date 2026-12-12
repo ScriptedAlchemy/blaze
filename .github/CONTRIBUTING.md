@@ -20,7 +20,7 @@ builds the submitted source with the pinned bootstrap toolchain before issuing a
 ## Test
 
 ```sh
-blaze test -p blaze-engine -p parser -p syntax
+blaze test -p blaze-build -p blaze-body-lower -p blaze-manifest
 ```
 
 CI (`.github/workflows/blaze.yaml`) runs the canonical gate (`tools/gate.txt`), Lean proofs,
@@ -35,7 +35,8 @@ qualification path as every source change.
 
 Native release previews must pass the complete archive verifier and fresh-home installation
 smokes on Linux ARM64 and macOS ARM64 before publication. See
-[docs/harness.md](../docs/harness.md) for the exact-tree smoke and real-project checks.
+[docs/harness.md](../docs/harness.md#release-verification) for the exact-tree smoke and
+real-project checks.
 Record the commands and platforms used in the pull request.
 
 ## Changes

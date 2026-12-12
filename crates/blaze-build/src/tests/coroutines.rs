@@ -1,4 +1,4 @@
-//! Coroutines, the layout fact (coroutine.rs; docs/v2/plan/design/coroutines.md, "The
+//! Coroutines, the layout fact (coroutine.rs; docs/plan/design/coroutines.md, "The
 //! builder's two emit points", item 1): a coroutine's identity in a ground type, and its state
 //! laid out from the seam's two answers. The emit points' tests (an async fn polled to its
 //! value, an await pending twice, drop while suspended, nested) come with the emit points.
@@ -219,7 +219,7 @@ impl NicheWorld {
         let wide = types.intern(PNode::Uint(UintTy::U64)).unwrap();
         let fields = types.intern_list(&[wide]).unwrap();
         let env = types.intern(PNode::Tuple(fields)).unwrap();
-        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: std::vec::Vec::new_in(Global) };
+        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: std::vec::Vec::new_in(Global), suspend_point_ids: std::vec::Vec::new_in(Global) };
         let state = StateShape::of(&layout);
         let niche = answer_niche.then(|| crate::niche_of(&layout));
         let mut option_types = PortableTys::new_in(Alloc::global());

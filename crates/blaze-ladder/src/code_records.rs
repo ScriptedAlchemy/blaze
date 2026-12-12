@@ -1,4 +1,4 @@
-//! Code records on the run path, keyed in full (docs/v2/plan/design/run.md, "End state",
+//! Code records on the run path, keyed in full (docs/plan/design/run.md, "End state",
 //! "The code record"; pieces 3 and 7).
 //!
 //! ONE INSTANCE, ONE RECORD. [`make_entry`] is the unit the run's parent makes when a stub's
@@ -50,13 +50,20 @@ use core::fmt;
 use std::boxed::Box;
 
 use blaze_build::tls;
-use blaze_code::record::{CodeView, DecodeError, MAGIC, RecordError, Symbol, TrapSource};
-use blaze_emit::{AddressWord, Isa, Named, Names, Os, Outside, RecordEmitError, emit_sota_record_measured, no_address_word};
+use blaze_code::record::{Space, Symbol, Target, TrapRow, TrapSource};
+use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts};
+use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
-use blaze_lir::Verified;
+use blaze_lir::{Block, LirSink, LirTables, LirTablesView, Op, Ty, Value, Verified};
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 pub use blaze_tier::TierName;
+use blaze_tier::{Arch, CallClobbers, Machine, TierError};
+use blaze_tier::record::{
+    Declare, DeclaredKind, Declares, FormError, MAGIC, RecordView, declare, encode,
+    read as read_record, seal,
+};
 use blaze_toolchain::ToolchainId;
 use edition::PackageEdition;
 use blaze_typeck::ItemKey;
@@ -64,7 +71,8 @@ use blaze_typeck::ItemKey;
 use crate::front2::body_reads::ReadsDigest;
 use parser::{Edition, LexedStr};
 
-use crate::symbols::{SymbolError, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol};
+use crate::guarded::{Covariant, dedup_sorted, guard};
+use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees_into};
 
 #[path = "code_reads.rs"]
 pub mod reads;
@@ -88,7 +96,8 @@ pub mod statics;
 /// 9: a static's entry carries the datum of each vtable its datum names (`statics`).
 /// 10: call targets and vtable entries canonicalize polymorphizable generic instances via
 /// `front2::poly_canon`, guarded by `ReadKind::PolyBodyText`.
-pub const ENTRY_FORM: u32 = 10;
+/// 11: unified `bzcode10` (`blaze-tier::RecordView`) code records across all architectures.
+pub const ENTRY_FORM: u32 = 11;
 
 /// One vtable a code record names, as the entry carries it (run.md, "Statics in the run": a
 /// vtable is data the child places before the record, as a static's datum is): its symbol
@@ -151,11 +160,11 @@ impl Settings {
     }
 }
 
-/// The tier whose emitter makes every entry: [`make_entry`] calls the Reference emitter
-/// (`blaze_emit::emit_record_measured`) and no other, so this is the one tier a [`Builder`]
-/// may name; a run whose builder names another is refused before its first entry is made
-/// ([`Builder::emits`]).
-pub const EMITTING: TierName = TierName::Reference;
+/// The default cold-JIT tier whose emitter makes entries (`make_entry_with_vtables` ->
+/// `EmitProfile::Fast`). [`Builder::emits`] accepts both [`TierName::Fast`] and
+/// [`TierName::Reference`] (the baseline oracle tier) and refuses optimizing tiers whose records
+/// must never be stored under baseline code keys.
+pub const EMITTING: TierName = TierName::Fast;
 
 /// What every record of one run is built for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,17 +198,26 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
-    /// The builder, refused when its tier is not the one whose emitter makes entries.
+    /// The builder, refused when its tier is not one of the baseline/fast emitting tiers
+    /// (`TierName::Fast` or `TierName::Reference`).
     pub fn emits(self) -> Result<Builder, NotEmitting> {
-        if self.tier == EMITTING { Ok(self) } else { Err(NotEmitting { named: self.tier }) }
+        if matches!(self.tier, TierName::Fast | TierName::Reference) {
+            Ok(self)
+        } else {
+            Err(NotEmitting { named: self.tier })
+        }
     }
 }
 
-/// The target triple of the code `isa` describes (the emitter makes AArch64 code only).
+/// The target triple of the code `isa` describes.
 pub fn triple(isa: Isa) -> &'static str {
-    match isa.os {
-        Os::MacOs => "aarch64-apple-darwin",
-        Os::Linux => "aarch64-unknown-linux-gnu",
+    match (isa.arch, isa.os) {
+        (blaze_emit::Arch::X86_64, Os::Linux) => crate::crates::X86_64_LINUX,
+        (blaze_emit::Arch::X86_64, Os::MacOs) => "x86_64-apple-darwin",
+        (blaze_emit::Arch::Nvptx64, _) => "nvptx64-nvidia-cuda",
+        (blaze_emit::Arch::Amdgpu, _) => "amdgcn-amd-amdhsa",
+        (blaze_emit::Arch::Arm64, Os::MacOs) => crate::crates::AARCH64_DARWIN,
+        (blaze_emit::Arch::Arm64, Os::Linux) => crate::crates::AARCH64_LINUX,
     }
 }
 
@@ -446,7 +464,7 @@ pub enum CodeRecordError {
     /// The emitter refused it.
     Emit(RecordEmitError),
     /// The record did not seal.
-    Seal(RecordError),
+    Seal(FormError),
     /// A reference has no symbol.
     Symbol(SymbolError),
     /// The store refused it.
@@ -538,12 +556,405 @@ pub fn make_entry_reading<'a, 'd>(
     make_entry_with_vtables(func, names, &mut Vec::new_in(alloc), routines, declared, reads, &[], isa, alloc)
 }
 
-/// [`make_entry_reading`] carrying `vtables`, the datum of each vtable the record names (form 6:
-/// after the thread-locals, their count (4), then each: its symbol (32), its datum's length (4)
-/// and bytes, ascending by symbol and each once). The run's parent sends each before the
-/// record (blaze-cli run_parent.rs `Lazy::resolve`). `traps` is the build's trap table
-/// (blaze-build `Built::traps`): the record's trap rows, what a fault's report names the
-/// construct an `unreachable` ends by.
+/// Target declarer for sealing `bzcode10` code records emitted by `make_entry_with_vtables`
+/// and `emit_code_record_for_machine_with_abi`.
+struct EntryDeclares<'a, 'd> {
+    declared: &'a [Declared<'d>],
+    names: &'a InstanceNames<'a>,
+    tls_getter: Symbol,
+    tls_desc: Symbol,
+}
+
+impl Declares for EntryDeclares<'_, '_> {
+    fn declared(&self, t: Target) -> Option<Declare<'_>> {
+        match t.space {
+            Space::Func => {
+                if t.symbol == self.tls_getter {
+                    Some(Declare { kind: DeclaredKind::TlsGetter, item: 0, name: &[] })
+                } else if let Some(d) = self.declared.iter().find(|d| {
+                    !d.name.is_empty() && fn_symbol_of_name(d.name) == t.symbol
+                }) {
+                    Some(Declare { kind: DeclaredKind::Instance, item: d.tabled.0, name: d.name })
+                } else {
+                    Some(Declare { kind: DeclaredKind::Instance, item: 0, name: b"fn" })
+                }
+            }
+            Space::Static => {
+                if t.symbol == self.tls_desc {
+                    Some(Declare { kind: DeclaredKind::TlsDescriptor, item: 0, name: &[] })
+                } else {
+                    let item = self
+                        .names
+                        .statics
+                        .iter()
+                        .copied()
+                        .find(|&s| static_symbol(s) == t.symbol)?;
+                    Some(Declare { kind: DeclaredKind::Static, item: item.0, name: &[] })
+                }
+            }
+            Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"vt" }),
+            Space::Tls => {
+                let item = self
+                    .names
+                    .tls
+                    .iter()
+                    .copied()
+                    .find(|&s| tls_symbol(s) == t.symbol)?;
+                Some(Declare { kind: DeclaredKind::ThreadLocal, item: item.0, name: &[] })
+            }
+            Space::Outside | Space::WeakOutside => None,
+        }
+    }
+}
+
+#[test]
+fn entry_declarations_require_known_static_and_tls_symbols() {
+    let static_item = ItemKey(1);
+    let tls_item = ItemKey(2);
+    let names = InstanceNames { funcs: &[], statics: &[static_item], c_statics: &[], vtables: &[], tls: &[tls_item] };
+    let declares = EntryDeclares {
+        declared: &[],
+        names: &names,
+        tls_getter: tls_getter_symbol(),
+        tls_desc: tls_desc_symbol(),
+    };
+    for (space, symbol, kind, item) in [
+        (Space::Static, static_symbol(static_item), DeclaredKind::Static, static_item.0),
+        (Space::Tls, tls_symbol(tls_item), DeclaredKind::ThreadLocal, tls_item.0),
+        (Space::Static, tls_desc_symbol(), DeclaredKind::TlsDescriptor, 0),
+    ] {
+        let declaration = declares.declared(Target { space, symbol }).unwrap();
+        assert_eq!(declaration.kind, kind);
+        assert_eq!(declaration.item, item);
+    }
+    let unknown = ItemKey(3);
+    let alloc = blaze_own::testing::heap().alloc();
+    for (space, symbol) in [(Space::Static, static_symbol(unknown)), (Space::Tls, tls_symbol(unknown))] {
+        let target = Target { space, symbol };
+        assert!(declares.declared(target).is_none());
+        let mut record = blaze_tier::record::Emitted::new_in(alloc);
+        record.target(target);
+        assert_eq!(declare(&mut record, &declares), Err(FormError::DeclaredMissing { symbol, space }));
+    }
+}
+
+/// Outcome of attempting deforested direct-to-`MFunc` fast instruction selection via
+/// [`DirectFastIselSink`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DirectIselAttempt {
+    /// Emitted directly via `DirectFastIselSink -> allocate_mfunc_fast -> mverify(PostRa) -> mencode_preverified`.
+    Hit,
+    /// Cleanly fell through to standard `misel` / `emit_opt_record_*` (unsupported op/type/ABI,
+    /// non-dominator block layout order, JIT OSR back-edge loop, soft-float, or non-AArch64).
+    Unsupported,
+}
+
+/// Session counters for live [`DirectFastIselSink`] cold AArch64 emission (Rule 23).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DirectIselCounters {
+    pub hits: u64,
+    pub unsupported: u64,
+}
+
+impl DirectIselCounters {
+    #[inline]
+    pub fn record(&mut self, attempt: DirectIselAttempt) {
+        match attempt {
+            DirectIselAttempt::Hit => self.hits = self.hits.saturating_add(1),
+            DirectIselAttempt::Unsupported => self.unsupported = self.unsupported.saturating_add(1),
+        }
+    }
+}
+
+pub(crate) fn tier_err_to_code_record(err: TierError) -> CodeRecordError {
+    match err {
+        TierError::NoName { of, .. } => CodeRecordError::Emit(RecordEmitError::NoSymbol { of }),
+        TierError::TooLarge { what, .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what }))
+        }
+        TierError::Refused { what, .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record { why: what }))
+        }
+        TierError::Machine { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "target machine not supported by optimizer tier",
+            }))
+        }
+        TierError::Record { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "optimizer tier produced invalid bzcode10 record",
+            }))
+        }
+        TierError::Pass { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "optimizer mid-end pass failed",
+            }))
+        }
+        TierError::PassBrokeVerify { .. } => {
+            CodeRecordError::Emit(RecordEmitError::Emit(EmitError::Record {
+                why: "optimizer mid-end pass broke LIR verification",
+            }))
+        }
+    }
+}
+
+fn machine_of_isa(isa: Isa) -> Machine {
+    let features = match isa.arch {
+        Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 })
+            | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 | Machine::SHA2 } else { 0 }),
+        Arch::X86_64 => Machine::X64_LEVEL,
+        _ => 0,
+    };
+    let os = match isa.os {
+        Os::MacOs => blaze_tier::Os::MacOs,
+        Os::Linux => blaze_tier::Os::Linux,
+    };
+    Machine { arch: isa.arch, os, features }
+}
+
+#[inline]
+fn view_tables<'a>(view: blaze_lir::View<'a>) -> LirTablesView<'a> {
+    LirTablesView {
+        head: view.head,
+        compounds: view.compounds,
+        compound_tys: view.compound_tys,
+        sigs: view.sigs,
+        sig_params: view.sig_params,
+        param_facts: view.param_facts,
+        mem_attrs: view.mem_attrs,
+        ranges: view.ranges,
+        refs: view.refs,
+        datas: view.datas,
+        data_bytes: view.data_bytes,
+        data_relocs: view.data_relocs,
+        data_positions: view.data_positions,
+        intrinsics: view.intrinsics,
+        slots: view.slots,
+        asms: view.asms,
+        asm_pieces: view.asm_pieces,
+        asm_operands: view.asm_operands,
+        names: view.names,
+        asm_text: view.asm_text,
+        spans: view.spans,
+        span_scopes: view.span_scopes,
+        span_inlined: view.span_inlined,
+        variables: view.variables,
+        scope_parents: view.scope_parents,
+        inlined: view.inlined,
+        features: view.features,
+    }
+}
+
+#[inline]
+fn has_back_edge_target(view: blaze_lir::View<'_>, inst: usize, op: Op, cur_blk: u32) -> bool {
+    if !matches!(op, Op::Jump | Op::Br | Op::Switch) {
+        return false;
+    }
+    let blaze_lir::op::Layout::Extra(fields) = op.info().layout else {
+        return false;
+    };
+    let start = usize::try_from(view.data[inst]).unwrap_or(view.extra.len());
+    let words = view.extra.get(start..).unwrap_or(&[]);
+    let mut back = false;
+    let _ = blaze_lir::op::walk(words, fields, Ty(view.tys[inst]), view.tys, &mut |word| {
+        if let blaze_lir::op::Word::Block(target) = word
+            && target <= cur_blk
+        {
+            back = true;
+        }
+        Ok::<(), core::convert::Infallible>(())
+    });
+    back
+}
+
+fn is_safe_for_cold_preserve_all_direct(view: blaze_lir::View<'_>) -> bool {
+    if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0 {
+        return false;
+    }
+    if (view.head.attrs & blaze_lir::func::FnAttrs::NOUNWIND) != 0 {
+        return true;
+    }
+    !(0..view.len()).any(|inst| matches!(view.op(inst), Op::Call | Op::CallIndirect))
+}
+
+fn apply_trap_sources_direct<'a>(emitted: &mut blaze_tier::Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>) {
+    if emitted.traps.is_empty() {
+        return;
+    }
+    let old = core::mem::replace(&mut emitted.traps, Vec::new_in(alloc));
+    for row in old.iter() {
+        if let Some((0, ordinal)) = row.site {
+            if let Some(source) = traps.iter().find(|s| s.ordinal == ordinal) {
+                emitted.traps.push(TrapRow {
+                    at: row.at,
+                    kind: source.kind,
+                    site: source.site,
+                    held: row.held,
+                    subject: source.subject,
+                });
+            }
+        } else {
+            emitted.traps.push(*row);
+        }
+    }
+}
+
+fn collect_direct_call_clobbers<'a>(
+    view: blaze_lir::View<'_>,
+    callee_clobbers: &[(u32, CallClobbers)],
+    alloc: Alloc<'a>,
+) -> AVec<'a, (u32, CallClobbers)> {
+    let mut inst_call_clobbers: AVec<'a, (u32, CallClobbers)> = Vec::new_in(alloc);
+    if !callee_clobbers.is_empty() {
+        for inst in 0..view.len() {
+            if view.op(inst) == Op::Call
+                && let Some(&extra_at) = view.data.get(inst)
+                && let Ok(extra_idx) = usize::try_from(extra_at)
+                && let Some(&ref_word) = view.extra.get(extra_idx)
+                && let Some(rec) = view.refs.get(blaze_lir::func::RefId(ref_word).index())
+                && blaze_lir::func::RefKind::from_word(rec.kind) == Some(blaze_lir::func::RefKind::Func)
+                && let Ok(pos) = callee_clobbers.binary_search_by_key(&rec.place, |&(p, _)| p)
+                && let Ok(inst_u32) = u32::try_from(inst)
+            {
+                inst_call_clobbers.push((inst_u32, callee_clobbers[pos].1));
+            }
+        }
+    }
+    inst_call_clobbers
+}
+
+/// Attempts direct-to-`MFunc` cold AArch64 emission via [`DirectFastIselSink`] ->
+/// `allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified` (zero `InstSelSoa`,
+/// `InstLowerSoa`, `BlockLayout`, or `check_misel_subset` passes).
+///
+/// Returns:
+/// - `Ok(Some((emitted, insts, clobbers)))` when `DirectFastIselSink` emitted and verified the body.
+/// - `Ok(None)` when the body is outside the cold scalar subset, has a forward-reference block
+///   layout order, has a JIT back-edge loop (when `skip_back_edges` is `true`), or targets a
+///   non-AArch64 ISA so callers cleanly route to standard `emit_opt_record_*`.
+/// - `Err(err)` on any real backend/symbol/verification failure (never swallowed, Rule 3).
+#[expect(clippy::too_many_arguments, reason = "explicit cold AArch64 direct fast-isel inputs without hidden ambient state")]
+pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
+    func: Verified<'_>,
+    names: &'a dyn Names,
+    traps: &[TrapSource],
+    machine: Machine,
+    call_mode: CallMode,
+    scratch_gpr_order: Option<[u8; 16]>,
+    preserve_all_cold: bool,
+    inst_call_clobbers: &'a [(u32, CallClobbers)],
+    internal_fast: bool,
+    skip_back_edges: bool,
+    alloc: Alloc<'a>,
+) -> Result<Option<(blaze_tier::Emitted<'a>, u32, CallClobbers)>, CodeRecordError> {
+    if machine.arch != Arch::Arm64 {
+        return Ok(None);
+    }
+    let view = func.view();
+    if view.blocks() == 0
+        || (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
+        || crate::run::make_one::func_needs_soft_float(&view)
+    {
+        return Ok(None);
+    }
+    let fn_sig = view.sig(blaze_lir::func::SigId(view.head.sig));
+    if fn_sig.conv != blaze_lir::func::Conv::C as u8
+        || (fn_sig.bits & blaze_lir::func::SigRec::VARIADIC) != 0
+    {
+        return Ok(None);
+    }
+
+    let effective_preserve_all_cold =
+        preserve_all_cold && !internal_fast && is_safe_for_cold_preserve_all_direct(view);
+    let mut opts = DirectIselOpts::new(machine, call_mode);
+    opts.scratch_gpr_order = scratch_gpr_order;
+    opts.preserve_all_cold = effective_preserve_all_cold;
+    opts.call_clobbers = inst_call_clobbers;
+    opts.internal_fast = internal_fast;
+
+    let mut sink = DirectFastIselSink::new(names, opts, alloc);
+    for b in 0..view.blocks() {
+        let Ok(b_u32) = u32::try_from(b) else {
+            return Ok(None);
+        };
+        let kind = view.block_kind(Block(b_u32));
+        if kind.is_landing() {
+            return Ok(None);
+        }
+        let created = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::create_block(&mut sink, kind);
+        debug_assert_eq!(created.0, b_u32);
+    }
+    for &slot in view.slots {
+        let _ = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_slot(&mut sink, slot);
+    }
+
+    let tables_view = view_tables(view);
+    for b in 0..view.blocks() {
+        let Ok(b_u32) = u32::try_from(b) else {
+            return Ok(None);
+        };
+        let blk = Block(b_u32);
+        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::begin_block_with_tables(&mut sink, blk, &tables_view);
+        for inst in view.block(blk) {
+            let Ok(inst_u32) = u32::try_from(inst) else {
+                return Ok(None);
+            };
+            let mut has_forward = false;
+            view.each_value(inst, |v| {
+                if v >= inst_u32 {
+                    has_forward = true;
+                }
+            });
+            if has_forward {
+                return Ok(None);
+            }
+            let op = view.op(inst);
+            if skip_back_edges && has_back_edge_target(view, inst, op, b_u32) {
+                return Ok(None);
+            }
+            let flags = view.flags(inst);
+            let ty = Ty(view.tys[inst]);
+            let (data, extra) = match op.info().layout {
+                blaze_lir::op::Layout::None => (0u32, &[][..]),
+                blaze_lir::op::Layout::Data(_) => (view.data[inst], &[][..]),
+                blaze_lir::op::Layout::Extra(_) => {
+                    let start = usize::try_from(view.data[inst]).unwrap_or(view.extra.len());
+                    (0u32, view.extra.get(start..).unwrap_or(&[]))
+                }
+            };
+            let attrs = view.attrs.get(inst).copied().unwrap_or(0);
+            let loc = view.locs.get(inst).copied().unwrap_or(0);
+            <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_op_with_tables(
+                &mut sink,
+                Value(inst_u32),
+                op,
+                flags,
+                ty,
+                data,
+                extra,
+                &[],
+                attrs,
+                loc,
+                &tables_view,
+            );
+        }
+    }
+
+    let empty_tables = LirTables::new_in(view.head, alloc);
+    let finished = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::finish(sink, empty_tables, &[]);
+    match finished {
+        Ok(Ok(mut out)) => {
+            apply_trap_sources_direct(&mut out.emitted, traps, alloc);
+            let insts = u32::try_from(out.emitted.code.len())
+                .map_err(|_| CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what: "code" })))?;
+            Ok(Some((out.emitted, insts, out.clobbers)))
+        }
+        Ok(Err(DirectIselError::UnsupportedOp { .. })) => Ok(None),
+        Ok(Err(DirectIselError::Tier(err))) => Err(tier_err_to_code_record(err)),
+        Err(_) => Ok(None),
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
 pub fn make_entry_with_vtables<'a, 'd>(
     func: Verified<'_>,
@@ -556,26 +967,79 @@ pub fn make_entry_with_vtables<'a, 'd>(
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, u8>, CodeRecordError> {
-    let (record, insts, called) =
-        emit_sota_record_measured(func, names, routines.places(), isa, traps, alloc).map_err(|why| routines.refusal(why))?;
+    let (out, _attempt) =
+        make_entry_with_vtables_tracked(func, names, vtables, routines, declared, reads, traps, isa, alloc)?;
+    Ok(out)
+}
+
+/// [`make_entry_with_vtables`] returning whether [`DirectFastIselSink`] emitted the cold AArch64
+/// body directly (`DirectIselAttempt::Hit`) or cleanly fell through to `emit_opt_record_measured`.
+#[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
+pub fn make_entry_with_vtables_tracked<'a, 'd>(
+    func: Verified<'_>,
+    names: &InstanceNames<'_>,
+    vtables: &mut AVec<'_, VtableDatum<'_>>,
+    routines: crate::front2::builtins_shim::Routines<'d>,
+    declared: &mut AVec<'_, Declared<'d>>,
+    reads: &ReadList<'_>,
+    traps: &[TrapSource],
+    isa: Isa,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
+    let (mut record, insts, called, attempt) = if isa.arch == Arch::Arm64 {
+        let machine = machine_of_isa(isa);
+        match try_emit_direct_fast_isel_a64(
+            func,
+            names,
+            traps,
+            machine,
+            CallMode::GotSlot,
+            None,
+            false,
+            &[],
+            false,
+            true,
+            alloc,
+        )? {
+            Some((rec, insts, _clobbers)) => (rec, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit),
+            None => {
+                let (rec, insts, called) = emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc)
+                    .map_err(|why| routines.refusal(why))?;
+                (rec, insts, called, DirectIselAttempt::Unsupported)
+            }
+        }
+    } else {
+        let (rec, insts, called) = emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc)
+            .map_err(|why| routines.refusal(why))?;
+        (rec, insts, called, DirectIselAttempt::Unsupported)
+    };
     // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
     // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
     for r in called.iter() {
         declared.push(routines.declared(r)?);
     }
-    // The record form carries landing pads and the unwind word (blaze-emit pass/unwind.rs).
-    let sealed = record.seal().map_err(CodeRecordError::Seal)?;
-    let mut code: AVec<'_, u8> = Vec::new_in(alloc);
-    sealed.encode(&mut code);
     declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
     declared.dedup();
+    // Seal into canonical `bzcode10` (carries landing pads, unwind frame/rows, traps, positions).
+    let entry_declares = EntryDeclares {
+        declared: declared.as_slice(),
+        names,
+        tls_getter: tls_getter_symbol(),
+        tls_desc: tls_desc_symbol(),
+    };
+    declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
+    let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut out: AVec<'a, u8> = Vec::new_in(alloc);
     out.extend_from_slice(&ENTRY_MAGIC);
     out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
     out.extend_from_slice(&insts.to_le_bytes());
-    let len = |n: usize, what: &'static str| u32::try_from(n).map_err(|_| CodeRecordError::Seal(RecordError::TooLarge { what }));
-    out.extend_from_slice(&len(code.len(), "entry's record")?.to_le_bytes());
-    out.extend_from_slice(&code);
+    let len = |n: usize, what: &'static str| u32::try_from(n).map_err(|_| CodeRecordError::Seal(FormError::TooLarge { what }));
+    let record_len_at = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let record_start = out.len();
+    encode(&sealed, &mut out);
+    let record_len = len(out.len() - record_start, "entry's record")?;
+    out[record_len_at..record_start].copy_from_slice(&record_len.to_le_bytes());
     out.extend_from_slice(&len(declared.len(), "entry's declared instances")?.to_le_bytes());
     for d in declared.iter() {
         out.extend_from_slice(&d.tabled.0.to_le_bytes());
@@ -583,12 +1047,15 @@ pub fn make_entry_with_vtables<'a, 'd>(
         out.extend_from_slice(d.name);
     }
     // A foreign static has no entry to send (its place is its C symbol): not declared.
-    let mut own: AVec<'_, ItemKey> = Vec::with_capacity_in(names.statics.len(), alloc);
-    own.extend(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
-    put_statics(&own, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    let own = with alloc = alloc {
+        let mut own = guard(CapVec::with_capacity(names.statics.len()), alloc);
+        own.0.extend_from_iter(names.statics.iter().copied().filter(|s| !names.c_statics.iter().any(|cs| cs.item == *s)));
+        own
+    };
+    put_statics(&own.0, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     // Form 5: the thread-locals, in the same keys form (each one's template is sent before the
     // record, as a static is).
-    put_statics(names.tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(RecordError::TooLarge { what }))?;
+    put_statics(names.tls, &mut out, alloc).map_err(|what| CodeRecordError::Seal(FormError::TooLarge { what }))?;
     // Form 6: the vtables' data, ascending by symbol, each once (one vtable named at two sites
     // is one datum: its symbol is its whole identity).
     vtables.sort_unstable_by(|a, b| a.symbol.0.cmp(&b.symbol.0));
@@ -605,7 +1072,7 @@ pub fn make_entry_with_vtables<'a, 'd>(
         out.extend_from_slice(question);
         out.extend_from_slice(&answer.0);
     }
-    Ok(out)
+    Ok((out, attempt))
 }
 
 /// Target [`blaze_tier::Machine`] for `blaze export` on `isa`: starts from `isa`'s baseline
@@ -620,21 +1087,25 @@ pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
     };
     let mut features = (if isa.lse { Machine::LSE } else { 0 })
         | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if isa.os == Os::MacOs {
-        const PROBES: [(&core::ffi::CStr, u64); 4] = [
-            (c"hw.optional.arm.FEAT_SME", Machine::SME),
-            (c"hw.optional.arm.FEAT_SME2", Machine::SME2),
-            (c"hw.optional.arm.FEAT_CSSC", Machine::CSSC),
-            (c"hw.optional.arm.FEAT_SHA3", Machine::SHA3),
-        ];
-        for (name, bit) in PROBES {
-            if matches!(blaze_sys::macos::sysctl_u32(name), Ok(Some(v)) if v != 0) {
-                features |= bit;
-            }
+    if isa.os == Os::MacOs && isa.arch == Arch::Arm64 {
+        let (sme, sme2, cssc, sha3) = blaze_sys::host::macos_arm64_optional_features();
+        if sme {
+            features |= Machine::SME;
+        }
+        if sme2 {
+            features |= Machine::SME2;
+        }
+        if cssc {
+            features |= Machine::CSSC;
+        }
+        if sha3 {
+            features |= Machine::SHA3;
         }
     }
-    Machine { arch: Arch::Arm64, os, features }
+    match isa.arch {
+        Arch::X86_64 => Machine { arch: Arch::X86_64, os, features: Machine::X64_LEVEL },
+        _ => Machine { arch: Arch::Arm64, os, features },
+    }
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` targeting explicit host `machine` features
@@ -657,58 +1128,155 @@ pub fn emit_code_record_for_machine<'a, 'd>(
         names,
         routines,
         traps,
-        blaze_emit::SotaRecordAbiOpts::for_machine(machine),
+        blaze_emit::OptRecordAbiOpts::for_machine(machine),
         alloc,
     )?;
     Ok((code, extra_declared))
 }
 
-/// Emits a sealed canonical `CodeRecord` for `func` with explicit Zero-ABI, bottom-up IPRA, and
-/// 2-tier hot/cold options ([`blaze_emit::SotaRecordAbiOpts`]), returning the encoded `CodeRecord`
-/// bytes, any `SoftFloat` routines called by legalization, and the emitted function's exact
-/// [`blaze_tier::CallClobbers`] summary for downstream callers.
+/// Emits a sealed canonical `CodeRecord` for `func` with explicit [`blaze_emit::EmitProfile`],
+/// Zero-ABI, and bottom-up IPRA options ([`blaze_emit::OptRecordAbiOpts`]), returning the encoded
+/// `CodeRecord` bytes, any `SoftFloat` routines called by legalization, and the emitted function's
+/// exact [`blaze_tier::CallClobbers`] summary for downstream callers.
 ///
 /// Unlike [`make_entry_with_vtables`], this produces raw `CodeRecord` bytes (not an `ENTRY`
 /// wrapper for `CodeStore`) so host-specific LTO records stay ephemeral in the export buffer and
 /// never pollute portable cached store entries (Rule 25).
+pub fn emit_code_record_for_machine_with_profile_and_abi<'a, 'd>(
+    func: Verified<'_>,
+    names: &InstanceNames<'_>,
+    routines: crate::front2::builtins_shim::Routines<'d>,
+    traps: &[TrapSource],
+    profile: EmitProfile,
+    abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, CallClobbers), CodeRecordError> {
+    let (code, extra_declared, clobbers, _attempt) =
+        emit_code_record_for_machine_with_profile_and_abi_tracked(
+            func, names, routines, traps, profile, abi_opts, alloc,
+        )?;
+    Ok((code, extra_declared, clobbers))
+}
+
+/// [`emit_code_record_for_machine_with_profile_and_abi`] returning `Some(DirectIselAttempt)` for
+/// cold AArch64 (`EmitProfile::Fast`) emissions so callers can record exact live `DirectFastIselSink`
+/// hit vs unsupported counters (Rule 23).
+pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
+    func: Verified<'_>,
+    names: &InstanceNames<'_>,
+    routines: crate::front2::builtins_shim::Routines<'d>,
+    traps: &[TrapSource],
+    profile: EmitProfile,
+    abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
+    alloc: Alloc<'a>,
+) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, CallClobbers, Option<DirectIselAttempt>), CodeRecordError> {
+    let inst_call_clobbers = if profile == EmitProfile::Fast
+        && abi_opts.machine.arch == Arch::Arm64
+        && abi_opts.internal_fast_callees.is_empty()
+    {
+        collect_direct_call_clobbers(func.view(), abi_opts.callee_clobbers, alloc)
+    } else {
+        Vec::new_in(alloc)
+    };
+    let (mut record, called, clobbers, direct_attempt) = if profile == EmitProfile::Fast
+        && abi_opts.machine.arch == Arch::Arm64
+    {
+        let direct_res = if abi_opts.internal_fast_callees.is_empty() {
+            try_emit_direct_fast_isel_a64(
+                func,
+                names,
+                traps,
+                abi_opts.machine,
+                CallMode::GotSlot,
+                abi_opts.scratch_order.map(|o| o.gpr),
+                abi_opts.preserve_all_cold,
+                inst_call_clobbers.as_slice(),
+                abi_opts.internal_fast,
+                false,
+                alloc,
+            )?
+        } else {
+            None
+        };
+        match direct_res {
+            Some((rec, _insts, clob)) => (rec, blaze_emit::Called::NONE, clob, Some(DirectIselAttempt::Hit)),
+            None => {
+                let (rec, _insts, called, clob) =
+                    blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
+                        func,
+                        names,
+                        routines.places(),
+                        profile,
+                        abi_opts,
+                        traps,
+                        alloc,
+                    )
+                    .map_err(|why| routines.refusal(why))?;
+                (rec, called, clob, Some(DirectIselAttempt::Unsupported))
+            }
+        }
+    } else {
+        let (rec, _insts, called, clob) =
+            blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
+                func,
+                names,
+                routines.places(),
+                profile,
+                abi_opts,
+                traps,
+                alloc,
+            )
+            .map_err(|why| routines.refusal(why))?;
+        (rec, called, clob, None)
+    };
+    let mut extra_declared: AVec<'a, Declared<'d>> = Vec::new_in(alloc);
+    for r in called.iter() {
+        extra_declared.push(routines.declared(r)?);
+    }
+    let entry_declares = EntryDeclares {
+        declared: extra_declared.as_slice(),
+        names,
+        tls_getter: tls_getter_symbol(),
+        tls_desc: tls_desc_symbol(),
+    };
+    declare(&mut record, &entry_declares).map_err(CodeRecordError::Seal)?;
+    let sealed = seal(record).map_err(CodeRecordError::Seal)?;
+    let mut code: AVec<'a, u8> = Vec::new_in(alloc);
+    encode(&sealed, &mut code);
+    Ok((code, extra_declared, clobbers, direct_attempt))
+}
+
+/// Emits a sealed canonical `CodeRecord` for `func` with explicit Zero-ABI, bottom-up IPRA, and
+/// 2-tier hot/cold options ([`blaze_emit::OptRecordAbiOpts`]), delegating to
+/// [`emit_code_record_for_machine_with_profile_and_abi`] with `abi_opts.emit_profile()`.
 pub fn emit_code_record_for_machine_with_abi<'a, 'd>(
     func: Verified<'_>,
     names: &InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
     traps: &[TrapSource],
-    abi_opts: blaze_emit::SotaRecordAbiOpts<'_>,
+    abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, AVec<'a, Declared<'d>>, blaze_tier::CallClobbers), CodeRecordError> {
-    let (record, _insts, called, clobbers) =
-        blaze_emit::emit_sota_record_for_machine_with_abi(
-            func,
-            names,
-            routines.places(),
-            abi_opts,
-            traps,
-            alloc,
-        )
-        .map_err(|why| routines.refusal(why))?;
-    let mut extra_declared: AVec<'a, Declared<'d>> = Vec::new_in(alloc);
-    for r in called.iter() {
-        extra_declared.push(routines.declared(r)?);
-    }
-    let sealed = record.seal().map_err(CodeRecordError::Seal)?;
-    let mut code: AVec<'a, u8> = Vec::new_in(alloc);
-    sealed.encode(&mut code);
-    Ok((code, extra_declared, clobbers))
+    emit_code_record_for_machine_with_profile_and_abi(
+        func,
+        names,
+        routines,
+        traps,
+        abi_opts.emit_profile(),
+        abi_opts,
+        alloc,
+    )
 }
 
 /// The declared statics block onto `out`: their count (4), then each item key (16), ascending
 /// and each once (a record may name one static at two places). `Err` names what is too large.
 pub(crate) fn put_statics(statics: &[ItemKey], out: &mut AVec<'_, u8>, alloc: Alloc<'_>) -> Result<(), &'static str> {
-    let mut sorted: AVec<'_, ItemKey> = Vec::with_capacity_in(statics.len(), alloc);
-    sorted.extend_from_slice(statics);
-    sorted.sort_unstable();
-    sorted.dedup();
-    let count = u32::try_from(sorted.len()).map_err(|_| "entry's declared statics")?;
+    let mut sorted = with alloc = alloc { guard(CapVec::from_slice(statics), alloc) };
+    sorted.0.sort_unstable();
+    dedup_sorted(&mut sorted.0);
+    let count = u32::try_from(sorted.0.len()).map_err(|_| "entry's declared statics")?;
     out.extend_from_slice(&count.to_le_bytes());
-    for item in sorted.iter() {
+    for item in sorted.0.iter() {
         out.extend_from_slice(&item.0.to_le_bytes());
     }
     Ok(())
@@ -760,7 +1328,7 @@ pub enum EntryError {
     /// Read-list rows not sorted by question, or one question twice.
     ReadsOrder,
     /// The record inside does not read.
-    Record(DecodeError),
+    Record(FormError),
     /// The instructions' length is past the record's code.
     Instructions(AddressWord),
     /// The declared statics are not ascending, or one comes twice.
@@ -798,7 +1366,7 @@ impl core::error::Error for EntryError {}
 #[derive(Clone, Copy)]
 pub struct EntryView<'b> {
     pub insts: u32,
-    pub record: CodeView<'b>,
+    pub record: RecordView<'b>,
     /// The declared instances' bytes (checked whole by [`EntryView::read`]).
     declared: &'b [u8],
     count: u32,
@@ -905,9 +1473,12 @@ impl<'b> EntryView<'b> {
         }
         let insts = c.u32("instructions' length")?;
         let len = c.u32("record's length")? as usize;
-        let record = CodeView::read(c.take(len, "record")?).map_err(EntryError::Record)?;
-        if insts as usize > record.code().len() || insts % 4 != 0 {
-            return Err(EntryError::Instructions(AddressWord::Instructions { insts, code: record.code().len() as u32 }));
+        let record = read_record(c.take(len, "record")?).map_err(EntryError::Record)?;
+        if usize::try_from(insts).unwrap_or(usize::MAX) > record.code().len() {
+            return Err(EntryError::Instructions(AddressWord::Instructions {
+                insts,
+                code: u32::try_from(record.code().len()).unwrap_or(u32::MAX),
+            }));
         }
         let (declared, count) = c.declared_block()?;
         let statics = c.statics_block()?;
@@ -1068,16 +1639,19 @@ pub fn entry_of(store: &dyn CodeStore, key: CodeKey) -> Result<Option<&[u8]>, St
 
 /// The in-memory [`CodeStore`]: entries and pointers sorted by key in the caller's allocator.
 pub struct MemoryStore<'a> {
-    rows: AVec<'a, (CodeKey, AVec<'a, u8>)>,
-    pointers: AVec<'a, (CodeKey, CodeKey)>,
-    alloc: Alloc<'a>,
+    rows: Covariant<'a, CapVec<(CodeKey, Covariant<'a, CapVec<u8>>)>>,
+    pointers: Covariant<'a, CapVec<(CodeKey, CodeKey)>>,
     /// Writes made (equal rewrites are not counted).
     pub puts: usize,
 }
 
 impl<'a> MemoryStore<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> MemoryStore<'a> {
-        MemoryStore { rows: Vec::new_in(alloc), pointers: Vec::new_in(alloc), alloc, puts: 0 }
+        MemoryStore {
+            rows: Covariant::new(CapVec::new(), alloc),
+            pointers: Covariant::new(CapVec::new(), alloc),
+            puts: 0,
+        }
     }
 
     /// The count of entries.
@@ -1101,9 +1675,11 @@ impl CodeStore for MemoryStore<'_> {
             Ok(at) if self.rows[at].1[..] == *bytes => Ok(()),
             Ok(_) => Err(StoreError::TwoValues { key }),
             Err(at) => {
-                let mut value = Vec::new_in(self.alloc);
-                value.extend_from_slice(bytes);
-                self.rows.insert_shift(at, (key, value));
+                let alloc = self.rows.get().1;
+                with alloc = alloc {
+                    let value = Covariant::new(CapVec::from_slice(bytes), alloc);
+                    self.rows.insert_shift(at, (key, value));
+                }
                 Ok(())
             }
         }
@@ -1121,7 +1697,9 @@ impl CodeStore for MemoryStore<'_> {
                 self.puts += 1;
             }
             Err(at) => {
-                self.pointers.insert_shift(at, (key, content));
+                with alloc = self.pointers.get().1 {
+                    self.pointers.insert_shift(at, (key, content));
+                }
                 self.puts += 1;
             }
         }
@@ -1174,7 +1752,7 @@ pub fn instance_declares(
     routines: &crate::front2::builtins_shim::Routines<'_>,
     alloc: Alloc<'static>,
 ) -> Result<crate::declared_names::DeclaredNames<'static>, CodeRecordError> {
-    let large = |_| CodeRecordError::Seal(RecordError::TooLarge { what: "an instance's declared names" });
+    let large = |_| CodeRecordError::Seal(FormError::TooLarge { what: "an instance's declared names" });
     let mut d = crate::declared_names::DeclaredNames::new_in(alloc);
     for row in reached {
         d.instance(row.tabled, row.name).map_err(large)?;
@@ -1188,11 +1766,13 @@ pub fn instance_declares(
     for &s in names.statics.iter().filter(|s| !names.c_statics.iter().any(|cs| cs.item == **s)) {
         d.static_item(s).map_err(large)?;
     }
-    let mut trees: AVec<'_, u8> = Vec::new_in(alloc);
+    let mut trees = guard(CapVec::new(), alloc);
     for &table in vtables {
-        trees.clear();
-        crate::symbols::vtable_trees(table, ground, alloc, &mut trees).map_err(CodeRecordError::Symbol)?;
-        d.vtable(table.principal, &trees, alloc).map_err(large)?;
+        trees.0.clear();
+        with alloc = alloc {
+            vtable_trees_into(table, ground, &mut trees.0).map_err(CodeRecordError::Symbol)?;
+        }
+        d.vtable(table.principal, &trees.0, alloc).map_err(large)?;
     }
     for &t in names.tls {
         d.thread_local(t).map_err(large)?;
@@ -1291,5 +1871,32 @@ impl<'s> RecordRun<'s> {
             0 => std::format!("built 0 of {all}: all found"),
             _ => std::format!("built {made} of {all}: {found} found"),
         }
+    }
+}
+
+#[cfg(test)]
+mod x86_64_entry_tests {
+    use super::{EntryView, make_getter_entry, statics};
+    use crate::tls_index::make_ender_entry;
+    use blaze_emit::{Arch, Isa, Os};
+
+    #[test]
+    fn x86_64_entries_emit_and_decode_as_bzcode10() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let x64_isa = Isa { arch: Arch::X86_64, lse: false, os: Os::Linux };
+
+        let getter = make_getter_entry(x64_isa, alloc).expect("x86-64 TLS getter entry must emit");
+        let getter_view = EntryView::read(getter.as_slice()).expect("x86-64 TLS getter entry must decode");
+        assert!(getter_view.record.bytes().starts_with(b"bzcode10"), "x86-64 entry must embed bzcode10");
+        assert!(getter_view.record.is_x86_64(), "x86-64 bzcode10 record must set FLAG_X86_64");
+        assert!(!getter_view.record.code().is_empty());
+        assert_eq!(statics::entry_record(getter.as_slice()).expect("entry_record"), getter_view.record.bytes());
+
+        let ender = make_ender_entry(x64_isa, alloc).expect("x86-64 TLS ender entry must emit");
+        let ender_view = EntryView::read(ender.as_slice()).expect("x86-64 TLS ender entry must decode");
+        assert!(ender_view.record.is_x86_64(), "x86-64 ender bzcode10 record must set FLAG_X86_64");
+        assert!(!ender_view.record.code().is_empty());
+        assert!(ender_view.no_address_word().is_ok());
     }
 }

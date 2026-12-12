@@ -24,7 +24,7 @@ use core::alloc::Allocator;
 
 use blaze_build::cabi::{self, CAbiError, Class};
 use blaze_build::drop_facts::needs_drop;
-use blaze_build::intrinsics::{Call, IntrinsicCx, Out, Site, Which, lir, read_discriminant, resize_in};
+use blaze_build::intrinsics::{Call, IntrinsicCx, Out, Site, Which, lir, pack_tbi_ptr, read_discriminant, resize_in, strip_tbi_ptr};
 use blaze_build::layout::{DynChain, Fields, LayoutCx, LayoutError, LayoutId, Layouts, Tail, Variants, mask};
 use blaze_build::vtable::VtableRef;
 use blaze_build::{Abi, Adts, Built, FnTrait, Instance, Panic, Subst, abi, ground};
@@ -33,6 +33,7 @@ use blaze_lir::func::{BlockKind, Conv, Ext, RefId, RefKind, SigId, SlotId, SlotK
 use blaze_lir::{Builder, Flags, Full, IntCond, Op, Ty, Value};
 use blaze_typeck::{AdtKind, FnSig, ItemKey, LangItem, List, Mutbl, PNode, PTy};
 
+use crate::frame::{AbiPass, classify_hfa, flatten_abi_passes, hfa_lane_info};
 use crate::term::pointer_abi;
 use crate::value::second;
 use crate::{BuildError, PTR_BITS, Pass, V};
@@ -132,9 +133,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .map_err(|why| BuildError::Layout { stmt: None, error: LayoutError { ty: g, why } })
     }
 
-    fn pass_of_abi(&mut self, g: PTy, abi: Abi) -> Result<Pass, BuildError> {
+    fn pass_of_abi(&mut self, g: PTy, abi: Abi) -> Result<AbiPass, BuildError> {
         if matches!(abi, Abi::Rust | Abi::RustCall) {
-            return self.pass_of(g);
+            return self.pass_of(g).map(AbiPass::Plain);
         }
         let refuse = |why| BuildError::CAbi { stmt: None, why };
         let id = self.layout(g)?;
@@ -149,7 +150,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         })?;
         let l = *self.layouts.get(id);
         Ok(match class {
-            Class::Ignore => Pass::Ignore,
+            Class::Ignore => AbiPass::Plain(Pass::Ignore),
             Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
             Class::Int { size, signed } => {
                 let ext = match (size < 4, signed) {
@@ -158,23 +159,23 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     (false, _) => Ext::None,
                 };
                 let s = l.scalar.ok_or(self.malformed("a C integer class of a type with no scalar"))?;
-                Pass::Scalar { ty: lir(s.prim).0, ext, agg: false }
+                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext, agg: false })
             }
             Class::Float { .. } => {
                 let s = l.scalar.ok_or(self.malformed("a C float class of a type with no scalar"))?;
-                Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false }
+                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false })
             }
-            Class::Hfa { .. } => return Err(refuse("a homogeneous float aggregate (the SIMD registers are not built)")),
+            Class::Hfa { count, size } => classify_hfa(count, size, l.size, l.align, refuse)?,
             Class::Composite { size, align } if size > 16 => {
                 let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                Pass::Memory { size, align }
+                AbiPass::Plain(Pass::Memory { size, align })
             }
             Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
             Class::Composite { size, .. } => match self.pass_of(g)? {
-                wide @ Pass::Wide { .. } => wide,
+                wide @ Pass::Wide { .. } => AbiPass::Plain(wide),
                 _ => {
                     let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                    Pass::Words { size }
+                    AbiPass::Plain(Pass::Words { size })
                 }
             },
         })
@@ -360,6 +361,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 }
                 self.load_at(ptr, 0, lay)
             }
+            Pass::Hfa { ty, count } => {
+                let slot = self.new_slot(lay, SlotKind::Temp)?;
+                let ptr = self.b.slot_addr(slot);
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    let lane = next.next().ok_or(self.malformed("a C HFA shim parameter missing its float register"))?;
+                    self.b.store(Flags::NONE, lane, ptr, k * elem_bytes, MemAttrs::aligned(elem_align));
+                }
+                self.load_at(ptr, 0, lay)
+            }
         }
     }
 
@@ -387,6 +399,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 if size > 8 {
                     let w1 = self.read_word(ptr, off, 8, size - 8, align)?;
                     out.push(w1);
+                }
+            }
+            Pass::Hfa { ty, count } => {
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    out.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
                 }
             }
         }
@@ -425,8 +445,116 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     self.b.ret(&[w0]);
                 }
             }
+            Pass::Hfa { ty, count } => {
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                let mut vals: Vec<Value, A> = Vec::with_capacity_in(usize::from(count), self.alloc);
+                for k in 0..i32::from(count) {
+                    vals.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
+                }
+                self.b.ret(&vals);
+            }
         }
         Ok(())
+    }
+
+    /// Reads one parameter value from the function's entry parameter iterator according to `pass`,
+    /// reassembling AAPCS64 HFA float lanes into a contiguous stack slot.
+    fn take_param_abi(&mut self, lay: LayoutId, pass: AbiPass, next: &mut impl Iterator<Item = Value>) -> Result<V, BuildError> {
+        match pass {
+            AbiPass::Plain(p) => self.take_param(lay, p, next),
+            AbiPass::Hfa { ty, count } => {
+                let slot = self.new_slot(lay, SlotKind::Temp)?;
+                let ptr = self.b.slot_addr(slot);
+                let align = self.layouts.get(lay).align;
+                let (stride, elem_align) = hfa_lane_info(ty);
+                let lane_align = align.min(elem_align);
+                for k in 0..count {
+                    let v = next.next().ok_or(self.malformed("a C HFA shim parameter missing its float register"))?;
+                    let off = i32::from(k) * stride;
+                    self.b.store(Flags::NONE, v, ptr, off, MemAttrs::aligned(lane_align));
+                }
+                self.load_at(ptr, 0, lay)
+            }
+        }
+    }
+
+    /// Appends call-argument registers for `x` of layout `lay` under `pass`, decomposing an
+    /// AAPCS64 HFA into its `1..=4` contiguous scalar float lane loads (`s0..s7` / `d0..d7`).
+    fn pass_arg_abi(&mut self, x: V, lay: LayoutId, pass: AbiPass, out: &mut Vec<Value, A>) -> Result<(), BuildError> {
+        match pass {
+            AbiPass::Plain(p) => self.pass_arg(x, lay, p, out),
+            AbiPass::Hfa { ty, count } => {
+                let align = self.layouts.get(lay).align;
+                let (stride, elem_align) = hfa_lane_info(ty);
+                let lane_align = align.min(elem_align);
+                let (ptr, off) = self.in_memory(x, lay)?;
+                for k in 0..count {
+                    let delta = i32::from(k) * stride;
+                    let lane = self.b.load(ty, Flags::NONE, ptr, off + delta, MemAttrs::aligned(lane_align));
+                    out.push(lane);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns `x` (of layout `lay`) via `ret_pass` and optional hidden `sret` pointer.
+    fn ret_value_abi(&mut self, x: V, lay: LayoutId, ret_pass: AbiPass, sret: Option<Value>) -> Result<(), BuildError> {
+        match ret_pass {
+            AbiPass::Plain(p) => self.ret_value(x, lay, p, sret),
+            AbiPass::Hfa { ty, count } => self.ret_value(x, lay, Pass::Hfa { ty, count }, sret),
+        }
+    }
+
+    /// Emits a call to `target` with `arg_vals`, `arg_lays`, `arg_passes` (supporting AAPCS64 HFA
+    /// flattening into `s0..s7` / `d0..d7`), returning the result value `V`.
+    fn call_value_abi(
+        &mut self,
+        target: ShimTarget,
+        arg_vals: &[V],
+        arg_lays: &[LayoutId],
+        arg_passes: &[AbiPass],
+        ret_lay: LayoutId,
+        ret_pass: AbiPass,
+        sret_reuse: Option<Value>,
+        extra_loc: Option<Value>,
+    ) -> Result<V, BuildError> {
+        let mut raw_passes: Vec<AbiPass, A> = Vec::with_capacity_in(arg_passes.len() + usize::from(extra_loc.is_some()), self.alloc);
+        raw_passes.extend_from_slice(arg_passes);
+        if extra_loc.is_some() {
+            raw_passes.push(AbiPass::Plain(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false }));
+        }
+        let (flat_passes, flat_ret) = flatten_abi_passes(&raw_passes, ret_pass, |why| BuildError::CAbi { stmt: None, why }, self.alloc)?;
+        let mut values: Vec<Value, A> = Vec::with_capacity_in(flat_passes.len() + 2, self.alloc);
+        let sret_slot = match flat_ret {
+            Pass::Ref | Pass::Memory { .. } => {
+                let ptr = match sret_reuse {
+                    Some(p) => p,
+                    None => {
+                        let slot = self.new_slot(ret_lay, SlotKind::Temp)?;
+                        self.b.slot_addr(slot)
+                    }
+                };
+                values.push(ptr);
+                Some(ptr)
+            }
+            _ => None,
+        };
+        for ((&v, &lay), &pass) in arg_vals.iter().zip(arg_lays.iter()).zip(arg_passes.iter()) {
+            self.pass_arg_abi(v, lay, pass, &mut values)?;
+        }
+        if let Some(loc) = extra_loc {
+            values.push(loc);
+        }
+        let (params, rets) = abi::sig_of_in(&flat_passes, flat_ret, self.alloc);
+        let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let r = match target {
+            ShimTarget::Direct(rf) => self.b.call(Flags::NONE, rf, sig, &values),
+            ShimTarget::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, &values),
+        };
+        self.unpack_call_result(r, ret_lay, flat_ret, sret_slot)
     }
 
     /// Emits a call to `target` with `arg_vals`, `arg_lays`, `arg_passes`, returning the result
@@ -467,6 +595,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             values.push(loc);
             passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
         }
+        abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { stmt: None, why })?;
         let (params, rets) = abi::sig_of_in(&passes, ret_pass, self.alloc);
         let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         let r = match target {
@@ -503,6 +632,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 }
                 self.load_at(ptr, 0, ret_lay)
             }
+            Pass::Hfa { ty, count } => {
+                let slot = self.new_slot(ret_lay, SlotKind::Temp)?;
+                let ptr = self.b.slot_addr(slot);
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                if count == 1 {
+                    self.b.store(Flags::NONE, r, ptr, 0, MemAttrs::aligned(elem_align));
+                } else {
+                    for k in 0..u32::from(count) {
+                        let lane = self.b.project(r, k);
+                        let off = i32::try_from(k).unwrap_or(0) * elem_bytes;
+                        self.b.store(Flags::NONE, lane, ptr, off, MemAttrs::aligned(elem_align));
+                    }
+                }
+                self.load_at(ptr, 0, ret_lay)
+            }
         }
     }
 
@@ -533,6 +678,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 needs_drop: &needs_drop_cb,
                 ub_checks: adts.ub_checks(),
                 overflow_checks: adts.overflow_checks(),
+                va_list: blaze_build::intrinsics::VaListKind::Ptr,
             };
             blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
         }
@@ -800,6 +946,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     /// `lay`) that need drop, in declaration order.
     fn collect_variant_drop_fields(&mut self, ty: PTy, lay: LayoutId, variant: u32) -> Result<Vec<(i32, PTy), A>, BuildError> {
         let mut field_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut closure_env: Option<(i32, LayoutId)> = None;
         match self.node(ty)? {
             PNode::Tuple(l) | PNode::Record(_, l) => {
                 let slice = self.subst.ground.view().list(l).map_err(|_| self.malformed("a tuple's fields past the ground table"))?;
@@ -815,6 +962,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     let slice = self.subst.ground.view().list(el).map_err(|_| self.malformed("a closure env past the ground table"))?;
                     field_tys.extend_from_slice(slice);
                 }
+                let raw_env_off = self
+                    .layouts
+                    .field_offset(lay, 0)
+                    .ok_or(self.malformed("a closure environment offset missing"))?;
+                let env_off = i32::try_from(raw_env_off)
+                    .map_err(|_| self.malformed("a closure environment offset past i32"))?;
+                let env_lay = self.layout(env)?;
+                closure_env = Some((env_off, env_lay));
             }
             PNode::Adt(key, args) => {
                 let adt = self.adts.adt(key).ok_or(self.malformed("an ADT missing in drop glue"))?;
@@ -836,9 +991,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             }
             _ => {}
         }
-        let vlay = match self.layouts.get(lay).variants {
-            Variants::Multiple { .. } => self.layouts.variant(lay, variant).ok_or(self.malformed("a variant past its layout"))?,
-            Variants::Single { .. } => lay,
+        let (base_off, vlay) = if let Some((env_off, env_lay)) = closure_env {
+            (env_off, env_lay)
+        } else {
+            let vlay = match self.layouts.get(lay).variants {
+                Variants::Multiple { .. } => self.layouts.variant(lay, variant).ok_or(self.malformed("a variant past its layout"))?,
+                Variants::Single { .. } => lay,
+            };
+            (0, vlay)
         };
         let mut out: Vec<(i32, PTy), A> = Vec::new_in(self.alloc);
         for (i, &ft) in field_tys.iter().enumerate() {
@@ -850,6 +1010,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .layouts
                 .field_offset(vlay, idx)
                 .and_then(|o| i32::try_from(o).ok())
+                .and_then(|o| base_off.checked_add(o))
                 .ok_or(self.malformed("a field offset past i32"))?;
             out.push((off, ft));
         }
@@ -902,7 +1063,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     _ => Ty::I64,
                 };
                 let dmask = mask(rty.bits(PTR_BITS));
-                let mut arms: Vec<(u128, blaze_lir::Block, Vec<(i32, PTy), A>), A> = Vec::new_in(self.alloc);
+                let mut arms: Vec<(u128, blaze_lir::Block, u32, Vec<(i32, PTy), A>), A> = Vec::new_in(self.alloc);
                 for v in 0..count {
                     let fields = self.collect_variant_drop_fields(ty, lay, v)?;
                     if fields.is_empty() {
@@ -910,7 +1071,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     }
                     let d = self.layouts.discriminant(lay, v).unwrap_or(i128::from(v)).cast_unsigned() & dmask;
                     let blk = self.b.create_block(BlockKind::Normal);
-                    arms.push((d, blk, fields));
+                    arms.push((d, blk, v, fields));
                 }
                 if arms.is_empty() {
                     return Ok(());
@@ -919,14 +1080,26 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let discr = read_discriminant(&mut self.b, &self.layouts, lay, Some((p, 0)), rty)
                     .ok_or(self.malformed("an enum without a readable discriminant in drop glue"))?;
                 let mut cases: Vec<(u128, (blaze_lir::Block, &[Value])), A> = Vec::with_capacity_in(arms.len(), self.alloc);
-                for (d, blk, _) in arms.iter() {
+                for (d, blk, _, _) in arms.iter() {
                     cases.push((*d, (*blk, &[])));
                 }
                 self.b.switch(discr, (exit, &[]), &cases);
-                for (_, blk, fields) in arms.iter() {
+                for (_, blk, v, fields) in arms.iter() {
                     self.b.begin(*blk);
                     let mut steps: Vec<DropStep, A> = Vec::with_capacity_in(fields.len(), self.alloc);
+                    let tbi = self.layouts.is_tbi_ptr_variant(lay, *v);
                     for &(off, ft) in fields.iter() {
+                        let (p, off) = if tbi {
+                            let flay = self.layout(ft)?;
+                            if self.layouts.get(flay).is_zst() {
+                                (p, off)
+                            } else {
+                                let payload = self.load_tbi_payload(p, off);
+                                self.in_memory(payload, flay)?
+                            }
+                        } else {
+                            (p, off)
+                        };
                         steps.push(DropStep::DropSized { ty: ft, p, off });
                     }
                     self.emit_drop_sequence(&steps, unwinding)?;
@@ -1418,7 +1591,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         };
         let me = self.take_param(self_lay, self_pass, &mut next)?;
         let mut arg_vals: Vec<V, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
-        let mut call_passes: Vec<Pass, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
+        let mut call_passes: Vec<AbiPass, A> = Vec::with_capacity_in(inputs.len(), self.alloc);
         for ((&gi, &l), &sp) in inputs.iter().zip(in_lays.iter()).zip(shim_passes.iter().skip(1)) {
             arg_vals.push(self.take_param(l, sp, &mut next)?);
             call_passes.push(self.pass_of_abi(gi, callee_abi)?);
@@ -1441,8 +1614,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             }
         };
         let call_ret_pass = self.pass_of_abi(output, callee_abi)?;
-        let reuse = if call_ret_pass == shim_ret_pass { sret } else { None };
-        let res = self.call_value(target, &arg_vals, &in_lays, &call_passes, ret_lay, call_ret_pass, reuse, loc)?;
+        let reuse = if call_ret_pass == AbiPass::Plain(shim_ret_pass) { sret } else { None };
+        let res = self.call_value_abi(target, &arg_vals, &in_lays, &call_passes, ret_lay, call_ret_pass, reuse, loc)?;
         if matches!(self.node(output)?, PNode::Never) {
             self.b.unreachable();
         } else {
@@ -1505,23 +1678,24 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Variants::Multiple { .. } => self.layouts.variant(ret_lay, variant).ok_or(self.malformed("a variant past its enum"))?,
             Variants::Single { .. } => ret_lay,
         };
-        for (i, (&fv, &flay)) in fields.iter().zip(in_lays.iter()).enumerate() {
-            let idx = u32::try_from(i).map_err(|_| self.malformed("a field index past u32"))?;
-            let off = self
-                .layouts
-                .field_offset(vlay, idx)
-                .and_then(|o| i32::try_from(o).ok())
-                .ok_or(self.malformed("a ctor field offset past i32"))?;
-            self.store_v(dst, off, flay, fv)?;
-        }
-        if let Some(tag) = self.layouts.tag_write(ret_lay, variant) {
-            let at = i32::try_from(tag.offset).map_err(|_| self.malformed("a tag past 2 GiB"))?;
-            let ty = match lir(tag.scalar.prim).0 {
-                Ty::PTR => Ty::I64,
-                ty => ty,
-            };
-            let bits = self.b.iconst(ty, tag.value);
-            self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(tag.scalar.prim.align()));
+        if self.layouts.is_tbi_ptr_variant(ret_lay, variant) {
+            let mut payloads = fields.iter().zip(in_lays.iter()).filter(|&(_, &l)| !self.layouts.get(l).is_zst());
+            let (&payload, _) = payloads.next().ok_or(self.malformed("a tagged-pointer constructor without a payload"))?;
+            if payloads.next().is_some() {
+                return Err(self.malformed("a tagged-pointer constructor with multiple payloads"));
+            }
+            self.store_tbi_payload(dst, variant, payload)?;
+        } else {
+            for (i, (&fv, &flay)) in fields.iter().zip(in_lays.iter()).enumerate() {
+                let idx = u32::try_from(i).map_err(|_| self.malformed("a field index past u32"))?;
+                let off = self
+                    .layouts
+                    .field_offset(vlay, idx)
+                    .and_then(|o| i32::try_from(o).ok())
+                    .ok_or(self.malformed("a ctor field offset past i32"))?;
+                self.store_v(dst, off, flay, fv)?;
+            }
+            self.write_tag(ret_lay, variant, dst)?;
         }
         if sret.is_some() {
             self.b.ret(&[]);
@@ -1543,7 +1717,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
         let n = sig.inputs.len();
         let mut in_lays: Vec<LayoutId, A> = Vec::with_capacity_in(n, self.alloc);
-        let mut in_passes: Vec<Pass, A> = Vec::with_capacity_in(n, self.alloc);
+        let mut in_passes: Vec<AbiPass, A> = Vec::with_capacity_in(n, self.alloc);
         for &t in sig.inputs.iter() {
             let g = ground(sig.types, t, self.subst.args, self.subst.ground, self.subst.scratch, self.adts.facts())
                 .map_err(|e| BuildError::Facts { stmt: None, error: e })?;
@@ -1556,7 +1730,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .map_err(|e| BuildError::Facts { stmt: None, error: e })?;
         let ret_lay = self.layout(output)?;
         let ret_pass = self.pass_of_abi(output, abi)?;
-        let (params, rets) = abi::sig_of_in(&in_passes, ret_pass, self.alloc);
+        let (flat_in, flat_ret) = flatten_abi_passes(&in_passes, ret_pass, |why| BuildError::CAbi { stmt: None, why }, self.alloc)?;
+        let (params, rets) = abi::sig_of_in(&flat_in, flat_ret, self.alloc);
         let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own_sig);
         let entry = self.b.create_block(BlockKind::Normal);
@@ -1566,24 +1741,24 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             vals.push(self.b.param(p.ty));
         }
         let mut next = vals.iter().copied();
-        let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
+        let sret = if ret_pass.is_indirect() {
             Some(next.next().ok_or(self.malformed("a reify shim missing its sret pointer"))?)
         } else {
             None
         };
         let mut arg_vals: Vec<V, A> = Vec::with_capacity_in(n, self.alloc);
         for (&l, &p) in in_lays.iter().zip(in_passes.iter()) {
-            arg_vals.push(self.take_param(l, p, &mut next)?);
+            arg_vals.push(self.take_param_abi(l, p, &mut next)?);
         }
         let args = self.subst.ground.intern_list(self.subst.args).map_err(|_| self.malformed("the ground table is full"))?;
         let target_inst = Instance { item: callee, args };
         let loc = self.def_site_caller_arg(target_inst, callee)?;
         let target_ref = self.func_ref(target_inst);
-        let res = self.call_value(ShimTarget::Direct(target_ref), &arg_vals, &in_lays, &in_passes, ret_lay, ret_pass, sret, loc)?;
+        let res = self.call_value_abi(ShimTarget::Direct(target_ref), &arg_vals, &in_lays, &in_passes, ret_lay, ret_pass, sret, loc)?;
         if matches!(self.node(output)?, PNode::Never) {
             self.b.unreachable();
         } else {
-            self.ret_value(res, ret_lay, ret_pass, sret)?;
+            self.ret_value_abi(res, ret_lay, ret_pass, sret)?;
         }
         Ok(())
     }
@@ -1668,9 +1843,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             (self_ty, output, abi, true)
         };
 
-        let ptr_pass = Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false };
+        let ptr_pass = AbiPass::Plain(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
         let mut arg_lays: Vec<LayoutId, A> = Vec::with_capacity_in(arg_tys.len(), self.alloc);
-        let mut shim_passes: Vec<Pass, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
+        let mut shim_passes: Vec<AbiPass, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
         shim_passes.push(ptr_pass);
         for &gi in arg_tys.iter() {
             let l = self.layout(gi)?;
@@ -1680,7 +1855,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
         let ret_lay = self.layout(output)?;
         let ret_pass = self.pass_of_abi(output, callee_abi)?;
-        let (params, rets) = abi::sig_of_in(&shim_passes, ret_pass, self.alloc);
+        let (flat_shim, flat_ret) = flatten_abi_passes(&shim_passes, ret_pass, |why| BuildError::CAbi { stmt: None, why }, self.alloc)?;
+        let (params, rets) = abi::sig_of_in(&flat_shim, flat_ret, self.alloc);
         let own_sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         self.b.set_signature(own_sig);
         let entry = self.b.create_block(BlockKind::Normal);
@@ -1690,7 +1866,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             vals.push(self.b.param(p.ty));
         }
         let mut next = vals.iter().copied();
-        let sret = if matches!(ret_pass, Pass::Ref | Pass::Memory { .. }) {
+        let sret = if ret_pass.is_indirect() {
             Some(next.next().ok_or(self.malformed("a vtable shim missing its sret pointer"))?)
         } else {
             None
@@ -1702,22 +1878,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
 
         let mut call_vals: Vec<V, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
         let mut call_lays: Vec<LayoutId, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
-        let mut call_passes: Vec<Pass, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
+        let mut call_passes: Vec<AbiPass, A> = Vec::with_capacity_in(1 + arg_tys.len(), self.alloc);
         call_vals.push(self_val);
         call_lays.push(self_lay);
         call_passes.push(self_pass);
         for (&l, &p) in arg_lays.iter().zip(shim_passes.iter().skip(1)) {
-            call_vals.push(self.take_param(l, p, &mut next)?);
+            call_vals.push(self.take_param_abi(l, p, &mut next)?);
             call_lays.push(l);
             call_passes.push(p);
         }
         let loc = if has_site { self.def_site_caller_arg(target, target.item)? } else { None };
         let target_ref = self.func_ref(target);
-        let res = self.call_value(ShimTarget::Direct(target_ref), &call_vals, &call_lays, &call_passes, ret_lay, ret_pass, sret, loc)?;
+        let res = self.call_value_abi(ShimTarget::Direct(target_ref), &call_vals, &call_lays, &call_passes, ret_lay, ret_pass, sret, loc)?;
         if matches!(self.node(output)?, PNode::Never) {
             self.b.unreachable();
         } else {
-            self.ret_value(res, ret_lay, ret_pass, sret)?;
+            self.ret_value_abi(res, ret_lay, ret_pass, sret)?;
         }
         Ok(())
     }
@@ -1733,6 +1909,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let bits = self.b.iconst(ty, tag.value);
             self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(tag.scalar.prim.align()));
         }
+        Ok(())
+    }
+
+    fn load_tbi_payload(&mut self, ptr: Value, off: i32) -> V {
+        let bits = self.b.load(Ty::I64, Flags::NONE, ptr, off, MemAttrs::aligned(3));
+        V::One(strip_tbi_ptr(&mut self.b, bits))
+    }
+
+    fn store_tbi_payload(&mut self, ptr: Value, variant: u32, payload: V) -> Result<(), BuildError> {
+        let payload = match payload {
+            V::Mem { ptr, off, lay } => self.load_at(ptr, off, lay)?,
+            v => v,
+        };
+        let payload = self.scalar(payload)?;
+        let bits = pack_tbi_ptr(&mut self.b, payload, variant);
+        self.b.store(Flags::NONE, bits, ptr, 0, MemAttrs::aligned(3));
         Ok(())
     }
 
@@ -2274,7 +2466,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let test_inst = Instance { item: test, args: List::EMPTY };
         let test_loc = self.def_site_caller_arg(test_inst, test)?;
         let test_ref = self.func_ref(test_inst);
-        let r_val = self.call_value(ShimTarget::Direct(test_ref), &[], &[], &[], output_lay, output_pass, None, test_loc)?;
+        let r_val = self.call_value_abi(ShimTarget::Direct(test_ref), &[], &[], &[], output_lay, output_pass, None, test_loc)?;
         if matches!(self.node(output)?, PNode::Never) {
             self.b.unreachable();
             return Ok(());
@@ -2291,7 +2483,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let report_inst = Instance { item: report_fn, args: report_args };
         let report_loc = self.def_site_caller_arg(report_inst, report_fn)?;
         let report_ref = self.func_ref(report_inst);
-        let exit_val = self.call_value(
+        let exit_val = self.call_value_abi(
             ShimTarget::Direct(report_ref),
             &[r_val],
             &[output_lay],
@@ -2450,4 +2642,276 @@ pub fn build_test_report_shim<A: Allocator + Copy>(
     let mut cx = ShimCx::new(subst, adts, alloc);
     cx.run_test_report_shim(test, test_sig, report_fn, report_sig)?;
     cx.finish()
+}
+
+#[cfg(test)]
+mod hfa_shim_tests {
+    use super::build_fn_shim;
+    use crate::BuildError;
+    use blaze_build::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use blaze_build::{Abi, Adts, FnTrait, OverflowChecks, Panic, Subst, UbChecks};
+    use blaze_lir::func::ParamKind;
+    use blaze_lir::{Op, Ty};
+    use blaze_own::{Alloc, Vec};
+    use blaze_typeck::{
+        Adt, AdtKind, CtorKind, Field, FloatTy, FnPtrHeader, ItemKey, List, Name, PNode, PTy,
+        PortableTys, UintTy, Variant,
+    };
+
+    const ADT_CGPOINT: ItemKey = ItemKey(0xB201);
+    const ADT_CGSIZE: ItemKey = ItemKey(0xB202);
+    const ADT_CGRECT: ItemKey = ItemKey(0xB203);
+    const ADT_VEC3F: ItemKey = ItemKey(0xB204);
+    const ADT_FIVE_F64: ItemKey = ItemKey(0xB205);
+
+    fn heap() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    struct HfaShimWorld {
+        tys: PortableTys<'static>,
+        point_fields: [Field; 2],
+        point_variants: [Variant; 1],
+        size_fields: [Field; 2],
+        size_variants: [Variant; 1],
+        rect_fields: [Field; 2],
+        rect_variants: [Variant; 1],
+        vec3f_fields: [Field; 3],
+        vec3f_variants: [Variant; 1],
+        five_fields: [Field; 5],
+        five_variants: [Variant; 1],
+    }
+
+    impl HfaShimWorld {
+        fn new() -> Self {
+            let mut tys = PortableTys::new_in(heap());
+            let f32_t = tys.intern(PNode::Float(FloatTy::F32)).unwrap();
+            let f64_t = tys.intern(PNode::Float(FloatTy::F64)).unwrap();
+            let empty = tys.intern_list(&[]).unwrap();
+            let point_t = tys.intern(PNode::Adt(ADT_CGPOINT, empty)).unwrap();
+            let size_t = tys.intern(PNode::Adt(ADT_CGSIZE, empty)).unwrap();
+            Self {
+                tys,
+                point_fields: [
+                    Field { name: Name::of("x"), ty: f64_t },
+                    Field { name: Name::of("y"), ty: f64_t },
+                ],
+                point_variants: [Variant {
+                    key: ADT_CGPOINT,
+                    name: Name::of("CGPoint"),
+                    fields: List { start: 0, len: 2 },
+                    ctor: CtorKind::Braces,
+                }],
+                size_fields: [
+                    Field { name: Name::of("width"), ty: f64_t },
+                    Field { name: Name::of("height"), ty: f64_t },
+                ],
+                size_variants: [Variant {
+                    key: ADT_CGSIZE,
+                    name: Name::of("CGSize"),
+                    fields: List { start: 0, len: 2 },
+                    ctor: CtorKind::Braces,
+                }],
+                rect_fields: [
+                    Field { name: Name::of("origin"), ty: point_t },
+                    Field { name: Name::of("size"), ty: size_t },
+                ],
+                rect_variants: [Variant {
+                    key: ADT_CGRECT,
+                    name: Name::of("CGRect"),
+                    fields: List { start: 0, len: 2 },
+                    ctor: CtorKind::Braces,
+                }],
+                vec3f_fields: [
+                    Field { name: Name::of("x"), ty: f32_t },
+                    Field { name: Name::of("y"), ty: f32_t },
+                    Field { name: Name::of("z"), ty: f32_t },
+                ],
+                vec3f_variants: [Variant {
+                    key: ADT_VEC3F,
+                    name: Name::of("Vec3f"),
+                    fields: List { start: 0, len: 3 },
+                    ctor: CtorKind::Braces,
+                }],
+                five_fields: [
+                    Field { name: Name::of("a"), ty: f64_t },
+                    Field { name: Name::of("b"), ty: f64_t },
+                    Field { name: Name::of("c"), ty: f64_t },
+                    Field { name: Name::of("d"), ty: f64_t },
+                    Field { name: Name::of("e"), ty: f64_t },
+                ],
+                five_variants: [Variant {
+                    key: ADT_FIVE_F64,
+                    name: Name::of("FiveF64"),
+                    fields: List { start: 0, len: 5 },
+                    ctor: CtorKind::Braces,
+                }],
+            }
+        }
+    }
+
+    impl LayoutFacts for HfaShimWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            let types = self.tys.view();
+            match key {
+                ADT_CGPOINT => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.point_variants, fields: &self.point_fields, types }),
+                ADT_CGSIZE => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.size_variants, fields: &self.size_fields, types }),
+                ADT_CGRECT => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.rect_variants, fields: &self.rect_fields, types }),
+                ADT_VEC3F => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.vec3f_variants, fields: &self.vec3f_fields, types }),
+                ADT_FIVE_F64 => Some(Adt { kind: AdtKind::Struct, generics: 0, variants: &self.five_variants, fields: &self.five_fields, types }),
+                _ => None,
+            }
+        }
+        fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+            match key {
+                ADT_CGPOINT | ADT_CGSIZE | ADT_CGRECT | ADT_VEC3F | ADT_FIVE_F64 => Ok(ReprAttrs { c: true, ..ReprAttrs::RUST }),
+                _ => Ok(ReprAttrs::RUST),
+            }
+        }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+    }
+
+    impl Adts for HfaShimWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { LayoutFacts::adt(self, key) }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn panic(&self) -> Panic { Panic::Abort }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> UbChecks { UbChecks::Off }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> { Ok(None) }
+        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::C) }
+        fn lang_fn(&self, _: &str) -> Option<ItemKey> { None }
+    }
+
+    fn call_indirect_sig(built: &blaze_build::Built<Alloc<'static>>) -> (Vec<(Ty, Option<ParamKind>), Alloc<'static>>, Vec<Ty, Alloc<'static>>) {
+        let view = built.func.view();
+        for inst in 0..view.len() {
+            if view.op(inst) == Op::CallIndirect {
+                let mut o = view.operands(inst);
+                let _callee = o.value();
+                let sig = view.sig(o.sig());
+                let mut params = Vec::with_capacity_in(sig.params.len(), heap());
+                for p in sig.params {
+                    params.push((Ty(p.ty), ParamKind::from_byte(p.kind)));
+                }
+                let mut rets = Vec::with_capacity_in(sig.rets.len(), heap());
+                for r in sig.rets {
+                    rets.push(Ty(r.ty));
+                }
+                return (params, rets);
+            }
+        }
+        panic!("expected Op::CallIndirect in fn-pointer shim");
+    }
+
+    fn build_ptr_shim(
+        w: &HfaShimWorld,
+        g: &mut PortableTys<'static>,
+        ins: &[PTy],
+        out: PTy,
+    ) -> Result<blaze_build::Built<Alloc<'static>>, BuildError> {
+        let c_hdr = FnPtrHeader { abi: blaze_typeck::Abi::C, ..FnPtrHeader::RUST };
+        let mut all = Vec::with_capacity_in(ins.len() + 1, heap());
+        all.extend_from_slice(ins);
+        all.push(out);
+        let fl = g.intern_list(&all).unwrap();
+        let fnptr = g.intern(PNode::FnPtr(fl, c_hdr)).unwrap();
+        let tl = g.intern_list(ins).unwrap();
+        let tup = g.intern(PNode::Tuple(tl)).unwrap();
+        build_fn_shim(
+            fnptr,
+            tup,
+            FnTrait::FnOnce,
+            None,
+            &mut Subst { args: &[], ground: g, scratch: heap() },
+            w,
+            heap(),
+        )
+    }
+
+    #[test]
+    fn extern_c_fn_ptr_shim_flattens_cgrect_cgsize_f32_and_rejects_over_budget() {
+        let w = HfaShimWorld::new();
+        let mut g = PortableTys::new_in(heap());
+        let empty = g.intern_list(&[]).unwrap();
+        let usize_t = g.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let u8_t = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+        let f32_t = g.intern(PNode::Float(FloatTy::F32)).unwrap();
+        let f64_t = g.intern(PNode::Float(FloatTy::F64)).unwrap();
+        let unit_t = g.intern(PNode::Tuple(empty)).unwrap();
+        let size_t = g.intern(PNode::Adt(ADT_CGSIZE, empty)).unwrap();
+        let rect_t = g.intern(PNode::Adt(ADT_CGRECT, empty)).unwrap();
+        let vec3_t = g.intern(PNode::Adt(ADT_VEC3F, empty)).unwrap();
+        let five_t = g.intern(PNode::Adt(ADT_FIVE_F64, empty)).unwrap();
+
+        // 1. Nested `CGRect` (4 `f64` -> `d0..d3`) in `objc_msgSend`-shaped signature:
+        //    `extern "C" fn(usize, usize, CGRect, usize, usize, u8) -> usize`
+        let b_rect = build_ptr_shim(&w, &mut g, &[usize_t, usize_t, rect_t, usize_t, usize_t, u8_t], usize_t)
+            .expect("CGRect extern C fn-pointer shim builds");
+        let (params, rets) = call_indirect_sig(&b_rect);
+        let want_params = [
+            (Ty::I64, Some(ParamKind::Value)),
+            (Ty::I64, Some(ParamKind::Value)),
+            (Ty::F64, Some(ParamKind::Value)),
+            (Ty::F64, Some(ParamKind::Value)),
+            (Ty::F64, Some(ParamKind::Value)),
+            (Ty::F64, Some(ParamKind::Value)),
+            (Ty::I64, Some(ParamKind::Value)),
+            (Ty::I64, Some(ParamKind::Value)),
+            (Ty::I8, Some(ParamKind::Value)),
+        ];
+        assert_eq!(params.as_slice(), &want_params);
+        assert_eq!(rets.as_slice(), &[Ty::I64]);
+
+        // 2. `CGSize` (2 `f64` -> `d0..d1`): `extern "C" fn(usize, usize, CGSize) -> ()`
+        let b_size = build_ptr_shim(&w, &mut g, &[usize_t, usize_t, size_t], unit_t)
+            .expect("CGSize extern C fn-pointer shim builds");
+        let (params, rets) = call_indirect_sig(&b_size);
+        assert_eq!(
+            params.as_slice(),
+            &[
+                (Ty::I64, Some(ParamKind::Value)),
+                (Ty::I64, Some(ParamKind::Value)),
+                (Ty::F64, Some(ParamKind::Value)),
+                (Ty::F64, Some(ParamKind::Value)),
+            ]
+        );
+        assert!(rets.is_empty());
+
+        // 3. 3-element `f32` HFA (`Vec3f` -> `s0..s2`): `extern "C" fn(Vec3f) -> f32`
+        let b_vec3 = build_ptr_shim(&w, &mut g, &[vec3_t], f32_t)
+            .expect("Vec3f extern C fn-pointer shim builds");
+        let (params, rets) = call_indirect_sig(&b_vec3);
+        assert_eq!(
+            params.as_slice(),
+            &[
+                (Ty::F32, Some(ParamKind::Value)),
+                (Ty::F32, Some(ParamKind::Value)),
+                (Ty::F32, Some(ParamKind::Value)),
+            ]
+        );
+        assert_eq!(rets.as_slice(), &[Ty::F32]);
+
+        // 4. Non-HFA 5-`f64` struct (40 bytes > 4 floats) passes indirectly as `ParamKind::Byval`!
+        let b_five = build_ptr_shim(&w, &mut g, &[five_t], f64_t)
+            .expect("FiveF64 non-HFA composite passes via Byval");
+        let (params, rets) = call_indirect_sig(&b_five);
+        assert_eq!(params.as_slice(), &[(Ty::PTR, Some(ParamKind::Byval))]);
+        assert_eq!(rets.as_slice(), &[Ty::F64]);
+
+        // 5. Exact 8 FP regs (`CGRect`, `CGRect` -> `d0..d7`) succeeds.
+        let b_eight = build_ptr_shim(&w, &mut g, &[rect_t, rect_t], unit_t)
+            .expect("two CGRects fit exactly in d0..d7");
+        let (params, _) = call_indirect_sig(&b_eight);
+        assert_eq!(params.len(), 8);
+        assert!(params.iter().all(|&(t, k)| t == Ty::F64 && k == Some(ParamKind::Value)));
+
+        // 6. >8 FP regs (`f64`, `CGRect`, `CGRect` -> 9 FP regs) returns explicit typed CAbi refusal.
+        let err_over = build_ptr_shim(&w, &mut g, &[f64_t, rect_t, rect_t], unit_t);
+        assert!(matches!(err_over, Err(BuildError::CAbi { why, .. }) if why.contains("8 floating-point")));
+
+        // 7. Multi-float HFA return (`extern "C" fn() -> CGSize`) returns explicit typed CAbi refusal.
+        let err_ret = build_ptr_shim(&w, &mut g, &[], size_t);
+        assert!(matches!(err_ret, Err(BuildError::CAbi { .. })));
+    }
 }

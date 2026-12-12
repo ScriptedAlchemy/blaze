@@ -67,7 +67,7 @@ impl fmt::Display for Bottomed {
     }
 }
 
-fn broke(what: &'static str, why: impl fmt::Display) -> Broken<Bottomed> {
+fn broke<E: fmt::Display>(what: &'static str, #[blaze::consumes] why: E) -> Broken<Bottomed> {
     Broken::Oracle(Bottomed::Broke { what, why: why.to_string() })
 }
 
@@ -116,10 +116,8 @@ fn value(n: u32) -> Vec<u8> {
 }
 
 fn cfg(opens: u64) -> PlainConfig<System> {
-    let mut path = Vec::new_in(System);
-    path.extend_from_slice(b"/sim");
-    let mut machine = Vec::new_in(System);
-    machine.push(path);
+    let mut machine = PlainConfig::empty_machine(System);
+    machine.insert(b"/sim");
     let mut writes = Vec::new_in(System);
     writes.push(Namespace::LOCAL);
     let mut reads = Vec::new_in(System);

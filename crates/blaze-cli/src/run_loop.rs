@@ -1,4 +1,4 @@
-//! `blaze run`'s parent loop (docs/v2/plan/design/run.md, "Pieces" item 6; bottom.md section
+//! `blaze run`'s parent loop (docs/plan/design/run.md, "Pieces" item 6; bottom.md section
 //! 11): the program started in a process of its own under the launcher's run mode
 //! ([`run_program`]), each first call answered through the [`Resolve`] seam
 //! ([`crate::run_parent::Lazy`]: one step of the record walk, the record filed before it is
@@ -42,7 +42,7 @@ use blaze_own::Alloc;
 use bstd::Cx;
 use bstd::Deadline;
 use blaze_screen::Step;
-use bstd::procs::{ChannelError, Exit, GRACE, Held, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError, RunFault, RunSpec, RunStep, SignalError, Spawner, Started, Streams, Waited, Write, whole_messages};
+use bstd::procs::{ChannelError, Exit, ForegroundGuard, GRACE, Message, ParentDeath, ParentSignals, Relay, RelayAct, RunChild, RunError, RunFault, RunSpec, RunStep, SignalError, Spawner, Started, Streams, Waited, Write, whole_messages};
 
 use crate::run_parent::{Needs, ParentError, Resolve, TICK, WRITE_BOUND, status_of};
 
@@ -106,6 +106,8 @@ pub enum LoopError {
     Deadline { at: Duration, killed: Exit },
     /// The parent's own signal dispositions could not be set (D103); the child was killed.
     Signals(SignalError),
+    /// The split-pane PTY or terminal control syscall failed (Rule 3: no fallback).
+    SplitPane(blaze_sys::tty::TtyError),
 }
 
 impl fmt::Display for LoopError {
@@ -118,6 +120,7 @@ impl fmt::Display for LoopError {
                 write!(f, "blaze run: the run's deadline passed at {at:?}; the program was killed ({killed:?})")
             }
             LoopError::Signals(error) => write!(f, "blaze run: {error}; the program was killed"),
+            LoopError::SplitPane(error) => write!(f, "blaze run: split-pane terminal setup failed: {error}"),
         }
     }
 }
@@ -170,8 +173,10 @@ pub(crate) fn run_program<'a, R: Resolve + ?Sized>(
     resolve.watch().see(Step::Started);
     // Inherited streams: no pipes are given.
     let Started { child, pipes: _ } = spawner.start_served(cx, &spec).map_err(LoopError::Start)?;
-    // A hold refused returns here: the child's drop kills and reaps it (bstd `Run`).
-    let mut held = Held::hold().map_err(LoopError::Signals)?;
+    // Enter foreground-child mode on the unified `CommandInterrupt` (or standalone `Held` in
+    // isolated tests): interactive child owns Ctrl-C / Ctrl-\ while SIGTERM wakes `poll()` via
+    // `wake_fd` and relays with bounded `GRACE` (D103).
+    let mut held = ForegroundGuard::enter().map_err(LoopError::Signals)?;
     let mut inbox = blaze_own::Vec::new_in(alloc);
     let mut out = std::vec::Vec::new_in(alloc);
     let ran = drive(child, needs, resolve, ahead, &Bounds::run(), &mut held, &mut inbox, &mut out);
@@ -197,6 +202,135 @@ pub(crate) fn drive<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Alloc
     drive_with(child, needs, resolve, ahead, bounds, signals, inbox, out, Plant::None)
 }
 
+/// Outcome of one non-blocking [`OutFlush::flush`] attempt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FlushAct {
+    /// Proceed with the loop turn (`out` drained, partial write still within bound, or child hung up).
+    Continue,
+    /// `bounds.until` passed during backpressure; caller must kill `child` and return `LoopError::Deadline`.
+    Deadline(Duration),
+}
+
+/// Incremental non-blocking wire outbox cursor shared by [`drive_with`] and
+/// `own_process::drive_tiered` (Rule 30).
+pub(crate) struct OutFlush {
+    out_at: usize,
+    write_since: Option<Duration>,
+}
+
+impl OutFlush {
+    pub(crate) const fn new() -> OutFlush {
+        OutFlush { out_at: 0, write_since: None }
+    }
+
+    /// Validates that `ahead` holds only whole frames and stages it into `out`.
+    pub(crate) fn queue_ahead<A: Allocator>(
+        &mut self,
+        ahead: &[u8],
+        out: &mut std::vec::Vec<u8, A>,
+    ) -> Result<(), LoopError> {
+        out.clear();
+        self.out_at = 0;
+        self.write_since = None;
+        if !ahead.is_empty() {
+            let whole = whole_messages(ahead);
+            if whole != ahead.len() {
+                return Err(LoopError::Child(RunError {
+                    step: RunStep::Send,
+                    proc: None,
+                    fault: RunFault::Channel(ChannelError::NotWhole { at: whole, of: ahead.len() }),
+                }));
+            }
+            out.extend_from_slice(ahead);
+        }
+        Ok(())
+    }
+
+    /// Compacts already-sent prefix bytes out of `out` before appending new frames.
+    pub(crate) fn compact<A: Allocator>(&mut self, out: &mut std::vec::Vec<u8, A>) {
+        if self.out_at > 0 {
+            let rem = out.len().saturating_sub(self.out_at);
+            out.copy_within(self.out_at.., 0);
+            out.truncate(rem);
+            self.out_at = 0;
+        }
+    }
+
+    /// Returns `true` when unsent bytes remain in `out`.
+    pub(crate) fn has_pending(&self, out: &[u8]) -> bool {
+        self.out_at < out.len()
+    }
+
+    /// Next write-progress deadline if a partial write is currently in progress.
+    pub(crate) fn write_bound(&self, write_limit: Duration) -> Deadline {
+        self.write_since.map_or(Deadline::NEVER, |since| Deadline::after(since, write_limit))
+    }
+
+    /// Attempts one non-blocking `send_some` of pending bytes in `out` to `child`.
+    /// When `check_deadline` is `true`, enforces `bounds.until` and `bounds.write` on backpressure.
+    pub(crate) fn flush<C: RunChild, A: Allocator>(
+        &mut self,
+        child: &mut C,
+        out: &mut std::vec::Vec<u8, A>,
+        bounds: &Bounds,
+        open: &mut bool,
+        check_deadline: bool,
+    ) -> Result<FlushAct, LoopError> {
+        if !*open {
+            return Ok(FlushAct::Continue);
+        }
+        let Some(pending) = out.get(self.out_at..) else {
+            return Ok(FlushAct::Continue);
+        };
+        if pending.is_empty() {
+            return Ok(FlushAct::Continue);
+        }
+        match child.send_some(pending, Deadline::PASSED) {
+            Ok(Write::Bytes(n)) if n > 0 => {
+                self.out_at += n;
+                if self.out_at >= out.len() {
+                    out.clear();
+                    self.out_at = 0;
+                    self.write_since = None;
+                } else {
+                    self.write_since = Some(child.now());
+                }
+                Ok(FlushAct::Continue)
+            }
+            Ok(Write::Bytes(_) | Write::Deadline) => {
+                let cur = child.now();
+                if check_deadline {
+                    if bounds.until.passed(cur) {
+                        return Ok(FlushAct::Deadline(cur));
+                    }
+                    let since = *self.write_since.get_or_insert(cur);
+                    if cur.saturating_sub(since) >= bounds.write {
+                        return Err(LoopError::Child(RunError {
+                            step: RunStep::Send,
+                            proc: None,
+                            fault: RunFault::Channel(ChannelError::WriteDeadline {
+                                sent: self.out_at,
+                                of: out.len(),
+                            }),
+                        }));
+                    }
+                } else {
+                    self.write_since.get_or_insert(cur);
+                }
+                Ok(FlushAct::Continue)
+            }
+            Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
+                *open = false;
+                out.clear();
+                self.out_at = 0;
+                self.write_since = None;
+                Ok(FlushAct::Continue)
+            }
+            Err(error) => Err(LoopError::Child(error)),
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "`drive` and the test's plant")]
 fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
     mut child: C,
@@ -213,22 +347,10 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
     let mut served = 0u64;
     let mut torn = None;
     let mut relay = Relay::new(bounds.grace);
-    let mut out_at = 0usize;
-    let mut write_since: Option<Duration> = None;
+    let mut out_flush = OutFlush::new();
     // Today's start list, queued before any of the program's messages is read (run.md D124),
     // and flushed incrementally alongside reads so arbitrary payload sizes never deadlock.
-    out.clear();
-    if !ahead.is_empty() {
-        let whole = whole_messages(ahead);
-        if whole != ahead.len() {
-            return Err(LoopError::Child(RunError {
-                step: RunStep::Send,
-                proc: None,
-                fault: RunFault::Channel(ChannelError::NotWhole { at: whole, of: ahead.len() }),
-            }));
-        }
-        out.extend_from_slice(ahead);
-    }
+    out_flush.queue_ahead(ahead, out)?;
     loop {
         let now = child.now();
         if bounds.until.passed(now) {
@@ -252,51 +374,16 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
             Plant::GraceUncapped => Deadline::NEVER,
             Plant::None | Plant::DropPartial | Plant::KillAtOnce => relay.bound(),
         };
-        if open
-            && let Some(pending) = out.get(out_at..)
-            && !pending.is_empty()
-        {
-            match child.send_some(pending, Deadline::PASSED) {
-                Ok(Write::Bytes(n)) if n > 0 => {
-                    out_at += n;
-                    if out_at >= out.len() {
-                        out.clear();
-                        out_at = 0;
-                        write_since = None;
-                    } else {
-                        write_since = Some(child.now());
-                    }
-                }
-                Ok(Write::Bytes(_) | Write::Deadline) => {
-                    let cur = child.now();
-                    if bounds.until.passed(cur) {
-                        let killed = child.kill().map_err(LoopError::Child)?;
-                        return Err(LoopError::Deadline { at: cur, killed: killed.exit });
-                    }
-                    let since = *write_since.get_or_insert(cur);
-                    if cur.saturating_sub(since) >= bounds.write {
-                        return Err(LoopError::Child(RunError {
-                            step: RunStep::Send,
-                            proc: None,
-                            fault: RunFault::Channel(ChannelError::WriteDeadline { sent: out_at, of: out.len() }),
-                        }));
-                    }
-                }
-                Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
-                    open = false;
-                    out.clear();
-                    out_at = 0;
-                    write_since = None;
-                }
-                Err(error) => return Err(LoopError::Child(error)),
-            }
+        if let FlushAct::Deadline(at) = out_flush.flush(&mut child, out, bounds, &mut open, true)? {
+            let killed = child.kill().map_err(LoopError::Child)?;
+            return Err(LoopError::Deadline { at, killed: killed.exit });
         }
-        let write_bound = write_since.map_or(Deadline::NEVER, |since| Deadline::after(since, bounds.write));
+        let write_bound = out_flush.write_bound(bounds.write);
         let tick = Deadline::after(now, bounds.tick).min(bounds.until).min(grace_end).min(write_bound);
         if open {
             let mut try_recv = true;
             let mut recv_deadline = tick;
-            if out_at < out.len() {
+            if out_flush.has_pending(out) {
                 let ready = child.wait_ready(true, true, tick).map_err(LoopError::Child)?;
                 if ready.writable && !ready.readable {
                     continue;
@@ -307,12 +394,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
             if try_recv {
                 match child.recv_message(inbox, LONGEST_FRAME, recv_deadline) {
                     Ok(Message::Whole { .. }) => {
-                        if out_at > 0 {
-                            let rem = out.len() - out_at;
-                            out.copy_within(out_at.., 0);
-                            out.truncate(rem);
-                            out_at = 0;
-                        }
+                        out_flush.compact(out);
                         // The program is blocked on its need while it is served: the live line may
                         // show, and is erased before the answer frees it.
                         resolve.watch().see(Step::Waits);
@@ -331,33 +413,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
                             }
                             Plant::DropPartial => inbox.clear(),
                         }
-                        if let Some(pending) = out.get(out_at..)
-                            && !pending.is_empty()
-                        {
-                            match child.send_some(pending, Deadline::PASSED) {
-                                Ok(Write::Bytes(n)) if n > 0 => {
-                                    out_at += n;
-                                    if out_at >= out.len() {
-                                        out.clear();
-                                        out_at = 0;
-                                        write_since = None;
-                                    } else {
-                                        write_since = Some(child.now());
-                                    }
-                                }
-                                Ok(Write::Bytes(_) | Write::Deadline) => {
-                                    write_since.get_or_insert_with(|| child.now());
-                                }
-                                // The child's end closed while it was answered: its end is next.
-                                Err(RunError { fault: RunFault::Channel(ChannelError::Hangup), .. }) => {
-                                    open = false;
-                                    out.clear();
-                                    out_at = 0;
-                                    write_since = None;
-                                }
-                                Err(error) => return Err(LoopError::Child(error)),
-                            }
-                        }
+                        let _ = out_flush.flush(&mut child, out, bounds, &mut open, false)?;
                         continue;
                     }
                     Ok(Message::Deadline) => {}
@@ -370,7 +426,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
                     Err(error) => return Err(LoopError::Child(error)),
                 }
             }
-            if out_at < out.len() {
+            if out_flush.has_pending(out) {
                 continue;
             }
         }
@@ -415,13 +471,16 @@ mod tests {
     //! pieces at seeded times, so each seed is another interleaving of the loop's reads and
     //! the child's writes.
 
-    use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
-    use blaze_launch::Thread;
-    use blaze_launch::wire::RecordId;
-    use blaze_launch::wire::run::{Needed, Symbol, Up};
+    use blaze_core::linked::channel::{self, Channel, DeadlineFd};
+    use blaze_core::wait::Clock;
     use blaze_ladder::code_records::CodeKey;
+    use blaze_launch::{Slot, Thread};
+    use blaze_launch::wire::{List, RecordId};
+    use blaze_launch::wire::run::{Declared, Down, Needed, Symbol, Up};
+    use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
 
     use super::*;
+    use crate::guarded::Scratch;
     use crate::run_parent::Resolved;
 
     /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
@@ -706,138 +765,135 @@ mod tests {
         println!("run loop: SIGINT and SIGQUIT during the waits leave the program its own end");
     }
 
+    struct StepClock(core::cell::Cell<u64>);
+
+    impl Clock for StepClock {
+        fn now(&self) -> Duration {
+            let n = self.0.get();
+            self.0.set(n + 1);
+            Duration::from_millis(n)
+        }
+    }
+
+    struct SocketChild<'a> {
+        parent: Channel,
+        peer: Option<Channel>,
+        clock: StepClock,
+        ahead_len: usize,
+        alloc: Alloc<'a>,
+        peer_got: Scratch<'a, u8>,
+        done: bool,
+    }
+
+    impl SocketChild<'_> {
+        fn pump_peer(&mut self, drain_all: bool) {
+            let Some(peer) = self.peer.as_ref() else {
+                return;
+            };
+            // Drain 16 KiB per step during backpressure (so the parent experiences repeated
+            // partial writes), or drain everything currently buffered once waiting for EOF.
+            let mut buf = [0u8; 16384];
+            loop {
+                match peer.end().read_some(&mut buf, Deadline::PASSED, &self.clock) {
+                    Ok(channel::Read::Bytes(n)) if n > 0 => {
+                        let alloc = self.alloc;
+                        with alloc = alloc {
+                            self.peer_got.extend_from_slice(&buf[..n]);
+                        }
+                        if !drain_all {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if self.peer_got.len() >= self.ahead_len {
+                let mut at = self.ahead_len;
+                let mut frames_after_ahead = 0usize;
+                while let Some(prefix) = self.peer_got.get(at..).and_then(|s| s.first_chunk::<4>()) {
+                    let end = at + 4 + u32::from_be_bytes(*prefix) as usize;
+                    if end > self.peer_got.len() {
+                        break;
+                    }
+                    at = end;
+                    frames_after_ahead += 1;
+                }
+                if frames_after_ahead >= 6 {
+                    self.peer = None;
+                    self.done = true;
+                }
+            }
+        }
+    }
+
+    impl RunChild for &mut SocketChild<'_> {
+        type Left = ();
+
+        fn now(&self) -> Duration {
+            self.clock.now()
+        }
+
+        fn recv_message<A: Allocator>(
+            &mut self,
+            into: &mut blaze_own::Vec<u8, A>,
+            most: u32,
+            _deadline: Deadline,
+        ) -> Result<Message, RunError> {
+            self.pump_peer(true);
+            self.parent
+                .recv_message(into, most, Deadline::PASSED, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), RunError> {
+            self.parent
+                .send(bytes, deadline, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn send_some(&mut self, bytes: &[u8], deadline: Deadline) -> Result<Write, RunError> {
+            self.parent
+                .send_some(bytes, deadline, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn wait_ready(
+            &mut self,
+            want_read: bool,
+            want_write: bool,
+            _deadline: Deadline,
+        ) -> Result<bstd::procs::ChannelReady, RunError> {
+            self.pump_peer(false);
+            let soon = Deadline::after(self.clock.now(), Duration::from_millis(5));
+            self.parent
+                .wait_ready(want_read, want_write, soon, &self.clock)
+                .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
+        }
+
+        fn wait(self, _deadline: Deadline) -> Result<bstd::procs::RunWaited<Self>, RunError> {
+            self.pump_peer(true);
+            if self.done {
+                Ok(Waited::Ended(bstd::procs::Reaped { exit: Exit::Exited(0), left: () }))
+            } else {
+                Ok(Waited::Running(self))
+            }
+        }
+
+        fn kill(self) -> Result<bstd::procs::Reaped<()>, RunError> {
+            Ok(bstd::procs::Reaped { exit: Exit::Signaled(9), left: () })
+        }
+
+        fn terminate(&mut self) -> Result<(), RunError> {
+            Ok(())
+        }
+    }
+
     /// Sends a >1 MiB `ahead` batch across a REAL OS Unix stream socketpair (exceeding even a
     /// tuned 256 KiB kernel buffer by >4x) while the peer end has already written `Up::Need`
     /// requests before draining, proving `drive` interleaves `send_some`, `wait_ready`, and
     /// `recv_message` without deadlock.
     #[test]
     fn large_ahead_across_real_channel_never_deadlocks() {
-        use blaze_core::linked::channel::{self, Channel, DeadlineFd};
-        use blaze_core::wait::Clock;
-        use blaze_launch::Slot;
-        use blaze_launch::wire::List;
-        use blaze_launch::wire::run::{Declared, Down};
-        use blaze_own::AVec;
-
-        struct StepClock(core::cell::Cell<u64>);
-
-        impl Clock for StepClock {
-            fn now(&self) -> Duration {
-                let n = self.0.get();
-                self.0.set(n + 1);
-                Duration::from_millis(n)
-            }
-        }
-
-        struct SocketChild<'a> {
-            parent: Channel,
-            peer: Option<Channel>,
-            clock: StepClock,
-            ahead_len: usize,
-            peer_got: AVec<'a, u8>,
-            done: bool,
-        }
-
-        impl SocketChild<'_> {
-            fn pump_peer(&mut self, drain_all: bool) {
-                let Some(peer) = self.peer.as_ref() else {
-                    return;
-                };
-                // Drain 16 KiB per step during backpressure (so the parent experiences repeated
-                // partial writes), or drain everything currently buffered once waiting for EOF.
-                let mut buf = [0u8; 16384];
-                loop {
-                    match peer.end().read_some(&mut buf, Deadline::PASSED, &self.clock) {
-                        Ok(channel::Read::Bytes(n)) if n > 0 => {
-                            self.peer_got.extend_from_slice(&buf[..n]);
-                            if !drain_all {
-                                break;
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                if self.peer_got.len() >= self.ahead_len {
-                    let mut at = self.ahead_len;
-                    let mut frames_after_ahead = 0usize;
-                    while let Some(prefix) = self.peer_got.get(at..).and_then(|s| s.first_chunk::<4>()) {
-                        let end = at + 4 + u32::from_be_bytes(*prefix) as usize;
-                        if end > self.peer_got.len() {
-                            break;
-                        }
-                        at = end;
-                        frames_after_ahead += 1;
-                    }
-                    if frames_after_ahead >= 6 {
-                        self.peer = None;
-                        self.done = true;
-                    }
-                }
-            }
-        }
-
-        impl RunChild for &mut SocketChild<'_> {
-            type Left = ();
-
-            fn now(&self) -> Duration {
-                self.clock.now()
-            }
-
-            fn recv_message<A: Allocator>(
-                &mut self,
-                into: &mut blaze_own::Vec<u8, A>,
-                most: u32,
-                _deadline: Deadline,
-            ) -> Result<Message, RunError> {
-                self.pump_peer(true);
-                self.parent
-                    .recv_message(into, most, Deadline::PASSED, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn send(&mut self, bytes: &[u8], deadline: Deadline) -> Result<(), RunError> {
-                self.parent
-                    .send(bytes, deadline, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn send_some(&mut self, bytes: &[u8], deadline: Deadline) -> Result<Write, RunError> {
-                self.parent
-                    .send_some(bytes, deadline, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Send, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn wait_ready(
-                &mut self,
-                want_read: bool,
-                want_write: bool,
-                _deadline: Deadline,
-            ) -> Result<bstd::procs::ChannelReady, RunError> {
-                self.pump_peer(false);
-                let soon = Deadline::after(self.clock.now(), Duration::from_millis(5));
-                self.parent
-                    .wait_ready(want_read, want_write, soon, &self.clock)
-                    .map_err(|e| RunError { step: RunStep::Recv, proc: None, fault: RunFault::Channel(e) })
-            }
-
-            fn wait(self, _deadline: Deadline) -> Result<bstd::procs::RunWaited<Self>, RunError> {
-                self.pump_peer(true);
-                if self.done {
-                    Ok(Waited::Ended(bstd::procs::Reaped { exit: Exit::Exited(0), left: () }))
-                } else {
-                    Ok(Waited::Running(self))
-                }
-            }
-
-            fn kill(self) -> Result<bstd::procs::Reaped<()>, RunError> {
-                Ok(bstd::procs::Reaped { exit: Exit::Signaled(9), left: () })
-            }
-
-            fn terminate(&mut self) -> Result<(), RunError> {
-                Ok(())
-            }
-        }
-
         let frame = bstd::mem::Frame::with_reserve(1 << 23, bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
@@ -852,14 +908,16 @@ mod tests {
 
         // Build >1 MiB of valid `Down::Declare` frames in `ahead` (exceeds even a 256 KiB buffer).
         let mut ahead = crate::run_parent::wire_out(alloc);
-        let mut pairs = AVec::with_capacity_in(64, alloc);
+        let mut pairs = with alloc = alloc { Scratch::with_capacity(64) };
         for batch in 0u32..500 {
             pairs.clear();
             for j in 0u32..64 {
                 let id = batch * 64 + j + 100;
                 let mut sym = [0u8; 32];
                 sym[..4].copy_from_slice(&id.to_le_bytes());
-                pairs.push(Declared { symbol: Symbol(sym), slot: Slot(id) });
+                with alloc = alloc {
+                    pairs.push(Declared { symbol: Symbol(sym), slot: Slot(id) });
+                }
             }
             Down::Declare { pairs: List::of(&pairs) }.encode(u64::from(batch) + 1, &mut ahead).expect("encode ahead");
         }
@@ -872,7 +930,8 @@ mod tests {
             peer: Some(peer_chan),
             clock,
             ahead_len: ahead.len(),
-            peer_got: AVec::with_capacity_in(ahead.len() + 1024, alloc),
+            alloc,
+            peer_got: with alloc = alloc { Scratch::with_capacity(ahead.len() + 1024) },
             done: false,
         };
         let mut signals = Scripted::new(&[]);
@@ -883,5 +942,44 @@ mod tests {
             .expect("large >1 MiB ahead across real channel must never deadlock");
         assert_eq!(ran, Ran { status: 0, served: 3, torn: None, terminated: false });
         assert_eq!(&child.peer_got[..ahead.len()], &ahead[..], "all >1 MiB of ahead arrived byte-for-byte");
+    }
+
+    /// Proves `ForegroundGuard::enter()` coexists cleanly with an already-installed
+    /// `CommandInterrupt` (never returning `SignalError::AlreadyHeld`): while the foreground
+    /// interactive child runs, `SIGINT` is forwarded/ignored by the parent and `SIGTERM` is taken
+    /// by `ParentSignals::take_terminate`; once dropped, `CommandInterrupt` resumes cancelling on
+    /// 1st `SIGINT`.
+    #[cfg(unix)]
+    #[test]
+    fn foreground_guard_coexists_with_command_interrupt_and_relays_sigterm() {
+        use blaze_sys::posix::signal as sig;
+        use bstd::procs::{By, CommandInterrupt, CommandInterruptOpts, ForegroundGuard};
+
+        // Ensure SIGINT and SIGTERM start as SIG_DFL (e.g. if an older test runner spawned us
+        // with SIG_IGN inherited across execve).
+        let _ = sig::reset_default(sig::SIGINT);
+        let _ = sig::reset_default(sig::SIGTERM);
+
+        let Ok(cmd) = CommandInterrupt::install_with(CommandInterruptOpts { tty_restore: Some(false) }) else {
+            panic!("install CommandInterrupt");
+        };
+        let token = cmd.token();
+        {
+            let Ok(mut fg) = ForegroundGuard::enter() else {
+                panic!("ForegroundGuard must coexist with CommandInterrupt");
+            };
+            let _ = sig::raise_signal(sig::SIGINT);
+            assert!(!token.is_cancelled(), "SIGINT while foreground child runs must not cancel parent");
+            assert!(!fg.take_terminate(Duration::ZERO));
+
+            let _ = sig::raise_signal(sig::SIGTERM);
+            assert!(fg.take_terminate(Duration::ZERO), "SIGTERM must be delivered to run_loop Relay");
+            assert!(!fg.take_terminate(Duration::ZERO), "SIGTERM taken once");
+        }
+        // Back in Command mode after ForegroundGuard drops: 1st SIGINT cancels immediately.
+        let _ = sig::raise_signal(sig::SIGINT);
+        assert!(token.is_cancelled());
+        assert_eq!(token.reason(), Some(By::Interrupt));
+        assert_eq!(token.exit_code(), Some(130));
     }
 }

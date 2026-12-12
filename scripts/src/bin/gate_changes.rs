@@ -76,6 +76,7 @@ const CODE: &[&str] = &[
     // The package of the repository's scripts (scripts/src/bin/<name>.rs), a workspace member;
     // their library is crates/blaze-script, under crates/ above.
     "scripts/",
+    "scripts-release/",
 ];
 /// What the warm tier (a push to main) reads besides: the std cases of the smoke corpus, run
 /// against the blaze that build built.

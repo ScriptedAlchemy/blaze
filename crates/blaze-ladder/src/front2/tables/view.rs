@@ -152,7 +152,7 @@ impl<'t, 'n> Tables<'t, 'n> {
 
     fn root(self, krate: usize) {
         if let Some(krate) = self.prefix(krate) {
-            self.cell(NameCell::Root { krate });
+            self.reads.root(krate);
         }
     }
 
@@ -521,7 +521,7 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
     }
 
     fn impls_read(self, read: TableRead) {
-        self.reads.read(read);
+        self.reads.read_once_hint(read);
     }
 
     fn asking(self, ask: Option<blaze_typeck::Asking>) {
@@ -583,7 +583,7 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         if let Some(def) = found.whole(written.segments.len()) {
             self.item(def.key);
             self.reads.read(TableRead::Text { key: def.key });
-            self.cell(NameCell::Root { krate: def.key.crate_prefix() });
+            self.reads.root(def.key.crate_prefix());
         }
         self.records.macro_at(module, written)
     }

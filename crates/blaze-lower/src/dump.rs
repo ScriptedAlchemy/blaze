@@ -6,7 +6,7 @@
 
 use core::fmt::{self, Write};
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
 use crate::columns::{View, head};
 use crate::form::*;
@@ -108,8 +108,12 @@ impl<'b> Printer<'_, 'b, '_> {
 
 /// Dumps the record `v` to `out`, using `alloc` for its work stack.
 pub fn dump(v: &View<'_>, alloc: Alloc<'_>, out: &mut dyn Write) -> fmt::Result {
+    with alloc = alloc { dump_in(v, out) }
+}
+
+fn dump_in(v: &View<'_>, out: &mut dyn Write) -> fmt::Result using alloc: Alloc<'_> {
     let mut p = Printer { v, out, space: false };
-    let mut work: AVec<'_, W> = Vec::new_in(alloc);
+    let mut work = LinearGuard::new(Vec::new(), move |v: Vec<W>| with alloc = alloc { v.free() });
     match v.head[head::MODE] {
         0 => signature(&mut p, &mut work)?,
         3 => match v.type_root() {
@@ -165,13 +169,17 @@ fn syntax_name(code: u16) -> parser::SyntaxKind {
 /// Dumps the type `t` of `v` to `out`, as [`dump`] prints it inside any record: the one
 /// printing a lone type's record and a signature's types share.
 pub fn dump_type(v: &View<'_>, t: TypeId, alloc: Alloc<'_>, out: &mut dyn Write) -> fmt::Result {
+    with alloc = alloc { dump_type_in(v, t, out) }
+}
+
+fn dump_type_in(v: &View<'_>, t: TypeId, out: &mut dyn Write) -> fmt::Result using alloc: Alloc<'_> {
     let mut p = Printer { v, out, space: false };
-    let mut work: AVec<'_, W> = Vec::new_in(alloc);
+    let mut work = LinearGuard::new(Vec::new(), move |v: Vec<W>| with alloc = alloc { v.free() });
     work.push(W::Ty(t));
     run(&mut p, &mut work)
 }
 
-fn signature(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result {
+fn signature(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>) -> fmt::Result using alloc: Alloc<'_> {
     let h = p.v.head;
     if p.v.cfg_out() {
         return p.atom("(cfg-out)");
@@ -227,13 +235,13 @@ fn signature(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result
     run(p, work)
 }
 
-fn push_ids(work: &mut AVec<'_, W>, ids: &[u32], make: fn(u32) -> W) {
+fn push_ids(work: &mut Vec<W>, ids: &[u32], make: fn(u32) -> W) using alloc: Alloc<'_> {
     for &id in ids.iter().rev() {
         work.push(make(id));
     }
 }
 
-fn run(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result {
+fn run(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>) -> fmt::Result using alloc: Alloc<'_> {
     while let Some(w) = work.pop() {
         match w {
             W::S(s) => p.atom(s)?,
@@ -316,7 +324,7 @@ fn run(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>) -> fmt::Result {
 }
 
 /// `(open children.. )`: pushes the close, then the children in reverse.
-fn node(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, head: &'static str, kids: &[W]) -> fmt::Result {
+fn node(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, head: &'static str, kids: &[W]) -> fmt::Result using alloc: Alloc<'_> {
     p.open(head)?;
     work.push(W::Close);
     for k in kids.iter().rev() {
@@ -325,7 +333,7 @@ fn node(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, head: &'static str,
     Ok(())
 }
 
-fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::Result {
+fn expr(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, e: ExprId) -> fmt::Result using alloc: Alloc<'_> {
     let x = match p.v.expr(e) {
         Ok(x) => x,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -385,6 +393,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
                 LoopSource::Loop => "loop",
                 LoopSource::While => "loop/while",
                 LoopSource::ForLoop => "loop/for",
+                LoopSource::ForIndices { .. } => "loop/for-indices",
             };
             p.open(head)?;
             p.atom_fmt(format_args!("e{}", e.0))?;
@@ -447,6 +456,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
             };
             node(p, work, head, &[W::Expr(operand)])
         }
+        Expr::OutRef { operand } => node(p, work, "ref-out", &[W::Expr(operand)]),
         Expr::Cast { operand, ty } => node(p, work, "cast", &[W::Expr(operand), W::Ty(ty)]),
         Expr::Tuple { elems } => node(p, work, "tuple", &[W::Exprs(elems)]),
         Expr::Array { elems } => node(p, work, "array", &[W::Exprs(elems)]),
@@ -462,6 +472,9 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
             StructBase::Defaults => node(p, work, "record", &[W::Rows(fields), W::S("..")]),
         },
         Expr::Index { base, index } => node(p, work, "index", &[W::Expr(base), W::Expr(index)]),
+        Expr::ReflectedField { base, field } => {
+            node(p, work, "reflected-field", &[W::Expr(base), W::Expr(field)])
+        }
         Expr::Closure { row } | Expr::FormatArgs { row } | Expr::MacroCall { row } => {
             work.push(W::Row(row));
             Ok(())
@@ -478,7 +491,7 @@ fn expr(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, e: ExprId) -> fmt::
     }
 }
 
-fn pat(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PatId) -> fmt::Result {
+fn pat(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, x: PatId) -> fmt::Result using alloc: Alloc<'_> {
     let q = match p.v.pat(x) {
         Ok(q) => q,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -551,7 +564,7 @@ fn pat(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PatId) -> fmt::Re
     }
 }
 
-fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Result {
+fn ty(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, t: TypeId) -> fmt::Result using alloc: Alloc<'_> {
     let x = match p.v.ty(t) {
         Ok(x) => x,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -561,8 +574,20 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
             work.push(W::Path(x));
             Ok(())
         }
-        TypeRef::Ref { mutbl, lifetime, inner } => {
+        TypeRef::Ref { mutbl, lifetime, inner, view } => {
             p.open(if mutbl == Mutbl::Mut { "&mut" } else { "&" })?;
+            work.push(W::Close);
+            if let Some(vr) = view {
+                work.push(W::Row(vr));
+            }
+            work.push(W::Ty(inner));
+            if let Some(l) = lifetime {
+                work.push(W::Name(l));
+            }
+            Ok(())
+        }
+        TypeRef::OutRef { lifetime, inner } => {
+            p.open("&out")?;
             work.push(W::Close);
             work.push(W::Ty(inner));
             if let Some(l) = lifetime {
@@ -579,8 +604,11 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
             Err(b) => node(p, work, "array", &[W::Ty(elem), W::Bad(b)]),
         },
         TypeRef::Slice(inner) => node(p, work, "slice", &[W::Ty(inner)]),
-        TypeRef::FnPtr { params, ret, unsafety, variadic, .. } => {
+        TypeRef::FnPtr { params, ret, unsafety, variadic, pure, effects, .. } => {
             p.open("fn")?;
+            if pure {
+                p.atom("pure")?;
+            }
             if unsafety {
                 p.atom("unsafe")?;
             }
@@ -588,6 +616,9 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
                 p.atom("...")?;
             }
             work.push(W::Close);
+            if let Some(eff) = effects {
+                work.push(W::Row(eff));
+            }
             if let Some(r) = ret {
                 work.push(W::Close);
                 work.push(W::Ty(r));
@@ -613,11 +644,13 @@ fn ty(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, t: TypeId) -> fmt::Re
         },
         TypeRef::Record(fields) => node(p, work, "record_type", &[W::Rows(fields)]),
         TypeRef::Union(members) => node(p, work, "union_type", &[W::Types(members)]),
+        TypeRef::InRegion { ty, region } => node(p, work, "in_region", &[W::Ty(ty), W::Name(region)]),
+        TypeRef::Refined { base, pred } => node(p, work, "refined", &[W::Ty(base), W::Row(pred)]),
         TypeRef::Error => p.atom("(error)"),
     }
 }
 
-fn path(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PathIdx) -> fmt::Result {
+fn path(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, x: PathIdx) -> fmt::Result using alloc: Alloc<'_> {
     let path = match p.v.path(x) {
         Ok(path) => path,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -634,7 +667,7 @@ fn path(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, x: PathIdx) -> fmt:
     Ok(())
 }
 
-fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::Result {
+fn row(p: &mut Printer<'_, '_, '_>, work: &mut Vec<W>, r: RowIdx) -> fmt::Result using alloc: Alloc<'_> {
     let n = match p.v.row(r) {
         Ok(n) => n,
         Err(b) => return p.atom_fmt(format_args!("<bad {} {}>", b.column, b.tag)),
@@ -700,10 +733,16 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
                     SelfKind::Ref(Mutbl::Mut) => p.atom("&mut-self")?,
                     SelfKind::Typed => p.atom("self:")?,
                 }
+                if x.flags.is_comptime() {
+                    p.atom("comptime")?;
+                }
                 if x.variadic {
                     p.atom("...")?;
                 }
                 work.push(W::Close);
+                if let Some(vr) = x.view {
+                    work.push(W::Row(vr));
+                }
                 if let Some(t) = x.ty {
                     work.push(W::Ty(t));
                 }
@@ -864,7 +903,7 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
         },
         ROW_GENERIC_PARAM => match GenericParam::decode(n) {
             Ok(GenericParam::Lifetime { name, bounds }) => node(p, work, "lifetime", &[W::Name(name), W::Rows(bounds)]),
-            Ok(GenericParam::Type { name, bounds, default }) => match default {
+            Ok(GenericParam::Type { name, bounds, default, .. }) => match default {
                 Some(d) => node(p, work, "type", &[W::Name(name), W::Rows(bounds), W::S("="), W::Ty(d)]),
                 None => node(p, work, "type", &[W::Name(name), W::Rows(bounds)]),
             },
@@ -953,6 +992,75 @@ fn row(p: &mut Printer<'_, '_, '_>, work: &mut AVec<'_, W>, r: RowIdx) -> fmt::R
                 work.push(W::Name(v.name));
                 Ok(())
             }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_VIEW => match ViewClause::decode(n) {
+            Ok(v) => {
+                p.open(if v.exclude { "view .." } else { "view" })?;
+                work.push(W::Close);
+                work.push(W::Rows(v.fields));
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_VIEW_FIELD => match ViewField::decode(n) {
+            Ok(vf) => match vf.kind {
+                ViewFieldKind::Default => {
+                    work.push(W::Name(vf.name));
+                    Ok(())
+                }
+                ViewFieldKind::Mut => node(p, work, "mut", &[W::Name(vf.name)]),
+                ViewFieldKind::Exclude => node(p, work, "-", &[W::Name(vf.name)]),
+            },
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_EFFECT_ROW => match EffectRowRef::decode(n) {
+            Ok(er) => {
+                p.open(if er.is_var { "effects!" } else { "effects" })?;
+                work.push(W::Close);
+                work.push(W::Rows(er.entries));
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_EFFECT_ENTRY => match EffectEntry::decode(n) {
+            Ok(ee) => match ee.kind {
+                EffectEntryKind::Concrete => {
+                    work.push(W::Name(ee.name));
+                    Ok(())
+                }
+                EffectEntryKind::RowVar => node(p, work, "..", &[W::Name(ee.name)]),
+            },
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_REFINEMENT_PRED => match p.v.refinement_pred(r) {
+            Ok(rp) => node(p, work, "where", &[W::Src(rp.pred)]),
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_MACHINE_ITEM => match MachineItem::decode(n) {
+            Ok(mi) => {
+                p.open("machine")?;
+                work.push(W::Close);
+                work.push(W::Rows(mi.states));
+                if let Some(name) = mi.name {
+                    work.push(W::Name(name));
+                }
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_MACHINE_STATE => match MachineState::decode(n) {
+            Ok(ms) => {
+                p.open(if ms.is_terminal { "state-terminal" } else { "state" })?;
+                work.push(W::Close);
+                work.push(W::Rows(ms.transitions));
+                work.push(W::Name(ms.name));
+                Ok(())
+            }
+            Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
+        },
+        ROW_MACHINE_TRANSITION => match MachineTransition::decode(n) {
+            Ok(mt) => node(p, work, "on", &[W::Name(mt.event), W::S("=>"), W::Name(mt.target)]),
             Err(b) => p.atom_fmt(format_args!("<bad {}>", b.column)),
         },
         tag => p.atom_fmt(format_args!("<row tag {tag}>")),

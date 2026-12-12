@@ -2,13 +2,12 @@
 //! uses, so that rules added at the same time by different people touch different files.
 //!
 //! A module rule is one [`Module`] value: its [`Rule`] and [`Template`] (each one line in
-//! lib.rs's enums), its names, version, the test code it skips, its kinds of finding with their
-//! messages, and `check`, a function of one unit's [`View`] (the tokens of the one lex, the
-//! unit's [`Scope`]) that reports through a [`Sink`]. [`MODULES`] lists them; everything else
+//! lib.rs's enums), its names, version, the test code it skips, and its kinds of finding with
+//! their messages. [`MODULES`] lists them; everything else
 //! (`Rule::ALL`, `Rule::name`, `Rule::lint`, `Rule::version`, `Rule::exempt`,
 //! `Template::rule`, `Template::kind`, the message, the test filter, the cost count) reads the
-//! row. A module rule runs after the walk and the other post-passes of [`crate::engine`], over
-//! the same tokens: it adds a scan of a unit's tokens when it runs and nothing when it does not.
+//! row. The engine dispatches token events to the rule during its walk. Rules read the unit's
+//! [`View`] and report through a [`Sink`].
 //!
 //! # Adding one (the whole registration)
 //!
@@ -26,18 +25,55 @@
 //! `RootMarks::inherited` drops it, while the root's lint levels reach every file), carried in
 //! [`Scope::marks`] and so in every unit's key.
 
-use crate::engine::{Cand, K, Plan, Tok};
-use crate::{Arg, Rule, Scope, Span, Template, TestBits};
+use blaze_own::{Alloc, cap::Vec};
 
+use crate::engine::{Cand, K, Plan, Tok};
+use crate::sequences::{SAW_DIGEST, SAW_DURATION, SAW_QUERY, W_ENUM, W_FN, W_MATCH, W_STRUCT};
+use crate::{Arg, Rule, RuleSet, Scope, Span, Template, TestBits};
+
+pub(crate) mod alloc_in_loop;
+pub(crate) mod aos_hot_traversal;
+pub(crate) mod assert_instead_of_refinement;
+pub(crate) mod branch_divergent_inner_loop;
 pub(crate) mod capability_shadowed;
+pub(crate) mod clone_in_loop;
+pub(crate) mod collect_then_iter;
+pub(crate) mod compile_in_loop;
 pub(crate) mod core_assert_eq;
 pub(crate) mod discarded_error;
+pub(crate) mod dyn_dispatch_in_hot_loop;
+pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
+pub(crate) mod func_scan;
 pub(crate) mod host_target_fact;
+pub(crate) mod impure_combinator_capture;
+pub(crate) mod indexed_slice_loop;
+pub(crate) mod manual_any_all_find;
+pub(crate) mod manual_cap_threading;
+pub(crate) mod manual_fold_reduce;
+pub(crate) mod manual_map_filter_push;
+pub(crate) mod manual_option_result_combinator;
+pub(crate) mod manual_state_machine;
+pub(crate) mod manual_wire_codec;
+pub(crate) mod no_expect_many_args;
+pub(crate) mod non_linear_transfer;
+pub(crate) mod parallel_buckets;
+pub(crate) mod parallel_maps;
 pub(crate) mod path_by_spelling;
+pub(crate) mod pointer_chasing_collection;
+pub(crate) mod prefer_bstd_battery;
+pub(crate) mod prefer_expect_over_allow;
 pub(crate) mod query_option;
 pub(crate) mod raw_key_bytes;
+pub(crate) mod raw_thread_math;
+pub(crate) mod scope_track;
+pub(crate) mod sequential_float_accum;
+pub(crate) mod shared_lock;
+pub(crate) mod string_dispatch;
+pub(crate) mod temp_vec_between_loops;
 pub(crate) mod thread_bound_cache;
+pub(crate) mod verified_by_construction;
+pub(crate) mod zip_truncating;
 
 /// A module rule's template is its rule's id plus this: one template a module rule, its kinds
 /// told apart by the finding's first argument ([`Sink::report`]).
@@ -54,7 +90,50 @@ pub(crate) const MODULES: &[&Module] = &[
     &thread_bound_cache::RULE,
     &freestanding_bound::RULE,
     &raw_key_bytes::RULE,
+    &fmt_idiom::RULE,
+    &string_dispatch::RULE,
+    &parallel_maps::RULE,
+    &parallel_buckets::RULE,
+    &no_expect_many_args::RULE,
+    &shared_lock::RULE,
+    &alloc_in_loop::RULE,
+    &pointer_chasing_collection::RULE,
+    &clone_in_loop::RULE,
+    &indexed_slice_loop::RULE,
+    &zip_truncating::RULE,
+    &compile_in_loop::RULE,
+    &collect_then_iter::RULE,
+    &prefer_bstd_battery::RULE,
+    &sequential_float_accum::RULE,
+    &assert_instead_of_refinement::RULE,
+    &raw_thread_math::RULE,
+    &branch_divergent_inner_loop::RULE,
+    &dyn_dispatch_in_hot_loop::RULE,
+    &aos_hot_traversal::RULE,
+    &verified_by_construction::RULE,
+    &manual_wire_codec::RULE,
+    &manual_state_machine::RULE,
+    &manual_cap_threading::RULE,
+    &non_linear_transfer::RULE,
+    &manual_any_all_find::RULE,
+    &manual_map_filter_push::RULE,
+    &manual_fold_reduce::RULE,
+    &temp_vec_between_loops::RULE,
+    &impure_combinator_capture::RULE,
+    &manual_option_result_combinator::RULE,
+    &prefer_expect_over_allow::RULE,
 ];
+
+/// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
+const MODULE_RULES_MASK: u128 = {
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < MODULES.len() {
+        mask |= 1u128 << (MODULES[i].rule as u16);
+        i += 1;
+    }
+    mask
+};
 
 /// One kind of finding of a module rule: its name (what `blaze-findings/1` and the tests call
 /// it) and the words of its message, printed after the finding's text.
@@ -79,8 +158,6 @@ pub(crate) struct Module {
     pub(crate) exempt: TestBits,
     /// Its kinds, by the index [`Sink::report`] is given.
     pub(crate) kinds: &'static [Kind],
-    /// One unit's findings.
-    pub(crate) check: fn(&View<'_>, &mut Sink<'_, '_>),
 }
 
 /// The module rule of `rule`, if it is one.
@@ -130,7 +207,7 @@ pub(crate) struct FileMark {
 }
 
 /// The file marks, a bit each in [`FileMarks`] by index.
-pub(crate) const FILE_MARKS: [FileMark; 3] = [
+pub(crate) const FILE_MARKS: [FileMark; 4] = [
     // A file whose string tables are spellings the language itself defines (keywords, the
     // built-in attributes' names, `cfg` keys): `path-by-spelling` does not report in it.
     FileMark { name: "spelling_table", reason: true },
@@ -140,6 +217,9 @@ pub(crate) const FILE_MARKS: [FileMark; 3] = [
     // A file that makes root allocators by design (the scheduler's task frames):
     // `freestanding-bound` does not report its root constructors.
     FileMark { name: "bound_root", reason: true },
+    // A canonical wire-codec implementation file (`blaze-format-core`): `manual-wire-codec` does
+    // not report its primitive endianness decoders.
+    FileMark { name: "wire_codec_impl", reason: false },
 ];
 
 /// The bit of `#![blaze::spelling_table = ".."]`.
@@ -148,6 +228,8 @@ pub(crate) const SPELLING_TABLE: FileMarks = FileMarks(1 << 0);
 pub(crate) const HOST_GLUE: FileMarks = FileMarks(1 << 1);
 /// The bit of `#![blaze::bound_root = ".."]`.
 pub(crate) const BOUND_ROOT: FileMarks = FileMarks(1 << 2);
+/// The bit of `#![blaze::wire_codec_impl]`.
+pub(crate) const WIRE_CODEC_IMPL: FileMarks = FileMarks(1 << 3);
 
 const _: () = assert!(FILE_MARKS.len() <= 16, "the file marks fit FileMarks");
 
@@ -176,14 +258,18 @@ impl FileMarks {
 }
 
 /// What a module rule reads of one unit: the tokens of the one lex (whitespace and comments
-/// left out; a child item is one [`K::Hole`] token) and the unit's scope.
-pub(crate) struct View<'u> {
+/// left out; a child item is one [`K::Hole`] token), the precomputed O(1) delimiter match table,
+/// whether any `allow`/`expect` attribute occurred in the unit, and the unit's scope.
+/// Rules can retain names from the source without retaining a borrow of the token buffers.
+pub(crate) struct View<'u, 't> {
     pub(crate) text: &'u str,
-    pub(crate) toks: &'u [Tok],
+    pub(crate) toks: &'t [Tok],
+    pub(crate) match_pos: &'t [u32],
+    pub(crate) saw_allow_attr: bool,
     pub(crate) scope: Scope,
 }
 
-impl<'u> View<'u> {
+impl<'u, 't> View<'u, 't> {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.toks.len()
@@ -249,45 +335,27 @@ impl<'u> View<'u> {
         self.pair(i, b':', b':')
     }
 
-    /// The bracket that closes the one at `open` (`(`, `[`, `{`), holes passed over.
+    /// The bracket that closes the one at `open` (`(`, `[`, `{`), resolved in O(1) from
+    /// `match_pos` built during the single lex pass.
+    #[inline]
     pub(crate) fn closing(&self, open: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut j = open;
-        // Bounded: each turn moves `j` forward, to the last token at most.
-        while let Some(t) = self.toks.get(j) {
-            match t.k {
-                K::P(b'(' | b'[' | b'{') => depth += 1,
-                K::P(b')' | b']' | b'}') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
+        let tok = self.toks.get(open)?;
+        if !matches!(tok.k, K::P(b'(' | b'[' | b'{')) {
+            return None;
         }
-        None
+        let m = *self.match_pos.get(open)?;
+        if m != crate::engine::NO_MATCH_POS { Some(m as usize) } else { None }
     }
 
-    /// The bracket that opens the one that closes at `close`.
+    /// The bracket that opens the one that closes at `close`, resolved in O(1) from `match_pos`.
+    #[inline]
     pub(crate) fn opening(&self, close: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut j = close;
-        // Bounded: each turn moves `j` back, to the first token at most.
-        loop {
-            match self.toks.get(j)?.k {
-                K::P(b')' | b']' | b'}') => depth += 1,
-                K::P(b'(' | b'[' | b'{') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
-                _ => {}
-            }
-            j = j.checked_sub(1)?;
+        let tok = self.toks.get(close)?;
+        if !matches!(tok.k, K::P(b')' | b']' | b'}')) {
+            return None;
         }
+        let m = *self.match_pos.get(close)?;
+        if m != crate::engine::NO_MATCH_POS { Some(m as usize) } else { None }
     }
 
     /// The contents of the plain string literal at `i` (`"text"`), when it holds no escape;
@@ -323,32 +391,394 @@ impl<'u> View<'u> {
 /// Where a module rule's findings go: candidates of its one template, filtered by test code
 /// with the rest at the pass's end.
 pub(crate) struct Sink<'s, 'a> {
-    pub(crate) cands: &'s mut blaze_own::AVec<'a, Cand>,
+    pub(crate) cands: &'s mut Vec<Cand>,
+    pub(crate) alloc: Alloc<'a>,
     pub(crate) template: Template,
 }
 
 impl Sink<'_, '_> {
     /// A finding of kind `kind` (an index of the rule's [`Module::kinds`]) at `range`.
     pub(crate) fn report(&mut self, range: Span, kind: u8) {
-        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::None });
+        self.report_arg(range, u32::from(kind));
+    }
+
+    /// A finding carrying a typed `u32` payload (e.g. a registry row index) at `range`.
+    pub(crate) fn report_arg(&mut self, range: Span, arg: u32) {
+        with alloc = self.alloc {
+            self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(arg)), plan: Plan::None });
+        }
     }
 
     /// The same, with one mechanical fix: `edit` replaced by `text`.
     pub(crate) fn report_fixed(&mut self, range: Span, kind: u8, edit: Span, text: &'static str) {
-        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
+        with alloc = self.alloc {
+            self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
+        }
     }
 }
 
-/// Runs every module rule of `rules` over one unit's tokens, counting one site for each.
-pub(crate) fn run(rules: &crate::RuleSet, view: &View<'_>, cands: &mut blaze_own::AVec<'_, Cand>, cost: &mut crate::Cost) {
-    for module in MODULES {
-        if !rules.runs(module.rule) {
+/// Charge each enabled module rule once per unit, independently of token events.
+pub(crate) fn record_cost(rules: &RuleSet, cost: &mut crate::Cost) {
+    let mut enabled = rules.enabled_bits() & MODULE_RULES_MASK;
+    while enabled != 0 {
+        let bit = enabled.trailing_zeros() as usize;
+        cost.0[bit - 1] = cost.0[bit - 1].saturating_add(1);
+        enabled &= enabled - 1;
+    }
+}
+
+const STREAM_TEMPLATES: [Template; 21] = [
+    Template::QueryOption,
+    Template::RawKeyBytes,
+    Template::FreestandingBound,
+    Template::SequentialFloatAccum,
+    Template::AssertInsteadOfRefinement,
+    Template::RawThreadMath,
+    Template::BranchDivergentInnerLoop,
+    Template::DynDispatchInHotLoop,
+    Template::AosHotTraversal,
+    Template::VerifiedByConstruction,
+    Template::ManualWireCodec,
+    Template::ManualStateMachine,
+    Template::ManualCapThreading,
+    Template::NonLinearTransfer,
+    Template::ManualAnyAllFind,
+    Template::ManualMapFilterPush,
+    Template::ManualFoldReduce,
+    Template::TempVecBetweenLoops,
+    Template::ImpureCombinatorCapture,
+    Template::ManualOptionResultCombinator,
+    Template::PreferExpectOverAllow,
+];
+
+const STREAM_MASK: u128 = {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < STREAM_TEMPLATES.len() {
+        mask |= STREAM_TEMPLATES[i].rule().bit();
+        i += 1;
+    }
+    mask
+};
+
+/// Retains the rules' emission order while their token events interleave.
+pub(crate) struct StreamFindings {
+    by_rule: Vec<Vec<Cand>>,
+}
+
+impl StreamFindings {
+    fn new(enabled: bool) -> Self using alloc: Alloc<'_> {
+        let count = if enabled { STREAM_TEMPLATES.len() } else { 0 };
+        let mut by_rule = Vec::with_capacity(count);
+        for _ in 0..count {
+            by_rule.push(Vec::new());
+        }
+        Self { by_rule }
+    }
+
+    #[inline]
+    pub(crate) fn sink<'a>(&mut self, template: Template, alloc: Alloc<'a>) -> Sink<'_, 'a> {
+        let index = STREAM_TEMPLATES.iter().position(|&ty| ty == template).expect("streaming rule template");
+        // Store buckets in reverse order so finishing can pop each owned buffer.
+        Sink { cands: &mut self.by_rule[STREAM_TEMPLATES.len() - 1 - index], alloc, template }
+    }
+
+    fn finish(mut self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
+        while let Some(findings) = self.by_rule.pop() {
+            cands.extend_from_slice(&findings);
+            findings.free();
+        }
+        self.by_rule.free();
+    }
+}
+
+pub(crate) struct Stream<'u> {
+    saw: u64,
+    findings: StreamFindings,
+    query: query_option::Stream,
+    keys: raw_key_bytes::Stream,
+    waits: freestanding_bound::Stream,
+    float_accum: sequential_float_accum::Stream<'u>,
+    thread_math: raw_thread_math::Stream,
+    branches: branch_divergent_inner_loop::Stream,
+    dynamic: dyn_dispatch_in_hot_loop::Stream<'u>,
+    aos: aos_hot_traversal::Stream<'u>,
+    verification: verified_by_construction::Stream,
+    capabilities: manual_cap_threading::Stream,
+    functional: func_scan::Stream<'u>,
+    state_skip_until: usize,
+    attr_skip_until: usize,
+}
+
+impl<'u> Stream<'u> {
+    pub(crate) const fn enabled(rules: &RuleSet) -> bool {
+        rules.runs_any(STREAM_MASK)
+    }
+
+    pub(crate) fn new(saw: u64, enabled: bool) -> Self using alloc: Alloc<'_> {
+        Self {
+            saw,
+            findings: StreamFindings::new(enabled),
+            query: query_option::Stream::new(),
+            keys: raw_key_bytes::Stream::new(),
+            waits: freestanding_bound::Stream::new(),
+            float_accum: sequential_float_accum::Stream::new(),
+            thread_math: raw_thread_math::Stream::new(),
+            branches: branch_divergent_inner_loop::Stream::new(),
+            dynamic: dyn_dispatch_in_hot_loop::Stream::new(),
+            aos: aos_hot_traversal::Stream::new(),
+            verification: verified_by_construction::Stream::new(),
+            capabilities: manual_cap_threading::Stream::new(),
+            functional: func_scan::Stream::new(),
+            state_skip_until: 0,
+            attr_skip_until: 0,
+        }
+    }
+
+    pub(crate) fn token(&mut self, rules: &RuleSet, view: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize)
+    using alloc: Alloc<'_> {
+        let Some(tok) = view.tok(i) else { return };
+        let word = tok.word();
+        if (view.scope.query || self.saw & SAW_QUERY != 0) && rules.runs(Rule::QueryOption) {
+            self.query.token(view, &mut self.findings.sink(Template::QueryOption, alloc), cands, i);
+        }
+        if self.saw & SAW_DIGEST != 0 && rules.runs(Rule::RawKeyBytes) {
+            self.keys.token(view, &mut self.findings.sink(Template::RawKeyBytes, alloc), i);
+        }
+        if self.saw & SAW_DURATION != 0 && rules.runs(Rule::FreestandingBound) {
+            self.waits.token(view, &mut self.findings.sink(Template::FreestandingBound, alloc), i);
+        }
+        if rules.runs(Rule::SequentialFloatAccum) {
+            self.float_accum.token(view, &mut self.findings.sink(Template::SequentialFloatAccum, alloc), i);
+        }
+        if tok.k == K::Ident && word == W_FN && rules.runs(Rule::AssertInsteadOfRefinement) {
+            assert_instead_of_refinement::check_at(view, &mut self.findings.sink(Template::AssertInsteadOfRefinement, alloc), i);
+        }
+        if rules.runs(Rule::RawThreadMath) {
+            self.thread_math.token(view, &mut self.findings.sink(Template::RawThreadMath, alloc), i);
+        }
+        if rules.runs(Rule::BranchDivergentInnerLoop) {
+            self.branches.token(view, &mut self.findings.sink(Template::BranchDivergentInnerLoop, alloc), i);
+        }
+        if rules.runs(Rule::DynDispatchInHotLoop) {
+            self.dynamic.token(view, &mut self.findings.sink(Template::DynDispatchInHotLoop, alloc), i);
+        }
+        if rules.runs(Rule::AosHotTraversal) {
+            self.aos.token(view, &mut self.findings.sink(Template::AosHotTraversal, alloc), i);
+        }
+        if rules.runs(Rule::VerifiedByConstruction) {
+            self.verification.token(view, &mut self.findings.sink(Template::VerifiedByConstruction, alloc), i);
+        }
+        if tok.k == K::Ident {
+            if rules.runs(Rule::ManualWireCodec) && view.colons(i + 1) {
+                manual_wire_codec::check_at(view, &mut self.findings.sink(Template::ManualWireCodec, alloc), i);
+            }
+            if matches!(word, W_ENUM | W_MATCH) && rules.runs(Rule::ManualStateMachine) {
+                manual_state_machine::check_at(view, &mut self.findings.sink(Template::ManualStateMachine, alloc), i, &mut self.state_skip_until);
+            }
+            if word == W_STRUCT && rules.runs(Rule::NonLinearTransfer) {
+                non_linear_transfer::check_at(view, &mut self.findings.sink(Template::NonLinearTransfer, alloc), i);
+            }
+        }
+        if view.scope.sans_io && rules.runs(Rule::ManualCapThreading) {
+            self.capabilities.token(view, &mut self.findings.sink(Template::ManualCapThreading, alloc), i);
+        }
+        self.functional.token(view, i, rules, &mut self.findings, alloc);
+        if tok.k == K::P(b'#') && view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow) {
+            prefer_expect_over_allow::check_at(view, &mut self.findings.sink(Template::PreferExpectOverAllow, alloc), i, &mut self.attr_skip_until);
+        }
+    }
+
+    pub(crate) fn finish(self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
+        self.float_accum.finish(alloc);
+        self.thread_math.finish(alloc);
+        self.branches.finish(alloc);
+        self.dynamic.finish(alloc);
+        self.aos.finish(alloc);
+        self.verification.finish(alloc);
+        self.capabilities.finish(alloc);
+        self.findings.finish(cands);
+    }
+}
+
+/// True when the `fn` at `fn_idx` carries an outer attribute matching `#[gpu::<name>]`
+/// (or `#[blaze::gpu::<name>]`, with optional `(...)` arguments) for any `name` in `attr_names`.
+pub(crate) fn fn_has_gpu_attr(view: &View<'_, '_>, fn_idx: usize, attr_names: &[&str]) -> bool {
+    let mut p = fn_idx;
+    // 1. Walk backward past function qualifiers (`pub`, `pub(...)`, `const`, `async`, `unsafe`,
+    //    `default`, `extern`, `extern "ABI"`).
+    // Bounded: `p` strictly decreases each turn down to 0.
+    while p > 0 {
+        let prev = p - 1;
+        if let Some(word) = view.ident(prev) {
+            if matches!(word, "pub" | "default" | "const" | "async" | "unsafe" | "extern") {
+                p = prev;
+                continue;
+            }
+            break;
+        }
+        if view.kind(prev) == Some(K::Lit) && prev > 0 && view.is_ident(prev - 1, "extern") {
+            p = prev - 1;
             continue;
         }
-        cost.add(module.rule);
-        let mut sink = Sink { cands, template: module.template };
-        (module.check)(view, &mut sink);
+        if view.punct(prev, b')')
+            && let Some(open) = view.opening(prev)
+            && open > 0
+            && view.is_ident(open - 1, "pub")
+        {
+            p = open - 1;
+            continue;
+        }
+        break;
     }
+
+    // 2. Walk backward across contiguous outer attributes `#[...]` (`open - 1 == '#'` excludes `#![...]`).
+    // Bounded: `p` strictly decreases past each attribute down to 0.
+    while p > 0 {
+        let close = p - 1;
+        if !view.punct(close, b']') {
+            break;
+        }
+        let Some(open) = view.opening(close) else { break };
+        if open == 0 || !view.punct(open - 1, b'#') {
+            break;
+        }
+        if attr_is_gpu(view, open, close, attr_names) {
+            return true;
+        }
+        p = open - 1;
+    }
+    false
+}
+
+fn attr_is_gpu(view: &View<'_, '_>, open: usize, close: usize, attr_names: &[&str]) -> bool {
+    let mut k = open + 1;
+    if k + 2 < close && view.is_ident(k, "blaze") && view.colons(k + 1) {
+        k += 3;
+    }
+    if k + 3 < close
+        && view.is_ident(k, "gpu")
+        && view.colons(k + 1)
+        && let Some(name) = view.ident(k + 3)
+        && attr_names.contains(&name)
+    {
+        let after = k + 4;
+        return after == close || view.punct(after, b'(');
+    }
+    false
+}
+
+/// For a `fn <name>` declaration at `fn_idx` with a body, returns
+/// `(params_open, params_close, body_open, body_close)`. Returns `None` for function pointer types
+/// (`fn(u32)`), trait/extern declarations ending in `;`, or malformed tokens.
+pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize, usize, usize, usize)> {
+    if view.ident(fn_idx + 1).is_none() {
+        return None;
+    }
+    let mut cur = fn_idx + 2;
+    if view.punct(cur, b'<') {
+        cur = scope_track::matching_angle_close(view, cur)? + 1;
+    }
+    if !view.punct(cur, b'(') {
+        return None;
+    }
+    let params_open = cur;
+    let params_close = view.closing(params_open)?;
+
+    let len = view.len();
+    let mut j = params_close + 1;
+    let mut group = 0u32;
+    // Bounded: advances `j` strictly forward up to `len`.
+    while j < len {
+        if view.punct(j, b'(') || view.punct(j, b'[') {
+            group = group.saturating_add(1);
+        } else if view.punct(j, b')') || view.punct(j, b']') {
+            group = group.checked_sub(1)?;
+        } else if group == 0 {
+            if view.punct(j, b';') || view.punct(j, b'}') {
+                return None;
+            }
+            if view.punct(j, b'{') {
+                // Skip `const { ... }` inside a `where const { ... }` clause.
+                if j > 0 && view.is_ident(j - 1, "const") {
+                    j = view.closing(j)? + 1;
+                    continue;
+                }
+                let body_close = view.closing(j)?;
+                return Some((params_open, params_close, j, body_close));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Scans forward from `start` to the `{` opening a `for`/`while` loop body, respecting nested
+/// `()` and `[]` groups.
+pub(crate) fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
+    let len = view.len();
+    let mut j = start;
+    let mut group = 0u32;
+    // Bounded: advances `j` strictly forward up to `len`.
+    while j < len {
+        if view.punct(j, b'(') || view.punct(j, b'[') {
+            group = group.saturating_add(1);
+        } else if view.punct(j, b')') || view.punct(j, b']') {
+            group = group.checked_sub(1)?;
+        } else if group == 0 {
+            if view.punct(j, b'{') {
+                return Some(j);
+            }
+            if view.punct(j, b';') || view.punct(j, b'}') {
+                return None;
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// If token `i` starts a nested item (`fn <name>`, `impl`, `trait`, `mod`), returns the closing
+/// token index (`}` or `;`) of that item so callers scanning an enclosing body skip over it
+/// (`whole == split` parity).
+pub(crate) fn nested_item_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
+    let tok = view.tok(i)?;
+    if tok.in_attr() || tok.after_dot() || tok.after_colons() {
+        return None;
+    }
+    match view.ident(i)? {
+        "fn" => {
+            if view.ident(i + 1).is_none() {
+                return None;
+            }
+        }
+        "impl" | "trait" | "mod" => {}
+        _ => return None,
+    }
+    let len = view.len();
+    let mut j = i + 1;
+    let mut group = 0u32;
+    // Bounded: advances `j` strictly forward up to `len`.
+    while j < len {
+        if view.punct(j, b'(') || view.punct(j, b'[') {
+            group = group.saturating_add(1);
+        } else if view.punct(j, b')') || view.punct(j, b']') {
+            group = group.saturating_sub(1);
+        } else if group == 0 {
+            if view.punct(j, b';') {
+                return Some(j);
+            }
+            if view.punct(j, b'{') {
+                if j > 0 && view.is_ident(j - 1, "const") {
+                    j = view.closing(j)? + 1;
+                    continue;
+                }
+                return view.closing(j);
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 /// The message of a module rule's finding: its text, then its kind's words.
@@ -363,6 +793,9 @@ pub(crate) fn show<P: blaze_text::Put + ?Sized>(module: &Module, range: &str, ar
 
 /// The kind name of a module rule's finding, from its first argument.
 pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
+    if template == Template::PreferBstdBattery {
+        return Some("prefer-bstd-battery");
+    }
     let module = by_template(template)?;
     match args.first() {
         Some(Arg::Int(at)) => module.kinds.get(*at as usize).map(|kind| kind.name),
@@ -373,38 +806,86 @@ pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
 /// Helpers for a module rule's tests.
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloc::vec::Vec as StdVec;
+    use core::ops::{Deref, DerefMut};
 
-    use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
+    use blaze_own::{FixedString, FixedVec};
+
+    use crate::{Finding, Findings, Rule, RuleSet, Scope, TestBits, Unit, lint, show_message};
 
     /// A file's root scope, not test code.
     pub(crate) const FILE: Scope = Scope::file(TestBits::NONE, false, false);
 
+    /// Ordered findings from a small rule fixture. Overflow fails the test.
+    #[derive(Debug)]
+    pub(crate) struct Rows<T>(FixedVec<T, 64>);
+
+    impl<T> Rows<T> {
+        pub(crate) fn new() -> Self {
+            Self(FixedVec::new())
+        }
+
+        pub(crate) fn from_iter(rows: impl IntoIterator<Item = T>) -> Self {
+            let mut fixed = FixedVec::new();
+            assert!(fixed.try_extend(rows).is_ok(), "too many findings for a rule fixture");
+            Self(fixed)
+        }
+
+        pub(crate) fn push(&mut self, row: T) {
+            assert!(self.0.push(row).is_ok(), "too many findings for a rule fixture");
+        }
+    }
+
+    impl<T> Deref for Rows<T> {
+        type Target = [T];
+
+        fn deref(&self) -> &[T] {
+            self.0.as_slice()
+        }
+    }
+
+    impl<T> DerefMut for Rows<T> {
+        fn deref_mut(&mut self) -> &mut [T] {
+            self.0.as_mut_slice()
+        }
+    }
+
+    impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for Rows<T> {
+        fn eq(&self, expected: &[T; N]) -> bool {
+            self.0.as_slice() == expected
+        }
+    }
+
+    pub(crate) fn message(rules: &RuleSet, text: &str, out: &Findings<'_>, finding: &Finding) -> FixedString<1024> {
+        let mut message = FixedString::new();
+        show_message(rules, text, out, finding, &mut message);
+        assert!(!message.is_refused(), "diagnostic needs {} bytes", message.needed());
+        message
+    }
+
     /// What `rule` alone finds in `text` linted as one unit in `scope`: each finding's kind
     /// name and the text of its range.
-    pub(crate) fn found<'t>(rule: Rule, text: &'t str, scope: Scope) -> StdVec<(&'static str, &'t str)> {
+    pub(crate) fn found<'t>(rule: Rule, text: &'t str, scope: Scope) -> Rows<(&'static str, &'t str)> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope };
         match lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out) {
-            Ok(_) => out
-                .list
-                .iter()
-                .map(|f| (super::kind_of(f.template, out.args_of(f)).unwrap_or("?"), f.range.of(text)))
-                .collect(),
+            Ok(_) => Rows::from_iter(out.list.iter().map(|finding| {
+                (super::kind_of(finding.template, out.args_of(finding)).unwrap_or("?"), finding.range.of(text))
+            })),
             Err(error) => panic!("lint refused {text:?}: {error:?}"),
         }
     }
 
     /// The kind names `rule` finds in `text` (a file's root scope).
-    pub(crate) fn kinds(rule: Rule, text: &str) -> StdVec<&'static str> {
-        found(rule, text, FILE).into_iter().map(|(kind, _)| kind).collect()
+    pub(crate) fn kinds(rule: Rule, text: &str) -> Rows<&'static str> {
+        Rows::from_iter(found(rule, text, FILE).iter().map(|&(kind, _)| kind))
     }
 
     /// `rule` finds nothing in each of `texts`: the accepted controls.
     pub(crate) fn none(rule: Rule, texts: &[&str]) {
         for text in texts {
-            assert_eq!(kinds(rule, text), StdVec::<&str>::new(), "{} fired on {text:?}", rule.name());
+            let hits = kinds(rule, text);
+            assert!(hits.is_empty(), "{} fired on {text:?}: {hits:?}", rule.name());
         }
     }
 }

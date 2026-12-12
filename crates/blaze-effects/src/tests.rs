@@ -248,6 +248,35 @@ struct World {
     pending: &'static [u128],
 }
 
+/// `fn gpu_leaf() { gpu_barrier() }`: device + convergent intrinsic leaf.
+const GPU_LEAF: &str = "\
+local _0: t0 return
+bb0:
+  call fn k60<0,0>() -> _0 then bb1 unwind continue @0..13
+bb1:
+  return
+";
+
+/// `fn gpu_caller() { gpu_leaf() }`: convergent propagates up the call graph.
+const GPU_CALLER: &str = "\
+local _0: t0 return
+bb0:
+  call fn k61<0,0>() -> _0 then bb1 unwind continue @0..10
+bb1:
+  return
+";
+
+/// `fn gpu_alloc_bad() { gpu_leaf(); __rust_alloc() }`: device body calling host alloc.
+const GPU_ALLOC_BAD: &str = "\
+local _0: t0 return
+bb0:
+  call fn k61<0,0>() -> _0 then bb1 unwind continue @0..10
+bb1:
+  call fn k50<0,0>() -> _0 then bb2 unwind continue @12..24
+bb2:
+  return
+";
+
 const BODIES: &[(u128, &str)] = &[
     (0x10, CELL_SET),
     (0x11, BUMP),
@@ -266,6 +295,9 @@ const BODIES: &[(u128, &str)] = &[
     (0x32, PASS_CAPTURING),
     (0x33, PASS_NO_CAPTURE),
     (0x34, ON_MINE),
+    (0x61, GPU_LEAF),
+    (0x62, GPU_CALLER),
+    (0x63, GPU_ALLOC_BAD),
 ];
 
 const WORLD: World = World { bodies: BODIES, pending: &[] };
@@ -299,6 +331,10 @@ impl EffectFacts for World {
         Ok(Answer::Have(match key {
             0x40 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Trusted },
             0x50 => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Foreign },
+            0x60 => Target::Row {
+                row: crate::facts::intrinsic_effect_row("gpu_barrier").expect("gpu_barrier row"),
+                from: RowFrom::Intrinsic,
+            },
             k if self.bodies.iter().any(|(b, _)| *b == k) || self.pending.contains(&k) => Target::Body(k),
             _ => Target::Unseen(Unseen::Foreign),
         }))
@@ -511,6 +547,76 @@ fn a_missing_callee_is_a_need_then_resumes() {
     assert!(judge(s).row.contains(EffectSet::STATE));
 }
 
+#[test]
+fn convergent_propagates_up_call_graph_and_device_forbids_host_alloc() {
+    // Leaf and caller both acquire DEVICE | CONVERGENT from `gpu_barrier`.
+    let dev_conv = EffectSet::DEVICE.union(EffectSet::CONVERGENT);
+    let j_leaf = judged(0x61);
+    assert_eq!(j_leaf.row, dev_conv);
+    assert_eq!(check_declared(&j_leaf, Declared::Exact(dev_conv)), Ok(()));
+
+    let j_caller = judged(0x62);
+    assert_eq!(j_caller.row, dev_conv);
+    assert_eq!(check_declared(&j_caller, Declared::Exact(dev_conv)), Ok(()));
+    // Caller declaring only `expect(device)` fails because `convergent` propagated up.
+    let missing_conv = check_declared(&j_caller, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
+    assert_eq!(missing_conv.word, EffectSet::CONVERGENT);
+    assert_eq!(chain_bodies(0x62, 7), [0x62, 0x61]);
+
+    // A device body calling host `alloc` is refused even if someone forged a bound allowing
+    // `ALL_HOST_AND_DEVICE`.
+    let j_bad = judged(0x63);
+    assert!(j_bad.row.contains(EffectSet::DEVICE));
+    assert!(j_bad.row.contains(EffectSet::ALLOC));
+    let v_exact = check_declared(&j_bad, Declared::Exact(dev_conv.union(EffectSet::ALLOC))).unwrap_err();
+    assert_eq!(v_exact.word, EffectSet::ALLOC);
+    let v_bound = check_declared(&j_bad, Declared::Bound(EffectSet::ALL_HOST_AND_DEVICE)).unwrap_err();
+    assert_eq!(v_bound.word, EffectSet::ALLOC);
+}
+
+#[test]
+fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
+    // Host bound marks (`noalloc`, `nopanic`, `nonblocking`) start from `HOST_ALL`, never `DEVICE`.
+    let noalloc_nopanic = Declared::from_marks(false, true, true, false).expect("bound");
+    assert_eq!(
+        noalloc_nopanic,
+        Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::ALLOC).difference(EffectSet::PANIC))
+    );
+    let Declared::Bound(b) = noalloc_nopanic else { unreachable!() };
+    assert!(!b.contains(EffectSet::DEVICE));
+    assert!(!b.contains(EffectSet::CONVERGENT));
+
+    // A body calling an unseen foreign function acquires `HOST_ALL` (NOT `DEVICE`), so a host
+    // function declaring `nonblocking` fails ONLY on `block`, never on spurious `device_violations`.
+    const CALL_UNSEEN: &str = "\
+local _0: t0 return
+bb0:
+  call fn k99<0,0>() -> _0 then bb1 unwind continue @0..8
+bb1:
+  return
+";
+    let w = World { bodies: &[(0x70, CALL_UNSEEN)], pending: &[] };
+    let mut solver = Solver::new(alloc());
+    assert!(matches!(solver.solve(0x70, &mut Src { world: &w }), Ok(Answer::Have(()))));
+    let j = judge(solver.summary(0x70).expect("settled"));
+    assert_eq!(j.row, EffectSet::HOST_ALL);
+    assert!(!j.row.contains(EffectSet::DEVICE));
+
+    // Host `nonblocking` bound: only `block` is missing (NOT `alloc`/`suspend`).
+    let nonblocking = Declared::from_marks(false, false, false, true).expect("nonblocking");
+    let v_host = check_declared(&j, nonblocking).unwrap_err();
+    assert_eq!(v_host.error, EffectError::UndeclaredEffects { missing: EffectSet::BLOCK });
+
+    // Calling a trusted `noalloc`+`nopanic` host function (`bound = HOST_ALL - {ALLOC, PANIC}`)
+    // from another `noalloc`+`nopanic` host function passes cleanly.
+    let trusted_host: Judged<u128> = Judged { row: b, witness: [None; crate::EFFECT_BITS] };
+    assert_eq!(check_declared(&trusted_host, noalloc_nopanic), Ok(()));
+
+    // Device code calling an unseen host function is STILL refused by `device_violations`.
+    let v_dev = check_declared(&j, Declared::Exact(EffectSet::DEVICE)).unwrap_err();
+    assert_eq!(v_dev.error, EffectError::UndeclaredEffects { missing: EffectSet::DEVICE_FORBIDDEN });
+}
+
 /// The bound arguments of `inst`'s scan.
 fn scan_of(inst: u128) -> std::vec::Vec<crate::scan::BoundArg<u128>> {
     let mut src = Src { world: &WORLD };
@@ -518,4 +624,66 @@ fn scan_of(inst: u128) -> std::vec::Vec<crate::scan::BoundArg<u128>> {
         Ok(Answer::Have(Known::Scan(s))) => s.bound_args.iter().copied().collect(),
         _ => panic!("k{inst:x} did not scan"),
     }
+}
+
+#[test]
+fn foreign_and_core_arch_effect_tables_are_honest() {
+    use crate::{EffectSet, core_arch_intrinsic_effect_row, foreign_effect_row};
+
+    // Pure C memory/string primitives.
+    assert_eq!(foreign_effect_row("memcmp"), Some(EffectSet::PURE));
+    assert_eq!(foreign_effect_row("memcpy"), Some(EffectSet::PURE));
+    assert_eq!(foreign_effect_row("strlen"), Some(EffectSet::PURE));
+
+    // Non-blocking, non-allocating OS queries have STATE only (no ALLOC/PANIC/BLOCK).
+    for sym in [
+        "pthread_self",
+        "pthread_threadid_np",
+        "pthread_get_stackaddr_np",
+        "pthread_get_stacksize_np",
+        "pthread_getattr_np",
+        "pthread_attr_getstack",
+        "pthread_attr_destroy",
+        "clock_gettime",
+        "mach_absolute_time",
+        "mach_timebase_info",
+        "getpid",
+        "__error",
+        "__errno_location",
+    ] {
+        let row = foreign_effect_row(sym).expect("known non-blocking OS query");
+        assert_eq!(row, EffectSet::STATE, "{sym}");
+        assert!(!row.contains(EffectSet::ALLOC), "{sym}");
+        assert!(!row.contains(EffectSet::PANIC), "{sym}");
+        assert!(!row.contains(EffectSet::BLOCK), "{sym}");
+    }
+
+    // Blocking syscalls honestly include BLOCK (and never falsely claim nonblocking).
+    for sym in ["read", "write", "openat", "close", "poll", "kevent", "nanosleep", "waitpid", "pthread_mutex_lock"] {
+        let row = foreign_effect_row(sym).expect("known blocking syscall");
+        assert!(row.contains(EffectSet::BLOCK), "{sym} must include BLOCK");
+        assert!(row.contains(EffectSet::STATE), "{sym} must include STATE");
+        assert!(!row.contains(EffectSet::ALLOC), "{sym} does not allocate");
+        assert!(!row.contains(EffectSet::PANIC), "{sym} does not panic");
+    }
+
+    // Allocating C calls honestly include ALLOC.
+    for sym in ["malloc", "calloc", "realloc", "free", "setenv", "realpath", "dlopen", "posix_spawnattr_init"] {
+        let row = foreign_effect_row(sym).expect("known allocating C call");
+        assert!(row.contains(EffectSet::ALLOC), "{sym} must include ALLOC");
+    }
+
+    // Unknown or arbitrary-callback foreign symbols stay None (Unseen::Foreign).
+    assert_eq!(foreign_effect_row("pthread_create"), None);
+    assert_eq!(foreign_effect_row("dl_iterate_phdr"), None);
+    assert_eq!(foreign_effect_row("some_unknown_c_symbol"), None);
+
+    // Pure core_arch CRC32 / LLVM intrinsics.
+    assert_eq!(core_arch_intrinsic_effect_row("___crc32cd"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("___crc32cb"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("crc32_64_64"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("llvm.aarch64.crc32cx"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("llvm.x86.sse42.crc32.64.64"), Some(EffectSet::PURE));
+    assert_eq!(core_arch_intrinsic_effect_row("__isb"), Some(EffectSet::STATE));
+    assert_eq!(core_arch_intrinsic_effect_row("unknown_llvm_intrinsic"), None);
 }

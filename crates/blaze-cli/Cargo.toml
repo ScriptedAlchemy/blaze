@@ -1,6 +1,6 @@
 [package]
 name = "blaze-cli"
-description = "The `blaze` binary on the new item layer (docs/v2/plan/design/drive.md, \"The system side\"): `check`, `run` and `test` as one blaze-drive request each, its effects performed through bstd (the sweep, the store, the tasks, printing, the profile)"
+description = "The `blaze` binary on the new item layer (docs/plan/design/drive.md, \"The system side\"): `check`, `run` and `test` as one blaze-drive request each, its effects performed through bstd (the sweep, the store, the tasks, printing, the profile)"
 publish = false
 
 version.workspace = true
@@ -15,19 +15,11 @@ name = "blaze"
 path = "src/main.rs"
 doctest = false
 
-# D112 interim (N7): the multi-call fact shim a native build script finds first on its PATH
-# as sw_vers / pkg-config; a separate tiny binary, installed beside `blaze` (built by the same
-# `cargo build -p blaze-cli --bins`).
-[[bin]]
-name = "blaze-fact-shim"
-path = "src/bin/blaze-fact-shim.rs"
-doctest = false
-required-features = ["sandbox"]
-
 [dependencies]
 # The request machine, its records and keys, the line table and the profile.
 blaze-drive.workspace = true
-# The execution engine (docs/v2/plan/design/end-state.md D157, D131): `blaze engine-check` drives a request through it
+blaze-paths.workspace = true
+# The execution engine (docs/plan/design/end-state.md D157, D131): `blaze engine-check` drives a request through it
 # (engine_check.rs, engine_pool.rs, engine_tasks.rs) beside the old machine until the switch.
 blaze-engine.workspace = true
 # The answer's stored form read in place (engine_answer_rows.rs), beside the page form until
@@ -40,8 +32,6 @@ blaze-keyed.workspace = true
 blaze-hash.workspace = true
 # Hex, its one home: record and root names, digests in findings and errors, the JIT manifest.
 blaze-hex.workspace = true
-# The checkout's journal helper (journal_ask.rs, journal_helper.rs): wire, lifecycle core, and places.
-blaze-watch.workspace = true
 # Safe POSIX syscalls (`openat`, `fchmod`, `stat_at`, `kill`).
 blaze-sys.workspace = true
 # The system, reached only through bstd: the files, the output, the host's core count, frames.
@@ -80,13 +70,34 @@ blaze-meter.workspace = true
 # `blaze run`'s program after its check: the walking skeleton's straight line, lower to call
 # (tests/ladder/README.md).
 blaze-ladder.workspace = true
-# Persisted cross-run `BPG1` PGO profiles (`pgo_store.rs`, shared by JIT runs and `--release` AOT).
+blaze-tier.workspace = true
+# Persisted cross-run `BPG1` PGO profiles (`pgo_store.rs`, shared by primary JIT runs/builds and `--aot-experimental`).
 blaze-lir.workspace = true
-# `blaze build` (engine_export.rs): standalone native AArch64 executable writer (Mach-O on macOS,
+# In-process Lean 4 CIC formal verification kernel, LCF solver, and world induction proofs (`blaze prove`, `blaze check --verify`).
+blaze-cert.workspace = true
+# `blaze build --aot-experimental` (engine_export.rs): experimental standalone native AArch64 executable writer (Mach-O on macOS,
 # ELF PIE on Linux), pure `#![no_std]` with zero third-party deps.
 blaze-export.workspace = true
 # Declarative CLI schema, argv parser, and help/usage renderer (single source of truth, rule 30).
 blaze-cli-spec.workspace = true
+# Pure deterministic Blaze config (`blaze.rs`/`home.rs`/`system.rs`), `BLZENV01` lockfiles,
+# sub-ms built-in direnv, non-blocking outdated-Blaze detector, and `blazeOS` generations.
+blaze-env.workspace = true
+blaze-sha256.workspace = true
+# Typed LLM/REPL request/response ADT & strict JSON/TAB codec (`blaze --api`).
+blaze-api.workspace = true
+# Thin zero-dep `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector (`blaze mcp`).
+blaze-mcp.workspace = true
+# Persistent Rust JIT REPL session core driven in-process by `blaze mcp` (`blaze_eval`).
+blaze-repl.workspace = true
+# Canonical dynamic data `Value` / `ToValue` for MCP structuredContent encoding.
+blaze-data.workspace = true
+# Causal rebuild provenance, O(E) causal-forest attribution, Parquet & `blaze-tab` queries (`blaze why`).
+blaze-causal.workspace = true
+# Instrumented `std` / capability-checked comptime runtime for safe native `build.rs` & proc macros.
+blaze-comptime-sys.workspace = true
+blaze-codemod.workspace = true
+blaze-ws-query.workspace = true
 # The run parent (run_parent.rs): the run wire to the launcher's run mode, the records' ISA, and
 # the BLAKE3 a record's file is named by (blaze-launch-rt `run_mode::Folder`).
 blaze-launch.workspace = true
@@ -109,6 +120,8 @@ blaze-h1.workspace = true
 blaze-report.workspace = true
 # `blaze run`'s live status line: the run's events (`Step`, `Watch`) and the line's sans-IO core.
 blaze-screen.workspace = true
+# Compiler-enforced capability sandbox (`CapabilityPolicy`, `.blzcap` manifest, Seatbelt/Landlock).
+blaze-cap.workspace = true
 # The workspace's layout (`layout::Layout`), sans-IO: members, targets, dependencies, each on its
 # line. Without `cargo`: no serde, on blaze's own crates only.
 blaze-manifest = { workspace = true, default-features = false }
@@ -145,6 +158,10 @@ blaze-http = { workspace = true, optional = true }
 blaze-core.workspace = true
 # A unit's and a refusal's words (`Show`), as blaze-fetch writes them.
 blaze-text.workspace = true
+# Unified source-tree engine (`BaseTree` + `DirtyOverlay` + remote GitHub PACK v2).
+blaze-code-db.workspace = true
+blaze-git.workspace = true
+blaze-git-fetch.workspace = true
 # `check`'s lints (lints.rs): the rules over a file's lint units, their findings and words; the
 # root manifest's `[workspace.metadata.blaze] lints` step read with blaze-toml.
 blaze-lint.workspace = true
@@ -153,7 +170,6 @@ blaze-toml.workspace = true
 blaze-dist.workspace = true
 blaze-dist-local.workspace = true
 blaze-wire.workspace = true
-blaze-sha256.workspace = true
 
 [features]
 default = ["fetch", "sandbox"]
@@ -161,35 +177,22 @@ default = ["fetch", "sandbox"]
 llvm = ["blaze-ladder/llvm"]
 # The network: the `Fetch` task asks for each lock entry's sources over HTTPS. Without it the
 # binary opens no socket, and a lock entry whose sources the store lacks is a finding.
-fetch = ["dep:blaze-http"]
-# The proc-macro sandbox (Wasmtime), linked into `blaze`: no helper process, one code path. A
-# command that expands nothing does not run it; without it the binary still looks modules up.
+fetch = ["dep:blaze-http", "blaze-proc-macro/clang-fetch"]
+# Native proc-macro & build-script execution, linked into `blaze`: no helper process, one code
+# path. A command that expands nothing does not run it; without it the binary still looks modules up.
 sandbox = ["blaze-proc-macro/runtime"]
 # A trusted builder's blaze (CI's; D136): `blaze store publish` signs and writes a published
 # set to a folder, and the command's store writes the toolchain's public records `PUBLIC`. Off by
 # default: a developer's blaze refuses `blaze store publish` by name and writes only `LOCAL`.
 publish = ["blaze-remote/sign"]
 
-[build-dependencies]
-blaze-ids.workspace = true
-blaze-own = { workspace = true, features = ["std"] }
-blaze-producers.workspace = true
-
 [dev-dependencies]
-# tests/build_scripts.rs: the hand-built wasm module's LEB128, by its one home.
-blaze-leb128.workspace = true
-# producers.rs: verifies compile-time `CODE_BUILDER_SOURCE` matches live workspace walk.
-blaze-producers.workspace = true
 # `blaze_meter::testing::stop`: the meter's readers off, for the on/off byte-equality test.
 blaze-meter = { workspace = true, features = ["testing"] }
 # The names fixture runs a real worker pool over its simulated filesystem.
 blaze-std = { workspace = true, features = ["testing"] }
 # `check` and `control`: the sweep's simulation and its planted-bug control.
 blaze-sim.workspace = true
-# native_pm_harness.rs: bounded-DPOR model checking of the production one-shot mutex & wire.
-blaze-check.workspace = true
-# proc_callers.rs: a member's macro served as the command serves it, asked as the shim asks.
-blaze-wasi.workspace = true
 # `blaze_own::testing::heap()`: the tests' root allocator capability (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # fetch_tests.rs: a `.crate` made in the test (a gzip of a tar) and its SHA-256, the lock's pin,

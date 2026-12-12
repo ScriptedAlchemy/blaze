@@ -1,4 +1,4 @@
-//! The coroutine pass (decision D73; docs/v2/plan/design/coroutines.md): one body with
+//! The coroutine pass (decision D73; docs/plan/design/coroutines.md): one body with
 //! `suspend`s in, the state's layout and two ordinary functions out.
 //!
 //! # In
@@ -41,7 +41,8 @@
 //!
 //! The state ([`StateLayout`]): the upvars' bytes first, then the kept slots, two of them
 //! sharing bytes when no point of the body has both storage-live (coroutine_overlap.rs; the
-//! design's D8), then the kept values, one field each, by falling alignment (each by its id),
+//! design's D8), then the kept values, two of them sharing bytes when their spill-to-reload
+//! live ranges do not interfere (`simplify::coro_opt::pack_coroutine_frame_colored_for`),
 //! then the tag: `Unresumed` 0, `Returned` 1, `Panicked` 2, point `k` is `3 + k`, in the
 //! narrowest of `i8`, `i16`, `i32`.
 //!
@@ -75,7 +76,7 @@ use core::{convert::Infallible, fmt};
 use crate::{
     Block, Func, Op, Ty, Value, View,
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotId},
-    op::{Field, Layout, RewriteSink, Word, rewrite_fields, walk},
+    op::{Field, Layout, RewriteSink, rewrite_fields},
     ty::Form,
     verify::{VerifyError, verify},
 };
@@ -121,6 +122,38 @@ pub struct Shape {
     pub unresumed: Block,
 }
 
+/// Deterministic identity of one durable coroutine suspension point, hashed via BLAKE3 from
+/// item-relative function identity + suspend ordinal + field layout (never memory addresses;
+/// rules 21 & 25).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[repr(transparent)]
+pub struct SuspendPointId(pub u64);
+
+impl SuspendPointId {
+    /// Derives a deterministic `SuspendPointId` from `fn_identity`, suspend `ordinal`, and
+    /// `layout_digest` under the domain `"blaze serverless suspend point v1"`.
+    pub fn derive(
+        fn_identity: blaze_ids::ContentId,
+        ordinal: u32,
+        layout_digest: blaze_ids::ContentId,
+    ) -> Self {
+        let mut hasher = blaze_ids::Hasher::new("blaze serverless suspend point v1");
+        hasher.id(&fn_identity);
+        hasher.update(&ordinal.to_le_bytes());
+        hasher.id(&layout_digest);
+        let digest = hasher.finish();
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&digest.0[..8]);
+        Self(u64::from_le_bytes(bytes))
+    }
+}
+
+impl fmt::Display for SuspendPointId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sp#{:016x}", self.0)
+    }
+}
+
 /// What a field of the state holds, by its name in the body.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Saved {
@@ -136,6 +169,8 @@ pub struct StateField {
     pub size: u32,
     /// The log2 of its alignment.
     pub align: u8,
+    /// The LIR type of a saved SSA value (`Ty::NONE` for an untyped `Saved::Slot`).
+    pub ty: Ty,
 }
 
 /// The state's layout: what the seam's `LayoutFacts::coroutine` answers from.
@@ -151,6 +186,118 @@ pub struct StateLayout<A: Allocator> {
     pub points: u32,
     /// The kept slots and values, in offset order.
     pub fields: Vec<StateField, A>,
+    /// Deterministic `SuspendPointId(u64)` stamped for each suspend ordinal `0..points`.
+    pub suspend_point_ids: Vec<SuspendPointId, A>,
+}
+
+impl<A: Allocator> StateLayout<A> {
+    /// Deterministic BLAKE3 digest of this layout's structural shape and field types (item-relative,
+    /// independent of host memory addresses).
+    pub fn layout_digest(&self) -> blaze_ids::ContentId {
+        let mut h = blaze_ids::Hasher::new("blaze serverless state layout v1");
+        h.update(&self.size.to_le_bytes());
+        h.update(&[self.align]);
+        h.update(&self.tag_offset.to_le_bytes());
+        h.update(&self.tag_ty.0.to_le_bytes());
+        h.update(&self.points.to_le_bytes());
+        h.update(&(self.fields.len() as u32).to_le_bytes());
+        for f in self.fields.iter() {
+            let kind_tag: u8 = match f.what {
+                Saved::Slot(_) => 0,
+                Saved::Value(_) => 1,
+            };
+            h.update(&[kind_tag]);
+            h.update(&f.offset.to_le_bytes());
+            h.update(&f.size.to_le_bytes());
+            h.update(&[f.align]);
+            h.update(&f.ty.0.to_le_bytes());
+        }
+        h.finish()
+    }
+
+    /// Deterministically stamps `suspend_point_ids` for all ordinals `0..self.points` from
+    /// `fn_identity` and this layout's structural digest.
+    pub fn stamp_suspend_point_ids(&mut self, fn_identity: blaze_ids::ContentId) {
+        let layout_digest = self.layout_digest();
+        self.suspend_point_ids.clear();
+        self.suspend_point_ids.reserve(self.points as usize);
+        for ordinal in 0..self.points {
+            self.suspend_point_ids
+                .push(SuspendPointId::derive(fn_identity, ordinal, layout_digest));
+        }
+    }
+
+    /// Returns the stamped [`SuspendPointId`] for suspend ordinal `ordinal`, if present.
+    #[inline]
+    pub fn suspend_point_id(&self, ordinal: u32) -> Option<SuspendPointId> {
+        self.suspend_point_ids.get(ordinal as usize).copied()
+    }
+}
+
+/// Deterministic, item-relative BLAKE3 digest over a LIR [`View`]'s semantic columns (excluding
+/// debug spans/source positions/host paths). Shared by `coroutine` and `tenant_cert` (rule 30).
+pub(crate) fn canonical_view_digest(view: &View<'_>) -> blaze_ids::ContentId {
+    let mut h = blaze_ids::Hasher::new("blaze serverless lir code v1");
+    h.update(&crate::VERSION.to_le_bytes());
+    h.update(&view.head.ptr_bits.to_le_bytes());
+    h.update(&view.head.sig.to_le_bytes());
+    h.update(&view.head.attrs.to_le_bytes());
+
+    h.part(view.ops);
+    h.part(view.flags);
+    h.update(&(view.tys.len() as u32).to_le_bytes());
+    for &t in view.tys {
+        h.update(&t.to_le_bytes());
+    }
+    h.update(&(view.data.len() as u32).to_le_bytes());
+    for &d in view.data {
+        h.update(&d.to_le_bytes());
+    }
+    h.update(&(view.extra.len() as u32).to_le_bytes());
+    for &e in view.extra {
+        h.update(&e.to_le_bytes());
+    }
+    h.update(&(view.block_starts.len() as u32).to_le_bytes());
+    for &bs in view.block_starts {
+        h.update(&bs.to_le_bytes());
+    }
+    h.part(view.block_kinds);
+    h.update(&(view.compounds.len() as u32).to_le_bytes());
+    for c in view.compounds {
+        h.update(&c.first.to_le_bytes());
+        h.update(&c.len.to_le_bytes());
+    }
+    h.update(&(view.compound_tys.len() as u32).to_le_bytes());
+    for &t in view.compound_tys {
+        h.update(&t.to_le_bytes());
+    }
+    h.update(&(view.sigs.len() as u32).to_le_bytes());
+    for s in view.sigs {
+        h.update(&s.first.to_le_bytes());
+        h.update(&s.params.to_le_bytes());
+        h.update(&s.rets.to_le_bytes());
+        h.update(&[s.conv, s.bits]);
+    }
+    h.update(&(view.sig_params.len() as u32).to_le_bytes());
+    for p in view.sig_params {
+        h.update(&p.facts.to_le_bytes());
+        h.update(&p.ty.to_le_bytes());
+        h.update(&[p.ext, p.kind]);
+    }
+    h.update(&(view.refs.len() as u32).to_le_bytes());
+    for r in view.refs {
+        h.update(&r.place.to_le_bytes());
+        h.update(&r.kind.to_le_bytes());
+    }
+    h.update(&(view.slots.len() as u32).to_le_bytes());
+    for s in view.slots {
+        h.update(&s.size.to_le_bytes());
+        h.update(&[s.align, s.kind]);
+    }
+    h.part(view.data_bytes);
+    h.part(view.names);
+    h.part(view.features);
+    h.finish()
 }
 
 /// What [`split`] makes of a body.
@@ -182,7 +329,8 @@ pub enum Plant {
     ResumeNext,
     /// A `resume` without `Panicked` stored at the tag first.
     NoPoisonOnUnwind,
-    /// Every pair of kept slots taken as conflicting: no two share bytes (overlap off).
+    /// Every pair of kept slots and cross-suspend values taken as conflicting: no two share bytes
+    /// (overlap off).
     NoOverlap,
     /// No pair of kept slots taken as conflicting: every one at the first offset.
     OverlapConflicting,
@@ -368,7 +516,16 @@ fn split_inner<A: Allocator + Clone>(
         }
     };
     let crossing = crossing_values(&body, &scratch);
-    let plan = plan(&body, &kept, &conflicts, &crossing, at.as_ref().map(|(r, at)| (*r, &at[..])), &scratch, alloc.clone())?;
+    let plan = plan(
+        &body,
+        &kept,
+        &conflicts,
+        &crossing,
+        at.as_ref().map(|(r, at)| (*r, &at[..])),
+        plant,
+        &scratch,
+        alloc.clone(),
+    )?;
     let poll = emit(&body, &plan, Which::Poll, plant, &scratch, alloc.clone())?;
     let drop = emit(&body, &plan, Which::Drop, plant, &scratch, alloc.clone())?;
     Ok(Split { poll, drop, layout: plan.layout })
@@ -446,29 +603,6 @@ fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
         // `return`, `trap`, `unreachable`, `cancelled`, `resume`: no edge. The one terminator
         // with other edges (`asm_br`) is refused by `read` before anything asks.
         _ => {}
-    }
-}
-
-/// Calls `f` with each value instruction `at` uses.
-fn each_value(view: &View<'_>, at: usize, mut f: impl FnMut(u32)) {
-    match view.op(at).info().layout {
-        Layout::None => {}
-        Layout::Data(field) => {
-            if field == Field::Value {
-                f(view.data[at]);
-            }
-        }
-        Layout::Extra(fields) => {
-            let words = &view.extra[view.data[at] as usize..];
-            let mut visit = |word: Word| -> Result<(), ()> {
-                if let Word::Value(value) = word {
-                    f(value);
-                }
-                Ok(())
-            };
-            let walked = walk(words, fields, Ty(view.tys[at]), view.tys, &mut visit);
-            debug_assert!(walked.is_ok(), "the operands of a verified function walk");
-        }
     }
 }
 
@@ -637,7 +771,7 @@ fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bo
     let mut uses: Vec<(u32, u32), A> = Vec::new_in(*alloc);
     for b in (0..blocks).filter(|&b| held(b)) {
         for at in view.block(Block(b as u32)) {
-            each_value(view, at, |value| {
+            view.each_value(at, |value| {
                 if value as usize >= body.entry_params && body.block_of[value as usize] != b as u32 {
                     uses.push((value, b as u32));
                 }
@@ -805,7 +939,7 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
             | Op::Fcmp
             | Op::Select => {
                 let mut ok = true;
-                each_value(view, cur, |op_v| {
+                view.each_value(cur, |op_v| {
                     let Ok(op_ix) = usize::try_from(op_v) else {
                         ok = false;
                         return;
@@ -827,12 +961,13 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
     true
 }
 
-fn plan<S: Allocator + Copy, A: Allocator>(
+fn plan<S: Allocator + Copy, A: Allocator + Clone>(
     body: &Body<'_, S>,
     kept: &[bool],
     conflicts: &[u64],
     crossing: &[bool],
     region: Option<(Region, &[u32])>,
+    plant: Plant,
     alloc: &S,
     out_alloc: A,
 ) -> Result<Plan<S, A>, CoroutineError> {
@@ -841,7 +976,7 @@ fn plan<S: Allocator + Copy, A: Allocator>(
     let mut slot_offset = filled(kept.len(), NONE, alloc);
     let mut slot_row = filled(kept.len(), NONE, alloc);
     let mut home = filled(view.len(), DIRECT, alloc);
-    let mut fields = Vec::new_in(out_alloc);
+    let mut fields = Vec::new_in(out_alloc.clone());
     let mut sizes = Vec::new_in(*alloc);
     let mut rows = 0u32;
     for (slot, &keep) in kept.iter().enumerate() {
@@ -851,7 +986,7 @@ fn plan<S: Allocator + Copy, A: Allocator>(
                 return Err(CoroutineError::TooLarge);
             }
             sizes.push((rec.size, rec.align));
-            fields.push(StateField { what: Saved::Slot(SlotId(slot as u32)), offset: 0, size: rec.size, align: rec.align });
+            fields.push(StateField { what: Saved::Slot(SlotId(slot as u32)), offset: 0, size: rec.size, align: rec.align, ty: Ty::NONE });
         } else {
             slot_row[slot] = rows;
             rows += 1;
@@ -901,24 +1036,64 @@ fn plan<S: Allocator + Copy, A: Allocator>(
         // A scalar is aligned to its size; a vector to at most 16, since the state's own
         // accesses claim no alignment.
         let align = (size.next_power_of_two().trailing_zeros() as u8).min(4);
-        fields.push(StateField { what: Saved::Value(Value(value as u32)), offset: 0, size, align });
+        fields.push(StateField { what: Saved::Value(Value(value as u32)), offset: 0, size, align, ty });
     }
-    // The values past the slots, one field each, by falling alignment then value. The key is
-    // total, so the order is the same on any machine.
-    fields[slots..].sort_unstable_by_key(|it| {
-        let id = match it.what {
-            Saved::Slot(slot) => slot.0,
-            Saved::Value(value) => value.0,
-        };
-        (u8::MAX - it.align, id)
-    });
-    for field in fields[slots..].iter_mut() {
-        at = align_up(at, field.align);
-        field.offset = u32::try_from(at).map_err(|_| CoroutineError::TooLarge)?;
-        at += u64::from(field.size);
-        align = align.max(field.align);
-        if let Saved::Value(value) = field.what {
-            home[value.index()] = field.offset;
+    let value_fields = fields.len() - slots;
+    if region.is_none() && value_fields > 1 && !(cfg!(test) && plant == Plant::NoOverlap) {
+        // Graph-color non-interfering cross-suspend SSA values so values with disjoint
+        // spill-to-reload live ranges reuse the same physical state bytes while preserving
+        // exact alignment and `StateLayout` invariants.
+        let mut saved_insts = Vec::with_capacity_in(value_fields, *alloc);
+        for field in &fields[slots..] {
+            if let Saved::Value(value) = field.what {
+                saved_insts.push(value.0);
+            }
+        }
+        let start_at = u32::try_from(at).map_err(|_| CoroutineError::TooLarge)?;
+        let start_align = 1u32 << align;
+        let colored = crate::simplify::coro_opt::pack_coroutine_frame_colored_for(
+            *view,
+            &saved_insts,
+            start_at,
+            start_align,
+            *alloc,
+        )
+        .map_err(|_| CoroutineError::TooLarge)?;
+        for slot in colored.slots.iter() {
+            if u64::from(slot.offset) + u64::from(slot.size) > i32::MAX as u64 {
+                return Err(CoroutineError::TooLarge);
+            }
+            home[slot.inst as usize] = slot.offset;
+        }
+        for field in fields[slots..].iter_mut() {
+            if let Saved::Value(value) = field.what {
+                let offset = home[value.index()];
+                debug_assert!(offset != DIRECT && offset != REMADE);
+                debug_assert!(offset >= start_at && offset % (1u32 << field.align) == 0);
+                field.offset = offset;
+                at = at.max(u64::from(offset) + u64::from(field.size));
+                align = align.max(field.align);
+            }
+        }
+    } else {
+        // Zero or one value field (or `Plant::NoOverlap` in tests): sequential placement by
+        // falling alignment then value id. The key is total, so the order is the same on any
+        // machine.
+        fields[slots..].sort_unstable_by_key(|it| {
+            let id = match it.what {
+                Saved::Slot(slot) => slot.0,
+                Saved::Value(value) => value.0,
+            };
+            (u8::MAX - it.align, id)
+        });
+        for field in fields[slots..].iter_mut() {
+            at = align_up(at, field.align);
+            field.offset = u32::try_from(at).map_err(|_| CoroutineError::TooLarge)?;
+            at += u64::from(field.size);
+            align = align.max(field.align);
+            if let Saved::Value(value) = field.what {
+                home[value.index()] = field.offset;
+            }
         }
     }
     // `StateLayout::fields` is in offset order; slots sharing an offset, then a slot before a
@@ -958,7 +1133,17 @@ fn plan<S: Allocator + Copy, A: Allocator>(
     if size > i32::MAX as u64 {
         return Err(CoroutineError::TooLarge);
     }
-    let layout = StateLayout { size: size as u32, align, tag_offset: tag_offset as u32, tag_ty, points, fields };
+    let suspend_point_ids = Vec::with_capacity_in(points as usize, out_alloc);
+    let mut layout = StateLayout {
+        size: size as u32,
+        align,
+        tag_offset: tag_offset as u32,
+        tag_ty,
+        points,
+        fields,
+        suspend_point_ids,
+    };
+    layout.stamp_suspend_point_ids(canonical_view_digest(&body.view));
     Ok(Plan { slot_offset, slot_row, home, layout })
 }
 
@@ -1089,7 +1274,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
                     *dst = (value, true);
                     len += 1;
                 }
-                each_value(&view, at, |op_v| {
+                view.each_value(at, |op_v| {
                     if op_v == self.body.shape.state_param {
                         return;
                     }
@@ -1155,7 +1340,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
     }
 
     /// Appends the operands `fields` at `words` to `extra`, each value, block and slot as
-    /// this output names it. The mirror of [`walk`], on a verified function.
+    /// this output names it. The mirror of [`crate::op::walk`], on a verified function.
     fn rewrite(&mut self, words: &[u32], fields: &[Field], ty: Ty) {
         let tys = self.body.view.tys;
         let Ok(()) = rewrite_fields(words, fields, ty, tys, self);
@@ -1235,7 +1420,7 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
             }
             _ => {}
         }
-        each_value(&view, at, |value| self.fetch(value, loc));
+        view.each_value(at, |value| self.fetch(value, loc));
         if op == Op::Return {
             self.store_tag(RETURNED, loc);
         }

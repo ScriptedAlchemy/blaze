@@ -12,7 +12,7 @@ use blaze_build::layout::{LayoutCx, LayoutId, Prim};
 use blaze_build::vtable::{self, HEADER_WORDS};
 use blaze_build::{Abi, BecomeRefusal, CallerSite, Instance, Intrinsic, OverflowChecks, Panic, PanicConst, abi};
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
-use blaze_lir::func::{BlockKind, Conv, Ext, ParamKind, RefId, SigId, SlotKind};
+use blaze_lir::func::{BlockKind, Conv, Ext, RefId, SigId, SlotKind};
 use blaze_lir::{Block, Flags, IntCond, Ty, Value};
 use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy};
 
@@ -63,6 +63,8 @@ enum ResultTo {
     Memory { dest: Place, lay: LayoutId, temp: Option<Value> },
     /// C composite result of 1..=16 bytes returned in 1 or 2 `i64` registers.
     Words { dest: Place, lay: LayoutId, size: u32 },
+    /// C AAPCS64 HFA result of 1..=4 homogeneous floats returned in `v0..v[count-1]`.
+    Hfa { dest: Place, lay: LayoutId, ty: Ty, count: u8 },
 }
 
 impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
@@ -92,16 +94,19 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             }
             StmtKind::Terminate => self.cannot_unwind(),
             StmtKind::Suspend { resume, cancel } => self.coroutine_suspend(resume, cancel),
-            StmtKind::Cancelled => self.coroutine_cancelled(),
+            StmtKind::Cancelled => self.cancelled(),
             StmtKind::InlineAsm { asm, operands, target, .. } => self.inline_asm(asm, operands, target),
             StmtKind::TailCall { callee, args } => self.tail_call(callee, args),
+            StmtKind::Do { operand, dest, resume, cancel } => self.do_suspend(operand, dest, resume, cancel),
             StmtKind::Assign { .. }
             | StmtKind::StorageLive(_)
             | StmtKind::StorageDead(_)
             | StmtKind::Activate(_)
             | StmtKind::FakeRead(_)
             | StmtKind::SetDiscriminant { .. }
-            | StmtKind::Deinit(_) => Err(self.malformed("a statement as a block's terminator")),
+            | StmtKind::Deinit(_)
+            | StmtKind::Defer(_)
+            | StmtKind::Assume(_) => Err(self.malformed("a statement as a block's terminator")),
         }
     }
 
@@ -110,6 +115,133 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let args = self.args_for(to)?;
         self.b.jump((block, &args));
         Ok(())
+    }
+
+    /// Emits `Op::Cancelled` for `StmtKind::Cancelled` inside either an `async` coroutine build
+    /// (`self.co.is_some()`) or a `.do` effect-suspension body containing `StmtKind::Do`.
+    fn cancelled(&mut self) -> Result<(), BuildError> {
+        if self.co.is_some() {
+            return self.coroutine_cancelled();
+        }
+        let has_do = (0..self.v.stmts())
+            .any(|s| matches!(self.v.stmt(blaze_body::Stmt(s)).kind, StmtKind::Do { .. }));
+        if has_do {
+            self.b.cancelled();
+            Ok(())
+        } else {
+            self.coroutine_cancelled()
+        }
+    }
+
+    /// Lowers `StmtKind::Do { operand, dest, resume, cancel }` (one-shot lexical algebraic effect
+    /// suspension):
+    /// 1. Evaluates `operand` and yields the request value into the outgoing request slot (`sret`
+    ///    when building a coroutine/machine whose result buffer fits it, or a temporary request slot
+    ///    ended before suspension so no `Op::SlotAddr` crosses `Op::Suspend`).
+    /// 2. Emits `Op::Suspend` targeting zero-parameter `resume_bridge` and `cancel_bridge` blocks
+    ///    with pending return values matching the function's own LIR signature (`verify.rs`).
+    /// 3. In `cancel_bridge`, forwards the pre-suspend value-local SSA state directly to `cancel`.
+    /// 4. In `resume_bridge`, loads the resumed answer from the reply slot (`co.cx` in a coroutine
+    ///    build, or a temporary reply slot ended immediately after writing `dest`), writes it to
+    ///    `dest`, and jumps to `resume`.
+    fn do_suspend(
+        &mut self,
+        operand: Operand,
+        dest: Place,
+        resume: BodyBlock,
+        cancel: BodyBlock,
+    ) -> Result<(), BuildError> {
+        let (req_val, req_ty) = self.operand(operand)?;
+        let req_lay = self.layout(req_ty)?;
+        if !self.layouts.get(req_lay).is_zst() {
+            let store_in_sret = match (self.co, self.sret) {
+                (Some(co), Some(sret))
+                    if co.poll_lay.is_some_and(|pl| {
+                        self.layouts.get(req_lay).size <= self.layouts.get(pl).size
+                    }) =>
+                {
+                    Some(sret)
+                }
+                _ => None,
+            };
+            if let Some(sret) = store_in_sret {
+                self.store_v(sret, 0, req_lay, req_val)?;
+            } else {
+                let req_slot = self.new_slot(req_lay, SlotKind::Temp)?;
+                let req_ptr = self.b.slot_addr(req_slot);
+                self.store_v(req_ptr, 0, req_lay, req_val)?;
+                self.b.slot_dead(req_slot);
+            }
+        }
+
+        let point = if let Some(mut co) = self.co {
+            let p = co.points;
+            co.points = p
+                .checked_add(1)
+                .ok_or(self.malformed("a coroutine with more suspend points than a `u32` counts"))?;
+            self.co = Some(co);
+            p
+        } else {
+            let cur = self.row()?;
+            let mut count = 0u32;
+            for s in 0..cur.0 {
+                if matches!(self.v.stmt(blaze_body::Stmt(s)).kind, StmtKind::Do { .. }) {
+                    count = count
+                        .checked_add(1)
+                        .ok_or(self.malformed("a `.do` body with more suspend points than a `u32` counts"))?;
+                }
+            }
+            count
+        };
+
+        let resume_bridge = self.b.create_block(BlockKind::Normal);
+        let cancel_bridge = self.b.create_block(BlockKind::Normal);
+
+        let mut pending: Vec<Value, A> = Vec::with_capacity_in(2, self.alloc);
+        match self.ret {
+            Pass::Ignore | Pass::Ref | Pass::Memory { .. } => {}
+            Pass::Scalar { ty, .. } => pending.push(self.b.uninit(ty)),
+            Pass::Wide { metadata } => {
+                pending.push(self.b.uninit(Ty::PTR));
+                pending.push(self.b.uninit(metadata));
+            }
+            Pass::Words { size } => {
+                pending.push(self.b.uninit(Ty::I64));
+                if size > 8 {
+                    pending.push(self.b.uninit(Ty::I64));
+                }
+            }
+            Pass::Hfa { ty, count } => {
+                for _ in 0..count {
+                    pending.push(self.b.uninit(ty));
+                }
+            }
+        }
+        self.b.suspend(point, resume_bridge, cancel_bridge, &pending);
+
+        // Emit `cancel_bridge` before `resume_bridge` so `self.cur` still holds the exact
+        // pre-suspend SSA values for any value locals.
+        self.b.begin(cancel_bridge);
+        self.goto(cancel)?;
+
+        self.b.begin(resume_bridge);
+        let dest_lay = self.dest_layout(dest)?;
+        let mut reply_slot = None;
+        let reply = if self.layouts.get(dest_lay).is_zst() {
+            V::None
+        } else if let Some(co) = self.co {
+            self.load_at(co.cx, 0, dest_lay)?
+        } else {
+            let slot = self.new_slot(dest_lay, SlotKind::Temp)?;
+            let ptr = self.b.slot_addr(slot);
+            reply_slot = Some(slot);
+            self.load_at(ptr, 0, dest_lay)?
+        };
+        self.write(dest, reply, dest_lay)?;
+        if let Some(slot) = reply_slot {
+            self.b.slot_dead(slot);
+        }
+        self.goto(resume)
     }
 
     fn switch(&mut self, on: Operand, cases: Ops, otherwise: BodyBlock) -> Result<(), BuildError> {
@@ -164,6 +296,19 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     self.b.ret(&[w0]);
                 }
             }
+            Pass::Hfa { ty, count } => {
+                let place = self.v.local_place(blaze_body::Local(0));
+                let (x, _) = self.operand(Operand::Move(place))?;
+                let lay = *self.lays.first().ok_or(self.malformed("a body without its return local"))?;
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                let mut vals: Vec<Value, A> = Vec::with_capacity_in(usize::from(count), self.alloc);
+                for k in 0..i32::from(count) {
+                    vals.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
+                }
+                self.b.ret(&vals);
+            }
         }
         Ok(())
     }
@@ -184,11 +329,9 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
     /// The instance of fn item `item` at the body's arguments `args` (of the body's table),
     /// grounded.
     fn instance(&mut self, item: ItemKey, args: List) -> Result<Instance, BuildError> {
-        let from = self.from;
-        let v = self.v;
-        let tys = v.ty_list(&from, args).map_err(|_| self.malformed("a callee's arguments past the body's tables"))?;
-        let mut ground: Vec<blaze_typeck::PTy, A> = Vec::with_capacity_in(tys.len(), self.alloc);
-        for t in tys.iter() {
+        let raw = self.body_ty_list(args, "a callee's arguments past the body's tables")?;
+        let mut ground: Vec<blaze_typeck::PTy, A> = Vec::with_capacity_in(raw.len(), self.alloc);
+        for &t in raw.iter() {
             ground.push(self.ground(t)?);
         }
         let args = self.subst.ground.intern_list(&ground).map_err(|_| self.malformed("the ground table is full"))?;
@@ -213,14 +356,19 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         Ok((loc_ty, ret))
     }
 
-    /// The `CallerSite` of the current row, using `Adts::def_site(self.item)` for file identity
-    /// and the row's item-relative byte offset (`Span::lo`) when present.
+    /// The `CallerSite` of the current row: asks [`Adts::caller_site_at`] for the row's
+    /// body-relative byte offset (`Span::lo`) when present so impl/trait members, written locals,
+    /// macro-expanded locals, macro-generated items, and specialized items all record their
+    /// persistent source anchor key and exact offset (rule 71), or [`Adts::def_site`] when a
+    /// synthetic statement carries no span.
     fn row_caller_site(&self, name: &'static str) -> Result<CallerSite<'a>, BuildError> {
         let stmt = self.row()?;
-        let def = self.adts.def_site(self.item).map_err(|_| BuildError::TrackCaller { stmt, name })?;
         let span = self.v.stmt(stmt).span;
-        let offset = if span.lo != 0 || span.hi != 0 { span.lo } else { def.offset };
-        Ok(CallerSite { file: def.file, item: self.item, offset })
+        if span.lo != 0 || span.hi != 0 {
+            self.adts.caller_site_at(self.item, span.lo).map_err(|_| BuildError::TrackCaller { stmt, name })
+        } else {
+            self.adts.def_site(self.item).map_err(|_| BuildError::TrackCaller { stmt, name })
+        }
     }
 
     /// The `Site` and `Location` type for `core::intrinsics::caller_location` at the current row.
@@ -260,6 +408,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         needs_drop: &needs_drop,
                         ub_checks: adts.ub_checks(),
                         overflow_checks: adts.overflow_checks(),
+                        va_list: blaze_build::intrinsics::VaListKind::Ptr,
                     };
                     blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
                 }
@@ -303,6 +452,14 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     out.push(w1);
                 }
             }
+            Pass::Hfa { ty, count } => {
+                let (ptr, off) = self.in_memory(x, lay)?;
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    out.push(self.b.load(ty, Flags::NONE, ptr, off + k * elem_bytes, MemAttrs::aligned(elem_align)));
+                }
+            }
         }
         Ok(())
     }
@@ -318,11 +475,9 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         dest: Option<Place>,
     ) -> Result<bool, BuildError> {
         let stmt = self.row()?;
-        let from = self.from;
-        let v = self.v;
-        let generic_tys = v.ty_list(&from, fn_args).map_err(|_| self.malformed("an intrinsic's generic arguments past the body's tables"))?;
+        let generic_tys = self.body_ty_list(fn_args, "an intrinsic's generic arguments past the body's tables")?;
         let mut generics: Vec<GenericArg, A> = Vec::with_capacity_in(generic_tys.len(), self.alloc);
-        for t in generic_tys.iter() {
+        for &t in generic_tys.iter() {
             let g = self.ground(t)?;
             let arg = match self.node(g)? {
                 PNode::ConstValue { ty, bits } => match self.node(ty)? {
@@ -348,6 +503,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             out
         };
         let mut cargs: Vec<Arg, A> = Vec::with_capacity_in(ops.len(), self.alloc);
+        let mut va_list = blaze_build::intrinsics::VaListKind::Ptr;
         for (i, &o) in ops.iter().enumerate() {
             let (x, g) = self.operand(o)?;
             if which == Which::VaArg && i == 0 {
@@ -362,15 +518,16 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 };
                 let va_lay = self.layout(va_ty)?;
                 let va_l = *self.layouts.get(va_lay);
-                if va_l.size != 8 || va_l.scalar.map(|s| s.prim) != Some(Prim::Ptr) {
+                let Some(kind) = blaze_build::intrinsics::va_list_kind(va_l) else {
                     return Err(BuildError::Intrinsic {
                         stmt,
                         error: IntrinsicError::Unsupported {
                             which,
-                            why: "a non-pointer `VaList` layout (Linux AAPCS64 register save area)",
+                            why: "an unsupported `VaList` layout",
                         },
                     });
-                }
+                };
+                va_list = kind;
             }
             let lay = self.layout(g)?;
             let l = *self.layouts.get(lay);
@@ -408,6 +565,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 needs_drop: &needs_drop,
                 ub_checks: adts.ub_checks(),
                 overflow_checks: adts.overflow_checks(),
+                va_list,
             };
             blaze_build::intrinsics::build(&mut self.b, &call, &mut icx)
         }
@@ -597,6 +755,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let mut declared: Option<usize> = None;
         let mut tracked_loc: Option<Value> = None;
         let mut append_cx: Option<Value> = None;
+        let mut call_flags = Flags::NONE;
         let (to, call_abi, may_unwind) = match self.v.callee(callee) {
             Callee::FnItem { key, args: fn_args } => {
                 match self.adts.intrinsic(key) {
@@ -622,6 +781,14 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 if tracked_loc.is_some() && variadic == Variadic::Yes {
                     return Err(self.malformed("a C-variadic fn that is `#[track_caller]` (E0737)"));
                 }
+                let is_pure = self
+                    .adts
+                    .pure_proof(key)
+                    .is_some_and(|p| p.item() == key && p.authorizes_lir_pure())
+                    || self.adts.fn_attrs(key).is_pure();
+                if is_pure {
+                    call_flags = call_flags.union(Flags::PURE);
+                }
                 (Target::Direct(self.func_ref(instance)), abi, self.adts.nounwind(key) != Some(true))
             }
             Callee::Method { key, args: fn_args } => {
@@ -643,6 +810,14 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     (Target::Direct(RefId(0)), abi, may_unwind)
                 } else {
                     tracked_loc = self.caller_arg(instance, "the callee")?;
+                    let is_pure = self
+                        .adts
+                        .pure_proof(key)
+                        .is_some_and(|p| p.item() == key && p.authorizes_lir_pure())
+                        || self.adts.fn_attrs(key).is_pure();
+                    if is_pure {
+                        call_flags = call_flags.union(Flags::PURE);
+                    }
                     (Target::Direct(self.func_ref(instance)), abi, may_unwind)
                 }
             }
@@ -693,6 +868,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                         ResultTo::Memory { dest, lay, temp }
                     }
                     Pass::Words { size } => ResultTo::Words { dest, lay, size },
+                    Pass::Hfa { ty, count } => ResultTo::Hfa { dest, lay, ty, count },
                 };
                 (rpass, result)
             }
@@ -767,10 +943,11 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                 .ok_or(self.malformed("a C-variadic call with fewer arguments than declared parameters"))?,
             None => &passes,
         };
+        abi::check_c_hfa_args(named).map_err(|why| BuildError::CAbi { stmt: self.stmt, why })?;
         let (params, rets) = abi::sig_of_in(named, rpass, self.alloc);
         let sig = self.b.sig(Conv::C, variadic, &params, &rets);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(final_target, sig, &values, landing, result, target)
+        self.emit(final_target, call_flags, sig, &values, landing, result, target)
     }
 
     /// Explicit tail call (`StmtKind::TailCall`, RFC 3407 `become <call_expr>`): emits
@@ -932,13 +1109,11 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
 
         // A diverging caller tail-calls a diverging callee: nothing is returned either way.
         let rpass = if diverges { Pass::Ignore } else { self.pass_of_abi(ret_ty, call_abi)? };
+        abi::check_c_hfa_args(&passes).map_err(|why| BuildError::CAbi { stmt: self.stmt, why })?;
         let (params, rets) = abi::sig_of_in(&passes, rpass, self.alloc);
 
         // The ABI reasons a callee cannot reuse this frame, in blaze-build walk/tail_call.rs
         // `emit_tail_call`'s order.
-        if passes.iter().any(|p| matches!(p, Pass::Memory { .. })) {
-            return refuse(BecomeRefusal::MemoryArg);
-        }
         let (_, own_rets) = abi::sig_of_in(&[], self.ret, self.alloc);
         if rets.as_slice() != own_rets.as_slice() {
             return refuse(BecomeRefusal::ReturnDiffers);
@@ -948,33 +1123,86 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         if need_sret != have_sret {
             return refuse(BecomeRefusal::SretDiffers);
         }
-        if params.iter().any(|p| p.kind == ParamKind::Byval) {
-            return refuse(BecomeRefusal::Byval);
+        if let (
+            Pass::Memory { size: need_sz, align: need_al },
+            Pass::Memory { size: have_sz, align: have_al },
+        ) = (rpass, self.ret)
+            && (need_sz > have_sz || need_al > have_al)
+        {
+            return refuse(BecomeRefusal::SretDiffers);
         }
-        // Whether the arguments fit the target's argument registers is the emitter's check, for
-        // the target it emits for (blaze-emit pass.rs `tail_call`; sota/x86_64.rs
-        // `check_x64_sig`): this LIR is target-neutral, so no host `cfg!` decides it here.
-        let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(arg_vals.len(), self.alloc);
-        let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
-        used.resize(self.ref_params.len(), false);
-        for &(_, lay, pass, _) in arg_vals.iter() {
-            if pass == Pass::Ref {
+
+        // Build the caller-owned indirect parameter buffer pool: `self.ref_params` (incoming
+        // `Pass::Ref` buffers) plus any incoming `Pass::Memory` parameter buffers held via
+        // `Held::At(ptr)` in `self.held` (which live in the grandcaller's frame).
+        let mut caller_bufs: Vec<(Value, u64, u8), A> = Vec::with_capacity_in(self.ref_params.len() + 2, self.alloc);
+        caller_bufs.extend_from_slice(&self.ref_params);
+        for local_ix in 1..self.v.locals() {
+            let local = blaze_body::Local(local_ix);
+            if !matches!(self.v.local(local).kind, blaze_body::LocalKind::Arg(_)) {
+                continue;
+            }
+            if let Some(crate::Held::At(ptr)) = self.held.get(local.index()).copied()
+                && !caller_bufs.iter().any(|&(p, _, _)| p == ptr)
+                && let Some(&lay) = self.lays.get(local.index())
+            {
                 let l = *self.layouts.get(lay);
-                let mut chosen = None;
-                for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(self.ref_params.iter()) {
-                    if !*used_slot && in_size >= l.size && in_align >= l.align {
+                caller_bufs.push((ptr, l.size, l.align));
+            }
+        }
+
+        // Match outgoing indirect (`Pass::Ref` and C `Pass::Memory` / `byval`) arguments against
+        // `caller_bufs`: direct zero-copy forwarding first, then descending `(size, align)`
+        // best-fit so swapped/reordered aggregate arguments always succeed cleanly.
+        let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(arg_vals.len(), self.alloc);
+        ref_match.resize(arg_vals.len(), None);
+        let mut used: Vec<bool, A> = Vec::with_capacity_in(caller_bufs.len(), self.alloc);
+        used.resize(caller_bufs.len(), false);
+        let mut pending: Vec<(usize, u64, u8, bool), A> = Vec::new_in(self.alloc);
+
+        for (i, &(v, lay, pass, _)) in arg_vals.iter().enumerate() {
+            let (need_size, need_align, is_mem) = match pass {
+                Pass::Ref => {
+                    let l = *self.layouts.get(lay);
+                    (l.size, l.align, false)
+                }
+                Pass::Memory { size, align } => (u64::from(size), align, true),
+                _ => continue,
+            };
+            let mut matched_self = false;
+            if let V::Mem { ptr: src_ptr, off: 0, .. } = v {
+                for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(caller_bufs.iter()) {
+                    if !*used_slot && ptr == src_ptr && in_size >= need_size && in_align >= need_align {
                         *used_slot = true;
-                        chosen = Some(ptr);
+                        ref_match[i] = Some(ptr);
+                        matched_self = true;
                         break;
                     }
                 }
-                if chosen.is_none() {
-                    return refuse(BecomeRefusal::RefArgUnmatched);
-                }
-                ref_match.push(chosen);
-            } else {
-                ref_match.push(None);
             }
+            if !matched_self {
+                pending.push((i, need_size, need_align, is_mem));
+            }
+        }
+        pending.sort_unstable_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        for &(i, need_size, need_align, is_mem) in pending.iter() {
+            let mut best: Option<(usize, Value, u64, u8)> = None;
+            for (slot_idx, (&is_used, &(ptr, in_size, in_align))) in used.iter().zip(caller_bufs.iter()).enumerate() {
+                if !is_used && in_size >= need_size && in_align >= need_align {
+                    let better = match best {
+                        None => true,
+                        Some((_, _, best_sz, best_al)) => (in_size, in_align) < (best_sz, best_al),
+                    };
+                    if better {
+                        best = Some((slot_idx, ptr, in_size, in_align));
+                    }
+                }
+            }
+            let Some((slot_idx, ptr, _, _)) = best else {
+                return refuse(if is_mem { BecomeRefusal::MemoryArg } else { BecomeRefusal::RefArgUnmatched });
+            };
+            used[slot_idx] = true;
+            ref_match[i] = Some(ptr);
         }
 
         let mut values: Vec<Value, A> = Vec::with_capacity_in(params.len(), self.alloc);
@@ -984,14 +1212,19 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         }
         let mut ref_copies: Vec<(LayoutId, V, Value), A> = Vec::new_in(self.alloc);
         for (i, &(v, lay, pass, moved)) in arg_vals.iter().enumerate() {
-            if pass == Pass::Ref {
+            if matches!(pass, Pass::Ref | Pass::Memory { .. }) {
                 let dst_ptr = ref_match
                     .get(i)
                     .copied()
                     .flatten()
-                    .ok_or(self.malformed("a `Pass::Ref` tail-call arg without a matched buffer"))?;
+                    .ok_or(self.malformed("an indirect tail-call arg without a matched buffer"))?;
+                if matches!(v, V::Mem { ptr, off: 0, .. } if ptr == dst_ptr) {
+                    // Zero-copy direct forwarding: argument already lives in its target buffer.
+                    values.push(dst_ptr);
+                    continue;
+                }
                 let src = match v {
-                    V::Mem { ptr, .. } if self.ref_params.iter().any(|&(rp, _, _)| rp == ptr) => {
+                    V::Mem { ptr, .. } if caller_bufs.iter().any(|&(rp, _, _)| rp == ptr) => {
                         let tmp = self.new_slot(lay, SlotKind::Temp)?;
                         let tptr = self.b.slot_addr(tmp);
                         self.store_v(tptr, 0, lay, v)?;
@@ -1045,10 +1278,15 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
     fn write_call_result(&mut self, r: Value, result: ResultTo) -> Result<(), BuildError> {
         match result {
             ResultTo::Nothing => {}
-            ResultTo::Value { dest, lay } => self.write(dest, V::One(r), lay)?,
+            ResultTo::Value { dest, lay } => {
+                self.assume_layout_scalar(r, lay);
+                self.write(dest, V::One(r), lay)?;
+            }
             ResultTo::Wide { dest, lay } => {
                 let data = self.b.project(r, 0);
                 let metadata = self.b.project(r, 1);
+                let dest_ty = self.place_ty(dest)?;
+                self.assume_wide_invariants(dest_ty, lay, data, metadata)?;
                 self.write(dest, V::Two(data, metadata), lay)?;
             }
             ResultTo::Memory { temp: None, .. } => {}
@@ -1078,11 +1316,37 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     self.write(dest, x, lay)?;
                 }
             }
+            ResultTo::Hfa { dest, lay, ty, count } => {
+                let (ptr, temp_slot) = match self.dest_memory(dest)? {
+                    Some(ptr) => (ptr, None),
+                    None => {
+                        let slot = self.new_slot(lay, SlotKind::Temp)?;
+                        (self.b.slot_addr(slot), Some(slot))
+                    }
+                };
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                if count == 1 {
+                    self.b.store(Flags::NONE, r, ptr, 0, MemAttrs::aligned(elem_align));
+                } else {
+                    for k in 0..u32::from(count) {
+                        let lane = self.b.project(r, k);
+                        let off = i32::try_from(k).unwrap_or(0) * elem_bytes;
+                        self.b.store(Flags::NONE, lane, ptr, off, MemAttrs::aligned(elem_align));
+                    }
+                }
+                if let Some(slot) = temp_slot {
+                    let x = self.load_at(ptr, 0, lay)?;
+                    self.write(dest, x, lay)?;
+                    self.b.slot_dead(slot);
+                }
+            }
         }
         Ok(())
     }
 
-    /// The address of `dest` when it is memory already (`None`: a value local).
+    /// The address of `dest` when results can be written there directly. Value locals and
+    /// packed payloads require `write` to install the result.
     pub(crate) fn dest_memory(&mut self, dest: Place) -> Result<Option<Value>, BuildError> {
         let row = self.v.place(dest);
         if row.depth == 0 {
@@ -1093,6 +1357,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
             };
         }
         match self.resolve(dest)?.0 {
+            At::Mem { tbi: Some(_), .. } => Ok(None),
             At::Mem { ptr, off, .. } => Ok(Some(self.addr(ptr, off))),
             At::Val(_) => Err(self.malformed("a projection written through a value local")),
         }
@@ -1110,10 +1375,10 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
 
     /// The call itself, then its result and its edge on: a plain call, or an `invoke` whose
     /// normal block writes the result and whose landing goes to the cleanup.
-    fn emit(&mut self, to: Target, sig: SigId, values: &[Value], landing: Option<Landing>, result: ResultTo, target: Option<BodyBlock>) -> Result<(), BuildError> {
+    fn emit(&mut self, to: Target, call_flags: Flags, sig: SigId, values: &[Value], landing: Option<Landing>, result: ResultTo, target: Option<BodyBlock>) -> Result<(), BuildError> {
         let r = match landing {
             None => match to {
-                Target::Direct(r) => self.b.call(Flags::NONE, r, sig, values),
+                Target::Direct(r) => self.b.call(call_flags, r, sig, values),
                 Target::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, values),
             },
             Some(landing) => {
@@ -1128,7 +1393,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
                     Landing::Terminate => BlockKind::Terminate,
                 });
                 let r = match to {
-                    Target::Direct(r) => self.b.invoke(Flags::NONE, r, sig, values, normal, pad),
+                    Target::Direct(r) => self.b.invoke(call_flags, r, sig, values, normal, pad),
                     Target::Pointer(p) => self.b.invoke_indirect(Flags::NONE, p, sig, values, normal, pad),
                 };
                 self.b.begin(pad);
@@ -1181,7 +1446,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         if !self.needs_drop_of(g)? {
             return self.goto(target);
         }
-        let At::Mem { ptr, off, meta, .. } = at else {
+        let At::Mem { ptr, off, lay, meta, tbi } = at else {
             return Err(self.malformed("a drop of a value local (the frame holds it in memory)"));
         };
         let (instance, may_unwind) = self.lang_instance("drop_in_place", &[g])?;
@@ -1191,7 +1456,12 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let pointer = self.subst.ground.intern(PNode::Ptr(Mutbl::Mut, g)).map_err(|_| self.malformed("the ground table is full"))?;
         let plain = self.layout(pointer)?;
         let pass = self.pass_of(pointer)?;
-        let address = self.addr(ptr, off);
+        let address = if tbi.is_some() {
+            let payload = self.read_at(at)?;
+            self.in_memory(payload, lay)?.0
+        } else {
+            self.addr(ptr, off)
+        };
         let x = match meta {
             Some(m) => V::Two(address, m),
             None => V::One(address),
@@ -1207,7 +1477,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let (params, rets) = abi::sig_of_in(&passes, Pass::Ignore, self.alloc);
         let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(Target::Direct(r), sig, &values, landing, ResultTo::Nothing, Some(target))
+        self.emit(Target::Direct(r), Flags::NONE, sig, &values, landing, ResultTo::Nothing, Some(target))
     }
 
     /// `assert cond == expected`: a compare, a branch to `target`, and a cold block that calls
@@ -1231,7 +1501,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         let to = self.lir_block(target)?;
         let args = self.args_for(target)?;
         let cold = self.b.create_block(BlockKind::Cold);
-        self.b.br(Flags::NONE, holds, (to, &args), (cold, &[]));
+        self.b.br(Flags::EXPECT_TRUE, holds, (to, &args), (cold, &[]));
         self.b.begin(cold);
         let lang_name: &'static str = match kind {
             AssertKind::Overflow(op) => match op {
@@ -1262,7 +1532,7 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         }
         let sig = self.b.sig(Conv::C, Variadic::No, &ps, &[]);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(Target::Direct(r), sig, &vs, landing, ResultTo::Nothing, None)
+        self.emit(Target::Direct(r), Flags::NONE, sig, &vs, landing, ResultTo::Nothing, None)
     }
 
     /// The cold path of a bounds assert: `panic_bounds_check(index, len)`; the row's operands
@@ -1295,6 +1565,6 @@ impl<'a, A: Allocator + Copy> Cx<'a, '_, '_, A> {
         }
         let sig = self.b.sig(Conv::C, Variadic::No, &ps, &[]);
         let landing = self.landing(unwind, may_unwind);
-        self.emit(Target::Direct(r), sig, &values, landing, ResultTo::Nothing, None)
+        self.emit(Target::Direct(r), Flags::NONE, sig, &values, landing, ResultTo::Nothing, None)
     }
 }

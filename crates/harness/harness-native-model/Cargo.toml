@@ -1,5 +1,6 @@
 [package]
 name = "harness-native-model"
+workspace = "../../../apps"
 description = "harness-native's world: devices, objects and their terminals as flecs components and relations, and the systems that apply daemon messages"
 license = "Apache-2.0"
 publish = false
@@ -17,7 +18,6 @@ harness-native-flecs.workspace = true
 harness-native-api.workspace = true
 harness-vt.workspace = true
 harness-chat.workspace = true
-serde_json.workspace = true
 blaze-data.workspace = true
 blaze-hash.workspace = true
 blaze-own.workspace = true

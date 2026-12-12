@@ -5,7 +5,7 @@
 //!
 //! A CHANGE OF BEHAVIOUR (D114, 2026-11-16): before the one store, a command with no `HOME` ran
 //! with the machine store off and kept every record in the checkout's own store
-//! (`.blaze/v2/packs`). Now there is no checkout store: the one store is under the home, so no
+//! (`.blaze/packs`). Now there is no checkout store: the one store is under the home, so no
 //! `HOME` is `StoreFailure::NoHome`, and the command stops.
 
 use blaze_cas::plain::Settings;
@@ -36,7 +36,7 @@ fn command(io: &Io, nonce: u64) -> u32 {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let fs = io.need_fs().expect("files");
     let err = io.need_err().expect("err");
-    let home = Home::of(&cx, &fs, Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let root = fs.open_dir(&cx, &Path::new("one").expect("a path")).expect("the checkout");
     let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce }, blaze_own::testing::heap().alloc()).expect("the store opens");
     let found = old_home(&cx, &home, &root, "/one", &lent, &err).expect("the look");
@@ -44,23 +44,27 @@ fn command(io: &Io, nonce: u64) -> u32 {
     found
 }
 
-/// The home's `v2/own`, the checkout's `.blaze/v2/packs` and its `.blaze/v2/at` pointer file are
+/// The home's `own`, the checkout's `.blaze/packs` and its `.blaze/at` pointer file are
 /// each said once by name; the next command says nothing (the look is a root); all three are
 /// still there, untouched.
 #[test]
 fn the_old_home_is_reported_by_name_once_and_never_touched() {
     let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
-    let old = ["h/.blaze/v2/own/0123456789abcdef", "one/.blaze/v2/packs/fedcba9876543210", "one/.blaze/v2/at"];
+    let own_old = std::format!("h/{}/own/0123456789abcdef", blaze_paths::home::ROOT);
+    let packs_old = std::format!("one/{}/fedcba9876543210", blaze_paths::checkout::PACKS);
+    let at_old = std::format!("one/{}", blaze_paths::checkout::AT);
+    let old = [own_old.as_str(), packs_old.as_str(), at_old.as_str()];
     for path in old {
         write(&io, path);
     }
     write(&io, "one/Cargo.toml");
     assert_eq!(command(&io, 1), 3, "the first command's look");
     let said = stderr(&io);
-    for name in ["~/.blaze/v2/own", ".blaze/v2/packs", ".blaze/v2/at"] {
+    let home_own = std::format!("~/{}/own", blaze_paths::home::ROOT);
+    for name in [home_own.as_str(), blaze_paths::checkout::PACKS, blaze_paths::checkout::AT] {
         assert!(said.contains(name), "{name} not said by name: {said}");
     }
-    assert!(!said.contains("v2/shared"), "a folder not there was said: {said}");
+    assert!(!said.contains("shared"), "a folder not there was said: {said}");
     assert_eq!(command(&io, 2), 0, "the second command looked again");
     assert_eq!(stderr(&io), said, "the second command said more");
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");

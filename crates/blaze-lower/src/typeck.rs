@@ -15,7 +15,7 @@
 //! Types are the caller's ([`Types`]): a written type becomes a portable one only by
 //! resolving its paths, which is blaze-scope's work, not this crate's.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap};
 use blaze_typeck as tc;
 use blaze_typeck::{CheckError, ItemKey, Name, PTy, PTys, PortableTys};
 
@@ -544,6 +544,16 @@ pub struct TypeckBody<'a> {
     pub coroutine: Option<tc::CoroutineKind>,
     /// The `super let` statements, ascending (super_let.rs).
     pub super_lets: AVec<'a, StmtId>,
+    /// The `region r = expr;` statements, ascending (super_let.rs).
+    pub region_stmts: AVec<'a, StmtId>,
+    /// Synthetic `let` statements from `with name = expr { ... }`, ascending (super_let.rs).
+    pub with_stmts: AVec<'a, StmtId>,
+    /// `Expr::Block` nodes from `with name = expr { ... }`, ascending (super_let.rs).
+    pub with_blocks: AVec<'a, ExprId>,
+    /// Explicit `T in r` region tags on `let` / pattern annotations, sorted by `(PatId, Name)`.
+    pub pat_regions: AVec<'a, (PatId, Name)>,
+    /// Explicit `T in r` region tags on expression annotations (casts, etc.), sorted by `(ExprId, Name)`.
+    pub expr_regions: AVec<'a, (ExprId, Name)>,
     /// Every const term of the body left a hole ([`ConstGap`]), in the order met. Not empty:
     /// the body is checked, never checked clean.
     pub const_gaps: AVec<'a, ConstGap>,
@@ -562,14 +572,28 @@ pub struct TypeckBody<'a> {
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
     /// ascending by [`ExprId`] (`BodyView::loop_marks`, blaze-typeck rules/cost.rs).
     pub loop_marks: AVec<'a, (ExprId, tc::LoopCost)>,
+    /// `for pat in col_root.indices()` loop descriptors, ascending by `loop_expr`
+    /// (`BodyView::for_indices_loops`, blaze-typeck rules/control.rs & rules/soa_bounds.rs).
+    pub for_indices_loops: AVec<'a, tc::ForIndicesLoop>,
+    /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (ascending by
+    /// `ExprId`) so `blaze-typeck` synthesizes `.col_name_mut(&mut self) -> &mut [ColTy]` on
+    /// compiler-planned `Soa<T>` / `UnmanagedSoa<'id, T>`.
+    pub mut_method_bases: AVec<'a, (ExprId, Name)>,
     /// Unexpanded `inline for pat in iter { body }` sites lowered in this body (ascending by
     /// [`ExprId`]); `front2` uses each site's checked `iter` type to unroll the body before
     /// final checking and codegen.
     pub inline_fors: AVec<'a, InlineForSite>,
+    /// `requires(...)` precondition expression ids for this function body.
+    pub requires: AVec<'a, ExprId>,
+    /// `ensures(...)` postcondition expression ids for this function body.
+    pub ensures: AVec<'a, ExprId>,
+    /// Return-value binding pattern for `ensures`, if any.
+    pub ensures_ret: Option<PatId>,
 }
 
-/// Whether an `inline for` iterates over one aggregate, lockstep-zips two (`zip_fields(lhs, rhs)`),
-/// or iterates over the variants of an enum type (`variants::<T>()`).
+/// Whether an `inline for` / `for const` iterates over one aggregate, lockstep-zips two
+/// (`zip_fields(lhs, rhs)`), iterates over the variants of an enum type (`variants::<T>()`), or
+/// iterates over the fields of a struct/tuple/record type (`fields::<T>()` / `fields_of::<T>()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InlineForKind {
     /// `inline for pat in iter { body }`.
@@ -578,6 +602,8 @@ pub enum InlineForKind {
     Zip { lhs: ExprId, rhs: ExprId },
     /// `inline for pat in variants::<T>() { body }`.
     Variants { ty: PTy, ty_arg: TypeId },
+    /// `inline for pat in fields::<T>() { body }` / `for const pat in fields_of::<T>() { body }`.
+    Fields { ty: PTy, ty_arg: TypeId },
 }
 
 /// One lowered `inline for pat in iter { body }` expression recorded on [`TypeckBody`].
@@ -636,6 +662,16 @@ impl<'a> TypeckBody<'a> {
             let_regions: &self.let_regions,
             let_region_ties: &self.let_region_ties,
             loop_marks: &self.loop_marks,
+            for_indices_loops: &self.for_indices_loops,
+            mut_method_bases: &self.mut_method_bases,
+            requires: &self.requires,
+            ensures: &self.ensures,
+            ensures_ret: self.ensures_ret,
+            region_stmts: &self.region_stmts,
+            with_stmts: &self.with_stmts,
+            with_blocks: &self.with_blocks,
+            pat_regions: &self.pat_regions,
+            expr_regions: &self.expr_regions,
         }
     }
 }
@@ -921,6 +957,9 @@ struct Conv<'v, 't, 'x, 'y, 'a> {
     /// Per pattern: it is a slice's `..` (or the `..` under its `x @ ..`), the one `..` that is
     /// in a list and so has a type, the subslice's.
     slice_rest: Vec<bool, Alloc<'a>>,
+    /// Set when any `Expr::ReflectedField` (`x.[f]`) appeared in the body so post-`wire_inline_fors`
+    /// verification can refuse any `x.[f]` left outside a `for const` / `inline for` loop.
+    has_reflected_field: bool,
 }
 
 impl Conv<'_, '_, '_, '_, '_> {
@@ -989,7 +1028,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 break;
             }
             match self.v.ty(tid)? {
-                TypeRef::Ref { lifetime, inner, .. } => {
+                TypeRef::Ref { lifetime, inner, .. } | TypeRef::OutRef { lifetime, inner } => {
                     if let Some(nm) = lifetime
                         && let Some(kind) = classify(self.v, nm, &bound, bound_len)?
                     {
@@ -1011,7 +1050,8 @@ impl Conv<'_, '_, '_, '_, '_> {
                 TypeRef::Ptr { inner, .. }
                 | TypeRef::Array { elem: inner, .. }
                 | TypeRef::Slice(inner)
-                | TypeRef::Pat { base: inner, .. } => {
+                | TypeRef::Pat { base: inner, .. }
+                | TypeRef::Refined { base: inner, .. } => {
                     if let Some(next) = tc::ClosureParamRegion::push_step(path, 0)
                         && let Some(slot) = stack.get_mut(sp)
                     {
@@ -1262,10 +1302,14 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// does in Rust (lifetimes may be written without the types after them). The path
     /// segment or method scope places each written constant in its enclosing block.
     fn type_args(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> {
+        with alloc = *self.out.type_lists.allocator() { self.type_args_in(l, r, on) }
+    }
+
+    fn type_args_in(&mut self, l: List, r: BodyRange, on: ArgList) -> Result<(List, bool), Refused> using alloc: Alloc<'_> {
         let rows = self.v.rows(l)?;
-        let mut at: AVec<'_, PTy> = Vec::new_in(*self.out.type_lists.allocator());
+        let mut at = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PTy>| with alloc = alloc { v.free() });
         // Where each argument in `at` is written (BodyView::type_list_ranges), index for index.
-        let mut ranges: AVec<'_, tc::Range> = Vec::new_in(*self.out.type_list_ranges.allocator());
+        let mut ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
         for &n in rows {
             // The argument's place among the segment's type and const arguments: `at` holds
             // exactly those made before it.
@@ -1361,6 +1405,10 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// A body path; `anchors` admits a qualified path (`<T as Tr>::x`, `<T>::x`), which names a
     /// value only. `ns` is the namespace its site resolves it in ([`PathNs`]).
     fn path(&mut self, p: PathIdx, anchors: bool, ns: PathNs) -> Result<PathIdx, Refused> {
+        with alloc = *self.out.segments.allocator() { self.path_in(p, anchors, ns) }
+    }
+
+    fn path_in(&mut self, p: PathIdx, anchors: bool, ns: PathNs) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let r = self.v.path_range(p)?;
         let path = self.v.path(p)?;
         if let Some(l) = path.lang {
@@ -1372,12 +1420,12 @@ impl Conv<'_, '_, '_, '_, '_> {
             return Ok(at);
         }
         let Some(scope) = path.scope else { return self.refuse("a path with no scope", r) };
-        let mut segs: AVec<'_, tc::Segment> = Vec::new_in(*self.out.segments.allocator());
+        let mut segs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Segment>| with alloc = alloc { v.free() });
         // `::x` (the Reference, "Paths": a global path) starts at the root rustc names
         // `{{root}}`: the crate root in edition 2015, the extern prelude from 2018. The world's
         // resolution reads it as its first segment, as it reads `crate` and `super`.
         // Where each of `segs` is written (BodyView::segment_ranges); `{{root}}` is no text.
-        let mut seg_ranges: AVec<'_, tc::Range> = Vec::new_in(*self.out.segment_ranges.allocator());
+        let mut seg_ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
         if path.absolute {
             segs.push(tc::Segment { name: Name::of("{{root}}"), generic_args: List::EMPTY, has_args: false });
             seg_ranges.push(tc::Range::default());
@@ -1418,15 +1466,15 @@ impl Conv<'_, '_, '_, '_, '_> {
         // type's arguments ([`Types::alias_args`]: the alias expanded at the path).
         if anchor.is_none() {
             let lead = segs.len() - rest.len();
-            let mut expanded: AVec<'_, PTy> = Vec::new_in(*self.out.type_lists.allocator());
+            let mut expanded = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PTy>| with alloc = alloc { v.free() });
             let named = {
-                let mut written: AVec<'_, &[PTy]> = Vec::new_in(*self.out.type_lists.allocator());
+                let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<&[PTy]>| with alloc = alloc { v.free() });
                 for s in &segs[lead..] {
                     let (from, to) = (s.generic_args.start as usize, s.generic_args.start as usize + s.generic_args.len as usize);
                     let Some(args) = self.out.type_lists.get(from..to) else { return self.refuse("a segment's arguments past the body's lists", r) };
                     written.push(args);
                 }
-                self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| expanded.push(t))?
+                self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| with alloc = alloc { expanded.push(t) })?
             };
             if let Some(i) = named {
                 let Some(seg) = segs.get_mut(lead + i as usize) else { return self.refuse("a type alias's segment past its path", r) };
@@ -1451,13 +1499,17 @@ impl Conv<'_, '_, '_, '_, '_> {
 
     /// The trait of a path anchor, `Tr` of `<T as Tr>::x`, as a path with no anchor of its own.
     fn trait_path(&mut self, p: PathIdx, scope: ScopeId) -> Result<PathIdx, Refused> {
+        with alloc = *self.out.segments.allocator() { self.trait_path_in(p, scope) }
+    }
+
+    fn trait_path_in(&mut self, p: PathIdx, scope: ScopeId) -> Result<PathIdx, Refused> using alloc: Alloc<'_> {
         let r = self.v.path_range(p)?;
         let path = self.v.path(p)?;
         if path.lang.is_some() {
             return self.refuse("a lang item's path as an anchor's trait", r);
         }
-        let mut segs: AVec<'_, tc::Segment> = Vec::new_in(*self.out.segments.allocator());
-        let mut seg_ranges: AVec<'_, tc::Range> = Vec::new_in(*self.out.segment_ranges.allocator());
+        let mut segs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Segment>| with alloc = alloc { v.free() });
+        let mut seg_ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
         if path.absolute {
             segs.push(tc::Segment { name: Name::of("{{root}}"), generic_args: List::EMPTY, has_args: false });
             seg_ranges.push(tc::Range::default());
@@ -1486,9 +1538,9 @@ impl Conv<'_, '_, '_, '_, '_> {
         p: PathIdx,
         rows: &[Node],
         r: BodyRange,
-        segs: &mut AVec<'_, tc::Segment>,
-        ranges: &mut AVec<'_, tc::Range>,
-    ) -> Result<(), Refused> {
+        segs: &mut cap::Vec<tc::Segment>,
+        ranges: &mut cap::Vec<tc::Range>,
+    ) -> Result<(), Refused> using alloc: Alloc<'_> {
         // Each row's index among ALL of `p`'s segment rows ([`ArgAt::segment`]): `rows` is a
         // suffix of them.
         let all = self.v.segments(self.v.path(p)?)?.len();
@@ -1568,9 +1620,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 tc::Expr::Match { scrutinee, arms: List { start, len: arms.len } }
             }
-            Expr::Loop { body, cost, .. } => {
+            Expr::Loop { body, source, cost } => {
                 if cost != tc::LoopCost::Normal {
                     self.out.loop_marks.push((e, cost));
+                }
+                if let LoopSource::ForIndices { pat, col_root } = source {
+                    self.out.for_indices_loops.push(tc::ForIndicesLoop { loop_expr: e, pat, col_root });
                 }
                 tc::Expr::Loop { body }
             }
@@ -1592,6 +1647,12 @@ impl Conv<'_, '_, '_, '_, '_> {
                 // Ascending: expressions are converted in id order (`to_typeck`). An entry out of
                 // order is never misread: blaze-typeck's binary search returns only `e`'s own.
                 self.out.method_name_ranges.push((e, range(self.v.site(self.v.name_range(m.name)?)?)));
+                if let Ok(raw) = self.v.name_text(m.name) {
+                    let text = raw.strip_prefix("r#").unwrap_or(raw);
+                    if let Some(base) = text.strip_suffix("_mut") && !base.is_empty() {
+                        self.out.mut_method_bases.push((e, Name::of(base)));
+                    }
+                }
                 tc::Expr::MethodCall {
                     receiver: m.receiver,
                     name: self.name(m.name)?,
@@ -1608,8 +1669,10 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::AssignOp { op, lhs, rhs } => tc::Expr::AssignOp { op, lhs, rhs },
             Expr::Ref { mutbl, operand, raw: true } => tc::Expr::RawRef { mutbl, operand },
             Expr::Ref { mutbl, operand, raw: false } => tc::Expr::Ref { mutbl, operand },
+            Expr::OutRef { operand } => tc::Expr::OutRef { operand },
             Expr::Cast { operand, ty } => {
                 let made = self.ty(ty)?;
+                self.record_expr_type_regions(e, ty)?;
                 if matches!(self.tys.view().node(made), Ok(tc::PNode::FnPtr(..))) {
                     let mut inner = operand;
                     while let Expr::Paren(next) = self.v.expr(inner)? {
@@ -1687,7 +1750,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 // its one reader) is knowable from its text only when it writes every field: no
                 // base. `{ a: 9, ..base }` is the base's record type (state 1); `{ a: 1, .. }`
                 // and `{ .. }` are the EXPECTED record type's, whose unwritten fields take its
-                // defaults (state 3; docs/v2/plan/design/records.md, "Values"). Their names here
+                // defaults (state 3; docs/plan/design/records.md, "Values"). Their names here
                 // are a subset, so a schema filed from them would quietly drop the `..`: none is
                 // filed. With no record type expected such a literal is ill-formed (defaults of
                 // which type?), a user's error for the checker to name at the literal.
@@ -1706,6 +1769,10 @@ impl Conv<'_, '_, '_, '_, '_> {
                 tc::Expr::Record { fields: List { start, len: fields.len }, base }
             }
             Expr::Index { base, index } => tc::Expr::Index { base, index },
+            Expr::ReflectedField { base, field } => {
+                self.has_reflected_field = true;
+                tc::Expr::Index { base, index: field }
+            }
             Expr::Closure { row } => {
                 let c = Closure::decode(self.v.row(row)?)?;
                 let is_async = match (c.kind, c.source) {
@@ -1775,6 +1842,9 @@ impl Conv<'_, '_, '_, '_, '_> {
                 } else if let Some(ty_arg) = variants_call(self.v, iter)? {
                     let ty = self.ty(ty_arg)?;
                     InlineForKind::Variants { ty, ty_arg }
+                } else if let Some(ty_arg) = fields_call(self.v, iter)? {
+                    let ty = self.ty(ty_arg)?;
+                    InlineForKind::Fields { ty, ty_arg }
                 } else {
                     InlineForKind::Single { iter }
                 };
@@ -1918,6 +1988,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             for _ in 0..16 {
                 match self.v.expr(eid)? {
                     Expr::Paren(inner) => eid = inner,
+                    Expr::Block { tail: Some(inner), kind: BlockKind::Plain | BlockKind::Unsafe, .. } => eid = inner,
                     _ => break,
                 }
             }
@@ -1934,9 +2005,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                         self.out.closure_param_regions.truncate(before);
                     }
                 }
-                Expr::Ref { operand, raw: false, .. } => {
+                Expr::Ref { operand, raw: false, .. } | Expr::OutRef { operand } => {
                     let next = match self.v.ty(tid)? {
-                        TypeRef::Ref { inner, .. } if peel.is_empty() => Some((inner, LetPeel::NONE)),
+                        TypeRef::Ref { inner, .. } | TypeRef::OutRef { inner, .. } if peel.is_empty() => {
+                            Some((inner, LetPeel::NONE))
+                        }
                         _ => peel.then(LetLayer::Ref).map(|p| (tid, p)),
                     };
                     if let Some((t, p)) = next
@@ -2060,6 +2133,9 @@ impl Conv<'_, '_, '_, '_, '_> {
         Ok(match self.v.stmt(s)? {
             Stmt::Let { pat, ty, init, else_ } => {
                 let lowered_ty = self.opt_ty(ty)?;
+                if let Some(tid) = ty {
+                    self.record_pat_type_regions(pat, tid)?;
+                }
                 if let (Some(tid), Some(init_e)) = (ty, init) {
                     self.record_let_fn_ptr_regions(tid, init_e)?;
                 }
@@ -2080,6 +2156,121 @@ impl Conv<'_, '_, '_, '_, '_> {
             Stmt::Item { .. } => tc::Stmt::Item,
         })
     }
+
+    /// Collects all `region` names from any `TypeRef::InRegion { ty, region }` inside `root`,
+    /// recording them for every binding pattern inside `pat` (or `pat` itself).
+    fn record_pat_type_regions(&mut self, pat: PatId, root: TypeId) -> Result<(), Refused> {
+        let mut names = [Name(0); 16];
+        let count = collect_type_regions(self.v, root, &mut names)?;
+        if count == 0 {
+            return Ok(());
+        }
+        // Record against the root pattern and any direct binding sub-patterns (e.g. `let x: T in r`).
+        let mut pstack = [PatId(0); 32];
+        let mut sp = 1usize;
+        pstack[0] = pat;
+        let mut steps = 0usize;
+        while sp > 0 && steps < 128 {
+            sp -= 1;
+            steps += 1;
+            let p = pstack[sp];
+            for &nm in &names[..count] {
+                self.out.pat_regions.push((p, nm));
+            }
+            match self.v.pat(p)? {
+                Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } | Pat::Box(s) => {
+                    if sp < pstack.len() {
+                        pstack[sp] = s;
+                        sp += 1;
+                    }
+                }
+                Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
+                    for &id in self.v.ids(elems)? {
+                        if sp < pstack.len() {
+                            pstack[sp] = PatId(id);
+                            sp += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn record_expr_type_regions(&mut self, expr: ExprId, root: TypeId) -> Result<(), Refused> {
+        let mut names = [Name(0); 16];
+        let count = collect_type_regions(self.v, root, &mut names)?;
+        for &nm in &names[..count] {
+            self.out.expr_regions.push((expr, nm));
+        }
+        Ok(())
+    }
+}
+
+/// Bounded iterative walk over `TypeRef` extracting all `region` names from any
+/// `TypeRef::InRegion { ty, region }` inside `root` (including generic arguments, tuples,
+/// arrays, slices, references, and unions).
+pub fn collect_type_regions(v: &View<'_>, root: TypeId, out: &mut [Name]) -> Result<usize, BadRow> {
+    let mut stack = [TypeId(0); 64];
+    let mut sp = 1usize;
+    stack[0] = root;
+    let mut count = 0usize;
+    let mut steps = 0usize;
+    while sp > 0 && steps < 512 && count < out.len() {
+        sp -= 1;
+        steps += 1;
+        let tid = stack[sp];
+        match v.ty(tid)? {
+            TypeRef::InRegion { ty, region } => {
+                let nm = Name(v.name(region)?);
+                if !out[..count].contains(&nm) && count < out.len() {
+                    out[count] = nm;
+                    count += 1;
+                }
+                if sp < stack.len() {
+                    stack[sp] = ty;
+                    sp += 1;
+                }
+            }
+            TypeRef::Ref { inner, .. }
+            | TypeRef::Ptr { inner, .. }
+            | TypeRef::Slice(inner)
+            | TypeRef::Array { elem: inner, .. }
+            | TypeRef::For { inner, .. }
+            | TypeRef::Pat { base: inner, .. }
+            | TypeRef::Refined { base: inner, .. } => {
+                if sp < stack.len() {
+                    stack[sp] = inner;
+                    sp += 1;
+                }
+            }
+            TypeRef::Tuple(l) | TypeRef::Union(l) => {
+                for &id in v.ids(l)?.iter().rev() {
+                    if sp < stack.len() {
+                        stack[sp] = TypeId(id);
+                        sp += 1;
+                    }
+                }
+            }
+            TypeRef::Path(p) => {
+                let path = v.path(p)?;
+                for &row in v.rows(path.segments)?.iter().rev() {
+                    let seg = Segment::decode(row)?;
+                    for &arg_row in v.rows(seg.args)?.iter().rev() {
+                        if let GenericArg::Type(t) = GenericArg::decode(arg_row)? {
+                            if sp < stack.len() {
+                                stack[sp] = t;
+                                sp += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(count)
 }
 
 /// Converts the body record `view` (filed as `owner`) to blaze-typeck's form, its written
@@ -2150,6 +2341,11 @@ pub fn to_typeck<'a>(
         pat_editions: Vec::new_in(alloc),
         coroutine: None,
         super_lets: crate::super_let::super_lets(view, alloc),
+        region_stmts: crate::super_let::region_stmts(view, alloc),
+        with_stmts: crate::super_let::with_stmts(view, alloc),
+        with_blocks: crate::super_let::with_blocks(view, alloc),
+        pat_regions: Vec::new_in(alloc),
+        expr_regions: Vec::new_in(alloc),
         const_gaps: Vec::new_in(alloc),
         record_expr_schemas: Vec::new_in(alloc),
         closure_param_regions: Vec::new_in(alloc),
@@ -2158,7 +2354,12 @@ pub fn to_typeck<'a>(
         let_regions: Vec::new_in(alloc),
         let_region_ties: Vec::new_in(alloc),
         loop_marks: Vec::new_in(alloc),
+        for_indices_loops: Vec::new_in(alloc),
+        mut_method_bases: Vec::new_in(alloc),
         inline_fors: Vec::new_in(alloc),
+        requires: Vec::new_in(alloc),
+        ensures: Vec::new_in(alloc),
+        ensures_ret: view.ensures_ret(),
     };
     let mut slice_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(view.pats.len(), alloc);
     slice_rest.resize(view.pats.len(), false);
@@ -2177,7 +2378,7 @@ pub fn to_typeck<'a>(
             }
         }
     }
-    let mut c = Conv { v: view, tys, types, out, slice_rest };
+    let mut c = Conv { v: view, tys, types, out, slice_rest, has_reflected_field: false };
     // An async fn's body: checked against its written return type, `()` when none is written.
     if view.head[head::FLAGS] & crate::machine::sig::ASYNC != 0 {
         let output = match unopt(view.head[head::TY]) {
@@ -2194,6 +2395,12 @@ pub fn to_typeck<'a>(
             Some(p) => c.out.params.push(PatId(p)),
             None => return Err(Refused::Form { what: "a parameter with no pattern", range: Default::default() }),
         }
+    }
+    for &id in view.requires()? {
+        c.out.requires.push(ExprId(id));
+    }
+    for &id in view.ensures()? {
+        c.out.ensures.push(ExprId(id));
     }
     // Each expression's edition is its first word's (rustc's `expr.span.edition()`): a word a
     // macro wrote is in its defining crate's edition (the mark's), any other the body's;
@@ -2243,8 +2450,22 @@ pub fn to_typeck<'a>(
     // One `let` per pattern (`BodyView::let_ties` binary-searches); its ties stay where they
     // were pushed.
     c.out.let_regions.sort_unstable_by_key(|r| r.pat.0);
+    c.out.pat_regions.sort_unstable();
+    c.out.pat_regions.dedup();
+    c.out.expr_regions.sort_unstable();
+    c.out.expr_regions.dedup();
     if !c.out.inline_fors.is_empty() {
         wire_inline_fors(&mut c.out, alloc);
+    }
+    if c.has_reflected_field {
+        for i in 0..view.exprs.len() {
+            if matches!(view.expr(ExprId(len(i)))?, Expr::ReflectedField { .. })
+                && !matches!(c.out.exprs.get(i), Some(tc::Expr::Missing))
+            {
+                let r = view.expr_range(ExprId(len(i)))?;
+                return c.refuse("a reflected field access `x.[f]` outside a `for const` / `inline for` loop", r);
+            }
+        }
     }
     Ok(c.out)
 }
@@ -2280,8 +2501,8 @@ fn zip_fields_call(v: &View<'_>, iter: ExprId) -> Result<Option<(ExprId, ExprId)
     Ok(Some((ExprId(lhs), ExprId(rhs))))
 }
 
-/// Recognizes `variants::<T>()` as an `inline for` iterable, returning `T`.
-fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> {
+/// Recognizes `<expected_name>::<T>()` as an `inline for` iterable, returning `T`.
+fn type_iter_call(v: &View<'_>, iter: ExprId, expected_name: &str) -> Result<Option<TypeId>, Refused> {
     let Expr::Call { callee, args } = v.expr(iter)? else {
         return Ok(None);
     };
@@ -2305,10 +2526,84 @@ fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> 
     let Some(name) = s.name else {
         return Ok(None);
     };
-    if v.name_text(name)? != "variants" {
+    if v.name_text(name)? != expected_name {
         return Ok(None);
     }
     let [arg_row] = *v.rows(s.args)? else {
+        return Ok(None);
+    };
+    let GenericArg::Type(ty_arg) = GenericArg::decode(arg_row)? else {
+        return Ok(None);
+    };
+    Ok(Some(ty_arg))
+}
+
+/// Recognizes `variants::<T>()` as an `inline for` iterable, returning `T`.
+fn variants_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> {
+    type_iter_call(v, iter, "variants")
+}
+
+/// Recognizes `fields::<T>()`, `fields_of::<T>()`, and qualified `..::reflect::fields_of::<T>()`
+/// (such as `bstd::reflect::fields_of::<T>()` and `core::reflect::fields_of::<T>()`) as an
+/// `inline for` / `for const` iterable, returning `T`.
+fn fields_call(v: &View<'_>, iter: ExprId) -> Result<Option<TypeId>, Refused> {
+    let Expr::Call { callee, args } = v.expr(iter)? else {
+        return Ok(None);
+    };
+    if args.len != 0 {
+        return Ok(None);
+    }
+    let Expr::Path(p) = v.expr(callee)? else {
+        return Ok(None);
+    };
+    let path = v.path(p)?;
+    if path.lang.is_some() {
+        return Ok(None);
+    }
+    let segs = v.segments(path)?;
+    let Some((last_raw, prefix)) = segs.split_last() else {
+        return Ok(None);
+    };
+    let last = Segment::decode(*last_raw)?;
+    if last.kind != SegKind::Ident || !last.has_args || last.parenthesized {
+        return Ok(None);
+    }
+    let Some(last_name) = last.name else {
+        return Ok(None);
+    };
+    let last_text = v.name_text(last_name)?;
+    if prefix.is_empty() {
+        if path.absolute || !matches!(last_text, "fields" | "fields_of") {
+            return Ok(None);
+        }
+    } else {
+        if last_text != "fields_of" {
+            return Ok(None);
+        }
+        let Some(prev_raw) = prefix.last() else {
+            return Ok(None);
+        };
+        let prev = Segment::decode(*prev_raw)?;
+        let Some(prev_name) = prev.name else {
+            return Ok(None);
+        };
+        if prev.kind != SegKind::Ident || prev.has_args || prev.parenthesized || v.name_text(prev_name)? != "reflect" {
+            return Ok(None);
+        }
+        for &seg_raw in prefix {
+            let seg = Segment::decode(seg_raw)?;
+            if seg.has_args
+                || seg.parenthesized
+                || !matches!(
+                    seg.kind,
+                    SegKind::Ident | SegKind::Crate | SegKind::Super | SegKind::SelfMod | SegKind::DollarCrate
+                )
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let [arg_row] = *v.rows(last.args)? else {
         return Ok(None);
     };
     let GenericArg::Type(ty_arg) = GenericArg::decode(arg_row)? else {
@@ -2382,7 +2677,7 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
                     };
                 }
             }
-            InlineForKind::Variants { .. } => {
+            InlineForKind::Variants { .. } | InlineForKind::Fields { .. } => {
                 if let Some(call_slot) = out.exprs.get_mut(site.iter.ix()) {
                     let prev = core::mem::replace(call_slot, tc::Expr::Missing);
                     if let tc::Expr::Call { callee, .. } = prev
@@ -2428,6 +2723,7 @@ fn wire_inline_fors<'a>(out: &mut TypeckBody<'a>, alloc: Alloc<'a>) {
                     | tc::Expr::Unary { operand: x, .. }
                     | tc::Expr::Ref { operand: x, .. }
                     | tc::Expr::RawRef { operand: x, .. }
+                    | tc::Expr::OutRef { operand: x }
                     | tc::Expr::Cast { operand: x, .. }
                     | tc::Expr::Await(x)
                     | tc::Expr::Do(x)
@@ -2877,4 +3173,208 @@ pub fn pattern_type(
         n += 1;
     }
     Ok(tys.pattern(base, base, bits, &pairs[..n])?)
+}
+
+/// One `R: Lacks<field>` row-disjointness bound extracted from a signature's generic parameters
+/// or `where` clauses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LoweredLacks<'a> {
+    /// Text of the row type parameter (e.g. `"R"`).
+    pub row_name: &'a str,
+    /// Unquoted field name proven absent from the row tail (e.g. `"hp"`).
+    pub field: &'a str,
+}
+
+/// Unquotes a Rust string literal (`"hp"` -> `Some("hp")`); returns `None` if not a quoted string.
+fn unquote_str_lit(s: &str) -> Option<&str> {
+    let inner = s.trim().strip_prefix('"')?.strip_suffix('"')?;
+    if !inner.is_empty() && !inner.contains('\\') && !inner.contains('"') {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+/// If `bound` is a `Lacks<...>` bound (`Lacks<"hp">`, `Lacks<hp>`, `Lacks<"a", "b">`), appends
+/// each lacked field name to `out` and returns `true`; otherwise returns `false`.
+pub fn lacks_fields_of_bound<'a>(
+    view: &View<'a>,
+    bound: Bound,
+    out: &mut Vec<&'a str, Alloc<'a>>,
+) -> Result<bool, Refused> {
+    let Bound::Trait { ty, .. } = bound else { return Ok(false) };
+    let TypeRef::Path(path_idx) = view.ty(ty)? else { return Ok(false) };
+    let path = view.path(path_idx)?;
+    let segs = view.rows(path.segments)?;
+    let Some(&last_row) = segs.last() else { return Ok(false) };
+    let seg = Segment::decode(last_row)?;
+    let Some(seg_name) = seg.name else { return Ok(false) };
+    if view.name_text(seg_name)? != "Lacks" {
+        return Ok(false);
+    }
+    for &arg_row in view.rows(seg.args)? {
+        match GenericArg::decode(arg_row)? {
+            GenericArg::Const(c) => {
+                let raw = view.text_at(view.const_range(c)?)?;
+                if let Some(field) = unquote_str_lit(raw) {
+                    out.push(field);
+                }
+            }
+            GenericArg::Type(t) => {
+                let raw = view.text_at(view.type_range(t)?)?.trim();
+                if let Some(field) = unquote_str_lit(raw) {
+                    out.push(field);
+                } else if !raw.is_empty() {
+                    out.push(raw);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
+/// Extracts every `Lacks<field>` row-disjointness predicate declared on `view`'s generic
+/// parameters (`fn f<R: Lacks<"hp">>`) and `where` clauses (`where R: Lacks<"hp">`).
+pub fn extract_lacks_bounds<'a>(
+    view: &View<'a>,
+    alloc: Alloc<'a>,
+) -> Result<Vec<LoweredLacks<'a>, Alloc<'a>>, Refused> {
+    let mut out = Vec::new_in(alloc);
+    let mut scratch = Vec::new_in(alloc);
+
+    for &row in view.rows(view.list(head::GENERICS))? {
+        if let GenericParam::Type { name, bounds, .. } = GenericParam::decode(row)? {
+            let row_name = view.name_text(name)?;
+            for &brow in view.rows(bounds)? {
+                scratch.clear();
+                if lacks_fields_of_bound(view, Bound::decode(brow)?, &mut scratch)? {
+                    for &field in scratch.iter() {
+                        out.push(LoweredLacks { row_name, field });
+                    }
+                }
+            }
+        }
+    }
+
+    for &row in view.rows(view.list(head::WHERE))? {
+        if let WherePred::Type { ty, bounds, .. } = WherePred::decode(row)? {
+            let row_name = view.text_at(view.type_range(ty)?)?.trim();
+            for &brow in view.rows(bounds)? {
+                scratch.clear();
+                if lacks_fields_of_bound(view, Bound::decode(brow)?, &mut scratch)? {
+                    for &field in scratch.iter() {
+                        out.push(LoweredLacks { row_name, field });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Lowers a `TypeRef::Record(fields)` (closed `{ a: A, b: B }`, spread `{ ..Base, c: C }`, or
+/// open row-polymorphic `{ a: A, b: B, ..R }`) into `tys` in deterministic canonical UTF-8 field
+/// order, registering its [`tc::RecordSchema`] (closed or open) on `tys`.
+///
+/// Closed records intern `PNode::Record(closed_schema, [f0, .., fn])`; open records intern
+/// `PNode::Record(open_schema, [f0, .., fn, tail_ty])` where `tail_ty` is the row variable `R`.
+pub fn lower_record_type_ref(
+    view: &View<'_>,
+    fields: List,
+    range: blaze_surface::Range,
+    types: &mut dyn Types,
+    tys: &mut PortableTys<'_>,
+) -> Result<PTy, Refused> {
+    let rows = view.rows(fields)?;
+    let alloc = tys.alloc();
+    let mut merged: Vec<(&str, Name, PTy), Alloc<'_>> = Vec::with_capacity_in(rows.len(), alloc);
+    let mut row_tail: Option<PTy> = None;
+
+    for &row in rows {
+        let f = Field::decode(row)?;
+        let kid_ty = types.ty(view, f.ty, tys)?;
+        match f.name {
+            Some(nm) => {
+                let text = view.name_text(nm)?;
+                let name = Name::of(text);
+                if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == name) {
+                    *slot = (text, name, kid_ty);
+                } else {
+                    merged.push((text, name, kid_ty));
+                }
+            }
+            None => {
+                let tv = tys.view();
+                if let Ok(tc::PNode::Record(base_schema, base_list)) = tv.node(kid_ty) {
+                    let base_names = tv.record_names(base_schema).ok_or(Refused::Form {
+                        what: "record spread target has no registered schema",
+                        range,
+                    })?;
+                    let base_tys = tv.list(base_list)?;
+                    let explicit_n = base_names.len();
+                    if tc::RecordSchema::is_open_arity(explicit_n, base_list.len) {
+                        if row_tail.is_some() {
+                            return Err(Refused::Form {
+                                what: "record type cannot have more than one open row tail (`..R`)",
+                                range,
+                            });
+                        }
+                        let Some(&tail) = base_tys.get(explicit_n) else {
+                            return Err(Refused::Form {
+                                what: "record spread missing open row tail",
+                                range,
+                            });
+                        };
+                        row_tail = Some(tail);
+                    } else if base_tys.len() != explicit_n {
+                        return Err(Refused::Form {
+                            what: "record spread field count mismatch",
+                            range,
+                        });
+                    }
+                    // Copy base field pairs out before dropping `tv`.
+                    let mut spread_fields: Vec<(Name, PTy), Alloc<'_>> = Vec::with_capacity_in(explicit_n, alloc);
+                    for (&bnm, &bty) in base_names.iter().zip(base_tys.iter()) {
+                        spread_fields.push((bnm, bty));
+                    }
+                    for (bnm, bty) in spread_fields {
+                        if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == bnm) {
+                            slot.2 = bty;
+                        } else {
+                            merged.push(("", bnm, bty));
+                        }
+                    }
+                } else {
+                    if row_tail.is_some() {
+                        return Err(Refused::Form {
+                            what: "record type cannot have more than one open row tail (`..R`)",
+                            range,
+                        });
+                    }
+                    row_tail = Some(kid_ty);
+                }
+            }
+        }
+    }
+
+    merged.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sorted_names: Vec<Name, Alloc<'_>> = Vec::with_capacity_in(merged.len(), alloc);
+    let mut sorted_tys: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(merged.len() + usize::from(row_tail.is_some()), alloc);
+    for &(_, nm, fty) in merged.iter() {
+        sorted_names.push(nm);
+        sorted_tys.push(fty);
+    }
+    let schema = match row_tail {
+        Some(tail_ty) => {
+            sorted_tys.push(tail_ty);
+            tc::RecordSchema::of_open_sorted_names(&sorted_names)
+        }
+        None => tc::RecordSchema::of_sorted_names(&sorted_names),
+    };
+    tys.register_record_schema(schema, &sorted_names)
+        .map_err(|_| Refused::Check(tc::CheckError::Limit(tc::Limit::Table)))?;
+    let list = tys.intern_list(&sorted_tys)?;
+    Ok(tys.intern(tc::PNode::Record(schema, list))?)
 }

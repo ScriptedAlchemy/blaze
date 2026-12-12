@@ -1,4 +1,4 @@
-//! File calls made on the asker's own thread (docs/v2/plan/design/std.md, "End state:
+//! File calls made on the asker's own thread (docs/plan/design/std.md, "End state:
 //! efficiency", pieces 7 and 11): a native driver whose file calls are blocking calls on its
 //! threads ([`crate::kqueue::Kqueue`]) hands out an [`Inline`], and its asker makes the call
 //! itself, with no queue, no lock and no thread hop, through the same function the driver's
@@ -109,6 +109,7 @@ pub fn inline_op(effect: &Effect) -> Option<&'static str> {
         Effect::ReadLink { .. } => Some("readlink"),
         Effect::Read { .. } => Some("read"),
         Effect::ReadAll { .. } => Some("read all"),
+        Effect::ReadAdvise { .. } => Some("read advise"),
         Effect::Append { .. } => Some("append"),
         Effect::WriteAt { .. } => Some("write at"),
         _ => None,
@@ -128,6 +129,7 @@ fn named(effect: &Effect) -> Option<FileName> {
         | Effect::ReadLink { file, .. }
         | Effect::Read { file, .. }
         | Effect::ReadAll { file, .. }
+        | Effect::ReadAdvise { file, .. }
         | Effect::Append { file, .. }
         | Effect::WriteAt { file, .. } => Some(file.share()),
         Effect::Entries { dir, .. } => dir.name().cloned(),
@@ -155,7 +157,28 @@ impl Inline {
         // The span's file, taken before the effect moves into the call.
         let file = named(&effect);
         let done = crate::lock::io_wait(op, file.as_ref().map_or(NO_ONE_FILE, FileName::as_str), || {
-            super::run(&self.root, &self.kept, effect)
+            match effect {
+                Effect::Read { file, at, len, .. } => {
+                    let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
+                    crate::fs::read_file_at(&opened, at, len)
+                        .map(Done::Read)
+                        .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))
+                }
+                Effect::WriteAt { file, at, bytes, .. } => {
+                    let opened = self.kept.writable(&self.root, &file, crate::Cache::Kept)?;
+                    crate::fs::write_from(&opened, &bytes, at)
+                        .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
+                    Ok(Done::Written)
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                Effect::ReadAdvise { file, offset, len, .. } => {
+                    let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
+                    crate::fs::read_advise_fd(&opened, offset, len)
+                        .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
+                    Ok(Done::Advised)
+                }
+                other => super::run(&self.root, &self.kept, other),
+            }
         });
         Now::Done(self.ended(done))
     }
@@ -174,10 +197,10 @@ impl Inline {
                 })
             }),
             Lent::At(offset) => crate::lock::io_wait("write at", file.as_str(), || {
-                super::at(&self.root, file, |path| {
-                    crate::fs::write_at(path, offset, bytes)?;
-                    Ok(Done::Written)
-                })
+                let opened = self.kept.writable(&self.root, file, crate::Cache::Kept)?;
+                crate::fs::write_from(&opened, bytes, offset)
+                    .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
+                Ok(Done::Written)
             }),
         };
         self.ended(done)

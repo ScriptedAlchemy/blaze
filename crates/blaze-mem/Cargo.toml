@@ -1,6 +1,6 @@
 [package]
 name = "blaze-mem"
-description = "blaze v2's memory, the way a game engine manages it: frame allocators per worker, request and revision arenas, pools with worker caches, reserved regions that never move, generational handles, and per-subsystem counters (docs/v2/plan/design/memory.md)"
+description = "blaze v2's memory, the way a game engine manages it: frame allocators per worker, request and revision arenas, pools with worker caches, reserved regions that never move, generational handles, and per-subsystem counters (docs/plan/design/memory.md)"
 publish = false
 
 version.workspace = true
@@ -26,11 +26,6 @@ blaze-swiss.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 blaze-sys.workspace = true
-
-# The tests' and the `huge` bench's oracle (a raw `mmap`, `perf_event_open`); no shipped code
-# names `libc` (the page size is blaze-sys's `facts::Aux`, os.rs).
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 blaze-sys.workspace = true

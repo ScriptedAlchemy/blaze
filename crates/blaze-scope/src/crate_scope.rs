@@ -20,17 +20,20 @@ use core::time::Duration;
 use blaze_core::lock::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
+use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::producer::{Expander, ProducerId};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, BVec, Bump};
 use blaze_surface::{BuildError, Edition, GlobEdge, Namespace, RecordBytes, ScopeBuilder, Unresolved, Visibility};
 
 use crate::asked::{Asked, Question, ReadListError, Stale};
 use crate::graph::{CrateGraph, CrateId, GraphCrate, GraphDep, Sysroot};
+use crate::guarded::guard;
 use crate::prepares::Prepares;
 use crate::resolve::{Built, CrateInput, CrateNames, NamesError, ResolveOpts, SourceTexts, resolve_one_with};
 use crate::scope_record::{DepRecord, Module, Parts, Reaches, ScopeOf, VariantsOf, Verified};
-use crate::task::{First, MacroBody, MacroSrc, Par, Variant};
+use crate::task::{MacroBody, MacroSrc, Par, Variant};
 
 /// A dependency as the resolution reads it: finished in this process, read from its record in
 /// place (the default) or decoded (the control form), or solved on demand, group by group (E13,
@@ -125,6 +128,13 @@ impl<'a> Dep<'a> {
             Dep::Record(d) => d.macros.get(&key).copied(),
             Dep::InPlace(r) => r.macro_of(key),
             Dep::Lazy(l) => l.macro_of(key),
+        }
+    }
+
+    pub(crate) fn macro_effect(self, key: ItemKey) -> Option<blaze_file_items::nested::MacroEffect> {
+        match self {
+            Dep::InPlace(r) => r.macro_effect(key),
+            Dep::Whole(_) | Dep::Record(_) | Dep::Lazy(_) => None,
         }
     }
 
@@ -257,6 +267,38 @@ pub struct CrateScope<'a> {
     pub(crate) asked: AVec<'a, Question<'a>>,
 }
 
+impl CrateScope<'_> {
+    /// Summarizes every question this solve asked of dependency records into per-`(crate_prefix,
+    /// module)` [`crate::asked::DepModuleRead`] entries with 128-bit Bloom masks.
+    pub fn dep_module_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepModuleRead> {
+        crate::asked::summarize_dep_reads(&self.asked, alloc)
+    }
+
+    /// Summarizes every question this solve asked of dependency records into exact per-symbol,
+    /// per-module, per-macro, and crate-facts [`crate::asked::DepExportRead`] entries.
+    pub fn dep_export_reads<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, crate::asked::DepExportRead> {
+        crate::asked::summarize_export_reads(&self.asked, alloc)
+    }
+
+    /// Returns the sorted, deduplicated list of foreign crate prefixes (`[u8; 8]`) semantically
+    /// referenced during this crate's name resolution and macro expansion (union of resolved
+    /// `extern crate` / `use` / glob / `#[macro_use]` / macro calls in [`CrateNames`] and every
+    /// dependency question asked in `self.asked`, excluding this crate's own prefix).
+    pub fn used_dep_prefixes<'b>(&self, alloc: Alloc<'b>) -> AVec<'b, [u8; 8]> {
+        let own = self.names.key.prefix();
+        let mut out: AVec<'b, [u8; 8]> = AVec::with_capacity_in(self.names.used_dep_prefixes.len() + 8, alloc);
+        for &p in self.names.used_dep_prefixes.iter() {
+            if p != own && p != [0u8; 8] {
+                out.push(p);
+            }
+        }
+        crate::asked::collect_semantic_dep_prefixes(&self.asked, own, &mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 /// The crates `deps`' records reach that none of `deps` is, sorted and without repeats: what
 /// [`resolve_crate`] would answer [`CrateScopeError::Need`] for, read from the records' heads
 /// in place before any record is checked, so a caller asks for them all before its first call
@@ -340,7 +382,7 @@ pub fn error_record<'b>(key: CrateItemKey, name: &str, edition: Edition, alloc: 
     let scope = ScopeBuilder::<'_, &str>::new_in(root, alloc).write(alloc)?;
     let modules = [Module { key: root, scope: &scope, chain: None }];
     crate::scope_record::write(
-        &Parts { key, root, edition, proc_key: None, errored: true, name, reaches: &[], modules: &modules, enums: &[], macros: &[] },
+        &Parts { key, root, edition, proc_key: None, errored: true, name, reaches: &[], modules: &modules, enums: &[], macros: &[], macro_effects: None },
         alloc,
     )
 }
@@ -460,6 +502,17 @@ pub(crate) fn write_records_opt<'a, 'b>(
     write_inner: bool,
     alloc: Alloc<'b>,
 ) -> Result<Records<'b>, BuildError> {
+    with alloc = alloc {
+        write_records_in(names, built, leak_private, write_inner)
+    }
+}
+
+fn write_records_in<'a, 'b>(
+    names: &CrateNames<'a>,
+    built: &Built<'_, 'a>,
+    leak_private: bool,
+    write_inner: bool,
+) -> Result<Records<'b>, BuildError> using alloc: Alloc<'b> {
     let own = names.key.prefix();
     let mut def_site = AVec::new_in(alloc);
     for m in names.tables.macros.values() {
@@ -476,13 +529,13 @@ pub(crate) fn write_records_opt<'a, 'b>(
     // Split ONLY the modules a dependent can actually walk into (BFS from `names.root` and
     // `outside.def_site`), allocating in `alloc` (the scratch frame). When `write_inner` is
     // `false`, private halves and unwalked modules are skipped completely.
-    let mut split: HashMap<ItemKey, (ScopeBuilder<'b, &'a str>, Option<ScopeBuilder<'b, &'a str>>), Alloc<'b>> = HashMap::new_in(alloc);
-    let mut named: HashMap<ItemKey, (), Alloc<'b>> = HashMap::new_in(alloc);
-    let mut work = AVec::new_in(alloc);
-    work.push(names.root);
-    work.extend_from_slice(&outside.def_site);
-    while let Some(m) = work.pop() {
-        if split.contains_key(&m) {
+    let mut split = guard(Map::new(), alloc);
+    let mut named = guard(Set::new(), alloc);
+    let mut work = guard(Vec::new(), alloc);
+    work.0.push(names.root);
+    work.0.extend_from_slice(&outside.def_site);
+    while let Some(m) = work.0.pop() {
+        if split.0.contains_key(&m) {
             continue;
         }
         let Some(done) = names.done.get(&m) else { continue };
@@ -533,18 +586,18 @@ pub(crate) fn write_records_opt<'a, 'b>(
             .chain(exports.traits.iter().map(|t| t.def.key))
             .chain(exports.macro_exports.iter().map(|t| t.def));
         for key in keys {
-            named.insert(key, ());
-            if key.0.0[..8] == own && names.done.contains_key(&key) && !split.contains_key(&key) {
-                work.push(key);
+            named.0.insert(key);
+            if key.0.0[..8] == own && names.done.contains_key(&key) && !split.0.contains_key(&key) {
+                work.0.push(key);
             }
         }
-        split.insert(m, (exports, inner));
+        split.0.insert(m, (exports, inner));
     }
     // A `#[macro_export]` macro is a binding of the root for other crates (its own crate does
     // not see it by path), and a dependent reads its definition by key.
     for (def, m) in names.tables.macros.iter() {
         if m.export {
-            named.insert(*def, ());
+            named.0.insert(*def);
         }
     }
     let add_reach = |key: ItemKey, out: &mut AVec<'b, CrateItemKey>| {
@@ -557,12 +610,12 @@ pub(crate) fn write_records_opt<'a, 'b>(
         }
     };
     if !write_inner {
-        let mut modules = AVec::from_iter_in(split.keys().copied(), alloc);
+        let mut modules = AVec::from_iter_in(split.0.keys().copied(), alloc);
         modules.sort_unstable();
         let mut exports_reach = AVec::new_in(alloc);
         let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
         for m in modules.iter() {
-            let Some((exports, _)) = split.get(m) else { continue };
+            let Some((exports, _)) = split.0.get(m) else { continue };
             for e in exports.bindings.iter() {
                 add_reach(e.binding.def.key, &mut exports_reach);
             }
@@ -573,12 +626,13 @@ pub(crate) fn write_records_opt<'a, 'b>(
         }
         for (def, m) in names.tables.macros.iter() {
             if let Some(dc) = m.dollar_crate
-                && named.contains_key(def)
+                && named.0.contains(def)
             {
                 add_reach(ItemKey(dc.0), &mut exports_reach);
             }
         }
-        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
+        let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
+        let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.0.contains(k), &macro_effects, alloc)?;
         return Ok(Records { exports, inner: RecordBytes::new_in(alloc) });
     }
     let mut modules = AVec::from_iter_in(names.done.keys().copied(), alloc);
@@ -589,7 +643,7 @@ pub(crate) fn write_records_opt<'a, 'b>(
     let mut exports_scopes = AVec::with_capacity_in(modules.len(), alloc);
     let mut inner_scopes = AVec::with_capacity_in(modules.len(), alloc);
     for m in modules.iter() {
-        if let Some((exports, inner)) = split.get(m) {
+        if let Some((exports, inner)) = split.0.get(m) {
             for e in exports.bindings.iter() {
                 add_reach(e.binding.def.key, &mut exports_reach);
             }
@@ -623,15 +677,16 @@ pub(crate) fn write_records_opt<'a, 'b>(
     }
     for (def, m) in names.tables.macros.iter() {
         if let Some(dc) = m.dollar_crate {
-            if named.contains_key(def) {
+            if named.0.contains(def) {
                 add_reach(ItemKey(dc.0), &mut exports_reach);
             } else {
                 add_reach(ItemKey(dc.0), &mut inner_reach);
             }
         }
     }
-    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.contains_key(k), alloc)?;
-    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.contains_key(k), alloc)?;
+    let macro_effects = crate::macro_effect::compute_crate_effects(names, Some(built), alloc);
+    let exports = write_part(names, &modules, &exports_scopes, &exports_reach, &|k| named.0.contains(k), &macro_effects, alloc)?;
+    let inner = write_part(names, &modules, &inner_scopes, &inner_reach, &|k| !named.0.contains(k), &macro_effects, alloc)?;
     Ok(Records { exports, inner })
 }
 
@@ -671,6 +726,7 @@ fn write_part<'b>(
     scopes: &[Option<RecordBytes<'b>>],
     reaches: &[CrateItemKey],
     keeps: &dyn Fn(&ItemKey) -> bool,
+    macro_effects: &[(ItemKey, blaze_file_items::nested::MacroEffect)],
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, BuildError> {
     let mut rows = AVec::with_capacity_in(modules.len(), alloc);
@@ -691,6 +747,7 @@ fn write_part<'b>(
         modules: &rows,
         enums: &enums,
         macros: &macros,
+        macro_effects: Some(macro_effects),
     };
     crate::scope_record::write(&parts, alloc)
 }
@@ -1041,7 +1098,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     woken.notify_all();
                     return;
                 };
-                let at = q.ready.swap_remove(i);
+                let at = q.ready.remove_swap(i);
                 q.in_flight += 1;
                 at
             };
@@ -1699,7 +1756,7 @@ fn with_names<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par, R>(
     for d in slots.iter().flatten() {
         built.ask(|| Question::krate(*d, alloc));
     }
-    let names = resolve_one_with::<S, P>(&graph, input, id, source, &built, sources, par, First::Prefetch, prepares, kept, opts, bump).map_err(CrateScopeError::Names)?;
+    let names = resolve_one_with::<S, P>(&graph, input, id, source, &built, sources, par, prepares, kept, opts, bump).map_err(CrateScopeError::Names)?;
     let answer = then(names, &built)?;
     Ok((answer, asked.take()))
 }
@@ -1787,5 +1844,99 @@ mod skip_inner_tests {
         assert!(skipped.inner.is_empty(), "write_inner = false must skip inner");
         assert_eq!(&*skipped.record, &*full.record, "exports record must be byte-identical");
         assert!(skipped.names.tree_record.is_empty(), "dead tree_record must be skipped on default path");
+    }
+
+    #[test]
+    fn used_dep_prefixes_tracks_semantic_refs_and_excludes_unused_deps() {
+        let frame = Frame::new(Tag::Nameres).expect("frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+
+        let make_dep = |name: &'static str, src: &'static str| {
+            let files: [(&'static str, &'static str); 1] = [("/dep/src/lib.rs", src)];
+            let sources = MapSources(&files);
+            let input = CrateInput {
+                key: CrateItemKey(ContentId::of("blaze-scope used_dep_prefixes dep", name.as_bytes())),
+                name,
+                edition: Edition::E2021,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+                root: "/dep/src/lib.rs",
+                shown_from: "/dep",
+                features: &[],
+                cfg: &[],
+                deps: &[],
+                script: None,
+            };
+            let prepares = Prepares::new_in(bump);
+            let scope = resolve_crate_verified_with(
+                &input,
+                &[],
+                Sysroot::default(),
+                &sources,
+                0,
+                &Serial,
+                prepares,
+                ResolveOpts::default(),
+                bump,
+            )
+            .expect("resolve dep");
+            (input.key, crate::resolve::aligned(&scope.record, bump))
+        };
+
+        // `bstd` simulates a crate whose package name (`blaze-std`) differs from its `[lib] name` (`bstd`).
+        let (bstd_key, bstd_rec) = make_dep("bstd", "#![no_core]\npub fn magic() {}\n");
+        let (ext_key, ext_rec) = make_dep("used_ext", "#![no_core]\npub fn init() {}\n");
+        let (mac_key, mac_rec) = make_dep("used_mac", "#![no_core]\n#[macro_export] macro_rules! emit { () => { pub struct Emitted; }; }\n");
+        let (ghost_key, ghost_rec) = make_dep("ghost", "#![no_core]\npub fn unused() {}\n");
+
+        let app_files: [(&'static str, &'static str); 1] = [(
+            "/app/src/lib.rs",
+            "#![no_core]\nuse bstd::magic;\nextern crate used_ext as _;\nused_mac::emit!();\n// ghost::comment_only\npub const S: &str = \"ghost::string_only\";\n#[cfg(false)]\nuse ghost::unused;\nmod ghost { pub struct LocalShadow; }\npub use ghost::LocalShadow;\n",
+        )];
+        let app_sources = MapSources(&app_files);
+        let deps = [
+            Verified::check(bstd_rec).expect("verify bstd"),
+            Verified::check(ext_rec).expect("verify ext"),
+            Verified::check(mac_rec).expect("verify mac"),
+            Verified::check(ghost_rec).expect("verify ghost"),
+        ];
+        let app_deps = [
+            ("bstd", 0),
+            ("used_ext", 1),
+            ("used_mac", 2),
+            ("ghost", 3),
+        ];
+        let app_input = CrateInput {
+            key: CrateItemKey(ContentId::of("blaze-scope used_dep_prefixes app", b"app")),
+            name: "app",
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/app/src/lib.rs",
+            shown_from: "/app",
+            features: &[],
+            cfg: &[],
+            deps: &app_deps,
+            script: None,
+        };
+        let prepares = Prepares::new_in(bump);
+        let app_scope = resolve_crate_verified_with(
+            &app_input,
+            &deps,
+            Sysroot::default(),
+            &app_sources,
+            0,
+            &Serial,
+            prepares,
+            ResolveOpts::default(),
+            bump,
+        )
+        .expect("resolve app");
+
+        let used = app_scope.used_dep_prefixes(bump.alloc());
+        assert!(used.contains(&bstd_key.prefix()), "bstd (`use bstd::magic`) must be marked used");
+        assert!(used.contains(&ext_key.prefix()), "used_ext (`extern crate used_ext as _`) must be marked used");
+        assert!(used.contains(&mac_key.prefix()), "used_mac (`used_mac::emit!()`) must be marked used");
+        assert!(!used.contains(&ghost_key.prefix()), "ghost (comment/string/cfg(false)/shadowed local) must NOT be marked used");
+        assert!(!used.contains(&app_input.key.prefix()), "own crate prefix must never be returned");
     }
 }

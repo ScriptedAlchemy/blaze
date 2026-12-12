@@ -397,6 +397,18 @@ impl Decls {
             }
             heads.push(leak(adt, head));
         }
+        for &(tr, count) in self.traits.iter() {
+            if !self.refused.contains(&tr) && !heads.iter().any(|r| r.0 == tr) {
+                let head = HeadRegions::new_in(params_of(tr, count, &[], &[]), a);
+                heads.push(leak(tr, head));
+            }
+        }
+        for &(opaque, captures) in self.opaques.iter() {
+            if !self.refused.contains(&opaque) && !heads.iter().any(|r| r.0 == opaque) {
+                let head = HeadRegions::new_in(params_of(opaque, captures, &[], &[]), a);
+                heads.push(leak(opaque, head));
+            }
+        }
         let mut assocs: vec::Vec<(ItemKey, Name, &'static RegionCol<Alloc<'static>>)> = vec::Vec::new();
         for (imp, name, ty, slots) in self.assocs.iter() {
             let t = import(from, *ty, into);
@@ -456,6 +468,7 @@ fn import(from: PTys<'_>, t: PTy, into: &mut PortableTys<'_>) -> PTy {
         PNode::Record(s, l) => PNode::Record(s, import_list(from, l, into)),
         PNode::Union(l) => PNode::Union(import_list(from, l, into)),
         PNode::Ref(m, c) => PNode::Ref(m, import(from, c, into)),
+        PNode::OutRef(c) => PNode::OutRef(import(from, c, into)),
         PNode::Ptr(m, c) => PNode::Ptr(m, import(from, c, into)),
         PNode::Array(elem, len) => {
             let elem = import(from, elem, into);
@@ -571,6 +584,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     fn callee(&self, item: ItemKey) -> Option<CalleeFacts> {
         self.base.callee(item)
     }
+    fn callee_param_view(&self, callee: ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        self.base.callee_param_view(callee, param)
+    }
     fn regions(&self) -> &dyn RegionFacts {
         self.regions
     }
@@ -649,6 +665,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     fn copy_args(&self, adt: ItemKey) -> Option<&[bool]> {
         self.base.copy_args(adt)
     }
+    fn inst_is_copy(&self, ty: PTy) -> Option<crate::InstCopy<'_>> {
+        self.base.inst_is_copy(ty)
+    }
     fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
         self.base.drop_args(adt)
     }
@@ -657,6 +676,18 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     }
     fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
         self.base.drop_strict(adt)
+    }
+    fn is_auto_trait(&self, trait_: ItemKey) -> bool {
+        self.base.is_auto_trait(trait_)
+    }
+    fn assoc_item(&self, trait_: ItemKey, name: Name) -> Option<ItemKey> {
+        self.base.assoc_item(trait_, name)
+    }
+    fn rpitit_opaque(&self, opaque: ItemKey) -> Option<crate::RpititOpaque> {
+        self.base.rpitit_opaque(opaque)
+    }
+    fn impl_fn(&self, imp: ItemKey, fn_name: Name) -> Option<ItemKey> {
+        self.base.impl_fn(imp, fn_name)
     }
     fn field_count(&self, adt: ItemKey, variant: u32) -> Option<u32> {
         self.base.field_count(adt, variant)

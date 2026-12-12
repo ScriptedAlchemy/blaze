@@ -1,4 +1,4 @@
-//! blaze's launcher under the `edit` goal, step 1 (docs/v2/plan/design/launcher.md): what
+//! blaze's launcher under the `edit` goal, step 1 (docs/plan/design/launcher.md): what
 //! decides, with nothing that does.
 //!
 //! A program built for `edit` is not linked. A small launcher, the program's own process, maps
@@ -36,7 +36,7 @@
 //! (`blaze_own::planted`, [`launch::LaunchPlant`], [`observe::ObservePlant`]; `NoPlant` where it
 //! ships) and its caps are values ([`launch::Config`], which its driver chooses per program,
 //! and [`image::ImageLimits`] with its `SHIPPED`; D165; the grant text's bounds in [`grants`]
-//! are the format's, which host and program share, not caps). It is not on bstd (docs/v2/plan/design/std.md) yet: bstd
+//! are the format's, which host and program share, not caps). It is not on bstd (docs/plan/design/std.md) yet: bstd
 //! uses syntax only blaze accepts, and while cargo with the pinned nightly builds and tests
 //! blaze in the dev loop (AGENTS.md, `blaze-builds-blaze`) a crate that must be verified now
 //! cannot depend on it.
@@ -104,7 +104,7 @@ pub struct Thread(pub u64);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Txn(pub u64);
 
-/// The tier of a body (`blaze_api::Goal`'s two levels; docs/v2/plan/design/backend-next.md).
+/// The tier of a body (`blaze_api::Goal`'s two levels; docs/plan/design/backend-next.md).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tier {
     /// Copy-and-patch code: what `edit` waits for.
@@ -117,6 +117,42 @@ pub enum Tier {
 /// A function's code identity: what its body was compiled from (`fn_info(&f).code_id`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CodeId(pub [u8; 32]);
+
+/// Magic header for `WarmBootImage` version 1 (`BZBI01\0\0`), shared by `blaze-cli` (writer)
+/// and `blaze-launch-rt` (mmap loader).
+pub const WARM_BOOT_IMAGE_MAGIC: [u8; 8] = *b"BZBI01\0\0";
+pub const WARM_BOOT_IMAGE_ENV: &str = "BLAZE_LAUNCH_IMAGE";
+pub const WARM_BOOT_IMAGE_DIGEST_ENV: &str = "BLAZE_LAUNCH_IMAGE_DIGEST";
+pub const WARM_BOOT_IMAGE_RECORD_DOMAIN: &str = "blaze-cli warm boot image rec 1";
+/// The maximum byte length of a BZBI01 image, embedded or on disk.
+pub const MOST_BOOT_IMAGE_BYTES: usize = 512 << 20;
+/// A bundled BZBI01 image enters through C `main(argc, argv)`.
+pub const BUNDLE_C_MAIN_IMAGE_FLAG: u32 = 1 << 3;
+/// A bundled BZBI01 image enters through bstd's hosted entry.
+pub const BUNDLE_HOSTED_IMAGE_FLAG: u32 = 1 << 4;
+
+/// Capacity of the in-binary stub configuration slot in `blaze-launcher` (16 KiB, 4 KiB-aligned
+/// so macOS Mach-O ad-hoc page re-hashing touches at most 4 code pages).
+pub const STUB_SLOT_SIZE: usize = 16 * 1024;
+/// Header length of the in-binary stub slot: 16-byte magic + 16-byte state tag + 4-byte LE len.
+pub const STUB_SLOT_HEADER: usize = 36;
+/// 16-byte magic identifying the embedded stub slot in `blaze-launcher`.
+pub const STUB_SLOT_MAGIC: &[u8; 16] = b"BZSTUB_SLOT_0001";
+/// 16-byte tag marking an unpatched `blaze-launcher` stub slot.
+pub const STUB_SLOT_UNPATCHED: &[u8; 16] = b"UNPATCHED_CFG_01";
+/// 16-byte tag marking a patched `blaze-launcher` stub slot.
+pub const STUB_SLOT_PATCHED: &[u8; 16] = b"PATCHED_STUB_001";
+/// Combined 32-byte initial unpatched stub slot header (`STUB_SLOT_MAGIC || STUB_SLOT_UNPATCHED`).
+pub const STUB_SLOT_UNPATCHED_HEADER: [u8; 32] = {
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = STUB_SLOT_MAGIC[i];
+        out[16 + i] = STUB_SLOT_UNPATCHED[i];
+        i += 1;
+    }
+    out
+};
 
 /// Bytes of the code area, by offset from where the driver mapped it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

@@ -18,7 +18,7 @@
 //! spawn by name ([`SpawnRefused::NoSandbox`]): a spawned command never runs natively (rule 3).
 
 #![no_std]
-#![feature(register_tool)]
+#![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
@@ -30,7 +30,11 @@ pub mod answer;
 pub mod digest;
 pub mod executor;
 pub mod request;
+/// Unified deterministic hypervisor Sentry core (`hvbox` macOS + KVM Linux) and pooled RPCs.
+pub mod sentry;
 
+#[cfg(test)]
+mod sentry_tests;
 #[cfg(test)]
 mod tests;
 

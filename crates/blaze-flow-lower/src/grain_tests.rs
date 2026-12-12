@@ -135,8 +135,12 @@ impl Facts for Boxed {
         Some(true)
     }
     /// `Box<T>`'s `Drop` impl takes `#[may_dangle] T`: `T` is dropped by glue, never inspected.
-    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
-        if adt == self.boxed { Some(&[false]) } else { None }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE1: [bool; 1] = [false];
+        Some(if k == self.boxed { &FALSE1 } else { &[] })
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })

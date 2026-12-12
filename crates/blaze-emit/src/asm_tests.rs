@@ -23,7 +23,10 @@ pub(crate) fn assembled(dialect: Dialect, text: &str) -> Result<Vec<u32>, crate:
     let mut code = Vec::new();
     let mut reader = Assembler::new(dialect, &mut code, &[], heap.alloc());
     reader.feed(text.as_bytes())?;
-    reader.finish()?;
+    let sym_sites = reader.finish()?;
+    with alloc = heap.alloc() {
+        sym_sites.free();
+    };
     assert_eq!(code.len() % 4, 0, "A64 instructions are whole words");
     Ok(code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
 }
@@ -181,7 +184,7 @@ fn barrier_returns_input_unchanged() {
         [(Ty::I64, "reg", &block), (Ty::PTR, "reg", &hash), (Ty::I64, "vreg", &tight), (Ty::I32, "reg", &w), (Ty::I8, "vreg_low16", &block)];
     let xs = [0u64, 1, 0x8000_0000_0000_0000, 0xdead_beef_cafe_f00d, u64::MAX];
     for (ty, class, template) in forms {
-        for isa in [Isa { lse: true, os: Os::MacOs }, Isa { lse: true, os: Os::Linux }] {
+        for isa in [Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs }, Isa { arch: crate::Arch::Arm64, lse: true, os: Os::Linux }] {
             assert_eq!(template_bytes(ty, class, template, isa), 0, "{class} {ty:?}: a comment is no instruction");
         }
         let code = emitted_for(barrier(ty, class, template).view(), &[], ISA).expect("the barrier emits");
@@ -205,7 +208,8 @@ fn barrier_returns_input_unchanged() {
 /// in record form.
 #[test]
 fn naked_fn_emits_bare_instructions_and_sym_call_site() {
-    use blaze_code::record::{SiteKind, Symbol};
+    use blaze_code::record::Symbol;
+    use blaze_tier::RelocKind;
     use blaze_lir::{
         Builder, Full,
         builder::Variadic,
@@ -252,9 +256,11 @@ fn naked_fn_emits_bare_instructions_and_sym_call_site() {
         .expect("naked fn emits record");
     // 2 words before bl + 3 words for bl site (adrp+ldr+blr) + 4 words after = 9 words = 36 bytes.
     assert_eq!(record.code.len(), 36, "bare naked instructions only (no prologue/epilogue/brk)");
-    assert_eq!(record.sites.len(), 1, "one call site for `bl {{sym}}`");
-    assert_eq!(record.sites[0].at, 8, "call site starts right after `stp` + `mov`");
-    assert_eq!(record.sites[0].kind, SiteKind::Call);
+    assert_eq!(record.relocs.len(), 2, "one GOT reloc pair for `bl {{sym}}`");
+    assert_eq!(record.relocs[0].at, 8, "call site starts right after `stp` + `mov`");
+    assert_eq!(record.relocs[0].kind, RelocKind::GotPage21);
+    assert_eq!(record.relocs[1].at, 12);
+    assert_eq!(record.relocs[1].kind, RelocKind::GotPageOff12);
     assert_eq!(record.frame, 0, "naked fn has no unwind frame word");
     // Verify `cbz x0, 2f` at offset 20 jumps forward 8 bytes (+2 words, over `str` to `ldp`).
     let cbz = u32::from_le_bytes(record.code[20..24].try_into().unwrap());

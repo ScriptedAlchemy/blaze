@@ -19,75 +19,7 @@ use std::{ffi::OsStr, os::fd::{AsRawFd as _, OwnedFd, RawFd}, sync::atomic::Orde
 use super::{BorrowedFd, Exit, LinkError, LinkOp, LinkedChild, MOST_INHERITED, Started, copy_past, os_of};
 use crate::{Command, Sandbox, wait::Monotonic};
 
-/// Where a linked child's standard input comes from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Input {
-    /// A copy of this process's descriptor 0: the command's own input (`blaze run`).
-    Inherit,
-    /// `/dev/null`: a read sees the end at once.
-    Null,
-}
-
-/// Where one of a linked child's standard output and error goes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Output {
-    /// A copy of this process's own descriptor (1 for output, 2 for error).
-    Inherit,
-    /// A pipe; its read end is the caller's, given once ([`Started::stdout`],
-    /// [`Started::stderr`]). Unread, it fills and the child blocks on its next write.
-    Pipe,
-    /// `/dev/null`: what it writes is dropped.
-    Null,
-}
-
-/// The three standard streams of a linked child.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Streams {
-    pub stdin: Input,
-    pub stdout: Output,
-    pub stderr: Output,
-}
-
-impl Streams {
-    /// `blaze run`'s program: the command's own input, output and error.
-    pub const INHERIT: Streams = Streams { stdin: Input::Inherit, stdout: Output::Inherit, stderr: Output::Inherit };
-    /// A child whose output the caller reads (`blaze test`, the test zygote): no input, both
-    /// outputs piped. What [`super::start_linked`] has always given.
-    pub const PIPED: Streams = Streams { stdin: Input::Null, stdout: Output::Pipe, stderr: Output::Pipe };
-}
-
-/// What ends a linked child when its parent dies without running the child's drop (killed by
-/// `SIGKILL`, or ended by a signal whose default is to end it).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ParentDeath {
-    /// The kernel kills it with `SIGKILL` (Linux: `prctl(PR_SET_PDEATHSIG, SIGKILL)` in the
-    /// child before its program runs, then `getppid` checked against this process so a parent
-    /// that died before the arming is seen). Its limits, from prctl(2): "the 'parent' in this
-    /// case is considered to be the thread that created this process": the signal comes when
-    /// the THREAD that called [`start_run`] ends, so the caller starts it from a thread that
-    /// lives as long as the child (the run parent's own); the setting is cleared by an
-    /// `execve` of a set-user-ID or set-group-ID program or one with file capabilities; it
-    /// reaches the child alone, not what the child started. macOS has no such mechanism:
-    /// refused there by name ([`LinkOp::NoParentDeathSignal`]).
-    Kernel,
-    /// The child ends itself when its channel ([`super::channel`]) hangs up: blaze's launcher
-    /// sees its descriptor 3 end and stops. Nothing here arms it; the child's own code holds
-    /// the promise. The only form macOS has.
-    Channel,
-    /// Only the drop's kill: a parent killed by `SIGKILL` leaves the child running.
-    DropOnly,
-}
-
-impl ParentDeath {
-    /// The strongest this system gives: [`ParentDeath::Kernel`] on Linux,
-    /// [`ParentDeath::Channel`] elsewhere.
-    #[cfg(target_os = "linux")]
-    pub const STRONGEST: ParentDeath = ParentDeath::Kernel;
-    /// The strongest this system gives: [`ParentDeath::Kernel`] on Linux,
-    /// [`ParentDeath::Channel`] elsewhere.
-    #[cfg(not(target_os = "linux"))]
-    pub const STRONGEST: ParentDeath = ParentDeath::Channel;
-}
+pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
 
 /// A child's confinement, entered in the child before its program runs (D177): DATA the parent
 /// made, never a closure. On Linux blaze-sys's [`blaze_sys::linux::confine::ChildConfine`]
@@ -217,6 +149,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
             return Err(refuse(LinkOp::Watch, os_of(&error)));
         }
     };
+    let interrupt_pgid = link.own_group.then(|| crate::interrupt::register_child_target(-spawned.pid));
     let child = LinkedChild {
         pid: spawned.pid,
         // clone: once per linked start, the program's path its errors name.
@@ -229,6 +162,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         #[cfg(target_os = "macos")]
         watch,
         listed,
+        interrupt_pgid,
     };
     Ok(Started { child, stdout: spawned.stdout, stderr: spawned.stderr })
 }
@@ -394,10 +328,8 @@ mod tests {
         let pid = start_detached(&sh("exec sleep 30")).expect("detached child starts");
         assert!(pid > 0, "detached child has a positive pid: {pid}");
         let child_pid = blaze_sys::posix::types::pid_t::try_from(pid).expect("pid fits pid_t");
-        // SAFETY: POSIX `getsid(pid)` reads the session id of our live child process.
-        let sid = unsafe { libc::getsid(child_pid) };
-        // SAFETY: POSIX `getsid(0)` reads this process's own session id.
-        let own_sid = unsafe { libc::getsid(0) };
+        let sid = blaze_sys::posix::thread::getsid(child_pid).expect("getsid(child)");
+        let own_sid = blaze_sys::posix::thread::getsid(0).expect("getsid(0)");
         // Clean up the test child immediately before asserting so no process is leaked on failure.
         // `child_pid` is our unreaped child process.
         _ = blaze_sys::posix::signal::kill(child_pid, blaze_sys::posix::signal::SIGKILL);

@@ -6,7 +6,7 @@ use crate::hash::{ContentHash, StableHasher};
 /// A fn pointer's ABI and safety: the solver's type, one home for both type forms.
 pub use blaze_solve::{Abi, FnPtrHeader, Safety};
 
-/// An item's portable identity (docs/v2/plan/design/bottom.md, section 3 "Identity and keys"). Becomes `blaze_id::ItemKey`
+/// An item's portable identity (docs/plan/design/bottom.md, section 3 "Identity and keys"). Becomes `blaze_id::ItemKey`
 /// when blaze-id is at zero third-party crates; until then a 128-bit content id the caller
 /// computes from the key's parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -70,12 +70,17 @@ impl ContentHash for Name {
 pub struct RecordSchema(pub u64);
 
 impl RecordSchema {
-    /// The empty structural record `{}`.
+    /// The empty closed structural record `{}`.
     pub const EMPTY: RecordSchema = RecordSchema(
         StableHasher::new("record-schema").bytes(&0u64.to_le_bytes()).finish(),
     );
 
-    /// Computes the schema hash from canonical sorted field names.
+    /// The empty open row-polymorphic record `{ ..R }`.
+    pub const OPEN_EMPTY: RecordSchema = RecordSchema(
+        StableHasher::new("open-record-schema").bytes(&0u64.to_le_bytes()).finish(),
+    );
+
+    /// Computes the closed schema hash from canonical sorted field names.
     pub fn of_sorted_names(names: &[Name]) -> RecordSchema {
         let mut h = StableHasher::new("record-schema");
         h.u64(u64::try_from(names.len()).unwrap_or(u64::MAX));
@@ -83,6 +88,25 @@ impl RecordSchema {
             h.u64(name.0);
         }
         RecordSchema(h.finish())
+    }
+
+    /// Computes the open row-polymorphic schema hash from canonical sorted explicit field names
+    /// (distinct domain from [`Self::of_sorted_names`]; its `Record(schema, list)` carries the
+    /// open row tail type as `list[names.len()]`).
+    pub fn of_open_sorted_names(names: &[Name]) -> RecordSchema {
+        let mut h = StableHasher::new("open-record-schema");
+        h.u64(blaze_own::blaze_int::Cast::<usize, u64>::widen(names.len()));
+        for &name in names {
+            h.u64(name.0);
+        }
+        RecordSchema(h.finish())
+    }
+
+    /// Returns `true` iff a `Record(schema, list)` with `names_len` explicit field names and
+    /// `list_len` total list entries carries an open row tail at `list[names_len]`.
+    #[inline]
+    pub const fn is_open_arity(names_len: usize, list_len: u32) -> bool {
+        blaze_own::blaze_int::idx(list_len) == names_len + 1
     }
 
     /// Deterministic synthetic key under which anonymous record type-level field defaults are
@@ -403,6 +427,23 @@ pub enum LangItem {
     /// `blaze_machine::Request` (`#[lang = "blaze_request"]`): `.do` is typed `<T as Request>::Answer`.
     /// Last, so the earlier items keep their content hashes.
     Request,
+    /// `gpu::Uniform<T>` (`#[lang = "blaze_gpu_uniform"]`): workgroup-uniform value wrapper.
+    GpuUniform,
+    /// `gpu::SubgroupUniform<T>` (`#[lang = "blaze_gpu_subgroup_uniform"]`): subgroup-uniform value wrapper.
+    GpuSubgroupUniform,
+    /// `gpu::Varying<T>` (`#[lang = "blaze_gpu_varying"]`): per-invocation varying value wrapper.
+    GpuVarying,
+    /// `blaze_own::Soa<C, A>` (`#[lang = "blaze_soa"]`): compiler-planned struct-of-arrays container.
+    Soa,
+    /// `blaze_own::UnmanagedSoa<'id, C>` (`#[lang = "blaze_unmanaged_soa"]`): zero-stored-allocator SoA container.
+    UnmanagedSoa,
+    /// `blaze_own::DropWith<C>` (`#[blaze::drop_with]` / `#[lang = "blaze_drop_with"]`): contextual
+    /// teardown trait for `#[blaze::linear]` types.
+    DropWith,
+    /// `Provide<C>` (`#[blaze::provide]` / `#[lang = "blaze_provide"]`): implicit capability
+    /// conversion trait (`fn provide(&self) -> C`) for `using` clauses. Last, so earlier items
+    /// keep their content hashes.
+    Provide,
 }
 
 impl LangItem {
@@ -438,7 +479,7 @@ impl LangItem {
     /// and the checked-body record ([`crate::checked_record`]) write. The one home of the list
     /// (blaze-ladder's front2/langs.rs `ALL` names this one; tests/front2_bounds.rs checks its
     /// length against `variant_count` and its order, so a new variant cannot be left out).
-    pub const ALL: [LangItem; 104] = {
+    pub const ALL: [LangItem; 111] = {
         use LangItem::*;
         [
             Sized, Copy, Deref, DerefMut, Add, Sub, Mul, Div, Rem, BitAnd, BitOr, BitXor, Shl, Shr, AddAssign, SubAssign, MulAssign, DivAssign, RemAssign, BitAndAssign, BitOrAssign,
@@ -450,6 +491,8 @@ impl LangItem {
             Freeze,
             AsyncFn, AsyncFnMut, AsyncFnOnce, AsyncFnOnceOutput, CallOnceFuture, CallRefFuture,
             From, Enum, UnitEnum, TryAsDyn, VaList, Request,
+            GpuUniform, GpuSubgroupUniform, GpuVarying,
+            Soa, UnmanagedSoa, DropWith, Provide,
         ]
     };
 

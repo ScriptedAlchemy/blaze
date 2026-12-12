@@ -1,4 +1,4 @@
-//! The memory backstop of a spawned process on Linux (docs/v2/plan.md section 4, "Hard
+//! The memory backstop of a spawned process on Linux (docs/plan.md section 4, "Hard
 //! backstop"): a cgroup v2 of its own, with `memory.max` at its limit and no swap, which the
 //! child joins before its program runs, so the kernel holds it (and whatever it starts) to the
 //! limit whatever admission estimated.
@@ -681,7 +681,7 @@ pub(crate) fn kernel() -> String {
     };
     let release: Vec<u8> =
         // alloc: only for an error's message.
-        name.release.iter().take_while(|&&it| it != 0).map(|&it| it as u8).collect();
+        name.release.iter().take_while(|&&it| it != 0).copied().collect();
     // alloc: only for an error's message.
     String::from_utf8_lossy(&release).into_owned()
 }

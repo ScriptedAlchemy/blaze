@@ -14,6 +14,7 @@
 #![allow(clippy::print_stderr)]
 
 pub mod bench_fixture;
+mod diff;
 pub mod expect;
 
 use std::{path::PathBuf, time::Instant};
@@ -21,7 +22,7 @@ use std::{path::PathBuf, time::Instant};
 use blaze_text_size::{TextRange, TextSize};
 use paths::Utf8PathBuf;
 
-pub use dissimilar::diff as __diff;
+pub use crate::diff::{Chunk, diff as __diff};
 
 pub use crate::expect::{Expect, ExpectFile};
 
@@ -81,22 +82,43 @@ fn try_extract_range(text: &str) -> Option<(TextRange, String)> {
     Some((TextRange::new(start, end), text))
 }
 
-/// Returns the path to the root directory of the workspace.
-pub fn project_root() -> Utf8PathBuf {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    Utf8PathBuf::from_path_buf(PathBuf::from(dir).parent().unwrap().parent().unwrap().to_owned())
-        .unwrap()
+/// Finds the repository root by walking upward from `start` until a directory containing both
+/// a root `Cargo.toml` and `crates/` is found. Works at any crate nesting depth.
+pub fn repo_root_from(start: &std::path::Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
 }
 
-pub fn format_diff(chunks: Vec<dissimilar::Chunk<'_>>) -> String {
+/// Returns the repository root directory by walking upward from `CARGO_MANIFEST_DIR` to the
+/// workspace root marker (`Cargo.toml` + `crates/`).
+pub fn repo_root() -> PathBuf {
+    let start = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    repo_root_from(start).unwrap_or_else(|| start.parent().unwrap().parent().unwrap().to_owned())
+}
+
+/// Returns the path to the root directory of the workspace.
+pub fn project_root() -> Utf8PathBuf {
+    Utf8PathBuf::from_path_buf(repo_root()).unwrap()
+}
+
+pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
+    use core::fmt::Write as _;
+
     let mut buf = String::new();
     for chunk in chunks {
-        let formatted = match chunk {
-            dissimilar::Chunk::Equal(text) => text.into(),
-            dissimilar::Chunk::Delete(text) => format!("\x1b[41m{text}\x1b[0m\x1b[K"),
-            dissimilar::Chunk::Insert(text) => format!("\x1b[42m{text}\x1b[0m\x1b[K"),
-        };
-        buf.push_str(&formatted);
+        match chunk {
+            Chunk::Equal(text) => buf.push_str(text),
+            Chunk::Delete(text) => {
+                let _ = write!(buf, "\x1b[41m{text}\x1b[0m\x1b[K");
+            }
+            Chunk::Insert(text) => {
+                let _ = write!(buf, "\x1b[42m{text}\x1b[0m\x1b[K");
+            }
+        }
     }
     buf
 }
@@ -136,4 +158,27 @@ pub fn bench(label: &'static str) -> impl Drop {
     }
 
     Bencher { start: Instant::now(), label }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_root_and_project_root_resolve_workspace_root() {
+        let root = repo_root();
+        assert!(root.join("Cargo.toml").is_file());
+        assert!(root.join("crates").is_dir());
+        assert_eq!(project_root().as_std_path(), root.as_path());
+        // Simulates 2-, 3-, and 4-level crate paths under `crates/`.
+        for sub in [
+            "crates/flat-crate",
+            "crates/std/blaze-std",
+            "crates/blaze/front/blaze-scope",
+            "crates/apps/harness/harness",
+        ] {
+            let synthetic = root.join(sub);
+            assert_eq!(repo_root_from(&synthetic).as_deref(), Some(root.as_path()));
+        }
+    }
 }

@@ -39,6 +39,8 @@ const TEST_DIRS: [&str; 2] = ["tests", "benches"];
 const TEST_FILES: [&str; 2] = ["tests.rs", "test.rs"];
 /// The files whose out-of-line modules are beside them, not in a directory named for them.
 const ROOT_FILES: [&str; 4] = ["lib.rs", "main.rs", "mod.rs", "build.rs"];
+/// The Workspace 2 manifest path (apps / everything else), from the checkout root.
+pub const APPS_MANIFEST: &str = "apps/Cargo.toml";
 
 /// The patterns that find test code, compiled once.
 pub struct Tests {
@@ -392,13 +394,12 @@ pub fn walk_with<T>(
 ) -> Counts<T> {
     let unreadable = |path: &Path, error: &dyn fmt::Display| -> ! { fail(script, &format!("{}: {error}", path.display())) };
     let files = match scope {
-        // Only the root workspace's code: a directory under crates/ it does not hold (its own
+        // Only workspace members' code (Workspace 1 `Cargo.toml` and, when present, Workspace 2
+        // `apps/Cargo.toml`): a directory under crates/ neither workspace holds (its own
         // workspace, or a parked crate) is not built and not counted.
         CrateScope::Members => {
-            let manifest = root.join("Cargo.toml");
-            let text = read_text_lossy(&manifest).unwrap_or_else(|error| unreadable(&manifest, &error));
-            let members = Members::of(&text);
-            rust_files(root).into_iter().filter(|parts| parts.len() < 2 || members.holds(&parts[..2].join("/"))).collect()
+            let members = Workspaces::load(script, root);
+            rust_files(root).into_iter().filter(|parts| parts.len() < 2 || members.holds_file(parts)).collect()
         }
         CrateScope::AllDirs => rust_files(root),
     };
@@ -457,36 +458,38 @@ pub fn production_roots<S: AsRef<str>>(script: &str, root: &Path, directories: i
         let manifest = root.join(directory).join("Cargo.toml");
         let refused = |message: &dyn fmt::Display| -> ! { fail(script, &format!("{}: {message}", manifest.display())) };
         let text = read_text_lossy(&manifest).unwrap_or_else(|error| refused(&error));
-        let doc = crate::toml::read(&text).unwrap_or_else(|error| refused(&error.display(&text)));
-        let mut target = |table: crate::toml::Node<'_, '_>| {
-            if !table.is_table() {
-                refused(&"a production target must be a table");
-            }
-            if let Some(path) = table.get("path") {
-                let Some(path) = path.as_str() else { refused(&"a production target path must be a string") };
-                emit(&crate::pypath::normpath(&crate::pypath::join(directory, path)));
-            }
-        };
-        if let Some(lib) = doc.root().get("lib") {
-            target(lib);
-        }
-        for kind in ["bin", "example"] {
-            if let Some(targets) = doc.root().get(kind) {
-                if !targets.is_array() {
-                    refused(&"bin and example must be arrays of production targets");
+        crate::toml::with_read(&text, |doc| {
+            let mut target = |table: crate::toml::Node<'_, '_>| {
+                if !table.is_table() {
+                    refused(&"a production target must be a table");
                 }
-                for item in targets.children() {
-                    target(item);
+                if let Some(path) = table.get("path") {
+                    let Some(path) = path.as_str() else { refused(&"a production target path must be a string") };
+                    emit(&crate::pypath::normpath(&crate::pypath::join(directory, path)));
+                }
+            };
+            if let Some(lib) = doc.root().get("lib") {
+                target(lib);
+            }
+            for kind in ["bin", "example"] {
+                if let Some(targets) = doc.root().get(kind) {
+                    if !targets.is_array() {
+                        refused(&"bin and example must be arrays of production targets");
+                    }
+                    for item in targets.children() {
+                        target(item);
+                    }
                 }
             }
-        }
-        if let Some(build) = doc.root().get("package").and_then(|package| package.get("build")) {
-            if let Some(path) = build.as_str() {
-                emit(&crate::pypath::normpath(&crate::pypath::join(directory, path)));
-            } else if build.as_bool().is_none() {
-                refused(&"package.build must be a path string or a boolean");
+            if let Some(build) = doc.root().get("package").and_then(|package| package.get("build")) {
+                if let Some(path) = build.as_str() {
+                    emit(&crate::pypath::normpath(&crate::pypath::join(directory, path)));
+                } else if build.as_bool().is_none() {
+                    refused(&"package.build must be a path string or a boolean");
+                }
             }
-        }
+        })
+        .unwrap_or_else(|error| refused(&error.display(&text)));
     }
 }
 
@@ -810,10 +813,35 @@ pub fn module_files(source: &str, name: &str, entry: bool) -> [String; 2] {
     [format!("{base}/{name}.rs"), format!("{base}/{name}/mod.rs")]
 }
 
-/// The `.rs` files under crates/, sorted part by part, each as its parts from the root, none
-/// under a directory named `target`. Directories that are links are not entered.
-/// The root manifest's `[workspace]` `members` and `exclude` (each a path from the root; a
-/// member may end in `/*`, one directory level), read from the quoted strings of the two arrays.
+/// Whether a `/`-separated workspace glob `pattern` matches `dir` (both normalized from the
+/// checkout root), matching component by component with `fnmatch` (`*`, `?`, `[...]`) so
+/// patterns like `crates/*`, `crates/std/*`, `crates/blaze/*/*`, and `crates/*/*/*` work across
+/// arbitrary crate nesting depths.
+pub fn glob_matches(pattern: &str, dir: &str) -> bool {
+    let pat = pattern.trim_matches('/');
+    let dir = dir.trim_matches('/');
+    if pat.is_empty() || dir.is_empty() {
+        return pat == dir;
+    }
+    let mut p_parts = pat.split('/');
+    let mut d_parts = dir.split('/');
+    loop {
+        match (p_parts.next(), d_parts.next()) {
+            (Some(p), Some(d)) => {
+                if !crate::pypath::fnmatch(d, p) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// One workspace manifest's `[workspace]` `members` and `exclude` (each normalized to a path
+/// from the checkout root; a member may contain `*` globs at any segment depth, e.g. `crates/*`,
+/// `crates/std/*`, `crates/blaze/*/*`, `crates/*/*/*`), read from the quoted strings of the two
+/// arrays.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Members {
     pub globs: Vec<String>,
@@ -821,7 +849,15 @@ pub struct Members {
 }
 
 impl Members {
+    /// Parses `[workspace]` `members` and `exclude` from the root `Cargo.toml` text.
     pub fn of(manifest: &str) -> Members {
+        Members::of_in("", manifest)
+    }
+
+    /// Parses `[workspace]` `members` and `exclude` from a workspace manifest located in
+    /// `ws_dir` (from the checkout root: `""` for root `Cargo.toml`, `"apps"` for
+    /// `apps/Cargo.toml`), normalizing every path relative to the checkout root.
+    pub fn of_in(ws_dir: &str, manifest: &str) -> Members {
         let mut out = Members::default();
         // Which array the lines are in: none, `members` (true) or `exclude`; only under `[workspace]`.
         let (mut in_workspace, mut array): (bool, Option<bool>) = (false, None);
@@ -847,10 +883,39 @@ impl Members {
             let Some(members) = array else { continue };
             for (at, quoted) in rest.split('"').enumerate() {
                 if at % 2 == 1 {
+                    if quoted.starts_with('/') {
+                        continue;
+                    }
+                    let mut norm = ws_dir.trim_matches('/').to_owned();
+                    let mut escaped = false;
+                    for part in quoted.split('/') {
+                        match part {
+                            "" | "." => {}
+                            ".." => {
+                                if norm.is_empty() {
+                                    escaped = true;
+                                    break;
+                                }
+                                match norm.rfind('/') {
+                                    Some(slash) => norm.truncate(slash),
+                                    None => norm.clear(),
+                                }
+                            }
+                            other => {
+                                if !norm.is_empty() {
+                                    norm.push('/');
+                                }
+                                norm.push_str(other);
+                            }
+                        }
+                    }
+                    if escaped {
+                        continue;
+                    }
                     match members {
-                        true => out.globs.push(quoted.to_owned()),
+                        true => out.globs.push(norm),
                         false => {
-                            out.exclude.insert(quoted.to_owned());
+                            out.exclude.insert(norm);
                         }
                     }
                 }
@@ -862,13 +927,144 @@ impl Members {
         out
     }
 
+    /// Whether `dir` (a path from the checkout root) is explicitly excluded by `exclude`.
+    pub fn is_excluded(&self, dir: &str) -> bool {
+        let dir = dir.trim_end_matches('/');
+        self.exclude.iter().any(|ex| glob_matches(ex, dir))
+    }
+
     /// The workspace holds the directory `dir` (a path from the root): a member and not excluded.
     pub fn holds(&self, dir: &str) -> bool {
-        !self.exclude.contains(dir)
-            && self.globs.iter().any(|glob| match glob.strip_suffix("/*") {
-                Some(parent) => dir.rsplit_once('/').is_some_and(|(above, _)| above == parent),
-                None => glob == dir,
-            })
+        let dir = dir.trim_end_matches('/');
+        !self.is_excluded(dir) && self.globs.iter().any(|glob| glob_matches(glob, dir))
+    }
+
+    /// Whether the file `parts` (path components from the checkout root, e.g.
+    /// `["crates", "blaze", "front", "blaze-scope", "src", "lib.rs"]`) belongs to a member of
+    /// this workspace. Walks ancestor directories deepest-first so a more specific member wins
+    /// over an excluded parent while an excluded subdirectory (such as `.../vendor`) is rejected.
+    pub fn holds_file(&self, parts: &[String]) -> bool {
+        for end in (1..parts.len()).rev() {
+            let prefix = parts[..end].join("/");
+            if self.is_excluded(&prefix) {
+                return false;
+            }
+            if self.holds(&prefix) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Expands every `members` pattern on disk under `root` to normalized member directories
+    /// (supporting arbitrary multi-segment `*` globs such as `crates/*`, `crates/std/*`,
+    /// `crates/blaze/*/*`, `crates/*/*/*`), honoring `exclude`. Literal entries are kept when
+    /// held; globbed entries keep only directories that contain a `Cargo.toml`.
+    pub fn expand_dirs(&self, root: &Path) -> Result<BTreeSet<String>, std::io::Error> {
+        let mut out = BTreeSet::new();
+        for glob in &self.globs {
+            let glob = glob.trim_matches('/');
+            let has_magic = glob.contains(['*', '?', '[']);
+            if !has_magic {
+                if self.holds(glob) {
+                    out.insert(glob.to_owned());
+                }
+                continue;
+            }
+            let segments: Vec<&str> = glob.split('/').collect();
+            let mut current: Vec<String> = vec![String::new()];
+            for &seg in &segments {
+                let mut next = Vec::new();
+                let seg_magic = seg.contains(['*', '?', '[']);
+                for base in &current {
+                    if !seg_magic {
+                        let cand = if base.is_empty() { seg.to_owned() } else { format!("{base}/{seg}") };
+                        if root.join(&cand).is_dir() {
+                            next.push(cand);
+                        }
+                    } else {
+                        let dir_path = if base.is_empty() { root.to_path_buf() } else { root.join(base) };
+                        let entries = match std::fs::read_dir(&dir_path) {
+                            Ok(entries) => entries,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e),
+                        };
+                        for entry in entries {
+                            let entry = entry?;
+                            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                                continue;
+                            }
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.starts_with('.') && !seg.starts_with('.') {
+                                continue;
+                            }
+                            if crate::pypath::fnmatch(&name, seg) {
+                                let cand = if base.is_empty() { name } else { format!("{base}/{name}") };
+                                next.push(cand);
+                            }
+                        }
+                    }
+                }
+                current = next;
+            }
+            for dir in current {
+                if root.join(&dir).join("Cargo.toml").is_file() && self.holds(&dir) {
+                    out.insert(dir);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Workspace 1 (`Cargo.toml`) and, when present, Workspace 2 (`apps/Cargo.toml`) unioned
+/// together: a directory is held if either workspace holds it, so an `exclude` in Workspace 1
+/// never hides a member of Workspace 2.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Workspaces {
+    pub root: Members,
+    pub apps: Option<Members>,
+}
+
+impl Workspaces {
+    /// Parses root `Cargo.toml` and, when present, `apps/Cargo.toml`.
+    pub fn of(root_manifest: &str, apps_manifest: Option<&str>) -> Workspaces {
+        Workspaces {
+            root: Members::of(root_manifest),
+            apps: apps_manifest.map(|text| Members::of_in("apps", text)),
+        }
+    }
+
+    /// Loads root `Cargo.toml` and, when present, `apps/Cargo.toml` from `root`.
+    pub fn load(script: &str, root: &Path) -> Workspaces {
+        let manifest = root.join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            fail(script, &format!("{} could not be read", manifest.display()))
+        };
+        let apps_manifest = root.join(APPS_MANIFEST);
+        let apps = apps_manifest.is_file().then(|| {
+            crate::read_text(&apps_manifest).unwrap_or_else(|| fail(script, "apps/Cargo.toml could not be read"))
+        });
+        Workspaces::of(&text, apps.as_deref())
+    }
+
+    /// Either workspace holds the directory `dir` (a path from the checkout root).
+    pub fn holds(&self, dir: &str) -> bool {
+        self.root.holds(dir) || self.apps.as_ref().is_some_and(|apps| apps.holds(dir))
+    }
+
+    /// Either workspace holds the file `parts` (path components from the checkout root).
+    pub fn holds_file(&self, parts: &[String]) -> bool {
+        self.root.holds_file(parts) || self.apps.as_ref().is_some_and(|apps| apps.holds_file(parts))
+    }
+
+    /// Expands all member directories across Workspace 1 and (when present) Workspace 2.
+    pub fn expand_dirs(&self, root: &Path) -> Result<BTreeSet<String>, std::io::Error> {
+        let mut out = self.root.expand_dirs(root)?;
+        if let Some(apps) = &self.apps {
+            out.extend(apps.expand_dirs(root)?);
+        }
+        Ok(out)
     }
 }
 
@@ -893,6 +1089,80 @@ pub fn rust_files(root: &Path) -> Vec<Vec<String>> {
     }
     out.sort();
     out
+}
+
+/// The crate directory of the file `parts` (normalized `/`-separated path from the checkout root,
+/// e.g. `"crates/blaze/front/blaze-scope"` or `"crates/a"`): the nearest directory above it with
+/// a `Cargo.toml`, or `None` when none has one.
+pub fn crate_dir_of(root: &Path, parts: &[String], manifests: &mut BTreeMap<Vec<String>, bool>) -> Option<String> {
+    for end in (1..parts.len()).rev() {
+        let dir = &parts[..end];
+        let has = *manifests.entry(dir.to_vec()).or_insert_with(|| {
+            dir.iter().fold(root.to_path_buf(), |path, part| path.join(part)).join("Cargo.toml").is_file()
+        });
+        if has {
+            return Some(dir.join("/"));
+        }
+    }
+    None
+}
+
+/// Extracts `[package] name = "..."` from a `Cargo.toml`'s text without full TOML allocation.
+pub fn package_name_of_manifest(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in text.split('\n') {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') {
+            in_package = code == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some((key, val)) = code.split_once('=')
+            && key.trim() == "name"
+        {
+            let val = val.trim();
+            if let Some(quoted) = val.strip_prefix('"').and_then(|s| s.split('"').next())
+                && !quoted.is_empty()
+            {
+                return Some(quoted.to_owned());
+            }
+            if let Some(quoted) = val.strip_prefix('\'').and_then(|s| s.split('\'').next())
+                && !quoted.is_empty()
+            {
+                return Some(quoted.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// The package name of the file `parts`: walks upward to the nearest directory holding a
+/// `Cargo.toml` and returns its `[package] name` (falling back to that directory's leaf name
+/// when `[package]` has no `name`), so nested crates (`crates/blaze/front/blaze-scope`,
+/// `crates/std/blaze-std`, `crates/apps/harness/harness`) always resolve to their stable crate
+/// name regardless of nesting depth.
+pub fn package_of(root: &Path, parts: &[String], manifests: &mut BTreeMap<Vec<String>, Option<String>>) -> String {
+    for end in (1..parts.len()).rev() {
+        let dir = &parts[..end];
+        let entry = manifests.entry(dir.to_vec()).or_insert_with(|| {
+            let manifest_path = dir.iter().fold(root.to_path_buf(), |path, part| path.join(part)).join("Cargo.toml");
+            if !manifest_path.is_file() {
+                return None;
+            }
+            let pkg = crate::read_text(&manifest_path).and_then(|text| package_name_of_manifest(&text));
+            Some(pkg.unwrap_or_else(|| dir[end - 1].clone()))
+        });
+        if let Some(name) = entry {
+            return name.clone();
+        }
+    }
+    match parts {
+        [.., parent, _] => parent.clone(),
+        [only] => only.clone(),
+        [] => "crates".to_owned(),
+    }
 }
 
 /// The crate of the file `parts`: the nearest directory above it, under crates/, with a
@@ -1127,7 +1397,7 @@ pub struct MovedCount<const N: usize> {
 /// not hold more than it held at the base ([`Moves::grown`]). A move is what git finds a rename
 /// (not declared by hand), so the tree's sum never rises, and a file that is only alike (no
 /// rename by git's rule) is credited nothing: its sites are new. A crate a ratchet holds at 0
-/// whatever its row (`sans-io-done.txt`, a policy's `at_zero`) is held there by its own check,
+/// whatever its row (a policy's `at_zero`) is held there by its own check,
 /// which no move reaches.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Moves<const N: usize> {
@@ -1268,8 +1538,14 @@ pub fn base_tree(root: &Path, base: &str) -> Result<BaseTree, BaseError> {
     let tar = dir.path().join("base.tar");
     let tar_arg = tar.to_string_lossy().into_owned();
     let root_arg = root.to_string_lossy();
-    git(root, &["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", "crates", "tools"])
-        .map_err(failed("archive its tree"))?;
+    let has_apps = !git(root, &["-C", root_arg.as_ref(), "ls-tree", "--name-only", base, "--", APPS_MANIFEST])
+        .map_err(failed("list its tree"))?
+        .trim()
+        .is_empty();
+    let with_apps = ["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", APPS_MANIFEST, "crates", "tools"];
+    let without_apps = ["-C", root_arg.as_ref(), "archive", "--format=tar", "-o", tar_arg.as_str(), base, "--", "Cargo.toml", "crates", "tools"];
+    let args: &[&str] = if has_apps { &with_apps } else { &without_apps };
+    git(root, args).map_err(failed("archive its tree"))?;
     let tree = BaseTree { dir };
     untar(&tar, &tree.root()).map_err(|why| BaseError::Archive { base: base.to_owned(), why })?;
     Ok(tree)
@@ -1369,8 +1645,13 @@ pub fn moves_since<const N: usize>(
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
     let mut leaving: Vec<(String, String, String)> = Vec::new();
     for (from, to) in &since.renamed {
-        let to_crate = crate_of(root, &split(to), &mut manifests);
-        let inside = from.strip_prefix("crates/").and_then(|rest| rest.strip_prefix(to_crate.as_str())).is_some_and(|rest| rest.starts_with('/'));
+        let to_parts = split(to);
+        let to_crate = crate_of(root, &to_parts, &mut manifests);
+        let to_dir = crate_dir_of(root, &to_parts, &mut manifests);
+        let inside = match to_dir {
+            Some(ref dir) => from.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')),
+            None => from.strip_prefix("crates/").and_then(|rest| rest.strip_prefix(to_crate.as_str())).is_some_and(|rest| rest.starts_with('/')),
+        };
         if !inside {
             leaving.push((from.clone(), to.clone(), to_crate));
         }
@@ -1672,4 +1953,171 @@ pub fn write_or_check<T>(
         crate::exit(1);
     }
     println!("{script}: {summary}, each crate at its row in {list}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(path: &str) -> Vec<String> {
+        path.split('/').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn glob_matches_multi_segment_depths() {
+        // 2-level (`crates/*`)
+        assert!(glob_matches("crates/*", "crates/blaze-cli"));
+        assert!(!glob_matches("crates/*", "crates/std/blaze-std"));
+        assert!(!glob_matches("crates/*", "crates/blaze/front/blaze-scope"));
+
+        // 3-level (`crates/std/*`, `crates/*/*`)
+        assert!(glob_matches("crates/std/*", "crates/std/blaze-std"));
+        assert!(glob_matches("crates/*/*", "crates/std/blaze-std"));
+        assert!(glob_matches("crates/*/*", "crates/poc/blaze-cad"));
+        assert!(!glob_matches("crates/std/*", "crates/std/base/blaze-std"));
+
+        // 4-level (`crates/blaze/*/*`, `crates/*/*/*`)
+        assert!(glob_matches("crates/blaze/*/*", "crates/blaze/front/blaze-scope"));
+        assert!(glob_matches("crates/*/*/*", "crates/blaze/front/blaze-scope"));
+        assert!(glob_matches("crates/*/*/*", "crates/apps/harness/harness"));
+        assert!(glob_matches("crates/apps/harness/*", "crates/apps/harness/harness"));
+        assert!(!glob_matches("crates/*/*/*", "crates/std/blaze-std"));
+
+        // Exact paths and trailing slash tolerance
+        assert!(glob_matches("scripts", "scripts"));
+        assert!(glob_matches("crates/apps/harness/harness", "crates/apps/harness/harness/"));
+        assert!(!glob_matches("crates/harness", "crates/harness/harness"));
+    }
+
+    #[test]
+    fn members_and_workspaces_hold_2_3_and_4_level_paths() {
+        let w1 = r#"
+[workspace]
+members = [
+    "crates/*",
+    "crates/std/*",
+    "crates/blaze/*/*",
+    "scripts",
+]
+exclude = [
+    "crates/parked",
+    "crates/blaze/engine/blaze-hvbox",
+    "crates/apps",
+]
+"#;
+        let w2 = r#"
+[workspace]
+members = [
+    "../crates/apps/*/*",
+    "../crates/poc/*",
+]
+exclude = [
+    "../crates/apps/harness/vendor",
+    "../crates/blaze/front/blaze-scope",
+]
+"#;
+        let wildcard_4 = Members::of("[workspace]\nmembers = [\"crates/*/*/*\"]\nexclude = [\"crates/blaze/engine/blaze-hvbox\"]\n");
+        assert!(wildcard_4.holds("crates/blaze/front/blaze-scope"));
+        assert!(wildcard_4.holds("crates/apps/harness/harness"));
+        assert!(!wildcard_4.holds("crates/blaze/engine/blaze-hvbox"));
+        assert!(!wildcard_4.holds("crates/std/blaze-std"));
+        let m1 = Members::of(w1);
+        assert!(m1.holds("crates/flat-crate"));
+        assert!(!m1.holds("crates/parked"));
+        assert!(m1.holds("crates/std/blaze-std"));
+        assert!(m1.holds("crates/blaze/front/blaze-scope"));
+        assert!(!m1.holds("crates/blaze/engine/blaze-hvbox"));
+        assert!(m1.holds("scripts"));
+
+        let m2 = Members::of_in("apps", w2);
+        assert!(m2.holds("crates/apps/harness/harness"));
+        assert!(m2.holds("crates/poc/blaze-cad"));
+        assert!(!m2.holds("crates/apps/harness/vendor"));
+
+        let ws = Workspaces::of(w1, Some(w2));
+        // Union: W1 holds blaze-scope even though W2 excludes it; W2 holds apps/harness/harness.
+        assert!(ws.holds("crates/blaze/front/blaze-scope"));
+        assert!(ws.holds("crates/std/blaze-std"));
+        assert!(ws.holds("crates/apps/harness/harness"));
+        assert!(ws.holds("crates/poc/blaze-cad"));
+        assert!(!ws.holds("crates/apps/harness/vendor"));
+        assert!(!ws.holds("crates/blaze/engine/blaze-hvbox"));
+
+        // File-level checks at 2, 3, and 4 levels + excluded subtrees.
+        assert!(ws.holds_file(&parts("crates/flat-crate/src/lib.rs")));
+        assert!(ws.holds_file(&parts("crates/std/blaze-std/src/lib.rs")));
+        assert!(ws.holds_file(&parts("crates/blaze/front/blaze-scope/src/lib.rs")));
+        assert!(ws.holds_file(&parts("crates/apps/harness/harness/src/main.rs")));
+        assert!(ws.holds_file(&parts("crates/poc/blaze-cad/src/lib.rs")));
+        assert!(!ws.holds_file(&parts("crates/apps/harness/vendor/dep/src/lib.rs")));
+        assert!(!ws.holds_file(&parts("crates/blaze/engine/blaze-hvbox/src/lib.rs")));
+        assert!(!ws.holds_file(&parts("crates/parked/src/lib.rs")));
+    }
+
+    #[test]
+    fn expand_dirs_and_package_of_resolve_nested_crates() {
+        let tmp = crate::TempDir::new("blaze-ratchet-nested-").unwrap();
+        let put = |rel: &str, text: &str| {
+            let full = tmp.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, text).unwrap();
+        };
+
+        let w1 = r#"
+[workspace]
+members = ["crates/*", "crates/std/*", "crates/blaze/*/*", "scripts"]
+exclude = ["crates/blaze/engine/blaze-hvbox", "crates/blaze", "crates/std", "crates/apps", "crates/poc"]
+"#;
+        let w2 = r#"
+[workspace]
+members = ["../crates/apps/*/*", "../crates/poc/*"]
+exclude = ["../crates/apps/harness/vendor"]
+"#;
+        put("Cargo.toml", w1);
+        put("apps/Cargo.toml", w2);
+        put("crates/flat-one/Cargo.toml", "[package]\nname = \"flat-one\"\n");
+        put("crates/flat-one/src/lib.rs", "");
+        put("crates/std/blaze-std/Cargo.toml", "[package]\nname = \"bstd\"\n");
+        put("crates/std/blaze-std/src/lib.rs", "");
+        put("crates/blaze/front/blaze-scope/Cargo.toml", "[package]\nname = \"blaze-scope\"\n");
+        put("crates/blaze/front/blaze-scope/src/lib.rs", "");
+        put("crates/blaze/engine/blaze-hvbox/Cargo.toml", "[package]\nname = \"blaze-hvbox\"\n");
+        put("crates/apps/harness/harness/Cargo.toml", "[package]\nname = \"harness\"\n");
+        put("crates/apps/harness/harness/src/main.rs", "");
+        put("crates/apps/harness/vendor/Cargo.toml", "[package]\nname = \"vendor-root\"\n");
+        put("crates/poc/blaze-cad/Cargo.toml", "[package]\nname = \"blaze-cad\"\n");
+        put("crates/poc/blaze-cad/src/lib.rs", "");
+        put("scripts/Cargo.toml", "[package]\nname = \"scripts\"\n");
+
+        let ws = Workspaces::of(w1, Some(w2));
+        let expanded = ws.expand_dirs(tmp.path()).unwrap();
+        assert_eq!(
+            expanded,
+            BTreeSet::from([
+                "crates/apps/harness/harness".to_owned(),
+                "crates/blaze/front/blaze-scope".to_owned(),
+                "crates/flat-one".to_owned(),
+                "crates/poc/blaze-cad".to_owned(),
+                "crates/std/blaze-std".to_owned(),
+                "scripts".to_owned(),
+            ])
+        );
+
+        let mut pkg_cache = BTreeMap::new();
+        assert_eq!(package_of(tmp.path(), &parts("crates/flat-one/src/lib.rs"), &mut pkg_cache), "flat-one");
+        assert_eq!(package_of(tmp.path(), &parts("crates/std/blaze-std/src/lib.rs"), &mut pkg_cache), "bstd");
+        assert_eq!(package_of(tmp.path(), &parts("crates/blaze/front/blaze-scope/src/lib.rs"), &mut pkg_cache), "blaze-scope");
+        assert_eq!(package_of(tmp.path(), &parts("crates/apps/harness/harness/src/main.rs"), &mut pkg_cache), "harness");
+        assert_eq!(package_of(tmp.path(), &parts("crates/poc/blaze-cad/src/lib.rs"), &mut pkg_cache), "blaze-cad");
+
+        let mut dir_cache = BTreeMap::new();
+        assert_eq!(
+            crate_dir_of(tmp.path(), &parts("crates/blaze/front/blaze-scope/src/lib.rs"), &mut dir_cache).as_deref(),
+            Some("crates/blaze/front/blaze-scope")
+        );
+        assert_eq!(
+            crate_dir_of(tmp.path(), &parts("crates/std/blaze-std/src/lib.rs"), &mut dir_cache).as_deref(),
+            Some("crates/std/blaze-std")
+        );
+    }
 }

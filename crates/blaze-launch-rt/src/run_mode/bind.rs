@@ -2,7 +2,7 @@
 //! gives a C name a record calls or reads its address. One composable seam, `Bind`, with
 //! strategy as a type parameter and typed refusals ([`BindError`]):
 //!
-//! 1. A C name the PROGRAM defines (a C unit's global atom, blaze-cunit; a Rust `#[no_mangle]`
+//! 1. A C name the PROGRAM defines (a C unit's global symbol or a Rust `#[no_mangle]`
 //!    fn or static) is a symbol the parent declared (`Down::Declare`, a function slot) or told
 //!    (`Down::Data`, a static): its symbol is the name's own (`Symbol::of_name`), so a
 //!    record's `Space::Outside` target of it resolves to that slot or static BEFORE any
@@ -87,20 +87,20 @@ pub trait Bind {
 pub struct Dlsym;
 
 impl Bind for Dlsym {
-    fn address(&mut self, _: &str, cname: &CStr) -> Result<u64, BindError> {
-        #[cfg(target_os = "macos")]
-        // SAFETY: RTLD_DEFAULT searches all loaded images and cname is NUL-terminated.
+    fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
+        // On pure-JIT Linux GNU runs (no guest native `.so`), bind glibc `libc_nonshared.a`
+        // wrappers against `GUEST_DSO_HANDLE` BEFORE `dlsym(RTLD_DEFAULT, ...)` so an exported
+        // symbol in an unrelated image or `LD_PRELOAD` cannot bind a foreign `__dso_handle`.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if let Some(jit) = crate::native_lib::jit_glibc_nonshared(name) {
+            return Ok(jit);
+        }
+        let _ = name;
+        // SAFETY: `RTLD_DEFAULT` searches all loaded images and `cname` is NUL-terminated.
         let address = unsafe {
             blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, cname.as_ptr())
         };
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: a lookup, by a live NUL-terminated name, among the images this process
-        // loaded; it reads the name and returns an address or null.
-        let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
-        match address.is_null() {
-            true => Err(BindError::NotFound),
-            false => Ok(address as u64),
-        }
+        crate::native_lib::dlsym_addr(address).ok_or(BindError::NotFound)
     }
 }
 
@@ -114,34 +114,56 @@ impl Bind for Dlsym {
 ///   `span_exit` frames on the stack before libunwind walks it)
 /// - `dl_iterate_phdr` (Linux) → [`crate::symbols::iterate`] (in-process backtrace symbols)
 ///
+/// Optionally intercepts:
+/// - `remap_bins`: `CARGO_BIN_EXE_*` guest path remapping (`super::bin_remap`)
+/// - `observe_test_reads`: sandboxed test OS-call read wrappers
+///   ([`crate::observe::test_reads::test_intercept`]), enabled only in test observation mode so
+///   normal `blaze run` pays zero overhead.
+///
 /// Intentionally does NOT intercept `sigaction`/`signal` in `run_mode`: `run_mode` installs
 /// `fault_report::install` (chained directly to the previous action), not `signals::install`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LauncherOwn<B> {
     inner: B,
     remap_bins: bool,
+    observe_test_reads: bool,
+    standalone: bool,
 }
 
 impl<B> LauncherOwn<B> {
     pub const fn new(inner: B) -> LauncherOwn<B> {
-        LauncherOwn { inner, remap_bins: false }
+        LauncherOwn { inner, remap_bins: false, observe_test_reads: false, standalone: false }
     }
 
     pub const fn with_bin_remap(inner: B, remap_bins: bool) -> LauncherOwn<B> {
-        LauncherOwn { inner, remap_bins }
+        LauncherOwn { inner, remap_bins, observe_test_reads: false, standalone: false }
+    }
+
+    /// Bundle runs have no control thread to receive thread lifecycle messages.
+    pub(crate) const fn for_bundle(inner: B) -> LauncherOwn<B> {
+        LauncherOwn { inner, remap_bins: false, observe_test_reads: false, standalone: true }
+    }
+
+    /// Enables or disables sandboxed test-read symbol interception
+    /// ([`crate::observe::test_reads::test_intercept`]). Disabled by default so ordinary
+    /// `blaze run` binds direct libc symbols with zero wrapper overhead.
+    pub const fn with_test_reads(mut self, observe_test_reads: bool) -> LauncherOwn<B> {
+        self.observe_test_reads = observe_test_reads;
+        self
     }
 }
 
 impl<B: Bind> Bind for LauncherOwn<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
-        static DSO_HANDLE: u8 = 0;
         if let Some(addr) = match name {
-            "__dso_handle" => Some(&raw const DSO_HANDLE as u64),
-            "pthread_create" => Some(crate::threads::create as *const () as u64),
+            "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
+            "pthread_create" if !self.standalone => Some(crate::threads::create as *const () as u64),
             #[cfg(target_arch = "aarch64")]
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),
             #[cfg(target_os = "linux")]
             "dl_iterate_phdr" => Some(crate::symbols::iterate as *const () as u64),
+            #[cfg(unix)]
+            "blaze_poll_page" => Some(crate::poll::poll_page_addr()),
             _ => None,
         } {
             return Some(addr);
@@ -200,6 +222,11 @@ impl<B: Bind> Bind for LauncherOwn<B> {
             } {
                 return Some(target);
             }
+        }
+        if self.observe_test_reads
+            && let Some(target) = crate::observe::test_reads::test_intercept(name)
+        {
+            return Some(target);
         }
         self.inner.intercept(name)
     }
@@ -269,8 +296,8 @@ fn caller_return_addr() -> u64 {
 
 extern "C" fn traced_malloc(size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard libc `malloc`.
-    let ptr = unsafe { libc::malloc(size) };
+    // SAFETY: standard C-library `malloc`.
+    let ptr = unsafe { crate::libc_interpose::malloc(size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
         emit_lossy(Event::alloc(
@@ -287,8 +314,8 @@ extern "C" fn traced_malloc(size: usize) -> *mut c_void {
 
 extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: standard libc `calloc`.
-    let ptr = unsafe { libc::calloc(count, size) };
+    // SAFETY: standard C-library `calloc`.
+    let ptr = unsafe { crate::libc_interpose::calloc(count, size) };
     let total = count.saturating_mul(size);
     if guard.is_some() && crate::telemetry::should_sample_alloc(total) {
         let frames = caller_frames();
@@ -306,8 +333,8 @@ extern "C" fn traced_calloc(count: usize, size: usize) -> *mut c_void {
 
 unsafe extern "C" fn traced_realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     let guard = crate::telemetry::try_enter_alloc_hook();
-    // SAFETY: forwarded from caller with libc `realloc` contract.
-    let out = unsafe { libc::realloc(ptr, size) };
+    // SAFETY: forwarded from caller with C-library `realloc` contract.
+    let out = unsafe { crate::libc_interpose::realloc(ptr, size) };
     if guard.is_some() && crate::telemetry::should_sample_alloc(size) {
         let frames = caller_frames();
         emit_lossy(Event::alloc(
@@ -329,7 +356,7 @@ unsafe extern "C" fn traced_posix_memalign(
 ) -> c_int {
     let guard = crate::telemetry::try_enter_alloc_hook();
     // SAFETY: forwarded from caller with POSIX `posix_memalign` contract.
-    let ret = unsafe { libc::posix_memalign(memptr, alignment, size) };
+    let ret = unsafe { crate::libc_interpose::posix_memalign(memptr, alignment, size) };
     if guard.is_some() && ret == 0 && !memptr.is_null() && crate::telemetry::should_sample_alloc(size) {
         // SAFETY: `ret == 0` guarantees `*memptr` was written by `posix_memalign`.
         let ptr = unsafe { *memptr };
@@ -359,15 +386,15 @@ unsafe extern "C" fn traced_free(ptr: *mut c_void) {
             frames,
         ));
     }
-    // SAFETY: forwarded from caller with libc `free` contract.
-    unsafe { libc::free(ptr) };
+    // SAFETY: forwarded from caller with C-library `free` contract.
+    unsafe { crate::libc_interpose::free(ptr) };
 }
 
 unsafe extern "C" fn traced_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `read` contract.
-    let ret = unsafe { libc::read(fd, buf, count) };
+    let ret = unsafe { crate::libc_interpose::read(fd, buf, count) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -385,7 +412,7 @@ unsafe extern "C" fn traced_write(fd: c_int, buf: *const c_void, count: usize) -
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `write` contract.
-    let ret = unsafe { libc::write(fd, buf, count) };
+    let ret = unsafe { crate::libc_interpose::write(fd, buf, count) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -403,7 +430,7 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: standard POSIX `close`.
-    let ret = unsafe { libc::close(fd) };
+    let ret = unsafe { crate::libc_interpose::close(fd) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -419,13 +446,13 @@ extern "C" fn traced_close(fd: c_int) -> c_int {
 
 unsafe extern "C" fn traced_connect(
     fd: c_int,
-    addr: *const libc::sockaddr,
-    len: libc::socklen_t,
+    addr: *const blaze_sys::posix::net::sockaddr,
+    len: blaze_sys::posix::types::socklen_t,
 ) -> c_int {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `connect` contract.
-    let ret = unsafe { libc::connect(fd, addr, len) };
+    let ret = unsafe { crate::libc_interpose::connect(fd, addr, len) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -443,7 +470,7 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
     let lr = caller_return_addr();
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `getenv` contract.
-    let ret = unsafe { libc::getenv(name) };
+    let ret = unsafe { blaze_sys::posix::proc::getenv(name) };
     let end = now_ns();
     emit_lossy(Event::io(
         current_thread_id(),
@@ -513,14 +540,14 @@ fn clear_lock_holder(mutex_addr: u64, tid: u32) {
     }
 }
 
-unsafe extern "C" fn traced_mutex_lock(mutex: *mut libc::pthread_mutex_t) -> c_int {
+unsafe extern "C" fn traced_mutex_lock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let lr = caller_return_addr();
     let tid = current_thread_id();
     let addr = mutex as usize as u64;
     let (prev_holder_tid, prev_holder_pc) = read_lock_holder(addr);
     let start = now_ns();
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_lock` contract.
-    let ret = unsafe { libc::pthread_mutex_lock(mutex) };
+    let ret = unsafe { blaze_sys::posix::thread::pthread_mutex_lock(mutex) };
     let end = now_ns();
     if ret == 0 {
         set_lock_holder(addr, tid, lr);
@@ -537,11 +564,11 @@ unsafe extern "C" fn traced_mutex_lock(mutex: *mut libc::pthread_mutex_t) -> c_i
     ret
 }
 
-unsafe extern "C" fn traced_mutex_unlock(mutex: *mut libc::pthread_mutex_t) -> c_int {
+unsafe extern "C" fn traced_mutex_unlock(mutex: *mut blaze_sys::posix::thread::pthread_mutex_t) -> c_int {
     let addr = mutex as usize as u64;
     clear_lock_holder(addr, current_thread_id());
     // SAFETY: forwarded from caller with POSIX `pthread_mutex_unlock` contract.
-    unsafe { libc::pthread_mutex_unlock(mutex) }
+    unsafe { blaze_sys::posix::thread::pthread_mutex_unlock(mutex) }
 }
 
 /// The most data rows (`How::Data`) one system's table may hold: [`Table::bind`] keeps each
@@ -625,6 +652,15 @@ impl Table {
 }
 
 impl Bind for Table {
+    fn intercept(&mut self, name: &str) -> Option<u64> {
+        #[cfg(unix)]
+        if name == "blaze_poll_page" {
+            return Some(crate::poll::poll_page_addr());
+        }
+        let _ = name;
+        None
+    }
+
     fn address(&mut self, name: &str, cname: &CStr) -> Result<u64, BindError> {
         // A data row: the address `bind` took on the layer's thread; the cell is not touched.
         if let Some(&(_, at)) = self.data[..self.count].iter().find(|(row, _)| *row == name) {
@@ -642,5 +678,49 @@ impl Bind for Table {
                 Unbound::OtherSystem { .. } => BindError::OtherSystem,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod test_read_bind_tests {
+    use super::{Bind, Dlsym, LauncherOwn, ObservedBind};
+    use crate::observe::test_reads;
+
+    #[test]
+    fn test_read_intercepts_are_active_only_when_enabled() {
+        let syms = [
+            "open",
+            "openat",
+            "stat",
+            "lstat",
+            "fstatat",
+            "opendir",
+            "readdir",
+            "closedir",
+            "getenv",
+            "clock_gettime",
+        ];
+        // Normal `blaze run` binder (`observe_test_reads == false`) pays zero wrapper overhead.
+        let mut plain = LauncherOwn::new(Dlsym);
+        for sym in syms {
+            assert_eq!(plain.intercept(sym), None, "normal run must not intercept `{sym}`");
+        }
+
+        // Test observation binder wires all 10 `test_reads::test_intercept` symbols.
+        let mut test_bind = LauncherOwn::new(Dlsym).with_test_reads(true);
+        for sym in syms {
+            assert_eq!(
+                test_bind.intercept(sym),
+                test_reads::test_intercept(sym),
+                "test mode must bind `{sym}` to test_reads::test_intercept",
+            );
+        }
+        // Core launcher intercepts and unintercepted libc symbols stay intact.
+        assert_eq!(test_bind.intercept("pthread_create"), Some(crate::threads::create as *const () as u64));
+        assert_eq!(test_bind.intercept("memcpy"), None);
+
+        // When layered under `ObservedBind`, test-mode `getenv` wins over telemetry `traced_getenv`.
+        let mut layered = ObservedBind::new(LauncherOwn::new(Dlsym).with_test_reads(true));
+        assert_eq!(layered.intercept("getenv"), test_reads::test_intercept("getenv"));
     }
 }

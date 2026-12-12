@@ -8,7 +8,7 @@
 //!   for exact line-number preservation.
 //! - Automatic edition detection when frontmatter does not declare `edition`:
 //!   `blaze-2026.11` for `bstd` scripts (`fn main(cx: ...)` / `bstd::`), `2024` otherwise.
-//! - Deterministic content-addressed workspace under `<home>/.blaze/v2/scripts/<stem>-<hash16>/`,
+//! - Deterministic content-addressed workspace under `<home>/.blaze/scripts/<stem>-<hash16>/`,
 //!   written only on content change so warm runs hit Blaze's cache immediately.
 
 use core::fmt::Write as _;
@@ -203,12 +203,12 @@ fn read_absolute(cx: &Cx, fs: &Fs, raw: &str, out: &mut Bytes<'_>) -> Result<(),
     Ok(())
 }
 
-/// Materialize a single `.rs` script into `<home>/.blaze/v2/scripts/<stem>-<hash16>/` and return
+/// Materialize a single `.rs` script into `<home>/.blaze/scripts/<stem>-<hash16>/` and return
 /// its `Located` workspace root so `blaze run`, `blaze check`, and `blaze test` execute it directly.
 pub(crate) fn prepare<'f>(
     cx: &Cx,
     fs: &Fs,
-    home_var: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     raw: &str,
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
@@ -236,25 +236,25 @@ pub(crate) fn prepare<'f>(
     let stem = file_stem(raw);
     let synth = synthesize(stem, raw_text, frame);
 
-    // Deterministic workspace directory under `<home>/.blaze/v2/scripts/<pkg>-<hash16>`.
+    // Deterministic workspace directory under `<home>/.blaze/scripts/<pkg>-<hash16>`.
     let id = ContentId::of(SCRIPT_PATH_DOMAIN, key_str.as_bytes());
     let mut hex = OwnString::with_capacity_in(16, frame);
     blaze_hex::encode_append(&id.0[..8], &mut hex);
-    let rel_ws = bstd::mem::format_in!(frame, "v2/scripts/{}-{}", synth.package_name.as_str(), hex.as_str());
+    let rel_ws = bstd::mem::format_in!(frame, "scripts/{}-{}", synth.package_name.as_str(), hex.as_str());
     let manifest_rel = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel_ws.as_str());
     let main_rel = bstd::mem::format_in!(frame, "{}/src/main.rs", rel_ws.as_str());
 
-    let home = Home::of(cx, fs, home_var)?;
+    let home = Home::of(cx, fs, home_root)?;
     write_if_changed(cx, home.dir(), manifest_rel.as_str(), synth.manifest.as_bytes(), frame)?;
     write_if_changed(cx, home.dir(), main_rel.as_str(), synth.source.as_bytes(), frame)?;
     let ws_dir = home.dir().subdir(&Path::new(rel_ws.as_str())?);
 
-    let abs_at = match home_var {
-        Some(h) => bstd::mem::format_in!(frame, "{}/.blaze/{}", h.trim_end_matches('/'), rel_ws.as_str()),
+    let abs_at = match home_root {
+        Some(root) => root.format_subpath(rel_ws.as_str(), frame),
         None => bstd::mem::format_in!(frame, ".blaze/{}", rel_ws.as_str()),
     };
     let at = crate::work::held_str(abs_at.as_str(), frame);
-    Ok(Located { root: ws_dir, at, member: "" })
+    Ok(Located { root: ws_dir, at, member: "", manifest: None, source_tree: None })
 }
 
 #[cfg(test)]

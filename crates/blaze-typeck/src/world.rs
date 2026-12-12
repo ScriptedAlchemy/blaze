@@ -51,6 +51,7 @@ pub enum Shape {
     Record(u64, u32),
     Union(u32),
     Ref(Mutbl),
+    OutRef,
     Ptr(Mutbl),
     Array,
     Slice,
@@ -121,6 +122,13 @@ pub enum Question {
     /// ([`World::member_unstable`]): what method and path lookup read before they take an
     /// inherent candidate.
     MemberUnstable(ItemKey, Name),
+    /// An ADT's lightweight declaration header ([`AdtHeader`]): its kind, generic count,
+    /// guaranteed-sizedness, and enum variant names, without lowering field types.
+    AdtHeader(ItemKey),
+    /// Whether calling `callee` from a `const` context in the checked body is allowed, non-const
+    /// (`E0015`), or gated by an unenabled `#[rustc_const_unstable]` feature
+    /// ([`World::const_call`]).
+    ConstCall(ItemKey),
 }
 
 /// Whether a question's record is made from items alone or from another body's check.
@@ -162,7 +170,9 @@ impl Question {
             | Question::TypeAlias(_)
             | Question::FieldDefaults(_)
             | Question::MemberVisible(..)
-            | Question::MemberUnstable(..) => RecordKind::Item,
+            | Question::MemberUnstable(..)
+            | Question::AdtHeader(_)
+            | Question::ConstCall(_) => RecordKind::Item,
         }
     }
 }
@@ -231,6 +241,8 @@ impl TraitFlags {
     /// The trait declares a `Self: 'static` supertrait bound (e.g. `pub trait Any: 'static`):
     /// a trait object `dyn Trait` with no written lifetime defaults to `'static` even behind `&`.
     pub const SELF_STATIC: u32 = 1 << 7;
+    /// `#[blaze::drop_with]`: contextual teardown trait (`DropWith<C>`) for `#[blaze::linear]` types.
+    pub const DROP_WITH: u32 = 1 << 8;
 
     pub const fn has(self, bits: u32) -> bool {
         self.0 & bits != 0
@@ -289,6 +301,17 @@ impl ConstParams<'_> {
     }
 }
 
+/// One `using` capability parameter declared on a function signature (`using alloc: &Alloc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UsingParam {
+    /// Capability parameter name (`alloc` in `using alloc: &Alloc`).
+    pub name: Name,
+    /// Whether `mut` was written on the `using` parameter (`using mut a: Alloc`).
+    pub mutbl: Mutbl,
+    /// 0-based index into `FnSig::inputs` (always trailing: `explicit_input_count()..inputs.len()`).
+    pub param_index: u32,
+}
+
 /// A fn item's signature (a method's too), in its own portable table.
 #[derive(Clone, Copy, Debug)]
 pub struct FnSig<'w> {
@@ -315,9 +338,31 @@ pub struct FnSig<'w> {
     /// value arguments, as the attribute lists them; empty for every other fn
     /// (rules/legacy_const.rs). `inputs` hold only the real parameters.
     pub legacy_const_generics: &'w [u32],
+    /// Trailing `using` capability parameters (corresponding to `inputs[explicit_input_count()..]`).
+    pub using_params: &'w [UsingParam],
+    /// True when `using {}` (explicitly empty / pure / sans-IO capability set) was written.
+    pub explicit_empty_using: bool,
+    /// Explicit region name attached to the return type (`-> Ast in out`), if any (first of `return_regions`).
+    pub return_region: Option<Name>,
+    /// All explicit region names attached to the return type (`-> (Vec<A> in r1, Vec<B> in r2)`),
+    /// in left-to-right source order.
+    pub return_regions: &'w [Name],
+    /// Explicit region names attached to input parameters `(param_index, region_name)`.
+    pub param_regions: &'w [(u32, Name)],
+    /// Declared (or inferred) partial-borrow field views per parameter index (`(param_idx, view)`),
+    /// sorted by `param_idx`; empty for functions without view-typed parameters.
+    pub param_views: &'w [(u16, blaze_ty::view_ty::FieldView)],
     pub inputs: &'w [PTy],
     pub output: PTy,
     pub types: PTys<'w>,
+}
+
+impl FnSig<'_> {
+    /// Number of user-written explicit parameters (`inputs.len() - using_params.len()`).
+    #[inline]
+    pub const fn explicit_input_count(&self) -> usize {
+        self.inputs.len().saturating_sub(self.using_params.len())
+    }
 }
 
 /// A where-clause, its types in the answer's table.
@@ -344,6 +389,9 @@ pub enum PClause {
     /// `where for<F in fields(container)> F: trait_<args...>`: every field type `F` of
     /// `container` implements `trait_` with `args` (the trait's arguments after `Self`).
     ForFields { container: PTy, trait_: ItemKey, args: List },
+    /// `where R: Lacks<"field">` / `where R: Lacks<field>`: row-polymorphic disjointness
+    /// constraint proving that row variable `row` does not contain field `field`.
+    RowLacks { row: PTy, field: Name },
 }
 
 /// The value of a `where const` condition at ground arguments: blaze-solve's answer type,
@@ -402,6 +450,38 @@ pub struct Adt<'w> {
     pub variants: &'w [Variant],
     pub fields: &'w [Field],
     pub types: PTys<'w>,
+}
+
+/// Variant names of an enum's [`AdtHeader`], borrowed either from declaration-only names or
+/// from full [`Variant`] rows.
+#[derive(Clone, Copy, Debug)]
+pub enum AdtVariantNames<'w> {
+    Names(&'w [Name]),
+    Variants(&'w [Variant]),
+}
+
+impl<'w> AdtVariantNames<'w> {
+    pub fn contains(self, name: Name) -> bool {
+        match self {
+            Self::Names(ns) => ns.contains(&name),
+            Self::Variants(vs) => vs.iter().any(|v| v.name == name),
+        }
+    }
+}
+
+/// An ADT's lightweight declaration header, known without lowering field types. Used for
+/// type-relative path resolution (`Self::X` / `T::X`) and guaranteed-`Sized` checks so
+/// evaluating an associated constant inside an ADT's own field types does not cycle on its
+/// fields.
+#[derive(Clone, Copy, Debug)]
+pub struct AdtHeader<'w> {
+    pub kind: AdtKind,
+    pub generics: u32,
+    /// True when the ADT is syntactically guaranteed `Sized` without lowering field types
+    /// (enum, union, empty struct, or struct whose tail field is an array, ref, raw pointer,
+    /// fn pointer, `!`, or `()`).
+    pub always_sized: bool,
+    pub variants: AdtVariantNames<'w>,
 }
 
 /// An impl's header.
@@ -548,60 +628,212 @@ pub struct PathRes {
 
 /// Attributes that change typing, as bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub struct TypeAttrs(pub u32);
+pub struct TypeAttrs(pub u64);
 
 impl TypeAttrs {
-    pub const NON_EXHAUSTIVE: u32 = 1;
-    pub const FUNDAMENTAL: u32 = 2;
+    pub const NON_EXHAUSTIVE: u64 = 1;
+    pub const FUNDAMENTAL: u64 = 2;
     /// `#[rustc_promotable]` on a fn: a call of it with promotable arguments may be promoted
     /// to a `'static` slot (rules/promote.rs; core/src/task/wake.rs `RawWakerVTable::new`).
-    pub const PROMOTABLE: u32 = 4;
+    pub const PROMOTABLE: u64 = 4;
     /// `#[repr(simd)]` on a struct: a vector, its one field an array (an `asm!` operand's
     /// vector types, asm.rs). The world sets it from the type's repr.
-    pub const SIMD: u32 = 8;
+    pub const SIMD: u64 = 8;
     /// `#[rustc_intrinsic]` on a fn: a compiler intrinsic, never reified to a fn pointer
     /// (rules/reify.rs; core/src/intrinsics/mod.rs). Bit 16: 8 is taken by `SIMD` (intr-P9b).
-    pub const INTRINSIC: u32 = 16;
+    pub const INTRINSIC: u64 = 16;
     /// `#[target_feature(..)]` on a fn (rules/target_feature.rs): a SAFE such fn is a safe fn
     /// pointer only in a body that enables its features. Bit 32.
-    pub const TARGET_FEATURE: u32 = 32;
+    pub const TARGET_FEATURE: u64 = 32;
     /// `#[blaze::args]` on a struct (rule 83, decision D126): an options struct, a call's named
     /// arguments and nothing else. Typing reads nothing of it; the body check's `args-inline`
     /// (rules/args_inline.rs) does. Bit 64.
-    pub const ARGS: u32 = 64;
+    pub const ARGS: u64 = 64;
     /// `#[repr(packed)]`, `#[repr(packed(N))]` or `#[repr(C, packed)]` on a struct or union: a
     /// field may be unaligned, so a closure or `async` block capturing a field BY REFERENCE
     /// captures the struct instead, whatever the field's alignment (capture_places.rs `borrow`;
     /// rustc_hir_typeck upvar.rs `restrict_repr_packed_field_ref_capture`). The world sets it
     /// from the type's repr, the one fact layout reads too. Bit 128.
-    pub const PACKED: u32 = 128;
+    pub const PACKED: u64 = 128;
     /// Bits 8..12: an enum's discriminant type ([`DiscrRepr`]); 0 is `Unread`.
-    const DISCR: u32 = 0xf << 8;
+    const DISCR: u64 = 0xf << 8;
     /// Blaze edition: transparent all-`pub` struct eligible for automatic `Copy`/`Clone`
     /// (`blaze_solve::facts::AdtFlags::AUTO_COPY_PUB`). Bit 12.
-    pub const AUTO_COPY_PUB: u32 = 1 << 12;
+    pub const AUTO_COPY_PUB: u64 = 1 << 12;
     /// Bits 13..=21: opt-in complexity cost contract ([`CostContract`], 9 bits); 0 is `NONE`.
     const COST_SHIFT: u32 = 13;
-    const COST_MASK: u32 = 0x01ff << Self::COST_SHIFT;
+    const COST_MASK: u64 = 0x01ff << Self::COST_SHIFT;
     /// `#[blaze::capability]` on a struct/enum/union: a host/runtime capability (e.g. `Alloc`,
     /// `Fs`, `Net`, `Clock`, `Mutex`) that cannot be stored as a field (directly or transitively)
     /// inside any type defined in a `#![blaze::sans_io]` crate or module (rules/capability.rs).
     /// Bit 22.
-    pub const CAPABILITY: u32 = 1 << 22;
+    pub const CAPABILITY: u64 = 1 << 22;
     /// ADT defined inside a `#![blaze::sans_io]` crate or module (or marked `#[blaze::sans_io]`):
     /// checked by `capability-in-sans-io` (rules/capability.rs) to store no `#[blaze::capability]`
     /// field directly or transitively. Bit 23.
-    pub const SANS_IO: u32 = 1 << 23;
+    pub const SANS_IO: u64 = 1 << 23;
     /// `#[rustc_deprecated_safe_2024(..)]` on an `unsafe fn` (e.g. `std::env::set_var` /
     /// `remove_var`): calling it without `unsafe` is allowed in editions prior to 2024 and
     /// requires `unsafe` starting in edition 2024 (rules/unsafety.rs). Bit 24.
-    pub const DEPRECATED_SAFE_2024: u32 = 1 << 24;
+    pub const DEPRECATED_SAFE_2024: u64 = 1 << 24;
     /// `#[blaze::handle]` on a struct/enum/union: an inert generational request-builder handle
     /// token (`Handle<'io, K>`, `File`, `Dir`, `Conn`, `Child`, `Lock`) with zero executing
-    /// authority (`docs/v2/plan/design/sans-io-machines.md`, section 2). Allowed inside
+    /// authority (`docs/plan/design/sans-io-machines.md`, section 2). Allowed inside
     /// `#![blaze::sans_io]` ADTs, and itself checked by `capability-in-sans-io` to store no
     /// `#[blaze::capability]` field directly or transitively. Bit 25.
-    pub const HANDLE: u32 = 1 << 25;
+    pub const HANDLE: u64 = 1 << 25;
+    /// `#[blaze::coarse_key]` on a struct/enum/union/type alias: a coarse/graph-level key or
+    /// digest (`CoarseDigest`) that aggregates inputs coarser than a single item and is forbidden
+    /// (directly or transitively) as a parameter to any `#[blaze::item_query]` function
+    /// (`rules/capability.rs`). Bit 26.
+    pub const COARSE_KEY: u64 = 1 << 26;
+    /// `#[blaze::item_query]` on a function: an item-grained query whose parameters must not
+    /// directly or transitively reach any `#[blaze::coarse_key]` ADT (`rules/capability.rs`).
+    /// Bit 27.
+    pub const ITEM_QUERY: u64 = 1 << 27;
+    /// `#[blaze::pure]` on a function: a pure function checked by effect analysis. Bit 28.
+    pub const PURE: u64 = 1 << 28;
+    /// `#[blaze::expect(device, ..)]` on a function: GPU device execution body (gates O(1)
+    /// control-flow uniformity tracking in `rules/uniformity.rs`). Bit 29.
+    pub const DEVICE: u64 = 1 << 29;
+    /// `#[blaze::expect(.., convergent)]` on a function: requires workgroup-uniform control flow
+    /// at every call site (`rules/uniformity.rs`). Bit 30.
+    pub const CONVERGENT: u64 = 1 << 30;
+    /// Subgroup-uniform convergent requirement (subgroup ops, fragment derivatives, implicit-LOD
+    /// texture sampling: requires at least `SubgroupUniform` control flow). Bit 31.
+    pub const SUBGROUP_CONVERGENT: u64 = 1 << 31;
+    /// `#[repr(C)]` on a struct/enum/union: guaranteed C field order and layout (`rules/pod_check.rs`). Bit 32.
+    pub const REPR_C: u64 = 1 << 32;
+    /// `#[repr(transparent)]` on a struct/enum/union: identical ABI/layout to its single non-ZST field. Bit 33.
+    pub const REPR_TRANSPARENT: u64 = 1 << 33;
+    /// `#[blaze::pod]` on an ADT: compiler-verified plain-old-data invariant (`rules/pod_check.rs`). Bit 34.
+    pub const POD: u64 = 1 << 34;
+    /// `#[blaze::zeroable]` on an ADT: compiler-verified all-zero bit-pattern validity (`rules/pod_check.rs`). Bit 35.
+    pub const ZEROABLE: u64 = 1 << 35;
+    /// `UnsafeCell` / `UnsafePinned` (`ReprAttrs::hide_niche`): interior mutability (`rules/pod_check.rs`). Bit 36.
+    pub const INTERIOR_MUT: u64 = 1 << 36;
+    /// `#[rustc_layout_scalar_valid_range_start/end]` present on a scalar wrapper struct. Bit 37.
+    pub const SCALAR_VALID_RANGE_RESTRICTED: u64 = 1 << 37;
+    /// `#[rustc_layout_scalar_valid_range_start(s)]` with `s > 0` (e.g. `NonZero<T>`, `NonNull<T>`). Bit 38.
+    pub const SCALAR_VALID_RANGE_NONZERO: u64 = 1 << 38;
+    /// Enum whose declared variants do NOT include a `0` discriminant (`enum E { A = 1, B = 2 }`). Bit 39.
+    pub const ENUM_NO_ZERO_DISCR: u64 = 1 << 39;
+    /// Bits 40..=44: `#[repr(align(N))]` as `1 + log2(N)` (0 = unset).
+    const REPR_ALIGN_SHIFT: u32 = 40;
+    const REPR_ALIGN_MASK: u64 = 0x1f << Self::REPR_ALIGN_SHIFT;
+    /// Bits 45..=49: `#[repr(packed(N))]` as `1 + log2(N)` (0 = unset; falls back to `1` if `PACKED` set).
+    const REPR_PACKED_SHIFT: u32 = 45;
+    const REPR_PACKED_MASK: u64 = 0x1f << Self::REPR_PACKED_SHIFT;
+    /// `#[blaze::immovable]` on a struct/enum/union: address-stable immovable value that may be
+    /// constructed in place (`let x = ...` or `&out T`) and borrowed (`&T`/`&mut T`), never moved
+    /// after initialization (`rules/immovable.rs`, `AdtFlags::IMMOVABLE`). Bit 50.
+    pub const IMMOVABLE: u64 = 1 << 50;
+    /// Function that relocates values behind `&mut T` without dropping in place (`core::mem::swap`,
+    /// `core::mem::replace`, `core::mem::take`): forbidden for immovable `T` (`rules/immovable.rs`).
+    /// Bit 51.
+    pub const MOVES_POINTED_MUT: u64 = 1 << 51;
+    /// Body owner is evaluated in a constant context (`const` item, `static` item, `const fn`,
+    /// `const impl` / `const trait` member fn, `#[rustc_comptime]` fn; `rules/const_check.rs`).
+    /// Bit 52.
+    pub const CONST_BODY: u64 = 1 << 52;
+    /// `#[rustc_do_not_const_check]` on a `const fn` whose body is hooked by const-eval
+    /// (`core::panicking::panic_fmt`, intrinsic fallback bodies; `rules/const_check.rs`).
+    /// Bit 53.
+    pub const DO_NOT_CONST_CHECK: u64 = 1 << 53;
+    /// `#[blaze::reflect]` on an ADT: comptime field reflection metadata for `inline for`,
+    /// `bstd::ecs::reflect`, and zero-copy schema derivation. Bit 54.
+    pub const REFLECT: u64 = 1 << 54;
+    /// `#[blaze::soa]` on a struct: compiler-planned single-slab Structure-of-Arrays backed by
+    /// `blaze_ty::soa_ty::SoaLayoutPlan` and `rules/soa_bounds::SoaLenEnv`. Bit 55.
+    pub const SOA: u64 = 1 << 55;
+
+    /// Whether this item carries `#[repr(C)]`.
+    pub const fn is_repr_c(self) -> bool {
+        (self.0 & Self::REPR_C) != 0
+    }
+
+    /// Whether this item carries `#[repr(transparent)]`.
+    pub const fn is_repr_transparent(self) -> bool {
+        (self.0 & Self::REPR_TRANSPARENT) != 0
+    }
+
+    /// Whether this struct carries a `Pod`-stable representation (`#[repr(C)]` or `#[repr(transparent)]`).
+    pub const fn has_pod_repr(self) -> bool {
+        (self.0 & (Self::REPR_C | Self::REPR_TRANSPARENT)) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::pod]`.
+    pub const fn is_pod(self) -> bool {
+        (self.0 & Self::POD) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::zeroable]`.
+    pub const fn is_zeroable(self) -> bool {
+        (self.0 & Self::ZEROABLE) != 0
+    }
+
+    /// Whether this ADT is an interior-mutability primitive (`UnsafeCell` / `UnsafePinned`).
+    pub const fn is_interior_mut(self) -> bool {
+        (self.0 & Self::INTERIOR_MUT) != 0
+    }
+
+    /// Whether this ADT carries `#[rustc_layout_scalar_valid_range_start/end]`.
+    pub const fn has_restricted_valid_range(self) -> bool {
+        (self.0 & Self::SCALAR_VALID_RANGE_RESTRICTED) != 0
+    }
+
+    /// Whether this ADT forbids `0` via `#[rustc_layout_scalar_valid_range_start(s)]` (`s > 0`).
+    pub const fn has_nonzero_valid_range(self) -> bool {
+        (self.0 & Self::SCALAR_VALID_RANGE_NONZERO) != 0
+    }
+
+    /// Whether this enum lacks any variant with discriminant `0`.
+    pub const fn enum_lacks_zero_discr(self) -> bool {
+        (self.0 & Self::ENUM_NO_ZERO_DISCR) != 0
+    }
+
+    /// Sets `#[repr(align(1 << log2))]` minimum alignment.
+    pub const fn with_repr_align_log2(self, log2: Option<u8>) -> Self {
+        let code: u64 = match log2 {
+            Some(k) if k < 30 => (k as u64) + 1,
+            Some(_) => 30,
+            None => 0,
+        };
+        TypeAttrs((self.0 & !Self::REPR_ALIGN_MASK) | (code << Self::REPR_ALIGN_SHIFT))
+    }
+
+    /// Minimum alignment declared by `#[repr(align(N))]`, or `1` when absent.
+    pub const fn repr_min_align(self) -> u32 {
+        let code = ((self.0 & Self::REPR_ALIGN_MASK) >> Self::REPR_ALIGN_SHIFT) as u32;
+        if code == 0 {
+            1
+        } else {
+            1u32 << (code - 1)
+        }
+    }
+
+    /// Sets `#[repr(packed(1 << log2))]` maximum field alignment (and sets [`Self::PACKED`]).
+    pub const fn with_repr_packed_log2(self, log2: Option<u8>) -> Self {
+        match log2 {
+            Some(k) => {
+                let code: u64 = if k < 30 { (k as u64) + 1 } else { 30 };
+                TypeAttrs(((self.0 & !Self::REPR_PACKED_MASK) | Self::PACKED) | (code << Self::REPR_PACKED_SHIFT))
+            }
+            None => TypeAttrs(self.0 & !Self::REPR_PACKED_MASK),
+        }
+    }
+
+    /// Maximum field alignment declared by `#[repr(packed(N))]`, or `None` when unpacked.
+    pub const fn repr_packed_max_align(self) -> Option<u32> {
+        let code = ((self.0 & Self::REPR_PACKED_MASK) >> Self::REPR_PACKED_SHIFT) as u32;
+        if code != 0 {
+            Some(1u32 << (code - 1))
+        } else if (self.0 & Self::PACKED) != 0 {
+            Some(1)
+        } else {
+            None
+        }
+    }
 
     /// Whether this item carries `#[blaze::capability]`.
     pub const fn is_capability(self) -> bool {
@@ -618,9 +850,80 @@ impl TypeAttrs {
         (self.0 & Self::SANS_IO) != 0
     }
 
+    /// Whether this item carries `#[blaze::coarse_key]`.
+    pub const fn is_coarse_key(self) -> bool {
+        (self.0 & Self::COARSE_KEY) != 0
+    }
+
+    /// Whether this item carries `#[blaze::item_query]`.
+    pub const fn is_item_query(self) -> bool {
+        (self.0 & Self::ITEM_QUERY) != 0
+    }
+
+    /// Whether this item carries `#[blaze::pure]`.
+    pub const fn is_pure(self) -> bool {
+        (self.0 & Self::PURE) != 0
+    }
+
+    /// Whether this item executes on a GPU device (`expect(device)`).
+    pub const fn is_device(self) -> bool {
+        (self.0 & Self::DEVICE) != 0
+    }
+
+    /// Whether calling this item requires workgroup-uniform control flow (`expect(convergent)`).
+    pub const fn is_convergent(self) -> bool {
+        (self.0 & Self::CONVERGENT) != 0
+    }
+
+    /// Whether calling this item requires at least subgroup-uniform control flow.
+    pub const fn is_subgroup_convergent(self) -> bool {
+        (self.0 & Self::SUBGROUP_CONVERGENT) != 0
+    }
+
+    /// Whether this item carries `#[blaze::immovable]`.
+    pub const fn is_immovable(self) -> bool {
+        (self.0 & Self::IMMOVABLE) != 0
+    }
+
+    /// Whether this function moves values behind `&mut T` (`mem::swap`, `mem::replace`, `mem::take`).
+    pub const fn is_moves_pointed_mut(self) -> bool {
+        (self.0 & Self::MOVES_POINTED_MUT) != 0
+    }
+
+    /// Whether this item's body is checked in a constant context (`const`, `static`, `const fn`).
+    pub const fn is_const_body(self) -> bool {
+        (self.0 & Self::CONST_BODY) != 0
+    }
+
+    /// Whether this item carries `#[rustc_do_not_const_check]`.
+    pub const fn do_not_const_check(self) -> bool {
+        (self.0 & Self::DO_NOT_CONST_CHECK) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::reflect]`.
+    pub const fn is_reflect(self) -> bool {
+        (self.0 & Self::REFLECT) != 0
+    }
+
+    /// Whether this ADT carries `#[blaze::soa]`.
+    pub const fn is_soa(self) -> bool {
+        (self.0 & Self::SOA) != 0
+    }
+
+    /// Minimum control-flow uniformity required at call sites of this item, if any.
+    pub const fn required_uniformity(self) -> Option<crate::rules::uniformity::Uniformity> {
+        if self.is_convergent() {
+            Some(crate::rules::uniformity::Uniformity::Uniform)
+        } else if self.is_subgroup_convergent() {
+            Some(crate::rules::uniformity::Uniformity::SubgroupUniform)
+        } else {
+            None
+        }
+    }
+
     /// These attributes with a complexity cost contract set.
     pub const fn with_cost(self, c: CostContract) -> Self {
-        TypeAttrs((self.0 & !Self::COST_MASK) | ((c.bits() as u32 & 0x01ff) << Self::COST_SHIFT))
+        TypeAttrs((self.0 & !Self::COST_MASK) | ((c.bits() as u64 & 0x01ff) << Self::COST_SHIFT))
     }
 
     /// The complexity cost contract carried by this item (`CostContract::NONE` when unannotated).
@@ -632,8 +935,8 @@ impl TypeAttrs {
     pub const fn with_discr(self, d: DiscrRepr) -> Self {
         let code = match d {
             DiscrRepr::Unread => 0,
-            DiscrRepr::Int(i) => 1 + i as u32,
-            DiscrRepr::Uint(u) => 7 + u as u32,
+            DiscrRepr::Int(i) => 1 + i as u64,
+            DiscrRepr::Uint(u) => 7 + u as u64,
         };
         TypeAttrs((self.0 & !Self::DISCR) | (code << 8))
     }
@@ -883,6 +1186,39 @@ pub enum InteriorIs {
     Superset,
 }
 
+/// Result of checking whether a callee may be called from a `const` context in a body
+/// (`Question::ConstCall`, `rules/const_check.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConstCallStatus {
+    /// Allowed: `callee` is a `const fn`, tuple constructor, const intrinsic, or panic entry, and
+    /// either const-stable or its `#[rustc_const_unstable]` feature is enabled for this caller.
+    Allowed,
+    /// E0015: `callee` is not a `const fn` (nor a tuple constructor).
+    NotConst,
+    /// `callee` carries `#[rustc_const_unstable(feature = ..)]` and the caller does not enable
+    /// that feature (`#![feature(..)]`, `#[rustc_allow_const_fn_unstable(..)]`, or `staged_api`).
+    Unstable(Name),
+}
+
+impl Holed for ConstCallStatus {
+    fn hole() -> Self {
+        ConstCallStatus::Allowed
+    }
+}
+
+impl ContentHash for ConstCallStatus {
+    fn hash_into(&self, h: &mut StableHasher) {
+        match *self {
+            ConstCallStatus::Allowed => h.tag(0),
+            ConstCallStatus::NotConst => h.tag(1),
+            ConstCallStatus::Unstable(feat) => {
+                h.tag(2);
+                h.u64(feat.0);
+            }
+        }
+    }
+}
+
 /// Everything the driver may learn from outside the body. Implemented by the item layer over
 /// its records (`blaze-surface`'s `Items`), and by the tests' toy world. Each method answers
 /// one [`Question`], or `Missing`. It must be a function of the records: two calls with equal
@@ -1033,6 +1369,29 @@ pub trait World {
     fn member_unstable(&self, seal: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
         let (_, _, _) = (seal, container, name);
         Ok(false)
+    }
+    /// Lightweight declaration header of ADT `item` (`Question::AdtHeader`): kind, generic
+    /// count, guaranteed-sizedness, and enum variant names, without lowering field types.
+    /// DEFAULTED to delegate to `self.adt` (with `always_sized: false`) so test/toy worlds
+    /// stay unchanged; worlds over real crates (`blaze-ladder` front2) answer it from the
+    /// declaration layer (`Want::Head`) alone.
+    fn adt_header(&self, seal: Seal, item: ItemKey) -> Fetch<Option<AdtHeader<'_>>> {
+        Ok(self.adt(seal, item)?.map(|a| AdtHeader {
+            kind: a.kind,
+            generics: a.generics,
+            always_sized: false,
+            variants: AdtVariantNames::Variants(a.variants),
+        }))
+    }
+    /// Whether `callee` may be called from a `const` context in `caller` (`Question::ConstCall`,
+    /// `rules/const_check.rs`): checks both `const fn` / constructor eligibility (`E0015`) and
+    /// `#[rustc_const_unstable]` feature gating against `caller`'s crate features,
+    /// `#[rustc_allow_const_fn_unstable]`, and `staged_api`.
+    /// DEFAULTED to [`ConstCallStatus::Allowed`] so minimal test/toy worlds stay unchanged; real
+    /// worlds (`blaze-ladder` front2 and `Fx` under const-check tests) answer accurately.
+    fn const_call(&self, seal: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<ConstCallStatus> {
+        let (_, _, _) = (seal, caller, callee);
+        Ok(ConstCallStatus::Allowed)
     }
     /// The questions the last check of this body asked, before the walk starts: fetch them in
     /// one batch. Answers nothing.
@@ -1345,7 +1704,7 @@ fn hash_of(domain: &str, v: &impl ContentHash) -> u64 {
 }
 
 /// A handle of a record into its table: a term or a list of terms.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) enum Root {
     Ty(PTy),
     List(List),
@@ -1407,6 +1766,10 @@ fn clauses_shape(cs: &[PClause], h: &mut StableHasher) {
                 h.tag(5);
                 h.u128(trait_.0);
             }
+            PClause::RowLacks { field, .. } => {
+                h.tag(6);
+                h.u64(field.0);
+            }
         }
     }
 }
@@ -1423,6 +1786,7 @@ fn clause_roots(cs: &[PClause], roots: &mut Vec<Root, Alloc<'_>>) {
                 roots.push(Root::Ty(container));
                 roots.push(Root::List(args));
             }
+            PClause::RowLacks { row, .. } => roots.push(Root::Ty(row)),
             PClause::TypeOutlives { ty, .. } => roots.push(Root::Ty(ty)),
             PClause::RegionOutlives { .. } => {}
         }
@@ -1497,6 +1861,45 @@ impl Tabled for FnSig<'_> {
         h.u64(self.legacy_const_generics.len() as u64);
         for &i in self.legacy_const_generics {
             h.u32(i);
+        }
+        h.u64(self.using_params.len() as u64);
+        for u in self.using_params {
+            h.u64(u.name.0);
+            h.tag(u8::from(matches!(u.mutbl, Mutbl::Mut)));
+            h.u32(u.param_index);
+        }
+        h.tag(u8::from(self.explicit_empty_using));
+        match self.return_region {
+            Some(r) => {
+                h.tag(1);
+                h.u64(r.0);
+            }
+            None => h.tag(0),
+        }
+        if !self.return_regions.is_empty() {
+            h.tag(0x52);
+            h.u64(self.return_regions.len() as u64);
+            for &r in self.return_regions {
+                h.u64(r.0);
+            }
+        }
+        h.u64(self.param_regions.len() as u64);
+        for &(idx, r) in self.param_regions {
+            h.u32(idx);
+            h.u64(r.0);
+        }
+        if !self.param_views.is_empty() {
+            h.tag(0x56);
+            h.u64(self.param_views.len() as u64);
+            for &(idx, view) in self.param_views {
+                h.u32(u32::from(idx));
+                for w in view.readable.0 {
+                    h.u64(w);
+                }
+                for w in view.writable.0 {
+                    h.u64(w);
+                }
+            }
         }
         h.u64(self.inputs.len() as u64);
     }
@@ -2292,6 +2695,20 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.record(Question::MemberUnstable(container, name), got, asked_at)
     }
 
+    /// Lightweight declaration header of ADT `item` ([`World::adt_header`]).
+    pub fn adt_header(&mut self, item: ItemKey) -> Result<Option<AdtHeader<'w>>, Stop> {
+        let asked_at = self.ask(Question::AdtHeader(item));
+        let got = self.world.adt_header(Self::seal(), item);
+        self.record(Question::AdtHeader(item), got, asked_at)
+    }
+
+    /// Whether `callee` may be called from a `const` context in `caller` ([`World::const_call`]).
+    pub fn const_call(&mut self, caller: ItemKey, callee: ItemKey) -> Result<ConstCallStatus, Stop> {
+        let asked_at = self.ask(Question::ConstCall(callee));
+        let got = self.world.const_call(Self::seal(), caller, callee);
+        self.record(Question::ConstCall(callee), got, asked_at)
+    }
+
     /// The test build's one backdoor: an ADT read that is not recorded. Only the planted bug
     /// of the read-list property calls it, to show the oracle catches what the seal prevents.
     #[cfg(test)]
@@ -2352,6 +2769,45 @@ impl ContentHash for FnSig<'_> {
         for &i in self.legacy_const_generics {
             h.u32(i);
         }
+        h.u64(self.using_params.len() as u64);
+        for u in self.using_params {
+            h.u64(u.name.0);
+            h.tag(u8::from(matches!(u.mutbl, Mutbl::Mut)));
+            h.u32(u.param_index);
+        }
+        h.tag(u8::from(self.explicit_empty_using));
+        match self.return_region {
+            Some(r) => {
+                h.tag(1);
+                h.u64(r.0);
+            }
+            None => h.tag(0),
+        }
+        if !self.return_regions.is_empty() {
+            h.tag(0x52);
+            h.u64(self.return_regions.len() as u64);
+            for &r in self.return_regions {
+                h.u64(r.0);
+            }
+        }
+        h.u64(self.param_regions.len() as u64);
+        for &(idx, r) in self.param_regions {
+            h.u32(idx);
+            h.u64(r.0);
+        }
+        if !self.param_views.is_empty() {
+            h.tag(0x56);
+            h.u64(self.param_views.len() as u64);
+            for &(idx, view) in self.param_views {
+                h.u32(u32::from(idx));
+                for w in view.readable.0 {
+                    h.u64(w);
+                }
+                for w in view.writable.0 {
+                    h.u64(w);
+                }
+            }
+        }
         self.inputs.hash_into(h);
         h.u32(self.output.0);
         self.types.hash_into(h);
@@ -2396,6 +2852,11 @@ impl ContentHash for PClause {
                 h.u128(trait_.0);
                 h.u32(args.start);
                 h.u32(args.len);
+            }
+            PClause::RowLacks { row, field } => {
+                h.tag(6);
+                h.u32(row.0);
+                h.u64(field.0);
             }
         }
     }
@@ -2482,6 +2943,28 @@ impl ContentHash for Adt<'_> {
         self.variants.hash_into(h);
         self.fields.hash_into(h);
         self.types.hash_into(h);
+    }
+}
+
+impl ContentHash for AdtHeader<'_> {
+    fn hash_into(&self, h: &mut StableHasher) {
+        h.tag(self.kind as u8);
+        h.u32(self.generics);
+        h.tag(u8::from(self.always_sized));
+        match self.variants {
+            AdtVariantNames::Names(ns) => {
+                h.u64(ns.len() as u64);
+                for &n in ns {
+                    h.u64(n.0);
+                }
+            }
+            AdtVariantNames::Variants(vs) => {
+                h.u64(vs.len() as u64);
+                for v in vs {
+                    h.u64(v.name.0);
+                }
+            }
+        }
     }
 }
 
@@ -2629,7 +3112,7 @@ impl ContentHash for Def {
 
 impl ContentHash for TypeAttrs {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.u32(self.0);
+        h.u64(self.0);
     }
 }
 

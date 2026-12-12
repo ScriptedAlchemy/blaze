@@ -1,4 +1,4 @@
-//! The name solver's rules R1 to R9 (docs/v2/plan/design/bottom.md section 6, "Name
+//! The name solver's rules R1 to R9 (docs/plan/design/bottom.md section 6, "Name
 //! resolution: the rules (2026-11-16)"), one fixture per case, each solved by the fast solver in
 //! the calm order and in `ORDERS` drawn completion orders: the answer must be the written rule's
 //! in every order, and every order must give the calm order's records byte for byte.
@@ -9,7 +9,7 @@
 //!
 //! The expected answers come from the Rust Reference's expansion-time name resolution text
 //! (`names.resolution.expansion.*`, quoted per fixture) and RFC 1560; where they do not decide,
-//! from blaze's decision D56 (docs/v2/plan/decisions.json). No compiler was run for them.
+//! from blaze's decision D56 (docs/plan/decisions.json). No compiler was run for them.
 
 use std::format;
 use std::string::String;
@@ -896,6 +896,7 @@ fn r6g_macro_written_glob_shadows_used_prelude_name() {
     let prelude = w.module(std, "prelude", V::Pub);
     let pn = w.module(prelude, "n", V::Pub);
     ty(&mut w, pn, "x");
+    w.dep(root, "std", std);
     w.cr(root).head.prelude = Some(prelude);
     w.rules(root, "mk");
     let a = w.module(root, "a", V::Priv);

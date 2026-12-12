@@ -1,62 +1,11 @@
 use core::mem::align_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mem::{Frame, GenMap, KindSet, SmallVec, TASK_FRAME, Tag, interp_search_by_prefix};
+use crate::mem::{Frame, KindSet, TASK_FRAME, Tag, interp_search_by_prefix};
 use crate::sync::CachePadded;
 
 fn test_frame() -> Frame {
     Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("test frame")
-}
-
-#[test]
-fn small_vec_inline_and_spill_on_frame() {
-    let frame = test_frame();
-    let mut v: SmallVec<u32, 4, &Frame> = SmallVec::new_in(&frame);
-    for i in 0..4u32 {
-        v.push(i * 10);
-    }
-    assert!(!v.is_spilled());
-    assert_eq!(&*v, &[0, 10, 20, 30]);
-    v.push(40);
-    assert!(v.is_spilled());
-    assert_eq!(&*v, &[0, 10, 20, 30, 40]);
-    assert_eq!(v.pop(), Some(40));
-    v.extend_from_slice(&[50, 60]);
-    assert_eq!(&*v, &[0, 10, 20, 30, 50, 60]);
-    v.clear();
-    assert!(v.is_empty());
-}
-
-#[test]
-fn gen_map_o1_clear_and_single_probe_on_frame() {
-    let frame = test_frame();
-    let mut map: GenMap<u32, u64, &Frame> = GenMap::with_capacity_in(32, &frame);
-    for i in 0..50u32 {
-        assert_eq!(map.insert(i, u64::from(i) * 7), None);
-    }
-    assert_eq!(map.len(), 50);
-    assert_eq!(map.get(&42), Some(294));
-    let cap_before = map.capacity();
-    let gen_before = map.generation();
-
-    // O(1) clear bumps generation without dropping capacity.
-    map.clear();
-    assert!(map.is_empty());
-    assert_eq!(map.capacity(), cap_before);
-    assert_eq!(map.generation(), gen_before + 1);
-    assert_eq!(map.get(&42), None);
-
-    // Single-probe get_or_insert_with computes only once.
-    let mut calls = 0u32;
-    let a = map.get_or_insert_with(7, || {
-        calls += 1;
-        999
-    });
-    let b = map.get_or_insert_with(7, || {
-        calls += 1;
-        111
-    });
-    assert_eq!((a, b, calls), (999, 999, 1));
 }
 
 #[test]
@@ -152,71 +101,6 @@ fn flat_dir_capability_narrows_and_rejects_nested_leaf() {
     let mut buf = crate::mem::Bytes::new_in(&frame, "flat read");
     file.read_all(&cx, &mut buf).unwrap();
     assert_eq!(buf.as_slice(), b"name = \"demo\"");
-}
-
-#[test]
-fn wasm64_sans_io_ring_batches_ops_in_one_host_crossing() {
-    use core::mem::{align_of, size_of};
-    use crate::wasm64::{
-        CqEntry, HostCaps, OpCode, RingError, RingStatus, SimWasmHost, SqEntry, Wasm64Ring,
-    };
-
-    assert_eq!(size_of::<SqEntry>(), 64);
-    assert_eq!(align_of::<SqEntry>(), 64);
-    assert_eq!(size_of::<CqEntry>(), 32);
-    assert_eq!(align_of::<CqEntry>(), 32);
-
-    let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("frame");
-    let caps = HostCaps::CLOCK
-        .union(HostCaps::RANDOM)
-        .union(HostCaps::KV)
-        .union(HostCaps::STDIO);
-    let mut host = SimWasmHost::new_in(caps, 0xC0FFEE, &frame);
-    let mut ring = Wasm64Ring::new_in(&host, 16, &frame).expect("ring init");
-
-    // Ungranted HTTP capability is refused immediately without a host call.
-    assert!(matches!(
-        ring.push(OpCode::HttpFetch, SqEntry::default()),
-        Err(RingError::MissingCapability { opcode: OpCode::HttpFetch, .. })
-    ));
-    assert_eq!(ring.host_crossings(), 0);
-
-    // Simulated 64-bit guest linear memory buffer.
-    let mut mem = alloc::vec![0u8; 4096];
-    mem[0..3].copy_from_slice(b"key");
-    mem[16..27].copy_from_slice(b"hello-w64!!");
-    mem[64..76].copy_from_slice(b"stdout-batch");
-
-    // Queue 5 heterogeneous ops and flush ALL 5 in ONE single host boundary crossing!
-    let t_clk = ring.queue_clock_monotonic().unwrap();
-    let t_rng = ring.queue_random(128, 16).unwrap();
-    let t_put = ring.queue_kv_put(0, 3, 16, 11).unwrap();
-    let t_get = ring.queue_kv_get(0, 3, 256, 64).unwrap();
-    let t_out = ring.queue_stdout(64, 12).unwrap();
-    assert_eq!(ring.pending_submissions(), 5);
-
-    let n = ring.flush_wait(&mut host, &mut mem, 5, 1_000_000_000).unwrap();
-    assert_eq!(n, 5);
-    assert_eq!(ring.host_crossings(), 1, "all 5 ops must amortize into 1 host crossing");
-
-    let c1 = ring.pop_completion().unwrap();
-    assert_eq!((c1.tag, RingStatus::from_i32(c1.status)), (t_clk, RingStatus::Ok));
-    assert!(c1.result_u64 > 0);
-
-    let c2 = ring.pop_completion().unwrap();
-    assert_eq!((c2.tag, c2.result_u64), (t_rng, 16));
-    assert!(mem[128..144].iter().any(|&b| b != 0));
-
-    let c3 = ring.pop_completion().unwrap();
-    assert_eq!((c3.tag, c3.result_u64), (t_put, 11));
-
-    let c4 = ring.pop_completion().unwrap();
-    assert_eq!((c4.tag, c4.result_u64), (t_get, 11));
-    assert_eq!(&mem[256..267], b"hello-w64!!");
-
-    let c5 = ring.pop_completion().unwrap();
-    assert_eq!((c5.tag, c5.result_u64), (t_out, 12));
-    assert_eq!(host.stdout(), b"stdout-batch");
 }
 
 #[test]

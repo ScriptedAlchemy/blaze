@@ -8,10 +8,12 @@ use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Ext, ParamFactsRec, RefId, RefKind, SlotId, SlotKind};
 use blaze_lir::{Block, Builder, Flags, Full, IntCond, Op, Ty, Value};
 use blaze_code::record::{SUBJECT_SHOWN, Subject, TrapKind, TrapSource};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp, BodyView, Checked, CtorKind, Def, Edition, Expr, ExprId, FnSig, IntTy, ItemKey, LangItem, List, Lit, Mutbl,
-    Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Stmt, StmtId, UintTy, UnOp,
+    Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Stmt, StmtId, UintTy, UnOp, UsingPassMode,
 };
 
 use crate::abi::Pass;
@@ -24,7 +26,10 @@ use crate::{Abi, Adts, BuildError, Built, Instance, Intrinsic, Subst, ground};
 
 #[path = "closure.rs"]
 mod closure;
-pub(crate) use closure::{build_builtin_clone, build_builtin_fn_ptr, build_builtin_from, build_ctor_fn, build_fn_shim, build_reify_shim, build_test_report_shim, build_vtable_shim, closures_in};
+pub(crate) use closure::{
+    build_builtin_clone, build_builtin_fn_ptr, build_builtin_from, build_ctor_fn, build_fn_shim, build_reify_shim,
+    build_test_report_shim, build_vtable_shim, build_witness_trampoline, closures_in,
+};
 #[cfg(test)]
 pub(crate) use closure::{empty_record as empty_record_for_tests, empty_view as empty_view_for_tests};
 #[path = "coroutine.rs"]
@@ -44,6 +49,7 @@ mod uncaptured;
 mod index;
 mod lets;
 mod matches;
+pub(crate) mod mono_outline;
 mod halfquad;
 mod numbers;
 mod operators;
@@ -60,10 +66,13 @@ mod nounwind;
 mod coroutine_panics;
 mod unwind;
 mod unwind_ladder;
+mod unwind_share;
 mod val_stack;
 mod await_spill;
 mod state_names;
 mod validity;
+mod witness_enum;
+mod witness_ptr;
 mod wide_cmp;
 mod track_caller;
 
@@ -81,6 +90,14 @@ const NO_EXPR: u32 = u32::MAX;
 
 /// A record type not grounded yet, in `Walk::grounded`.
 const UNGROUNDED: PTy = PTy(u32::MAX);
+
+/// Internal ABI pass classification inside `walk.rs`, extending [`Pass`] with AAPCS64 HFAs
+/// (`1..=4` contiguous `f32`/`f64` lanes flattened to scalar float args in `s0..s7` / `d0..d7`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WalkPass {
+    Plain(Pass),
+    Hfa { ty: Ty, count: u8 },
+}
 
 /// How a Rust type is held.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -302,6 +319,33 @@ enum Shape {
     /// discriminants), its variants' fields in `layout_variants[first..first + len]`, each a
     /// range of `layout_fields` at their offsets in the enum.
     Enum { id: LayoutId, first: u32, len: u32 },
+    /// Phase 3 by-value witness-erased generic parameter (`param_index` into `witness_params`):
+    /// runtime `size` at `witness + 8`, runtime `align` at `witness + 16`, nullable `drop_in_place`
+    /// at `witness + 0`. Allocated with `Op::DynAlloca`, copied with `Op::Memcpy`, dropped via
+    /// `dyn_glue`.
+    WitnessByVal { param_index: u32 },
+    /// Two variants sharing the concrete Rust ABI, with tag operations in the payload witness.
+    WitnessSinglePayloadEnum { first: u32, param_index: u32, payload_variant: u32 },
+    /// Two variants sharing a dynamic payload area after one byte of explicit tag.
+    WitnessMultiPayloadEnum { first: u32, payloads: [witness_enum::PayloadLayout; 2] },
+}
+
+impl Shape {
+    fn enum_rows(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Enum { first, len, .. } => Some((first, len)),
+            Self::WitnessSinglePayloadEnum { first, .. } | Self::WitnessMultiPayloadEnum { first, .. } => Some((first, 2)),
+            _ => None,
+        }
+    }
+
+    fn witness_enum(self) -> bool {
+        matches!(self, Self::WitnessSinglePayloadEnum { .. } | Self::WitnessMultiPayloadEnum { .. })
+    }
+
+    fn dynamic(self) -> bool {
+        matches!(self, Self::WitnessByVal { .. }) || self.witness_enum()
+    }
 }
 
 /// Where a binding lives: its own slot, or memory it was given (a caller's copy of an
@@ -418,6 +462,9 @@ enum Task {
     /// `value` on top of the value stack (walk/temps.rs `temp_close`).
     TempScopeEnd { anchor: ExprId, value: ExprId },
     PushNone,
+    /// Call outlined monomorphic region `index` from `self.mono_plan`, passing its concrete
+    /// live-in locals and pushing its returned value onto `self.vals`.
+    CallMonoOutline(u32),
     /// Bind the value on top to the pattern; the expression it is of, for an aggregate built
     /// in a temporary of its own, which becomes the binding's home.
     Let(PatId, Option<ExprId>),
@@ -516,6 +563,40 @@ enum Task {
     AsmJoin(Block),
 }
 
+/// Packed per-pattern boolean flags stored in [`PatStateSoa`].
+const PAT_NEEDS_FLAG: u8 = 1 << 0;
+const PAT_PARTIAL: u8 = 1 << 1;
+const PAT_ASSIGNED: u8 = 1 << 2;
+const PAT_INIT: u8 = 1 << 3;
+const PAT_BODY_BOUND: u8 = 1 << 4;
+
+blaze_own::soa! {
+    unmanaged
+    /// Per-pattern walk state packed into one single-slab SoA (4 columns replacing 8 `Vec`s).
+    #[derive(Clone, Copy)]
+    struct PatStateRow, PatStateSoa, PatStateRef {
+        slot: Option<(Home, Repr)> => slots / slots_mut,
+        owned: LocalOwn => owned / owned_mut,
+        ssa: Option<V> => ssa_locals / ssa_locals_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
+/// Packed per-expression boolean flags stored in [`ExprStateSoa`].
+const EXPR_BREAK_TARGET: u8 = 1 << 0;
+const EXPR_PARENT_COND: u8 = 1 << 1;
+
+blaze_own::soa! {
+    unmanaged
+    /// Per-expression walk state packed into one single-slab SoA (`parent`, `temp_here`, flags).
+    #[derive(Clone, Copy)]
+    struct ExprStateRow, ExprStateSoa, ExprStateRef {
+        parent: u32 => parents / parents_mut,
+        temp_here: u8 => temp_heres / temp_heres_mut,
+        flags: u8 => flags / flags_mut,
+    }
+}
+
 /// A pre-allocated aggregate destination slot for an expression constructed directly in place,
 /// keyed by the exact [`ExprId`] so nested sub-expressions can never consume it.
 #[derive(Clone, Copy)]
@@ -526,7 +607,8 @@ struct DestSlot {
     repr: Repr,
 }
 
-struct Walk<'x, 'c, 't, A: Allocator + Copy> {
+#[blaze::linear]
+struct Walk<'x, 'c, 't, 'id, A: Allocator + Copy> {
     body: &'x BodyView<'x>,
     checked: &'x Checked<'c>,
     /// The record's types: generic, read only to be grounded (and for the shape of a node,
@@ -537,8 +619,9 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// The program's ground table: every type the walk lays out is one of it.
     ground: &'x mut PortableTys<'t>,
     scratch: Alloc<'x>,
+    cap_alloc: Alloc<'x>,
     /// Per record type: its ground type, or `UNGROUNDED`.
-    grounded: Vec<PTy, A>,
+    grounded: Guarded<'x, CapVec<PTy>>,
     adts: &'x dyn Adts,
     alloc: A,
     b: Builder<A, Full>,
@@ -550,7 +633,7 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// By `Vtable` reference place: the table.
     vtables: Vec<crate::vtable::VtableRef, A>,
     /// Each `unreachable` written to end a construct ([`Walk::unreachable_of`]), in order.
-    trap_marks: Vec<TrapMark, A>,
+    trap_marks: Guarded<'x, CapVec<TrapMark>>,
     /// The LIR instructions [`Walk::copy`] wrote (`Built::copy_insts`).
     copy_insts: u64,
     /// The expression of the task being stepped (`walk_root`), the body's root after the last:
@@ -560,41 +643,48 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// The one layout of every type (rule 30): the walk's rows read their sizes, alignments,
     /// offsets, strides, tags and niches from it.
     ls: Layouts<A>,
-    layouts: Vec<Layout, A>,
-    layout_fields: Vec<(Name, u32, Repr), A>,
+    layouts: Guarded<'x, CapVec<Layout>>,
+    layout_fields: Guarded<'x, CapVec<(Name, u32, Repr)>>,
     /// Row for row with `layout_fields`: each field's ground type at the aggregate's arguments
     /// (walk/matches.rs follows a pattern into a field by it).
-    layout_field_tys: Vec<PTy, A>,
+    layout_field_tys: Guarded<'x, CapVec<PTy>>,
     /// Per enum variant laid out: its fields' range of `layout_fields` (first, len).
-    layout_variants: Vec<(u32, u32), A>,
+    layout_variants: Guarded<'x, CapVec<(u32, u32)>>,
     /// The rows of `layouts` that are a struct or tuple whose last field is unsized (a slice
     /// or `str` tail: walk/unsized_tail.rs); never held by value.
-    unsized_tails: Vec<u32, A>,
-    /// Per pattern: the binding's home and how its value is held.
-    slots: Vec<Option<(Home, Repr)>, A>,
+    unsized_tails: Guarded<'x, CapVec<u32>>,
+    /// Per pattern: `slots`, `owned`, `ssa_locals`, and packed `flags` (`PAT_NEEDS_FLAG`,
+    /// `PAT_PARTIAL`, `PAT_ASSIGNED`, `PAT_INIT`, `PAT_BODY_BOUND`) in one SoA slab.
+    pat_state: PatStateSoa<'id>,
     /// Pending in-place destination slots for fresh aggregate initializers (LIFO stack, keyed by
     /// the exact `ExprId` of the constructor expression).
-    dest_slots: blaze_own::Vec<DestSlot, A>,
+    dest_slots: Guarded<'x, CapVec<DestSlot>>,
     /// Per block made: whether a reachable edge leads to it.
-    reached: Vec<bool, A>,
+    reached: Guarded<'x, CapVec<bool>>,
     /// Whether the code being built is reachable.
     live: bool,
     /// Whether this function is `#[unsafe(naked)]`: no parameter slot setup, no `TrapSource` on
     /// trailing `unreachable` (`naked_asm!` is the entire machine-code body).
     is_naked: bool,
-    /// Per expression: whether it is a block some `break` leaves.
-    break_target: Vec<bool, A>,
-    work: Vec<Task, A>,
-    vals: Vec<V, A>,
+    /// Per expression: `parent`, `temp_here`, and packed `flags` (`EXPR_BREAK_TARGET`,
+    /// `EXPR_PARENT_COND`) in one SoA slab.
+    expr_state: ExprStateSoa<'id>,
+    /// Whether `scan_flags` has populated `expr_state`'s parent links.
+    expr_parent_scanned: bool,
+    /// Planned monomorphic outlined regions for a generic `Kind::Body` walk (`None` for
+    /// non-generic bodies, closures, drop glue, and while building an outlined helper itself).
+    mono_plan: Option<mono_outline::MonoOutlinePlan<A>>,
+    work: Guarded<'x, CapVec<Task>>,
+    vals: Guarded<'x, CapVec<V>>,
     /// Beside each of `vals`, pushed and popped with it (walk/val_stack.rs): what the walk owns
     /// of it that needs drop, and the scopes open at its push.
-    val_tys: Vec<val_stack::Row, A>,
+    val_tys: Guarded<'x, CapVec<val_stack::Row>>,
     /// The parts stored so far that need drop of the aggregate literals being built, each
     /// `(offset in the literal, ground type)`, one LIFO list for all (walk/val_stack.rs).
-    lit_parts: Vec<(u32, PTy), A>,
-    targets: Vec<Target, A>,
-    matches: Vec<MatchState, A>,
-    arm_blocks: Vec<Block, A>,
+    lit_parts: Guarded<'x, CapVec<(u32, PTy)>>,
+    targets: Guarded<'x, CapVec<Target>>,
+    matches: Guarded<'x, CapVec<MatchState>>,
+    arm_blocks: Guarded<'x, CapVec<Block>>,
     ret: Repr,
     /// How the result leaves: in registers, or through `sret`.
     ret_pass: Pass,
@@ -603,99 +693,75 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     /// Incoming caller-owned `Pass::Ref` parameter buffers `(ptr, size, align_log2)`: reusable
     /// as outgoing `Pass::Ref` argument buffers in `Op::TailCall` / `Op::TailCallIndirect` once
     /// the current frame's locals have been dropped.
-    ref_params: blaze_own::Vec<(Value, u32, u8), A>,
-    /// Per pattern: the binding's state changes under a branch or loop of its scope, so it
-    /// gets a drop flag if its type needs drop (`scan_flags`).
-    needs_flag: Vec<bool, A>,
-    /// Per pattern: a `match` on the binding may move fields out of it, so it gets field
-    /// flags if its type needs drop (`scan_flags`).
-    partial: Vec<bool, A>,
-    /// Per pattern: whether the binding appears on the left-hand side of any `Expr::Assign` /
-    /// `Expr::AssignOp` in the body (`scan_flags`), so a loop back-edge could re-initialize it.
-    assigned: Vec<bool, A>,
-    /// Per expression: its parent (`NO_EXPR` for none) and whether the edge to it is
-    /// conditional, from `scan_flags` (walk/temps.rs finds a temporary's scope by it).
-    expr_parent: Vec<(u32, bool), A>,
+    ref_params: Guarded<'x, CapVec<(Value, u32, u8)>>,
     /// Per statement being built: where its temporaries start in `scope_pats`.
-    temp_marks: Vec<u32, A>,
+    temp_marks: Guarded<'x, CapVec<u32>>,
     /// A `let`-`else` statement's own entries of `scope_pats` (its temporaries, its bindings),
     /// set aside while its `else` block is built (walk/lets.rs `let_else_test`), innermost last.
-    let_else_held: Vec<Held, A>,
-    /// Per expression: whether it is a temporary scope of its own, and entered
-    /// (walk/temps.rs `scan_temp_scopes`).
-    temp_here: Vec<u8, A>,
+    let_else_held: Guarded<'x, CapVec<Held>>,
     /// Per open temporary scope, beside `temp_marks`: the expression it is of and how many
     /// drop scopes were open when it began (walk/temps.rs).
-    temp_scopes: Vec<(u32, u32), A>,
+    temp_scopes: Guarded<'x, CapVec<(u32, u32)>>,
     /// Non-dropping temporary slots (`SlotKind::Temp`) whose storage ends when their temporary
     /// scope closes (`(temp_scope_index, slot, expr)`, walk/temps.rs). `expr` is `Some(e)` for
     /// `hold_copy_temp` temporaries (which `end_dead_slots_before_await` may end early when
     /// unsaved by the flow), and `None` for `super let` binding slots.
-    temp_slots: blaze_own::Vec<(usize, SlotId, Option<ExprId>), A>,
+    temp_slots: Guarded<'x, CapVec<(usize, SlotId, Option<ExprId>)>>,
     /// Extended non-dropping temporary and local slots whose storage ends when their block's drop
     /// scope closes (`(scope_depth, slot, expr)`, walk/temps.rs).
-    scope_slots: blaze_own::Vec<(usize, SlotId, Option<ExprId>), A>,
+    scope_slots: Guarded<'x, CapVec<(usize, SlotId, Option<ExprId>)>>,
     /// Per extending borrow under a branch, of a `let` being built: its temporary's drop flag
     /// (walk/temps.rs `ext_flags_for`).
-    ext_flags: Vec<(u32, SlotId), A>,
+    ext_flags: Guarded<'x, CapVec<(u32, SlotId)>>,
     /// `super let` bindings owned by a temporary scope (not extended): `temp_end` drops them
     /// (walk/super_let.rs).
-    super_temps: Vec<PatId, A>,
-    /// Per pattern: ownership state of the binding (`Drop` when its type needs drop, `Kept*`
-    /// when owned by this body without needing drop).
-    owned: Vec<LocalOwn, A>,
-    /// Per pattern: whether a binding without a flag is initialized here.
-    init: Vec<bool, A>,
-    /// Per pattern: whether a flagged binding is definitely uninitialized on every path reaching
-    /// the current block (path-sensitively saved/restored/intersected across branches, matches,
-    /// short-circuits, `let`-`else`, and break targets, and cleared at loop headers), so
-    /// subsequent drops and `.await`s skip redundant flag checks and end dead slots.
-    definitely_uninit: blaze_own::Vec<bool, A>,
-    /// Flat LIFO backing pool for path-sensitive `definitely_uninit` snapshots.
-    du_pool: blaze_own::Vec<bool, A>,
-    if_du: blaze_own::Vec<BranchDu, A>,
-    match_du: blaze_own::Vec<BranchDu, A>,
-    short_du: blaze_own::Vec<usize, A>,
-    let_else_du: blaze_own::Vec<(usize, usize), A>,
-    /// Parallel to `targets`: running intersection of `definitely_uninit` across `break` edges
-    /// reaching `targets[i].exit` (`None` until a live `break` jumps to that target).
-    target_du: blaze_own::Vec<Option<blaze_own::Vec<bool, A>>, A>,
+    super_temps: Guarded<'x, CapVec<PatId>>,
+    /// Packed 64-bit word bitset per pattern: whether a flagged binding is definitely uninitialized
+    /// on every path reaching the current block (path-sensitively saved/restored/intersected
+    /// across branches, matches, short-circuits, `let`-`else`, and break targets, and cleared at
+    /// loop headers), so subsequent drops and `.await`s skip redundant flag checks and end dead
+    /// slots.
+    definitely_uninit: Guarded<'x, CapVec<u64>>,
+    /// Flat LIFO backing pool of packed `u64` words for path-sensitive `definitely_uninit` snapshots.
+    du_pool: Guarded<'x, CapVec<u64>>,
+    if_du: Guarded<'x, CapVec<BranchDu>>,
+    match_du: Guarded<'x, CapVec<BranchDu>>,
+    short_du: Guarded<'x, CapVec<usize>>,
+    let_else_du: Guarded<'x, CapVec<(usize, usize)>>,
+    /// Parallel to `targets`: running word-wise `&=` intersection of `definitely_uninit` across
+    /// `break` edges reaching `targets[i].exit` (`None` until a live `break` jumps to that target).
+    target_du: Guarded<'x, CapVec<Option<Guarded<'x, CapVec<u64>>>>>,
     /// What needs drop, in declaration order, of every open drop scope.
-    scope_pats: Vec<Held, A>,
+    scope_pats: Guarded<'x, CapVec<Held>>,
     /// Per open drop scope (a fn's parameters first, then each block): where its bindings
     /// start in `scope_pats`.
-    scope_marks: Vec<u32, A>,
+    scope_marks: Guarded<'x, CapVec<u32>>,
     /// Lexical `defer` bodies registered in open drop scopes: `(scope_depth, body_expr)` where
     /// `scope_depth` is `self.scope_marks.len()` when `Expr::Defer(body)` ran. Non-decreasing in
     /// `scope_depth`, so popping entries with `depth >= target_depth` runs them in strict LIFO
     /// order (innermost scopes first, last-registered first within a scope).
-    defer_scopes: Vec<(usize, ExprId), A>,
+    defer_scopes: Guarded<'x, CapVec<(usize, ExprId)>>,
     /// The parts matches by tests moved out of their scrutinees (walk/moves.rs).
-    moves: moves::Moves<A>,
+    moves: moves::Moves<'x>,
     /// The fields of the environment of the closure being built when one holds a captured
     /// place below its binding (walk/moves/env_places.rs).
-    env_places: moves::env_places::EnvPlaces<A>,
+    env_places: moves::env_places::EnvPlaces<'x>,
     /// Each whole binding the closure or coroutine being built captures, bound at its
     /// capture's home ([`Walk::bind_capture_at`]): a binding of an enclosing body, which this
     /// body owns only when `own` says so (a by-value capture of an `FnOnce` body).
-    captured: Vec<PatId, A>,
-    /// The closure or `async` block whose body is being built (`None` for a fn body or drop glue),
-    /// and the patterns bound anywhere inside it (walk/uncaptured.rs `mark_owner_bound`).
+    captured: Guarded<'x, CapVec<PatId>>,
+    /// The closure or `async` block whose body is being built (`None` for a fn body or drop glue);
+    /// patterns bound inside it are marked via `PAT_BODY_BOUND` in `pat_state.flags`.
     owner_expr: Option<ExprId>,
-    body_bound: blaze_own::Vec<bool, A>,
     /// `Some` while a coroutine's body is built (coroutine.rs `run_coroutine`).
     co: Option<coroutine::Co>,
     /// `Some` while a one-shot lexical `.do` machine body is built (coroutine.rs `run_do_machine`).
     do_co: Option<coroutine::DoCo>,
-    /// In a zero-`Pin` `.do` machine body (`do_co.is_some()`): immutable non-address-taken scalar
-    /// and ZST locals held directly as SSA values instead of stack slots so no `Op::SlotAddr`
-    /// crosses an `Op::Suspend`.
-    ssa_locals: Vec<Option<V>, A>,
     /// `true` while emitting a coroutine cancel block (refuses nested `.do` suspension).
     in_cancel: bool,
     /// `Some` while a coroutine's body is built into a state laid from types: the flow's table
     /// of identities and what the walk named (walk/state_names.rs; ASYNC.md P8).
-    names: Option<state_names::Names<'x, A>>,
+    names: Option<state_names::Names<'x>>,
     /// While a landing block's drops are built (walk/unwind.rs): their calls are plain.
     cleanup: bool,
     /// Whether the body may not unwind (walk/nounwind.rs `mark_nounwind`).
@@ -704,11 +770,19 @@ struct Walk<'x, 'c, 't, A: Allocator + Copy> {
     terminate: Option<Block>,
     /// The drops a ladder's landing built now owes after the current step, performed last
     /// pushed first (walk/unwind_ladder.rs).
-    owed: Vec<unwind_ladder::DropStep, A>,
+    owed: Guarded<'x, CapVec<unwind_ladder::DropStep>>,
     /// Where a drop call made now goes (walk/unwind_ladder.rs `drop_call`).
     rung: unwind_ladder::Rung,
+    /// Suffix-DAG cleanup sharing cache for unwind landing pads and chains (walk/unwind_share.rs).
+    cleanup_share: unwind_share::CleanupShare<'x>,
     /// What the body was given of its caller's place (walk/track_caller.rs).
     track: track_caller::Track,
+    /// Active hidden `*const PolyWitness` parameters `(bound, ssa_value)` while building a 1×
+    /// witness-parameterized generic body (`build_witness_body`); empty for all other builds.
+    witness_params: Guarded<'x, CapVec<(crate::vtable::PolyWitnessBound, Value)>>,
+    /// Witness bounds declared for the current `build_witness_body` (populated before signature
+    /// lowering so `repr`/`pass`/`needs_drop` can recognize `WitnessByVal` params before `entry`).
+    witness_bounds_spec: Guarded<'x, CapVec<crate::vtable::PolyWitnessBound>>,
 }
 
 fn unsupported(expr: ExprId, what: &'static str) -> BuildError {
@@ -784,6 +858,9 @@ pub(crate) enum Kind {
     /// its body when the trait is the closure's kind, else a thin entry over the body; the
     /// body view's root and parameters are the closure's.
     Closure(ExprId, crate::FnTrait),
+    /// Standalone monomorphic helper for outlined region `region_index` of a generic body
+    /// (walk/mono_outline.rs), built with zero generic arguments (`subst.args = &[]`).
+    MonoOutline(u32),
 }
 
 pub(crate) fn build<A: Allocator + Copy>(
@@ -795,26 +872,61 @@ pub(crate) fn build<A: Allocator + Copy>(
     kind: Kind,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    let mut w = Walk::new(body, checked, subst, adts, alloc);
-    match kind {
-        Kind::Body => {
-            w.scan_flags()?;
-            w.run(sig, kind)?;
+    with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(body, checked, subst, adts, alloc, erased.handle(), &balloc),
+            move |w| w.free(&balloc),
+        );
+        match kind {
+            Kind::Body => {
+                w.scan_flags()?;
+                w.run(sig, kind)?;
+            }
+            Kind::DropGlue => w.run(sig, kind)?,
+            Kind::Closure(closure, which) => {
+                w.scan_flags()?;
+                w.run_closure(closure, which)?;
+            }
+            Kind::MonoOutline(region_index) => {
+                w.run_mono_outline(sig, region_index)?;
+            }
         }
-        Kind::DropGlue => w.run(sig, kind)?,
-        Kind::Closure(closure, which) => {
-            w.scan_flags()?;
-            w.run_closure(closure, which)?;
-        }
-    }
-    w.into_built()
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
+}
+
+/// Builds the 1× witness-parameterized generic body of `body` taking `bounds.len()` hidden
+/// trailing `*const PolyWitness` parameters (`subst.args` must hold `OpaqueThin` at every
+/// witness-erased parameter index).
+pub(crate) fn build_witness_body<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    bounds: &[crate::vtable::PolyWitnessBound],
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(body, checked, subst, adts, alloc, erased.handle(), &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.scan_flags()?;
+        w.run_witness_body(sig, bounds)?;
+        LinearGuard::dismiss(w).into_built(&balloc)
+    })
 }
 
 /// One `unreachable` a walk wrote to end a construct: its instruction, kind, site and subject
 /// (the enum an enum copy's switch read the discriminant of).
 type TrapMark = (u32, TrapKind, Option<(u128, u32)>, Option<Subject>);
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<'id, A: Allocator + Copy> Walk<'_, '_, '_, 'id, A> {
     /// An `unreachable` ending the construct of `kind` at expression `at`, and its row of the
     /// trap table: its site is `at`'s first byte from its item's (`Adts::caller_site`, for one
     /// in a macro's expansion its outermost call's; rule 71), `None` when the world does not
@@ -858,21 +970,44 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
     fn mark_trap(&mut self, inst: u32, kind: TrapKind, at: Option<ExprId>, subject: Option<Subject>) {
         let site = at.and_then(|e| self.adts.expr_site(self.body.owner, e)).map(|offset| (self.body.owner.0, offset));
-        self.trap_marks.push((inst, kind, site, subject));
+        with alloc = self.cap_alloc {
+            self.trap_marks.0.push((inst, kind, site, subject));
+        }
+    }
+
+    /// Consumes the walk and frees its linear SoA slabs (`pat_state`, `expr_state`).
+    #[blaze::consumes]
+    pub(crate) fn free(self, balloc: &BrandedAlloc<'id, A>) {
+        let Walk { pat_state, expr_state, .. } = self;
+        let _g = LinearGuard::new(expr_state, |e| e.free(balloc));
+        pat_state.free(balloc);
     }
 
     /// The walk's function, finished and verified, with its tables: every walk ends here.
-    pub(crate) fn into_built(self) -> Result<Built<A>, BuildError> {
-        let Walk { b, refs, statics, thread_locals, vtables, trap_marks, alloc, copy_insts, .. } = self;
+    #[blaze::consumes]
+    pub(crate) fn into_built(self, balloc: &BrandedAlloc<'id, A>) -> Result<Built<A>, BuildError> {
+        let Walk { b, refs, statics, thread_locals, vtables, trap_marks, alloc, copy_insts, pat_state, expr_state, .. } = self;
+        {
+            let _g = LinearGuard::new(expr_state, |e| e.free(balloc));
+            pat_state.free(balloc);
+        }
         let func = b.finish().map_err(|error| match error {
             blaze_lir::BuildError::Verify(v) => BuildError::Verify(v),
             other => BuildError::Lir(other),
         })?;
-        let traps = trap_sources(&func, &trap_marks, alloc)?;
+        let traps = trap_sources(&func, &trap_marks.0, alloc)?;
         // The one verification of the walk's function: its proof travels in `Built` to the
         // emitter, which takes it and checks nothing again (D163).
         let func = blaze_lir::VerifiedFunc::new(func).map_err(BuildError::Verify)?;
         Ok(Built { func, refs, statics, thread_locals, vtables, traps, copy_insts })
+    }
+}
+
+impl<'a, 'id, A: Allocator + Copy> DropWith<&'a BrandedAlloc<'id, A>> for Walk<'_, '_, '_, 'id, A> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
     }
 }
 
@@ -922,36 +1057,59 @@ pub(crate) fn object_reads<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Vec<ObjectRead, A>, BuildError> {
     let mut out = Vec::new_in(alloc);
-    let mut w = Walk::new(body, checked, subst, adts, alloc);
-    w.object_reads(&mut out)?;
-    Ok(out)
+    with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut w = LinearGuard::new(
+            Walk::new(body, checked, subst, adts, alloc, erased.handle(), &balloc),
+            move |w| w.free(&balloc),
+        );
+        w.object_reads(&mut out)?;
+        Ok(out)
+    })
 }
 
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
-    fn new(body: &'x BodyView<'x>, checked: &'x Checked<'c>, subst: &'x mut Subst<'_, 't>, adts: &'x dyn Adts, alloc: A) -> Self {
-    let mut grounded = Vec::with_capacity_in(checked.types.len(), alloc);
-    grounded.resize(checked.types.len(), UNGROUNDED);
-    let mut break_target = Vec::with_capacity_in(body.exprs.len(), alloc);
-    break_target.resize(body.exprs.len(), false);
+impl<'x, 'c, 't, 'id, A: Allocator + Copy> Walk<'x, 'c, 't, 'id, A> {
+    fn new(
+        body: &'x BodyView<'x>,
+        checked: &'x Checked<'c>,
+        subst: &'x mut Subst<'_, 't>,
+        adts: &'x dyn Adts,
+        alloc: A,
+        cap_alloc: Alloc<'x>,
+        balloc: &BrandedAlloc<'id, A>,
+    ) -> Self {
+    let grounded = with alloc = cap_alloc {
+        guard(CapVec::from_elem(UNGROUNDED, checked.types.len()), cap_alloc)
+    };
+    let mut expr_state = LinearGuard::new(
+        ExprStateSoa::from_elem_in(
+            balloc,
+            ExprStateRow { parent: NO_EXPR, temp_here: temps::NOT_SCOPE, flags: 0 },
+            body.exprs.len(),
+        ),
+        |e| e.free(balloc),
+    );
     for e in body.exprs {
         if let Expr::Break { target, .. } = *e
             && let Some(Expr::Block { .. }) = body.exprs.get(target.ix())
+            && let Some(flag) = expr_state.flags_mut().get_mut(target.ix())
         {
-            break_target[target.ix()] = true;
+            *flag |= EXPR_BREAK_TARGET;
         }
     }
-    let mut slots = Vec::with_capacity_in(body.pats.len(), alloc);
-    slots.resize(body.pats.len(), None);
-    let mut needs_flag = Vec::with_capacity_in(body.pats.len(), alloc);
-    needs_flag.resize(body.pats.len(), false);
-    let mut partial = Vec::with_capacity_in(body.pats.len(), alloc);
-    partial.resize(body.pats.len(), false);
-    let mut assigned = Vec::with_capacity_in(body.pats.len(), alloc);
-    assigned.resize(body.pats.len(), false);
-    let mut owned = Vec::with_capacity_in(body.pats.len(), alloc);
-    owned.resize(body.pats.len(), LocalOwn::None);
-    let mut init = Vec::with_capacity_in(body.pats.len(), alloc);
-    init.resize(body.pats.len(), false);
+    let pat_state = LinearGuard::new(
+        PatStateSoa::from_elem_in(
+            balloc,
+            PatStateRow { slot: None, owned: LocalOwn::None, ssa: None, flags: 0 },
+            body.pats.len(),
+        ),
+        |p| p.free(balloc),
+    );
+    let du_words = body.pats.len().div_ceil(64);
+    let definitely_uninit = with alloc = cap_alloc {
+        guard(CapVec::from_elem(0u64, du_words), cap_alloc)
+    };
     Walk {
         body,
         checked,
@@ -959,6 +1117,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         args: subst.args,
         ground: &mut *subst.ground,
         scratch: subst.scratch,
+        cap_alloc,
         grounded,
         adts,
         alloc,
@@ -967,84 +1126,68 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         statics: Vec::new_in(alloc),
         thread_locals: Vec::new_in(alloc),
         vtables: Vec::new_in(alloc),
-        trap_marks: Vec::new_in(alloc),
+        trap_marks: guard(CapVec::new(), cap_alloc),
         copy_insts: 0,
         task_at: None,
         ls: Layouts::new_in(alloc),
-        layouts: Vec::new_in(alloc),
-        layout_fields: Vec::new_in(alloc),
-        layout_field_tys: Vec::new_in(alloc),
-        layout_variants: Vec::new_in(alloc),
-        unsized_tails: Vec::new_in(alloc),
-        slots,
-        dest_slots: blaze_own::Vec::new_in(alloc),
-        reached: Vec::new_in(alloc),
+        layouts: guard(CapVec::new(), cap_alloc),
+        layout_fields: guard(CapVec::new(), cap_alloc),
+        layout_field_tys: guard(CapVec::new(), cap_alloc),
+        layout_variants: guard(CapVec::new(), cap_alloc),
+        unsized_tails: guard(CapVec::new(), cap_alloc),
+        pat_state: LinearGuard::dismiss(pat_state),
+        dest_slots: guard(CapVec::new(), cap_alloc),
+        reached: guard(CapVec::new(), cap_alloc),
         live: true,
         is_naked: false,
-        break_target,
-        work: Vec::new_in(alloc),
-        vals: Vec::new_in(alloc),
-        val_tys: Vec::new_in(alloc),
-        lit_parts: Vec::new_in(alloc),
-        targets: Vec::new_in(alloc),
-        matches: Vec::new_in(alloc),
-        arm_blocks: Vec::new_in(alloc),
+        expr_state: LinearGuard::dismiss(expr_state),
+        expr_parent_scanned: false,
+        mono_plan: None,
+        work: guard(CapVec::new(), cap_alloc),
+        vals: guard(CapVec::new(), cap_alloc),
+        val_tys: guard(CapVec::new(), cap_alloc),
+        lit_parts: guard(CapVec::new(), cap_alloc),
+        targets: guard(CapVec::new(), cap_alloc),
+        matches: guard(CapVec::new(), cap_alloc),
+        arm_blocks: guard(CapVec::new(), cap_alloc),
         ret: Repr::None,
         ret_pass: Pass::Ignore,
         sret: None,
-        ref_params: blaze_own::Vec::new_in(alloc),
-        needs_flag,
-        partial,
-        assigned,
-        expr_parent: Vec::new_in(alloc),
-        temp_marks: Vec::new_in(alloc),
-        let_else_held: Vec::new_in(alloc),
-        temp_here: {
-            let mut here = Vec::with_capacity_in(body.exprs.len(), alloc);
-            here.resize(body.exprs.len(), temps::NOT_SCOPE);
-            here
-        },
-        temp_scopes: Vec::new_in(alloc),
-        temp_slots: blaze_own::Vec::new_in(alloc),
-        scope_slots: blaze_own::Vec::new_in(alloc),
-        ext_flags: Vec::new_in(alloc),
-        super_temps: Vec::new_in(alloc),
-        owned,
-        init,
-        definitely_uninit: {
-            let mut du = blaze_own::Vec::with_capacity_in(body.pats.len(), alloc);
-            du.resize(body.pats.len(), false);
-            du
-        },
-        du_pool: blaze_own::Vec::new_in(alloc),
-        if_du: blaze_own::Vec::new_in(alloc),
-        match_du: blaze_own::Vec::new_in(alloc),
-        short_du: blaze_own::Vec::new_in(alloc),
-        let_else_du: blaze_own::Vec::new_in(alloc),
-        target_du: blaze_own::Vec::new_in(alloc),
-        scope_pats: Vec::new_in(alloc),
-        scope_marks: Vec::new_in(alloc),
-        defer_scopes: Vec::new_in(alloc),
-        moves: moves::Moves::new_in(alloc),
-        env_places: moves::env_places::EnvPlaces::new_in(alloc),
-        captured: Vec::new_in(alloc),
+        ref_params: guard(CapVec::new(), cap_alloc),
+        temp_marks: guard(CapVec::new(), cap_alloc),
+        let_else_held: guard(CapVec::new(), cap_alloc),
+        temp_scopes: guard(CapVec::new(), cap_alloc),
+        temp_slots: guard(CapVec::new(), cap_alloc),
+        scope_slots: guard(CapVec::new(), cap_alloc),
+        ext_flags: guard(CapVec::new(), cap_alloc),
+        super_temps: guard(CapVec::new(), cap_alloc),
+        definitely_uninit,
+        du_pool: guard(CapVec::new(), cap_alloc),
+        if_du: guard(CapVec::new(), cap_alloc),
+        match_du: guard(CapVec::new(), cap_alloc),
+        short_du: guard(CapVec::new(), cap_alloc),
+        let_else_du: guard(CapVec::new(), cap_alloc),
+        target_du: guard(CapVec::new(), cap_alloc),
+        scope_pats: guard(CapVec::new(), cap_alloc),
+        scope_marks: guard(CapVec::new(), cap_alloc),
+        defer_scopes: guard(CapVec::new(), cap_alloc),
+        moves: moves::Moves::new_in(cap_alloc),
+        env_places: moves::env_places::EnvPlaces::new_in(cap_alloc),
+        captured: guard(CapVec::new(), cap_alloc),
         owner_expr: None,
-        body_bound: blaze_own::Vec::new_in(alloc),
         co: None,
         do_co: None,
-        ssa_locals: {
-            let mut ssa = Vec::with_capacity_in(body.pats.len(), alloc);
-            ssa.resize(body.pats.len(), None);
-            ssa
-        },
         in_cancel: false,
         names: None,
         cleanup: false,
         nounwind: false,
         terminate: None,
-        owed: Vec::new_in(alloc),
+        owed: guard(CapVec::new(), cap_alloc),
         rung: unwind_ladder::Rung::Off,
+        cleanup_share: unwind_share::CleanupShare::new_in(cap_alloc),
         track: track_caller::Track::No,
+        witness_params: guard(CapVec::new(), cap_alloc),
+        witness_bounds_spec: guard(CapVec::new(), cap_alloc),
     }
     }
 
@@ -1117,7 +1260,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     }
 }
 
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
+impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     // Types.
 
     /// `t` of table `from` (a signature's, a struct's), grounded at the instance's arguments.
@@ -1128,7 +1271,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Type `t` of the record, grounded at the instance's arguments, once per type.
     fn ground_ty(&mut self, t: PTy) -> Result<PTy, TyErr> {
         let at = t.0 as usize;
-        let found = *self.grounded.get(at).ok_or(TyErr::Malformed("a type past its table"))?;
+        let found = *self.grounded.0.get(at).ok_or(TyErr::Malformed("a type past its table"))?;
         if found != UNGROUNDED {
             return Ok(found);
         }
@@ -1140,7 +1283,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Some(block) => self.own_coroutine_ty(block)?,
             None => crate::instance::ground_own(types, t, self.args, self.body, self.ground, self.scratch, self.adts.facts()).map_err(ground_err)?,
         };
-        self.grounded[at] = g;
+        self.grounded.0[at] = g;
         Ok(g)
     }
 
@@ -1161,7 +1304,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     }
 
     fn find_layout(&self, ty: PTy) -> Option<u32> {
-        self.layouts.iter().position(|l| l.ty == ty).map(|it| it as u32)
+        self.layouts.0.iter().position(|l| l.ty == ty).map(|it| it as u32)
     }
 
     fn pattern_base(&self, mut g: PTy) -> Result<PTy, TyErr> {
@@ -1217,11 +1360,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 // No bytes and no destructor to hand an address to: no value. A zero-sized
                 // type that is `placed` (it, or a part of it, has drop glue) stays an aggregate.
-                let row = &self.layouts[l as usize];
+                let row = &self.layouts.0[l as usize];
                 if row.size == 0 && !row.placed { Repr::None } else { Repr::Agg(l) }
             }
             // A wide pointer (lib.rs, "Wide pointers") when its pointee is unsized, by `ls`.
-            PNode::Ref(..) | PNode::Ptr(..) => {
+            PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                 if self.is_agg(g)? {
                     Repr::Agg(self.layout(g)?)
                 } else {
@@ -1236,8 +1379,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             PNode::Str => return Err(TyErr::Unsupported("str")),
             PNode::Slice(_) => return Err(TyErr::Unsupported("a slice")),
             PNode::Dynamic(_) => return Err(TyErr::Unsupported("a trait object (`dyn`)")),
-            // Unsized with no metadata: only ever behind a (thin) pointer.
-            PNode::Foreign(_) => return Err(TyErr::Malformed("an extern type held by value: it has no size")),
+            // Unsized with no metadata: only ever behind a (thin) pointer, except Phase 3
+            // by-value witness-erased generic parameters (`Shape::WitnessByVal`).
+            PNode::Foreign(key) => {
+                if let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+                    && self.has_witness_bound_for(param_index)
+                {
+                    Repr::Agg(self.witness_byval_layout(g, param_index))
+                } else {
+                    return Err(TyErr::Malformed("an extern type held by value: it has no size"));
+                }
+            }
             PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) => {
                 return Err(TyErr::Malformed("a trait object's predicate row as a type"));
             }
@@ -1263,7 +1415,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 (bytes, bytes.trailing_zeros() as u8)
             }
             Repr::Agg(l) => {
-                let l = &self.layouts[l as usize];
+                let l = &self.layouts.0[l as usize];
                 (l.size, l.align)
             }
         }
@@ -1273,7 +1425,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn leaves(&self, repr: Repr) -> u64 {
         match repr {
             Repr::None => 0,
-            Repr::Agg(l) => self.layouts[l as usize].leaves,
+            Repr::Agg(l) => self.layouts.0[l as usize].leaves,
             Repr::Int { .. } | Repr::Float(_) | Repr::Bool | Repr::Ptr => 1,
         }
     }
@@ -1318,9 +1470,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     _ => return Err(TyErr::Malformed("a closure's environment that is not a tuple")),
                 }
             }
-            PNode::Ref(..) | PNode::Ptr(..) => {
+            PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                 let id = self.ls_of(g)?;
                 self.ls.get(id).pair.is_some()
+            }
+            PNode::Foreign(key) => {
+                crate::vtable::witness_byval_param_index(key).is_some_and(|p| self.has_witness_bound_for(p))
             }
             _ => false,
         })
@@ -1330,11 +1485,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// `layout_fields`, and the enum's layout in `ls` (whose `tag_write` makes the variant). A
     /// struct or tuple is its own variant 0, with no tag.
     pub(super) fn variant_rows(&self, l: u32, variant: u32) -> Result<(u32, u32, Option<LayoutId>), BuildError> {
-        match self.layouts[l as usize].shape {
+        match self.layouts.0[l as usize].shape {
             Shape::Fields { first, len } if variant == 0 => Ok((first, len, None)),
             Shape::Enum { id, first, len } if variant < len => {
-                let (f, n) = self.layout_variants[(first + variant) as usize];
+                let (f, n) = self.layout_variants.0[(first + variant) as usize];
                 Ok((f, n, Some(id)))
+            }
+            Shape::WitnessSinglePayloadEnum { first, .. } | Shape::WitnessMultiPayloadEnum { first, .. } if variant < 2 => {
+                let (f, n) = self.layout_variants.0[(first + variant) as usize];
+                Ok((f, n, None))
             }
             _ => Err(malformed("a variant past its type's variants")),
         }
@@ -1355,8 +1514,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Err(malformed("a field past its aggregate's fields"));
         }
         let row = first + j;
-        let &(found, off, _) = self.layout_fields.get(row as usize).ok_or(malformed("a layout's fields past their table"))?;
-        let node = self.ground.view().node(self.layouts[l as usize].ty).map_err(|_| malformed("a layout's type past the ground table"))?;
+        let &(found, off, _) = self.layout_fields.0.get(row as usize).ok_or(malformed("a layout's fields past their table"))?;
+        let node = self.ground.view().node(self.layouts.0[l as usize].ty).map_err(|_| malformed("a layout's type past the ground table"))?;
         let declared = match node {
             PNode::Adt(k, _) => {
                 let adt = self.adts.adt(k).ok_or(BuildError::NoAdt { adt: k })?;
@@ -1385,6 +1544,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// says (nothing for a struct, an enum of one present variant, or a niche encoding's
     /// untagged variant, whose own fields hold valid values there).
     pub(super) fn write_tag(&mut self, id: Option<LayoutId>, variant: u32, at: (Value, i32)) {
+        if id.is_some_and(|id| self.ls.is_tbi_ptr_variant(id, variant)) {
+            // The payload store initializes the whole word.
+            return;
+        }
         let Some(w) = id.and_then(|id| self.ls.tag_write(id, variant)) else { return };
         let v = match w.scalar.prim {
             // A pointer niche: null, or an address that is no allocation's.
@@ -1397,6 +1560,58 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         };
         let attrs = MemAttrs::aligned(w.scalar.prim.align());
         self.b.store(Flags::NONE, v, at.0, at.1 + w.offset as i32, attrs);
+    }
+
+    fn tbi_field(&self, id: Option<LayoutId>, variant: u32, repr: Repr) -> bool {
+        self.size_align(repr).0 != 0 && id.is_some_and(|id| self.ls.is_tbi_ptr_variant(id, variant))
+    }
+
+    fn store_variant_field(
+        &mut self, id: Option<LayoutId>, variant: u32, v: V, repr: Repr, at: (Value, i32),
+    ) -> Result<(), BuildError> {
+        if !self.tbi_field(id, variant, repr) {
+            return self.store(v, repr, at);
+        }
+        let ptr = match repr {
+            Repr::Agg(_) => {
+                let src = self.place(v, repr)?;
+                self.b.load(Ty::I64, Flags::NONE, src.0, src.1, MemAttrs::aligned(3))
+            }
+            _ => self.scalar(v, Ty::PTR)?,
+        };
+        let bits = crate::intrinsics::pack_tbi_ptr(&mut self.b, ptr, variant);
+        self.b.store(Flags::NONE, bits, at.0, at.1, MemAttrs::aligned(3));
+        Ok(())
+    }
+
+    fn load_tbi_field(&mut self, at: (Value, i32)) -> Value {
+        let bits = self.b.load(Ty::I64, Flags::NONE, at.0, at.1, MemAttrs::aligned(3));
+        crate::intrinsics::strip_tbi_ptr(&mut self.b, bits)
+    }
+
+    fn canonical_tbi_field(&mut self, repr: Repr, at: (Value, i32)) -> (Value, i32) {
+        let ptr = self.load_tbi_field(at);
+        let to = self.temp(repr);
+        self.b.store(Flags::NONE, ptr, to.0, to.1, MemAttrs::aligned(3));
+        to
+    }
+
+    fn canonical_variant_field(&mut self, id: Option<LayoutId>, variant: u32, repr: Repr, at: (Value, i32)) -> (Value, i32) {
+        if self.tbi_field(id, variant, repr) { self.canonical_tbi_field(repr, at) } else { at }
+    }
+
+    fn load_variant_field(&mut self, id: Option<LayoutId>, variant: u32, repr: Repr, at: (Value, i32)) -> V {
+        if self.tbi_field(id, variant, repr) {
+            match repr {
+                Repr::Agg(_) => {
+                    let (p, off) = self.canonical_tbi_field(repr, at);
+                    V::Place(p, off)
+                }
+                _ => V::Scalar(self.load_tbi_field(at)),
+            }
+        } else {
+            self.load(repr, at)
+        }
     }
 
     /// The discriminant of the enum of layout `id` at `at`, as an `i64` (the tag decoded by
@@ -1420,21 +1635,37 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if let Some(found) = self.find_layout(g) {
             return Ok(found);
         }
+        if let PNode::Foreign(key) = self.ground_node(g)?
+            && let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+            && self.has_witness_bound_for(param_index)
+        {
+            return Ok(self.witness_byval_layout(g, param_index));
+        }
         let too_big = || TyErr::Unsupported("an aggregate of 2 GiB or more");
-        let mut todo = Vec::new_in(self.alloc);
-        let mut args: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut todo = guard(CapVec::new(), self.cap_alloc);
+        let mut args = guard(CapVec::new(), self.cap_alloc);
         // The parts: a struct's or tuple's fields, or an array's element.
-        let mut parts: Vec<(Name, PTy), A> = Vec::new_in(self.alloc);
+        let mut parts = guard(CapVec::new(), self.cap_alloc);
         // An enum's variants: where each one's fields end in `parts`.
-        let mut variant_ends: Vec<u32, A> = Vec::new_in(self.alloc);
-        todo.push(g);
-        while let Some(&t) = todo.last() {
+        let mut variant_ends = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(g);
+        }
+        while let Some(&t) = todo.0.last() {
             if self.find_layout(t).is_some() {
-                todo.pop();
+                todo.0.pop();
                 continue;
             }
-            parts.clear();
-            variant_ends.clear();
+            if let PNode::Foreign(key) = self.ground_node(t)?
+                && let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+                && self.has_witness_bound_for(param_index)
+            {
+                self.witness_byval_layout(t, param_index);
+                todo.0.pop();
+                continue;
+            }
+            parts.0.clear();
+            variant_ends.0.clear();
             let mut is_enum = false;
             let mut is_union = false;
             let mut array_len = None;
@@ -1443,17 +1674,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             let mut keeps_fields = false;
             // `repr(packed(n))`'s log2 of `n`: the most alignment a part's access may claim.
             let mut packed: Option<u8> = None;
+            let mut witness_enum = false;
             match self.ground_node(t)? {
                 PNode::Adt(k, l) => {
-                    args.clear();
-                    args.extend_from_slice(
-                        self.ground.view().list(l).map_err(|_| TyErr::Malformed("a list past the ground table"))?,
-                    );
+                    args.0.clear();
+                    with alloc = self.cap_alloc {
+                        args.0.extend_from_slice(
+                            self.ground.view().list(l).map_err(|_| TyErr::Malformed("a list past the ground table"))?,
+                        );
+                    }
                     let adts = self.adts;
                     // A packed struct's or union's parts may sit below their alignment: `ls`
                     // places them (layout.rs `univariant`), and once the row is made every
                     // plain access of this function claims at most the cap (below).
-                    packed = adts.facts().repr(k).map_err(|m| TyErr::Other(BuildError::NoAdt { adt: m.item }))?.packed;
+                    let attrs = adts.facts().repr(k).map_err(|m| TyErr::Other(BuildError::NoAdt { adt: m.item }))?;
+                    packed = attrs.packed;
                     drop_fn = adts.drop_impl(t, self.ground).map_err(TyErr::Other)?;
                     keeps_fields = adts.lang_adt(LangItem::ManuallyDrop) == Some(k);
                     let adt = adts.adt(k).ok_or(TyErr::Other(BuildError::NoAdt { adt: k }))?;
@@ -1467,7 +1702,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         // modifiers can be used to respectively raise or lower the alignment of
                         // structs and unions": a packed enum is no Rust program's.
                         AdtKind::Enum if packed.is_some() => return Err(TyErr::Malformed("a `repr(packed)` enum")),
-                        AdtKind::Enum => is_enum = true,
+                        AdtKind::Enum => {
+                            is_enum = true;
+                            if attrs == crate::layout::ReprAttrs::RUST && adt.variants.len() == 2 && drop_fn.is_none() {
+                                witness_enum = true;
+                                for variant in 0..2 {
+                                    let discriminant = adts.facts().discriminant(k, variant)
+                                        .map_err(|m| TyErr::Other(BuildError::NoAdt { adt: m.item }))?;
+                                    witness_enum &= discriminant.is_none_or(|d| d == i128::from(variant));
+                                }
+                            }
+                        }
                         // Every field at offset 0 (`ls`'s); a copy copies each field's leaves,
                         // so every byte some field holds; its fields are never dropped.
                         AdtKind::Union => {
@@ -1477,7 +1722,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             is_union = true;
                         }
                     }
-                    if adt.generics as usize != args.len() {
+                    if adt.generics as usize != args.0.len() {
                         return Err(TyErr::Malformed("an ADT type whose argument count is not its ADT's generic count"));
                     }
                     for variant in adt.variants {
@@ -1486,24 +1731,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             .get(variant.fields.range())
                             .ok_or(TyErr::Malformed("an ADT's fields past their column"))?;
                         for f in fields {
-                            let ft = ground(adt.types, f.ty, &args, self.ground, self.scratch, self.adts.facts()).map_err(ground_err)?;
-                            parts.push((f.name, ft));
+                            let ft = ground(adt.types, f.ty, &args.0, self.ground, self.scratch, self.adts.facts()).map_err(ground_err)?;
+                            with alloc = self.cap_alloc {
+                                parts.0.push((f.name, ft));
+                            }
                         }
-                        variant_ends.push(parts.len() as u32);
+                        with alloc = self.cap_alloc {
+                            variant_ends.0.push(parts.0.len() as u32);
+                        }
                     }
                 }
                 // A wide pointer: its address and its length (lib.rs, "Wide pointers").
-                PNode::Ref(..) | PNode::Ptr(..) => {
+                PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) => {
                     let byte = self.ground.intern(PNode::Uint(UintTy::U8)).map_err(|_| TyErr::Malformed("the ground table is full"))?;
                     let ptr = self.ground.intern(PNode::Ptr(Mutbl::Not, byte)).map_err(|_| TyErr::Malformed("the ground table is full"))?;
                     let len = self.ground.intern(PNode::Uint(UintTy::Usize)).map_err(|_| TyErr::Malformed("the ground table is full"))?;
-                    parts.push((Name(0), ptr));
-                    parts.push((Name(1), len));
+                    with alloc = self.cap_alloc {
+                        parts.0.push((Name(0), ptr));
+                    }
+                    with alloc = self.cap_alloc {
+                        parts.0.push((Name(1), len));
+                    }
                 }
                 PNode::Tuple(l) => {
                     let elems = self.ground.view().list(l).map_err(|_| TyErr::Malformed("a list past the ground table"))?;
                     for (i, &et) in elems.iter().enumerate() {
-                        parts.push((Name(u64::try_from(i).map_err(|_| TyErr::Malformed("too many fields"))?), et));
+                        with alloc = self.cap_alloc {
+                            parts.0.push((Name(u64::try_from(i).map_err(|_| TyErr::Malformed("too many fields"))?), et));
+                        }
                     }
                 }
                 PNode::Record(schema, l) => {
@@ -1518,36 +1773,48 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             Some(nm) => nm,
                             None => Name(u64::try_from(i).map_err(|_| TyErr::Malformed("too many fields"))?),
                         };
-                        parts.push((nm, et));
+                        with alloc = self.cap_alloc {
+                            parts.0.push((nm, et));
+                        }
                     }
                 }
                 PNode::Union(l) => {
                     let elems = self.ground.view().list(l).map_err(|_| TyErr::Malformed("a list past the ground table"))?;
                     is_enum = true;
                     for &et in elems.iter() {
-                        parts.push((Name(0), et));
-                        let end = u32::try_from(parts.len()).map_err(|_| TyErr::Malformed("too many union variants"))?;
-                        variant_ends.push(end);
+                        with alloc = self.cap_alloc {
+                            parts.0.push((Name(0), et));
+                        }
+                        let end = u32::try_from(parts.0.len()).map_err(|_| TyErr::Malformed("too many union variants"))?;
+                        with alloc = self.cap_alloc {
+                            variant_ends.0.push(end);
+                        }
                     }
                 }
                 PNode::Array(et, n) => {
-                    parts.push((Name(0), et));
+                    with alloc = self.cap_alloc {
+                        parts.0.push((Name(0), et));
+                    }
                     array_len = Some(self.ground_len(n)?);
                 }
                 // A closure: a struct of one field, its environment (closure.rs).
                 PNode::Closure { .. } => {
                     let env = self.closure_parts(t)?.env;
-                    parts.push((Name(0), env));
+                    with alloc = self.cap_alloc {
+                        parts.0.push((Name(0), env));
+                    }
                 }
                 // A coroutine: one field, its upvars, in the state's size (coroutine.rs).
                 PNode::Coroutine { .. } => {
                     let env = self.coroutine_parts(t)?.env;
-                    parts.push((Name(0), env));
+                    with alloc = self.cap_alloc {
+                        parts.0.push((Name(0), env));
+                    }
                 }
                 _ => return Err(TyErr::Malformed("a layout asked of other than an aggregate")),
             }
             let mut missing = None;
-            for &(_, pt) in parts.iter() {
+            for &(_, pt) in parts.0.iter() {
                 // A pattern type is held as its base (`repr`): a wide pointer under one
                 // (core's `NonNull<dyn T>` holds `pattern_type!(*const dyn T is !null)`) is laid
                 // out first too, so no row is made between this row's fields below.
@@ -1564,10 +1831,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
             }
             if let Some(inner) = missing {
-                if todo.contains(&inner) {
+                if todo.0.contains(&inner) {
                     return Err(TyErr::Malformed("an aggregate that contains itself by value"));
                 }
-                todo.push(inner);
+                with alloc = self.cap_alloc {
+                    todo.0.push(inner);
+                }
+                continue;
+            }
+            if parts.0.iter().any(|&(_, part)| self.find_layout(part).is_some_and(|l| self.layouts.0[l as usize].shape.dynamic())) {
+                if !witness_enum {
+                    return Err(TyErr::Unsupported("a witness-erased payload in an unsupported aggregate"));
+                }
+                self.layout_witness_enum(t, &parts.0, &variant_ends.0)?;
+                todo.0.pop();
                 continue;
             }
             // Every aggregate part is laid out by now: whether one needs drop is known.
@@ -1577,22 +1854,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             let mut needs_drop = drop_fn.is_some() || matches!(self.ground_node(t)?, PNode::Coroutine { .. });
             // A union's fields are never dropped (the reference, "Unions"): only its own
             // `Drop` impl runs. Nor are `ManuallyDrop`'s.
-            for &(_, pt) in parts.iter().filter(|_| !is_union && !keeps_fields) {
+            for &(_, pt) in parts.0.iter().filter(|_| !is_union && !keeps_fields) {
                 if !self.is_agg(pt)? {
                     continue;
                 }
                 let at = self.find_layout(pt).ok_or(TyErr::Malformed("a part whose layout was not made"))?;
-                let part = &self.layouts[at as usize];
+                let part = &self.layouts.0[at as usize];
                 needs_drop |= part.needs_drop;
             }
             // Held in memory (`Layout::placed`): by its own drop, or by a part's, kept or not.
             let mut placed = needs_drop;
-            for &(_, pt) in parts.iter() {
+            for &(_, pt) in parts.0.iter() {
                 if placed || !self.is_agg(pt)? {
                     continue;
                 }
                 let at = self.find_layout(pt).ok_or(TyErr::Malformed("a part whose layout was not made"))?;
-                placed = self.layouts[at as usize].placed;
+                placed = self.layouts.0[at as usize].placed;
             }
             // A packed struct or union (the Reference, `[layout.repr.alignment.packed-fields]`:
             // "The alignments of each field, for the purpose of positioning fields, is the
@@ -1606,10 +1883,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             // this: its offset is read from this row, made here.
             if let Some(cap) = packed {
                 let mut most = 0u8;
-                for &(_, pt) in parts.iter() {
+                for &(_, pt) in parts.0.iter() {
                     let align = if self.is_agg(pt)? {
                         let at = self.find_layout(pt).ok_or(TyErr::Malformed("a part whose layout was not made"))?;
-                        let part = &self.layouts[at as usize];
+                        let part = &self.layouts.0[at as usize];
                         // Its drop takes `&mut` to the part (the Reference, "Destructors"), a
                         // reference that must be aligned: rustc moves such a part to an aligned
                         // place first; the walk does not yet.
@@ -1653,8 +1930,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // An enum (lib.rs, "Enums"): each variant's fields at their offsets in the enum,
                 // as `ls` placed them (its tag, niche and field order are its own).
                 None if is_enum => {
-                    let n = variant_ends.len();
-                    let vfirst = self.layout_variants.len() as u32;
+                    let n = variant_ends.0.len();
+                    let vfirst = self.layout_variants.0.len() as u32;
                     if let Variants::Multiple { .. } = lt.variants {
                         // The walk switches on the discriminant's 64-bit pattern (`read_discriminant`
                         // reads an `i64`; `discriminant_case` masks each case to 64 bits), so any
@@ -1675,24 +1952,28 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     let mut most = 0u64;
                     let mut from = 0usize;
                     for vi in 0..n {
-                        let to = variant_ends[vi] as usize;
-                        let first = self.layout_fields.len() as u32;
+                        let to = variant_ends.0[vi] as usize;
+                        let first = self.layout_fields.0.len() as u32;
                         // No offset: a variant `ls` dropped (uninhabited, of zero-sized fields
                         // only, which no value is ever of).
                         let vid = self.ls.variant(id, vi as u32);
                         let mut leaves = 0u64;
-                        for (j, &(name, pt)) in parts[from..to].iter().enumerate() {
+                        for (j, &(name, pt)) in parts.0[from..to].iter().enumerate() {
                             let repr = self.repr(pt)?;
                             let at = match (vid.and_then(|v| self.ls.field_offset(v, j as u32)), repr) {
                                 (Some(o), _) => offset(Some(o))?,
                                 (None, Repr::None) => 0,
                                 (None, _) => return Err(TyErr::Malformed("a variant `ls` dropped with a part that has a value")),
                             };
-                            self.layout_fields.push((name, at, repr));
-                            self.layout_field_tys.push(pt);
+                            with alloc = self.cap_alloc {
+                                self.layout_fields.0.push((name, at, repr));
+                                self.layout_field_tys.0.push(pt);
+                            }
                             leaves = leaves.saturating_add(self.leaves(repr));
                         }
-                        self.layout_variants.push((first, (to - from) as u32));
+                        with alloc = self.cap_alloc {
+                            self.layout_variants.0.push((first, (to - from) as u32));
+                        }
                         most = most.max(leaves);
                         from = to;
                     }
@@ -1702,7 +1983,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     Layout { id, ty: t, size, align, leaves, shape, needs_drop, placed, drop_fn, is_union }
                 }
                 Some(n) => {
-                    let elem = self.repr(parts[0].1)?;
+                    let elem = self.repr(parts.0[0].1)?;
                     let crate::layout::Fields::Array { stride, .. } = lt.fields else {
                         return Err(TyErr::Malformed("an array `ls` does not lay out as one"));
                     };
@@ -1714,31 +1995,37 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // A struct's or tuple's fields at `ls`'s offsets (a `repr(Rust)` one reordered by
                 // decreasing alignment), by declaration index.
                 None => {
-                    let first = self.layout_fields.len() as u32;
+                    let first = self.layout_fields.0.len() as u32;
                     let mut leaves = 0u64;
-                    for (j, &(name, pt)) in parts.iter().enumerate() {
+                    for (j, &(name, pt)) in parts.0.iter().enumerate() {
                         // The unsized tail has no representation of its own: it is reached
                         // only as an unsized place (walk/unsized_tail.rs).
-                        let repr = if unsized_tail && j + 1 == parts.len() { Repr::None } else { self.repr(pt)? };
+                        let repr = if unsized_tail && j + 1 == parts.0.len() { Repr::None } else { self.repr(pt)? };
                         let at = offset(self.ls.field_offset(id, j as u32))?;
-                        self.layout_fields.push((name, at, repr));
-                        self.layout_field_tys.push(pt);
+                        with alloc = self.cap_alloc {
+                            self.layout_fields.0.push((name, at, repr));
+                            self.layout_field_tys.0.push(pt);
+                        }
                         leaves = leaves.saturating_add(self.leaves(repr));
                     }
-                    let len = parts.len() as u32;
+                    let len = parts.0.len() as u32;
                     // A row's fields are contiguous: no part's `repr` made a row between them
                     // (the pre-pass above lays out every part that has one).
-                    if self.layout_fields.len() as u32 != first + len {
+                    if self.layout_fields.0.len() as u32 != first + len {
                         return Err(TyErr::Malformed("a part laid out between its aggregate's fields (a row's fields not contiguous)"));
                     }
                     if unsized_tail {
-                        self.unsized_tails.push(self.layouts.len() as u32);
+                        with alloc = self.cap_alloc {
+                            self.unsized_tails.0.push(self.layouts.0.len() as u32);
+                        }
                     }
                     Layout { id, ty: t, size, align, leaves, shape: Shape::Fields { first, len }, needs_drop, placed, drop_fn, is_union }
                 }
             };
-            self.layouts.push(layout);
-            todo.pop();
+            with alloc = self.cap_alloc {
+                self.layouts.0.push(layout);
+            }
+            todo.0.pop();
         }
         self.find_layout(g).ok_or(TyErr::Malformed("an aggregate whose layout was not made"))
     }
@@ -1827,18 +2114,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     fn create(&mut self) -> Block {
         let block = self.b.create_block(BlockKind::Normal);
-        self.reached.push(false);
+        with alloc = self.cap_alloc {
+            self.reached.0.push(false);
+        }
         block
     }
 
     fn begin(&mut self, block: Block) {
         self.b.begin(block);
-        self.live = self.reached[block.index()];
+        self.live = self.reached.0[block.index()];
     }
 
     fn reach(&mut self, block: Block) {
         if self.live {
-            self.reached[block.index()] = true;
+            self.reached.0[block.index()] = true;
         }
     }
 
@@ -1863,7 +2152,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     // Values.
 
     fn pop(&mut self) -> Result<V, BuildError> {
-        if self.vals.is_empty() {
+        if self.vals.0.is_empty() {
             return Err(malformed("the value stack ran out (a build bug)"));
         }
         Ok(self.pop_val())
@@ -1885,6 +2174,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         match v {
             V::Place(p, off) => Ok((p, off)),
             V::None if !self.live => {
+                if self.dynamic_repr(repr) {
+                    return Ok((self.b.null(), 0));
+                }
                 let (size, align) = self.size_align(repr);
                 let slot = self.b.slot(size, align, SlotKind::Temp);
                 Ok((self.b.slot_addr(slot), 0))
@@ -1932,6 +2224,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// produces a real `SlotAddr` instead of hiding the slot behind a block parameter.
     fn join_slot(&mut self, repr: Repr) -> Option<SlotId> {
         let Repr::Agg(_) = repr else { return None };
+        if self.dynamic_repr(repr) {
+            return None;
+        }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Temp);
         self.name_temp(slot);
@@ -2039,11 +2334,31 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// `memcpy` (when statically disjoint) or `memmove` (otherwise). LIR's bulk copy preserves
     /// both uninitialised/padding bytes and pointer provenance ("Bytes keep their provenance"),
     /// avoids exploding nested enums into exponential per-variant switch trees, and lets LIR's
-    /// `sroa`/`memopt` and the backends lower small constant-length copies to loads and stores.
+    /// `sroa`/`memssa` and the backends lower small constant-length copies to loads and stores.
     fn copy_bytes(&mut self, l: u32, from: (Value, i32), to: (Value, i32)) {
+        if self.layouts.0[l as usize].shape.dynamic() {
+            if self.same_place(from, to) {
+                return;
+            }
+            let Some((size, _)) = self.runtime_size_align(Repr::Agg(l)) else {
+                return;
+            };
+            // Skip memcpy completely for ZSTs (size == 0).
+            let zero = self.b.iconst(Ty::I64, 0);
+            let non_zero = self.b.icmp(IntCond::Ne, size, zero);
+            let do_copy = self.create();
+            let done = self.create();
+            self.br(non_zero, (do_copy, &[]), (done, &[]));
+            self.begin(do_copy);
+            let (src, dst) = (self.address(from), self.address(to));
+            self.b.bulk(Op::Memmove, Flags::NONE, dst, src, size, MemAttrs::aligned(0));
+            self.jump(done, &[]);
+            self.begin(done);
+            return;
+        }
         // The walk's `Layout::size` is a `u32`; its `align` and `MemAttrs::align` are both log2
         // of the alignment in bytes.
-        let (size, align) = (self.layouts[l as usize].size, self.layouts[l as usize].align);
+        let (size, align) = (self.layouts.0[l as usize].size, self.layouts.0[l as usize].align);
         if size == 0 || self.same_place(from, to) {
             return;
         }
@@ -2076,13 +2391,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Ends the block with a switch on `x`: to each case's block on its value, else `default`.
     fn switch(&mut self, x: Value, default: Block, cases: &[(u128, Block)]) {
-        let mut tos = Vec::with_capacity_in(cases.len(), self.alloc);
+        let mut tos = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(cases.len()), self.cap_alloc)
+        };
         for &(v, block) in cases {
             self.reach(block);
-            tos.push((v, (block, &[] as &[Value])));
+            with alloc = self.cap_alloc {
+                tos.0.push((v, (block, &[] as &[Value])));
+            }
         }
         self.reach(default);
-        self.b.switch(x, (default, &[]), &tos);
+        self.b.switch(x, (default, &[]), &tos.0);
     }
 
     /// Opens a loop over the `len` elements of two arrays, `stride` apart: the index, the two
@@ -2114,8 +2433,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         (i, fp, tp, header, exit)
     }
 
-    /// A fresh slot for `repr`.
+    /// A fresh slot, or `Op::DynAlloca` scratch for a witness-sized value.
     fn temp(&mut self, repr: Repr) -> (Value, i32) {
+        if self.dynamic_repr(repr) {
+            let ptr = match self.runtime_size_align(repr) {
+                Some((size, align)) => self.b.dyn_alloca(size, align),
+                None => self.b.null(),
+            };
+            return (ptr, 0);
+        }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Temp);
         self.name_temp(slot);
@@ -2125,8 +2451,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Consumes the pending in-place destination slot registered for exact expression `e` and
     /// representation `repr`, returning `(slot_addr, off)` in the current block.
     fn take_dest(&mut self, e: ExprId, repr: Repr) -> Option<(Value, i32)> {
-        let i = self.dest_slots.iter().rposition(|d| d.expr == e)?;
-        let dest = self.dest_slots.remove_shift(i);
+        let i = self.dest_slots.0.iter().rposition(|d| d.expr == e)?;
+        let dest = self.dest_slots.0.remove_shift(i);
         if dest.repr != repr {
             return None;
         }
@@ -2135,11 +2461,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Removes any unconsumed destination slot entries targeting `slot`.
     fn clear_dest_slot(&mut self, slot: SlotId) {
-        let mut i = self.dest_slots.len();
+        let mut i = self.dest_slots.0.len();
         while i > 0 {
             i -= 1;
-            if self.dest_slots.get(i).is_some_and(|d| d.slot == slot) {
-                self.dest_slots.remove_shift(i);
+            if self.dest_slots.0.get(i).is_some_and(|d| d.slot == slot) {
+                self.dest_slots.0.remove_shift(i);
             }
         }
     }
@@ -2162,7 +2488,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let Ok(l_ix) = usize::try_from(l) else {
             return Ok(None);
         };
-        let Some(layout) = self.layouts.get(l_ix) else {
+        let Some(layout) = self.layouts.0.get(l_ix) else {
             return Ok(None);
         };
         let (size, no_drop) = (layout.size, !layout.needs_drop && !layout.placed);
@@ -2206,6 +2532,56 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
     }
 
+    #[inline]
+    fn pat_flag(&self, ix: usize, bit: u8) -> Option<bool> {
+        self.pat_state.flags().get(ix).map(|&f| (f & bit) != 0)
+    }
+
+    #[inline]
+    fn set_pat_flag(&mut self, ix: usize, bit: u8, val: bool) -> Option<()> {
+        let f = self.pat_state.flags_mut().get_mut(ix)?;
+        if val {
+            *f |= bit;
+        } else {
+            *f &= !bit;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn is_du(&self, ix: usize) -> bool {
+        self.definitely_uninit.0
+            .get(ix >> 6)
+            .is_some_and(|&w| ((w >> (ix & 63)) & 1) != 0)
+    }
+
+    #[inline]
+    fn set_du(&mut self, ix: usize, val: bool) {
+        if let Some(w) = self.definitely_uninit.0.get_mut(ix >> 6) {
+            let mask = 1u64 << (ix & 63);
+            if val {
+                *w |= mask;
+            } else {
+                *w &= !mask;
+            }
+        }
+    }
+
+    #[inline]
+    fn expr_parent_of(&self, ix: usize) -> Option<(u32, bool)> {
+        if !self.expr_parent_scanned {
+            return None;
+        }
+        let &up = self.expr_state.parents().get(ix)?;
+        let &flags = self.expr_state.flags().get(ix)?;
+        Some((up, (flags & EXPR_PARENT_COND) != 0))
+    }
+
+    #[inline]
+    fn is_break_target(&self, ix: usize) -> bool {
+        self.expr_state.flags().get(ix).is_some_and(|&f| (f & EXPR_BREAK_TARGET) != 0)
+    }
+
     /// Pre-allocates the named local slot for a fresh uninitialized `Stmt::Let` binding `pat` and
     /// registers it as the in-place destination for `init` when `init` is a supported direct
     /// constructor, eliminating the intermediate `SlotKind::Temp` and `Op::Memcpy`.
@@ -2219,7 +2595,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if ann.by_ref.is_some() {
             return Ok(());
         }
-        if self.slots.get(pat.ix()).copied().flatten().is_some() {
+        if self.pat_state.slots().get(pat.ix()).copied().flatten().is_some() {
             return Ok(());
         }
         let local_repr = self.local_repr(pat)?;
@@ -2230,7 +2606,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Ok(());
         };
         self.b.slot_live(slot);
-        self.dest_slots.push(DestSlot { expr: target, slot, off: 0, repr: local_repr });
+        with alloc = self.cap_alloc {
+            self.dest_slots.0.push(DestSlot { expr: target, slot, off: 0, repr: local_repr });
+        }
         Ok(())
     }
 
@@ -2275,7 +2653,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if !aligned {
             return Ok(());
         }
-        self.dest_slots.push(DestSlot { expr: target, slot, off: total_off, repr: frepr });
+        with alloc = self.cap_alloc {
+            self.dest_slots.0.push(DestSlot { expr: target, slot, off: total_off, repr: frepr });
+        }
         Ok(())
     }
 
@@ -2326,7 +2706,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Binding pattern `p` lives at `at`, memory it owns (a caller's copy, a temporary).
     fn bind_at(&mut self, p: PatId, at: (Value, i32)) -> Result<(), BuildError> {
         self.plain_binding(p)?;
-        if self.slots[p.ix()].is_some() {
+        if self.pat_state.slots()[p.ix()].is_some() {
             return Err(malformed("a binding bound twice"));
         }
         let repr = self.local_repr(p)?;
@@ -2334,7 +2714,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Some(slot) => Home::Slot(slot),
             None => Home::At(at.0, at.1),
         };
-        if let Some(entry) = self.slots.get_mut(p.ix()) {
+        if let Some(entry) = self.pat_state.slots_mut().get_mut(p.ix()) {
             *entry = Some((home, repr));
         }
         self.name_at(at, blaze_flow_lower::identity::Identity::Binding(p));
@@ -2349,12 +2729,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if !matches!(self.pat(p)?, Pat::Bind { .. }) {
             return Err(malformed("a capture of other than a binding"));
         }
-        if self.slots[p.ix()].is_some() {
+        if self.pat_state.slots()[p.ix()].is_some() {
             return Err(malformed("a binding bound twice"));
         }
         let repr = self.local_repr(p)?;
-        self.slots[p.ix()] = Some((Home::At(at.0, at.1), repr));
-        self.captured.push(p);
+        self.pat_state.slots_mut()[p.ix()] = Some((Home::At(at.0, at.1), repr));
+        with alloc = self.cap_alloc {
+            self.captured.0.push(p);
+        }
         Ok(())
     }
 
@@ -2365,29 +2747,37 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if !matches!(self.pat(p)?, Pat::Bind { .. }) {
             return Err(malformed("a capture of other than a binding"));
         }
-        if self.slots.get(p.ix()).copied().flatten().is_some() {
+        if self.pat_state.slots().get(p.ix()).copied().flatten().is_some() {
             return Err(malformed("a binding bound twice"));
         }
         let repr = self.local_repr(p)?;
-        let Some(slot) = self.slots.get_mut(p.ix()) else {
+        let Some(slot) = self.pat_state.slots_mut().get_mut(p.ix()) else {
             return Err(malformed("a capture past `slots`"));
         };
         *slot = Some((Home::Indirect(at.0, at.1), repr));
-        self.captured.push(p);
+        with alloc = self.cap_alloc {
+            self.captured.0.push(p);
+        }
         Ok(())
     }
 
     /// The slot of binding pattern `p`, made on first use.
     fn bind(&mut self, p: PatId) -> Result<(Home, Repr), BuildError> {
         self.plain_binding(p)?;
-        if let Some(found) = self.slots[p.ix()] {
+        if let Some(found) = self.pat_state.slots()[p.ix()] {
             return Ok(found);
         }
         let repr = self.local_repr(p)?;
+        if self.dynamic_repr(repr) {
+            let ptr = self.dyn_alloc_witness(repr)?;
+            let home = Home::At(ptr, 0);
+            self.pat_state.slots_mut()[p.ix()] = Some((home, repr));
+            return Ok((home, repr));
+        }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Named);
         self.name_slot(slot, blaze_flow_lower::identity::Identity::Binding(p));
-        self.slots[p.ix()] = Some((Home::Slot(slot), repr));
+        self.pat_state.slots_mut()[p.ix()] = Some((Home::Slot(slot), repr));
         self.track_local_slot(p);
         Ok((Home::Slot(slot), repr))
     }
@@ -2410,7 +2800,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// `let World { driver, .. } = &mut *world;`): its recorded type is the peeled one, which
     /// is not the value's. Every other pattern's recorded type is `g`: [`Self::bind_value`].
     fn bind_value_of(&mut self, p: PatId, v: V, g: PTy) -> Result<(), BuildError> {
-        if self.peels_refs(p)? && matches!(self.ground_node(g).map_err(|error| Self::pat_ty_err(p, error))?, PNode::Ref(..)) {
+        if matches!(v, V::Unsized(..))
+            || (self.peels_refs(p)? && matches!(self.ground_node(g).map_err(|error| Self::pat_ty_err(p, error))?, PNode::Ref(..)))
+        {
             return self.bind_irrefutable_at(p, v, g);
         }
         self.bind_value(p, v)
@@ -2425,10 +2817,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Ok(false);
         };
         if ann.by_ref.is_some()
-            || self.slots.get(p.ix()).copied().flatten().is_some()
-            || self.assigned.get(p.ix()).copied().unwrap_or(true)
-            || self.needs_flag.get(p.ix()).copied().unwrap_or(true)
-            || self.partial.get(p.ix()).copied().unwrap_or(true)
+            || self.pat_state.slots().get(p.ix()).copied().flatten().is_some()
+            || self.pat_state.flags().get(p.ix()).map_or(true, |&f| {
+                (f & (PAT_ASSIGNED | PAT_NEEDS_FLAG | PAT_PARTIAL)) != 0
+            })
         {
             return Ok(false);
         }
@@ -2439,24 +2831,43 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if self.checked.captures.column::<1>().contains(&p) {
             return Ok(false);
         }
+        // Any binding borrowed as an implicit `using` argument (including `Provide::provide(&local)`)
+        // needs a stack slot for its address.
+        if self
+            .checked
+            .call_using_args
+            .iter()
+            .any(|a| {
+                a.binding == p
+                    && matches!(
+                        a.pass,
+                        UsingPassMode::Borrow { .. } | UsingPassMode::Convert { reborrow: false, .. }
+                    )
+            })
+        {
+            return Ok(false);
+        }
         for (i, &expr) in self.body.exprs.iter().enumerate() {
             if expr != Expr::Local(p) {
                 continue;
             }
             let eid = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past u32"))?);
             let rows = self.adjust_rows(eid);
-            if self.checked.adjusts.column::<1>()[rows]
-                .iter()
-                .any(|k| matches!(k, AdjustKind::Borrow { .. }))
+            if self
+                .checked
+                .adjusts
+                .column::<1>()
+                .get(rows)
+                .is_some_and(|ks| ks.iter().any(|k| matches!(k, AdjustKind::Borrow { .. })))
             {
                 return Ok(false);
             }
             let mut cur = eid.0;
-            while let Some(&(up, _)) = self.expr_parent.get(cur as usize) {
+            while let Some((up, _)) = usize::try_from(cur).ok().and_then(|ix| self.expr_parent_of(ix)) {
                 if up == NO_EXPR {
                     break;
                 }
-                let Some(&up_expr) = self.body.exprs.get(up as usize) else {
+                let Some(&up_expr) = usize::try_from(up).ok().and_then(|ix| self.body.exprs.get(ix)) else {
                     break;
                 };
                 match up_expr {
@@ -2492,10 +2903,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// by a work list; every other irrefutable pattern (a struct or only-variant pattern, `&p`,
     /// an array with `..`, a tuple over a reference) by walk/matches/irrefutable.rs.
     fn bind_value(&mut self, p: PatId, v: V) -> Result<(), BuildError> {
-        let mut todo = Vec::new_in(self.alloc);
-        let mut parts = Vec::new_in(self.alloc);
-        todo.push((p, v));
-        while let Some((p, v)) = todo.pop() {
+        let mut todo = guard(CapVec::new(), self.cap_alloc);
+        let mut parts = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push((p, v));
+        }
+        while let Some((p, v)) = todo.0.pop() {
             let (elems, rest) = match self.pat(p)? {
                 Pat::Wild => {
                     let t = *self.checked.pat_ty.get(p.ix()).ok_or(malformed("a pattern without a type in the record"))?;
@@ -2510,7 +2923,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         && matches!(v, V::Scalar(_) | V::None)
                         && self.can_ssa_local(p)?
                     {
-                        self.ssa_locals[p.ix()] = Some(v);
+                        let slot = self.pat_state.ssa_locals_mut().get_mut(p.ix()).ok_or(malformed("a pattern index past `ssa_locals`"))?;
+                        *slot = Some(v);
                         continue;
                     }
                     let (home, repr) = self.bind(p)?;
@@ -2561,7 +2975,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 _ => return Err(malformed("a tuple or array pattern of a type of another shape")),
             }
             // Each part's offset and representation, in element order.
-            parts.clear();
+            parts.0.clear();
             match repr {
                 // A zero-sized aggregate: no part has a value.
                 Repr::None => {
@@ -2574,25 +2988,33 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         // The match above let through only a tuple or an array.
                         _ => return Err(malformed("a zero-sized tuple or array pattern of another type")),
                     };
-                    parts.resize(n as usize, (0u32, Repr::None));
+                    with alloc = self.cap_alloc {
+                        parts.0.resize(n as usize, (0u32, Repr::None));
+                    }
                 }
-                Repr::Agg(l) => match self.layouts[l as usize].shape {
+                Repr::Agg(l) => match self.layouts.0[l as usize].shape {
                     Shape::Fields { first, len } => {
                         for i in first..first + len {
-                            let (_, off, r) = self.layout_fields[i as usize];
-                            parts.push((off, r));
+                            let (_, off, r) = self.layout_fields.0[i as usize];
+                            with alloc = self.cap_alloc {
+                                parts.0.push((off, r));
+                            }
                         }
                     }
                     Shape::Array { elem, len, stride } => {
                         for i in 0..len {
-                            parts.push((i * stride, elem));
+                            with alloc = self.cap_alloc {
+                                parts.0.push((i * stride, elem));
+                            }
                         }
                     }
-                    Shape::Enum { .. } => return Err(malformed("a tuple or array pattern of an enum")),
+                    Shape::Enum { .. } | Shape::WitnessByVal { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. } => {
+                        return Err(malformed("a tuple or array pattern of an enum or witness type"))
+                    }
                 },
                 _ => return Err(malformed("a tuple or array pattern of a scalar")),
             }
-            let n = parts.len();
+            let n = parts.0.len();
             let fits = match rest {
                 Some(_) => subs.len() <= n,
                 None => subs.len() == n,
@@ -2605,7 +3027,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             if let Some(r) = rest {
                 let skipped = r as usize..r as usize + (n - subs.len());
-                if parts[skipped].iter().any(|&(_, r)| self.repr_needs_drop(r)) {
+                if parts.0[skipped].iter().any(|&(_, r)| self.repr_needs_drop(r)) {
                     return Err(BuildError::UnsupportedPat { pat: p, what: "a `..` pattern over a part that needs drop" });
                 }
             }
@@ -2618,7 +3040,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     Some(r) if j >= r as usize => n - (subs.len() - j),
                     _ => j,
                 };
-                let (off, r) = parts[k];
+                let (off, r) = parts.0[k];
                 let part = match at {
                     Some((base, at)) => {
                         let at = (base, at + off as i32);
@@ -2631,8 +3053,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // (`bind_irrefutable_at`).
                 if matches!(r, Repr::Ptr | Repr::Agg(_)) && self.peels_refs(sub)? {
                     let pg = match (repr, node) {
-                        (Repr::Agg(l), PNode::Tuple(_)) => match self.layouts[l as usize].shape {
-                            Shape::Fields { first, .. } => self.layout_field_tys[first as usize + k],
+                        (Repr::Agg(l), PNode::Tuple(_)) => match self.layouts.0[l as usize].shape {
+                            Shape::Fields { first, .. } => self.layout_field_tys.0[first as usize + k],
                             _ => return Err(malformed("a tuple not laid out as fields")),
                         },
                         (_, PNode::Array(elem, _)) => elem,
@@ -2643,7 +3065,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         continue;
                     }
                 }
-                todo.push((sub, part));
+                with alloc = self.cap_alloc {
+                    todo.0.push((sub, part));
+                }
             }
         }
         Ok(())
@@ -2652,16 +3076,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     // Drops (lib.rs, "Drops").
 
     /// Whether ground type `g` needs drop.
-    fn needs_drop(&mut self, g: PTy) -> Result<bool, TyErr> {
-        // A trait object's concrete destructor is only known at run time (drop_facts.rs).
-        if matches!(self.ground_node(g)?, PNode::Dynamic(_)) {
-            return Ok(true);
+    fn needs_drop(&mut self, mut g: PTy) -> Result<bool, TyErr> {
+        // A trait object's concrete destructor is only known at run time; a coroutine's drop is
+        // its pass's `drop` reading the state tag; a slice `[U]` drops iff `U` drops (drop_facts.rs).
+        for _ in 0..64 {
+            match self.ground_node(g)? {
+                PNode::Dynamic(_) | PNode::Coroutine { .. } => return Ok(true),
+                PNode::Foreign(key)
+                    if crate::vtable::witness_byval_param_index(key)
+                        .is_some_and(|p| self.has_witness_bound_for(p)) =>
+                {
+                    return Ok(true);
+                }
+                PNode::Slice(elem) => g = elem,
+                _ => break,
+            }
         }
         if !self.is_agg(g)? {
             return Ok(false);
         }
         let l = self.layout(g)?;
-        Ok(self.layouts[l as usize].needs_drop)
+        Ok(self.layouts.0[l as usize].needs_drop)
     }
 
     /// Whether a value of `repr` needs drop: its type's answer, read from the type's own row.
@@ -2669,15 +3104,36 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// their size), so this equals `needs_drop` of the type for every type `repr` accepts.
     fn repr_needs_drop(&self, repr: Repr) -> bool {
         match repr {
-            Repr::Agg(l) => self.layouts[l as usize].needs_drop,
+            Repr::Agg(l) => self.layouts.0[l as usize].needs_drop,
             _ => false,
         }
     }
 
     /// Calls the drop glue of ground type `g` on the value at `at`: `drop_in_place::<g>`.
     /// Drop glue (`Kind::DropGlue`) always takes the plain one-pointer ABI `(ptr) -> ()`
-    /// with no hidden `Location` parameter.
+    /// with no hidden `Location` parameter. Elides the call statically when `!needs_drop::<g>()`.
     fn drop_at(&mut self, g: PTy, at: (Value, i32)) -> Result<(), BuildError> {
+        if let Ok(PNode::Foreign(key)) = self.ground_node(g)
+            && let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+            && self.has_witness_bound_for(param_index)
+        {
+            let witness = self.witness_val_for(param_index)?;
+            let p = self.address(at);
+            return self.dyn_glue(p, witness);
+        }
+        if !self.needs_drop(g).map_err(|error| match error {
+            TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
+            TyErr::Malformed(what) => malformed(what),
+            TyErr::Other(error) => error,
+        })? {
+            return Ok(());
+        }
+        if let Some(l) = self.find_layout(g)
+            && self.layouts.0[l as usize].shape.witness_enum()
+        {
+            let p = self.address(at);
+            return self.drop_parts(l as usize, p);
+        }
         let item = self.adts.lang_fn(DROP_FN).ok_or(BuildError::NoLangFn { expr: None, name: DROP_FN })?;
         let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
         let p = self.address(at);
@@ -2722,15 +3178,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             self.own_kept(p, init);
             return Ok(());
         }
-        let (_, repr) = self.slots[p.ix()].ok_or(malformed("a binding owned before it has a home"))?;
+        let (_, repr) = self.pat_state.slots()[p.ix()].ok_or(malformed("a binding owned before it has a home"))?;
         // `repr` holds every type that needs drop in memory (`Layout::placed`), whatever its size.
         if repr == Repr::None {
             return Err(malformed("a binding whose type needs drop held as no value"));
         }
-        if self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some() {
+        if self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some() {
             return Err(malformed("a binding owned twice"));
         }
-        let flag = if self.needs_flag[p.ix()] {
+        let flag = if self.pat_flag(p.ix(), PAT_NEEDS_FLAG).unwrap_or(false) {
             let slot = self.b.slot(1, 0, SlotKind::Named);
             self.name_flag(slot, blaze_flow_lower::identity::Identity::Binding(p));
             let at = self.b.slot_addr(slot);
@@ -2740,7 +3196,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         } else {
             None
         };
-        let rest = if self.partial[p.ix()] {
+        let rest = if self.pat_flag(p.ix(), PAT_PARTIAL).unwrap_or(false) {
             let slot = self.alloc_mask_slot();
             self.name_rest(slot, blaze_flow_lower::identity::Identity::Binding(p));
             self.record_mask_decl_loop(slot);
@@ -2748,16 +3204,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         } else {
             None
         };
-        self.owned[p.ix()] = LocalOwn::Drop(Owned { ty: g, flag, rest });
+        self.pat_state.owned_mut()[p.ix()] = LocalOwn::Drop(Owned { ty: g, flag, rest });
         if let Some(slot) = rest {
             self.preregister_local_parts(p, g, slot)?;
         }
         self.hold_all(p);
-        self.init[p.ix()] = init;
-        if let Some(du) = self.definitely_uninit.get_mut(p.ix()) {
-            *du = !init;
+        self.set_pat_flag(p.ix(), PAT_INIT, init);
+        self.set_du(p.ix(), !init);
+        with alloc = self.cap_alloc {
+            self.scope_pats.0.push(Held::Pat(p));
         }
-        self.scope_pats.push(Held::Pat(p));
         Ok(())
     }
 
@@ -2767,20 +3223,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if self.co.is_none() || self.captured_whole(p) {
             return;
         }
-        let depth = self.scope_marks.len();
+        let depth = self.scope_marks.0.len();
         if depth == 0 {
             return;
         }
-        let Some((home, _)) = self.slots.get(p.ix()).copied().flatten() else { return };
+        let Some((home, _)) = self.pat_state.slots().get(p.ix()).copied().flatten() else { return };
         let slot = match home {
             Home::Slot(s) => Some(s),
             Home::At(v, off) => self.whole_slot((v, off)),
             Home::Indirect(..) => None,
         };
         if let Some(s) = slot
-            && self.scope_slots.scan_for(&(depth, s, None)).is_none()
+            && !self.scope_slots.0.contains(&(depth, s, None))
         {
-            self.scope_slots.push((depth, s, None));
+            with alloc = self.cap_alloc {
+                self.scope_slots.0.push((depth, s, None));
+            }
         }
     }
 
@@ -2788,25 +3246,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// allocating its field-flags word when a dropping part moves out of it (`partial`).
     fn own_kept(&mut self, p: PatId, init: bool) {
         self.track_local_slot(p);
-        let Some(&existing) = self.owned.get(p.ix()) else { return };
-        if !self.partial.get(p.ix()).copied().unwrap_or(false) {
-            self.owned[p.ix()] = LocalOwn::Kept;
+        let Some(&existing) = self.pat_state.owned().get(p.ix()) else { return };
+        if !self.pat_flag(p.ix(), PAT_PARTIAL).unwrap_or(false) {
+            self.pat_state.owned_mut()[p.ix()] = LocalOwn::Kept;
             return;
         }
         let slot = match existing {
             LocalOwn::KeptFlags(slot) => slot,
             LocalOwn::None | LocalOwn::Kept | LocalOwn::Drop(_) => {
                 let slot = self.alloc_mask_slot();
-                self.owned[p.ix()] = LocalOwn::KeptFlags(slot);
+                self.pat_state.owned_mut()[p.ix()] = LocalOwn::KeptFlags(slot);
                 self.record_mask_decl_loop(slot);
                 slot
             }
         };
         self.name_rest(slot, blaze_flow_lower::identity::Identity::Binding(p));
         if self.co.is_some() {
-            let depth = self.scope_marks.len();
-            if depth > 0 && self.scope_slots.scan_for(&(depth, slot, None)).is_none() {
-                self.scope_slots.push((depth, slot, None));
+            let depth = self.scope_marks.0.len();
+            if depth > 0 && !self.scope_slots.0.contains(&(depth, slot, None)) {
+                with alloc = self.cap_alloc {
+                    self.scope_slots.0.push((depth, slot, None));
+                }
             }
         }
         self.store_mask_words(slot, if init { u64::MAX } else { 0 });
@@ -2815,7 +3275,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// The field-flags word of binding `p`, whether its type needs drop (`Owned::rest`) or not
     /// (`LocalOwn::KeptFlags`, e.g. `ManuallyDrop<T>`).
     fn field_mask(&self, p: PatId) -> Option<SlotId> {
-        match self.owned.get(p.ix()).copied() {
+        match self.pat_state.owned().get(p.ix()).copied() {
             Some(LocalOwn::Drop(o)) => o.rest,
             Some(LocalOwn::KeptFlags(slot)) => Some(slot),
             Some(LocalOwn::None | LocalOwn::Kept) | None => None,
@@ -2825,12 +3285,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Whether binding `p` is owned by this body (not a borrowed or non-`FnOnce` capture),
     /// whether its own type needs drop or not (`ManuallyDrop<T>`).
     fn local_is_owned(&self, p: PatId) -> bool {
-        !matches!(self.owned.get(p.ix()).copied(), None | Some(LocalOwn::None))
+        !matches!(self.pat_state.owned().get(p.ix()).copied(), None | Some(LocalOwn::None))
     }
 
     /// Whether binding `p` is owned by this body and its type needs drop.
     fn local_drops(&self, p: PatId) -> bool {
-        self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some()
+        self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop).is_some()
     }
 
     /// Sets every field flag of binding `p`, if it has them: it holds all of its value again
@@ -2846,13 +3306,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// (switched on by discriminant before testing bits, and `hold_all` resets on overwrite);
     /// `None` at or past `REST_BITS`.
     fn field_bit(&self, l: u32, variant: u32, j: u32) -> Result<Option<u32>, BuildError> {
-        let Shape::Enum { first, len, .. } = self.layouts[l as usize].shape else {
+        let Some((first, len)) = self.layouts.0[l as usize].shape.enum_rows() else {
             return Err(malformed("field flags of other than an enum"));
         };
         if variant >= len {
             return Err(malformed("a variant index past its enum's variants"));
         }
-        let fl = self.layout_variants[(first + variant) as usize].1;
+        let fl = self.layout_variants.0[(first + variant) as usize].1;
         if j >= fl {
             return Err(malformed("a field index past its variant's fields"));
         }
@@ -2868,35 +3328,46 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return self.drop_moved(g, at, slot, true);
         }
         let l = self.layout(g).map_err(|_| malformed("a binding with field flags and no layout"))?;
-        let Shape::Enum { id, first, len } = self.layouts[l as usize].shape else {
+        let Some((first, len)) = self.layouts.0[l as usize].shape.enum_rows() else {
             return Err(malformed("field flags on other than an enum"));
         };
         let exit = self.create();
-        let mut cases = Vec::with_capacity_in(len as usize, self.alloc);
-        let mut bodies = Vec::with_capacity_in(len as usize, self.alloc);
+        let mut cases = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(len as usize), self.cap_alloc)
+        };
+        let mut bodies = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(len as usize), self.cap_alloc)
+        };
         for v in 0..len {
-            let (ff, fl) = self.layout_variants[(first + v) as usize];
+            let (ff, fl) = self.layout_variants.0[(first + v) as usize];
             if !self.fields_need_drop(ff, fl) {
                 continue;
             }
             let block = self.create();
-            cases.push((self.discriminant_case(id, v)?, block));
-            bodies.push((block, v, ff, fl));
+            with alloc = self.cap_alloc {
+                cases.0.push((self.variant_case(l, v)?, block));
+            }
+            with alloc = self.cap_alloc {
+                bodies.0.push((block, v, ff, fl));
+            }
         }
-        let d = self.read_discriminant(id, at)?;
-        self.switch(d, exit, &cases);
-        for &(block, v, ff, fl) in bodies.iter() {
+        let d = self.read_variant_discriminant(l, at)?;
+        self.switch(d, exit, &cases.0);
+        for &(block, v, ff, fl) in bodies.0.iter() {
             self.begin(block);
+            let (_, _, tag) = self.variant_rows(l, v)?;
             for j in 0..fl {
-                let (_, off, repr) = self.layout_fields[(ff + j) as usize];
+                let (_, _, repr) = self.layout_fields.0[(ff + j) as usize];
                 let Repr::Agg(fr) = repr else { continue };
-                if !self.layouts[fr as usize].needs_drop {
+                if !self.layouts.0[fr as usize].needs_drop {
                     continue;
                 }
-                let ft = self.layouts[fr as usize].ty;
+                let ft = self.layouts.0[fr as usize].ty;
                 // A field past `REST_BITS` is never moved (`arm` refuses it), so always held.
                 let Some(bit) = self.field_bit(l, v, j)? else {
-                    self.drop_at(ft, (at.0, at.1 + off as i32))?;
+                    let part = self.variant_field_place(l, ff + j, at)?;
+                    let part = self.canonical_variant_field(tag, v, repr, part);
+                    self.drop_at(ft, part)?;
                     continue;
                 };
                 let set = self.test_bit(slot, bit);
@@ -2904,7 +3375,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let next = self.create();
                 self.br(set, (yes, &[]), (next, &[]));
                 self.begin(yes);
-                self.drop_at(ft, (at.0, at.1 + off as i32))?;
+                let part = self.variant_field_place(l, ff + j, at)?;
+                let part = self.canonical_variant_field(tag, v, repr, part);
+                self.drop_at(ft, part)?;
                 self.jump(next, &[]);
                 self.begin(next);
             }
@@ -2918,18 +3391,19 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// so its fields not moved out are dropped with no flag; nothing moved, the whole value.
     fn drop_rest(&mut self, at: (Value, i32), l: u32, variant: Option<u32>, moved: moves::FieldBits) -> Result<(), BuildError> {
         let Some(v) = variant else {
-            let g = self.layouts[l as usize].ty;
+            let g = self.layouts.0[l as usize].ty;
             return self.drop_at(g, at);
         };
-        let (ff, fl, _) = self.variant_rows(l, v)?;
+        let (ff, fl, tag) = self.variant_rows(l, v)?;
         for j in 0..fl {
-            let (_, off, repr) = self.layout_fields[(ff + j) as usize];
+            let (_, off, repr) = self.layout_fields.0[(ff + j) as usize];
             let Repr::Agg(fr) = repr else { continue };
             // A field past `REST_BITS` is never moved (`arm` refuses it).
             let gone = self.field_bit(l, v, j)?.is_some_and(|bit| moved.contains(bit));
-            if self.layouts[fr as usize].needs_drop && !gone {
-                let ft = self.layouts[fr as usize].ty;
-                self.drop_at(ft, (at.0, at.1 + off as i32))?;
+            if self.layouts.0[fr as usize].needs_drop && !gone {
+                let ft = self.layouts.0[fr as usize].ty;
+                let part = self.canonical_variant_field(tag, v, repr, (at.0, at.1 + off as i32));
+                self.drop_at(ft, part)?;
             }
         }
         Ok(())
@@ -2948,29 +3422,39 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Every binding of pattern `p`, just bound, joins the innermost drop scope, in order.
     fn own_pat(&mut self, p: PatId) -> Result<(), BuildError> {
-        let mut todo = Vec::new_in(self.alloc);
-        todo.push(p);
-        while let Some(p) = todo.pop() {
+        let mut todo = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(p);
+        }
+        while let Some(p) = todo.0.pop() {
             let subs = match self.pat(p)? {
                 Pat::Bind { sub, .. } => {
                     self.own(p, true)?;
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                     continue;
                 }
                 Pat::Ref { inner, .. } => {
-                    todo.push(inner);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(inner);
+                    }
                     continue;
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().rev().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().rev().map(|fp| fp.pat));
+                    }
                     continue;
                 }
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => elems,
                 _ => continue,
             };
             let subs = self.body.pat_lists.get(subs.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-            todo.extend(subs.iter().rev().copied());
+            with alloc = self.cap_alloc {
+                todo.0.extend_from_iter(subs.iter().rev().copied());
+            }
         }
         Ok(())
     }
@@ -2979,12 +3463,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// false edge before jumping to the next arm, where `own_pat` never ran and `ScopeEnd`
     /// will not execute).
     fn end_pat_slots(&mut self, p: PatId) -> Result<(), BuildError> {
-        let mut todo = Vec::new_in(self.alloc);
-        todo.push(p);
-        while let Some(p) = todo.pop() {
+        let mut todo = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(p);
+        }
+        while let Some(p) = todo.0.pop() {
             let subs = match self.pat(p)? {
                 Pat::Bind { sub, .. } => {
-                    if let Some((home, _)) = self.slots.get(p.ix()).copied().flatten() {
+                    if let Some((home, _)) = self.pat_state.slots().get(p.ix()).copied().flatten() {
                         let slot = match home {
                             Home::Slot(s) => Some(s),
                             Home::At(val, off) => self.whole_slot((val, off)),
@@ -2994,16 +3480,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             self.b.slot_dead(s);
                         }
                     }
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                     continue;
                 }
                 Pat::Ref { inner, .. } => {
-                    todo.push(inner);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(inner);
+                    }
                     continue;
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().rev().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().rev().map(|fp| fp.pat));
+                    }
                     continue;
                 }
                 Pat::Or { alts } => alts,
@@ -3011,22 +3503,24 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 _ => continue,
             };
             let subs = self.body.pat_lists.get(subs.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-            todo.extend(subs.iter().rev().copied());
+            with alloc = self.cap_alloc {
+                todo.0.extend_from_iter(subs.iter().rev().copied());
+            }
         }
         Ok(())
     }
 
     /// Whether binding `p` is owned by this body, needs drop, and has a runtime drop flag slot.
     fn has_drop_flag(&self, p: PatId) -> bool {
-        matches!(self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop), Some(Owned { flag: Some(_), .. }))
+        matches!(self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop), Some(Owned { flag: Some(_), .. }))
     }
 
     /// Stores `on` into binding `p`'s flag, if it has one.
     fn set_flag(&mut self, p: PatId, on: bool) {
-        if on && let Some(du) = self.definitely_uninit.get_mut(p.ix()) {
-            *du = false;
+        if on {
+            self.set_du(p.ix(), false);
         }
-        if let Some(Owned { flag: Some(slot), .. }) = self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop) {
+        if let Some(Owned { flag: Some(slot), .. }) = self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop) {
             let at = self.b.slot_addr(slot);
             let v = self.b.iconst(Ty::I8, u128::from(on));
             self.b.store(Flags::NONE, v, at, 0, MemAttrs::aligned(0));
@@ -3037,20 +3531,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// so a scope entered again starts clean). `kill`: its scope ends, it is not initialized
     /// after (an early exit leaves the state of the code that follows it as it was).
     fn drop_local(&mut self, p: PatId, kill: bool) -> Result<(), BuildError> {
-        let Some(o) = self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
-        let (home, _) = self.slots[p.ix()].ok_or(malformed("an owned binding without a home"))?;
+        let Some(o) = self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
+        let (home, _) = self.pat_state.slots()[p.ix()].ok_or(malformed("an owned binding without a home"))?;
         match o.flag {
             None => {
-                if self.init[p.ix()] {
+                if self.pat_flag(p.ix(), PAT_INIT).unwrap_or(false) {
                     let at = self.home(home);
                     self.drop_owned(o.ty, at, o.rest)?;
                 }
                 if kill {
-                    self.init[p.ix()] = false;
+                    self.set_pat_flag(p.ix(), PAT_INIT, false);
                 }
             }
             Some(slot) => {
-                if self.definitely_uninit.get(p.ix()).copied().unwrap_or(false) {
+                if self.is_du(p.ix()) {
                     return Ok(());
                 }
                 let fa = self.b.slot_addr(slot);
@@ -3066,8 +3560,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.set_flag(p, false);
                 self.jump(join, &[]);
                 self.begin(join);
-                if kill && let Some(du) = self.definitely_uninit.get_mut(p.ix()) {
-                    *du = true;
+                if kill {
+                    self.set_du(p.ix(), true);
                 }
             }
         }
@@ -3089,19 +3583,19 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// where `depth` and `temp_depth` were open): the end of `scope_pats` when none is open.
     fn scopes_start(&self, depth: usize, temp_depth: usize) -> usize {
         // A mark is a `u32` index of `scope_pats`, a `usize` on every target blaze runs on.
-        let scope = self.scope_marks.get(depth).map_or(self.scope_pats.len(), |&m| m as usize);
-        let temp = self.temp_marks.get(temp_depth).map_or(self.scope_pats.len(), |&m| m as usize);
+        let scope = self.scope_marks.0.get(depth).map_or(self.scope_pats.0.len(), |&m| m as usize);
+        let temp = self.temp_marks.0.get(temp_depth).map_or(self.scope_pats.0.len(), |&m| m as usize);
         scope.min(temp)
     }
 
     /// Whether a binding from `start` of `scope_pats` on may be dropped here.
     fn pending_from(&self, start: usize) -> bool {
-        self.scope_pats[start..].iter().any(|&h| self.held_pending(h))
+        self.scope_pats.0[start..].iter().any(|&h| self.held_pending(h))
     }
 
     /// Whether any `defer` block is registered at or inside drop scope `min_depth`.
     fn has_defers_from(&self, min_depth: usize) -> bool {
-        self.defer_scopes.last().is_some_and(|&(d, _)| d >= min_depth)
+        self.defer_scopes.0.last().is_some_and(|&(d, _)| d >= min_depth)
     }
 
     /// Evaluates one popped `defer` body `body` iteratively on `self.work`, discarding (and
@@ -3111,13 +3605,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if !self.live {
             return Ok(());
         }
-        let work_base = self.work.len();
-        let vals_base = self.vals.len();
+        let work_base = self.work.0.len();
+        let vals_base = self.vals.0.len();
         let saved_task_at = self.task_at;
-        self.work.push(Task::DropValue(body));
-        self.work.push(Task::Eval(body));
-        while self.work.len() > work_base {
-            let Some(task) = self.work.pop() else { break };
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::DropValue(body));
+            self.work.0.push(Task::Eval(body));
+        }
+        while self.work.0.len() > work_base {
+            let Some(task) = self.work.0.pop() else { break };
             self.note_task(&task);
             if let Some(e) = state_names::task_expr(&task) {
                 self.task_at = Some(e);
@@ -3125,7 +3621,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             self.step(task)?;
         }
         self.task_at = saved_task_at;
-        if self.vals.len() != vals_base {
+        if self.vals.0.len() != vals_base {
             return Err(malformed("a `defer` body left values on the stack"));
         }
         Ok(())
@@ -3137,8 +3633,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn run_defers_closing(&mut self, min_depth: usize) -> Result<(), BuildError> {
         const MAX_DEFER_STEPS: usize = 4096;
         let mut steps = 0usize;
-        while self.defer_scopes.last().is_some_and(|&(d, _)| d >= min_depth) {
-            let Some((_, body)) = self.defer_scopes.pop() else { break };
+        while self.defer_scopes.0.last().is_some_and(|&(d, _)| d >= min_depth) {
+            let Some((_, body)) = self.defer_scopes.0.pop() else { break };
             if self.live {
                 steps += 1;
                 if steps > MAX_DEFER_STEPS {
@@ -3158,15 +3654,29 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if !self.live || !self.has_defers_from(min_depth) {
             return Ok(());
         }
-        let keep = self.defer_scopes.partition_point(|&(d, _)| d < min_depth);
-        let mut saved_defers: Vec<(usize, ExprId), A> = Vec::with_capacity_in(self.defer_scopes.len() - keep, self.alloc);
-        saved_defers.extend_from_slice(&self.defer_scopes[keep..]);
-        let mut saved_init: Vec<bool, A> = Vec::with_capacity_in(self.init.len(), self.alloc);
-        saved_init.extend_from_slice(&self.init);
+        let keep = self.defer_scopes.0.partition_point(|&(d, _)| d < min_depth);
+        let mut saved_defers = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(self.defer_scopes.0.len() - keep), self.cap_alloc)
+        };
+        if let Some(tail) = self.defer_scopes.0.get(keep..) {
+            with alloc = self.cap_alloc {
+                saved_defers.0.extend_from_slice(tail);
+            }
+        }
+        let mut saved_init = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(self.pat_state.len()), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            saved_init.0.extend_from_slice(self.pat_state.flags());
+        }
         let result = self.run_defers_closing(min_depth);
-        self.defer_scopes.truncate(keep);
-        self.defer_scopes.extend_from_slice(&saved_defers);
-        self.init.copy_from_slice(&saved_init);
+        self.defer_scopes.0.truncate(keep);
+        with alloc = self.cap_alloc {
+            self.defer_scopes.0.extend_from_slice(&saved_defers.0);
+        }
+        for (dst, &src) in self.pat_state.flags_mut().iter_mut().zip(saved_init.0.iter()) {
+            *dst = (*dst & !PAT_INIT) | (src & PAT_INIT);
+        }
         result
     }
 
@@ -3192,10 +3702,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             && matches!(repr, Repr::Agg(_))
             && match v {
                 V::Place(p, _) => self.value_slot(p).is_some_and(|s| {
-                    self.scope_slots.iter().any(|&(d, x, _)| d >= depth && x == s)
-                        || self.scope_pats.get(mark..).is_some_and(|held| {
+                    self.scope_slots.0.iter().any(|&(d, x, _)| d >= depth && x == s)
+                        || self.scope_pats.0.get(mark..).is_some_and(|held| {
                             held.iter().any(|&h| match h {
-                                Held::Pat(pat) => match self.slots.get(pat.ix()).copied().flatten() {
+                                Held::Pat(pat) => match self.pat_state.slots().get(pat.ix()).copied().flatten() {
                                     Some((Home::Slot(x), _)) => x == s,
                                     Some((Home::At(val, off), _)) => self.whole_slot((val, off)) == Some(s),
                                     Some((Home::Indirect(..), _)) | None => false,
@@ -3252,32 +3762,36 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Pushes a copy of `self.definitely_uninit` onto `self.du_pool` and returns its start index.
     fn du_push(&mut self) -> usize {
-        let start = self.du_pool.len();
-        self.du_pool.extend_from_slice(&self.definitely_uninit);
+        let start = self.du_pool.0.len();
+        with alloc = self.cap_alloc {
+            self.du_pool.0.extend_from_slice(&self.definitely_uninit.0);
+        }
         start
     }
 
-    /// Pushes an all-`true` identity slice (the top of the `&&` meet lattice) onto `self.du_pool`.
+    /// Pushes an all-ones identity slice (the top of the `&` meet lattice) onto `self.du_pool`.
     fn du_push_true(&mut self) -> usize {
-        let start = self.du_pool.len();
-        let n = self.definitely_uninit.len();
-        self.du_pool.resize(start + n, true);
+        let start = self.du_pool.0.len();
+        let n = self.definitely_uninit.0.len();
+        with alloc = self.cap_alloc {
+            self.du_pool.0.resize(start + n, u64::MAX);
+        }
         start
     }
 
     /// Restores `self.definitely_uninit` from the slice at `start` in `self.du_pool`.
     fn du_restore(&mut self, start: usize) {
-        let n = self.definitely_uninit.len();
-        if let Some(src) = self.du_pool.get(start..start + n) {
-            self.definitely_uninit.copy_from_slice(src);
+        let n = self.definitely_uninit.0.len();
+        if let Some(src) = self.du_pool.0.get(start..start + n) {
+            self.definitely_uninit.0.copy_from_slice(src);
         }
     }
 
     /// Intersects `self.definitely_uninit` into the slice at `dst_start` in `self.du_pool`.
     fn du_intersect_into(&mut self, dst_start: usize) {
-        let n = self.definitely_uninit.len();
-        if let Some(dst) = self.du_pool.get_mut(dst_start..dst_start + n) {
-            for (d, &s) in dst.iter_mut().zip(self.definitely_uninit.iter()) {
+        let n = self.definitely_uninit.0.len();
+        if let Some(dst) = self.du_pool.0.get_mut(dst_start..dst_start + n) {
+            for (d, &s) in dst.iter_mut().zip(self.definitely_uninit.0.iter()) {
                 *d &= s;
             }
         }
@@ -3287,14 +3801,18 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn du_if_enter(&mut self) {
         let entry = self.du_push();
         let join = self.du_push_true();
-        self.if_du.push(BranchDu { entry, join, any_live: false });
+        with alloc = self.cap_alloc {
+            self.if_du.0.push(BranchDu { entry, join, any_live: false });
+        }
     }
 
     /// Opens a `BranchDu` frame on `self.match_du` for a `match`.
     pub(super) fn du_match_enter(&mut self) {
         let entry = self.du_push();
         let join = self.du_push_true();
-        self.match_du.push(BranchDu { entry, join, any_live: false });
+        with alloc = self.cap_alloc {
+            self.match_du.0.push(BranchDu { entry, join, any_live: false });
+        }
     }
 
     /// Before a condition link or match guard may branch to `else` / next arm: conservatively
@@ -3302,47 +3820,45 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// snapshot so any local initialized inside the condition/guard is not falsely treated as
     /// uninitialized on the failure branch.
     fn du_intersect_open_entries(&mut self) {
-        if let Some(&top) = self.if_du.last() {
+        if let Some(&top) = self.if_du.0.last() {
             self.du_intersect_into(top.entry);
         }
-        if let Some(&top) = self.match_du.last() {
+        if let Some(&top) = self.match_du.0.last() {
             self.du_intersect_into(top.entry);
         }
     }
 
     /// Folds the current `definitely_uninit` into the `break` join state of `self.targets[ti]`.
     fn du_record_break(&mut self, ti: usize) {
-        let Some(slot) = self.target_du.get_mut(ti) else { return };
+        let Some(slot) = self.target_du.0.get_mut(ti) else { return };
         match slot {
             Some(acc) => {
-                for (a, &cur) in acc.iter_mut().zip(self.definitely_uninit.iter()) {
+                for (a, &cur) in acc.0.iter_mut().zip(self.definitely_uninit.0.iter()) {
                     *a &= cur;
                 }
             }
             None => {
-                let mut copy = blaze_own::Vec::with_capacity_in(self.definitely_uninit.len(), self.alloc);
-                copy.extend_from_slice(&self.definitely_uninit);
-                *slot = Some(copy);
+                *slot = Some(with alloc = self.cap_alloc {
+                    guard(CapVec::from_slice(self.definitely_uninit.0.as_slice()), self.cap_alloc)
+                });
             }
         }
     }
 
     /// Binding `p` is used by value: a move, when its type needs drop.
     fn moved(&mut self, e: ExprId, p: PatId) -> Result<(), BuildError> {
-        let Some(o) = self.owned.get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
+        let Some(o) = self.pat_state.owned().get(p.ix()).copied().and_then(LocalOwn::as_drop) else { return Ok(()) };
         if o.flag.is_some() {
             self.set_flag(p, false);
-            if self.live
-                && let Some(du) = self.definitely_uninit.get_mut(p.ix())
-            {
-                *du = true;
+            if self.live {
+                self.set_du(p.ix(), true);
             }
             return Ok(());
         }
-        if !self.init[p.ix()] && self.live {
+        if !self.pat_flag(p.ix(), PAT_INIT).unwrap_or(false) && self.live {
             return Err(unsupported(e, "a use of a value already moved or never assigned (borrowck's E0382)"));
         }
-        self.init[p.ix()] = false;
+        self.set_pat_flag(p.ix(), PAT_INIT, false);
         Ok(())
     }
 
@@ -3362,7 +3878,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// captures (an environment field with no projection, bound by [`Walk::bind_capture_at`]),
     /// so its home is the capture's, not a slot of this body.
     fn captured_whole(&self, p: PatId) -> bool {
-        self.captured.contains(&p)
+        self.captured.0.contains(&p)
     }
 
     /// Whether `e` is a place expression (a local, a field, an index, a dereference), through
@@ -3386,17 +3902,31 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// index's base, a compound assignment's left side, an autoref'd receiver); a context not
     /// known to be a place's counts, so the scan errs toward a flag, never away from one.
     fn scan_flags(&mut self) -> Result<(), BuildError> {
+        self.scan_flags_in(None)
+    }
+
+    fn scan_flags_in(&mut self, region: Option<(&[u8], Option<(ExprId, usize)>)>) -> Result<(), BuildError> {
+        let in_region = region.map(|(mask, _)| mask);
+        let block_split = region.and_then(|(_, split)| split);
         let body = self.body;
-        let n = body.exprs.len();
-        // Per expression: its parent and whether the edge to it is conditional.
-        let mut parent: Vec<(u32, bool), A> = Vec::with_capacity_in(n, self.alloc);
-        parent.resize(n, (NO_EXPR, false));
-        let mut decl: blaze_own::Vec<u32, A> = blaze_own::Vec::with_capacity_in(body.pats.len(), self.alloc);
-        decl.resize(body.pats.len(), NO_EXPR);
+        // Per expression: reset parent links and conditional-edge flags in `expr_state`.
+        self.expr_state.parents_mut().fill(NO_EXPR);
+        for f in self.expr_state.flags_mut() {
+            *f &= !EXPR_PARENT_COND;
+        }
+        let mut decl = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(body.pats.len()), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            decl.0.resize(body.pats.len(), NO_EXPR);
+        }
         let mut kids: Vec<(ExprId, bool), A> = Vec::new_in(self.alloc);
         let mut pats: Vec<PatId, A> = Vec::new_in(self.alloc);
         let list = |l: List| body.expr_lists.get(l.range()).ok_or(malformed("a list past `expr_lists`"));
         for (i, x) in body.exprs.iter().enumerate() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             kids.clear();
             pats.clear();
             match *x {
@@ -3404,7 +3934,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 Expr::Paren(c) | Expr::Loop { body: c } => kids.push((c, matches!(x, Expr::Loop { .. }))),
                 Expr::Block { stmts, tail, .. } => {
                     let ss = body.stmt_lists.get(stmts.range()).ok_or(malformed("a block's statements past `stmt_lists`"))?;
-                    for &s in ss {
+                    let start = match block_split {
+                        Some((b, s)) if b.ix() == i => s.min(ss.len()),
+                        _ => 0,
+                    };
+                    for &s in &ss[start..] {
                         match body.stmts.get(s.ix()).copied().ok_or(malformed("a statement past `stmts`"))? {
                             Stmt::Let { pat, init, else_, .. } => {
                                 kids.extend(init.map(|c| (c, false)));
@@ -3458,7 +3992,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         if let Some(x) = local {
                             let by_value = |p: PatId| matches!(body.pats.get(p.ix()), Some(Pat::Bind { ann, .. }) if ann.by_ref.is_none());
                             if self.binds_whole_by_value(arm.pat)? {
-                                self.needs_flag[x.ix()] = true;
+                                self.set_pat_flag(x.ix(), PAT_NEEDS_FLAG, true);
                             }
                             let subs: &[PatId] = match body.pats.get(arm.pat.ix()) {
                                 Some(&Pat::TupleStruct { elems, .. }) => {
@@ -3478,7 +4012,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             // A deeper by-value binding moves through a match by tests
                             // (walk/moves.rs), by the same field flags.
                             if fields_by_value || subs.iter().any(|&p| by_value(p)) || self.moves_deep(arm.pat)? {
-                                self.partial[x.ix()] = true;
+                                self.set_pat_flag(x.ix(), PAT_PARTIAL, true);
                             }
                         }
                         // A field of a local (`match self.failed`): field flags when an arm
@@ -3488,7 +4022,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         kids.push((arm.body, true));
                         // An arm's bindings are declared by its body (a use in its guard
                         // crosses the arm's edge and counts as conditional: a flag, safely).
-                        self.mark_decl(arm.pat, arm.body.0, &mut decl)?;
+                        self.mark_decl(arm.pat, arm.body.0, &mut decl.0)?;
                     }
                 }
                 Expr::Break { value, .. } | Expr::Return { value } => kids.extend(value.map(|c| (c, false))),
@@ -3505,6 +4039,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 | Expr::TupleField { base: c, .. }
                 | Expr::Unary { operand: c, .. }
                 | Expr::Ref { operand: c, .. }
+                | Expr::OutRef { operand: c }
                 | Expr::Cast { operand: c, .. }
                 | Expr::Repeat { elem: c, .. } => kids.push((c, false)),
                 Expr::Binary { op, lhs, rhs } => {
@@ -3532,21 +4067,32 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // An inline constant is its own body: its value, not its code, is this one's.
                 Expr::ConstBlock { .. } => {}
             }
-            for &(c, cond) in kids.iter() {
-                *parent.get_mut(c.ix()).ok_or(malformed("an expression past `exprs`"))? = (i as u32, cond);
+            {
+                let (parents, _, flags) = self.expr_state.columns_mut();
+                for &(c, cond) in kids.iter() {
+                    let ix = c.ix();
+                    *parents.get_mut(ix).ok_or(malformed("an expression past `exprs`"))? = i as u32;
+                    if cond {
+                        *flags.get_mut(ix).ok_or(malformed("an expression past `exprs`"))? |= EXPR_PARENT_COND;
+                    }
+                }
             }
             for &p in pats.iter() {
-                self.mark_decl(p, i as u32, &mut decl)?;
+                self.mark_decl(p, i as u32, &mut decl.0)?;
             }
         }
+        self.expr_parent_scanned = true;
         for (i, x) in body.exprs.iter().enumerate() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             let Expr::Local(p) = *x else { continue };
             // Mark any local reachable on the LHS of an assignment so loop headers conservatively
             // clear `definitely_uninit[p]` for bindings a back-edge can re-initialize, while
             // preserving `definitely_uninit[p]` across loops for move-once bindings like `on_ready`.
             if let Ok(mut cur) = u32::try_from(i) {
                 while cur != NO_EXPR {
-                    let Some(&(up, _)) = usize::try_from(cur).ok().and_then(|ix| parent.get(ix)) else {
+                    let Some((up, _)) = usize::try_from(cur).ok().and_then(|ix| self.expr_parent_of(ix)) else {
                         break;
                     };
                     if up == NO_EXPR {
@@ -3557,9 +4103,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     };
                     match *up_expr {
                         Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } if lhs.0 == cur => {
-                            if let Some(a) = self.assigned.get_mut(p.ix()) {
-                                *a = true;
-                            }
+                            self.set_pat_flag(p.ix(), PAT_ASSIGNED, true);
                             break;
                         }
                         Expr::Paren(_) | Expr::Field { .. } | Expr::Tuple { .. } | Expr::Struct { .. } | Expr::Array { .. } => {
@@ -3571,22 +4115,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             // The context: the parent of the outermost parenthesis around the use.
             let mut c = i as u32;
-            while let (up, _) = parent[c as usize]
+            while let Some((up, _)) = self.expr_parent_of(c as usize)
                 && up != NO_EXPR
                 && let Expr::Paren(_) = body.exprs[up as usize]
             {
                 c = up;
             }
-            let up = parent[c as usize].0;
+            let up = self.expr_state.parents()[c as usize];
             if self.use_keeps_state(c, up) {
                 continue;
             }
-            let home = *decl.get(p.ix()).ok_or(malformed("a local past `pats`"))?;
+            let home = *decl.0.get(p.ix()).ok_or(malformed("a local past `pats`"))?;
             let mut c = i as u32;
             while c != home {
-                let (up, cond) = parent[c as usize];
+                let (up, cond) = self.expr_parent_of(c as usize).unwrap_or((NO_EXPR, false));
                 if cond {
-                    self.needs_flag[p.ix()] = true;
+                    self.set_pat_flag(p.ix(), PAT_NEEDS_FLAG, true);
                     break;
                 }
                 if up == NO_EXPR {
@@ -3597,14 +4141,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         // A part moved out by a place expression (a field, a box's contents) gives its local
         // field flags (walk/moves/boxes.rs).
-        self.scan_part_moves(&parent)?;
+        self.scan_part_moves(in_region)?;
         // A binding or part moved out by a closure's / async block's by-value capture gives its
         // local a drop flag (whole binding under a branch/loop) or field flags (partial place)
         // (walk/moves/env_places.rs).
-        self.scan_env_moves(&parent, &decl)?;
+        self.scan_env_moves(&decl.0, in_region)?;
         // A field taken out of a struct update's base likewise (walk/moves/struct_update.rs).
-        self.scan_update_moves()?;
-        self.expr_parent = parent;
+        self.scan_update_moves(in_region)?;
         self.scan_temp_scopes()
     }
 
@@ -3645,28 +4188,38 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Every binding of pattern `p` is declared by expression `by`.
     fn mark_decl(&self, p: PatId, by: u32, decl: &mut [u32]) -> Result<(), BuildError> {
-        let mut todo: blaze_own::Vec<PatId, A> = blaze_own::Vec::new_in(self.alloc);
-        todo.push(p);
-        while let Some(p) = todo.pop() {
+        let mut todo = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(p);
+        }
+        while let Some(p) = todo.0.pop() {
             *decl.get_mut(p.ix()).ok_or(malformed("a pattern past `pats`"))? = by;
             let subs = match self.pat(p)? {
                 Pat::Bind { sub, .. } => {
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                     continue;
                 }
                 Pat::Ref { inner, .. } => {
-                    todo.push(inner);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(inner);
+                    }
                     continue;
                 }
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => elems,
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().map(|f| f.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().map(|f| f.pat));
+                    }
                     continue;
                 }
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => continue,
             };
-            todo.extend_from_slice(self.body.pat_lists.get(subs.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?);
+            with alloc = self.cap_alloc {
+                todo.0.extend_from_slice(self.body.pat_lists.get(subs.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?);
+            }
         }
         Ok(())
     }
@@ -3766,13 +4319,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Whether any of `layout_fields[first..first + len]` needs drop.
     fn fields_need_drop(&self, first: u32, len: u32) -> bool {
-        self.layout_fields[first as usize..(first + len) as usize].iter().any(|&(_, _, repr)| self.repr_needs_drop(repr))
+        self.layout_fields.0[first as usize..(first + len) as usize].iter().any(|&(_, _, repr)| self.repr_needs_drop(repr))
     }
 
     // The function.
 
     fn run(&mut self, sig: &FnSig<'_>, kind: Kind) -> Result<(), BuildError> {
+        self.run_with_witness(sig, kind, &[])
+    }
+
+    fn run_witness_body(
+        &mut self,
+        sig: &FnSig<'_>,
+        bounds: &[crate::vtable::PolyWitnessBound],
+    ) -> Result<(), BuildError> {
+        self.run_with_witness(sig, Kind::Body, bounds)
+    }
+
+    fn run_with_witness(
+        &mut self,
+        sig: &FnSig<'_>,
+        kind: Kind,
+        witness_bounds: &[crate::vtable::PolyWitnessBound],
+    ) -> Result<(), BuildError> {
         let owner = self.body.owner;
+        self.witness_bounds_spec.0.clear();
+        with alloc = self.cap_alloc {
+            self.witness_bounds_spec.0.extend_from_slice(witness_bounds);
+        }
         let c_variadic = kind == Kind::Body && self.adts.c_variadic(owner).is_some();
         // A method's `self` is its first input and its body's first parameter, like any other.
         // A C-variadic fn definition carries one extra body parameter (`mut rest: ...` -> `VaList`).
@@ -3786,28 +4360,50 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         };
         // Drop glue is of the Rust ABI; a body is of its fn's.
         let abi = match kind {
-            Kind::DropGlue => Abi::Rust,
+            Kind::DropGlue | Kind::MonoOutline(_) => Abi::Rust,
             Kind::Body => self.adts.abi(owner).ok_or(BuildError::NoAbi { item: owner })?,
             Kind::Closure(..) => return Err(malformed("a closure's body built as a fn's (closure.rs builds it)")),
         };
-        let mut reprs = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
-        let mut passes = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
-        let mut ptr_facts: blaze_own::Vec<u8, A> = blaze_own::Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(sig.inputs.len()), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(sig.inputs.len()), self.cap_alloc)
+        };
+        let mut ptr_facts = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(sig.inputs.len()), self.cap_alloc)
+        };
         // "rust-call": the last parameter, a tuple, arrives as its fields (lib.rs `Abi`).
         let mut spread = Vec::new_in(self.alloc);
         for (i, &t) in sig.inputs.iter().enumerate() {
             let g = self.ground_in(sig.types, t).map_err(sig_err)?;
             let repr = self.repr(g).map_err(sig_err)?;
-            reprs.push(repr);
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+            }
             if abi == Abi::RustCall && i + 1 == sig.inputs.len() && kind == Kind::Body {
                 spread = self.rust_call_fields(repr)?;
                 for &(_, frepr) in spread.iter() {
-                    passes.push(self.rust_pass(frepr)?);
-                    ptr_facts.push(0);
+                    with alloc = self.cap_alloc {
+                        with alloc = self.cap_alloc {
+                            passes.0.push(self.rust_pass(frepr)?);
+                        }
+                        ptr_facts.0.push(0);
+                    }
                 }
             } else {
-                passes.push(self.pass(g, repr, abi, Some(owner))?);
-                ptr_facts.push(ptr_facts_for_rust_ty(self.ground.view(), g));
+                let pass = self.pass(g, repr, abi, Some(owner))?;
+                // Witness-erased `&T` may point to concrete types containing `UnsafeCell`
+                // (interior mutability), so never assert `READONLY`/`NOALIAS` on witness-body params.
+                let pf = if witness_bounds.is_empty() {
+                    ptr_facts_for_rust_ty(self.ground.view(), g)
+                } else {
+                    0
+                };
+                with alloc = self.cap_alloc {
+                    passes.0.push(pass);
+                    ptr_facts.0.push(pf);
+                }
             }
         }
         // An `async fn` returns its coroutine, whatever its signature writes (coroutine.rs).
@@ -3821,35 +4417,69 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // (walk/track_caller.rs); no parameter of the body binds it.
         let tracked = kind == Kind::Body && self.own_tracked()?;
         if tracked {
-            passes.push(track_caller::PASS);
-            ptr_facts.push(0);
+            with alloc = self.cap_alloc {
+                with alloc = self.cap_alloc {
+                    passes.0.push(track_caller::PASS);
+                }
+                ptr_facts.0.push(0);
+            }
         }
-        let (params, rets) = self.sig_of_with_ptr_facts(&passes, &ptr_facts, self.ret_pass);
+        // Hidden trailing `*const PolyWitness` pointers (Phase 2 witness-table generics).
+        for _ in witness_bounds {
+            let pass = self.rust_pass(Repr::Ptr)?;
+            with alloc = self.cap_alloc {
+                passes.0.push(pass);
+                ptr_facts.0.push(0);
+            }
+        }
+        crate::abi::check_c_hfa_args(&passes.0).map_err(|why| BuildError::CAbi { item: Some(owner), why })?;
+        let (params, rets) = self.sig_of_with_ptr_facts(&passes.0, &ptr_facts.0, self.ret_pass);
         let variadic = if c_variadic { Variadic::Yes } else { Variadic::No };
-        let own = self.b.sig(Conv::C, variadic, &params, &rets);
+        let own = self.b.sig(Conv::C, variadic, &params.0, &rets.0);
         self.b.set_signature(own);
         self.mark_nounwind(owner, abi, kind == Kind::Body)?;
         self.is_naked = kind == Kind::Body
             && (self.adts.fn_attrs(owner).0 & blaze_lir::func::FnAttrs::NAKED) != 0;
         let entry = self.create();
-        self.reached[entry.index()] = true;
+        self.reached.0[entry.index()] = true;
         self.begin(entry);
-        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            values.push(self.b.param(p.ty));
+        let mut values = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(params.0.len()), self.cap_alloc)
+        };
+        for p in params.0.iter() {
+            with alloc = self.cap_alloc {
+                values.0.push(self.b.param(p.ty));
+            }
+        }
+        if !witness_bounds.is_empty() {
+            let start = values
+                .0
+                .len()
+                .checked_sub(witness_bounds.len())
+                .ok_or(malformed("a witness body missing its hidden witness parameters"))?;
+            self.witness_params.0.clear();
+            with alloc = self.cap_alloc {
+                for (&bound, &val) in witness_bounds.iter().zip(values.0[start..].iter()) {
+                    self.witness_params.0.push((bound, val));
+                }
+            }
         }
         if tracked {
-            let loc = *values.last().ok_or(malformed("a `#[track_caller]` fn without its location parameter"))?;
-            self.track = track_caller::Track::Passed(loc);
+            let loc_idx = values
+                .0
+                .len()
+                .checked_sub(1 + witness_bounds.len())
+                .ok_or(malformed("a `#[track_caller]` fn without its location parameter"))?;
+            self.track = track_caller::Track::Passed(values.0[loc_idx]);
         }
-        let mut next = values.iter().copied();
+        let mut next = values.0.iter().copied();
         if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
             self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
         }
         if kind == Kind::DropGlue {
             // Reconstitute the wide pointer exactly as for an ordinary parameter.
             let g = *self.args.first().ok_or(malformed("`drop_in_place` without its type argument"))?;
-            if let (&[repr @ Repr::Agg(_)], &[pass], Repr::None) = (reprs.as_slice(), passes.as_slice(), self.ret) {
+            if let (&[repr @ Repr::Agg(_)], &[pass], Repr::None) = (reprs.0.as_slice(), passes.0.as_slice(), self.ret) {
                 let value = self.take_passed(repr, pass, &mut next)?;
                 let at = self.place(value, repr)?;
                 let q = self.address(at);
@@ -3876,7 +4506,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 return Ok(());
             }
-            let (&[Repr::Ptr], Repr::None, &[p]) = (reprs.as_slice(), self.ret, values.as_slice()) else {
+            let (&[Repr::Ptr], Repr::None, &[p]) = (reprs.0.as_slice(), self.ret, values.0.as_slice()) else {
                 return Err(malformed("a `drop_glue` parameter that is neither a thin pointer, a slice, `str` nor `dyn`"));
             };
             self.glue(p)?;
@@ -3889,13 +4519,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // The parameters' drop scope, the outermost. A `#[unsafe(naked)]` function cannot bind
         // parameters into stack slots (`naked_asm!` only takes `sym`/`const` operands and emits
         // the entire machine-code body with no prologue or stack frame).
-        self.scope_marks.push(0);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
         if self.is_naked {
             return self.walk_root();
         }
-        for (i, &repr) in reprs.iter().enumerate() {
+        for (i, &repr) in reprs.0.iter().enumerate() {
             let p = self.body.params[i];
-            if abi == Abi::RustCall && i + 1 == reprs.len() {
+            if abi == Abi::RustCall && i + 1 == reprs.0.len() {
                 // The tuple is put back together in a slot of its own from its fields: each
                 // field's register is stored, an aggregate field copied from the caller's copy.
                 let v = if spread.is_empty() {
@@ -3903,7 +4535,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 } else {
                     let at = self.temp(repr);
                     for (j, &(off, frepr)) in spread.iter().enumerate() {
-                        let fv = self.take_passed(frepr, passes[i + j], &mut next)?;
+                        let fv = self.take_passed(frepr, passes.0[i + j], &mut next)?;
                         self.store(fv, frepr, (at.0, at.1 + off as i32))?;
                     }
                     V::Place(at.0, at.1)
@@ -3923,13 +4555,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             // The caller's copy (or the one a C parameter's registers are written to) is the
             // callee's to keep: a binding lives in it.
-            let &pass = passes.get(i).ok_or(malformed("parameter pass missing"))?;
+            let &pass = passes.0.get(i).ok_or(malformed("parameter pass missing"))?;
             let passed = self.take_passed(repr, pass, &mut next)?;
-            if pass == Pass::Ref
+            if matches!(pass, Pass::Ref | Pass::Memory { .. })
                 && let V::Place(at, 0) = passed
+                && !self.dynamic_repr(repr)
             {
                 let (size, align) = self.size_align(repr);
-                self.ref_params.push((at, size, align));
+                with alloc = self.cap_alloc {
+                    self.ref_params.0.push((at, size, align));
+                }
             }
             match passed {
                 V::Place(at, off) if matches!(self.pat(p)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none()) => {
@@ -3952,22 +4587,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             let repr = self.repr(g).map_err(sig_err)?;
             let va_id = self.ls_of(g).map_err(sig_err)?;
             let l = *self.ls.get(va_id);
-            if l.size != 8 || l.scalar.map(|s| s.prim) != Some(crate::layout::Prim::Ptr) {
+            let Some(va_kind) = intrinsics::va_list_kind(l) else {
                 return Err(BuildError::UnsupportedSig {
-                    what: "a C-variadic definition on a target whose `VaList` is not a single pointer (Linux AAPCS64 register save area)",
+                    what: "a C-variadic definition whose `VaList` layout is neither a single pointer nor an AAPCS64 register save area",
                 });
-            }
-            let va_sig = self.b.sig(Conv::C, Variadic::No, &[], &[blaze_lir::builder::Param::of(Ty::PTR)]);
-            let va_intr = self.b.intrinsic("blaze.va_start", va_sig);
-            let va_ptr = self.b.target_intrinsic(va_intr, &[]);
-            let v = match repr {
-                Repr::Ptr => V::Scalar(va_ptr),
-                Repr::Agg(_) => {
+            };
+            let v = match va_kind {
+                intrinsics::VaListKind::Ptr => {
+                    let va_sig = self.b.sig(Conv::C, Variadic::No, &[], &[blaze_lir::builder::Param::of(Ty::PTR)]);
+                    let va_intr = self.b.intrinsic("blaze.va_start", va_sig);
+                    let va_ptr = self.b.target_intrinsic(va_intr, &[]);
+                    match repr {
+                        Repr::Ptr => V::Scalar(va_ptr),
+                        Repr::Agg(_) => {
+                            let at = self.temp(repr);
+                            self.b.store(Flags::NONE, va_ptr, at.0, at.1, MemAttrs::aligned(3));
+                            V::Place(at.0, at.1)
+                        }
+                        _ => return Err(malformed("a pointer-sized `VaList` with a non-pointer representation")),
+                    }
+                }
+                intrinsics::VaListKind::Aapcs64 => {
                     let at = self.temp(repr);
-                    self.b.store(Flags::NONE, va_ptr, at.0, at.1, MemAttrs::aligned(3));
+                    let dst = self.address(at);
+                    let va_sig = self.b.sig(Conv::C, Variadic::No, &[blaze_lir::builder::Param::of(Ty::PTR)], &[]);
+                    let va_intr = self.b.intrinsic("blaze.va_start_aapcs64", va_sig);
+                    let _ = self.b.target_intrinsic(va_intr, &[dst]);
                     V::Place(at.0, at.1)
                 }
-                _ => return Err(malformed("a pointer-sized `VaList` with a non-pointer representation")),
             };
             match v {
                 V::Place(at, off) if matches!(self.pat(p)?, Pat::Bind { sub: None, .. }) => {
@@ -3977,14 +4624,283 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 v => self.bind_param(p, v, g)?,
             }
         }
+        // Plan general monomorphic region outlining once for generic Rust-ABI functions
+        // (Phase 1A): zero hardcoded trait names; preserves exact drop order & unwind cleanup.
+        if kind == Kind::Body
+            && witness_bounds.is_empty()
+            && !self.args.is_empty()
+            && abi == Abi::Rust
+            && !tracked
+            && !self.is_naked
+            && !c_variadic
+            && self.body.coroutine.is_none()
+            && self.body.super_lets.is_empty()
+        {
+            let opts = blaze_body::OutlineOpts::for_generic(self.args.len() as u32);
+            let plan = mono_outline::plan_mono_outlines(self.body, self.checked, sig, &opts, self.alloc);
+            if !plan.regions.is_empty() {
+                self.mono_plan = Some(plan);
+            }
+        }
         self.walk_root()
+    }
+
+    /// Builds standalone monomorphic helper `region_index` of `self.body` with zero generic
+    /// arguments (`self.args` is empty): binds only the concrete live-in parameters in order,
+    /// walks the outlined region (`BlockSuffix` or `ColdExpr`), and returns its concrete result.
+    fn run_mono_outline(&mut self, sig: &FnSig<'_>, region_index: u32) -> Result<(), BuildError> {
+        let generics = sig
+            .parent_count
+            .checked_add(sig.own_count)
+            .ok_or(malformed("a generic count past u32"))?;
+        let opts = blaze_body::OutlineOpts::for_generic(generics);
+        let plan = mono_outline::plan_mono_outlines(self.body, self.checked, sig, &opts, self.alloc);
+        let region_kind = plan
+            .regions
+            .get(region_index as usize)
+            .ok_or(malformed("a monomorphic outlined region index past the plan"))?
+            .kind;
+        let region_mask = mono_outline::region_expr_mask(self.body, region_kind, self.alloc);
+        let block_split = match region_kind {
+            mono_outline::MonoRegionKind::BlockSuffix { block, split_stmt } => Some((block, split_stmt)),
+            mono_outline::MonoRegionKind::ColdExpr { .. } => None,
+        };
+        self.scan_flags_in(Some((region_mask.as_slice(), block_split)))?;
+        let Some(region) = plan.regions.get(region_index as usize) else {
+            return Err(malformed("a monomorphic outlined region index past the plan"));
+        };
+        let sig_err = |error: TyErr| match error {
+            TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
+            TyErr::Malformed(what) => malformed(what),
+            TyErr::Other(error) => error,
+        };
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(region.live_ins.len()), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(region.live_ins.len()), self.cap_alloc)
+        };
+        let mut ptr_facts = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(region.live_ins.len()), self.cap_alloc)
+        };
+        let mut param_ground = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(region.live_ins.len()), self.cap_alloc)
+        };
+        for li in region.live_ins.iter() {
+            let g = self.ground_ty(li.ty).map_err(sig_err)?;
+            let repr = self.repr(g).map_err(sig_err)?;
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+                with alloc = self.cap_alloc {
+                    passes.0.push(self.rust_pass(repr)?);
+                }
+                ptr_facts.0.push(ptr_facts_for_rust_ty(self.ground.view(), g));
+            }
+            with alloc = self.cap_alloc {
+                param_ground.0.push(g);
+            }
+        }
+        let ret_g = if region.ret_from_sig {
+            self.ground_in(sig.types, region.ret_ty).map_err(sig_err)?
+        } else {
+            self.ground_ty(region.ret_ty).map_err(sig_err)?
+        };
+        self.ret = self.repr(ret_g).map_err(sig_err)?;
+        self.ret_pass = self.rust_pass(self.ret)?;
+
+        let (params, rets) = self.sig_of_with_ptr_facts(&passes.0, &ptr_facts.0, self.ret_pass);
+        let own = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
+        self.b.set_signature(own);
+        let entry = self.create();
+        self.reached.0[entry.index()] = true;
+        self.begin(entry);
+
+        let mut values = Vec::with_capacity_in(params.0.len(), self.alloc);
+        for p in params.0.iter() {
+            values.push(self.b.param(p.ty));
+        }
+        let mut next = values.iter().copied();
+        if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
+            self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
+        }
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
+        for (i, li) in region.live_ins.iter().enumerate() {
+            let repr = reprs.0[i];
+            let pass = passes.0[i];
+            let passed = self.take_passed(repr, pass, &mut next)?;
+            if matches!(pass, Pass::Ref | Pass::Memory { .. })
+                && let V::Place(at, 0) = passed
+                && !self.dynamic_repr(repr)
+            {
+                let (size, align) = self.size_align(repr);
+                with alloc = self.cap_alloc {
+                    self.ref_params.0.push((at, size, align));
+                }
+            }
+            match passed {
+                V::Place(at, off) if matches!(self.pat(li.pat)?, Pat::Bind { sub: None, .. }) => {
+                    self.bind_at(li.pat, (at, off))?;
+                    self.own_pat(li.pat)?;
+                }
+                v => self.bind_param(li.pat, v, param_ground.0[i])?,
+            }
+        }
+
+        match region.kind {
+            mono_outline::MonoRegionKind::BlockSuffix { block, split_stmt } => {
+                let Expr::Block { stmts, tail, .. } = self.expr(block)? else {
+                    return Err(malformed("a BlockSuffix region on a non-Block expression"));
+                };
+                let list = self
+                    .body
+                    .stmt_lists
+                    .get(stmts.range())
+                    .ok_or(malformed("a block's statements past `stmt_lists`"))?;
+                let tail_slice = list
+                    .get(split_stmt..)
+                    .ok_or(malformed("a BlockSuffix split index past block statements"))?;
+                with alloc = self.cap_alloc {
+                    self.scope_marks.0.push(self.scope_pats.0.len() as u32);
+                    self.work.0.push(Task::ScopeEnd { expr: block, adjusted: false });
+                }
+                match tail {
+                    Some(t) => with alloc = self.cap_alloc { self.work.0.push(Task::Eval(t)) },
+                    None => with alloc = self.cap_alloc { self.work.0.push(Task::PushNone) },
+                }
+                for &s in tail_slice.iter().rev() {
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Stmt(s));
+                    }
+                }
+            }
+            mono_outline::MonoRegionKind::ColdExpr { expr } => {
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Eval(expr));
+                }
+            }
+        }
+
+        while let Some(task) = self.work.0.pop() {
+            self.note_task(&task);
+            if let Some(e) = state_names::task_expr(&task) {
+                self.task_at = Some(e);
+            }
+            self.step(task)?;
+        }
+        self.task_at = Some(self.body.root);
+        let v = self.pop()?;
+        if !self.vals.0.is_empty() {
+            return Err(malformed("values left on the stack at the end of a mono outline helper"));
+        }
+        if self.live {
+            self.ret_value(v)?;
+        } else {
+            self.unreachable_of(TrapKind::BodyEnd, Some(self.body.root));
+        }
+        if let Some(error) = self.b.error() {
+            return Err(BuildError::Lir(error.clone()));
+        }
+        Ok(())
+    }
+
+    /// Emits the call from the generic entry thunk to outlined monomorphic region `region_index`.
+    fn call_mono_outline(&mut self, region_index: u32) -> Result<(), BuildError> {
+        let Some(plan) = self.mono_plan.as_ref() else {
+            return Err(malformed("Task::CallMonoOutline without a mono_plan"));
+        };
+        let Some(reg) = plan.regions.get(region_index as usize) else {
+            return Err(malformed("Task::CallMonoOutline index past mono_plan"));
+        };
+        let region_key = reg.key;
+        let ret_ty = reg.ret_ty;
+        let ret_from_sig = reg.ret_from_sig;
+        let is_cold = reg.is_cold_suffix;
+        let anchor = match reg.kind {
+            mono_outline::MonoRegionKind::BlockSuffix { block, .. } => block,
+            mono_outline::MonoRegionKind::ColdExpr { expr } => expr,
+        };
+        let mut live_ins = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(reg.live_ins.len()), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            live_ins.0.extend_from_slice(&reg.live_ins);
+        }
+
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(live_ins.0.len()), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(live_ins.0.len()), self.cap_alloc)
+        };
+        for li in live_ins.0.iter() {
+            let g = self.ground_ty(li.ty).map_err(|error| Self::ty_err(anchor, error))?;
+            let repr = self.repr(g).map_err(|error| Self::ty_err(anchor, error))?;
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+                with alloc = self.cap_alloc {
+                    passes.0.push(self.rust_pass(repr)?);
+                }
+            }
+
+            if let Some(v) = self.pat_state.ssa_locals().get(li.pat.ix()).copied().flatten() {
+                self.push_val(v, None);
+            } else if let Some((home, slot_repr)) = self.pat_state.slots().get(li.pat.ix()).copied().flatten() {
+                if !li.is_copy {
+                    self.moved(anchor, li.pat)?;
+                }
+                let at = self.home(home);
+                let v = self.load(slot_repr, at);
+                self.push_val(v, None);
+            } else if repr == Repr::None {
+                self.push_val(V::None, None);
+            } else {
+                return Err(malformed("a monomorphic outline live-in used before its binding"));
+            }
+        }
+
+        let target = crate::MonoOutlineTarget { owner: self.body.owner, region_index, region_key };
+        let instance = crate::mono_outline_instance(target, self.ground)?;
+        let ret_g = if ret_from_sig {
+            // `BlockSuffix` on `body.root`: use the function's own grounded return repr/pass.
+            let _ = ret_ty;
+            let place = self.ref_place(instance);
+            let reference = self.b.reference(RefKind::Func, place);
+            let rrepr = self.ret;
+            let rpass = self.rust_pass(rrepr)?;
+            self.emit_call_from(Callee::Direct(reference), &reprs.0, &passes.0, None, false, rrepr, rpass)?;
+            if is_cold {
+                self.pop_val();
+                self.unreachable_of(TrapKind::AfterDivergingCall, Some(anchor));
+                self.dead_block();
+                self.push_val(V::None, None);
+            }
+            return Ok(());
+        } else {
+            self.ground_ty(ret_ty).map_err(|error| Self::ty_err(anchor, error))?
+        };
+        let rrepr = self.repr(ret_g).map_err(|error| Self::ty_err(anchor, error))?;
+        let rpass = self.rust_pass(rrepr)?;
+        let place = self.ref_place(instance);
+        let reference = self.b.reference(RefKind::Func, place);
+        self.emit_call_from(Callee::Direct(reference), &reprs.0, &passes.0, None, false, rrepr, rpass)?;
+        if is_cold || matches!(self.ground_node(ret_g), Ok(PNode::Never)) {
+            self.pop_val();
+            self.unreachable_of(TrapKind::AfterDivergingCall, Some(anchor));
+            self.dead_block();
+            self.push_val(V::None, None);
+        }
+        Ok(())
     }
 
     /// Walks the body's root to its value and returns it: the rest of a fn after its parameters
     /// are bound (`run`, closure.rs `run_closure`).
     fn walk_root(&mut self) -> Result<(), BuildError> {
-        self.work.push(Task::Eval(self.body.root));
-        while let Some(task) = self.work.pop() {
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Eval(self.body.root));
+        }
+        while let Some(task) = self.work.0.pop() {
             self.note_task(&task);
             if let Some(e) = state_names::task_expr(&task) {
                 self.task_at = Some(e);
@@ -3994,7 +4910,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // The result's copy out is the root's.
         self.task_at = Some(self.body.root);
         let v = self.pop()?;
-        if !self.vals.is_empty() {
+        if !self.vals.0.is_empty() {
             return Err(malformed("values left on the stack at the end (a build bug)"));
         }
         if self.live {
@@ -4015,7 +4931,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         Ok(match repr {
             Repr::None => Pass::Ignore,
             Repr::Agg(row) => {
-                let row = &self.layouts[row as usize];
+                let row = &self.layouts.0[row as usize];
+                if row.shape.dynamic() {
+                    return Ok(Pass::Ref);
+                }
                 self.ls.get(row.id).rust_pass(self.ground.view())
                     .map_err(|why| signature_error(layout_err(LayoutError { ty: row.ty, why })))?
             }
@@ -4036,12 +4955,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Repr::Agg(l) => l,
             _ => return Err(malformed("a \"rust-call\" fn's last parameter is not a tuple")),
         };
-        let Shape::Fields { first, len } = self.layouts[l as usize].shape else {
+        let Shape::Fields { first, len } = self.layouts.0[l as usize].shape else {
             return Err(malformed("a \"rust-call\" fn's last parameter is not a tuple"));
         };
         out.reserve(len as usize);
         for j in first..first + len {
-            let (_, off, repr) = *self.layout_fields.get(j as usize).ok_or(malformed("a tuple's field past its layout"))?;
+            let (_, off, repr) = *self.layout_fields.0.get(j as usize).ok_or(malformed("a tuple's field past its layout"))?;
             out.push((off, repr));
         }
         Ok(out)
@@ -4051,11 +4970,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// `(**self).call(args)`): that value, on top of the stack, is replaced by its fields, and
     /// its repr and pass in `reprs` and `passes` by theirs. A field of an aggregate is passed by
     /// its address inside the tuple: the tuple is the caller's copy already.
-    fn spread_tuple(&mut self, reprs: &mut blaze_own::Vec<Repr, A>, passes: &mut blaze_own::Vec<Pass, A>) -> Result<(), BuildError> {
+    fn spread_tuple(&mut self, reprs: &mut CapVec<Repr>, passes: &mut CapVec<Pass>) -> Result<(), BuildError> {
         let lost = || malformed("a \"rust-call\" call without its tuple of arguments");
         let repr = reprs.pop().ok_or_else(lost)?;
         passes.pop().ok_or_else(lost)?;
-        if self.vals.is_empty() {
+        if self.vals.0.is_empty() {
             return Err(lost());
         }
         let v = self.pop_val();
@@ -4072,38 +4991,44 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 _ => self.load(frepr, to),
             };
             self.push_val(fv, None);
-            reprs.push(frepr);
-            passes.push(self.rust_pass(frepr)?);
+            with alloc = self.cap_alloc {
+                reprs.push(frepr);
+                passes.push(self.rust_pass(frepr)?);
+            }
         }
         Ok(())
     }
 
-    /// How a value of ground type `g`, held as `repr`, crosses a call of `abi` (lib.rs, "Rust
-    /// ABI" and "The C ABI"); `item` is the fn a C refusal names (`None` through a pointer).
-    fn pass(&mut self, g: PTy, repr: Repr, abi: Abi, item: Option<ItemKey>) -> Result<Pass, BuildError> {
+    /// How a value of ground type `g`, held as `repr`, crosses a call of `abi`, extending [`Pass`]
+    /// with AAPCS64 homogeneous float aggregates (`1..=4` contiguous `f32`/`f64` lanes).
+    fn pass_with_hfa(&mut self, g: PTy, repr: Repr, abi: Abi, item: Option<ItemKey>) -> Result<WalkPass, BuildError> {
         // "rust-call" passes each parameter (its tuple's fields too) as the Rust ABI does.
         if let Abi::Rust | Abi::RustCall = abi {
-            return self.rust_pass(repr);
+            return self.rust_pass(repr).map(WalkPass::Plain);
         }
         let refuse = |why| BuildError::CAbi { item, why };
         let adts = self.adts;
-        let class = {
+        let (layout_size, layout_align, class) = {
             let mut cx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
-            self.ls.of(g, &mut cx).map_err(CAbiError::Layout).and_then(|id| {
-                let base = self.ls.get(id).call_ty;
-                cabi::class_of(&mut self.ls, base, &mut cx, self.alloc)
-            })
+            self.ls
+                .of(g, &mut cx)
+                .map_err(CAbiError::Layout)
+                .and_then(|id| {
+                    let l = *self.ls.get(id);
+                    let base = l.call_ty;
+                    cabi::class_of(&mut self.ls, base, &mut cx, self.alloc).map(|c| (l.size, l.align, c))
+                })
+                .map_err(|error| match error {
+                    CAbiError::Layout(error) => match layout_err(error) {
+                        TyErr::Unsupported(why) | TyErr::Malformed(why) => refuse(why),
+                        TyErr::Other(error) => error,
+                    },
+                    CAbiError::Refused { why, .. } => refuse(why),
+                    CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
+                })?
         };
-        let class = class.map_err(|error| match error {
-            CAbiError::Layout(error) => match layout_err(error) {
-                TyErr::Unsupported(why) | TyErr::Malformed(why) => refuse(why),
-                TyErr::Other(error) => error,
-            },
-            CAbiError::Refused { why, .. } => refuse(why),
-            CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
-        })?;
         Ok(match class {
-            Class::Ignore => Pass::Ignore,
+            Class::Ignore => WalkPass::Plain(Pass::Ignore),
             // A scalar, or a one-scalar aggregate (a newtype) read and written at offset 0;
             // Apple widens an integer under 32 bits (`cabi::Ext`). Keep an i128 as ONE LIR
             // scalar: the emitter assigns its pair together (even on AAPCS64, contiguous on
@@ -4121,11 +5046,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             TyErr::Other(error) => error,
                         })?;
                         let s = self.ls.get(id).scalar.ok_or(malformed("a C integer class of a type with no scalar"))?;
-                        Pass::Scalar { ty: prim_ty(s.prim), ext, agg: true }
+                        WalkPass::Plain(Pass::Scalar { ty: prim_ty(s.prim), ext, agg: true })
                     }
                     _ => {
                         let ty = repr.scalar().ok_or(malformed("a scalar of no type"))?;
-                        Pass::Scalar { ty, ext, agg: false }
+                        WalkPass::Plain(Pass::Scalar { ty, ext, agg: false })
                     }
                 }
             }
@@ -4139,31 +5064,53 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         TyErr::Other(error) => error,
                     })?;
                     let s = self.ls.get(id).scalar.ok_or(malformed("a C float class of a type with no scalar"))?;
-                    Pass::Scalar { ty: prim_ty(s.prim), ext: Ext::None, agg: true }
+                    WalkPass::Plain(Pass::Scalar { ty: prim_ty(s.prim), ext: Ext::None, agg: true })
                 }
                 _ => {
                     let ty = repr.scalar().ok_or(malformed("a scalar of no type"))?;
-                    Pass::Scalar { ty, ext: Ext::None, agg: false }
+                    WalkPass::Plain(Pass::Scalar { ty, ext: Ext::None, agg: false })
                 }
             },
-            Class::Hfa { .. } => return Err(refuse("a homogeneous float aggregate (the SIMD registers are not built)")),
+            Class::Hfa { count, size } => {
+                let (ty, elem_align) = match size {
+                    4 => (Ty::F32, 2u8),
+                    8 => (Ty::F64, 3u8),
+                    _ => return Err(refuse("a non-f32/f64 homogeneous float aggregate")),
+                };
+                if !(1..=4).contains(&count) {
+                    return Err(refuse("a homogeneous float aggregate outside 1..=4 lanes"));
+                }
+                if layout_size != u64::from(count) * u64::from(size) || layout_align < elem_align {
+                    return Err(refuse("a padded or over-aligned homogeneous float aggregate"));
+                }
+                WalkPass::Hfa { ty, count }
+            }
             Class::Composite { size, align } if size > 16 => {
                 let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                Pass::Memory { size, align }
+                WalkPass::Plain(Pass::Memory { size, align })
             }
             // AAPCS64 C.8 starts it at an even register, which a run of `i64`s cannot say.
             Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
             Class::Composite { size, .. } => match self.rust_pass(repr)? {
-                wide @ Pass::Wide { .. } => wide,
-                _ => Pass::Words { size: size as u32 },
+                wide @ Pass::Wide { .. } => WalkPass::Plain(wide),
+                _ => WalkPass::Plain(Pass::Words { size: size as u32 }),
             },
         })
     }
 
+    /// How a value of ground type `g`, held as `repr`, crosses a call of `abi` (lib.rs, "Rust
+    /// ABI" and "The C ABI"); `item` is the fn a C refusal names (`None` through a pointer).
+    fn pass(&mut self, g: PTy, repr: Repr, abi: Abi, item: Option<ItemKey>) -> Result<Pass, BuildError> {
+        match self.pass_with_hfa(g, repr, abi, item)? {
+            WalkPass::Plain(p) => Ok(p),
+            WalkPass::Hfa { ty, count } => Ok(Pass::Hfa { ty, count }),
+        }
+    }
+
     /// The lowered signature of passes `inputs` and `ret`: a result pointer first (Rust's plain
     /// pointer, C's `sret`), then each input's registers.
-    fn sig_of(&self, inputs: &[Pass], ret: Pass) -> (Vec<Param, A>, Vec<Param, A>) {
-        crate::abi::sig_of_in(inputs, ret, self.alloc)
+    fn sig_of(&self, inputs: &[Pass], ret: Pass) -> (Guarded<'x, CapVec<Param>>, Guarded<'x, CapVec<Param>>) {
+        crate::abi::sig_scratch(inputs, &[], ret, self.cap_alloc)
     }
 
     /// The lowered signature of passes `inputs` and `ret` with per-input pointer facts
@@ -4174,8 +5121,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         inputs: &[Pass],
         ptr_facts: &[u8],
         ret: Pass,
-    ) -> (blaze_own::Vec<Param, A>, blaze_own::Vec<Param, A>) {
-        crate::abi::sig_of_with_ptr_facts_in(inputs, ptr_facts, ret, self.alloc)
+    ) -> (Guarded<'x, CapVec<Param>>, Guarded<'x, CapVec<Param>>) {
+        crate::abi::sig_scratch(inputs, ptr_facts, ret, self.cap_alloc)
     }
 
     /// The `size` (1 to 8) bytes at `at`, `start` bytes into a value aligned to `align`, as a
@@ -4271,6 +5218,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     push(self.read_word(at, k * 8, (size - k * 8).min(8), align)?);
                 }
             }
+            Pass::Hfa { ty, count } => {
+                let at = self.place(v, repr)?;
+                if fresh(v) {
+                    made = self.whole_slot(at);
+                }
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    push(self.b.load(ty, Flags::NONE, at.0, at.1 + k * elem_bytes, MemAttrs::aligned(elem_align)));
+                }
+            }
         }
         Ok(made)
     }
@@ -4311,6 +5269,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 V::Place(at.0, at.1)
             }
+            Pass::Hfa { ty, count } => {
+                let at = self.temp(repr);
+                let elem_bytes = i32::try_from(Pass::hfa_elem_bytes(ty)).unwrap_or(8);
+                let elem_align = Pass::hfa_elem_align(ty);
+                for k in 0..i32::from(count) {
+                    let lane = one()?;
+                    self.b.store(Flags::NONE, lane, at.0, at.1 + k * elem_bytes, MemAttrs::aligned(elem_align));
+                }
+                V::Place(at.0, at.1)
+            }
         })
     }
 
@@ -4334,7 +5302,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return self.do_machine_return(v);
         }
         let ret = self.ret;
-        let mut xs = Vec::with_capacity_in(2, self.alloc);
+        let mut xs = Vec::with_capacity_in(4, self.alloc);
         match self.ret_pass {
             Pass::Ref | Pass::Memory { .. } => {
                 let to = self.sret.ok_or(malformed("an aggregate result without its pointer"))?;
@@ -4358,18 +5326,24 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// Whether building place `e` runs no code that could write memory: locals, fields,
     /// dereferences and indexes by a local or a literal.
     fn effect_free_place(&self, e: ExprId) -> Result<bool, BuildError> {
-        let mut todo = Vec::new_in(self.alloc);
-        todo.push(e);
-        while let Some(e) = todo.pop() {
+        let mut todo = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(e);
+        }
+        while let Some(e) = todo.0.pop() {
             match self.expr(e)? {
                 Expr::Local(_) | Expr::Lit(_) => {}
-                Expr::Paren(x) | Expr::Field { base: x, .. } | Expr::TupleField { base: x, .. } => todo.push(x),
-                Expr::Unary { op: UnOp::Deref, operand } => todo.push(operand),
+                Expr::Paren(x) | Expr::Field { base: x, .. } | Expr::TupleField { base: x, .. } => with alloc = self.cap_alloc { todo.0.push(x) },
+                Expr::Unary { op: UnOp::Deref, operand } => with alloc = self.cap_alloc { todo.0.push(operand) },
                 // An overloaded index calls `Index::index`, which may write (walk/index.rs).
                 Expr::Index { .. } if !self.index_builtin(e)? => return Ok(false),
                 Expr::Index { base, index } => {
-                    todo.push(base);
-                    todo.push(index);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(base);
+                    }
+                    with alloc = self.cap_alloc {
+                        todo.0.push(index);
+                    }
                 }
                 _ => return Ok(false),
             }
@@ -4474,39 +5448,41 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 if self.live && self.repr_needs_drop(repr) {
                     let Repr::Agg(l) = repr else { return Err(malformed("a value that needs drop not held as an aggregate")) };
                     let at = self.place(v, repr)?;
-                    let g = self.layouts[l as usize].ty;
+                    let g = self.layouts.0[l as usize].ty;
                     self.drop_at(g, at)?;
                 }
                 self.end_temp_val(v);
             }
             Task::ScopeEnd { expr, adjusted } => {
                 let v = self.pop()?;
-                let depth = self.scope_marks.len();
-                let mark = *self.scope_marks.last().ok_or(malformed("a block's drop scope out of order"))? as usize;
+                let depth = self.scope_marks.0.len();
+                let mark_u32 = *self.scope_marks.0.last().ok_or(malformed("a block's drop scope out of order"))?;
+                let mark = usize::try_from(mark_u32).map_err(|_| malformed("a block's drop scope mark past usize"))?;
                 let repr = if adjusted { self.adjusted_repr(expr)? } else { self.expr_repr(expr)? };
                 let v = self.settle_scope(v, repr, mark, depth)?;
                 // Run this scope's registered `defer` bodies in strict LIFO order BEFORE running
                 // the scope's value drops (keeping `scope_marks` intact while defers execute so
                 // nested blocks and early returns inside a defer still drop this scope's locals).
                 self.run_defers_closing(depth)?;
-                self.scope_marks.pop().ok_or(malformed("a block's drop scope out of order"))?;
+                self.scope_marks.0.pop().ok_or(malformed("a block's drop scope out of order"))?;
                 // Last declared first, each with its unwind ladder (walk/unwind_ladder.rs); each
                 // binding's own drop reads only its own `owned`, so they are cleared after. The
                 // operands waiting below the block's value are not left: the stack's top.
-                let top = self.vals.len();
+                let top = self.vals.0.len();
                 self.drop_scope(mark, top, true)?;
                 self.end_scope_slots(mark, depth, v);
-                for i in mark..self.scope_pats.len() {
-                    if let Held::Pat(p) = self.scope_pats[i] {
-                        self.owned[p.ix()] = LocalOwn::None;
+                for i in mark..self.scope_pats.0.len() {
+                    if let Held::Pat(p) = self.scope_pats.0[i] {
+                        self.pat_state.owned_mut()[p.ix()] = LocalOwn::None;
                     }
                 }
-                self.scope_pats.truncate(mark);
+                self.scope_pats.0.truncate(mark);
                 self.push_val(v, None);
             }
             Task::TempEnd => self.temp_end()?,
             Task::TempScopeEnd { anchor, value } => self.temp_close(anchor, value)?,
             Task::PushNone => self.push_val(V::None, None),
+            Task::CallMonoOutline(region_index) => self.call_mono_outline(region_index)?,
             // The same answer `stmt` had: `v` is the initializer as a scrutinee, owned with its
             // parts (walk/matches/irrefutable.rs `let_owns_parts`); the bindings own themselves.
             Task::Let(p, Some(init)) if self.let_owns_parts(p, init)? => {
@@ -4522,7 +5498,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     None => false,
                 };
                 let borrows_value = !borrows_place && init.is_some() && self.pat_has_ref_bind(p)?;
-                let prebound_slot = match self.slots.get(p.ix()).copied().flatten() {
+                let prebound_slot = match self.pat_state.slots().get(p.ix()).copied().flatten() {
                     Some((Home::Slot(slot), _)) => Some(slot),
                     _ => None,
                 };
@@ -4568,26 +5544,26 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         }
                     }
                 }
-                let from = self.scope_pats.len();
+                let from = self.scope_pats.0.len();
                 self.own_pat(p)?;
                 self.place_super_let(p, from)?;
             }
             Task::BlockExit(e) => {
                 let v = self.pop()?;
-                let t = self.targets.pop().filter(|t| t.expr == e).ok_or(malformed("a block's break target out of order"))?;
-                let exit_du = self.target_du.pop().flatten();
+                let t = self.targets.0.pop().filter(|t| t.expr == e).ok_or(malformed("a block's break target out of order"))?;
+                let exit_du = self.target_du.0.pop().flatten();
                 let fall_live = self.live;
                 self.join_jump(v, t.repr, t.res, t.exit)?;
                 self.begin(t.exit);
                 match (fall_live, exit_du) {
                     (true, Some(acc)) => {
-                        for (d, &a) in self.definitely_uninit.iter_mut().zip(acc.iter()) {
+                        for (d, &a) in self.definitely_uninit.0.iter_mut().zip(acc.0.iter()) {
                             *d &= a;
                         }
                     }
                     (true, None) => {}
-                    (false, Some(acc)) => self.definitely_uninit.copy_from_slice(&acc),
-                    (false, None) => self.definitely_uninit.fill(false),
+                    (false, Some(acc)) => self.definitely_uninit.0.copy_from_slice(acc.0.as_slice()),
+                    (false, None) => self.definitely_uninit.0.fill(0),
                 }
                 let v = self.join_value(t.repr, t.res);
                 self.push_val(v, None);
@@ -4603,14 +5579,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.du_if_enter();
                 self.br(c, (then_block, &[]), (else_block, &[]));
                 self.begin(then_block);
-                self.work.push(Task::IfThen { expr, else_, else_block, join, res });
-                self.work.push(Task::Eval(then));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::IfThen { expr, else_, else_block, join, res });
+                    self.work.0.push(Task::Eval(then));
+                }
             }
             Task::IfThen { expr, else_, else_block, join, res } => {
                 let v = self.pop()?;
                 let repr = self.expr_repr(expr)?;
                 if self.live
-                    && let Some(top) = self.if_du.last_mut()
+                    && let Some(top) = self.if_du.0.last_mut()
                 {
                     let dst = top.join;
                     top.any_live = true;
@@ -4618,19 +5596,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 self.join_jump(v, repr, res, join)?;
                 self.begin(else_block);
-                if let Some(&top) = self.if_du.last() {
+                if let Some(&top) = self.if_du.0.last() {
                     self.du_restore(top.entry);
                 }
                 match else_ {
                     Some(x) => {
-                        self.work.push(Task::IfElse { expr, join, res });
-                        self.work.push(Task::Eval(x));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::IfElse { expr, join, res });
+                            self.work.0.push(Task::Eval(x));
+                        }
                     }
                     None => {
                         if repr != Repr::None {
                             return Err(malformed("an `if` without `else` whose type has a value"));
                         }
-                        if let Some(mut top) = self.if_du.pop() {
+                        if let Some(mut top) = self.if_du.0.pop() {
                             if self.live {
                                 self.du_intersect_into(top.join);
                                 top.any_live = true;
@@ -4638,9 +5618,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             if top.any_live {
                                 self.du_restore(top.join);
                             } else {
-                                self.definitely_uninit.fill(false);
+                                self.definitely_uninit.0.fill(0);
                             }
-                            self.du_pool.truncate(top.entry);
+                            self.du_pool.0.truncate(top.entry);
                         }
                         self.jump(join, &[]);
                         self.begin(join);
@@ -4651,7 +5631,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::IfElse { expr, join, res } => {
                 let v = self.pop()?;
                 let repr = self.expr_repr(expr)?;
-                if let Some(mut top) = self.if_du.pop() {
+                if let Some(mut top) = self.if_du.0.pop() {
                     if self.live {
                         self.du_intersect_into(top.join);
                         top.any_live = true;
@@ -4661,9 +5641,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     if top.any_live {
                         self.du_restore(top.join);
                     } else {
-                        self.definitely_uninit.fill(false);
+                        self.definitely_uninit.0.fill(0);
                     }
-                    self.du_pool.truncate(top.entry);
+                    self.du_pool.0.truncate(top.entry);
                 } else {
                     self.join_jump(v, repr, res, join)?;
                     self.begin(join);
@@ -4684,18 +5664,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.let_else_test(s, no_read)?;
                 let post_pass = self.du_push();
                 self.du_restore(pre);
-                self.let_else_du.push((pre, post_pass));
+                with alloc = self.cap_alloc {
+                    self.let_else_du.0.push((pre, post_pass));
+                }
             }
             Task::LetElseEnd(cont, from, els) => {
                 self.let_else_end(cont, from, els)?;
-                if let Some((pre, post_pass)) = self.let_else_du.pop() {
+                if let Some((pre, post_pass)) = self.let_else_du.0.pop() {
                     self.du_restore(post_pass);
-                    self.du_pool.truncate(pre);
+                    self.du_pool.0.truncate(pre);
                 }
             }
             Task::LoopEnd(e) => {
-                let t = self.targets.pop().filter(|t| t.expr == e).ok_or(malformed("a loop's target out of order"))?;
-                let exit_du = self.target_du.pop().flatten();
+                let t = self.targets.0.pop().filter(|t| t.expr == e).ok_or(malformed("a loop's target out of order"))?;
+                let exit_du = self.target_du.0.pop().flatten();
                 let header = t.header.ok_or(malformed("a loop without its head"))?;
                 if self.live {
                     self.jump(header, &[]);
@@ -4704,9 +5686,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 self.begin(t.exit);
                 if let Some(acc) = exit_du {
-                    self.definitely_uninit.copy_from_slice(&acc);
+                    self.definitely_uninit.0.copy_from_slice(acc.0.as_slice());
                 } else {
-                    self.definitely_uninit.fill(false);
+                    self.definitely_uninit.0.fill(0);
                 }
                 let v = self.join_value(t.repr, t.res);
                 self.push_val(v, None);
@@ -4714,11 +5696,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::Break(target, has_value) => {
                 let v = if has_value { self.pop()? } else { V::None };
                 let ti = self
-                    .targets
+                    .targets.0
                     .iter()
                     .rposition(|t| t.expr == target)
                     .ok_or(malformed("a `break` whose target is not around it"))?;
-                let Some(&t) = self.targets.get(ti) else {
+                let Some(&t) = self.targets.0.get(ti) else {
                     return Err(malformed("a `break` whose target is not around it"));
                 };
                 if !self.live {
@@ -4774,8 +5756,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let g = self.pop()?;
                 let c = self.cond(g)?;
                 self.du_intersect_open_entries();
-                let st = self.matches[m as usize];
-                let next = self.arm_blocks[(st.first + i + 1) as usize];
+                let st = self.matches.0[m as usize];
+                let next = self.arm_blocks.0[(st.first + i + 1) as usize];
                 let body = self.create();
                 let arm = match self.expr(st.expr) {
                     Ok(Expr::Match { arms, .. }) => self
@@ -4818,9 +5800,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::ArmMoves { from, alts } => self.arm_moves(from, alts)?,
             Task::ArmEnd { m } => {
                 let v = self.pop()?;
-                let st = self.matches[m as usize];
+                let st = self.matches.0[m as usize];
                 if self.live
-                    && let Some(top) = self.match_du.last_mut()
+                    && let Some(top) = self.match_du.0.last_mut()
                 {
                     let dst = top.join;
                     top.any_live = true;
@@ -4829,8 +5811,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.join_jump(v, st.repr, st.res, st.join)?;
             }
             Task::MatchEnd => {
-                let st = self.matches.pop().ok_or(malformed("a match's state out of order"))?;
-                let none = self.arm_blocks[(st.first + st.arms) as usize];
+                let st = self.matches.0.pop().ok_or(malformed("a match's state out of order"))?;
+                let none = self.arm_blocks.0[(st.first + st.arms) as usize];
                 self.begin(none);
                 if let Some((_, _, id)) = st.of_enum
                     && let Variants::Multiple { count, .. } = self.ls.get(id).variants
@@ -4839,15 +5821,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 } else {
                     self.unreachable_of(TrapKind::MatchNoArm, Some(st.expr));
                 }
-                self.arm_blocks.truncate(st.first as usize);
+                self.arm_blocks.0.truncate(st.first as usize);
                 self.begin(st.join);
-                if let Some(top) = self.match_du.pop() {
+                if let Some(top) = self.match_du.0.pop() {
                     if top.any_live {
                         self.du_restore(top.join);
                     } else {
-                        self.definitely_uninit.fill(false);
+                        self.definitely_uninit.0.fill(0);
                     }
-                    self.du_pool.truncate(top.entry);
+                    self.du_pool.0.truncate(top.entry);
                 }
                 let v = self.join_value(st.repr, st.res);
                 self.push_val(v, None);
@@ -4916,7 +5898,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let rhs_block = self.create();
                 let join = self.create();
                 let entry = self.du_push();
-                self.short_du.push(entry);
+                with alloc = self.cap_alloc {
+                    self.short_du.0.push(entry);
+                }
                 match op {
                     BinOp::And => {
                         let no = self.b.iconst(Ty::I8, 0);
@@ -4929,19 +5913,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     _ => return Err(unsupported(expr, "a short-circuit operator other than `&&` and `||`")),
                 }
                 self.begin(rhs_block);
-                self.work.push(Task::ShortEnd(join));
-                self.work.push(Task::Eval(rhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::ShortEnd(join));
+                    self.work.0.push(Task::Eval(rhs));
+                }
             }
             Task::ShortEnd(join) => {
                 let r = self.pop()?;
                 let r = self.scalar(r, Ty::I8)?;
                 let rhs_live = self.live;
-                if let Some(entry) = self.short_du.pop() {
+                if let Some(entry) = self.short_du.0.pop() {
                     if rhs_live {
                         self.du_intersect_into(entry);
                     }
                     self.du_restore(entry);
-                    self.du_pool.truncate(entry);
+                    self.du_pool.0.truncate(entry);
                 }
                 self.jump(join, &[r]);
                 self.begin(join);
@@ -4973,7 +5959,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             self.store(v, repr, at)?;
                             self.set_flag(p, true);
                             self.hold_all(p);
-                            self.init[p.ix()] = true;
+                            self.set_pat_flag(p.ix(), PAT_INIT, true);
                         }
                         // A whole binding this closure captures and does not own: by reference
                         // (its home is the enclosing body's binding, behind the field's pointer:
@@ -4989,14 +5975,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         // (`read_result = Err(..)` through a `&mut` capture), t1530.
                         Some(p) if self.captured_whole(p) => {
                             let Repr::Agg(l) = repr else { return Err(malformed("a value that needs drop not held as an aggregate")) };
-                            let g = self.layouts[l as usize].ty;
+                            let g = self.layouts.0[l as usize].ty;
                             self.drop_at(g, at)?;
                             self.store(v, repr, at)?;
                         }
                         Some(_) => return Err(malformed("an assignment to a binding that needs drop and is not owned")),
                         None => {
                             let Repr::Agg(l) = repr else { return Err(malformed("a value that needs drop not held as an aggregate")) };
-                            let g = self.layouts[l as usize].ty;
+                            let g = self.layouts.0[l as usize].ty;
                             // An owned field of a closure body's environment drops by its state
                             // (walk/moves/env_places.rs); a field of a local with field flags by
                             // its bits (walk/moves.rs).
@@ -5015,7 +6001,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             self.hold_all(p);
                         } else if let Repr::Agg(l) = repr
                             && let Ok(ix) = usize::try_from(l)
-                            && self.layouts.get(ix).is_some_and(|row| row.placed)
+                            && self.layouts.0.get(ix).is_some_and(|row| row.placed)
                         {
                             self.reinit_field_bits(lhs)?;
                         }
@@ -5050,7 +6036,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::Cast(e) => self.cast(e)?,
             Task::InitAt { off, repr } => {
                 let v = self.pop()?;
-                let V::Place(p, at) = *self.vals.last().ok_or(malformed("an aggregate literal without its place"))? else {
+                let V::Place(p, at) = *self.vals.0.last().ok_or(malformed("an aggregate literal without its place"))? else {
                     return Err(malformed("an aggregate literal without its place"));
                 };
                 let off_i32 = i32::try_from(off).map_err(|_| malformed("an aggregate literal field offset past `i32`"))?;
@@ -5073,8 +6059,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::InitDefaults(e) => self.init_defaults(e)?,
             // A field of an unsized place: of a struct ending in a slice or `str`, reached
             // through its wide pointer (walk/unsized_tail.rs).
-            Task::Field(e) | Task::FieldPlace(e) if matches!(self.vals.last(), Some(V::Unsized(..))) => {
+            Task::Field(e) | Task::FieldPlace(e) if matches!(self.vals.0.last(), Some(V::Unsized(..))) => {
                 self.unsized_field(e, matches!(task, Task::FieldPlace(_)))?;
+            }
+            Task::Field(_) | Task::FieldPlace(_) if !self.live && matches!(self.vals.0.last(), Some(V::None)) => {
+                let _ = self.pop()?;
+                self.push_val(V::None, None);
             }
             Task::Field(e) | Task::FieldPlace(e) => {
                 let (field_off, repr) = self.field(e)?;
@@ -5094,6 +6084,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::IndexCall(e) => self.index_call(e)?,
             Task::LoadPlace(e) => {
                 let src = self.pop()?;
+                if !self.live && matches!(src, V::None) {
+                    self.push_val(V::None, None);
+                    return Ok(());
+                }
                 let at = self.place_any(src)?;
                 let repr = self.expr_repr(e)?;
                 if self.repr_needs_drop(repr) {
@@ -5106,8 +6100,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Task::DerefPlace => {
                 // A thin pointer is a scalar (`repr`); a wide one is an aggregate whose
                 // dereference is an unsized place, kept as the pointer's own memory.
+                // In unreachable code (`!self.live`), a diverged pointer value is `V::None`
+                // without carrying thin vs wide; keep `V::None` so a following `Task::Ref`
+                // (reborrow) does not turn a dead wide reference into a thin `V::Scalar`.
                 let v = match self.pop()? {
                     V::Place(p, off) => V::Unsized(p, off),
+                    V::None if !self.live => V::None,
                     v => V::Place(self.scalar(v, Ty::PTR)?, 0),
                 };
                 self.push_val(v, None);
@@ -5165,6 +6163,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let v = match self.pop()? {
                     // A borrow of an unsized place is the wide pointer that reached it.
                     V::Unsized(p, off) => V::Place(p, off),
+                    // In unreachable code (`!self.live`), a dead place expression (`V::None`) may
+                    // be sized or unsized; preserve `V::None` so consumers materialize it at their
+                    // expected `Repr` (`scalar` vs `place`) instead of producing a thin `V::Scalar`
+                    // where a wide `V::Place` is expected.
+                    V::None if !self.live => V::None,
                     v => {
                         let at = self.place_any(v)?;
                         V::Scalar(self.address(at))
@@ -5193,7 +6196,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Err(unsupported(e, "a dereference or a borrow after a coercion in one adjustment list"));
         }
         if from < kinds.len() {
-            self.work.push(Task::Adjust(e, from as u32));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Adjust(e, from as u32));
+            }
         }
         match (lead, borrow) {
             (0, false) => self.raw(e)?,
@@ -5211,15 +6216,19 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             // An autoref: the address of `e`'s own place.
             (0, true) => {
-                self.work.push(Task::Ref);
-                self.work.push(Task::PlaceDerefs(e, 0));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::PlaceDerefs(e, 0));
+                }
             }
             // A reborrow: the pointer to the place the dereferences reach is the borrow.
             (_, true) => self.push_deref_chain(e, lead)?,
             // A dereference with no borrow: a copy out of the place.
             (_, false) => {
-                self.work.push(Task::LoadAdjusted(e, (lead - 1) as u32));
-                self.work.push(Task::DerefPlace);
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::LoadAdjusted(e, (lead - 1) as u32));
+                    self.work.0.push(Task::DerefPlace);
+                }
                 self.push_deref_chain(e, lead)?;
             }
         }
@@ -5266,12 +6275,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // The tasks run first to last, so they are pushed last to first.
         for i in (place_n.max(1)..lead).rev() {
             match kinds[i] {
-                AdjustKind::Deref { overloaded: Some(_) } => self.work.push(Task::DerefCall(e, i as u32)),
+                AdjustKind::Deref { overloaded: Some(_) } => with alloc = self.cap_alloc { self.work.0.push(Task::DerefCall(e, i as u32)) },
                 // The pointer step `i` dereferences is the place step `i - 1` reached, loaded
                 // at its own type: a wide pointer whole (rule 76: never as a thin one).
                 _ => {
-                    self.work.push(Task::LoadAdjusted(e, (i - 1) as u32));
-                    self.work.push(Task::DerefPlace);
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::LoadAdjusted(e, (i - 1) as u32));
+                        self.work.0.push(Task::DerefPlace);
+                    }
                 }
             }
         }
@@ -5279,20 +6290,26 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             // Leading builtin and `Box` dereferences go through `PlaceDerefs` so a closure body
             // whose environment holds a place below its binding (`*r`, `**r`, `*b`: env_places.rs)
             // reads the captured place rather than the un-dereferenced root.
-            self.work.push(Task::Ref);
-            self.work.push(Task::PlaceDerefs(e, place_u32));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Ref);
+                self.work.0.push(Task::PlaceDerefs(e, place_u32));
+            }
         } else {
             // `e` is the `Self`: borrowed in place, or a promoted `'static` slot when listed in
             // `Checked::promoted` (e.g. `&*TEST_DATA` on a `Freeze` non-drop `const`).
-            self.work.push(Task::DerefCall(e, 0));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::DerefCall(e, 0));
+            }
             if !matches!(self.expr(e)?, Expr::Ref { .. } | Expr::Index { .. })
                 && matches!(kinds[0], AdjustKind::Deref { overloaded: Some(Mutbl::Not) })
                 && self.is_promoted(e)
             {
                 self.promoted_ref(e)?;
             } else {
-                self.work.push(Task::Ref);
-                self.work.push(Task::PlaceDerefs(e, 0));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::PlaceDerefs(e, 0));
+                }
             }
         }
         Ok(())
@@ -5459,6 +6476,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 AdjustKind::UnionInject { variant } => self.union_inject(e, t, variant)?,
                 AdjustKind::UnionWiden => self.union_widen(e, n, t)?,
                 AdjustKind::RecordProject => self.record_project(e, n, t)?,
+                AdjustKind::UniformityWiden => {}
             }
         }
         Ok(())
@@ -5480,10 +6498,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let PNode::Record(dst_schema, dst_list) = self.ground_node(dst_g).map_err(|error| Self::ty_err(e, error))? else {
             return Err(malformed("a record projection to other than a structural record"));
         };
-        let mut src_names: blaze_own::Vec<Name, A> = blaze_own::Vec::new_in(self.alloc);
-        let mut dst_names: blaze_own::Vec<Name, A> = blaze_own::Vec::new_in(self.alloc);
-        let mut src_fields: blaze_own::Vec<PTy, A> = blaze_own::Vec::new_in(self.alloc);
-        let mut dst_fields: blaze_own::Vec<PTy, A> = blaze_own::Vec::new_in(self.alloc);
+        let mut src_names = guard(CapVec::new(), self.cap_alloc);
+        let mut dst_names = guard(CapVec::new(), self.cap_alloc);
+        let mut src_fields = guard(CapVec::new(), self.cap_alloc);
+        let mut dst_fields = guard(CapVec::new(), self.cap_alloc);
         {
             let gv = self.ground.view();
             let cv = self.checked.types.view();
@@ -5495,10 +6513,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 .record_names(dst_schema)
                 .or_else(|| cv.record_names(dst_schema))
                 .ok_or(malformed("a projected target record missing schema names"))?;
-            src_names.extend_from_slice(s_ns);
-            dst_names.extend_from_slice(d_ns);
-            src_fields.extend_from_slice(gv.list(src_list).map_err(|_| malformed("a source record's fields past the ground table"))?);
-            dst_fields.extend_from_slice(gv.list(dst_list).map_err(|_| malformed("a target record's fields past the ground table"))?);
+            with alloc = self.cap_alloc {
+                src_names.0.extend_from_slice(s_ns);
+                dst_names.0.extend_from_slice(d_ns);
+                src_fields.0.extend_from_slice(gv.list(src_list).map_err(|_| malformed("a source record's fields past the ground table"))?);
+                dst_fields.0.extend_from_slice(gv.list(dst_list).map_err(|_| malformed("a target record's fields past the ground table"))?);
+            }
         }
         let v = self.pop()?;
         let src_repr = self.repr(src_g).map_err(|error| Self::ty_err(e, error))?;
@@ -5526,12 +6546,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let Some((src_l, sat)) = src_at else {
                     return Err(malformed("a non-ZST record projected from a ZST record"));
                 };
-                for (di, &nm) in dst_names.iter().enumerate() {
-                    let si = src_names
+                for (di, &nm) in dst_names.0.iter().enumerate() {
+                    let si = src_names.0
                         .iter()
                         .position(|&sn| sn == nm)
                         .ok_or(malformed("a projected record missing a target field in source"))?;
-                    let ft = *dst_fields.get(di).ok_or(malformed("a target record field past its list"))?;
+                    let ft = *dst_fields.0.get(di).ok_or(malformed("a target record field past its list"))?;
                     let frepr = self.repr(ft).map_err(|error| Self::ty_err(e, error))?;
                     if frepr == Repr::None {
                         continue;
@@ -5547,11 +6567,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             _ => return Err(malformed("a structural record not held as an aggregate")),
         };
-        for (si, &sn) in src_names.iter().enumerate() {
-            if dst_names.iter().any(|&dn| dn == sn) {
+        for (si, &sn) in src_names.0.iter().enumerate() {
+            if dst_names.0.iter().any(|&dn| dn == sn) {
                 continue;
             }
-            let ft = *src_fields.get(si).ok_or(malformed("a source record field past its list"))?;
+            let ft = *src_fields.0.get(si).ok_or(malformed("a source record field past its list"))?;
             if !self.needs_drop(ft).map_err(|error| Self::ty_err(e, error))? {
                 continue;
             }
@@ -5600,7 +6620,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 let first_idx = usize::try_from(first).map_err(|_| malformed("a union field index past `usize`"))?;
                 let &(_, field_off, field_repr) = self
-                    .layout_fields
+                    .layout_fields.0
                     .get(first_idx)
                     .ok_or(malformed("a union variant's field past `layout_fields`"))?;
                 let field_off_i32 = i32::try_from(field_off).map_err(|_| malformed("a union field offset past `i32`"))?;
@@ -5629,22 +6649,26 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let PNode::Union(dst_l_list) = self.ground_node(dst_g).map_err(|error| Self::ty_err(e, error))? else {
             return Err(malformed("a union widening to other than a structural union"));
         };
-        let mut src_members: blaze_own::Vec<PTy, A> = blaze_own::Vec::new_in(self.alloc);
-        src_members.extend_from_slice(
-            self.ground
-                .view()
-                .list(src_l_list)
-                .map_err(|_| malformed("a source union's members past the ground table"))?,
-        );
-        let mut dst_members: blaze_own::Vec<PTy, A> = blaze_own::Vec::new_in(self.alloc);
-        dst_members.extend_from_slice(
-            self.ground
-                .view()
-                .list(dst_l_list)
-                .map_err(|_| malformed("a target union's members past the ground table"))?,
-        );
-        if let [only] = src_members.as_slice() {
-            let j = dst_members
+        let mut src_members = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            src_members.0.extend_from_slice(
+                self.ground
+                    .view()
+                    .list(src_l_list)
+                    .map_err(|_| malformed("a source union's members past the ground table"))?,
+            );
+        }
+        let mut dst_members = guard(CapVec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            dst_members.0.extend_from_slice(
+                self.ground
+                    .view()
+                    .list(dst_l_list)
+                    .map_err(|_| malformed("a target union's members past the ground table"))?,
+            );
+        }
+        if let [only] = src_members.0.as_slice() {
+            let j = dst_members.0
                 .iter()
                 .position(|dm| dm == only)
                 .ok_or(malformed("a widened union missing a source member"))?;
@@ -5670,7 +6694,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             return Err(malformed("a multi-member source union not held as an aggregate"));
         };
         let src_at = self.place(v, src_repr)?;
-        self.remap_union(Some(e), src_l, src_at, &src_members, dst_l, dst_at, &dst_members)?;
+        self.remap_union(Some(e), src_l, src_at, &src_members.0, dst_l, dst_at, &dst_members.0)?;
         let owns = self.repr_needs_drop(dst_repr).then_some(dst_g);
         self.push_val(V::Place(dst_at.0, dst_at.1), owns);
         Ok(())
@@ -5690,7 +6714,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         dst_members: &[PTy],
     ) -> Result<(), BuildError> {
         let src_l_idx = usize::try_from(src_l).map_err(|_| malformed("a layout index past `usize`"))?;
-        let Some(&Shape::Enum { id: src_id, len: src_len, .. }) = self.layouts.get(src_l_idx).map(|row| &row.shape) else {
+        let Some(&Shape::Enum { id: src_id, len: src_len, .. }) = self.layouts.0.get(src_l_idx).map(|row| &row.shape) else {
             return Err(malformed("a multi-member union not laid out as an enum"));
         };
         let copy_one = |w: &mut Self, i: u32, j: u32| -> Result<(), BuildError> {
@@ -5702,11 +6726,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             let sfirst_idx = usize::try_from(sfirst).map_err(|_| malformed("a union field index past `usize`"))?;
             let dfirst_idx = usize::try_from(dfirst).map_err(|_| malformed("a union field index past `usize`"))?;
             let &(_, soff, srepr) = w
-                .layout_fields
+                .layout_fields.0
                 .get(sfirst_idx)
                 .ok_or(malformed("a source union variant's field past `layout_fields`"))?;
             let &(_, doff, drepr) = w
-                .layout_fields
+                .layout_fields.0
                 .get(dfirst_idx)
                 .ok_or(malformed("a target union variant's field past `layout_fields`"))?;
             let soff_i32 = i32::try_from(soff).map_err(|_| malformed("a union field offset past `i32`"))?;
@@ -5732,8 +6756,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let d = self.read_discriminant(src_id, src_at)?;
                 let join = self.create();
                 let none = self.create();
-                let mut cases: blaze_own::Vec<(u128, Block), A> = blaze_own::Vec::new_in(self.alloc);
-                let mut arms: blaze_own::Vec<(Block, u32, u32), A> = blaze_own::Vec::new_in(self.alloc);
+                let mut cases = guard(CapVec::new(), self.cap_alloc);
+                let mut arms = guard(CapVec::new(), self.cap_alloc);
                 for (i_idx, &sm) in src_members.iter().enumerate() {
                     let Some(j_idx) = dst_members.iter().position(|&dm| dm == sm) else {
                         continue;
@@ -5742,11 +6766,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     let j = u32::try_from(j_idx).map_err(|_| malformed("a union variant index past `u32`"))?;
                     let case = self.discriminant_case(src_id, i)?;
                     let block = self.create();
-                    cases.push((case, block));
-                    arms.push((block, i, j));
+                    with alloc = self.cap_alloc {
+                        cases.0.push((case, block));
+                        arms.0.push((block, i, j));
+                    }
                 }
-                self.switch(d, none, &cases);
-                for &(block, i, j) in arms.iter() {
+                self.switch(d, none, &cases.0);
+                for &(block, i, j) in arms.0.iter() {
                     self.begin(block);
                     copy_one(self, i, j)?;
                     self.jump(join, &[]);
@@ -5814,13 +6840,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Repr::None => return Ok((0, Repr::None)),
             _ => return Err(unsupported(e, "a field of a value that is not a struct or a tuple")),
         };
-        let Shape::Fields { first, len } = self.layouts[l as usize].shape else {
+        let Shape::Fields { first, len } = self.layouts.0[l as usize].shape else {
             return Err(malformed("a field of an array"));
         };
         if at >= len {
             return Err(malformed("a field index past its aggregate's fields"));
         }
-        let (_, off, repr) = self.layout_fields[(first + at) as usize];
+        let (_, off, repr) = self.layout_fields.0[(first + at) as usize];
         Ok((off, repr))
     }
 
@@ -5845,7 +6871,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn push_index_base(&mut self, base: ExprId) -> Result<(), BuildError> {
         let t = self.adjusted_ty(base)?;
         if !matches!(self.node_at(base, t)?, PNode::Slice(_)) {
-            self.work.push(Task::Place(base));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Place(base));
+            }
             return Ok(());
         }
         let rows = self.adjust_rows(base);
@@ -5858,7 +6886,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // `*std::ops::Index::index(&a, b)`" applies only past the builtin `[T]`), and its place
         // is held as its wide pointer (`V::Unsized`).
         if kinds.is_empty() && self.is_place_expr(base)? {
-            self.work.push(Task::Place(base));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Place(base));
+            }
             return Ok(());
         }
         let lead = kinds.iter().take_while(|k| matches!(k, AdjustKind::Deref { .. })).count();
@@ -5869,14 +6899,18 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         // slice's place is the unsized place behind the wide reference it returns (`place_of`:
         // the chain, then `DerefPlace`; `deref_call`).
         if matches!(kinds[lead - 1], AdjustKind::Deref { overloaded: Some(_) }) {
-            self.work.push(Task::Place(base));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Place(base));
+            }
             return Ok(());
         }
         if lead == 1 {
             self.raw(base)?;
         } else {
-            self.work.push(Task::LoadAdjusted(base, (lead - 2) as u32));
-            self.work.push(Task::DerefPlace);
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::LoadAdjusted(base, (lead - 2) as u32));
+                self.work.0.push(Task::DerefPlace);
+            }
             self.push_deref_chain(base, lead - 1)?;
         }
         Ok(())
@@ -5907,32 +6941,38 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             _ => return Err(unsupported(e, "an overloaded index (`Index::index`)")),
         };
-        let bounds = self.adts.lang_fn(BOUNDS_FN).ok_or(BuildError::NoLangFn { expr: Some(e), name: BOUNDS_FN })?;
-        let ok = self.create();
-        let fail = self.create();
         let inside = self.b.icmp(IntCond::Ult, i, n);
-        self.br(inside, (ok, &[]), (fail, &[]));
-        self.begin(fail);
-        let callee = Instance { item: bounds, args: List::EMPTY };
-        let usize_ = Param::of(Ty::I64);
-        // core's `panic_bounds_check` is `#[track_caller]`: the location is passed last.
-        let (sig, values) = self.lang_call_sig(Some(e), callee, &[usize_, usize_], &[i, n])?;
-        let place = self.ref_place(callee);
-        let reference = self.b.reference(RefKind::Func, place);
-        // In this block `i` and `n` are the values the branch compared. The panic may unwind:
-        // called as every unwinding call is, so the live values are dropped on the way out
-        // (walk/unwind.rs; the Reference, "Panic": unwinding runs destructors).
-        self.call_unwinding(Callee::Direct(reference), sig, &values)?;
-        self.unreachable_of(TrapKind::AfterPanic, Some(e));
-        self.begin(ok);
-        let (stride, _) = self.size_align(elem);
-        let v = if stride == 0 {
-            V::Place(at.0, at.1)
+        if self.checked.is_bounds_elided(e) {
+            self.b.assume(inside);
         } else {
-            let s = self.b.iconst(Ty::I64, u128::from(stride));
+            let bounds = self.adts.lang_fn(BOUNDS_FN).ok_or(BuildError::NoLangFn { expr: Some(e), name: BOUNDS_FN })?;
+            let ok = self.create();
+            let fail = self.create();
+            self.br(inside, (ok, &[]), (fail, &[]));
+            self.begin(fail);
+            let callee = Instance { item: bounds, args: List::EMPTY };
+            let usize_ = Param::of(Ty::I64);
+            // core's `panic_bounds_check` is `#[track_caller]`: the location is passed last.
+            let (sig, values) = self.lang_call_sig(Some(e), callee, &[usize_, usize_], &[i, n])?;
+            let place = self.ref_place(callee);
+            let reference = self.b.reference(RefKind::Func, place);
+            // In this block `i` and `n` are the values the branch compared. The panic may unwind:
+            // called as every unwinding call is, so the live values are dropped on the way out
+            // (walk/unwind.rs; the Reference, "Panic": unwinding runs destructors).
+            self.call_unwinding(Callee::Direct(reference), sig, &values)?;
+            self.unreachable_of(TrapKind::AfterPanic, Some(e));
+            self.begin(ok);
+        }
+        let stride = self.runtime_size_align(elem).map(|(size, _)| size).or_else(|| {
+            let (size, _) = self.size_align(elem);
+            (size != 0).then(|| self.b.iconst(Ty::I64, u128::from(size)))
+        });
+        let v = if let Some(s) = stride {
             let off = self.b.binary(Op::Mul, Flags::NONE, i, s);
             let p = self.b.ptr_add(Flags::NONE, at.0, off);
             V::Place(p, at.1)
+        } else {
+            V::Place(at.0, at.1)
         };
         self.push_val(v, None);
         Ok(())
@@ -5944,10 +6984,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         match self.expr_repr(e)? {
             // Zero-sized: the arguments run for their effects.
             Repr::None => {
-                self.work.push(Task::PushNone);
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::PushNone);
+                }
                 for &a in args.iter().rev() {
-                    self.work.push(Task::Discard);
-                    self.work.push(Task::Eval(a));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Discard);
+                        self.work.0.push(Task::Eval(a));
+                    }
                 }
             }
             repr @ Repr::Agg(l) => {
@@ -5955,13 +6999,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 if args.len() != len as usize {
                     return Err(malformed("a ctor call whose arguments are not its variant's fields"));
                 }
-                if self.co.is_some() {
-                    self.work.push(Task::BuildAgg { expr: e, l, variant });
+                if self.co.is_some()
+                    || self.layouts.0[l as usize].shape.witness_enum()
+                    || tag.is_some_and(|id| self.ls.is_tbi_top_byte(id))
+                {
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::BuildAgg { expr: e, l, variant });
+                    }
                     for &a in args.iter().rev() {
                         if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                            self.work.push(Task::ArgCopy(a));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::ArgCopy(a));
+                            }
                         }
-                        self.work.push(Task::Eval(a));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Eval(a));
+                        }
                     }
                     return Ok(());
                 }
@@ -5972,23 +7025,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.write_tag(tag, variant, at);
                 // Partly built while its arguments run, owned part by part (walk/val_stack.rs).
                 self.push_literal(at);
-                self.work.push(Task::LitBuilt { l });
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::LitBuilt { l });
+                }
                 let at_slot = self.value_slot(at.0);
                 let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
                 let can_sub_dest = self.live
                     && at_slot.is_some()
-                    && self.layouts.get(l_ix).is_some_and(|row| !row.needs_drop && !row.placed);
+                    && self.layouts.0.get(l_ix).is_some_and(|row| !row.needs_drop && !row.placed);
                 let first_ix = usize::try_from(first).map_err(|_| malformed("a variant's field index past `usize`"))?;
                 for (i, &a) in args.iter().enumerate().rev() {
                     let row_ix = first_ix.checked_add(i).ok_or(malformed("a ctor field index overflow"))?;
-                    let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
+                    let &(_, off, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
                     if can_sub_dest
                         && let Some(slot) = at_slot
                     {
                         self.try_sub_dest(a, slot, at.1, off, frepr)?;
                     }
-                    self.work.push(Task::InitAt { off, repr: frepr });
-                    self.work.push(Task::Eval(a));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::InitAt { off, repr: frepr });
+                        self.work.0.push(Task::Eval(a));
+                    }
                 }
             }
             _ => return Err(malformed("a ctor call of a type held as a scalar")),
@@ -6004,10 +7061,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::Call { args, .. } => {
                 let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
                 let n = list.len();
-                let base = self.vals.len().checked_sub(n).ok_or(malformed("a ctor call's arguments missing from the value stack"))?;
-                let slice = self.vals.get(base..).ok_or(malformed("a ctor call's arguments past `vals`"))?;
-                let mut vs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-                vs.extend_from_slice(slice);
+                let base = self.vals.0.len().checked_sub(n).ok_or(malformed("a ctor call's arguments missing from the value stack"))?;
+                let slice = self.vals.0.get(base..).ok_or(malformed("a ctor call's arguments past `vals`"))?;
+                let mut vs = with alloc = self.cap_alloc {
+                    guard(CapVec::with_capacity(n), self.cap_alloc)
+                };
+                with alloc = self.cap_alloc {
+                    vs.0.extend_from_slice(slice);
+                }
                 self.truncate_vals(base);
                 if !self.live {
                     self.push_val(V::None, None);
@@ -6015,14 +7076,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 let (first, _, tag) = self.variant_rows(l, variant)?;
                 let first_ix = usize::try_from(first).map_err(|_| malformed("a variant's field index past `usize`"))?;
-                let at = self.temp(repr);
-                self.write_tag(tag, variant, at);
-                for (i, &v) in vs.iter().enumerate() {
+                let at = self.take_dest(e, repr).unwrap_or_else(|| self.temp(repr));
+                let witness_enum = self.layouts.0[l as usize].shape.witness_enum();
+                if !witness_enum {
+                    self.write_tag(tag, variant, at);
+                }
+                for (i, &v) in vs.0.iter().enumerate() {
                     let row_ix = first_ix.checked_add(i).ok_or(malformed("a ctor field index overflow"))?;
-                    let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
-                    let off_i32 = i32::try_from(off).map_err(|_| malformed("a field offset past `i32`"))?;
-                    self.store(v, frepr, (at.0, at.1 + off_i32))?;
+                    let &(_, _, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
+                    let field = self.variant_field_place(l, row_ix as u32, at)?;
+                    self.store_variant_field(tag, variant, v, frepr, field)?;
                     self.end_temp_val(v);
+                }
+                if witness_enum {
+                    self.write_variant_tag(l, tag, variant, at)?;
                 }
                 let owned = self.owned_arg(repr);
                 self.push_val(V::Place(at.0, at.1), owned);
@@ -6030,27 +7097,37 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                 let inits = self.body.field_inits.get(fields.range()).ok_or(malformed("a struct literal's fields past `field_inits`"))?;
                 let n = inits.len();
-                let base = self.vals.len().checked_sub(n).ok_or(malformed("a struct literal's fields missing from the value stack"))?;
-                let slice = self.vals.get(base..).ok_or(malformed("a struct literal's fields past `vals`"))?;
-                let mut vs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-                vs.extend_from_slice(slice);
+                let base = self.vals.0.len().checked_sub(n).ok_or(malformed("a struct literal's fields missing from the value stack"))?;
+                let slice = self.vals.0.get(base..).ok_or(malformed("a struct literal's fields past `vals`"))?;
+                let mut vs = with alloc = self.cap_alloc {
+                    guard(CapVec::with_capacity(n), self.cap_alloc)
+                };
+                with alloc = self.cap_alloc {
+                    vs.0.extend_from_slice(slice);
+                }
                 self.truncate_vals(base);
                 if !self.live {
                     self.push_val(V::None, None);
                     return Ok(());
                 }
                 let (first, len, tag) = self.variant_rows(l, variant)?;
-                let at = self.temp(repr);
-                self.write_tag(tag, variant, at);
-                for (init, &v) in inits.iter().zip(vs.iter()) {
+                let at = self.take_dest(e, repr).unwrap_or_else(|| self.temp(repr));
+                let witness_enum = self.layouts.0[l as usize].shape.witness_enum();
+                if !witness_enum {
+                    self.write_tag(tag, variant, at);
+                }
+                for (init, &v) in inits.iter().zip(vs.0.iter()) {
                     let row = (first..first.saturating_add(len))
-                        .find(|&i| usize::try_from(i).ok().and_then(|ix| self.layout_fields.get(ix)).is_some_and(|f| f.0 == init.name))
+                        .find(|&i| usize::try_from(i).ok().and_then(|ix| self.layout_fields.0.get(ix)).is_some_and(|f| f.0 == init.name))
                         .ok_or(malformed("a struct literal naming a field its struct lacks"))?;
                     let row_ix = usize::try_from(row).map_err(|_| malformed("a field row past `usize`"))?;
-                    let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
-                    let off_i32 = i32::try_from(off).map_err(|_| malformed("a field offset past `i32`"))?;
-                    self.store(v, frepr, (at.0, at.1 + off_i32))?;
+                    let &(_, _, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
+                    let field = self.variant_field_place(l, row, at)?;
+                    self.store_variant_field(tag, variant, v, frepr, field)?;
                     self.end_temp_val(v);
+                }
+                if witness_enum {
+                    self.write_variant_tag(l, tag, variant, at)?;
                 }
                 let owned = self.owned_arg(repr);
                 self.push_val(V::Place(at.0, at.1), owned);
@@ -6058,24 +7135,28 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::Tuple { elems } | Expr::Array { elems } => {
                 let list = self.body.expr_lists.get(elems.range()).ok_or(malformed("a literal's elements past `expr_lists`"))?;
                 let n = list.len();
-                let base = self.vals.len().checked_sub(n).ok_or(malformed("a literal's elements missing from the value stack"))?;
-                let slice = self.vals.get(base..).ok_or(malformed("a literal's elements past `vals`"))?;
-                let mut vs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-                vs.extend_from_slice(slice);
+                let base = self.vals.0.len().checked_sub(n).ok_or(malformed("a literal's elements missing from the value stack"))?;
+                let slice = self.vals.0.get(base..).ok_or(malformed("a literal's elements past `vals`"))?;
+                let mut vs = with alloc = self.cap_alloc {
+                    guard(CapVec::with_capacity(n), self.cap_alloc)
+                };
+                with alloc = self.cap_alloc {
+                    vs.0.extend_from_slice(slice);
+                }
                 self.truncate_vals(base);
                 if !self.live {
                     self.push_val(V::None, None);
                     return Ok(());
                 }
                 let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
-                let shape = self.layouts.get(l_ix).ok_or(malformed("a layout past `layouts`"))?.shape;
+                let shape = self.layouts.0.get(l_ix).ok_or(malformed("a layout past `layouts`"))?.shape;
                 let at = self.temp(repr);
-                for (i, &v) in vs.iter().enumerate() {
+                for (i, &v) in vs.0.iter().enumerate() {
                     let i_u32 = u32::try_from(i).map_err(|_| malformed("a literal element index past `u32`"))?;
                     let (off, frepr) = match shape {
                         Shape::Fields { first, len } if i_u32 < len => {
                             let row_ix = usize::try_from(first.saturating_add(i_u32)).map_err(|_| malformed("a tuple field index past `usize`"))?;
-                            let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a tuple field past `layout_fields`"))?;
+                            let &(_, off, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a tuple field past `layout_fields`"))?;
                             (off, frepr)
                         }
                         Shape::Array { elem, len, stride } if i_u32 < len => {
@@ -6110,8 +7191,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let PNode::Tuple(fl) = self.ground_node(g_arg).map_err(|error| Self::ty_err(e, error))? else {
             return Err(malformed("`const_eval_select`'s argument is not a tuple"));
         };
-        let base = self.vals.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let tuple = self.vals[base];
+        let base = self.vals.0.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let tuple = self.vals.0[base];
         self.truncate_vals(base);
         let trepr = self.repr(g_arg).map_err(|error| Self::ty_err(e, error))?;
         let at = match trepr {
@@ -6120,17 +7201,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         };
         let fields = self.ground.view().list(fl).map_err(|_| malformed("a list past the ground table"))?.len();
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
-        let mut reprs = Vec::with_capacity_in(fields, self.alloc);
-        let mut passes = Vec::with_capacity_in(fields, self.alloc);
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(fields), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(fields), self.cap_alloc)
+        };
         for i in 0..fields {
             let ft = self.ground.view().list(fl).map_err(|_| malformed("a list past the ground table"))?[i];
             let repr = self.repr(ft).map_err(|error| Self::ty_err(e, error))?;
             let v = match (trepr, at) {
                 (Repr::Agg(l), Some(at)) => {
-                    let Shape::Fields { first, .. } = self.layouts[l as usize].shape else {
+                    let Shape::Fields { first, .. } = self.layouts.0[l as usize].shape else {
                         return Err(malformed("a tuple not laid out as fields"));
                     };
-                    let (_, off, frepr) = self.layout_fields[first as usize + i];
+                    let (_, off, frepr) = self.layout_fields.0[first as usize + i];
                     self.load(frepr, (at.0, at.1 + off as i32))
                 }
                 // A zero-sized tuple: no field holds a value. A tuple is never a scalar (`repr`).
@@ -6138,12 +7223,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 _ => return Err(malformed("`const_eval_select`'s argument tuple held as a scalar")),
             };
             self.push_val(v, None);
-            passes.push(self.pass(ft, repr, abi, Some(item))?);
-            reprs.push(repr);
+            with alloc = self.cap_alloc {
+                with alloc = self.cap_alloc {
+                    passes.0.push(self.pass(ft, repr, abi, Some(item))?);
+                }
+                reprs.0.push(repr);
+            }
         }
         let rrepr = self.repr(g_ret).map_err(|error| Self::ty_err(e, error))?;
         let rpass = self.pass(g_ret, rrepr, abi, Some(item))?;
-        self.call_instance(Some(e), Instance { item, args }, &reprs, &passes, None, rrepr, rpass)
+        self.call_instance(Some(e), Instance { item, args }, &reprs.0, &passes.0, None, rrepr, rpass)
     }
 
     /// Intrinsic call `e`, its arguments on top (lib.rs, "Intrinsics").
@@ -6174,7 +7263,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if let Some(check) = intrinsics::validity::Check::of(which) {
             return self.validity_check(e, which, check, gl, list.len());
         }
-        let mut generics = Vec::new_in(self.alloc);
+        let mut generics = guard(CapVec::new(), self.cap_alloc);
         let n_generics = self.ground.view().list(gl).map_err(|_| malformed("a list past the ground table"))?.len();
         for i in 0..n_generics {
             let g = *self.ground.view().list(gl).map_err(|_| malformed("a list past the ground table"))?.get(i).ok_or(malformed("a list past the ground table"))?;
@@ -6206,20 +7295,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 PNode::ConstParam(_) => return Err(malformed("a const generic parameter left in an intrinsic call's grounded arguments")),
                 _ => GenericArg::Ty(g),
             };
-            generics.push(arg);
+            with alloc = self.cap_alloc {
+                generics.0.push(arg);
+            }
         }
         // The arguments as `build` takes them: a value `ls` lays out as one scalar is that
         // scalar (a newtype's too), any other aggregate its address.
         let n = list.len();
-        let base = self.vals.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let mut cargs = Vec::with_capacity_in(n, self.alloc);
-        let mut arg_temps: blaze_own::Vec<SlotId, A> = blaze_own::Vec::new_in(self.alloc);
+        let base = self.vals.0.len().checked_sub(n).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let mut cargs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
+        let mut arg_temps = guard(CapVec::new(), self.cap_alloc);
+        let mut va_list = intrinsics::VaListKind::Ptr;
         for (i, &a) in list.iter().enumerate() {
-            let v = self.vals[base + i];
+            let v = self.vals.0[base + i];
             if let V::Place(p, off) = v
                 && let Some(slot) = self.whole_slot((p, off))
             {
-                arg_temps.push(slot);
+                with alloc = self.cap_alloc {
+                    arg_temps.0.push(slot);
+                }
             }
             let at = self.adjusted_ty(a)?;
             let g = self.ground_ty(at).map_err(|error| Self::ty_err(a, error))?;
@@ -6229,9 +7325,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 };
                 let va_id = self.ls_of(va_ty).map_err(|error| Self::ty_err(a, error))?;
                 let va_l = *self.ls.get(va_id);
-                if va_l.size != 8 || va_l.scalar.map(|s| s.prim) != Some(crate::layout::Prim::Ptr) {
-                    return Err(BuildError::Intrinsic { expr: e, which, why: "a non-pointer `VaList` layout (Linux AAPCS64 register save area)", unsupported: true });
-                }
+                let Some(kind) = intrinsics::va_list_kind(va_l) else {
+                    return Err(BuildError::Intrinsic { expr: e, which, why: "an unsupported `VaList` layout", unsupported: true });
+                };
+                va_list = kind;
             }
             let repr = self.repr_at(a, at)?;
             // `simd_shuffle`'s indices ("`U` must be a **const** vector of `u32`s", stdarch's
@@ -6239,31 +7336,52 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             // intrinsics/simd_vec.rs reads them from, never the copy the operand was built as.
             if which == Which::Simd(intrinsics::simd::SimdOp::Shuffle) && i == 2 {
                 if let Some(row) = self.const_operand_row(a)? {
-                    cargs.push(Arg::Place(row));
+                    with alloc = self.cap_alloc {
+                        cargs.0.push(Arg::Place(row));
+                    }
                     continue;
                 }
             }
-            cargs.push(match repr {
-                Repr::None => Arg::None,
-                Repr::Agg(_) => {
-                    let place = self.place(v, repr)?;
-                    let id = self.ls_of(g).map_err(|error| Self::ty_err(a, error))?;
-                    let l = *self.ls.get(id);
-                    match l.scalar {
-                        Some(s) => Arg::Scalar(self.b.load(prim_ty(s.prim), Flags::NONE, place.0, place.1, MemAttrs::aligned(l.align))),
-                        None => Arg::Place(self.address(place)),
+            with alloc = self.cap_alloc {
+                cargs.0.push(match repr {
+                    Repr::None => Arg::None,
+                    Repr::Agg(_) => {
+                        let place = self.place(v, repr)?;
+                        if let Repr::Agg(l) = repr && self.layouts.0[l as usize].shape.dynamic() {
+                            Arg::Place(self.address(place))
+                        } else {
+                            let id = self.ls_of(g).map_err(|error| Self::ty_err(a, error))?;
+                            let l = *self.ls.get(id);
+                            match l.scalar {
+                                Some(s) => Arg::Scalar(self.b.load(prim_ty(s.prim), Flags::NONE, place.0, place.1, MemAttrs::aligned(l.align))),
+                                None => Arg::Place(self.address(place)),
+                            }
+                        }
                     }
-                }
-                scalar => Arg::Scalar(self.scalar(v, scalar.scalar().ok_or(malformed("a scalar of no type"))?)?),
-            });
+                    scalar => Arg::Scalar(self.scalar(v, scalar.scalar().ok_or(malformed("a scalar of no type"))?)?),
+                });
+            }
         }
         self.truncate_vals(base);
         let rt = self.expr_ty(e)?;
         let ret = self.ground_ty(rt).map_err(|error| Self::ty_err(e, error))?;
         let rrepr = self.repr_at(e, rt)?;
         // Only `needs_drop` asks: answered before the call, by the walk's drop rules.
-        let answer = match (which, generics.first()) {
-            (Which::NeedsDrop, Some(&GenericArg::Ty(t0))) => self.needs_drop(t0).map_err(|error| Self::ty_err(e, error))?,
+        let answer = match (which, generics.0.first()) {
+            (Which::NeedsDrop, Some(&GenericArg::Ty(t0))) => {
+                // Prevent-by-construction: `core::mem::needs_drop::<T>()` is a compile-time
+                // boolean constant that depends on concrete `T` and MUST NEVER silently fold to
+                // `true` on an erased `WitnessByVal` foreign placeholder.
+                if matches!(
+                    self.ground_node(t0).map_err(|error| Self::ty_err(e, error))?,
+                    PNode::Foreign(key) if crate::vtable::witness_byval_param_index(key).is_some()
+                ) {
+                    return Err(BuildError::Malformed {
+                        what: "`core::mem::needs_drop::<T>()` requires concrete `T`, not `WitnessByVal`",
+                    });
+                }
+                self.needs_drop(t0).map_err(|error| Self::ty_err(e, error))?
+            }
             _ => false,
         };
         let needs_drop = move |_: PTy| answer;
@@ -6276,12 +7394,18 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             },
             _ => None,
         };
-        let call = Call { which, generics: &generics, args: &cargs, ret, site };
+        let call = Call { which, generics: &generics.0, args: &cargs.0, ret, site };
+        let runtime = if let Some((ty, slice)) = intrinsics::runtime_layout_type(&call, self.ground.view()) {
+            self.witness_memory_layout(e, ty)?.map(|(_, size, align)| intrinsics::RuntimeLayout { size, align, slice })
+        } else {
+            None
+        };
+        let owned = if which == Which::ReadViaCopy && runtime.is_some() { self.owned_arg(rrepr) } else { None };
         let adts = self.adts;
         let built = {
             let mut lcx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
-            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks() };
-            intrinsics::build(&mut self.b, &call, &mut icx)
+            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks(), va_list };
+            intrinsics::build_with_runtime_layout(&mut self.b, &call, &mut icx, runtime)
         };
         let out = built.map_err(|error| match error {
             IntrinsicError::Shape { which, why } => BuildError::Intrinsic { expr: e, which, why, unsupported: false },
@@ -6302,7 +7426,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Out::None => match rrepr {
                 Repr::None => V::None,
                 _ if !self.live => V::None,
-                Repr::Agg(l) if self.layouts[l as usize].size == 0 => {
+                Repr::Agg(l) if self.layouts.0[l as usize].size == 0 => {
                     let at = self.temp(rrepr);
                     V::Place(at.0, at.1)
                 }
@@ -6327,12 +7451,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             // A `(T, bool)`: written at the tuple's offsets.
             Out::Pair(x, flag) => {
                 let Repr::Agg(l) = rrepr else { return Err(malformed("an intrinsic's pair result of a type not held as a tuple")) };
-                let Shape::Fields { first, len: 2 } = self.layouts[l as usize].shape else {
+                let Shape::Fields { first, len: 2 } = self.layouts.0[l as usize].shape else {
                     return Err(malformed("an intrinsic's pair result of a type not of two fields"));
                 };
                 let at = self.temp(rrepr);
                 for (i, part) in [x, flag].into_iter().enumerate() {
-                    let (_, off, repr) = self.layout_fields[first as usize + i];
+                    let (_, off, repr) = self.layout_fields.0[first as usize + i];
                     self.store(V::Scalar(part), repr, (at.0, at.1 + off as i32))?;
                 }
                 V::Place(at.0, at.1)
@@ -6353,12 +7477,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             V::Place(p, _) | V::Unsized(p, _) | V::Scalar(p) => self.value_slot(p),
             V::None => None,
         };
-        for slot in arg_temps {
+        for slot in arg_temps.0.iter().copied() {
             if Some(slot) != kept_out {
                 self.end_temp_slot(slot);
             }
         }
-        self.push_val(v, None);
+        self.push_val(v, owned);
         Ok(())
     }
 
@@ -6487,7 +7611,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// expression's type's ground arguments was pulled before the walk (front2 const_at.rs
     /// `needs_of`) and is read as a constant path's is ([`Adts::const_value`]).
     fn init_defaults(&mut self, e: ExprId) -> Result<(), BuildError> {
-        let Some(&V::Place(p, at)) = self.vals.last() else {
+        let Some(&V::Place(p, at)) = self.vals.0.last() else {
             return Err(malformed("a struct expression's defaults without its place"));
         };
         let Repr::Agg(l) = self.expr_repr(e)? else {
@@ -6495,16 +7619,18 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         };
         let t = self.expr_ty(e)?;
         let g = self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?;
-        let mut args: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut args = guard(CapVec::new(), self.cap_alloc);
         let variant = match self.ground_node(g).map_err(|error| Self::ty_err(e, error))? {
             PNode::Adt(_, list) => {
-                args.extend_from_slice(self.ground.view().list(list).map_err(|_| malformed("an ADT's arguments past the ground table"))?);
+                with alloc = self.cap_alloc {
+                    args.0.extend_from_slice(self.ground.view().list(list).map_err(|_| malformed("an ADT's arguments past the ground table"))?);
+                }
                 Self::def_variant(self.expr_def(e)).ok_or(malformed("a struct literal the check did not resolve to a struct or variant"))?
             }
             PNode::Record(..) => 0,
             _ => return Err(malformed("a struct expression with defaults of a type that is not an ADT or record")),
         };
-        let (first, len, _) = self.variant_rows(l, variant)?;
+        let (first, len, tag) = self.variant_rows(l, variant)?;
         let checked: &'x Checked<'c> = self.checked;
         let adts = self.adts;
         let (idx, keys) = checked.default_fields_of(e);
@@ -6512,10 +7638,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             if i >= len {
                 return Err(malformed("a field default past its variant's fields"));
             }
-            let (_, off, frepr) = self.layout_fields[(first + i) as usize];
-            let record = adts.const_record(key, &args[..]).ok_or(BuildError::NoConstValue { expr: e, item: key })?;
+            let (_, off, frepr) = self.layout_fields.0[(first + i) as usize];
+            let record = adts.const_record(key, &args.0[..]).ok_or(BuildError::NoConstValue { expr: e, item: key })?;
             let v = self.const_record_value_as(e, frepr, record)?;
-            self.store(v, frepr, (p, at + off as i32))?;
+            self.store_variant_field(tag, variant, v, frepr, (p, at + off as i32))?;
         }
         Ok(())
     }
@@ -6655,7 +7781,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             self.push_val(V::None, None);
             return Ok(());
         };
-        let (elem, len, stride, leaves, align) = match &self.layouts[l as usize] {
+        let (elem, len, stride, leaves, align) = match &self.layouts.0[l as usize] {
             Layout { shape: Shape::Array { elem, len, stride }, leaves, align, .. } => {
                 (*elem, *len, *stride, *leaves, *align)
             }
@@ -6714,12 +7840,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             .ok_or(malformed("adjustment rows past `adjusts`"))?;
         // Dereferences, some overloaded: the place the pointer they leave points to.
         if kinds.iter().all(|k| matches!(k, AdjustKind::Deref { .. })) {
-            self.work.push(Task::DerefPlace);
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::DerefPlace);
+            }
             self.push_deref_chain(e, len)?;
             return Ok(());
         }
         // A borrow or a coercion makes a new value: its place is a temporary of its own.
-        self.work.push(Task::SpillAdjusted(e));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::SpillAdjusted(e));
+        }
         self.eval_adjusted(e, rows)
     }
 
@@ -6741,23 +7871,31 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 .get(self.adjust_rows(e).start + step)
                 .ok_or(malformed("an adjustment row past `adjusts`"))?;
             if matches!(kind, AdjustKind::Deref { overloaded: Some(_) }) {
-                self.work.push(Task::DerefPlace);
-                self.work.push(Task::DerefCall(e, n - 1));
-                self.work.push(Task::Ref);
-                self.work.push(Task::PlaceDerefs(e, n - 1));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::DerefPlace);
+                    self.work.0.push(Task::DerefCall(e, n - 1));
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::PlaceDerefs(e, n - 1));
+                }
             } else {
-                self.work.push(Task::DerefPlace);
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::DerefPlace);
+                }
                 if n == 1 {
-                    self.work.push(Task::Raw(e));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Raw(e));
+                    }
                 } else {
-                    self.work.push(Task::LoadAdjusted(e, n - 2));
-                    self.work.push(Task::PlaceDerefs(e, n - 1));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::LoadAdjusted(e, n - 2));
+                        self.work.0.push(Task::PlaceDerefs(e, n - 1));
+                    }
                 }
             }
             return Ok(());
         }
         match self.expr(e)? {
-            Expr::Local(p) => match self.slots.get(p.ix()).copied().flatten() {
+            Expr::Local(p) => match self.pat_state.slots().get(p.ix()).copied().flatten() {
                 Some((home, _)) => {
                     let at = self.home(home);
                     self.push_val(V::Place(at.0, at.1), None);
@@ -6785,25 +7923,33 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     self.push_val(V::Place(at, 0), None);
                 }
             }
-            Expr::Paren(inner) => self.work.push(Task::Place(inner)),
+            Expr::Paren(inner) => with alloc = self.cap_alloc { self.work.0.push(Task::Place(inner)) },
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
-                self.work.push(Task::FieldPlace(e));
-                self.work.push(Task::Place(base));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::FieldPlace(e));
+                    self.work.0.push(Task::Place(base));
+                }
             }
             // The builtin element or an overloaded index's place (walk/index.rs).
             Expr::Index { .. } => self.push_index(e, false)?,
             // `*x` overloaded: the check put the dereference on `x` itself, so `x`'s adjusted
             // place is the place.
             Expr::Unary { op: UnOp::Deref, operand } if self.deref_on_operand(operand) => {
-                self.work.push(Task::Place(operand));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Place(operand));
+                }
             }
             Expr::Unary { op: UnOp::Deref, operand } => {
-                self.work.push(Task::DerefPlace);
-                self.work.push(Task::Eval(operand));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::DerefPlace);
+                    self.work.0.push(Task::Eval(operand));
+                }
             }
             _ => {
-                self.work.push(Task::Spill(e));
-                self.work.push(Task::Raw(e));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Spill(e));
+                    self.work.0.push(Task::Raw(e));
+                }
             }
         }
         Ok(())
@@ -6832,32 +7978,45 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         return self.discard_uncaptured_place_effects(init);
                     }
                 }
-                self.work.push(Task::Let(pat, Some(init)));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Let(pat, Some(init)));
+                }
                 // `let ref x = <place>;`: a `let` initializer is a place expression context
                 // (the Reference, "Place Expressions and Value Expressions"): its place, not its
                 // value (walk/matches/ref_bind.rs).
                 if self.let_borrows_place(pat, init)? {
-                    self.work.push(Task::Place(init));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Place(init));
+                    }
                 } else if self.let_owns_parts(pat, init)? {
                     // A pattern leaving a part that needs drop unbound (`let (a, _) = pair;`):
                     // the initializer as a scrutinee, a local in place (walk/lets.rs
                     // `push_scrutinee`; walk/matches/irrefutable.rs `bind_let_owned`).
                     self.push_scrutinee(init)?;
+                } else if self.is_place_expr(init)? && self.is_unsized_expr(init)? {
+                    // An unsized place (`let Packet { tag, .. } = *p;`): never loaded by value.
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Place(init));
+                    }
                 } else {
                     self.try_let_dest(pat, init)?;
-                    self.work.push(Task::Eval(init));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Eval(init));
+                    }
                 }
             }
             // `let x;`, `let (a, b);`: walk/matches/irrefutable.rs `declare_let`.
             Stmt::Let { pat, init: None, else_: None, .. } => {
-                let from = self.scope_pats.len();
+                let from = self.scope_pats.0.len();
                 self.declare_let(pat)?;
                 self.place_super_let(pat, from)?;
             }
             // An expression statement's value is a temporary dropped at its end.
             Stmt::Expr { expr, .. } => {
-                self.work.push(Task::DropValue(expr));
-                self.work.push(Task::Eval(expr));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::DropValue(expr));
+                    self.work.0.push(Task::Eval(expr));
+                }
             }
             Stmt::Item => {}
         }
@@ -6870,14 +8029,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         if self.env_use(e, 0, true)? {
             return Ok(());
         }
+        // Outlined cold diverging concrete sub-expression (walk/mono_outline.rs).
+        if let Some(r_idx) = self.mono_plan.as_ref().and_then(|p| p.cold_expr(e)) {
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::CallMonoOutline(r_idx as u32));
+            }
+            return Ok(());
+        }
         match self.expr(e)? {
             Expr::Missing => return Err(unsupported(e, "a missing expression")),
             Expr::Lit(lit) => self.lit(e, lit)?,
             Expr::Local(p) => {
-                if let Some(v) = self.ssa_locals.get(p.ix()).copied().flatten() {
+                if let Some(v) = self.pat_state.ssa_locals().get(p.ix()).copied().flatten() {
                     self.push_val(v, None);
                 } else {
-                    match self.slots.get(p.ix()).copied().flatten() {
+                    match self.pat_state.slots().get(p.ix()).copied().flatten() {
                         Some((home, repr)) => {
                             // A use by value: a move, when its type needs drop (its memory is read where
                             // the value lands, before anything else runs that could drop it).
@@ -6915,7 +8081,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         let v = if s.extern_weak {
                             match repr {
                                 Repr::Ptr => V::Scalar(at),
-                                Repr::Agg(l) if usize::try_from(l).ok().and_then(|i| self.layouts.get(i)).is_some_and(|lay| lay.size == 8) => {
+                                Repr::Agg(l) if usize::try_from(l).ok().and_then(|i| self.layouts.0.get(i)).is_some_and(|lay| lay.size == 8) => {
                                     let to = self.temp(repr);
                                     self.b.store(Flags::NONE, at, to.0, to.1, MemAttrs::aligned(3));
                                     V::Place(to.0, to.1)
@@ -6946,7 +8112,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             Repr::Agg(l) => {
                                 let (_, _, tag) = self.variant_rows(l, variant)?;
                                 let at = self.temp(Repr::Agg(l));
-                                self.write_tag(tag, variant, at);
+                                self.write_variant_tag(l, tag, variant, at)?;
                                 self.push_val(V::Place(at.0, at.1), None);
                             }
                             Repr::None => self.push_val(V::None, None),
@@ -6956,28 +8122,53 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     _ => return Err(unsupported(e, "a path to other than a fn item, a unit struct or a unit variant (a const, a static)")),
                 }
             }
-            Expr::Paren(inner) => self.work.push(Task::Eval(inner)),
+            Expr::Paren(inner) => with alloc = self.cap_alloc { self.work.0.push(Task::Eval(inner)) },
             Expr::Block { stmts, tail, .. } => {
                 let list = self.body.stmt_lists.get(stmts.range()).ok_or(malformed("a block's statements past `stmt_lists`"))?;
-                let depth = self.scope_marks.len() as u32;
-                let temp_depth = u32::try_from(self.temp_marks.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
-                if self.break_target[e.ix()] {
+                if let Some((r_idx, split_stmt)) = self.mono_plan.as_ref().and_then(|p| {
+                    let idx = p.block_suffix(e)?;
+                    match p.regions[idx].kind {
+                        mono_outline::MonoRegionKind::BlockSuffix { split_stmt, .. } => Some((idx as u32, split_stmt)),
+                        mono_outline::MonoRegionKind::ColdExpr { .. } => None,
+                    }
+                }) {
+                    with alloc = self.cap_alloc {
+                        self.scope_marks.0.push(self.scope_pats.0.len() as u32);
+                        self.work.0.push(Task::ScopeEnd { expr: e, adjusted: false });
+                        self.work.0.push(Task::CallMonoOutline(r_idx));
+                    }
+                    for &s in list[..split_stmt].iter().rev() {
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Stmt(s));
+                        }
+                    }
+                    return Ok(());
+                }
+                let depth = self.scope_marks.0.len() as u32;
+                let temp_depth = u32::try_from(self.temp_marks.0.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
+                if self.is_break_target(e.ix()) {
                     let repr = self.expr_repr(e)?;
                     let res = self.join_slot(repr);
                     let exit = self.create();
-                    self.targets.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth, vals: self.vals.len() });
-                    self.target_du.push(None);
-                    self.work.push(Task::BlockExit(e));
+                    with alloc = self.cap_alloc {
+                        self.targets.0.push(Target { expr: e, header: None, exit, repr, res, depth, temp_depth, vals: self.vals.0.len() });
+                        self.target_du.0.push(None);
+                        self.work.0.push(Task::BlockExit(e));
+                    }
                 }
                 // The block's drop scope: its bindings are dropped after its value is made.
-                self.scope_marks.push(self.scope_pats.len() as u32);
-                self.work.push(Task::ScopeEnd { expr: e, adjusted: false });
+                with alloc = self.cap_alloc {
+                    self.scope_marks.0.push(self.scope_pats.0.len() as u32);
+                    self.work.0.push(Task::ScopeEnd { expr: e, adjusted: false });
+                }
                 match tail {
-                    Some(t) => self.work.push(Task::Eval(t)),
-                    None => self.work.push(Task::PushNone),
+                    Some(t) => with alloc = self.cap_alloc { self.work.0.push(Task::Eval(t)) },
+                    None => with alloc = self.cap_alloc { self.work.0.push(Task::PushNone) },
                 }
                 for &s in list.iter().rev() {
-                    self.work.push(Task::Stmt(s));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Stmt(s));
+                    }
                 }
             }
             // A condition holding a `let` (`if let`, `while let`, a let chain): walk/lets.rs.
@@ -6986,8 +8177,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.if_let(e, cond, then, else_)?;
             }
             Expr::If { cond, then, else_ } => {
-                self.work.push(Task::If { expr: e, then, else_ });
-                self.work.push(Task::Eval(cond));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::If { expr: e, then, else_ });
+                    self.work.0.push(Task::Eval(cond));
+                }
             }
             // A `let` is built as a link of its `if` condition or its match guard (walk/lets.rs
             // `if_let`, `let_guard`), never evaluated alone; reaching one here (a `let` under
@@ -7000,8 +8193,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Expr::Do(operand) => self.do_operand(e, operand)?,
             Expr::Defer(body) => {
                 if self.live {
-                    let depth = self.scope_marks.len();
-                    self.defer_scopes.push((depth, body));
+                    let depth = self.scope_marks.0.len();
+                    with alloc = self.cap_alloc {
+                        self.defer_scopes.0.push((depth, body));
+                    }
                 }
                 self.push_val(V::None, None);
             }
@@ -7031,12 +8226,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             Expr::Match { scrutinee, arms } => {
                 if self.is_uncaptured_outer_place(scrutinee)? && self.match_arms_do_not_read(scrutinee, arms)? {
-                    self.work.push(Task::Match(e, true));
-                    self.work.push(Task::PushNone);
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Match(e, true));
+                        self.work.0.push(Task::PushNone);
+                    }
                     self.discard_uncaptured_place_effects(scrutinee)?;
                     return Ok(());
                 }
-                self.work.push(Task::Match(e, false));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Match(e, false));
+                }
                 // A local that needs drop is a place expression: matched in place, not moved
                 // (codegen.md, "A `match` by value on an enum that needs drop").
                 let mut s = scrutinee;
@@ -7045,27 +8244,30 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 match self.expr(s)? {
                     Expr::Local(p) if self.local_drops(p) && self.adjust_rows(scrutinee).is_empty() => {
-                        self.work.push(Task::Place(s));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Place(s));
+                        }
                     }
                     // An unsized scrutinee (`match *w { [a, .., d] => .. }`, `w: Deref<Target =
-                    // [u8]>`, or `*s` of `s: &[u8]`): the Reference, "Match expressions": "A
-                    // match behaves differently depending on whether or not the scrutinee
-                    // expression is a place expression"; an unsized value is never copied, so
-                    // its place (`V::Unsized`, the wide pointer's memory) is what is tested.
-                    _ if self.is_place_expr(scrutinee)?
-                        && matches!(self.node_at(scrutinee, self.adjusted_ty(scrutinee)?)?, PNode::Slice(_) | PNode::Str) =>
-                    {
-                        self.work.push(Task::Place(scrutinee));
+                    // [u8]>`, `*s` of `s: &[u8]`, or `*p` of `p: &Packet`): the Reference, "Match
+                    // expressions": "A match behaves differently depending on whether or not the
+                    // scrutinee expression is a place expression"; an unsized value is never
+                    // copied, so its place (`V::Unsized`, the wide pointer's memory) is what is
+                    // tested.
+                    _ if self.is_place_expr(scrutinee)? && self.is_unsized_expr(scrutinee)? => {
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Place(scrutinee));
+                        }
                     }
                     // A place behind a pointer whose type needs drop (`matches!(*self, Ok(_))`,
                     // `match self.kind { .. }` with `self: &S`): matched in place; only a by-value
                     // binding would move (walk/moves.rs `scrutinee_in_place`).
-                    _ if self.scrutinee_in_place(scrutinee)? => self.work.push(Task::Place(scrutinee)),
+                    _ if self.scrutinee_in_place(scrutinee)? => with alloc = self.cap_alloc { self.work.0.push(Task::Place(scrutinee)) },
                     // A field of an owned local that needs drop (`match self.failed`, `self:
                     // Held`): a place the local owns, tested where it is; a by-value binding
                     // moves its part by the local's field flags (walk/moves/field_scrutinee.rs).
-                    _ if self.owned_field_scrutinee(scrutinee)?.is_some() => self.work.push(Task::Place(scrutinee)),
-                    _ => self.work.push(Task::Eval(scrutinee)),
+                    _ if self.owned_field_scrutinee(scrutinee)?.is_some() => with alloc = self.cap_alloc { self.work.0.push(Task::Place(scrutinee)) },
+                    _ => with alloc = self.cap_alloc { self.work.0.push(Task::Eval(scrutinee)) },
                 }
             }
             Expr::Loop { body } => {
@@ -7078,28 +8280,36 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // A back-edge may re-initialize any outer flagged binding that is assigned in the
                 // body; bindings never assigned stay `definitely_uninit` across the loop so
                 // already-moved parameters/locals never emit dead drop-flag reads after `.await`.
-                for (du, &is_assigned) in self.definitely_uninit.iter_mut().zip(self.assigned.iter()) {
-                    if is_assigned {
-                        *du = false;
+                for (ix, &flags) in self.pat_state.flags().iter().enumerate() {
+                    if (flags & PAT_ASSIGNED) != 0
+                        && let Some(w) = self.definitely_uninit.0.get_mut(ix >> 6)
+                    {
+                        *w &= !(1u64 << (ix & 63));
                     }
                 }
-                let depth = self.scope_marks.len() as u32;
-                let temp_depth = u32::try_from(self.temp_marks.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
-                self.targets.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth, vals: self.vals.len() });
-                self.target_du.push(None);
-                self.work.push(Task::LoopEnd(e));
-                self.work.push(Task::Discard);
-                self.work.push(Task::Eval(body));
+                let depth = self.scope_marks.0.len() as u32;
+                let temp_depth = u32::try_from(self.temp_marks.0.len()).map_err(|_| malformed("temporary scope depth past `u32`"))?;
+                with alloc = self.cap_alloc {
+                    self.targets.0.push(Target { expr: e, header: Some(header), exit, repr, res, depth, temp_depth, vals: self.vals.0.len() });
+                    self.target_du.0.push(None);
+                    self.work.0.push(Task::LoopEnd(e));
+                    self.work.0.push(Task::Discard);
+                    self.work.0.push(Task::Eval(body));
+                }
             }
             Expr::Break { value, target } => {
-                self.work.push(Task::Break(target, value.is_some()));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Break(target, value.is_some()));
+                }
                 if let Some(v) = value {
-                    self.work.push(Task::Eval(v));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Eval(v));
+                    }
                 }
             }
             Expr::Continue { target } => {
                 let t = *self
-                    .targets
+                    .targets.0
                     .iter()
                     .rev()
                     .find(|t| t.expr == target)
@@ -7120,9 +8330,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 self.push_val(V::None, None);
             }
             Expr::Return { value } => {
-                self.work.push(Task::Return(value.is_some()));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Return(value.is_some()));
+                }
                 if let Some(v) = value {
-                    self.work.push(Task::Eval(v));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Eval(v));
+                    }
                 }
             }
             Expr::Become { value } => self.eval_become(value)?,
@@ -7134,14 +8348,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     // Through a fn pointer: its value first, then the arguments, then the call
                     // (lib.rs, "Fn pointers").
                     PNode::FnPtr(..) => {
-                        self.work.push(Task::Call(e));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Call(e));
+                        }
                         for &a in list.iter().rev() {
                             if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                                self.work.push(Task::ArgCopy(a));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::ArgCopy(a));
+                                }
                             }
-                            self.work.push(Task::Eval(a));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Eval(a));
+                            }
                         }
-                        self.work.push(Task::Eval(callee));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Eval(callee));
+                        }
                         return Ok(());
                     }
                     // A closure called directly: a call of its body, the instance of its kind's
@@ -7154,20 +8376,32 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     _ if self.checked.callees.column::<0>().contains(&e) => {
                         let instance = self.method_callee(e)?;
                         let by_value_dyn = matches!(self.dyn_slot(e, instance)?, Some(DynSlot { by_value: true, .. }));
-                        self.work.push(Task::Call(e));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Call(e));
+                        }
                         for &a in list.iter().rev() {
                             if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                                self.work.push(Task::ArgCopy(a));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::ArgCopy(a));
+                                }
                             }
-                            self.work.push(Task::Eval(a));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Eval(a));
+                            }
                         }
                         if by_value_dyn {
-                            self.work.push(Task::Place(callee));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Place(callee));
+                            }
                         } else {
                             if let Repr::Agg(_) = self.adjusted_repr(callee)? {
-                                self.work.push(Task::ArgCopy(callee));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::ArgCopy(callee));
+                                }
                             }
-                            self.work.push(Task::Eval(callee));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Eval(callee));
+                            }
                         }
                         return Ok(());
                     }
@@ -7178,9 +8412,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     return self.construct(e, variant, list);
                 }
                 if let Some(which) = self.adts.intrinsic(item) {
-                    self.work.push(Task::Intrinsic(e, which));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Intrinsic(e, which));
+                    }
                     for &a in list.iter().rev() {
-                        self.work.push(Task::Eval(a));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Eval(a));
+                        }
                     }
                     return Ok(());
                 }
@@ -7188,24 +8426,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 // value it is passed (`Self::legacy_listed`).
                 let listed = self.legacy_listed(callee, item, list.len())?;
                 let by_value_dyn = matches!(self.dyn_slot(e, Instance { item, args: fn_args })?, Some(DynSlot { by_value: true, .. }));
-                self.work.push(Task::Call(e));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Call(e));
+                }
                 for (k, &a) in list.iter().enumerate().rev() {
                     if listed.contains(&(k as u32)) {
                         continue;
                     }
                     if k == 0 && by_value_dyn {
-                        self.work.push(Task::Place(a));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Place(a));
+                        }
                         continue;
                     }
                     // An aggregate argument gets its caller's copy at once, before the next
                     // argument runs.
                     if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                        self.work.push(Task::ArgCopy(a));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::ArgCopy(a));
+                        }
                     }
-                    self.work.push(Task::Eval(a));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Eval(a));
+                    }
                 }
-                self.work.push(Task::Discard);
-                self.work.push(Task::Eval(callee));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Discard);
+                    self.work.0.push(Task::Eval(callee));
+                }
             }
             // A method call is a call of the method the check picked, the receiver (with its
             // adjustments: the autoderef, the autoref) its first argument.
@@ -7213,30 +8461,46 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
                 let instance = self.method_callee(e)?;
                 let by_value_dyn = matches!(self.dyn_slot(e, instance)?, Some(DynSlot { by_value: true, .. }));
-                self.work.push(Task::Call(e));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Call(e));
+                }
                 for &a in list.iter().rev() {
                     if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                        self.work.push(Task::ArgCopy(a));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::ArgCopy(a));
+                        }
                     }
-                    self.work.push(Task::Eval(a));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Eval(a));
+                    }
                 }
                 if by_value_dyn {
-                    self.work.push(Task::Place(receiver));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Place(receiver));
+                    }
                 } else {
                     if let Repr::Agg(_) = self.adjusted_repr(receiver)? {
-                        self.work.push(Task::ArgCopy(receiver));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::ArgCopy(receiver));
+                        }
                     }
-                    self.work.push(Task::Eval(receiver));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Eval(receiver));
+                    }
                 }
             }
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
-                self.work.push(Task::Field(e));
-                self.work.push(Task::Place(base));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Field(e));
+                    self.work.0.push(Task::Place(base));
+                }
             }
             // `*x` overloaded: the dereference is `x`'s own last adjustment, so the value of `*x`
             // is `x`'s adjusted value.
             Expr::Unary { op: UnOp::Deref, operand } if self.deref_on_operand(operand) => {
-                self.work.push(Task::Eval(operand));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Eval(operand));
+                }
             }
             Expr::Unary { op: UnOp::Deref, operand } => {
                 let t = self.adjusted_ty(operand)?;
@@ -7244,8 +8508,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     PNode::Ptr(..) | PNode::Ref(..) => {}
                     _ => return Err(malformed("a dereference of other than a pointer with no overloaded dereference recorded")),
                 }
-                self.work.push(Task::Deref(e));
-                self.work.push(Task::Eval(operand));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Deref(e));
+                    self.work.0.push(Task::Eval(operand));
+                }
             }
             // walk/operators.rs: an operator with the check's callee row is that call; one
             // with none is the builtin operator, on its builtin scalar types only.
@@ -7254,41 +8520,55 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     return Ok(());
                 }
                 self.builtin_unary(e, op, operand)?;
-                self.work.push(Task::Unary(e, op));
-                self.work.push(Task::Eval(operand));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Unary(e, op));
+                    self.work.0.push(Task::Eval(operand));
+                }
             }
             Expr::Binary { op: op @ (BinOp::And | BinOp::Or), lhs, rhs } => {
-                self.work.push(Task::Short { expr: e, op, rhs });
-                self.work.push(Task::Eval(lhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Short { expr: e, op, rhs });
+                    self.work.0.push(Task::Eval(lhs));
+                }
             }
             Expr::Binary { op, lhs, rhs } => {
                 if self.push_overloaded(e)? {
                     return Ok(());
                 }
                 self.builtin_binary(e, op, lhs, rhs, false)?;
-                self.work.push(Task::Binary(e, op));
-                self.work.push(Task::Eval(rhs));
-                self.work.push(Task::Eval(lhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Binary(e, op));
+                    self.work.0.push(Task::Eval(rhs));
+                    self.work.0.push(Task::Eval(lhs));
+                }
             }
             // `_ = rhs` is `{ let _ = rhs; }` (the Reference, "Destructuring assignments";
             // walk/discard.rs), its value `()`.
             Expr::Assign { lhs, rhs } if self.assigns_to_underscore(lhs)? => {
-                self.work.push(Task::PushNone);
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::PushNone);
+                }
                 self.discard(rhs)?;
             }
             // The right side first, then the place: Rust's order for a primitive assignment.
             Expr::Assign { lhs, rhs } => {
                 self.refuse_mut_through_overloaded_index(lhs)?;
-                self.work.push(Task::Assign(e));
-                self.work.push(Task::Place(lhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Assign(e));
+                    self.work.0.push(Task::Place(lhs));
+                }
                 // An aggregate right side is a place read late, at the store: copied first when
                 // building the left side's place could write it (`a[f()] = b`).
                 if let Repr::Agg(_) = self.adjusted_repr(rhs)?
                     && !self.effect_free_place(lhs)?
                 {
-                    self.work.push(Task::ArgCopy(rhs));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::ArgCopy(rhs));
+                    }
                 }
-                self.work.push(Task::Eval(rhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Eval(rhs));
+                }
             }
             Expr::AssignOp { op, lhs, rhs } => {
                 self.refuse_mut_through_overloaded_index(lhs)?;
@@ -7296,9 +8576,11 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     return Ok(());
                 }
                 self.builtin_binary(e, op, lhs, rhs, true)?;
-                self.work.push(Task::AssignOp(e, op));
-                self.work.push(Task::Place(lhs));
-                self.work.push(Task::Eval(rhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::AssignOp(e, op));
+                    self.work.0.push(Task::Place(lhs));
+                    self.work.0.push(Task::Eval(rhs));
+                }
             }
             // The Reference, "Constant promotion": a borrow the checker promoted is of a
             // `'static` slot: the address of the value's constant row (walk/promote.rs).
@@ -7307,12 +8589,23 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 if mutbl == Mutbl::Mut {
                     self.refuse_mut_through_overloaded_index(operand)?;
                 }
-                self.work.push(Task::Ref);
-                self.work.push(Task::Place(operand));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::Place(operand));
+                }
+            }
+            Expr::OutRef { operand } => {
+                self.refuse_mut_through_overloaded_index(operand)?;
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::Place(operand));
+                }
             }
             Expr::Cast { operand, .. } => {
-                self.work.push(Task::Cast(e));
-                self.work.push(Task::Eval(operand));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Cast(e));
+                    self.work.0.push(Task::Eval(operand));
+                }
             }
             Expr::Struct { base: blaze_typeck::StructBase::Expr(_), .. }
             | Expr::Record { base: blaze_typeck::StructBase::Expr(_), .. } => self.struct_update(e)?,
@@ -7330,10 +8623,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 match repr {
                     // A zero-sized struct: its fields are evaluated, in order, for their effects.
                     Repr::None => {
-                        self.work.push(Task::PushNone);
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::PushNone);
+                        }
                         for init in inits.iter().rev() {
-                            self.work.push(Task::Discard);
-                            self.work.push(Task::Eval(init.expr));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Discard);
+                                self.work.0.push(Task::Eval(init.expr));
+                            }
                         }
                     }
                     Repr::Agg(l) => {
@@ -7345,22 +8642,33 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         };
                         let (first, len, tag) = self.variant_rows(l, variant)?;
                         // A union literal names exactly one field (the reference, "Unions").
-                        let named = if self.layouts[l as usize].is_union { 1 } else { len as usize };
+                        let named = if self.layouts.0[l as usize].is_union { 1 } else { len as usize };
                         // With defaults: the fields written and those taken from defaults.
                         let taken = if defaults { self.checked.default_fields_of(e).0.len() } else { 0 };
                         if inits.len() + taken != named {
                             return Err(malformed("a struct literal that does not name every field, or a union literal not one"));
                         }
-                        if self.co.is_some() {
+                        if self.co.is_some()
+                            || self.layouts.0[l as usize].shape.witness_enum()
+                            || tag.is_some_and(|id| self.ls.is_tbi_top_byte(id))
+                        {
                             if defaults {
-                                self.work.push(Task::InitDefaults(e));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::InitDefaults(e));
+                                }
                             }
-                            self.work.push(Task::BuildAgg { expr: e, l, variant });
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::BuildAgg { expr: e, l, variant });
+                            }
                             for init in inits.iter().rev() {
                                 if let Repr::Agg(_) = self.adjusted_repr(init.expr)? {
-                                    self.work.push(Task::ArgCopy(init.expr));
+                                    with alloc = self.cap_alloc {
+                                        self.work.0.push(Task::ArgCopy(init.expr));
+                                    }
                                 }
-                                self.work.push(Task::Eval(init.expr));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::Eval(init.expr));
+                                }
                             }
                             return Ok(());
                         }
@@ -7372,30 +8680,36 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         // Partly built while its fields run, owned part by part
                         // (walk/val_stack.rs); one value once the last is stored.
                         self.push_literal(at);
-                        self.work.push(Task::LitBuilt { l });
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::LitBuilt { l });
+                        }
                         // Runs last: the defaults are constants, stored once every written
                         // field's expression has run (as their operands are in MIR).
                         if defaults {
-                            self.work.push(Task::InitDefaults(e));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::InitDefaults(e));
+                            }
                         }
                         let at_slot = self.value_slot(at.0);
                         let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
                         let can_sub_dest = self.live
                             && at_slot.is_some()
-                            && self.layouts.get(l_ix).is_some_and(|row| !row.needs_drop && !row.placed);
+                            && self.layouts.0.get(l_ix).is_some_and(|row| !row.needs_drop && !row.placed);
                         for init in inits.iter().rev() {
                             let row = (first..first + len)
-                                .find(|&i| self.layout_fields[i as usize].0 == init.name)
+                                .find(|&i| self.layout_fields.0[i as usize].0 == init.name)
                                 .ok_or(malformed("a struct literal naming a field its struct lacks"))?;
                             let row_ix = usize::try_from(row).map_err(|_| malformed("a field row past `usize`"))?;
-                            let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
+                            let &(_, off, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
                             if can_sub_dest
                                 && let Some(slot) = at_slot
                             {
                                 self.try_sub_dest(init.expr, slot, at.1, off, frepr)?;
                             }
-                            self.work.push(Task::InitAt { off, repr: frepr });
-                            self.work.push(Task::Eval(init.expr));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::InitAt { off, repr: frepr });
+                                self.work.0.push(Task::Eval(init.expr));
+                            }
                         }
                     }
                     _ => return Err(unsupported(e, "a struct literal of other than a struct")),
@@ -7407,25 +8721,35 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 match repr {
                     // `()` or a zero-sized aggregate: the elements are evaluated for their effects.
                     Repr::None => {
-                        self.work.push(Task::PushNone);
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::PushNone);
+                        }
                         for &x in list.iter().rev() {
-                            self.work.push(Task::Discard);
-                            self.work.push(Task::Eval(x));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Discard);
+                                self.work.0.push(Task::Eval(x));
+                            }
                         }
                     }
                     Repr::Agg(l) => {
                         if self.co.is_some() {
-                            self.work.push(Task::BuildAgg { expr: e, l, variant: 0 });
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::BuildAgg { expr: e, l, variant: 0 });
+                            }
                             for &x in list.iter().rev() {
                                 if let Repr::Agg(_) = self.adjusted_repr(x)? {
-                                    self.work.push(Task::ArgCopy(x));
+                                    with alloc = self.cap_alloc {
+                                        self.work.0.push(Task::ArgCopy(x));
+                                    }
                                 }
-                                self.work.push(Task::Eval(x));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::Eval(x));
+                                }
                             }
                             return Ok(());
                         }
                         let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
-                        let (shape, no_drop) = match self.layouts.get(l_ix) {
+                        let (shape, no_drop) = match self.layouts.0.get(l_ix) {
                             Some(row) => (row.shape, !row.needs_drop && !row.placed),
                             None => return Err(malformed("a layout past `layouts`")),
                         };
@@ -7436,7 +8760,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         // Partly built while its elements run, owned element by element
                         // (walk/val_stack.rs).
                         self.push_literal(at);
-                        self.work.push(Task::LitBuilt { l });
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::LitBuilt { l });
+                        }
                         let at_slot = self.value_slot(at.0);
                         let can_sub_dest = self.live && at_slot.is_some() && no_drop;
                         for (i, &x) in list.iter().enumerate().rev() {
@@ -7444,7 +8770,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             let (off, frepr) = match shape {
                                 Shape::Fields { first, len } if i_u32 < len => {
                                     let row_ix = usize::try_from(first.saturating_add(i_u32)).map_err(|_| malformed("a tuple field index past `usize`"))?;
-                                    let &(_, off, frepr) = self.layout_fields.get(row_ix).ok_or(malformed("a tuple field past `layout_fields`"))?;
+                                    let &(_, off, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a tuple field past `layout_fields`"))?;
                                     (off, frepr)
                                 }
                                 Shape::Array { elem, len, stride } if i_u32 < len => {
@@ -7458,16 +8784,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                             {
                                 self.try_sub_dest(x, slot, at.1, off, frepr)?;
                             }
-                            self.work.push(Task::InitAt { off, repr: frepr });
-                            self.work.push(Task::Eval(x));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::InitAt { off, repr: frepr });
+                                self.work.0.push(Task::Eval(x));
+                            }
                         }
                     }
                     _ => return Err(malformed("a tuple or array literal of a scalar type")),
                 }
             }
             Expr::Repeat { elem, .. } => {
-                self.work.push(Task::Repeat(e));
-                self.work.push(Task::Eval(elem));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Repeat(e));
+                    self.work.0.push(Task::Eval(elem));
+                }
             }
             Expr::Index { .. } => self.push_index(e, true)?,
             // Its environment, built from the captured bindings (closure.rs).
@@ -7726,7 +9056,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     fn call(&mut self, e: ExprId) -> Result<(), BuildError> {
         // The arguments in order (a method's receiver first) and the callee instance: its item
         // and its call's arguments, grounded at this instance's.
-        let mut list = Vec::new_in(self.alloc);
+        let mut list = guard(CapVec::new(), self.cap_alloc);
         // An overloaded call (`f(x)` through `Fn*`): its arguments are written apart already,
         // the fields of the trait method's tuple, so none is spread.
         let mut overloaded = false;
@@ -7739,18 +9069,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         // Only the value arguments: the listed ones were not evaluated (`expr`'s
                         // `Expr::Call` arm), they are in `args` as const generics.
                         let listed = self.legacy_listed(callee, item, written.len())?;
-                        list.extend(written.iter().enumerate().filter(|&(k, _)| !listed.contains(&(k as u32))).map(|(_, &a)| a));
+                        with alloc = self.cap_alloc {
+                            list.0.extend_from_iter(written.iter().enumerate().filter(|&(k, _)| !listed.contains(&(k as u32))).map(|(_, &a)| a));
+                        }
                         Instance { item, args }
                     }
                     PNode::FnPtr(sig_list, header) => {
-                        list.extend_from_slice(written);
+                        with alloc = self.cap_alloc {
+                            list.0.extend_from_slice(written);
+                        }
                         let declared = if header.c_variadic {
                             let len = self.ground.view().list(sig_list).map_err(|_| malformed("a fn pointer past the ground table"))?.len();
                             Some(len.saturating_sub(1))
                         } else {
                             None
                         };
-                        return self.call_pointer(e, &list, header.abi, declared);
+                        return self.call_pointer(e, &list.0, header.abi, declared);
                     }
                     // A closure called directly (closure.rs `push_closure_call`).
                     PNode::Closure { .. } if !self.through_fn_trait(e) => return self.closure_call(e, callee, written),
@@ -7758,54 +9092,95 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     // the callee (adjusted: borrowed for `call` and `call_mut`) its `self`.
                     _ => {
                         overloaded = true;
-                        list.push(callee);
-                        list.extend_from_slice(written);
+                        with alloc = self.cap_alloc {
+                            list.0.push(callee);
+                        }
+                        with alloc = self.cap_alloc {
+                            list.0.extend_from_slice(written);
+                        }
                         self.method_callee(e)?
                     }
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                list.push(receiver);
-                list.extend_from_slice(self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?);
+                with alloc = self.cap_alloc {
+                    list.0.push(receiver);
+                }
+                with alloc = self.cap_alloc {
+                    list.0.extend_from_slice(self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?);
+                }
                 self.method_callee(e)?
             }
             _ => return Err(malformed("a call task on another expression")),
         };
+        if let Some((witness_val, slot)) = self.witness_call_slot(e, instance)? {
+            return self.witness_call(e, instance, &list.0, witness_val, slot, overloaded);
+        }
         if let Some(DynSlot { slot, by_value, .. }) = self.dyn_slot(e, instance)? {
             // A "rust-call" method called with its tuple written whole (`(**self).call_mut(args)`
             // in core's `impl FnMut<A> for &mut F` at `F = dyn FnMut(..)`): the slot's fn takes
             // the tuple's fields apart, as a direct call does (`spread_tuple`).
             let spread = !overloaded && self.adts.abi(instance.item) == Some(Abi::RustCall);
-            return self.dyn_call(e, instance, &list, slot, spread, by_value);
+            return self.dyn_call(e, instance, &list.0, slot, spread, by_value);
         }
         let item = instance.item;
+        if !self.witness_bounds_spec.0.is_empty()
+            && let Some(builtin) = self.adts.witness_builtin(item)
+            && self.witness_builtin_call(e, instance, &list.0, builtin)?
+        {
+            return Ok(());
+        }
+        // Direct call to `drop_glue::<T>` / `drop_in_place::<T>` when `!needs_drop::<T>()`:
+        // elide statically (zero LIR call instructions, zero `built.refs` entries). The pointer
+        // argument was already evaluated onto `self.vals` (preserving any side effects in the
+        // pointer expression); pop it and yield `()`.
+        if self.adts.lang_fn(DROP_FN) == Some(item)
+            && list.0.len() == 1
+            && self.checked.call_using_args_of(e).is_empty()
+            && let Ok(&[g]) = self.ground.view().list(instance.args)
+            && !self.needs_drop(g).map_err(|error| Self::ty_err(e, error))?
+        {
+            self.pop_val();
+            self.push_val(V::None, None);
+            return Ok(());
+        }
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
-        let n = list.len();
-        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let n = list.0.len();
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
         // A C-variadic callee: its declared count splits the arguments (walk/c_variadic.rs).
         let declared = self.adts.c_variadic(item).map(|d| d as usize);
         if declared.is_some() {
             Self::c_variadic_abi(e, abi, self.adts.nounwind(item))?;
         }
-        for (k, &a) in list.iter().enumerate() {
+        for (k, &a) in list.0.iter().enumerate() {
             let t = self.adjusted_ty(a)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
             let repr = self.repr_at(a, t)?;
-            reprs.push(repr);
-            passes.push(match declared {
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+            }
+            let pass = match declared {
                 Some(d) if k >= d => self.unnamed_c_pass(a, g, repr)?,
                 _ => self.pass(g, repr, abi, Some(item))?,
-            });
+            };
+            with alloc = self.cap_alloc {
+                passes.0.push(pass);
+            }
         }
         if abi == Abi::RustCall && !overloaded {
-            self.spread_tuple(&mut reprs, &mut passes)?;
+            self.spread_tuple(&mut reprs.0, &mut passes.0)?;
         }
+        self.emit_call_using_args(e, item, abi, &mut reprs.0, &mut passes.0)?;
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
         let rrepr = self.repr_at(e, ty)?;
         let rpass = self.pass(g, rrepr, abi, Some(item))?;
-        self.call_instance(Some(e), instance, &reprs, &passes, declared, rrepr, rpass)?;
+        self.call_instance(Some(e), instance, &reprs.0, &passes.0, declared, rrepr, rpass)?;
         if let PNode::Never = self.node_at(e, ty)? {
             self.pop_val();
             self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));
@@ -7815,10 +9190,303 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         Ok(())
     }
 
+    /// Emits any resolved trailing `using` capability arguments for call or dynamic call `e`
+    /// onto `self.vals`, appending their representations and ABI passes to `reprs` and `passes`.
+    fn emit_call_using_args(
+        &mut self,
+        e: ExprId,
+        item: ItemKey,
+        abi: Abi,
+        reprs: &mut CapVec<Repr>,
+        passes: &mut CapVec<Pass>,
+    ) -> Result<(), BuildError> {
+        let using_args_slice = self.checked.call_using_args_of(e);
+        if using_args_slice.is_empty() {
+            return Ok(());
+        }
+        let mut using_args = Vec::with_capacity_in(using_args_slice.len(), self.alloc);
+        using_args.extend_from_slice(using_args_slice);
+        for arg in using_args {
+            match arg.pass {
+                UsingPassMode::CopyLocal => {
+                    if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                        self.push_val(v, None);
+                    } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        self.moved(e, arg.binding)?;
+                        let at = self.home(home);
+                        let v = self.load(repr, at);
+                        self.push_val(v, None);
+                    } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                        self.push_val(V::None, None);
+                    } else {
+                        return Err(malformed("a `using` capability local used before its binding"));
+                    }
+                }
+                UsingPassMode::Borrow { .. } => {
+                    if let Some((home, _)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        let at = self.home(home);
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                        let at = self.uncaptured_zst_place(arg.binding)?;
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else {
+                        return Err(malformed("a borrowed `using` capability local without a stack slot"));
+                    }
+                }
+                UsingPassMode::Reborrow { .. } => {
+                    if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                        self.push_val(v, None);
+                    } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        let at = self.home(home);
+                        let v = self.load(repr, at);
+                        self.push_val(v, None);
+                    } else {
+                        return Err(malformed("a reborrowed `using` capability local used before its binding"));
+                    }
+                }
+                UsingPassMode::Convert { fn_key, reborrow } => {
+                    let binding_ty = self
+                        .checked
+                        .local_ty
+                        .get(arg.binding.ix())
+                        .copied()
+                        .ok_or(malformed("a `using` capability local past `local_ty`"))?;
+                    let g_binding = self.ground_ty(binding_ty).map_err(|error| Self::ty_err(e, error))?;
+                    let g_provider = if reborrow {
+                        match self.ground_node(g_binding).map_err(|error| Self::ty_err(e, error))? {
+                            PNode::Ref(_, inner) => inner,
+                            _ => return Err(malformed("a reborrowed `Provide` capability local that is not a reference")),
+                        }
+                    } else {
+                        g_binding
+                    };
+                    if reborrow {
+                        if let Some(v) = self.pat_state.ssa_locals().get(arg.binding.ix()).copied().flatten() {
+                            self.push_val(v, None);
+                        } else if let Some((home, repr)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                            let at = self.home(home);
+                            let v = self.load(repr, at);
+                            self.push_val(v, None);
+                        } else {
+                            return Err(malformed("a reborrowed `Provide` capability local used before its binding"));
+                        }
+                    } else if let Some((home, _)) = self.pat_state.slots().get(arg.binding.ix()).copied().flatten() {
+                        let at = self.home(home);
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else if self.is_outer_local(arg.binding)? && self.local_repr(arg.binding)? == Repr::None {
+                        let at = self.uncaptured_zst_place(arg.binding)?;
+                        let addr = self.address(at);
+                        self.push_val(V::Scalar(addr), None);
+                    } else {
+                        return Err(malformed("a `Provide` capability local without a stack slot"));
+                    }
+                    let g_target = self.ground_ty(arg.target_ty).map_err(|error| Self::ty_err(e, error))?;
+                    let g_ref_provider = self
+                        .ground
+                        .intern(PNode::Ref(Mutbl::Not, g_provider))
+                        .map_err(|_| malformed("the ground table is full"))?;
+                    let arepr = self.repr(g_ref_provider).map_err(|error| Self::ty_err(e, error))?;
+                    let rrepr = self.repr(g_target).map_err(|error| Self::ty_err(e, error))?;
+                    let p_abi = self.adts.abi(fn_key).ok_or(BuildError::NoAbi { item: fn_key })?;
+                    let apass = self.pass(g_ref_provider, arepr, p_abi, Some(fn_key))?;
+                    let rpass = self.pass(g_target, rrepr, p_abi, Some(fn_key))?;
+                    let p_args = self
+                        .ground
+                        .intern_list(&[g_provider, g_target])
+                        .map_err(|_| malformed("the ground table is full"))?;
+                    self.call_instance(
+                        Some(e),
+                        Instance { item: fn_key, args: p_args },
+                        &[arepr],
+                        &[apass],
+                        None,
+                        rrepr,
+                        rpass,
+                    )?;
+                }
+            }
+            let g = self.ground_ty(arg.target_ty).map_err(|error| Self::ty_err(e, error))?;
+            let repr = self.repr_at(e, arg.target_ty)?;
+            with alloc = self.cap_alloc {
+                reprs.push(repr);
+                passes.push(self.pass(g, repr, abi, Some(item))?);
+            }
+        }
+        Ok(())
+    }
+
     /// The slot of `instance` when it is a dynamic call: a method of the object's principal or
     /// of a trait above it, with `Self` (its first argument) a trait object. The checker records
     /// no other mark (codegen.md, "Trait objects"). A trait implemented for a `dyn` type by an
     /// impl, or a generic fn at `T = dyn Tr`, has no slot there: an ordinary call.
+    /// Returns `true` iff `param_index` has at least one active `*const PolyWitness` bound in
+    /// this `build_witness_body` session.
+    fn has_witness_bound_for(&self, param_index: u32) -> bool {
+        self.witness_bounds_spec.0.iter().any(|b| b.param_index == param_index)
+    }
+
+    /// Returns the hidden `*const PolyWitness` SSA value for `param_index` in the current
+    /// witness-parameterized body.
+    fn witness_val_for_opt(&self, param_index: u32) -> Option<Value> {
+        self.witness_params.0.iter().find(|&&(b, _)| b.param_index == param_index).map(|&(_, v)| v)
+    }
+
+    fn witness_val_for(&self, param_index: u32) -> Result<Value, BuildError> {
+        self.witness_val_for_opt(param_index)
+            .ok_or(malformed("a by-value witness parameter missing its hidden witness table"))
+    }
+
+    /// If `repr` is a Phase 3 by-value witness-erased generic parameter (`Shape::WitnessByVal`),
+    /// returns its `param_index`.
+    fn witness_byval_param(&self, repr: Repr) -> Option<u32> {
+        let Repr::Agg(l) = repr else { return None };
+        match self.layouts.0[l as usize].shape {
+            Shape::WitnessByVal { param_index } => Some(param_index),
+            _ => None,
+        }
+    }
+
+    /// Interns a dynamic-size `Shape::WitnessByVal` layout row for ground type `g` and
+    /// `param_index`.
+    fn witness_byval_layout(&mut self, g: PTy, param_index: u32) -> u32 {
+        if let Some(found) = self.find_layout(g) {
+            return found;
+        }
+        let idx = self.layouts.0.len() as u32;
+        with alloc = self.cap_alloc {
+            self.layouts.0.push(Layout {
+                id: LayoutId(u32::MAX),
+                ty: g,
+                size: 0,
+                align: 0,
+                leaves: u64::MAX,
+                shape: Shape::WitnessByVal { param_index },
+                needs_drop: true,
+                placed: true,
+                drop_fn: None,
+                is_union: false,
+            });
+        }
+        idx
+    }
+
+    fn dyn_alloc_witness(&mut self, repr: Repr) -> Result<Value, BuildError> {
+        let (size, align) = self.runtime_size_align(repr).ok_or(malformed("a dynamic layout missing its witness"))?;
+        Ok(self.b.dyn_alloca(size, align))
+    }
+
+    /// Resolves a trait method call inside a 1× witness-parameterized generic body (`build_witness_body`)
+    /// to `(hidden_witness_ptr, vtable_slot)`. Returns `Ok(None)` for ordinary non-witness calls.
+    fn witness_call_slot(&mut self, e: ExprId, instance: Instance) -> Result<Option<(Value, u32)>, BuildError> {
+        if self.witness_params.0.is_empty() {
+            return Ok(None);
+        }
+        let ungrounded_list = if let Some(at) = self.checked.callees.column::<0>().iter().position(|&x| x == e) {
+            self.checked.callees.column::<2>()[at]
+        } else if let Expr::Call { callee, .. } = self.expr(e)? {
+            let t = self.adjusted_ty(callee)?;
+            match self.types.node(t) {
+                Ok(PNode::FnDef(_, generic)) => generic,
+                _ => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        let ungrounded = self
+            .types
+            .list(ungrounded_list)
+            .map_err(|_| malformed("a witness call's generic arguments past the record's types"))?;
+        let Some(&self_ty) = ungrounded.first() else {
+            return Ok(None);
+        };
+        let Ok(PNode::Param(param_idx)) = self.types.node(self_ty) else {
+            return Ok(None);
+        };
+        let mut grounded_tail = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(ungrounded.len().saturating_sub(1)), self.cap_alloc)
+        };
+        for &arg in ungrounded.iter().skip(1) {
+            let g = self.ground_ty(arg).map_err(|error| Self::ty_err(e, error))?;
+            with alloc = self.cap_alloc {
+                grounded_tail.0.push(g);
+            }
+        }
+        let adts = self.adts;
+        for &(bound, witness_val) in self.witness_params.0.iter() {
+            if bound.param_index != param_idx {
+                continue;
+            }
+            let bound_args = self
+                .ground
+                .view()
+                .list(bound.args)
+                .map_err(|_| malformed("a poly-witness bound's arguments past the ground table"))?;
+            if bound_args != grounded_tail.0.as_slice() {
+                continue;
+            }
+            let shape = crate::vtable::Shape::of(bound.principal, |t| adts.object_trait(t), self.scratch)
+                .map_err(|error| BuildError::Vtable { at: Some(e), error })?;
+            if let Some((slot, false)) = shape.slot_info(instance.item) {
+                return Ok(Some((witness_val, slot)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lowers a witness-table indirect trait method call inside a 1× witness-parameterized generic
+    /// body: loads the concrete method fn pointer from `witness_val + 8 * (WITNESS_HEADER_WORDS + slot)`
+    /// and invokes it via existing `Op::CallIndirect` (`emit_call(Callee::Pointer(f), ...)`).
+    fn witness_call(
+        &mut self,
+        e: ExprId,
+        instance: Instance,
+        list: &[ExprId],
+        witness_val: Value,
+        slot: u32,
+        overloaded: bool,
+    ) -> Result<(), BuildError> {
+        let item = instance.item;
+        let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
+        let n = list.len();
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
+        for &a in list.iter() {
+            let t = self.adjusted_ty(a)?;
+            let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
+            let repr = self.repr_at(a, t)?;
+            let pass = self.pass(g, repr, abi, Some(item))?;
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+                passes.0.push(pass);
+            }
+        }
+        if abi == Abi::RustCall && !overloaded {
+            self.spread_tuple(&mut reprs.0, &mut passes.0)?;
+        }
+        self.emit_call_using_args(e, item, abi, &mut reprs.0, &mut passes.0)?;
+        let ty = self.expr_ty(e)?;
+        let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
+        let rrepr = self.repr_at(e, ty)?;
+        let rpass = self.pass(g, rrepr, abi, Some(item))?;
+        let off = crate::vtable::PolyWitness::method_offset(slot)?;
+        let f = self.b.load(Ty::PTR, Flags::NONE, witness_val, off, MemAttrs::aligned(3));
+        self.emit_call(Callee::Pointer(f), &reprs.0, &passes.0, rrepr, rpass)?;
+        if let PNode::Never = self.node_at(e, ty)? {
+            self.pop_val();
+            self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));
+            self.dead_block();
+            self.push_val(V::None, None);
+        }
+        Ok(())
+    }
+
     fn dyn_slot(&mut self, e: ExprId, instance: Instance) -> Result<Option<DynSlot>, BuildError> {
         let view = self.ground.view();
         let Some(&self_ty) = view.list(instance.args).map_err(|_| malformed("a callee's arguments past the ground table"))?.first() else {
@@ -7868,13 +9536,19 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let item = instance.item;
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
         let n = list.len();
-        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
         let mut wide = Repr::None;
         for (i, &a) in list.iter().enumerate() {
             if i == 0 && by_value {
-                reprs.push(Repr::Ptr);
-                passes.push(self.rust_pass(Repr::Ptr)?);
+                with alloc = self.cap_alloc {
+                    reprs.0.push(Repr::Ptr);
+                    passes.0.push(self.rust_pass(Repr::Ptr)?);
+                }
                 continue;
             }
             let t = self.adjusted_ty(a)?;
@@ -7884,21 +9558,23 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 g = self.thin_receiver(a, g)?;
             }
             let repr = self.repr(g).map_err(|error| Self::ty_err(a, error))?;
-            reprs.push(repr);
-            passes.push(self.pass(g, repr, abi, Some(item))?);
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+                passes.0.push(self.pass(g, repr, abi, Some(item))?);
+            }
         }
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
         let rrepr = self.repr_at(e, ty)?;
         let rpass = self.pass(g, rrepr, abi, Some(item))?;
-        let at = self.vals.len().checked_sub(n).ok_or(malformed("a dynamic call's receiver missing from the value stack (a build bug)"))?;
+        let at = self.vals.0.len().checked_sub(n).ok_or(malformed("a dynamic call's receiver missing from the value stack (a build bug)"))?;
         if spread {
             if n < 2 {
                 return Err(malformed("a \"rust-call\" method of a trait object called without its tuple of arguments"));
             }
-            self.spread_tuple(&mut reprs, &mut passes)?;
+            self.spread_tuple(&mut reprs.0, &mut passes.0)?;
         }
-        let recv_slot = self.vals.get_mut(at).ok_or(malformed("a dynamic call's receiver missing from the value stack (a build bug)"))?;
+        let recv_slot = self.vals.0.get_mut(at).ok_or(malformed("a dynamic call's receiver missing from the value stack (a build bug)"))?;
         let v = core::mem::replace(recv_slot, V::None);
         let (data, vt) = if by_value {
             let V::Unsized(p, off) = v else {
@@ -7908,7 +9584,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             let data = self.scalar(data, Ty::PTR)?;
             let vt = self.load(Repr::Ptr, (p, off + 8));
             let vt = self.scalar(vt, Ty::PTR)?;
-            if let Some(slot) = self.vals.get_mut(at) {
+            if let Some(slot) = self.vals.0.get_mut(at) {
                 *slot = V::Scalar(data);
             }
             // Clear the owning `Box`'s `[Deref]` bit right before entering the call so an unwind
@@ -7923,7 +9599,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             let data = self.scalar(data, Ty::PTR)?;
             let vt = self.load(Repr::Ptr, (place.0, place.1 + 8));
             let vt = self.scalar(vt, Ty::PTR)?;
-            let r0 = *reprs.first().ok_or(malformed("a dynamic call without a receiver representation"))?;
+            let r0 = *reprs.0.first().ok_or(malformed("a dynamic call without a receiver representation"))?;
             let recv_val = match r0 {
                 Repr::Ptr => V::Scalar(data),
                 Repr::Agg(_) => {
@@ -7933,12 +9609,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 _ => return Err(malformed("a thin receiver held as other than a pointer or an aggregate")),
             };
-            if let Some(slot) = self.vals.get_mut(at) {
+            if let Some(slot) = self.vals.0.get_mut(at) {
                 *slot = recv_val;
             }
             (data, vt)
         };
         let _ = data;
+        // G5: Thread any resolved `using` capability arguments through the `dyn Trait` vtable call.
+        self.emit_call_using_args(e, item, abi, &mut reprs.0, &mut passes.0)?;
         let off = 8 * (crate::vtable::HEADER_WORDS + slot);
         let off = i32::try_from(off).map_err(|_| malformed("a vtable slot past 2^31 bytes"))?;
         let f = self.b.load(Ty::PTR, Flags::NONE, vt, off, MemAttrs::aligned(3));
@@ -7953,11 +9631,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 });
             }
             let loc = self.call_location(Some(e), item)?;
-            reprs.push(Repr::Ptr);
-            passes.push(track_caller::PASS);
+            with alloc = self.cap_alloc {
+                reprs.0.push(Repr::Ptr);
+                passes.0.push(track_caller::PASS);
+            }
             self.push_val(V::Scalar(loc), None);
         }
-        self.emit_call(Callee::Pointer(f), &reprs, &passes, rrepr, rpass)?;
+        self.emit_call(Callee::Pointer(f), &reprs.0, &passes.0, rrepr, rpass)?;
         if let PNode::Never = self.node_at(e, ty)? {
             self.pop_val();
             self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));
@@ -7979,14 +9659,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             PNode::Ptr(m, _) => PNode::Ptr(m, unit),
             PNode::Adt(k, l) if self.adts.lang_adt(LangItem::OwnedBox) == Some(k) => {
                 let view = self.ground.view();
-                let mut args = Vec::new_in(self.alloc);
+                let mut args = guard(CapVec::new(), self.cap_alloc);
                 for &t in view.list(l).map_err(|_| malformed("a type's arguments past the ground table"))? {
-                    args.push(match view.node(t) {
-                        Ok(PNode::Dynamic(_)) => unit,
-                        _ => t,
-                    });
+                    with alloc = self.cap_alloc {
+                        args.0.push(match view.node(t) {
+                            Ok(PNode::Dynamic(_)) => unit,
+                            _ => t,
+                        });
+                    }
                 }
-                PNode::Adt(k, self.ground.intern_list(&args).map_err(full)?)
+                PNode::Adt(k, self.ground.intern_list(&args.0).map_err(full)?)
             }
             _ => return Err(unsupported(a, "a dynamic receiver whose ABI field is neither a pointer nor the owned box")),
         };
@@ -8012,7 +9694,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
 
     /// Call `e` through a fn pointer of ABI `abi`: the pointer under the arguments `list` on
     /// the stack; the signature lowered from the arguments' and the result's types, by the
-    /// pointer's ABI (lib.rs, "Fn pointers").
+    /// pointer's ABI (lib.rs, "Fn pointers"). AAPCS64 HFA arguments (`1..=4` `f32`/`f64` lanes,
+    /// `<= 8` total FP registers) are flattened into consecutive scalar float LIR operands so they
+    /// land directly in `s0..s7` / `d0..d7`.
     fn call_pointer(&mut self, e: ExprId, list: &[ExprId], raw_abi: blaze_typeck::Abi, declared: Option<usize>) -> Result<(), BuildError> {
         let abi = pointer_abi(raw_abi).ok_or_else(|| unsupported(e, "a fn pointer outside the Rust, rust-call and C-family calling conventions"))?;
         let nounwind = matches!(raw_abi, blaze_typeck::Abi::C | blaze_typeck::Abi::System);
@@ -8020,28 +9704,131 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             Self::c_variadic_abi(e, abi, Some(nounwind))?;
         }
         let n = list.len();
-        let mut reprs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-        let mut passes = blaze_own::Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
+        let mut wpasses = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(n), self.cap_alloc)
+        };
+        let mut has_hfa = false;
+        let mut nsrn = 0u8;
         for (i, &a) in list.iter().enumerate() {
             let t = self.adjusted_ty(a)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
             let repr = self.repr_at(a, t)?;
-            reprs.push(repr);
-            let pass = if declared.is_some_and(|d| i >= d) { Self::vararg_pass(a, repr)? } else { self.pass(g, repr, abi, None)? };
-            passes.push(pass);
-        }
-        if abi == Abi::RustCall {
-            self.spread_tuple(&mut reprs, &mut passes)?;
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+            }
+            let wp = if declared.is_some_and(|d| i >= d) {
+                WalkPass::Plain(Self::vararg_pass(a, repr)?)
+            } else {
+                self.pass_with_hfa(g, repr, abi, None)?
+            };
+            match wp {
+                WalkPass::Plain(Pass::Scalar { ty: Ty::F16 | Ty::F32 | Ty::F64 | Ty::F128, .. }) => {
+                    if declared.is_none_or(|d| i < d) {
+                        nsrn = nsrn.saturating_add(1).min(8);
+                    }
+                }
+                WalkPass::Plain(_) => {}
+                WalkPass::Hfa { count, .. } => {
+                    if nsrn.saturating_add(count) > 8 {
+                        return Err(BuildError::CAbi {
+                            item: None,
+                            why: "a homogeneous float aggregate past the 8 floating-point argument registers (d0..d7 / s0..s7)",
+                        });
+                    }
+                    nsrn += count;
+                    has_hfa = true;
+                }
+            }
+            with alloc = self.cap_alloc {
+                wpasses.0.push(wp);
+            }
         }
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
         let rrepr = self.repr_at(e, ty)?;
-        let rpass = self.pass(g, rrepr, abi, None)?;
-        // The pointer is under the arguments: taken out, so the arguments are the top ones.
-        let at = self.vals.len().checked_sub(reprs.len() + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
-        let p = self.remove_val(at);
-        let p = self.scalar(p, Ty::PTR)?;
-        self.emit_call_from(Callee::Pointer(p), &reprs, &passes, declared, nounwind, rrepr, rpass)?;
+        let rpass = match self.pass_with_hfa(g, rrepr, abi, None)? {
+            WalkPass::Plain(p) => p,
+            WalkPass::Hfa { ty, count } => Pass::Hfa { ty, count },
+        };
+        if !has_hfa {
+            let mut passes = with alloc = self.cap_alloc {
+                guard(CapVec::with_capacity(wpasses.0.len()), self.cap_alloc)
+            };
+            for wp in wpasses.0.iter().copied() {
+                if let WalkPass::Plain(p) = wp {
+                    with alloc = self.cap_alloc {
+                        passes.0.push(p);
+                    }
+                }
+            }
+            if abi == Abi::RustCall {
+                self.spread_tuple(&mut reprs.0, &mut passes.0)?;
+            }
+            // The pointer is under the arguments: taken out, so the arguments are the top ones.
+            let at = self.vals.0.len().checked_sub(reprs.0.len() + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
+            let p = self.remove_val(at);
+            let p = self.scalar(p, Ty::PTR)?;
+            self.emit_call_from(Callee::Pointer(p), &reprs.0, &passes.0, declared, nounwind, rrepr, rpass)?;
+        } else {
+            // Flatten HFA arguments into `1..=4` consecutive scalar float loads on `self.vals`
+            // so `emit_call_from` assigns them to the exact AAPCS64 `s0..s7` / `d0..d7` lanes.
+            let ptr_at = self.vals.0.len().checked_sub(n + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
+            let base = ptr_at + 1;
+            let mut raw_vals = with alloc = self.cap_alloc {
+                guard(CapVec::with_capacity(n), self.cap_alloc)
+            };
+            let arg_slice = self.vals.0.get(base..).ok_or(malformed("a call's arguments missing from the value stack (a build bug)"))?;
+            with alloc = self.cap_alloc {
+                raw_vals.0.extend_from_slice(arg_slice);
+            }
+            self.truncate_vals(base);
+            let p = self.pop_val();
+            let p = self.scalar(p, Ty::PTR)?;
+            let mut flat_reprs = with alloc = self.cap_alloc {
+                guard(CapVec::with_capacity(n + 4), self.cap_alloc)
+            };
+            let mut flat_passes = with alloc = self.cap_alloc {
+                guard(CapVec::with_capacity(n + 4), self.cap_alloc)
+            };
+            let mut flat_declared = declared;
+            for (i, ((v, repr), wp)) in raw_vals.0.iter().copied().zip(reprs.0.iter().copied()).zip(wpasses.0.iter().copied()).enumerate() {
+                match wp {
+                    WalkPass::Plain(pass) => {
+                        self.push_val(v, None);
+                        with alloc = self.cap_alloc {
+                            flat_reprs.0.push(repr);
+                            flat_passes.0.push(pass);
+                        }
+                    }
+                    WalkPass::Hfa { ty, count } => {
+                        if let Some(d) = flat_declared.as_mut()
+                            && declared.is_some_and(|orig| i < orig)
+                        {
+                            *d += usize::from(count).saturating_sub(1);
+                        }
+                        let at = self.place(v, repr)?;
+                        let align = self.size_align(repr).1;
+                        let (stride, elem_align) = if ty.0 == Ty::F32.0 { (4i32, 2u8) } else { (8i32, 3u8) };
+                        let lane_align = align.min(elem_align);
+                        for k in 0..count {
+                            let lane = self.b.load(ty, Flags::NONE, at.0, at.1 + i32::from(k) * stride, MemAttrs::aligned(lane_align));
+                            self.push_val(V::Scalar(lane), None);
+                            with alloc = self.cap_alloc {
+                                flat_reprs.0.push(Repr::Float(ty));
+                                flat_passes.0.push(Pass::Scalar { ty, ext: Ext::None, agg: false });
+                            }
+                        }
+                        if let Some(slot) = self.whole_slot(at) {
+                            self.end_temp_slot(slot);
+                        }
+                    }
+                }
+            }
+            self.emit_call_from(Callee::Pointer(p), &flat_reprs.0, &flat_passes.0, flat_declared, nounwind, rrepr, rpass)?;
+        }
         if let PNode::Never = self.node_at(e, ty)? {
             self.pop_val();
             self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));
@@ -8058,11 +9845,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let item = self.checked.callees.column::<1>()[at];
         let generic = self.checked.callees.column::<2>()[at];
         let tys = self.types.list(generic).map_err(|_| malformed("a callee's arguments past the record's types"))?;
-        let mut grounded = Vec::with_capacity_in(tys.len(), self.alloc);
+        let mut grounded = with alloc = self.cap_alloc {
+            guard(CapVec::with_capacity(tys.len()), self.cap_alloc)
+        };
         for &t in tys {
-            grounded.push(self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?);
+            with alloc = self.cap_alloc {
+                grounded.0.push(self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?);
+            }
         }
-        let args = self.ground.intern_list(&grounded).map_err(|_| malformed("the ground table is full"))?;
+        let args = self.ground.intern_list(&grounded.0).map_err(|_| malformed("the ground table is full"))?;
         Ok(Instance { item, args })
     }
 
@@ -8130,10 +9921,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
     /// (a guarded arm, once its guard passed: walk/moves.rs `Pending`).
     fn bind_variant(&mut self, p: PatId, at: (Value, i32), l: u32, by_ref: bool, own: bool) -> Result<moves::FieldBits, BuildError> {
         let variant = Self::def_variant(self.pat_def(p)).ok_or(malformed("a variant pattern the check did not resolve"))?;
-        let (first, len, _) = self.variant_rows(l, variant)?;
+        let (first, len, tag) = self.variant_rows(l, variant)?;
         let n = len as usize;
         // (field row, subpattern) pairs.
-        let mut binds = Vec::new_in(self.alloc);
+        let mut binds = guard(CapVec::new(), self.cap_alloc);
         let mut moved = moves::FieldBits::EMPTY;
         match self.pat(p)? {
             Pat::TupleStruct { elems, rest, .. } => {
@@ -8150,28 +9941,44 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                         Some(r) if j >= r as usize => n - (subs.len() - j),
                         _ => j,
                     };
-                    binds.push((first as usize + k, sub));
+                    with alloc = self.cap_alloc {
+                        binds.0.push((first as usize + k, sub));
+                    }
                 }
             }
             Pat::Struct { fields, .. } => {
                 let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                 for fp in fps {
                     let row = (first..first + len)
-                        .find(|&i| self.layout_fields[i as usize].0 == fp.name)
+                        .find(|&i| self.layout_fields.0[i as usize].0 == fp.name)
                         .ok_or(malformed("a struct pattern naming a field its variant lacks"))?;
-                    binds.push((row as usize, fp.pat));
+                    with alloc = self.cap_alloc {
+                        binds.0.push((row as usize, fp.pat));
+                    }
                 }
             }
             _ => return Err(malformed("a variant's fields bound from a pattern of another kind")),
         }
-        for &(row, sub) in binds.iter() {
-            let (_, off, repr) = self.layout_fields[row];
+        for &(row, sub) in binds.0.iter() {
+            let (_, off, repr) = self.layout_fields.0[row];
             let part = (at.0, at.1 + off as i32);
-            if by_ref {
+            let explicit_ref = match self.pat(sub)? {
+                Pat::Bind { ann, .. } if self.tbi_field(tag, variant, repr) => ann.by_ref,
+                _ => None,
+            };
+            if by_ref || explicit_ref.is_some() {
                 // Through a reference: a binding is `&field` (its address), `_` reads nothing.
                 match self.pat(sub)? {
                     Pat::Wild => {}
                     Pat::Bind { sub: None, .. } => {
+                        let part = if self.tbi_field(tag, variant, repr) {
+                            if explicit_ref == Some(Mutbl::Mut) {
+                                return Err(BuildError::UnsupportedPat { pat: sub, what: "a mutable borrow of a TBI enum payload" });
+                            }
+                            self.canonical_tbi_field(repr, part)
+                        } else {
+                            part
+                        };
                         let a = self.address(part);
                         self.bind_value(sub, V::Scalar(a))?;
                     }
@@ -8203,10 +10010,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     }
                 }
             }
-            let v = self.load(repr, part);
+            let v = self.load_variant_field(tag, variant, repr, part);
             // The field's own type: a subpattern that peels a reference field
             // (`Some(Foo { a })` over `Option<&Foo>`) is recorded at the peeled one.
-            let g = self.layout_field_tys[row];
+            let g = self.layout_field_tys.0[row];
             self.bind_value_of(sub, v, g)?;
             if own {
                 self.own_pat(sub)?;
@@ -8305,20 +10112,20 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             }
             _ => None,
         }
-        .filter(|&l| matches!(self.layouts[l as usize].shape, Shape::Enum { .. }));
+        .filter(|&l| matches!(self.layouts.0[l as usize].shape, Shape::Enum { .. }));
         let (x, width, of_enum) = match (srepr, enum_row) {
             (Repr::Int { ty, .. }, _) => (self.scalar(s, ty)?, ty.bits(PTR_BITS), None),
             (Repr::Bool, _) => (self.scalar(s, Ty::I8)?, 8, None),
             // An enum: its discriminant, decoded once from the tag by `ls`'s encoding, as an
             // `i64` (lib.rs, "Enums").
             (_, Some(l)) => {
-                let Shape::Enum { id, .. } = self.layouts[l as usize].shape else {
+                let Shape::Enum { id, .. } = self.layouts.0[l as usize].shape else {
                     return Err(malformed("an enum's layout changed shape"));
                 };
                 // By value, what no arm moves is dropped at the scrutinee's end: a local's
                 // field flags, or a temporary's rest per arm (codegen.md, "A `match` by value
                 // on an enum that needs drop"); through a reference nothing moves.
-                if self.layouts[l as usize].needs_drop && by_ref.is_none() {
+                if self.layouts.0[l as usize].needs_drop && by_ref.is_none() {
                     owner = match self.local_of(scrutinee)? {
                         // As `Expr::Match` evaluated it: in place.
                         Some(p) if self.local_drops(p) && self.adjust_rows(scrutinee).is_empty() => Owner::Local(p),
@@ -8344,27 +10151,31 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let list = self.body.arms.get(arms.range()).ok_or(malformed("a match's arms past `arms`"))?;
         let repr = self.expr_repr(e)?;
         let guarded = list.iter().any(|a| a.guard.is_some());
-        let first = self.arm_blocks.len() as u32;
+        let first = self.arm_blocks.0.len() as u32;
         for _ in 0..=list.len() {
             let block = self.create();
-            self.arm_blocks.push(block);
+            with alloc = self.cap_alloc {
+                self.arm_blocks.0.push(block);
+            }
         }
         let join = self.create();
         let n = list.len() as u32;
         if guarded {
-            let to = self.arm_blocks[first as usize];
+            let to = self.arm_blocks.0[first as usize];
             self.jump(to, &[]);
         } else {
             let mut values = Vec::new_in(self.alloc);
-            let mut cases: Vec<(u128, Block), A> = Vec::new_in(self.alloc);
-            let mut default = self.arm_blocks[(first + n) as usize];
+            let mut cases = guard(CapVec::new(), self.cap_alloc);
+            let mut default = self.arm_blocks.0[(first + n) as usize];
             for (i, arm) in list.iter().enumerate() {
                 values.clear();
                 let always = self.pat_values(arm.pat, width, of_enum.map(|o| o.2), &mut values)?;
-                let block = self.arm_blocks[first as usize + i];
+                let block = self.arm_blocks.0[first as usize + i];
                 for &v in values.iter() {
-                    if !cases.iter().any(|&(c, _)| c == v) {
-                        cases.push((v, block));
+                    if !cases.0.iter().any(|&(c, _)| c == v) {
+                        with alloc = self.cap_alloc {
+                            cases.0.push((v, block));
+                        }
                     }
                 }
                 if always {
@@ -8372,28 +10183,34 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                     break;
                 }
             }
-            self.switch(x, default, &cases);
+            self.switch(x, default, &cases.0);
         }
         let res = self.join_slot(repr);
-        self.matches.push(MatchState { expr: e, scrutinee: x, width, of_enum, join, repr, res, first, arms: n, guarded, by_ref, owner, tested: None });
+        with alloc = self.cap_alloc {
+            self.matches.0.push(MatchState { expr: e, scrutinee: x, width, of_enum, join, repr, res, first, arms: n, guarded, by_ref, owner, tested: None });
+        }
         self.du_match_enter();
-        let m = (self.matches.len() - 1) as u32;
-        self.work.push(Task::MatchEnd);
+        let m = (self.matches.0.len() - 1) as u32;
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::MatchEnd);
+        }
         for i in (0..n).rev() {
-            self.work.push(Task::Arm { m, i });
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Arm { m, i });
+            }
         }
         Ok(())
     }
 
     fn arm(&mut self, m: u32, i: u32) -> Result<(), BuildError> {
-        if let Some(&top) = self.match_du.last() {
+        if let Some(&top) = self.match_du.0.last() {
             self.du_restore(top.entry);
         }
-        let st = self.matches[m as usize];
+        let st = self.matches.0[m as usize];
         let Expr::Match { arms, .. } = self.expr(st.expr)? else { return Err(malformed("a match's state on another expression")) };
         let arm = *self.body.arms.get(arms.range()).and_then(|l| l.get(i as usize)).ok_or(malformed("an arm past `arms`"))?;
-        let block = self.arm_blocks[(st.first + i) as usize];
-        let next = self.arm_blocks[(st.first + i + 1) as usize];
+        let block = self.arm_blocks.0[(st.first + i) as usize];
+        let next = self.arm_blocks.0[(st.first + i + 1) as usize];
         if let Some(at) = st.tested {
             return self.arm_tested(m, i, arm, at, block, next);
         }
@@ -8420,7 +10237,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         }
         // The arm's drop scope: its bindings drop at its end. (A temporary scrutinee that needs
         // drop is never the switch's: the match by tests holds it in its temporary scope.)
-        self.scope_marks.push(self.scope_pats.len() as u32);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(self.scope_pats.0.len() as u32);
+        }
         let mut whole = false;
         // A guarded arm's bindings are stored before its guard, which reads them, but own
         // their parts and take them from the scrutinee only once it passed (walk/moves.rs
@@ -8450,7 +10269,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
                 }
                 if !moved.is_empty() {
                     let _variant = Self::def_variant(self.pat_def(arm.pat)).ok_or(malformed("a variant pattern the check did not resolve"))?;
-                    if self.layouts[l as usize].drop_fn.is_some() {
+                    if self.layouts.0[l as usize].drop_fn.is_some() {
                         return Err(BuildError::UnsupportedPat {
                             pat: arm.pat,
                             what: "a move out of an enum that implements `Drop` (E0509)",
@@ -8498,19 +10317,25 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         {
             self.end_temp_slot(slot);
         }
-        self.work.push(Task::ArmEnd { m });
-        self.work.push(Task::ScopeEnd { expr: arm.body, adjusted: true });
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::ArmEnd { m });
+            self.work.0.push(Task::ScopeEnd { expr: arm.body, adjusted: true });
+        }
         // An `if let` guard (walk/lets.rs `let_guard`): its links, each failure to `next`.
         if let Some(g) = arm.guard
             && self.cond_has_let(g)?
         {
             return self.let_guard(g, arm.body, next, from, None);
         }
-        self.work.push(Task::Eval(arm.body));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Eval(arm.body));
+        }
         if let Some(g) = arm.guard {
-            self.work.push(Task::ArmMoves { from, alts: None });
-            self.work.push(Task::Guard { m, i });
-            self.work.push(Task::Eval(g));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::ArmMoves { from, alts: None });
+                self.work.0.push(Task::Guard { m, i });
+                self.work.0.push(Task::Eval(g));
+            }
         }
         Ok(())
     }
@@ -8538,9 +10363,9 @@ fn ptr_facts_for_rust_ty(ground: PTys<'_>, ty: PTy) -> u8 {
         return 0;
     };
     match node {
-        // Every `&mut T` / `&mut [T]` / `&mut dyn Trait` is unique and non-null, even if `T`
-        // contains `UnsafeCell`.
-        PNode::Ref(Mutbl::Mut, _) => ParamFactsRec::NOALIAS | ParamFactsRec::NONNULL,
+        // Every `&mut T` / `&mut [T]` / `&mut dyn Trait` and `&out T` is unique and non-null,
+        // even if `T` contains `UnsafeCell`.
+        PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_) => ParamFactsRec::NOALIAS | ParamFactsRec::NONNULL,
         // Every `&T` / `&[T]` / `&str` / `&dyn Trait` is non-null; when the pointee is a plain
         // primitive, `str`, or slice/array of plain primitives (no `UnsafeCell`), it is also
         // `noalias readonly` (matching `rustc_codegen_llvm`).

@@ -23,7 +23,7 @@ use blaze_typeck::List;
 use super::Walk;
 use crate::{BuildError, Instance, PanicConst};
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The two finished-state blocks of the coroutine body being built, after
     /// [`Self::run_coroutine`]: no edge of the body leads to either.
     pub(super) fn coroutine_panics(&mut self) -> Result<Panics, BuildError> {
@@ -39,7 +39,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Ok(None);
         };
         let block = self.create();
-        self.reached[block.index()] = true;
+        self.reached.0[block.index()] = true;
         self.begin(block);
         // The pinned entry points are `#[track_caller]`; the place is the coroutine body's, as
         // rustc's transform gives (walk/track_caller.rs).

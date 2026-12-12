@@ -1,4 +1,4 @@
-//! What may be done with an error (docs/v2/plan/design/errors-must-be-handled.md): propagate it
+//! What may be done with an error (docs/plan/design/errors-must-be-handled.md): propagate it
 //! (`?`, returned), match it by variant, or hand it to the one sink, [`ignored`], with a reason.
 //! Nothing else drops one: `.ok()`, `let _ =`, `unwrap_or_default()`, `unwrap_or_else(|_| ..)`,
 //! `Err(_) =>` and `if let Ok(..)` with no `else` are what the lint `blaze::discarded_error`
@@ -56,16 +56,16 @@ pub fn ignored<E, W: Why>(err: E, why: W) {
 
 /// `absent_if` on a `Result`: the error variants a caller means as "no answer" turned into
 /// `None`, every other error kept.
-pub trait Absent<T, E> {
+pub trait Absent<#[blaze::linear] T, #[blaze::linear] E> {
     /// `Ok(v)` is `Ok(Some(v))`; an `Err(e)` that `absent` holds for is `Ok(None)`; any other
     /// `Err(e)` stays `Err(e)`. `absent` names variants (`|e| matches!(e, E::NotFound { .. })`):
     /// a predicate that holds for every error is `.ok()` again, which the lint finds.
-    fn absent_if(self, absent: impl FnOnce(&E) -> bool) -> Result<Option<T>, E>;
+    fn absent_if(#[blaze::consumes] self, absent: impl FnOnce(&E) -> bool) -> Result<Option<T>, E>;
 }
 
-impl<T, E> Absent<T, E> for Result<T, E> {
+impl<#[blaze::linear] T, #[blaze::linear] E> Absent<T, E> for Result<T, E> {
     #[inline]
-    fn absent_if(self, absent: impl FnOnce(&E) -> bool) -> Result<Option<T>, E> {
+    fn absent_if(#[blaze::consumes] self, absent: impl FnOnce(&E) -> bool) -> Result<Option<T>, E> {
         match self {
             Ok(value) => Ok(Some(value)),
             Err(e) if absent(&e) => Ok(None),

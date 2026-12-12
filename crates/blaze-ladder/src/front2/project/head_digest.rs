@@ -1,4 +1,4 @@
-//! A head as the drive's `Signature` record (D114, docs/v2/plan/design/drive.md, "Check times:
+//! A head as the drive's `Signature` record (D114, docs/plan/design/drive.md, "Check times:
 //! the end state in numbers", rule 4 and piece (d)).
 //!
 //! THE UNIT. One `Signature` is one [`Want`] of the head store: what the checker asks to have
@@ -24,7 +24,8 @@
 
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
+use crate::guarded::Covariant;
 use blaze_scope::resolve::At;
 use blaze_surface::{ItemIndex, ItemKind};
 use blaze_typeck::ItemKey;
@@ -101,6 +102,8 @@ pub const fn reads_a_head(kind: FactKind) -> bool {
             | FactKind::TypeAlias
             | FactKind::MemberVisible
             | FactKind::MemberUnstable
+            | FactKind::AdtHeader
+            | FactKind::ConstCall
     )
 }
 
@@ -204,6 +207,50 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         self.store.type_misses.get(&key).map_or(&[], |m| m.as_slice())
     }
 
+    /// Why a type-alias head (`Want::Head`) was filed as refused (`Store::step`, `Maps::alias_gaps`),
+    /// if it was: `None` for any other want or an alias whose head succeeded.
+    pub fn want_alias_gap(&self, want: Want) -> Option<&crate::front2::types::AliasGap> {
+        let Want::Head(lib) = want else { return None };
+        self.store.maps.alias_gaps.get(&lib)
+    }
+
+    /// The first member-head refusal filed in `Store::fn_gaps` for `want` (a fn, an impl's
+    /// member fn or associated constant, or a trait's method or associated constant), if any.
+    pub fn want_fn_gap(&self, want: Want) -> Option<&crate::front2::types::Why> {
+        match want {
+            Want::Fn(lib) => self.store.fn_gaps.get(&checker_of(lib)),
+            Want::MemberFn(_, f) => self.store.fn_gaps.get(&f),
+            Want::Members(lib) => {
+                if let Some(head) = self.store.maps.traits.get(&lib) {
+                    for &(_, k) in head.fns.iter() {
+                        if let Some(why) = self.store.fn_gaps.get(&k) {
+                            return Some(why);
+                        }
+                    }
+                }
+                if let Some(extra) = self.store.trait_defs.probe(checker_of(lib)).loaded() {
+                    for &(_, k) in extra.consts.iter() {
+                        if let Some(why) = self.store.fn_gaps.get(&k) {
+                            return Some(why);
+                        }
+                    }
+                }
+                None
+            }
+            Want::Impl(lib) => {
+                if let Some(head) = self.store.impls.get(&checker_of(lib)) {
+                    for &(_, k) in head.consts.iter() {
+                        if let Some(why) = self.store.fn_gaps.get(&k) {
+                            return Some(why);
+                        }
+                    }
+                }
+                None
+            }
+            Want::Head(_) | Want::Adt(_) => None,
+        }
+    }
+
     /// The digest of every head `want` makes (see the module docs), made first when the store
     /// has not made it. `alloc` holds one head record's bytes at a time.
     pub fn want_digest(&mut self, want: Want, alloc: Alloc<'_>) -> Result<ContentId, HeadDigestError> {
@@ -223,13 +270,16 @@ pub fn want_digest_in<'n, N: crate::front2::source::NamesSource<'n>>(names: N, k
     let heads = want_heads(store, want, alloc);
     store.make_lives(names, keys, &heads);
     let store: &crate::front2::heads::Store<'n> = store;
-    let mut digests: AVec<'_, ContentId> = AVec::new_in(alloc);
+    let mut digests = Covariant::new(Vec::new(), alloc);
     for at in heads.iter().copied() {
         let head = head_record::from_store(store, at).map_err(|error| HeadDigestError::Record { want, at, error })?;
         // What the head means, not how it is spelled: a reformat moves no reader.
         let origin = |key| opaque_origin(names, keys, store, key);
-        digests.push(head_record::reader_digest_with_origins(head, store.tys.view(), alloc, &origin)
-            .map_err(|error| HeadDigestError::Record { want, at, error })?);
+        let digest = head_record::reader_digest_with_origins(head, store.tys.view(), alloc, &origin)
+            .map_err(|error| HeadDigestError::Record { want, at, error })?;
+        with alloc = alloc {
+            digests.push(digest);
+        }
     }
     Ok(digest_of_heads(digests.len(), digests.iter().copied()))
 }
@@ -336,7 +386,7 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
 ) -> Result<AVec<'a, (HeadAt, blaze_own::Box<Head<'n>, Alloc<'static>>)>, FreezeError> {
     let want = frozen.want();
     let mut heads = AVec::new_in(out);
-    let mut origins = AVec::new_in(out);
+    let mut origins = Covariant::new(Vec::new(), out);
     for entry in frozen.heads() {
         let rec = |error| FreezeError::Record { want, at: entry.at, error };
         let text = match entry.at { HeadAt::Fn(_) => text_of(entry.at), _ => None };
@@ -348,7 +398,9 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
             &mut |s| store.locals.keep_text(s),
             verify_text,
             &mut |key, origin| {
-                origins.push((key, origin, false));
+                with alloc = out {
+                    origins.push((key, origin, false));
+                }
                 Ok(())
             },
         ).map_err(rec)?;
@@ -359,7 +411,9 @@ pub fn import_with_opaque_origins_boxed_verified<'n, 'a, N: NamesSource<'n>>(
                 if preds.is_none() {
                     return Err(rec(HeadRecordError::MissingOpaqueRow { key: *key, origin }));
                 }
-                origins.push((*key, origin, true));
+                with alloc = out {
+                    origins.push((*key, origin, true));
+                }
             }
             (HeadAt::Opaque(_), _) | (_, Head::Opaque { .. }) =>
                 return Err(rec(HeadRecordError::Shape { what: "the opaque row disagrees with its frozen directory entry" })),
@@ -377,7 +431,7 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
     keys: &Keys,
     store: &Store<'n>,
     want: Want,
-    origins: &mut AVec<'_, (ItemKey, OpaqueOrigin, bool)>,
+    origins: &mut [(ItemKey, OpaqueOrigin, bool)],
 ) -> Result<(), FreezeError> {
     origins.sort_unstable_by_key(|&(key, _, _)| key);
     // A damaged producer might omit both the row and every use in its own type.
@@ -426,8 +480,8 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
             register_owner(names, keys, key, origin)?;
         }
     }
-    origins.dedup_by_key(|row| row.0);
-    for &(key, origin, _) in origins.iter() {
+    for group in origins.chunk_by(|a, b| a.0 == b.0) {
+        let (key, origin, _) = group[0];
         if !store.opaques.contains_key(&key) {
             store.opaques.insert(key, (origin.owner, origin.index));
         }
@@ -502,7 +556,7 @@ pub fn want_heads<'a>(store: &crate::front2::heads::Store<'_>, want: Want, alloc
                 let mut fns: AVec<'a, ItemKey> = AVec::new_in(alloc);
                 let held = |k: &ItemKey| store.fns.contains_key(k) || store.fn_gaps.contains_key(k);
                 fns.extend(head.fns.iter().map(|(_, k)| *k).filter(held));
-                if let Some(extra) = store.trait_defs.get(&checker_of(lib)) {
+                if let Some(extra) = store.trait_defs.probe(checker_of(lib)).loaded() {
                     fns.extend(extra.consts.iter().map(|(_, k)| *k).filter(held));
                 }
                 fns.sort_unstable();

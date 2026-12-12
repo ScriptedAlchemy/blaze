@@ -178,11 +178,34 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 self.adj_scratch.push((AdjustKind::UnsafeFnPointer, b));
                 Ok(Some(()))
             }
-            // Width-subtyping projection of structural records: `{ a, b, .. } -> { a }`.
+            // Width-subtyping projection of closed structural records: `{ a, b } -> { a }`.
+            // Open row-polymorphic records fall through to `unify_some` -> `unify_records_row_poly`
+            // so the tail variable `..R` receives the residual fields and `Lacks` is checked.
             (TyView::Record(src_schema, src_tys), TyView::Record(dst_schema, dst_tys))
-                if src_schema != dst_schema && self.ty.list_len(src_tys) > self.ty.list_len(dst_tys) =>
+                if src_schema != dst_schema
+                    && !self.is_open_record(a)
+                    && !self.is_open_record(b)
+                    && self.ty.list_len(src_tys) > self.ty.list_len(dst_tys) =>
             {
                 self.coerce_record_project(b, src_schema, src_tys, dst_schema, dst_tys)
+            }
+            // GPU uniformity widening: `Uniform<T> -> SubgroupUniform<T> -> Varying<T>` (runtime no-op).
+            // Narrowing (`Varying<T> -> Uniform<T>`) returns `None` so LUB can try the wider arm
+            // and direct coercion sites emit `DiagCode::UniformityNarrowing`.
+            (TyView::Adt(..), TyView::Adt(..)) => {
+                if let (Some((ua, inner_a)), Some((ub, inner_b))) =
+                    (self.uniformity_wrapper(a)?, self.uniformity_wrapper(b)?)
+                {
+                    if ua == ub {
+                        return self.unify_some(a, b);
+                    }
+                    if ua.can_widen_to(ub) && self.unify(inner_a, inner_b)? {
+                        self.adj_scratch.push((AdjustKind::UniformityWiden, b));
+                        return Ok(Some(()));
+                    }
+                    return Ok(None);
+                }
+                self.unify_some(a, b)
             }
             _ => self.unify_some(a, b),
         }
@@ -623,7 +646,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let Some(term) = args.pop() else {
                 return Err(CheckError::Malformed(Malformed::ObjectPreds { node: row.0 }).into());
             };
-            args.insert(0, source);
+            args.insert_shift(0, source);
             let args = self.mk_list(&args)?;
             let goal = Goal::Projection { trait_, args, name, term };
             if self.ty.may_hold(goal, &mut self.reads)? {

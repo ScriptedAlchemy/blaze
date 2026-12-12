@@ -16,9 +16,11 @@
 //! | `--each` | taken (`Shown::each`: each consequence and borrow note drawn) |
 //! | `--status-every S` | taken (engine_status.rs; the engine's alone) |
 //! | `--fix <selector>..` | taken (engine_check.rs `serve`: a quiet check, fix.rs `apply`, a second check, through main.rs `fix_then_check`; the listed findings are in the request's frame, which outlives both checks) |
+//! | `--verify` / `--no-verify` | taken (prove_command.rs `run_verify_after_check`: runs scoped in-process BitVec-LRAT/CIC verification by default after `check` returns `Status::OK` with zero-read warm no-op caching and incremental changed-file-only re-verification on edits via `.blaze/answer`, silent when no specs/proofs exist; `--no-verify` opts out and invalidates the clean receipt) |
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
-//! | `--grant`, `-p`/`--bin`, `--open`, `-- args` | REFUSED: `run`'s, never `check`'s |
+//! | `-p` / `--package` | taken (engine_check.rs `serve`: scoped check of the named workspace package(s)) |
+//! | `--grant`, `--bin`, `--compile-all`, `--open`, `-- args` | REFUSED: `run`'s, `test`'s, or `build`'s, never `check`'s |
 //!
 //! A flag of `check` the engine does not take would be listed in [`NOT_TAKEN`] and refused as
 //! [`crate::CliError::NotOnEngine`], naming the flag and why, before anything is read or
@@ -56,7 +58,35 @@ pub(crate) fn run(
 ) -> Result<Status, CliError> {
     let flags = crate::flags_in(args, cx.frame())?;
     refuse_not_taken(&flags)?;
-    crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)
+    if !flags.quiet {
+        crate::print_blaze_version(cx, out)?;
+    }
+    let status = crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)?;
+    if status == Status::OK {
+        if !flags.no_verify || flags.verify {
+            return crate::prove_command::run_verify_after_check(
+                cx,
+                fs,
+                flags.dir,
+                flags.manifest_path,
+                flags.packages.as_slice(),
+                flags.verify,
+                flags.view,
+                flags.color,
+                flags.stats,
+                out,
+                err,
+                heap,
+            );
+        }
+        crate::prove_command::invalidate_check_verify_cache(
+            cx,
+            fs,
+            flags.dir,
+            flags.manifest_path,
+        );
+    }
+    Ok(status)
 }
 
 /// The first flag given that the engine's check does not take, refused by name (rule 3: never
@@ -65,17 +95,45 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
     if let Some((flag, why, _)) = NOT_TAKEN.into_iter().find(|(_, _, given)| given(flags)) {
         return Err(CliError::NotOnEngine { flag, why });
     }
-    if !flags.grants.is_empty() || !flags.program.is_empty() {
-        return Err(CliError::Usage("--grant and the words after -- are `blaze run`'s program's"));
+    if !flags.grants.is_empty() || !flags.raw_grants.is_empty() || !flags.grants_specs.is_empty() || !flags.program.is_empty() {
+        return Err(CliError::Usage("--grant, --grants and the words after -- are `blaze run`'s, `blaze test`'s, or `blaze build`'s"));
     }
-    if flags.select != crate::run_package::Select::NONE {
-        return Err(CliError::Usage("-p and --bin choose `blaze run`'s or `blaze build`'s program"));
+    if flags.select.bin.is_some() {
+        return Err(CliError::Usage("--bin chooses `blaze run`'s or `blaze build`'s program"));
     }
     if flags.output.is_some() {
         return Err(CliError::Usage("-o / --output is `blaze build`'s"));
+    }
+    if flags.emit_stream_bundle.is_some() {
+        return Err(CliError::Usage("--emit-stream-bundle is `blaze build`'s"));
+    }
+    if flags.jit || flags.aot_experimental || flags.release {
+        return Err(CliError::Usage("--jit, --aot-experimental and --release are `blaze build`'s"));
+    }
+    if flags.compile_all {
+        return Err(CliError::Usage(
+            "--compile-all is `blaze build`'s (eagerly compiles all reachable functions in parallel without AOT linking)",
+        ));
     }
     if flags.open == blaze_run::viewer::OpenExplore::Open {
         return Err(CliError::Usage("--open is `blaze run`'s"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuse_not_taken_refuses_compile_all_pointing_to_blaze_build() {
+        let flags = crate::Flags { compile_all: true, ..crate::Flags::empty() };
+        match bstd::test::expect_err(refuse_not_taken(&flags)) {
+            CliError::Usage(msg) => assert_eq!(
+                msg,
+                "--compile-all is `blaze build`'s (eagerly compiles all reachable functions in parallel without AOT linking)"
+            ),
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
 }

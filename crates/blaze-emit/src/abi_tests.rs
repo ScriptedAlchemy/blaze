@@ -5,6 +5,7 @@
 #![cfg(target_arch = "aarch64")]
 
 use std::alloc::Global;
+use blaze_own::cap::Vec;
 
 use blaze_lir::{
     Builder, Flags, Full, Op, Ty, Value,
@@ -68,15 +69,15 @@ const fn by_value(size: u32, align: u8) -> Param {
 
 const SRET: Param = Param { kind: ParamKind::Sret, ..Param::of(Ty::PTR) };
 
-fn begin(params: &[Param], rets: &[Param]) -> (Builder<Global, Full>, blaze_own::AVec<'static, Value>) {
+fn begin(params: &[Param], rets: &[Param]) -> (Builder<Global, Full>, Vec<Value>) {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(Conv::C, Variadic::No, params, rets);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut values = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    let mut values = Vec::new();
     for it in params {
-        values.push(b.param(it.ty));
+        with alloc = blaze_own::testing::heap().alloc() { values.push(b.param(it.ty)); }
     }
     (b, values)
 }
@@ -85,7 +86,7 @@ fn sig(b: &mut Builder<Global, Full>, params: &[Param], rets: &[Param]) -> SigId
     b.sig(Conv::C, Variadic::No, params, rets)
 }
 
-fn placed(func: &Func<Global>, callee: u64) -> blaze_inproc::exec::Executable {
+fn placed(func: &Func<Global>, callee: u64) -> blaze_launch_rt::exec::Executable {
     let code = emitted(func.view(), &[Via::Address]).unwrap_or_else(|why| panic!("{why}"));
     run::place_all(
         &code,
@@ -113,6 +114,7 @@ fn an_sret_call_passes_x8() {
     let slot = b.slot(32, 3, SlotKind::Temp);
     let room = b.slot_addr(slot);
     b.call(Flags::NONE, callee, callee_sig, &[room, v[0]]);
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     let third = b.load(Ty::I64, Flags::NONE, room, 16, MemAttrs::aligned(3));
     let fourth = b.load(Ty::I64, Flags::NONE, room, 24, MemAttrs::aligned(3));
     let both = b.binary(Op::Add, Flags::NONE, third, fourth);
@@ -131,6 +133,7 @@ fn an_sret_parameter_arrives_in_x8() {
         let field = b.binary(Op::Add, Flags::NONE, v[1], add);
         b.store(Flags::NONE, field, v[0], 8 * k, MemAttrs::aligned(3));
     }
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[]);
     let func = b.finish_checked().expect("builds");
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
@@ -149,17 +152,17 @@ fn a_byval_call_passes_a_copy() {
         let callee_sig = sig(&mut b, &[by_value(size, 3)], &[Param::of(Ty::I64)]);
         let callee_ref = b.reference(RefKind::Func, 0);
         let sum = b.call(Flags::NONE, callee_ref, callee_sig, &[v[0]]);
+        with alloc = blaze_own::testing::heap().alloc() { v.free(); }
         b.ret(&[sum]);
         let func = b.finish_checked().expect("builds");
         let code = emitted(func.view(), &[Via::Address]).expect("emits");
         let called = code.relocs.iter().any(|r| r.to == RelocTo::Routine(Routine::Memcpy));
         assert_eq!(called, u64::from(size) > crate::BULK_INLINE_MOST, "{size} bytes: copied by memcpy");
         let exec = placed(&func, callee);
-        let mut value = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
-        let mut before = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+        let mut value = Vec::new();
+        let mut before = Vec::new();
         for i in 1..=u64::from(size) / 8 {
-            value.push(i);
-            before.push(i);
+            with alloc = blaze_own::testing::heap().alloc() { value.push(i); before.push(i); }
         }
         let got = run::call(&exec, [value.as_mut_ptr() as u64, 0, 0, 0]);
         let want: u64 = match size {
@@ -167,7 +170,8 @@ fn a_byval_call_passes_a_copy() {
             _ => value.iter().enumerate().map(|(i, &it)| it * (i as u64 + 1)).sum(),
         };
         assert_eq!(got, want, "{size} bytes");
-        assert_eq!(value, before, "{size} bytes: the callee wrote only its copy");
+        assert_eq!(value.as_slice(), before.as_slice(), "{size} bytes: the callee wrote only its copy");
+        with alloc = blaze_own::testing::heap().alloc() { value.free(); before.free(); }
     }
 }
 
@@ -180,6 +184,7 @@ fn a_byval_parameter_arrives_as_a_pointer() {
         let field = b.load(Ty::I64, Flags::NONE, v[1], 8 * k, MemAttrs::aligned(3));
         acc = b.binary(Op::Add, Flags::NONE, acc, field);
     }
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[acc]);
     let func = b.finish_checked().expect("builds");
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
@@ -195,6 +200,7 @@ fn call_indirect_calls_its_pointer() {
     let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     let callee_sig = sig(&mut b, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     let out = b.call_indirect(Flags::NONE, v[0], callee_sig, &[v[1], v[2]]);
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[out]);
     let func = b.finish_checked().expect("builds");
     let code = emitted(func.view(), &[]).expect("emits");
@@ -212,6 +218,7 @@ fn two_returns_go_in_x0_and_x1_both_ways() {
     let callee_sig = sig(&mut b, &[Param::of(Ty::I64)], &[Param::of(Ty::I64), Param::of(Ty::I64)]);
     let callee = b.reference(RefKind::Func, 0);
     let pair = b.call(Flags::NONE, callee, callee_sig, &[v[0]]);
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     let (hi, lo) = (b.project(pair, 0), b.project(pair, 1));
     let k = b.iconst(Ty::I64, 1000);
     let hi = b.binary(Op::Mul, Flags::NONE, hi, k);
@@ -224,6 +231,7 @@ fn two_returns_go_in_x0_and_x1_both_ways() {
     let (mut b, v) = begin(&[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I32), Param::of(Ty::I8)]);
     let sum = b.binary(Op::Add, Flags::NONE, v[0], v[1]);
     let (wide, narrow) = (b.convert(Op::Trunc, Flags::NONE, Ty::I32, sum), b.convert(Op::Trunc, Flags::NONE, Ty::I8, v[1]));
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[wide, narrow]);
     let func = b.finish_checked().expect("builds");
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
@@ -250,6 +258,7 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let callee_sig = sig(&mut b, &nine, &[Param::of(Ty::I64)]);
     let callee = b.reference(RefKind::Func, 0);
     let out = b.call(Flags::NONE, callee, callee_sig, &[v[0]; 9]);
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[out]);
     let func = b.finish_checked().expect("builds");
     let built = emitted(func.view(), &[Via::Address]);
@@ -261,6 +270,7 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let callee_sig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     let callee = b.reference(RefKind::Func, 0);
     let out = b.call(Flags::NONE, callee, callee_sig, &[v[0]]);
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[out]);
     let func = b.finish_checked().expect("builds");
     let built = emitted(func.view(), &[Via::Address]);
@@ -286,10 +296,9 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let func = b.finish_checked().expect("builds");
     let linux_isa = Isa { os: Os::Linux, ..crate::tests::ISA };
     let refused = emitted_for(func.view(), &[Via::Address], linux_isa).err();
-    assert_eq!(
-        refused,
-        Some(EmitError::Signature { why: crate::pass::variadic::VARIADIC_DEFINITION }),
-        "a Linux variadic definition stays refused by name"
+    assert!(
+        matches!(refused, Some(EmitError::Unsupported { why: "`blaze.va_start` outside an Apple arm64 C-variadic function", .. })),
+        "Apple-only `blaze.va_start` is refused on Linux: {refused:?}"
     );
     let mac_code = emitted_for(func.view(), &[], Isa { os: Os::MacOs, ..crate::tests::ISA }).expect("Mac variadic definition emits");
     #[cfg(target_os = "macos")]
@@ -300,4 +309,256 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
         assert_eq!(unsafe { f(100, 23u32, 4000u64) }, 4123);
     }
     let _ = mac_code;
+
+    // Linux AAPCS64 C-variadic definition via `blaze.va_start_aapcs64(dst)` (32-byte VaListInner):
+    let mut b = Builder::<Global, Full>::new_in(64, Global);
+    let own = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(own);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let ap_slot = b.slot(32, 3, blaze_lir::func::SlotKind::Temp);
+    let ap = b.slot_addr(ap_slot);
+    let va_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    let va_intr = b.intrinsic("blaze.va_start_aapcs64", va_sig);
+    let _ = b.target_intrinsic(va_intr, &[ap]);
+    let gr_top = b.load(Ty::PTR, Flags::NONE, ap, 8, MemAttrs::aligned(3));
+    let gr_offs = b.load(Ty::I32, Flags::NONE, ap, 24, MemAttrs::aligned(2));
+    let offs64 = b.convert(Op::Sext, Flags::NONE, Ty::I64, gr_offs);
+    let first_ptr = b.ptr_add(Flags::NONE, gr_top, offs64);
+    let first = b.load(Ty::I32, Flags::NONE, first_ptr, 0, MemAttrs::aligned(2));
+    let first64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, first);
+    let eight = b.iconst(Ty::I64, 8);
+    let second_ptr = b.ptr_add(Flags::NONE, first_ptr, eight);
+    let second = b.load(Ty::I64, Flags::NONE, second_ptr, 0, MemAttrs::aligned(3));
+    let sum1 = b.binary(Op::Add, Flags::NONE, x, first64);
+    let sum2 = b.binary(Op::Add, Flags::NONE, sum1, second);
+    b.ret(&[sum2]);
+    let linux_func = b.finish_checked().expect("Linux AAPCS64 variadic fn verifies");
+    let linux_code = emitted_for(linux_func.view(), &[], linux_isa).expect("Linux AAPCS64 variadic definition emits");
+    #[cfg(target_os = "linux")]
+    {
+        let exec = run::place(&linux_code, |_| unreachable!());
+        // SAFETY: an emitted Linux AAPCS64 C-variadic fn `(u64, ...) -> u64` reading `(u32, u64)` from x1/x2.
+        let f = unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(u64, ...) -> u64>(exec.code_address() as usize) };
+        assert_eq!(unsafe { f(100, 23u32, 4000u64) }, 4123);
+    }
+    let _ = linux_code;
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const f64) -> CGRect` in `d0..d3`):
+/// loads 4 `f64`s from `[x0 + 0..32]` directly into hardware registers `d0, d1, d2, d3` and `ret`s.
+fn stub_return_4_f64() -> blaze_launch_rt::exec::Executable {
+    let words: [u32; 5] = [
+        0xfd40_0000, // ldr d0, [x0, #0]
+        0xfd40_0401, // ldr d1, [x0, #8]
+        0xfd40_0802, // ldr d2, [x0, #16]
+        0xfd40_0c03, // ldr d3, [x0, #24]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_return_4_f64 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(out: *mut f64, d0..d3)`):
+/// stores hardware registers `d0, d1, d2, d3` to `[x0 + 0..32]` and `ret`s.
+fn stub_capture_4_f64() -> blaze_launch_rt::exec::Executable {
+    let words: [u32; 5] = [
+        0xfd00_0000, // str d0, [x0, #0]
+        0xfd00_0401, // str d1, [x0, #8]
+        0xfd00_0802, // str d2, [x0, #16]
+        0xfd00_0c03, // str d3, [x0, #24]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f64 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const f32) -> [f32; 3]` in `s0..s2`):
+/// loads 3 `f32`s from `[x0 + 0..12]` directly into hardware registers `s0, s1, s2` and `ret`s.
+fn stub_return_3_f32() -> blaze_launch_rt::exec::Executable {
+    let words: [u32; 4] = [
+        0xbd40_0000, // ldr s0, [x0, #0]
+        0xbd40_0401, // ldr s1, [x0, #4]
+        0xbd40_0802, // ldr s2, [x0, #8]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 16];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_return_3_f32 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(out: *mut f32, s0..s3)`):
+/// stores hardware registers `s0, s1, s2, s3` to `[x0 + 0..16]` and `ret`s.
+fn stub_capture_4_f32() -> blaze_launch_rt::exec::Executable {
+    let words: [u32; 5] = [
+        0xbd00_0000, // str s0, [x0, #0]
+        0xbd00_0401, // str s1, [x0, #4]
+        0xbd00_0802, // str s2, [x0, #8]
+        0xbd00_0c03, // str s3, [x0, #12]
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_capture_4_f32 maps")
+}
+
+/// Raw AArch64 `extern "C"` oracle stub (`fn(src: *const u128) -> [f128; 4]` in `q0..q3`):
+/// loads 4 128-bit quads from `[x0 + 0..64]` directly into hardware registers `q0..q3` and `ret`s.
+fn stub_return_4_f128() -> blaze_launch_rt::exec::Executable {
+    let words: [u32; 5] = [
+        crate::enc::ldr_q(0, 0, 0),
+        crate::enc::ldr_q(1, 0, 1),
+        crate::enc::ldr_q(2, 0, 2),
+        crate::enc::ldr_q(3, 0, 3),
+        crate::enc::ret(),
+    ];
+    let mut bytes = [0u8; 20];
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("stub_return_4_f128 maps")
+}
+
+/// AAPCS64 HFA returns and arguments (`d0..d3` for 4-`f64` `CGRect`, `s0..s2`/`s0..s3` for
+/// 3/4-`f32`, `q0..q3` for 4-`f128`) work in both directions, for both direct calls and
+/// `extern "C"` fn pointers (`call_indirect`), verified directly against hardware registers
+/// on arm64 (Issue #1259).
+#[test]
+fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
+    let ret4_f64_stub = stub_return_4_f64();
+    let cap4_f64_stub = stub_capture_4_f64();
+    let ret3_f32_stub = stub_return_3_f32();
+    let cap4_f32_stub = stub_capture_4_f32();
+    let ret4_f128_stub = stub_return_4_f128();
+
+    // 1. Emitted caller invoking an `extern "C"` fn pointer (`call_indirect`) returning a 4-`f64`
+    //    HFA (`CGRect` in `d0..d3`), projecting all 4 lanes and storing them to `out: *mut f64`.
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let rect_ret = [Param::of(Ty::F64); 4];
+    let callee_sig = sig(&mut b, &[Param::of(Ty::PTR)], &rect_ret);
+    let rect = b.call_indirect(Flags::NONE, v[0], callee_sig, &[v[1]]);
+    for k in 0..4u32 {
+        let lane = b.project(rect, k);
+        b.store(Flags::NONE, lane, v[2], i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
+    }
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
+    b.ret(&[]);
+    let func = b.finish_checked().expect("CGRect indirect-call LIR verifies");
+    let exec = run::place(&emitted(func.view(), &[]).expect("Reference tier emits 4-f64 HFA call_indirect"), |_| unreachable!());
+    let src = [1.25f64, -2.5, 3.75, 4096.125];
+    let mut dst = [0.0f64; 4];
+    let _ = run::call(&exec, [
+        ret4_f64_stub.code_address() as u64,
+        src.as_ptr() as u64,
+        dst.as_mut_ptr() as u64,
+        0,
+    ]);
+    assert_eq!(dst, src, "Reference tier 4-f64 HFA call_indirect lane mismatch");
+
+    // 2. Emitted caller calling an emitted callee directly (`Op::Call`) that takes 4-`f64` HFA in
+    //    `d0..d3`, transforms each lane, returns 4-`f64` HFA in `d0..d3`, then forwards those 4
+    //    lanes into `cap4_f64_stub(out, d0..d3)` to verify outgoing HFA argument registers too.
+    let (mut cb, cv) = begin(&[Param::of(Ty::F64); 4], &rect_ret);
+    let k1 = cb.fconst(Ty::F64, u128::from(10.0f64.to_bits()));
+    let k2 = cb.fconst(Ty::F64, u128::from(20.0f64.to_bits()));
+    let k3 = cb.fconst(Ty::F64, u128::from(2.0f64.to_bits()));
+    let k4 = cb.fconst(Ty::F64, u128::from(3.0f64.to_bits()));
+    let r0 = cb.binary(Op::Fadd, Flags::NONE, cv[0], k1);
+    let r1 = cb.binary(Op::Fadd, Flags::NONE, cv[1], k2);
+    let r2 = cb.binary(Op::Fmul, Flags::NONE, cv[2], k3);
+    let r3 = cb.binary(Op::Fmul, Flags::NONE, cv[3], k4);
+    with alloc = blaze_own::testing::heap().alloc() { cv.free(); }
+    cb.ret(&[r0, r1, r2, r3]);
+    let callee_func = cb.finish_checked().expect("4-f64 HFA callee LIR verifies");
+    let callee_exec = run::place(&emitted(callee_func.view(), &[]).expect("Reference tier emits 4-f64 HFA callee"), |_| unreachable!());
+
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let l0 = b.load(Ty::F64, Flags::NONE, v[0], 0, MemAttrs::aligned(3));
+    let l1 = b.load(Ty::F64, Flags::NONE, v[0], 8, MemAttrs::aligned(3));
+    let l2 = b.load(Ty::F64, Flags::NONE, v[0], 16, MemAttrs::aligned(3));
+    let l3 = b.load(Ty::F64, Flags::NONE, v[0], 24, MemAttrs::aligned(3));
+    let transform_sig = sig(&mut b, &[Param::of(Ty::F64); 4], &rect_ret);
+    let transform_ref = b.reference(RefKind::Func, 0);
+    let res = b.call(Flags::NONE, transform_ref, transform_sig, &[l0, l1, l2, l3]);
+    let p0 = b.project(res, 0);
+    let p1 = b.project(res, 1);
+    let p2 = b.project(res, 2);
+    let p3 = b.project(res, 3);
+    let cap_sig = sig(&mut b, &[Param::of(Ty::PTR), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64)], &[]);
+    b.call_indirect(Flags::NONE, v[2], cap_sig, &[v[1], p0, p1, p2, p3]);
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
+    b.ret(&[]);
+    let caller_func = b.finish_checked().expect("4-f64 HFA caller LIR verifies");
+    let caller_exec = placed(&caller_func, callee_exec.code_address() as u64);
+    let input = [1.0f64, 2.0, 3.0, 4.0];
+    let mut captured = [0.0f64; 4];
+    let _ = run::call(&caller_exec, [
+        input.as_ptr() as u64,
+        captured.as_mut_ptr() as u64,
+        cap4_f64_stub.code_address() as u64,
+        0,
+    ]);
+    assert_eq!(captured, [11.0, 22.0, 6.0, 12.0], "4-f64 HFA direct call + outgoing HFA args mismatch");
+
+    // 3. 3-`f32` HFA (`s0..s2`) via `call_indirect` + 4-`f32` HFA (`s0..s3`) capture.
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let v3_sig = sig(&mut b, &[Param::of(Ty::PTR)], &[Param::of(Ty::F32); 3]);
+    let v3 = b.call_indirect(Flags::NONE, v[0], v3_sig, &[v[1]]);
+    let a = b.project(v3, 0);
+    let c = b.project(v3, 1);
+    let d = b.project(v3, 2);
+    let sum = b.binary(Op::Fadd, Flags::NONE, a, d);
+    let cap_sig = sig(&mut b, &[Param::of(Ty::PTR), Param::of(Ty::F32), Param::of(Ty::F32), Param::of(Ty::F32), Param::of(Ty::F32)], &[]);
+    b.call_indirect(Flags::NONE, v[3], cap_sig, &[v[2], a, c, d, sum]);
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
+    b.ret(&[]);
+    let f32_func = b.finish_checked().expect("f32 HFA LIR verifies");
+    let f32_exec = run::place(&emitted(f32_func.view(), &[]).expect("Reference tier emits f32 HFA"), |_| unreachable!());
+    let src32 = [1.5f32, -2.25, 7.75];
+    let mut dst32 = [0.0f32; 4];
+    let _ = run::call(&f32_exec, [
+        ret3_f32_stub.code_address() as u64,
+        src32.as_ptr() as u64,
+        dst32.as_mut_ptr() as u64,
+        cap4_f32_stub.code_address() as u64,
+    ]);
+    assert_eq!(dst32, [1.5, -2.25, 7.75, 9.25], "3/4-f32 HFA s0..s3 mismatch");
+
+    // 4. 4-`f128` HFA (`q0..q3`) via `call_indirect` (64-byte W64 cell class!).
+    let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    let q4_sig = sig(&mut b, &[Param::of(Ty::PTR)], &[Param::of(Ty::F128); 4]);
+    let q4 = b.call_indirect(Flags::NONE, v[0], q4_sig, &[v[1]]);
+    for k in 0..4u32 {
+        let lane = b.project(q4, k);
+        b.store(Flags::NONE, lane, v[2], i32::try_from(k * 16).unwrap(), MemAttrs::aligned(4));
+    }
+    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
+    b.ret(&[]);
+    let f128_func = b.finish_checked().expect("f128 HFA LIR verifies");
+    let f128_exec = run::place(&emitted(f128_func.view(), &[]).expect("Reference tier emits 4-f128 HFA"), |_| unreachable!());
+    let src128: [u128; 4] = [
+        0x3fff_0000_0000_0000_0000_0000_0000_0001,
+        0x4000_0000_0000_0000_0000_0000_0000_0002,
+        0x4001_0000_0000_0000_0000_0000_0000_0003,
+        0x4002_0000_0000_0000_0000_0000_0000_0004,
+    ];
+    let mut dst128 = [0u128; 4];
+    let _ = run::call(&f128_exec, [
+        ret4_f128_stub.code_address() as u64,
+        src128.as_ptr() as u64,
+        dst128.as_mut_ptr() as u64,
+        0,
+    ]);
+    assert_eq!(dst128, src128, "4-f128 HFA q0..q3 mismatch");
 }

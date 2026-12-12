@@ -58,6 +58,8 @@ pub enum StoredFileFetchError<'a> {
     CloseFailed { error: FsError, buf: DmaBuf<'a> },
     /// Machine was cancelled while a read was in flight and closed the handle cleanly.
     Cancelled { reason: CancelReason },
+    /// Internal state/answer protocol mismatch.
+    UnexpectedState { message: &'static str },
 }
 
 impl fmt::Display for StoredFileFetchError<'_> {
@@ -73,6 +75,9 @@ impl fmt::Display for StoredFileFetchError<'_> {
             StoredFileFetchError::Cancelled { reason } => {
                 write!(f, "stored file fetch cancelled ({reason:?})")
             }
+            StoredFileFetchError::UnexpectedState { message } => {
+                write!(f, "stored file fetch unexpected state: {message}")
+            }
         }
     }
 }
@@ -87,6 +92,7 @@ enum State<'io, 'a> {
     ClosingOnSuccess { filled: FilledBuf<'a> },
     ClosingOnError { buf: DmaBuf<'a>, error: FsError },
     ClosingOnCancel { reason: CancelReason },
+    ClosingOnUnexpected { extra: Option<File<'io, ReadOnly>>, message: &'static str },
 }
 
 /// Explicit `#![blaze::sans_io]` machine fetching one stored file via
@@ -116,12 +122,35 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
                 request: StoredFileFetchReq::OpenRead(dir.open_read(path)),
                 next: Self { state: State::Opening { buf } },
             },
-            State::Opening { .. }
-            | State::Reading { .. }
-            | State::ClosingOnSuccess { .. }
-            | State::ClosingOnError { .. }
-            | State::ClosingOnCancel { .. } => {
-                unreachable!("StoredFileFetchMachine::start called on non-Init state")
+            State::Opening { buf } | State::ClosingOnError { buf, .. } => {
+                buf.release();
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchMachine::start called on non-Init state",
+                })
+            }
+            State::ClosingOnSuccess { filled } => {
+                filled.buf.release();
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchMachine::start called on non-Init state",
+                })
+            }
+            State::Reading { file } => Turn::Ask {
+                request: StoredFileFetchReq::Close(file.close()),
+                next: Self {
+                    state: State::ClosingOnUnexpected {
+                        extra: None,
+                        message: "StoredFileFetchMachine::start called on non-Init state",
+                    },
+                },
+            },
+            State::ClosingOnUnexpected { extra: Some(file), message } => Turn::Ask {
+                request: StoredFileFetchReq::Close(file.close()),
+                next: Self { state: State::ClosingOnUnexpected { extra: None, message } },
+            },
+            State::ClosingOnCancel { .. } | State::ClosingOnUnexpected { extra: None, .. } => {
+                Turn::Fail(StoredFileFetchError::UnexpectedState {
+                    message: "StoredFileFetchMachine::start called on non-Init state",
+                })
             }
         }
     }
@@ -166,7 +195,61 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
             (State::ClosingOnCancel { reason }, StoredFileFetchAns::Closed(_)) => {
                 Turn::Fail(StoredFileFetchError::Cancelled { reason })
             }
-            _ => unreachable!("StoredFileFetchAns always matches active machine state"),
+            (State::ClosingOnUnexpected { extra: Some(file), message }, StoredFileFetchAns::Closed(_)) => {
+                Turn::Ask {
+                    request: StoredFileFetchReq::Close(file.close()),
+                    next: Self { state: State::ClosingOnUnexpected { extra: None, message } },
+                }
+            }
+            (State::ClosingOnUnexpected { extra: None, message }, StoredFileFetchAns::Closed(_)) => {
+                Turn::Fail(StoredFileFetchError::UnexpectedState { message })
+            }
+            (state, answer) => {
+                const MSG: &str = "StoredFileFetchAns did not match active machine state";
+                let first = match state {
+                    State::Init { buf, .. }
+                    | State::Opening { buf }
+                    | State::ClosingOnError { buf, .. } => {
+                        buf.release();
+                        None
+                    }
+                    State::ClosingOnSuccess { filled } => {
+                        filled.buf.release();
+                        None
+                    }
+                    State::Reading { file }
+                    | State::ClosingOnUnexpected { extra: Some(file), .. } => Some(file),
+                    State::ClosingOnCancel { .. }
+                    | State::ClosingOnUnexpected { extra: None, .. } => None,
+                };
+                let second = match answer {
+                    StoredFileFetchAns::Opened(Ok(file)) => Some(file),
+                    StoredFileFetchAns::Read(Ok(filled)) => {
+                        filled.buf.release();
+                        None
+                    }
+                    StoredFileFetchAns::Read(Err(be)) => {
+                        be.buf.release();
+                        None
+                    }
+                    StoredFileFetchAns::Opened(Err(_)) | StoredFileFetchAns::Closed(_) => None,
+                };
+                match (first, second) {
+                    (Some(file), extra) => Turn::Ask {
+                        request: StoredFileFetchReq::Close(file.close()),
+                        next: Self { state: State::ClosingOnUnexpected { extra, message: MSG } },
+                    },
+                    (None, Some(file)) => Turn::Ask {
+                        request: StoredFileFetchReq::Close(file.close()),
+                        next: Self {
+                            state: State::ClosingOnUnexpected { extra: None, message: MSG },
+                        },
+                    },
+                    (None, None) => {
+                        Turn::Fail(StoredFileFetchError::UnexpectedState { message: MSG })
+                    }
+                }
+            }
         }
     }
 
@@ -190,7 +273,15 @@ impl<'io, 'a> Machine<()> for StoredFileFetchMachine<'io, 'a> {
                 request: StoredFileFetchReq::Close(file.close()),
                 next: Self { state: State::ClosingOnCancel { reason: stopped.reason } },
             }),
-            State::ClosingOnCancel { .. } => CancelAction::Abandon,
+            State::ClosingOnUnexpected { extra: Some(file), .. } => CancelAction::Cleanup(
+                Turn::Ask {
+                    request: StoredFileFetchReq::Close(file.close()),
+                    next: Self { state: State::ClosingOnCancel { reason: stopped.reason } },
+                },
+            ),
+            State::ClosingOnCancel { .. } | State::ClosingOnUnexpected { extra: None, .. } => {
+                CancelAction::Abandon
+            }
         }
     }
 }
@@ -205,27 +296,25 @@ impl<'io, 'a, 'b, B: DirectFsBackend> Handler<StoredFileFetchReq<'io, 'a>>
         request: StoredFileFetchReq<'io, 'a>,
         deliver: impl FnOnce(Perform<StoredFileFetchAns<'io, 'a>>) -> Out,
     ) -> Result<Out, Self::Error> {
-        let perf = match request {
-            StoredFileFetchReq::OpenRead(req) => {
-                match Handler::perform(self, req, core::convert::identity)? {
-                    Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Opened(res)),
-                    Perform::Stopped(stopped) => Perform::Stopped(stopped),
-                }
-            }
-            StoredFileFetchReq::ReadInto(req) => {
-                match Handler::perform(self, req, core::convert::identity)? {
-                    Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Read(res)),
-                    Perform::Stopped(stopped) => Perform::Stopped(stopped),
-                }
-            }
-            StoredFileFetchReq::Close(req) => {
-                match Handler::perform(self, req, core::convert::identity)? {
-                    Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Closed(res)),
-                    Perform::Stopped(stopped) => Perform::Stopped(stopped),
-                }
-            }
+        #[inline]
+        fn pass<#[blaze::linear] T>(v: T) -> T {
+            v
+        }
+        let ans = match request {
+            StoredFileFetchReq::OpenRead(req) => match Handler::perform(self, req, pass)? {
+                Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Opened(res)),
+                Perform::Stopped(stopped) => Perform::Stopped(stopped),
+            },
+            StoredFileFetchReq::ReadInto(req) => match Handler::perform(self, req, pass)? {
+                Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Read(res)),
+                Perform::Stopped(stopped) => Perform::Stopped(stopped),
+            },
+            StoredFileFetchReq::Close(req) => match Handler::perform(self, req, pass)? {
+                Perform::Answered(res) => Perform::Answered(StoredFileFetchAns::Closed(res)),
+                Perform::Stopped(stopped) => Perform::Stopped(stopped),
+            },
         };
-        Ok(deliver(perf))
+        Ok(deliver(ans))
     }
 }
 
@@ -261,26 +350,50 @@ mod tests {
 
             // 1. Existing non-empty file reads back exact bytes into caller-owned DmaBuf.
             let buf = DmaBuf::with_capacity_in(ByteLen((expected.len() + 32) as u32), alloc);
-            let filled = drive(
+            let filled = match drive(
                 &mut handler,
                 &mut (),
                 StoredFileFetchMachine::new(ro, present.clone(), buf),
                 DriveOpts { max_steps: 8 },
-            )
-            .expect("present file fetch succeeds");
+            ) {
+                Ok(filled) => filled,
+                Err(DriveError::Machine(err)) => {
+                    match err {
+                        StoredFileFetchError::NotFound { buf, .. }
+                        | StoredFileFetchError::Io { buf, .. }
+                        | StoredFileFetchError::CloseFailed { buf, .. } => buf.release(),
+                        StoredFileFetchError::Cancelled { .. }
+                        | StoredFileFetchError::UnexpectedState { .. } => {}
+                    }
+                    panic!("present file fetch failed");
+                }
+                Err(other) => panic!("present file fetch driver failed: {other:?}"),
+            };
             assert_eq!(filled.filled, ByteLen(expected.len() as u32));
             assert_eq!(filled.buf.as_slice(), expected);
             filled.buf.release();
 
             // 2. Existing 0-byte file succeeds with ByteLen(0) (distinct from NotFound).
             let empty_buf = DmaBuf::with_capacity_in(ByteLen(64), alloc);
-            let empty_filled = drive(
+            let empty_filled = match drive(
                 &mut handler,
                 &mut (),
                 StoredFileFetchMachine::new(ro, empty.clone(), empty_buf),
                 DriveOpts { max_steps: 8 },
-            )
-            .expect("empty file fetch succeeds");
+            ) {
+                Ok(filled) => filled,
+                Err(DriveError::Machine(err)) => {
+                    match err {
+                        StoredFileFetchError::NotFound { buf, .. }
+                        | StoredFileFetchError::Io { buf, .. }
+                        | StoredFileFetchError::CloseFailed { buf, .. } => buf.release(),
+                        StoredFileFetchError::Cancelled { .. }
+                        | StoredFileFetchError::UnexpectedState { .. } => {}
+                    }
+                    panic!("empty file fetch failed");
+                }
+                Err(other) => panic!("empty file fetch driver failed: {other:?}"),
+            };
             assert_eq!(empty_filled.filled, ByteLen(0));
             assert!(empty_filled.buf.is_empty());
             empty_filled.buf.release();
@@ -432,18 +545,31 @@ mod tests {
             let buf = DmaBuf::with_capacity_in(ByteLen(64), alloc);
             let mut cancel_handler = CancelOnReadHandler { inner: &mut direct };
 
-            let res = drive(
+            match drive(
                 &mut cancel_handler,
                 &mut (),
                 StoredFileFetchMachine::new(ro, file.clone(), buf),
                 DriveOpts { max_steps: 8 },
-            );
-            assert!(matches!(
-                res,
+            ) {
                 Err(DriveError::Machine(StoredFileFetchError::Cancelled {
                     reason: CancelReason::Cancelled,
-                }))
-            ));
+                })) => {}
+                Ok(filled) => {
+                    filled.buf.release();
+                    panic!("expected Cancelled during read, got Ok");
+                }
+                Err(DriveError::Machine(err)) => {
+                    match err {
+                        StoredFileFetchError::NotFound { buf, .. }
+                        | StoredFileFetchError::Io { buf, .. }
+                        | StoredFileFetchError::CloseFailed { buf, .. } => buf.release(),
+                        StoredFileFetchError::Cancelled { .. }
+                        | StoredFileFetchError::UnexpectedState { .. } => {}
+                    }
+                    panic!("expected Cancelled during read");
+                }
+                Err(other) => panic!("expected Cancelled during read, got {other:?}"),
+            }
             assert_eq!(direct.finish_checked(), Ok(()));
         });
     }

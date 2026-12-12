@@ -43,6 +43,7 @@ use blaze_lir::{AtomicRmw, Builder, Flags, IntCond, Op, Ordering, Sink, Ty, Valu
 use blaze_typeck::{AdtKind, ItemKey, PNode, PTy, PTys};
 
 use crate::layout::{LayoutCx, LayoutError, LayoutFacts, LayoutId, Layouts, Prim, Tail, TagEncoding, Variants};
+use crate::layout::{TBI_ADDR_MASK, TBI_TAG_SHIFT};
 
 /// The trap code of `abort_immediate`: `brk #0xfe00` on AArch64 (one home: blaze-code trap.rs).
 pub const ABORT_TRAP: u32 = blaze_code::trap::ABORT;
@@ -213,9 +214,16 @@ pub enum Which {
     RawEq,
     /// `compare_bytes(left, right, bytes)`: [`byte_order`] of the two ranges.
     CompareBytes,
+    /// blaze's `blaze_code_id::<F>() -> [u8; 32]`: deterministic 32-byte code identity of a
+    /// concrete function item or closure (`fn` pointers refused; [`fn_code_id`] the rule).
+    BlazeCodeId,
     /// blaze's `blaze_field_count::<T>() -> usize`: compile-time field count of a structural
     /// record, tuple, or struct (`0` for enums, unions, and other types; [`field_count`] the rule).
     BlazeFieldCount,
+    /// blaze's `blaze_field_name::<T>(variant: usize, field: usize) -> &'static str`: identifier
+    /// of field `field` of variant `variant` of `T` (`""` if out of range or no fields;
+    /// consteval-only like `type_name`).
+    BlazeFieldName,
     /// blaze's `blaze_int_cast::<S, D>(x)`: `x as D` ([`int_cast_bits`] the rule).
     BlazeIntCast,
     /// blaze's `blaze_is_enum::<T>() -> bool`: whether `T` is an `enum` ADT ([`is_enum`] the rule).
@@ -229,6 +237,9 @@ pub enum Which {
     /// blaze's `blaze_records_disjoint::<A, B>() -> bool`: whether two structural record types
     /// share zero field names ([`records_disjoint`] the rule).
     BlazeRecordsDisjoint,
+    /// blaze's `blaze_type_schema_hash::<T>() -> [u8; 32]`: deterministic BLAKE3 structural
+    /// schema hash of persistable ground type `T` ([`crate::schema_hash::hash_type_schema`]).
+    BlazeTypeSchemaHash,
     /// blaze's `blaze_variant_count::<T>() -> usize`: number of declared variants of an `enum`
     /// ADT (`0` for non-enums; [`variant_count`] the rule).
     BlazeVariantCount,
@@ -288,13 +299,16 @@ pub const TABLE: &[Entry] = &[
     e("atomic_xsub", Which::AtomicXsub, "Subtract from the current value, returning the previous value.", "`atomic_rmw sub`"),
     e("bitreverse", Which::Bitreverse, "Reverses the bits in an integer type `T`.", "`bitrev`"),
     e("black_box", Which::BlackBox, "See documentation of [`std::hint::black_box`] for details.", "its argument"),
+    e("blaze_code_id", Which::BlazeCodeId, "blaze: deterministic 32-byte code identity of a concrete function item or closure (`fn` pointers refused).", "a constant `[u8; 32]` evaluated in `blaze-consteval`"),
     e("blaze_field_count", Which::BlazeFieldCount, "blaze: compile-time field count of a structural record, tuple, or struct (`0` for enums, unions, and other types).", "a constant `usize` from `field_count`"),
+    e("blaze_field_name", Which::BlazeFieldName, "blaze: compile-time identifier of field `field` of variant `variant` of `T` (`\"\"` when out of range or non-aggregate).", "a constant `&'static str` evaluated in `blaze-consteval`"),
     e("blaze_int_cast", Which::BlazeIntCast, "blaze: `x as D` between two integer types of any width, the standard ones and those of `#![blaze::arbitrary_ints]` (`u3`, `i24`): it truncates to `D`'s width, or extends by `S`'s sign, and never panics.", "`trunc`, or `sext`/`zext` by `S`'s sign, or the value itself at one width (`int_cast_bits` the rule)"),
     e("blaze_is_enum", Which::BlazeIsEnum, "blaze: compile-time check whether `T` is an `enum` ADT.", "a constant `bool` from `is_enum`"),
     e("blaze_is_unit_enum", Which::BlazeIsUnitEnum, "blaze: compile-time check whether `T` is a fieldless `enum` ADT.", "a constant `bool` from `is_unit_enum`"),
     e("blaze_record_schema_id", Which::BlazeRecordSchemaId, "blaze: canonical compile-time 64-bit structural schema ID of a record (`0` for non-records).", "a constant `u64` from `record_schema_id`"),
     e("blaze_records_disjoint", Which::BlazeRecordsDisjoint, "blaze: compile-time check that two structural record types share zero field names.", "a constant `bool` from `records_disjoint`"),
     e("blaze_type_name_of", Which::BlazeTypeNameOf, "The type `id` is of, as a diagnostic names it.", "nothing at run time (`#[rustc_comptime]`): blaze-consteval prints the type as `type_name` does"),
+    e("blaze_type_schema_hash", Which::BlazeTypeSchemaHash, "blaze: deterministic 32-byte BLAKE3 structural schema hash of persistable ground type `T`.", "a constant `[u8; 32]` evaluated in `blaze-consteval` via `schema_hash::hash_type_schema`"),
     e("blaze_variant_count", Which::BlazeVariantCount, "blaze: compile-time variant count of an `enum` ADT (`0` for non-enums).", "a constant `usize` from `variant_count`"),
     e("blaze_variant_name", Which::BlazeVariantName, "blaze: compile-time display name of variant `idx` of an `enum` ADT (`\"\"` when out of range or non-enum).", "a constant `&'static str` evaluated in `blaze-consteval`"),
     e("bswap", Which::Bswap, "Reverses the bytes in an integer type `T`.", "`bswap` (a byte: itself)"),
@@ -466,6 +480,28 @@ pub struct Call<'c> {
     pub site: Option<(Site<'c>, PTy)>,
 }
 
+/// How a target represents `core::ffi::VaList` (`library/core/src/ffi/va_list.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VaListKind {
+    /// Single opaque pointer into the caller's stacked variadic area (Apple arm64, Windows).
+    Ptr,
+    /// AAPCS64 32-byte register-save-area struct `{ stack, gr_top, vr_top, gr_offs, vr_offs }`
+    /// (Linux AArch64, ARM IHI0055B Appendix B).
+    Aapcs64,
+}
+
+/// Classifies a `core::ffi::VaList` ground layout into a supported ABI representation.
+#[inline]
+pub fn va_list_kind(l: crate::layout::Layout) -> Option<VaListKind> {
+    if l.size == 8 && l.scalar.map(|s| s.prim) == Some(Prim::Ptr) {
+        Some(VaListKind::Ptr)
+    } else if l.size == 32 && l.align == 3 && l.scalar.is_none() {
+        Some(VaListKind::Aapcs64)
+    } else {
+        None
+    }
+}
+
 /// What [`build`] reads besides the call.
 pub struct IntrinsicCx<'c, 'g, 't, A: Allocator + Clone> {
     pub layouts: &'c mut Layouts<A>,
@@ -476,6 +512,8 @@ pub struct IntrinsicCx<'c, 'g, 't, A: Allocator + Clone> {
     pub ub_checks: crate::UbChecks,
     /// What `overflow_checks()` is in the code built ([`crate::Adts::overflow_checks`]).
     pub overflow_checks: crate::OverflowChecks,
+    /// Target `VaList` representation for `Which::VaArg`.
+    pub va_list: VaListKind,
 }
 
 /// Why an intrinsic call was not built.
@@ -537,13 +575,13 @@ fn ordering(v: u128) -> Option<Ordering> {
     })
 }
 
-struct B<'b, 'c, 'g, 't, LA: Allocator + Clone, S: Sink, A: Allocator + Clone> {
+struct B<'b, 'c, 'g, 't, LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> {
     b: &'b mut Builder<LA, S>,
     cx: &'b mut IntrinsicCx<'c, 'g, 't, A>,
     which: Which,
 }
 
-impl<LA: Allocator + Clone, S: Sink, A: Allocator + Clone> B<'_, '_, '_, '_, LA, S, A> {
+impl<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> B<'_, '_, '_, '_, LA, S, A> {
     fn shape(&self, why: &'static str) -> IntrinsicError {
         IntrinsicError::Shape { which: self.which, why }
     }
@@ -604,10 +642,55 @@ fn const_arg(c: &Call<'_>, i: usize) -> Option<u128> {
 }
 
 /// Builds intrinsic call `c` into `b`, its arguments already built.
-pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     b: &mut Builder<LA, S>,
     c: &Call<'_>,
     cx: &mut IntrinsicCx<'_, '_, '_, A>,
+) -> Result<Out, IntrinsicError> {
+    build_with_runtime_layout(b, c, cx, None)
+}
+
+/// A witness provides the element's byte size and alignment at run time.
+pub(crate) struct RuntimeLayout {
+    pub size: Value,
+    pub align: Value,
+    pub slice: bool,
+}
+
+/// The type whose layout this intrinsic can instead obtain from a witness. For a `*_of_val`
+/// query on a slice, use the element's layout and read the length from the wide pointer.
+pub(crate) fn runtime_layout_type(c: &Call<'_>, ground: PTys<'_>) -> Option<(PTy, bool)> {
+    use Which as W;
+    let ty = match c.which {
+        W::Offset | W::ArithOffset => match c.which.entry().element {
+            ElementArg::Is(i) => ty_arg(c, usize::from(i))?,
+            ElementArg::PointeeOf(i) => match ground.get(ty_arg(c, usize::from(i))?)? {
+                PNode::Ptr(_, p) | PNode::Ref(_, p) => *p,
+                _ => return None,
+            },
+            ElementArg::None => return None,
+        },
+        W::SliceGetUnchecked => ty_arg(c, 2)?,
+        W::SizeOfVal | W::AlignOfVal => {
+            let t = ty_arg(c, 0)?;
+            return Some(match ground.get(t)? {
+                PNode::Slice(elem) => (*elem, true),
+                _ => (t, false),
+            });
+        }
+        W::SizeOf | W::AlignOf | W::Copy | W::CopyNonoverlapping | W::WriteBytes | W::VolatileCopyMemory
+        | W::VolatileCopyNonoverlappingMemory | W::VolatileSetMemory | W::ReadViaCopy | W::WriteViaMove
+        | W::PtrOffsetFrom | W::PtrOffsetFromUnsigned => ty_arg(c, 0)?,
+        _ => return None,
+    };
+    Some((ty, false))
+}
+
+pub(crate) fn build_with_runtime_layout<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
+    b: &mut Builder<LA, S>,
+    c: &Call<'_>,
+    cx: &mut IntrinsicCx<'_, '_, '_, A>,
+    runtime: Option<RuntimeLayout>,
 ) -> Result<Out, IntrinsicError> {
     let mut s = B { b, cx, which: c.which };
     let t0 = ty_arg(c, 0);
@@ -619,6 +702,19 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
     let need_t = || IntrinsicError::Shape { which: c.which, why: "a missing type argument" };
     use Which as W;
     let out = match c.which {
+        W::SizeOf | W::AlignOf | W::SizeOfVal | W::AlignOfVal if runtime.is_some() => {
+            let l = runtime.ok_or_else(shape)?;
+            let value = match c.which {
+                W::AlignOf | W::AlignOfVal => l.align,
+                _ if l.slice => {
+                    let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
+                    let len = s.b.load(Ty::I64, Flags::NONE, *at, 8, MemAttrs::aligned(3));
+                    s.b.binary(Op::Mul, Flags::NONE, len, l.size)
+                }
+                _ => l.size,
+            };
+            Out::Scalar(value)
+        }
         W::SizeOf | W::AlignOf => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;
             let l = *s.cx.layouts.get(id);
@@ -645,22 +741,78 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
                 return Err(IntrinsicError::Unsupported { which: c.which, why: "an unpromoted or unsupported scalar `va_arg` type" });
             }
             let (tty, _) = lir(sc.prim);
-            let mut cur = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
-            let step = if l.size == 16 {
-                let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur);
-                let fifteen = s.b.iconst(Ty::I64, 15);
-                let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
-                let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
-                let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
-                cur = s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned);
-                16u128
-            } else {
-                8u128
+            let arg_ptr = match s.cx.va_list {
+                VaListKind::Ptr => {
+                    let mut cur = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
+                    let step = if l.size == 16 {
+                        let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur);
+                        let fifteen = s.b.iconst(Ty::I64, 15);
+                        let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
+                        let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
+                        let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
+                        cur = s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned);
+                        16u128
+                    } else {
+                        8u128
+                    };
+                    let step_val = s.b.iconst(Ty::I64, step);
+                    let next = s.b.ptr_add(Flags::NONE, cur, step_val);
+                    s.b.store(Flags::NONE, next, ap, 0, MemAttrs::aligned(3));
+                    cur
+                }
+                VaListKind::Aapcs64 => {
+                    // AAPCS64 Appendix B (`VaListInner` `{ stack: 0, gr_top: 8, vr_top: 16, gr_offs: 24, vr_offs: 28 }`),
+                    // branchless via `Op::Select`: reads from the GP/VR register save area while
+                    // `cur_offs < 0 && next_offs <= 0`, otherwise zeroes the exhausted register
+                    // offset and advances the overflow `stack` pointer.
+                    let is_fp = matches!(sc.prim, Prim::F64);
+                    let top_off: i32 = if is_fp { 16 } else { 8 };
+                    let offs_off: i32 = if is_fp { 28 } else { 24 };
+                    let reg_step: u128 = if is_fp || l.size == 16 { 16 } else { 8 };
+                    let stack_step: u128 = if l.size == 16 { 16 } else { 8 };
+
+                    let cur_offs = s.b.load(Ty::I32, Flags::NONE, ap, offs_off, MemAttrs::aligned(2));
+                    let aligned_offs = if !is_fp && l.size == 16 {
+                        let fifteen = s.b.iconst(Ty::I32, 15);
+                        let mask = s.b.iconst(Ty::I32, u128::from(!15u32));
+                        let bumped = s.b.binary(Op::Add, Flags::NONE, cur_offs, fifteen);
+                        s.b.binary(Op::And, Flags::NONE, bumped, mask)
+                    } else {
+                        cur_offs
+                    };
+                    let zero32 = s.b.iconst(Ty::I32, 0);
+                    let step32 = s.b.iconst(Ty::I32, reg_step);
+                    let next_offs = s.b.binary(Op::Add, Flags::NONE, aligned_offs, step32);
+                    let was_neg = s.b.icmp(IntCond::Slt, cur_offs, zero32);
+                    let fits_reg = s.b.icmp(IntCond::Sle, next_offs, zero32);
+                    let use_reg = s.b.binary(Op::And, Flags::NONE, was_neg, fits_reg);
+                    let new_offs = s.b.select(Flags::NONE, use_reg, next_offs, zero32);
+                    s.b.store(Flags::NONE, new_offs, ap, offs_off, MemAttrs::aligned(2));
+
+                    let top = s.b.load(Ty::PTR, Flags::NONE, ap, top_off, MemAttrs::aligned(3));
+                    let offs64 = s.b.convert(Op::Sext, Flags::NONE, Ty::I64, aligned_offs);
+                    let reg_ptr = s.b.ptr_add(Flags::NONE, top, offs64);
+
+                    let cur_stack = s.b.load(Ty::PTR, Flags::NONE, ap, 0, MemAttrs::aligned(3));
+                    let stack_ptr = if l.size == 16 {
+                        let addr = s.b.convert(Op::Expose, Flags::NONE, Ty::I64, cur_stack);
+                        let fifteen = s.b.iconst(Ty::I64, 15);
+                        let mask = s.b.iconst(Ty::I64, u128::from(!15u64));
+                        let bumped = s.b.binary(Op::Add, Flags::NONE, addr, fifteen);
+                        let aligned = s.b.binary(Op::And, Flags::NONE, bumped, mask);
+                        s.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, aligned)
+                    } else {
+                        cur_stack
+                    };
+                    let step64 = s.b.iconst(Ty::I64, stack_step);
+                    let next_stack = s.b.ptr_add(Flags::NONE, stack_ptr, step64);
+                    let new_stack = s.b.select(Flags::NONE, use_reg, cur_stack, next_stack);
+                    s.b.store(Flags::NONE, new_stack, ap, 0, MemAttrs::aligned(3));
+
+                    s.b.select(Flags::NONE, use_reg, reg_ptr, stack_ptr)
+                }
             };
-            let step_val = s.b.iconst(Ty::I64, step);
-            let next = s.b.ptr_add(Flags::NONE, cur, step_val);
-            s.b.store(Flags::NONE, next, ap, 0, MemAttrs::aligned(3));
-            let val = s.b.load(tty, Flags::NONE, cur, 0, MemAttrs::aligned(l.align));
+            let val = s.b.load(tty, Flags::NONE, arg_ptr, 0, MemAttrs::aligned(l.align));
             Out::Scalar(val)
         }
         W::SizeOfVal | W::AlignOfVal => {
@@ -732,24 +884,30 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
             }
         }
         W::Copy | W::CopyNonoverlapping | W::WriteBytes | W::VolatileCopyMemory | W::VolatileCopyNonoverlappingMemory | W::VolatileSetMemory => {
-            let id = s.layout(t0.ok_or_else(need_t)?)?;
-            let l = *s.cx.layouts.get(id);
             let (Some(a), Some(x), Some(count)) = (scalar(0), scalar(1), scalar(2)) else { return Err(shape()) };
-            let size = s.usize(l.size);
+            let (size, align) = if let Some(ref l) = runtime {
+                (l.size, 0)
+            } else {
+                let id = s.layout(t0.ok_or_else(need_t)?)?;
+                let l = *s.cx.layouts.get(id);
+                (s.usize(l.size), l.align)
+            };
             let len = s.b.binary(Op::Mul, Flags::NONE, count, size);
             let volatile = matches!(c.which, W::VolatileCopyMemory | W::VolatileCopyNonoverlappingMemory | W::VolatileSetMemory);
             let flags = if volatile { Flags::VOLATILE } else { Flags::NONE };
-            let mut attrs = MemAttrs::aligned(l.align);
+            let mut attrs = MemAttrs::aligned(align);
+            attrs.src_align = align;
             match c.which {
                 // `copy(src, dst, count)`, `volatile_copy_memory(dst, src, count)`.
-                W::Copy => s.b.bulk(Op::Memmove, flags, x, a, len, { attrs.src_align = l.align; attrs }),
-                W::CopyNonoverlapping => s.b.bulk(Op::Memcpy, flags, x, a, len, { attrs.src_align = l.align; attrs }),
-                W::VolatileCopyMemory => s.b.bulk(Op::Memmove, flags, a, x, len, { attrs.src_align = l.align; attrs }),
-                W::VolatileCopyNonoverlappingMemory => s.b.bulk(Op::Memcpy, flags, a, x, len, { attrs.src_align = l.align; attrs }),
-                _ => s.b.bulk(Op::Memset, flags, a, x, len, attrs),
+                W::Copy => s.b.bulk(Op::Memmove, flags, x, a, len, attrs),
+                W::CopyNonoverlapping => s.b.bulk(Op::Memcpy, flags, x, a, len, attrs),
+                W::VolatileCopyMemory => s.b.bulk(Op::Memmove, flags, a, x, len, attrs),
+                W::VolatileCopyNonoverlappingMemory => s.b.bulk(Op::Memcpy, flags, a, x, len, attrs),
+                _ => s.b.bulk(Op::Memset, flags, a, x, len, MemAttrs::aligned(align)),
             }
             Out::None
         }
+        W::ReadViaCopy if runtime.is_some() => Out::At(scalar(0).ok_or_else(shape)?),
         W::ReadViaCopy | W::VolatileLoad | W::UnalignedVolatileLoad => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;
             let l = *s.cx.layouts.get(id);
@@ -776,6 +934,13 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
                     Out::At(at)
                 }
             }
+        }
+        W::WriteViaMove if runtime.is_some() => {
+            let l = runtime.ok_or_else(shape)?;
+            let dst = scalar(0).ok_or_else(shape)?;
+            let Some(Arg::Place(src)) = c.args.get(1) else { return Err(shape()) };
+            s.b.bulk(Op::Memmove, Flags::NONE, dst, *src, l.size, MemAttrs::aligned(0));
+            Out::None
         }
         W::WriteViaMove | W::VolatileStore | W::UnalignedVolatileStore => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;
@@ -826,29 +991,35 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
         W::Offset | W::ArithOffset => {
             // Each reads its generics by its own signature: the row says where the element is.
             let element = s.element(c)?;
-            let id = s.layout(element)?;
-            let size = s.cx.layouts.get(id).size;
+            let sz = if let Some(ref l) = runtime {
+                l.size
+            } else {
+                let id = s.layout(element)?;
+                s.usize(s.cx.layouts.get(id).size)
+            };
             let (Some(ptr), Some(delta)) = (scalar(0), scalar(1)) else { return Err(shape()) };
             let delta = s.resize(delta, Ty::I64, true);
-            let sz = s.usize(size);
             let bytes = s.b.binary(Op::Mul, Flags::NONE, delta, sz);
             let flags = if c.which == W::Offset { Flags::INBOUNDS } else { Flags::NONE };
             Out::Scalar(s.b.ptr_add(flags, ptr, bytes))
         }
         W::PtrOffsetFrom | W::PtrOffsetFromUnsigned => {
-            let id = s.layout(t0.ok_or_else(need_t)?)?;
-            let size = s.cx.layouts.get(id).size;
-            // `<*const T>::offset_from`: "This function panics if `T` is a Zero-Sized Type"; both
-            // methods assert `0 < pointee_size` before the call, so this one is never reached.
-            if size == 0 {
-                s.b.trap(ABORT_TRAP);
-                return Ok(Out::Diverges);
-            }
+            let sz = if let Some(ref l) = runtime {
+                l.size
+            } else {
+                let id = s.layout(t0.ok_or_else(need_t)?)?;
+                let size = s.cx.layouts.get(id).size;
+                // The caller asserts `0 < pointee_size` before calling this intrinsic.
+                if size == 0 {
+                    s.b.trap(ABORT_TRAP);
+                    return Ok(Out::Diverges);
+                }
+                s.usize(size)
+            };
             let (Some(a), Some(base)) = (scalar(0), scalar(1)) else { return Err(shape()) };
             let a = s.b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, a);
             let base = s.b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, base);
             let diff = s.b.binary(Op::Sub, Flags::NONE, a, base);
-            let sz = s.usize(size);
             let op = if c.which == W::PtrOffsetFrom { Op::Sdiv } else { Op::Udiv };
             Out::Scalar(s.b.binary(op, Flags::EXACT, diff, sz))
         }
@@ -1104,16 +1275,19 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
             }
             let (Some(Arg::Place(at)), Some(index)) = (c.args.first().copied(), scalar(1)) else { return Err(shape()) };
             let data = s.b.load(Ty::PTR, Flags::NONE, at, 0, MemAttrs::aligned(3));
-            let id = s.layout(elem)?;
-            let size = s.cx.layouts.get(id).size;
-            if size == 0 {
-                Out::Scalar(data)
+            let sz = if let Some(ref l) = runtime {
+                l.size
             } else {
-                let index = s.resize(index, Ty::I64, false);
-                let sz = s.usize(size);
-                let bytes = s.b.binary(Op::Mul, Flags::NUW, index, sz);
-                Out::Scalar(s.b.ptr_add(Flags::INBOUNDS, data, bytes))
-            }
+                let id = s.layout(elem)?;
+                let size = s.cx.layouts.get(id).size;
+                if size == 0 {
+                    return Ok(Out::Scalar(data));
+                }
+                s.usize(size)
+            };
+            let index = s.resize(index, Ty::I64, false);
+            let bytes = s.b.binary(Op::Mul, Flags::NUW, index, sz);
+            Out::Scalar(s.b.ptr_add(Flags::INBOUNDS, data, bytes))
         }
         // A call of its run-time fn, which only the walk can make (lib.rs, "Intrinsics").
         W::ConstEvalSelect => return Err(s.shape("`const_eval_select` reached the intrinsic builder: the walk calls its run-time fn")),
@@ -1311,6 +1485,9 @@ pub fn build<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
             Out::Scalar(s.usize(count))
         }
         W::BlazeVariantName => return Err(s.shape("`blaze_variant_name` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
+        W::BlazeFieldName => return Err(s.shape("`blaze_field_name` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
+        W::BlazeTypeSchemaHash => return Err(s.shape("`blaze_type_schema_hash` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
+        W::BlazeCodeId => return Err(s.shape("`blaze_code_id` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
     };
     Ok(out)
 }
@@ -1495,8 +1672,32 @@ pub fn variant_count(ty: PTy, tys: PTys<'_>, facts: &dyn LayoutFacts) -> Result<
     }
 }
 
+const CLOSURE_CODE_ID_DOMAIN: &str = "blaze-build closure code_id 1";
+
+/// `blaze_code_id::<F>()`'s rule: deterministic 32-byte code identity for a concrete function
+/// item (`closure_ordinal == None`) or closure (`closure_ordinal == Some(ordinal)`), covering
+/// its item code identity (`code`) and ground generic arguments (`args`).
+pub fn fn_code_id(
+    code: blaze_ids::ContentId,
+    closure_ordinal: Option<u32>,
+    args: blaze_typeck::List,
+    ground: PTys<'_>,
+    scratch: blaze_own::Alloc<'_>,
+) -> Result<[u8; 32], crate::BuildError> {
+    let effective_code = match closure_ordinal {
+        None => code,
+        Some(ordinal) => {
+            let mut h = blaze_ids::Hasher::new(CLOSURE_CODE_ID_DOMAIN);
+            h.id(&code);
+            h.update(&ordinal.to_le_bytes());
+            h.finish()
+        }
+    };
+    Ok(crate::instance::instance_key(effective_code, args, ground, scratch)?.0.0)
+}
+
 /// `discriminant_value::<T>(v)`: the tag at `v` decoded by `T`'s encoding, as the call's type.
-fn discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+fn discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &mut B<'_, '_, '_, '_, LA, S, A>,
     c: &Call<'_>,
     t: PTy,
@@ -1515,7 +1716,7 @@ fn discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
 }
 
 /// `v` converted to `to`'s width, zero- or sign-extended.
-pub fn resize_in<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, v: Value, to: Ty, signed: bool) -> Value {
+pub fn resize_in<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, v: Value, to: Ty, signed: bool) -> Value {
     let (fb, tb) = (b.ty(v).bits(64), to.bits(64));
     if fb == tb {
         v
@@ -1526,12 +1727,38 @@ pub fn resize_in<LA: Allocator + Clone, S: Sink>(b: &mut Builder<LA, S>, v: Valu
     }
 }
 
+fn tbi_addr<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, bits: Value) -> Value {
+    let bits = if b.ty(bits) == Ty::PTR {
+        b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, bits)
+    } else {
+        bits
+    };
+    let mask = b.iconst(Ty::I64, u128::from(TBI_ADDR_MASK));
+    b.binary(Op::And, Flags::NONE, bits, mask)
+}
+
+/// Recover a canonical pointer from an I64 or pointer-width tagged word.
+pub fn strip_tbi_ptr<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, bits: Value) -> Value {
+    let address = tbi_addr(b, bits);
+    b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, address)
+}
+
+/// Encode a pointer payload and variant in one I64 word.
+pub fn pack_tbi_ptr<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA, S>, ptr: Value, variant: u32) -> Value {
+    let address = tbi_addr(b, ptr);
+    if variant == 0 {
+        return address;
+    }
+    let tag = b.iconst(Ty::I64, u128::from(variant) << TBI_TAG_SHIFT);
+    b.binary(Op::Or, Flags::NONE, address, tag)
+}
+
 /// The discriminant of the value of layout `id` at `at` (a pointer and a byte offset), as an
 /// integer of LIR type `rty`: its tag read and decoded by the layout's encoding, or a constant
 /// for a layout without a tag (`at` is then not read and may be `None`). The one decoder of a
 /// tag: `discriminant_value` and the walk's `match` and enum copy all read it here (rule 30).
 /// `None` when the layout has a tag and `at` is `None`, or the tag's offset overflows `i32`.
-pub fn read_discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     b: &mut Builder<LA, S>,
     layouts: &Layouts<A>,
     id: LayoutId,
@@ -1560,6 +1787,11 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
     let variant = match encoding {
         // The tag is the discriminant at the tag's width: extended by the tag's sign.
         TagEncoding::Direct => return Some(resize_in(b, bits, rty, tsigned)),
+        TagEncoding::TbiTopByte => {
+            let shift = b.iconst(Ty::I64, u128::from(TBI_TAG_SHIFT));
+            let index = b.binary(Op::Lshr, Flags::NONE, bits, shift);
+            resize_in(b, index, rty, false)
+        }
         TagEncoding::Niche { untagged, first, last, start } => {
             let start = b.iconst(tty, start);
             let rel = b.binary(Op::Sub, Flags::NONE, bits, start);
@@ -1593,7 +1825,7 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
 /// fields, a source position each of `at` (its item and item-relative byte: rule 71), which
 /// placement fills from the item's present place (blaze-lir `DataPositionRec`). The bytes there
 /// stay zero, so a line inserted above the item moves no record.
-fn location<LA: Allocator + Clone, S: Sink, A: Allocator + Clone>(
+fn location<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &mut B<'_, '_, '_, '_, LA, S, A>,
     loc_ty: PTy,
     at: crate::CallerSite<'_>,

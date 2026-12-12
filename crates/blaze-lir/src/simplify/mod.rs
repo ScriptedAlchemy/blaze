@@ -1,4 +1,4 @@
-//! The linear simplify stage (docs/v2/plan/design/backend-next.md, D100 point 1): blaze's own
+//! The linear simplify stage (docs/plan/design/backend-next.md, D100 point 1): blaze's own
 //! LIR-to-LIR passes in front of the Fast tier, each one walk. After the trivial inliner has
 //! spliced `next` or `deref` in, the `Option`, the range and the iterator still live in stack
 //! slots; these passes put them in values, propagate copies and constants, and drop dead code,
@@ -14,34 +14,38 @@ use core::fmt;
 
 use crate::{BuildError, VerifyError};
 
+pub mod aegraph;
+pub mod alias;
 pub mod amac;
 pub mod bce;
 pub mod bce_hoist;
+pub mod cert_validate;
+pub mod certified_opt;
 pub mod coldsplit;
 pub mod coro_opt;
-mod dce;
+pub(crate) mod dce;
 pub mod devirt;
-pub mod egraph;
 pub mod escape;
 pub mod gemm;
 pub mod ifconv;
 pub mod jump_thread;
+pub mod licm;
 pub mod loopnest;
 pub mod mach_egraph;
-pub mod memopt;
 pub mod memssa;
 pub mod modulo_sched;
 pub mod prefetch;
 mod prop;
+pub mod reg_budget;
 pub mod rvsdg;
 pub mod sched;
 pub mod semproof;
 pub mod simd_idioms;
 pub mod slp;
 pub mod soa;
-pub mod speculate;
 pub mod sroa;
 mod stage;
+pub mod stream_fusion;
 pub mod superopt;
 pub mod taildup;
 pub mod unroll;
@@ -51,21 +55,26 @@ pub mod validate;
 pub mod value_info;
 pub mod vectorize;
 
+pub use aegraph::{AegraphOpts, AegraphOutput, AegraphStats, EClassId, aegraph_optimize};
+pub use alias::{
+    BaseObj, LoopExtent, LoopMemAccess, SlabPtr, base_obj_of, decompose_slab_ptr,
+    may_alias_base_objs, provably_noalias_bases, provably_noalias_bases_with_escape,
+    provably_noalias_loop_accesses, provably_noalias_loop_accesses_with_escape, ptr_root,
+};
 pub use amac::{AmacOpts, AmacOutput, AmacStats, interleave_amac_loops};
 pub use bce::{BceOutput, BceStats, eliminate_redundant_checks};
 pub use bce_hoist::{BceHoistOpts, BceHoistOutput, BceHoistStats, hoist_loop_bounds_checks};
+pub use cert_validate::{
+    BvTranslationCert, BvTranslationVerdict, CertLowerError, CertValidateOpts, LirCertOutcome,
+    LirProofCert, certify_lir_equivalence, lower_lir_to_cic, validate_pass_bv_lrat,
+};
+pub use certified_opt::{RewriteRuleReport, verify_optimizer_rewrite_suite};
 pub use coldsplit::{ColdSplitOutput, ColdSplitStats, RpoOrderOutput, partition_cold_blocks, reorder_blocks_rpo};
 pub use coro_opt::{
-    CoroFramePlan, CoroFrameSlot, CoroFrameStats, CoroFuseOutput, CoroFuseStats, fuse_nested_coroutines,
-    pack_coroutine_frame_colored,
+    CoroFramePlan, CoroFrameSlot, CoroFrameStats, pack_coroutine_frame_colored,
 };
 pub use dce::{coalesce_cfg, dead, dead_strip_assumes};
 pub use devirt::{DevirtOutput, DevirtStats, IndirectTarget, speculative_devirt};
-pub use egraph::{
-    AegraphOutput, AegraphStats, LoopSummary, OpportunisticInlineSite, RegBudget, SotaFeedbackOutput, SsaRegPlan,
-    aegraph_optimize, hoist_loop_invariants, materialize_strength_reduction, plan_opportunistic_inlining,
-    plan_ssa_regalloc, sota_optimize_fixpoint,
-};
 pub use escape::{AllocRole, EscapeOutput, EscapeStats, EscapeSummary, promote_heap_to_stack, summarize_escape};
 pub use gemm::{
     GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
@@ -73,15 +82,15 @@ pub use gemm::{
 };
 pub use ifconv::{IfConvOutput, IfConvStats, if_convert};
 pub use jump_thread::thread_jumps;
+pub use licm::hoist_loop_invariants;
 pub use loopnest::{LoopNestOutput, LoopNestStats, fuse_adjacent_loops, interchange_and_tile_loops};
 pub use mach_egraph::{
     AppleM5PortModel, CacheDecodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
     SuperoptCache, optimize_mach_egraph,
 };
-pub use memopt::{MemOptOutput, MemOptStats, optimize_memory};
 pub use memssa::{
     AliasAnalysis, MemLoc, MemNodeKind, MemSsaGraph, MemSsaOutput, MemSsaStats, MemVersion,
-    SlotEscape, compact_dead_slots, optimize_memssa,
+    SlotEscape, optimize_memssa,
 };
 pub use modulo_sched::{ModuloSchedOpts, ModuloSchedOutput, ModuloSchedStats, NotPipelined, swing_modulo_schedule};
 pub use prefetch::{
@@ -89,9 +98,16 @@ pub use prefetch::{
     insert_software_prefetch,
 };
 pub use prop::{Plant, propagate, propagate_planted};
-pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions, estimate_function_cost};
+pub use reg_budget::{
+    OpportunisticInlineSite, RegBudget, SsaRegPlan, op_latency_cycles, plan_opportunistic_inlining,
+    plan_ssa_regalloc,
+};
+pub use rvsdg::{PortCostModel, RegionCost, RvsdgOutput, RvsdgStats, co_optimize_regions};
 pub use sched::{SchedOutput, SchedStats, schedule_dag};
-pub use semproof::{ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs};
+pub use semproof::{
+    CertifiedParamProof, ParamProof, SemProofOutput, SemProofStats, apply_semantic_proofs,
+    apply_semantic_proofs_auto, extract_param_proofs_from_view,
+};
 pub use simd_idioms::{
     A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC, A64_CRC32CX_INTRINSIC, A64_CRC32X_INTRINSIC, NEON_SDOT_INTRINSIC,
     NEON_TBL16_INTRINSIC, NEON_TBL64_INTRINSIC, NEON_UDOT_INTRINSIC, SimdIdiomOpts, SimdIdiomOutput, SimdIdiomStats,
@@ -99,13 +115,10 @@ pub use simd_idioms::{
     lower_crc32_table_loops, lower_dotprod_loops, lower_simd_idioms, lower_sorting_networks,
 };
 pub use slp::{MemchrOutput, MemchrStats, SlpOutput, SlpStats, slp_vectorize, vectorize_memchr_loops};
-pub use soa::{SoaAnalysis, SoaOutput, SoaStats, StructField, analyze_aos_loop, rewrite_aos_to_soa};
-pub use speculate::{
-    OsrPlan, SpeculateOutput, SpeculateStats, ValueSpecHint, guard_alias_for_simd, specialize_guarded_value,
-    synthesize_osr_entry,
-};
+pub use soa::{SoaOutput, SoaStats, rewrite_local_aos_to_soa};
 pub use sroa::scalar_replace;
-pub use stage::simplify;
+pub use stage::{simplify, simplify_linear};
+pub use stream_fusion::{StreamFusionOutput, StreamFusionStats, fuse_streams};
 pub use superopt::{AArch64MicroArch, SuperoptOpts, SuperoptOutput, SuperoptStats, superopt_a64};
 pub use taildup::{TailDupOutput, TailDupStats, tail_duplicate_dispatch};
 pub use unroll::{
@@ -119,6 +132,10 @@ pub use validate::{
 };
 pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_vectorize_loops_with_width, vectorize_iv_div_loops};
 
+#[cfg(test)]
+mod diff_fuzz_tests;
+#[cfg(test)]
+mod functional_opt_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]

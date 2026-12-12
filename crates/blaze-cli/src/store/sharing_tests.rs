@@ -47,27 +47,20 @@ fn a_native_script_record_and_its_reader_stay_local() {
     let record_of = |ran_as: RanAs| write_plain(script, ContentId([6; 32]), script_out, &[], &[ran_as as u8], alloc);
     let reader_record = write_plain(reader, ContentId([7; 32]), ContentId([8; 32]), &[(dep, ContentId([5; 32])), (script, script_out)], &[], alloc);
 
-    // A public crate's wasm-placed run, on a trusted builder: both shared.
-    let wasm = sharing_for(true, RanAs::Wasm, crate_subject, script_subject, dep_subject);
-    assert!(wasm.all_names_public(&[&record_of(RanAs::Wasm)]), "a public crate's wasm `Script` record was local");
-    assert!(wasm.all_names_public(&[&reader_record]), "the reader of a public crate's wasm `Script` was local");
-
-    // The same crate placed native: both this machine's.
+    // A natively placed `Script` record and its reader stay local even for a public crate.
     let native = sharing_for(true, RanAs::Native, crate_subject, script_subject, dep_subject);
     assert!(!native.all_names_public(&[&record_of(RanAs::Native)]), "a natively placed `Script` record was public");
     assert!(!native.all_names_public(&[&reader_record]), "the reader of a natively placed `Script` was public");
 
-    // A private (workspace) crate: local either way.
-    for ran_as in [RanAs::Wasm, RanAs::Native] {
-        let private = sharing_for(false, ran_as, crate_subject, script_subject, dep_subject);
-        assert!(!private.all_names_public(&[&record_of(ran_as)]), "a private crate's `Script` record ({ran_as:?}) was public");
-        assert!(!private.all_names_public(&[&reader_record]), "a private crate's `CrateScope` ({ran_as:?}) was public");
-    }
-    std::println!("wasm public, native local, private local");
+    // A private (workspace) crate: local as well.
+    let private = sharing_for(false, RanAs::Native, crate_subject, script_subject, dep_subject);
+    assert!(!private.all_names_public(&[&record_of(RanAs::Native)]), "a private crate's `Script` record was public");
+    assert!(!private.all_names_public(&[&reader_record]), "a private crate's `CrateScope` was public");
+    std::println!("native local, private local");
 }
 
 #[test]
-fn two_placements_of_one_subject_are_two_keys() {
+fn native_placement_with_different_sdk_ids_are_two_keys() {
     let subject = ContentId([1; 32]);
     let crate_key = ContentId([2; 32]);
     let alloc = blaze_own::testing::heap().alloc();

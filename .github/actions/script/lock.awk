@@ -95,10 +95,13 @@ END {
   if (failed) exit 1
   finish()
   if (!n) fail("no packages in lockfile")
-  root = resolve("scripts")
-  if (source[root] != "") fail("scripts is not a local package")
-  queue[1] = root
-  tail = 1
+  roots_count = split(root_pkgs, roots, " ")
+  if (!roots_count) fail("no root packages selected")
+  for (r = 1; r <= roots_count; r++) {
+    root = resolve(roots[r])
+    if (source[root] != "") fail(roots[r] " is not a local package")
+    queue[++tail] = root
+  }
   for (head = 1; head <= tail; head++) {
     i = queue[head]
     if (seen[i]++) continue

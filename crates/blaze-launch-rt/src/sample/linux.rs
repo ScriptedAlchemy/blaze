@@ -24,7 +24,6 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use blaze_own::Vec;
 use blaze_sys::Timespec;
 use blaze_sys::linux::sample::{TimerId, timer_create_thread_cpu, timer_delete, timer_settime};
 use blaze_sys::posix::signal;
@@ -64,7 +63,7 @@ struct Slot<A: Allocator> {
 
 /// The program threads' sampling state: a fixed table, each slot with its ring, allocated once.
 pub struct Table<A: Allocator> {
-    slots: Vec<Slot<A>, A>,
+    slots: super::Slots<Slot<A>, A>,
     code: CodeRange,
     plan: Plan,
     signal: c_int,
@@ -93,11 +92,8 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         if threads == 0 {
             return Err(SampleError::Zero { what: "the sampler's thread table" });
         }
-        let mut slots = Vec::try_with_capacity_in(threads as usize, alloc.clone())
-            .map_err(|_| SampleError::Alloc { what: "the sampler's thread table", count: u64::from(threads) })?;
-        for _ in 0..threads {
-            // Within the capacity reserved just above: no growth.
-            slots.push(Slot {
+        let slots = super::Slots::try_new(threads, "the sampler's thread table", alloc.clone(), || {
+            Ok(Slot {
                 phase: AtomicU32::new(FREE),
                 tid: AtomicU32::new(0),
                 index: AtomicU32::new(0),
@@ -107,21 +103,16 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
                 timer: AtomicUsize::new(0),
                 has_timer: AtomicBool::new(false),
                 ring: Ring::try_new_in(ring_capacity, alloc.clone())?,
-            });
-        }
+            })
+        })?;
         Ok(Table { slots, code, plan, signal, stopped: AtomicBool::new(false) })
     }
 
     /// Installs the handler for the table's signal and makes this the process's started table.
     /// Refused by name when the signal already has a handler or a table was started before.
     pub fn start(&'static self) -> Result<(), SampleError> {
-        // SAFETY: an all-zero `sigaction` is a valid value of the C struct (no handler, empty
-        // mask, no flags), filled below before use.
-        let mut old: libc::sigaction = unsafe { core::mem::zeroed() };
-        // SAFETY: reads the signal's disposition into one live local; installs nothing.
-        if unsafe { libc::sigaction(self.signal, ptr::null(), &mut old) } != 0 {
-            return Err(SampleError::Kernel { call: "sigaction", code: errno(), thread: u32::MAX });
-        }
+        let old = signal::get_action(self.signal)
+            .map_err(|error| SampleError::Kernel { call: "sigaction", code: i32::from(error.raw()), thread: u32::MAX })?;
         if old.sa_sigaction != signal::SIG_DFL && old.sa_sigaction != signal::SIG_IGN {
             return Err(SampleError::SignalTaken { signal: self.signal });
         }
@@ -240,7 +231,7 @@ fn gettid() -> u32 {
 
 fn errno() -> i32 {
     // SAFETY: the calling thread's own `errno` cell, always valid.
-    unsafe { *libc::__errno_location() }
+    unsafe { *signal::__errno_location() }
 }
 
 /// The signal handler: saves `errno`, takes one sample, restores `errno`.
@@ -252,7 +243,7 @@ extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
     let saved = errno();
     tick::<A>(info, context);
     // SAFETY: the calling thread's own `errno` cell, always valid.
-    unsafe { *libc::__errno_location() = saved };
+    unsafe { *signal::__errno_location() = saved };
 }
 
 fn tick<A: Allocator + Clone + Sync + 'static>(info: *mut signal::siginfo_t, context: *mut c_void) {

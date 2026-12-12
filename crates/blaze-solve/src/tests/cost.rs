@@ -739,3 +739,604 @@ fn cost_shared_wide_subtree_is_solved_once() {
     // The same answers and read sets with a fresh solver per goal and with every shortcut off.
     same_reads("wide", &text);
 }
+
+/// Regression for #2964 (pure cyclic blanket/env graph without `Sized`): `N` non-rigid alias
+/// clauses `<V as Conv<Ki>>::Err: Mark` in `env` with a blanket `impl<T, U: Mark> Conv<U> for T {
+/// type Err = U }`. Probing `Target: Mark` or `Missing: Mark` enters cycles through every `Ki:
+/// Mark`. Before `rebase_provisional`, popping any intermediate cycle head wiped all provisional
+/// entries under it, causing O(N!) permutations and `SolveError::Steps` (`4,194,304`). With
+/// rebasing, the cyclic SCC settles cleanly in well under 10,000 steps.
+#[test]
+fn cost_cyclic_user_trait_env_rebases_provisional() {
+    let mut s = String::new();
+    s.push_str("trait Mark\n");
+    s.push_str("trait Conv<T> { type Err; }\n");
+    s.push_str("impl<T, U: Mark> Conv<U> for T { type Err = U; }\n");
+    s.push_str("struct Target\nimpl Mark for Target\nstruct Missing\n");
+    const N: usize = 8;
+    for i in 0..N {
+        s.push_str(&format!("struct K{i}\nimpl Mark for K{i}\n"));
+    }
+    s.push_str("case cyclic_env = fixture (cost.rs)\nparams V\n");
+    for i in 0..N {
+        s.push_str(&format!("env <V as Conv<K{i}>>::Err: Mark\n"));
+    }
+    s.push_str("goal Target: Mark => yes\n");
+    s.push_str("goal Missing: Mark => no\n");
+
+    let r = match run(&s) {
+        Ok(r) => r,
+        Err(e) => panic!("cyclic_env: {e}"),
+    };
+    let steps = r.stats.frames + r.stats.candidates + r.stats.reruns;
+    let line = show("cyclic_env", &r);
+    assert_eq!(r.answers, [Answer::Yes, Answer::No], "cyclic_env: Target holds, Missing does not\n{line}");
+    assert!(steps < 10_000, "cyclic_env: expected < 10,000 steps, got {steps}\n{line}");
+    same_reads("cyclic_env", &s);
+}
+
+/// Regression for #2964 (`memchr-n` + `fearless_simd::Neon` `SimdInt`/`SimdIntElement` with 12
+/// `TryFrom<INT, Error: Copy>` bounds): proving `Sized` / `Copy` on rigid SIMD alias types and
+/// `isize` under a `ParamEnv` containing elaborated `<Element as Conv<INT>>::Err: Copy + Sized`
+/// clauses for all 12 integer types must settle in well under 10,000 steps instead of exhausting
+/// `MAX_STEPS` (`4,194,304`).
+#[test]
+fn cost_simd_blanket_env_chain_settles_bounded() {
+    let ints = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
+    let mut s = String::new();
+    for ty in ints {
+        s.push_str(&format!("impl Copy for {ty}\n"));
+    }
+    s.push_str("trait Conv<T> { type Err; }\n");
+    s.push_str("impl<T, U: Copy> Conv<U> for T { type Err = U; }\n");
+    s.push_str("trait SimdElem: Copy { type Mask: SimdElem; }\n");
+    s.push_str("impl SimdElem for u8 { type Mask = i8; }\n");
+    s.push_str("impl SimdElem for i8 { type Mask = i8; }\n");
+    s.push_str("trait SimdMask: Copy { type Element: SimdElem; }\n");
+    s.push_str("trait SimdBase { type Element: SimdElem; type Mask: SimdMask + Copy; }\n");
+    s.push_str("case simd_env = fixture (cost.rs)\nparams V\n");
+    s.push_str("env V: SimdBase\n");
+    s.push_str("env <V as SimdBase>::Element == u8\n");
+    for ty in ints {
+        s.push_str(&format!("env <<V as SimdBase>::Element as Conv<{ty}>>::Err: Copy\n"));
+        s.push_str(&format!("env <<V as SimdBase>::Element as Conv<{ty}>>::Err: Sized\n"));
+        s.push_str(&format!("env <<<V as SimdBase>::Mask as SimdMask>::Element as Conv<{ty}>>::Err: Copy\n"));
+        s.push_str(&format!("env <<<V as SimdBase>::Mask as SimdMask>::Element as Conv<{ty}>>::Err: Sized\n"));
+    }
+    s.push_str("goal <V as SimdBase>::Mask: Sized => yes\n");
+    s.push_str("goal <V as SimdBase>::Mask: Copy => yes\n");
+    s.push_str("goal isize: Sized => yes\n");
+    s.push_str("goal isize: Copy => yes\n");
+
+    let r = match run(&s) {
+        Ok(r) => r,
+        Err(e) => panic!("simd_env: {e}"),
+    };
+    let steps = r.stats.frames + r.stats.candidates + r.stats.reruns;
+    let line = show("simd_env", &r);
+    assert_eq!(r.answers, [Answer::Yes, Answer::Yes, Answer::Yes, Answer::Yes], "simd_env answers\n{line}");
+    assert!(steps < 10_000, "simd_env: expected < 10,000 steps, got {steps}\n{line}");
+    same_reads("simd_env", &s);
+}
+
+/// Issue #1636: Bevy ECS 0.19 `#[derive(QueryData)]` + 1..=15 tuple `WorldQuery`/`QueryData`/
+/// `ReadOnlyQueryData`/`ReleaseStateQueryData` impls + 10- and 29-field structs + `Chain` iterators.
+fn bevy_query_data_text(n_fields: usize) -> String {
+    let mut s = String::new();
+    s.push_str("struct ComponentId(u32)\n");
+    s.push_str("struct ReadFetch<T>(T)\n");
+    s.push_str("struct WriteFetch<T>(T)\n");
+    s.push_str("struct Mut<T>(T)\n");
+    s.push_str("struct OptionFetch<T>(T)\n");
+    s.push_str("struct EcsAccess(u32)\n");
+    s.push_str("struct Empty<T>(T)\n");
+    s.push_str("struct Once<T>(T)\n");
+    s.push_str("struct Chain<A, B>(A, B)\n");
+    s.push_str("impl<T> Iterator for Empty<T> { type Item = T; }\n");
+    s.push_str("impl<T> Iterator for Once<T> { type Item = T; }\n");
+    s.push_str("impl<A: Iterator, B: Iterator> Iterator for Chain<A, B> where <B as Iterator>::Item == <A as Iterator>::Item { type Item = <A as Iterator>::Item; }\n");
+
+    s.push_str("trait Component: Send + Sync\n");
+    s.push_str("trait WorldQuery { type Fetch: Clone; type State: Send + Sync; }\n");
+    s.push_str("trait QueryData: WorldQuery { type ReadOnly: ReadOnlyQueryData; type Item; }\n");
+    s.push_str("trait ReadOnlyQueryData: QueryData\n");
+    s.push_str("trait ReleaseStateQueryData: QueryData\n");
+    s.push_str("impl<T> Clone for ReadFetch<T>\n");
+    s.push_str("impl<T> Clone for WriteFetch<T>\n");
+    s.push_str("impl<T: Clone> Clone for OptionFetch<T>\n");
+
+    // Ref, MutRef, Option impls
+    s.push_str("impl<T: Component> WorldQuery for &T { type Fetch = ReadFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &T { type ReadOnly = &T; type Item = &T; }\n");
+    s.push_str("impl<T: Component> ReadOnlyQueryData for &T\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &T\n");
+
+    s.push_str("impl<T: Component> WorldQuery for &mut T { type Fetch = WriteFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &mut T { type ReadOnly = &T; type Item = Mut<T>; }\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &mut T\n");
+
+    s.push_str("impl<T: WorldQuery> WorldQuery for Option<T> { type Fetch = OptionFetch<<T as WorldQuery>::Fetch>; type State = <T as WorldQuery>::State; }\n");
+    s.push_str("impl<T: QueryData> QueryData for Option<T> { type ReadOnly = Option<<T as QueryData>::ReadOnly>; type Item = Option<<T as QueryData>::Item>; }\n");
+    s.push_str("impl<T: ReadOnlyQueryData> ReadOnlyQueryData for Option<T>\n");
+    s.push_str("impl<T: ReleaseStateQueryData> ReleaseStateQueryData for Option<T>\n");
+
+    // Tuple impls for arities 2..=15
+    for arity in 2..=15usize {
+        let params: Vec<String> = (0..arity).map(|i| format!("F{i}")).collect();
+        let wq_params: Vec<String> = (0..arity).map(|i| format!("F{i}: WorldQuery")).collect();
+        let qd_params: Vec<String> = (0..arity).map(|i| format!("F{i}: QueryData")).collect();
+        let ro_params: Vec<String> = (0..arity).map(|i| format!("F{i}: ReadOnlyQueryData")).collect();
+        let rs_params: Vec<String> = (0..arity).map(|i| format!("F{i}: ReleaseStateQueryData")).collect();
+        let tup = format!("({})", params.join(", "));
+        let fetches: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::Fetch")).collect();
+        let states: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::State")).collect();
+        let ros: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::ReadOnly")).collect();
+        let items: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::Item")).collect();
+        s.push_str(&format!(
+            "impl<{}> WorldQuery for {tup} {{ type Fetch = ({}); type State = ({}); }}\n",
+            wq_params.join(", "),
+            fetches.join(", "),
+            states.join(", "),
+        ));
+        s.push_str(&format!(
+            "impl<{}> QueryData for {tup} {{ type ReadOnly = ({}); type Item = ({}); }}\n",
+            qd_params.join(", "),
+            ros.join(", "),
+            items.join(", "),
+        ));
+        s.push_str(&format!("impl<{}> ReadOnlyQueryData for {tup}\n", ro_params.join(", ")));
+        s.push_str(&format!("impl<{}> ReleaseStateQueryData for {tup}\n", rs_params.join(", ")));
+    }
+
+    for i in 1..=n_fields {
+        s.push_str(&format!("struct C{i}(u32)\nimpl Component for C{i}\n"));
+    }
+
+    let field_ty = |i: usize| -> String {
+        match i % 3 {
+            0 => format!("&C{i}"),
+            1 => format!("Option<&C{i}>"),
+            _ => format!("&mut C{i}"),
+        }
+    };
+
+    // 10-element tuple and nested tuple of all n_fields
+    let first10: Vec<String> = (1..=10.min(n_fields)).map(&field_ty).collect();
+    let tup10 = format!("({})", first10.join(", "));
+
+    // Nested chain of n_fields
+    let mut chain = String::from("Empty<EcsAccess>");
+    for _ in 1..=n_fields {
+        chain = format!("Chain<{chain}, Once<EcsAccess>>");
+    }
+
+    s.push_str("case bevy_qd = fixture (cost.rs)\n");
+    s.push_str(&format!("goal {tup10}: QueryData => yes\n"));
+    s.push_str(&format!("goal {tup10}: ReleaseStateQueryData => yes\n"));
+    s.push_str(&format!("goal <{tup10} as QueryData>::ReadOnly == ?R => yes\n"));
+    s.push_str(&format!("goal <{tup10} as QueryData>::Item == ?I => yes\n"));
+    s.push_str(&format!("goal <{tup10} as WorldQuery>::Fetch == ?F => yes\n"));
+    s.push_str(&format!("goal <{tup10} as WorldQuery>::State == ?S => yes\n"));
+    s.push_str(&format!("goal <<{tup10} as QueryData>::ReadOnly as QueryData>::Item == ?RI => yes\n"));
+    s.push_str(&format!("goal {chain}: Iterator => yes\n"));
+    s.push_str(&format!("goal <{chain} as Iterator>::Item == ?CI => yes\n"));
+    s
+}
+
+#[test]
+fn cost_bevy_query_data_10_and_29_fields() {
+    for n in [10usize, 29] {
+        let text = bevy_query_data_text(n);
+        let r = match run(&text) {
+            Ok(r) => r,
+            Err(e) => panic!("bevy_qd(N={n}): {e}"),
+        };
+        let line = show(&format!("bevy_qd(N={n})"), &r);
+        all_yes(&format!("bevy_qd(N={n})"), &r);
+        assert_eq!(r.stats.reruns, 0, "bevy_qd(N={n}) must not rerun cycles\n{line}");
+        assert!(r.stats.frames <= 500, "bevy_qd(N={n}): expected <= 500 frames, got {}\n{line}", r.stats.frames);
+        assert!(r.stats.cache_hits > 0, "bevy_qd(N={n}): expected cache hits > 0\n{line}");
+        same_reads(&format!("bevy_qd(N={n})"), &text);
+    }
+}
+
+/// Regression for #1636: direct `ParamEnv` match inside a `K`-parameter `QueryData` `ParamEnv`
+/// with `<P_i as QueryData>::ReadOnly: ReadOnlyQueryData` and
+/// `<<P_i as QueryData>::ReadOnly as WorldQuery>::State == <P_i as WorldQuery>::State` clauses.
+/// Before short-circuiting on an unconstrained `Yes` non-global `ParamEnv` match and ordering
+/// direct self-type clauses first, `k = 15` took 644 frames / 1,515 candidates / 1 rerun /
+/// 643 provisional frames per goal; now it resolves in 1 frame / 1 candidate / 0 reruns.
+#[test]
+fn cost_bevy_query_data_clique_scaling() {
+    for k in [2usize, 5, 10, 15, 29] {
+        let mut s = String::new();
+        s.push_str("trait WorldQuery { type Fetch: Clone; type State: Send + Sync; }\n");
+        s.push_str("trait QueryData: WorldQuery { type ReadOnly: ReadOnlyQueryData; type Item; }\n");
+        s.push_str("trait ReadOnlyQueryData: QueryData\n");
+        s.push_str("impl<T: WorldQuery> WorldQuery for Option<T> { type Fetch = Option<<T as WorldQuery>::Fetch>; type State = <T as WorldQuery>::State; }\n");
+        s.push_str("impl<T: QueryData> QueryData for Option<T> { type ReadOnly = Option<<T as QueryData>::ReadOnly>; type Item = Option<<T as QueryData>::Item>; }\n");
+        s.push_str("case qd_clique = fixture (cost.rs)\n");
+        let pnames: Vec<String> = (0..k).map(|i| format!("P{i}")).collect();
+        s.push_str(&format!("params {}\n", pnames.join(" ")));
+        for i in 0..k {
+            // Put alias clauses BEFORE direct `P{i}: QueryData` to verify 3-tier ordering is
+            // independent of `ParamEnv` clause order.
+            s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: ReadOnlyQueryData\n"));
+            s.push_str(&format!("env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"));
+            s.push_str(&format!("env P{i}: QueryData\n"));
+        }
+        s.push_str(&format!("goal P{}: QueryData => yes\n", k - 1));
+        let r = match run(&s) {
+            Ok(r) => r,
+            Err(e) => panic!("qd_clique(k={k}): {e}"),
+        };
+        let line = show(&format!("qd_clique(k={k})"), &r);
+        all_yes(&format!("qd_clique(k={k})"), &r);
+        assert_eq!(r.stats.frames, 1, "qd_clique(k={k}): expected 1 frame\n{line}");
+        assert_eq!(r.stats.candidates, 1, "qd_clique(k={k}): expected 1 candidate\n{line}");
+        assert_eq!(r.stats.reruns, 0, "qd_clique(k={k}): expected 0 reruns\n{line}");
+        assert_eq!(r.stats.provisional, 0, "qd_clique(k={k}): expected 0 provisional\n{line}");
+    }
+}
+
+/// Regression for #1636: 15-element tuple `QueryData` `ParamEnv` (with elaborated
+/// `ReadOnly: ReadOnlyQueryData`, `ReadOnly::State == Self::State`, `State: Send + Sync`,
+/// `Fetch: Clone`) + 29-field `BigState`/`BigRoState` structs with alias fields.
+/// Before fixing `is_global_ground_goal` (checking normalized `g.self_ty` + `args[1..]`) and
+/// `ParamEnv` short-circuiting + direct-match ordering, these goals took 155,000–165,000 frames
+/// and 365,000–389,000 candidates EACH (240–255 reruns); after, every goal settles with 0 reruns,
+/// 0 provisional frames, and <= 1,200 frames (`(P0..P14): QueryData` drops from 164,281 to 61).
+#[test]
+fn cost_bevy_query_data_stress_env_and_auto_traits() {
+    let mut s = String::new();
+    s.push_str("struct ComponentId(u32)\n");
+    s.push_str("struct ReadFetch<T>(T)\n");
+    s.push_str("struct WriteFetch<T>(T)\n");
+    s.push_str("struct Mut<T>(T)\n");
+    s.push_str("struct OptionFetch<T>(T)\n");
+    s.push_str("trait Component: Send + Sync\n");
+    s.push_str("trait WorldQuery { type Fetch: Clone; type State: Send + Sync; }\n");
+    s.push_str("trait QueryData: WorldQuery { type ReadOnly: ReadOnlyQueryData; type Item; }\n");
+    s.push_str("trait ReadOnlyQueryData: QueryData\n");
+    s.push_str("trait ReleaseStateQueryData: QueryData\n");
+    s.push_str("impl<T> Clone for ReadFetch<T>\n");
+    s.push_str("impl<T> Clone for WriteFetch<T>\n");
+    s.push_str("impl<T: Clone> Clone for OptionFetch<T>\n");
+    s.push_str("impl<T: Component> WorldQuery for &T { type Fetch = ReadFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &T { type ReadOnly = &T; type Item = &T; }\n");
+    s.push_str("impl<T: Component> ReadOnlyQueryData for &T\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &T\n");
+    s.push_str("impl<T: Component> WorldQuery for &mut T { type Fetch = WriteFetch<T>; type State = ComponentId; }\n");
+    s.push_str("impl<T: Component> QueryData for &mut T { type ReadOnly = &T; type Item = Mut<T>; }\n");
+    s.push_str("impl<T: Component> ReleaseStateQueryData for &mut T\n");
+    s.push_str("impl<T: WorldQuery> WorldQuery for Option<T> { type Fetch = OptionFetch<<T as WorldQuery>::Fetch>; type State = <T as WorldQuery>::State; }\n");
+    s.push_str("impl<T: QueryData> QueryData for Option<T> { type ReadOnly = Option<<T as QueryData>::ReadOnly>; type Item = Option<<T as QueryData>::Item>; }\n");
+    s.push_str("impl<T: ReadOnlyQueryData> ReadOnlyQueryData for Option<T>\n");
+    s.push_str("impl<T: ReleaseStateQueryData> ReleaseStateQueryData for Option<T>\n");
+
+    for arity in 2..=15usize {
+        let params: Vec<String> = (0..arity).map(|i| format!("F{i}")).collect();
+        let wq_params: Vec<String> = (0..arity).map(|i| format!("F{i}: WorldQuery")).collect();
+        let qd_params: Vec<String> = (0..arity).map(|i| format!("F{i}: QueryData")).collect();
+        let ro_params: Vec<String> = (0..arity).map(|i| format!("F{i}: ReadOnlyQueryData")).collect();
+        let tup = format!("({})", params.join(", "));
+        let fetches: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::Fetch")).collect();
+        let states: Vec<String> = (0..arity).map(|i| format!("<F{i} as WorldQuery>::State")).collect();
+        let ros: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::ReadOnly")).collect();
+        let items: Vec<String> = (0..arity).map(|i| format!("<F{i} as QueryData>::Item")).collect();
+        s.push_str(&format!("impl<{}> WorldQuery for {tup} {{ type Fetch = ({}); type State = ({}); }}\n", wq_params.join(", "), fetches.join(", "), states.join(", ")));
+        s.push_str(&format!("impl<{}> QueryData for {tup} {{ type ReadOnly = ({}); type Item = ({}); }}\n", qd_params.join(", "), ros.join(", "), items.join(", ")));
+        s.push_str(&format!("impl<{}> ReadOnlyQueryData for {tup}\n", ro_params.join(", ")));
+    }
+
+    for i in 1..=29 {
+        s.push_str(&format!("struct C{i}(u32)\nimpl Component for C{i}\n"));
+    }
+    let field_ty = |i: usize| -> String {
+        match i % 3 {
+            0 => format!("&C{i}"),
+            1 => format!("Option<&C{i}>"),
+            _ => format!("&mut C{i}"),
+        }
+    };
+    let state_fields: Vec<String> = (1..=29).map(|i| format!("<{} as WorldQuery>::State", field_ty(i))).collect();
+    let ro_state_fields: Vec<String> = (1..=29).map(|i| format!("<<{} as QueryData>::ReadOnly as WorldQuery>::State", field_ty(i))).collect();
+    let fetch_fields: Vec<String> = (1..=29).map(|i| format!("<{} as WorldQuery>::Fetch", field_ty(i))).collect();
+    s.push_str("struct Missing(u32)\n");
+    s.push_str(&format!("struct BigState({})\n", state_fields.join(", ")));
+    s.push_str(&format!("struct BigRoState({})\n", ro_state_fields.join(", ")));
+    s.push_str(&format!("struct BigFetch({})\n", fetch_fields.join(", ")));
+
+    s.push_str("case bevy_stress = fixture (cost.rs)\n");
+    let pnames: Vec<String> = (0..15).map(|i| format!("P{i}")).collect();
+    s.push_str(&format!("params {}\n", pnames.join(" ")));
+    for i in 0..15 {
+        s.push_str(&format!("env P{i}: QueryData\n"));
+        s.push_str(&format!("env P{i}: WorldQuery\n"));
+        s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: ReadOnlyQueryData\n"));
+        s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: QueryData\n"));
+        s.push_str(&format!("env <P{i} as QueryData>::ReadOnly: WorldQuery\n"));
+        s.push_str(&format!("env <<P{i} as QueryData>::ReadOnly as WorldQuery>::State == <P{i} as WorldQuery>::State\n"));
+        s.push_str(&format!("env <P{i} as WorldQuery>::State: Send\n"));
+        s.push_str(&format!("env <P{i} as WorldQuery>::State: Sync\n"));
+        s.push_str(&format!("env <P{i} as WorldQuery>::Fetch: Clone\n"));
+    }
+    let ptup = format!("({})", pnames.join(", "));
+    let goals: [(String, Answer, u64); 11] = [
+        ("goal BigState: Send => yes\n".into(), Answer::Yes, 1_200),
+        ("goal BigState: Sync => yes\n".into(), Answer::Yes, 1_200),
+        ("goal BigRoState: Send => yes\n".into(), Answer::Yes, 1_200),
+        ("goal BigRoState: Sync => yes\n".into(), Answer::Yes, 1_200),
+        (format!("goal {ptup}: QueryData => yes\n"), Answer::Yes, 100),
+        (format!("goal <{ptup} as WorldQuery>::State: Send => yes\n"), Answer::Yes, 500),
+        (format!("goal <{ptup} as WorldQuery>::State: Sync => yes\n"), Answer::Yes, 500),
+        (format!("goal <{ptup} as QueryData>::ReadOnly: ReadOnlyQueryData => yes\n"), Answer::Yes, 250),
+        (format!("goal <<{ptup} as QueryData>::ReadOnly as WorldQuery>::State == <{ptup} as WorldQuery>::State => yes\n"), Answer::Yes, 900),
+        ("goal Missing: QueryData => no\n".into(), Answer::No, 100),
+        ("goal P0: Clone => no\n".into(), Answer::No, 100),
+    ];
+    for (gi, (gline, want, max_frames)) in goals.iter().enumerate() {
+        let mut one = s.clone();
+        one.push_str(gline);
+        let r = match run(&one) {
+            Ok(r) => r,
+            Err(e) => panic!("bevy_stress[{gi}]: {e}"),
+        };
+        let line = show(&format!("bevy_stress[{gi}]"), &r);
+        assert_eq!(r.answers, [*want], "bevy_stress[{gi}]\n{line}");
+        assert_eq!(r.stats.reruns, 0, "bevy_stress[{gi}]: expected 0 reruns\n{line}");
+        assert_eq!(r.stats.provisional, 0, "bevy_stress[{gi}]: expected 0 provisional\n{line}");
+        assert!(
+            r.stats.frames <= *max_frames,
+            "bevy_stress[{gi}]: expected <= {max_frames} frames, got {}\n{line}",
+            r.stats.frames
+        );
+    }
+    let mut all_text = s;
+    for (gline, _, _) in &goals {
+        all_text.push_str(gline);
+    }
+    same_reads("bevy_stress_all", &all_text);
+}
+
+/// Builds a self-contained solver fixture matching `hmac 0.12` + `sha2 0.10` + `digest 0.10` +
+/// `typenum`: `CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, U32>>>>`
+/// with binary `UInt`/`UTerm`/`IsLess<U256>`/`NonZero`/`BlockSizeUser`/`CoreProxy` projections,
+/// blanket `Digest` (fails: `HmacCore` is not `Default`/`HashMarker`) and blanket `Mac` (holds).
+fn hmac_sha2_text(goal_line: &str) -> String {
+    let mut s = String::new();
+    // typenum binary integers and comparison traits
+    s.push_str("struct UTerm\n");
+    s.push_str("struct B0\n");
+    s.push_str("struct B1\n");
+    s.push_str("struct UInt<U, B>(U, B)\n");
+    s.push_str("struct Less\n");
+    s.push_str("struct Equal\n");
+    s.push_str("struct Greater\n");
+    s.push_str("struct True\n");
+    s.push_str("struct False\n");
+    s.push_str("trait NonZero\n");
+    s.push_str("impl NonZero for True\n");
+    s.push_str("trait PrivateCmp<Rhs, SoFar> { type Output; }\n");
+    s.push_str("impl<SoFar> PrivateCmp<UTerm, SoFar> for UTerm { type Output = SoFar; }\n");
+    s.push_str("impl<U, B, SoFar> PrivateCmp<UInt<U, B>, SoFar> for UTerm { type Output = Less; }\n");
+    s.push_str("impl<U, B, SoFar> PrivateCmp<UTerm, SoFar> for UInt<U, B> { type Output = Greater; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B0>, SoFar> for UInt<Ul, B0> where Ul: PrivateCmp<Ur, SoFar> { type Output = <Ul as PrivateCmp<Ur, SoFar>>::Output; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B1>, SoFar> for UInt<Ul, B1> where Ul: PrivateCmp<Ur, SoFar> { type Output = <Ul as PrivateCmp<Ur, SoFar>>::Output; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B1>, SoFar> for UInt<Ul, B0> where Ul: PrivateCmp<Ur, Less> { type Output = <Ul as PrivateCmp<Ur, Less>>::Output; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B0>, SoFar> for UInt<Ul, B1> where Ul: PrivateCmp<Ur, Greater> { type Output = <Ul as PrivateCmp<Ur, Greater>>::Output; }\n");
+    s.push_str("trait IsLessPrivate<Rhs, Ord> { type Output; }\n");
+    s.push_str("impl<A, B> IsLessPrivate<B, Less> for A { type Output = True; }\n");
+    s.push_str("impl<A, B> IsLessPrivate<B, Equal> for A { type Output = False; }\n");
+    s.push_str("impl<A, B> IsLessPrivate<B, Greater> for A { type Output = False; }\n");
+    s.push_str("trait IsLess<Rhs> { type Output; }\n");
+    s.push_str("impl<A, B> IsLess<B> for A where A: PrivateCmp<B, Equal>; A: IsLessPrivate<B, <A as PrivateCmp<B, Equal>>::Output> { type Output = <A as IsLessPrivate<B, <A as PrivateCmp<B, Equal>>::Output>>::Output; }\n");
+    s.push_str("trait IsLessOrEqualPrivate<Rhs, Ord> { type Output; }\n");
+    s.push_str("impl<A, B> IsLessOrEqualPrivate<B, Less> for A { type Output = True; }\n");
+    s.push_str("impl<A, B> IsLessOrEqualPrivate<B, Equal> for A { type Output = True; }\n");
+    s.push_str("impl<A, B> IsLessOrEqualPrivate<B, Greater> for A { type Output = False; }\n");
+    s.push_str("trait IsLessOrEqual<Rhs> { type Output; }\n");
+    s.push_str("impl<A, B> IsLessOrEqual<B> for A where A: PrivateCmp<B, Equal>; A: IsLessOrEqualPrivate<B, <A as PrivateCmp<B, Equal>>::Output> { type Output = <A as IsLessOrEqualPrivate<B, <A as PrivateCmp<B, Equal>>::Output>>::Output; }\n");
+
+    let u32_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>";
+    let u64_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>, B0>";
+    let u256_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>, B0>, B0>, B0>";
+
+    // digest + crypto-common + hmac traits & wrappers
+    s.push_str("struct Eager\n");
+    s.push_str("struct Sha256VarCore\n");
+    s.push_str("struct CtVariableCoreWrapper<T, OutSize>(T, OutSize)\n");
+    s.push_str("struct CoreWrapper<T>(T)\n");
+    s.push_str("struct HmacCore<D>(D)\n");
+    s.push_str("trait HashMarker\n");
+    s.push_str("trait MacMarker\n");
+    s.push_str("trait BlockSizeUser { type BlockSize; }\n");
+    s.push_str("trait OutputSizeUser { type OutputSize; }\n");
+    s.push_str("trait BufferKindUser: BlockSizeUser { type BufferKind; }\n");
+    s.push_str("trait CoreProxy { type Core; }\n");
+    s.push_str("trait UpdateCore: BlockSizeUser\n");
+    s.push_str("trait FixedOutputCore: UpdateCore + OutputSizeUser\n");
+    s.push_str("trait VariableOutputCore: UpdateCore + OutputSizeUser + BufferKindUser\n");
+    s.push_str("trait Update\n");
+    s.push_str("trait FixedOutput: OutputSizeUser\n");
+    s.push_str("trait Digest: OutputSizeUser\n");
+    s.push_str("trait Mac: OutputSizeUser\n");
+
+    // Sha256VarCore leaf impls
+    s.push_str("impl HashMarker for Sha256VarCore\n");
+    s.push_str("impl Clone for Sha256VarCore\n");
+    s.push_str("impl Default for Sha256VarCore\n");
+    s.push_str(&format!("impl BlockSizeUser for Sha256VarCore {{ type BlockSize = {u64_ty}; }}\n"));
+    s.push_str(&format!("impl OutputSizeUser for Sha256VarCore {{ type OutputSize = {u32_ty}; }}\n"));
+    s.push_str("impl BufferKindUser for Sha256VarCore { type BufferKind = Eager; }\n");
+    s.push_str("impl UpdateCore for Sha256VarCore\n");
+    s.push_str("impl VariableOutputCore for Sha256VarCore\n");
+
+    // CtVariableCoreWrapper impls
+    let ct_where = format!(
+        "T: VariableOutputCore; OutSize: IsLessOrEqual<<T as OutputSizeUser>::OutputSize>; <OutSize as IsLessOrEqual<<T as OutputSizeUser>::OutputSize>>::Output: NonZero; <T as BlockSizeUser>::BlockSize: IsLess<{u256_ty}>; <<T as BlockSizeUser>::BlockSize as IsLess<{u256_ty}>>::Output: NonZero"
+    );
+    s.push_str(&format!("impl<T, OutSize> HashMarker for CtVariableCoreWrapper<T, OutSize> where T: HashMarker; {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> Clone for CtVariableCoreWrapper<T, OutSize> where T: Clone; {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> Default for CtVariableCoreWrapper<T, OutSize> where {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> BlockSizeUser for CtVariableCoreWrapper<T, OutSize> where {ct_where} {{ type BlockSize = <T as BlockSizeUser>::BlockSize; }}\n"));
+    s.push_str(&format!("impl<T, OutSize> OutputSizeUser for CtVariableCoreWrapper<T, OutSize> where {ct_where} {{ type OutputSize = OutSize; }}\n"));
+    s.push_str(&format!("impl<T, OutSize> BufferKindUser for CtVariableCoreWrapper<T, OutSize> where {ct_where} {{ type BufferKind = <T as BufferKindUser>::BufferKind; }}\n"));
+    s.push_str(&format!("impl<T, OutSize> UpdateCore for CtVariableCoreWrapper<T, OutSize> where {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> FixedOutputCore for CtVariableCoreWrapper<T, OutSize> where {ct_where}\n"));
+
+    // CoreWrapper impls
+    let cw_where = format!(
+        "T: BufferKindUser; <T as BlockSizeUser>::BlockSize: IsLess<{u256_ty}>; <<T as BlockSizeUser>::BlockSize as IsLess<{u256_ty}>>::Output: NonZero"
+    );
+    s.push_str(&format!("impl<T> CoreProxy for CoreWrapper<T> where {cw_where} {{ type Core = T; }}\n"));
+    s.push_str(&format!("impl<T> HashMarker for CoreWrapper<T> where T: HashMarker; {cw_where}\n"));
+    s.push_str(&format!("impl<T> MacMarker for CoreWrapper<T> where T: MacMarker; {cw_where}\n"));
+    s.push_str(&format!("impl<T> Default for CoreWrapper<T> where T: Default; {cw_where}\n"));
+    s.push_str(&format!("impl<T> BlockSizeUser for CoreWrapper<T> where T: HashMarker; {cw_where} {{ type BlockSize = <T as BlockSizeUser>::BlockSize; }}\n"));
+    s.push_str(&format!("impl<T> OutputSizeUser for CoreWrapper<T> where T: OutputSizeUser; {cw_where} {{ type OutputSize = <T as OutputSizeUser>::OutputSize; }}\n"));
+    s.push_str(&format!("impl<T> Update for CoreWrapper<T> where T: UpdateCore; {cw_where}\n"));
+    s.push_str(&format!("impl<T> FixedOutput for CoreWrapper<T> where T: FixedOutputCore; <T as BufferKindUser>::BufferKind == Eager; {cw_where}\n"));
+
+    // HmacCore impls (no Default, no HashMarker!)
+    let hmac_where = format!(
+        "D: CoreProxy; <D as CoreProxy>::Core: HashMarker; <D as CoreProxy>::Core: UpdateCore; <D as CoreProxy>::Core: FixedOutputCore; <D as CoreProxy>::Core: BufferKindUser; <<D as CoreProxy>::Core as BufferKindUser>::BufferKind == Eager; <D as CoreProxy>::Core: Default; <D as CoreProxy>::Core: Clone; <<D as CoreProxy>::Core as BlockSizeUser>::BlockSize: IsLess<{u256_ty}>; <<<D as CoreProxy>::Core as BlockSizeUser>::BlockSize as IsLess<{u256_ty}>>::Output: NonZero"
+    );
+    s.push_str(&format!("impl<D> MacMarker for HmacCore<D> where {hmac_where}\n"));
+    s.push_str(&format!("impl<D> BufferKindUser for HmacCore<D> where {hmac_where} {{ type BufferKind = Eager; }}\n"));
+    s.push_str(&format!("impl<D> BlockSizeUser for HmacCore<D> where {hmac_where} {{ type BlockSize = <<D as CoreProxy>::Core as BlockSizeUser>::BlockSize; }}\n"));
+    s.push_str(&format!("impl<D> OutputSizeUser for HmacCore<D> where {hmac_where} {{ type OutputSize = <<D as CoreProxy>::Core as OutputSizeUser>::OutputSize; }}\n"));
+    s.push_str(&format!("impl<D> UpdateCore for HmacCore<D> where {hmac_where}\n"));
+    s.push_str(&format!("impl<D> FixedOutputCore for HmacCore<D> where {hmac_where}\n"));
+
+    // Blanket impls for Digest & Mac
+    s.push_str("impl<D: FixedOutput + Default + Update + HashMarker> Digest for D\n");
+    s.push_str("impl<T: Update + FixedOutput + MacMarker> Mac for T\n");
+
+    s.push_str("case hmac_sha2 = fixture (cost.rs)\n");
+    s.push_str(goal_line);
+    s
+}
+
+/// Regression for `hmac 0.12` + `sha2 0.10` solver step exhaustion (`4,194,304` steps):
+/// when `Digest` and `Mac` are both in scope, probing `Hmac<Sha256>: Digest` (and its `why_no`
+/// explanation walk) previously disabled the global cache under `why_on`, re-solving the shared
+/// `CoreWrapper`/`HmacCore`/`CtVariableCoreWrapper`/`typenum::IsLess<U256>` sub-DAG
+/// exponentially past `MAX_STEPS` (`4,194,304`). With cache reuse for already-proven `Yes` and
+/// already-recorded `No` subgoals in `why_no`, both warm and cold `why_no` stay tiny and hit
+/// the global cache (Rule 23).
+#[test]
+fn cost_hmac_sha2_why_no_uses_global_cache() {
+    let u32_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>";
+    let hmac_sha2 = format!("CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, {u32_ty}>>>>");
+    let text = hmac_sha2_text(&format!("goal {hmac_sha2}: Mac => yes\ngoal {hmac_sha2}: Digest => no\n"));
+
+    let prelude = parse_file(PRELUDE).expect("prelude");
+    let f = parse_file(&text).expect("fixture");
+    let [case] = f.cases.as_slice() else { panic!("expected one case") };
+    let mut decls: Vec<(u32, &DeclA)> = Vec::new();
+    decls.extend(prelude.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(f.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(case.decls.iter().map(|(l, d)| (*l, d)));
+    let world = World::build(&decls).expect("world");
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let parse_goal = |tys: &mut TestTys, vars: &mut std::collections::HashMap<String, crate::term::Ty>, idx: usize| -> Clause {
+        let CheckA::Goal(p) = &case.goals[idx].check else { panic!("goal") };
+        let mut out = Vec::new();
+        let mut a = Arena { tys, vars };
+        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[idx].line, p, &mut out).expect("pred");
+        out.remove(0)
+    };
+
+    // Warm solver: normal `evaluate` for `Mac` (Yes) and `Digest` (No), followed by `why_no` on `Digest`.
+    let mut tys = TestTys::new();
+    let mut vars = std::collections::HashMap::new();
+    let mut solver = Solver::new_in(alloc);
+    let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+    let mac_cl = parse_goal(&mut tys, &mut vars, 0);
+    let digest_cl = parse_goal(&mut tys, &mut vars, 1);
+
+    let mac_ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: mac_cl.pred, bound: mac_cl.bound }, &mut reads).expect("Mac");
+    assert_eq!(mac_ans, Answer::Yes, "Hmac<Sha256>: Mac must hold");
+    let digest_ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads).expect("Digest");
+    assert_eq!(digest_ans, Answer::No, "Hmac<Sha256>: Digest must not hold");
+
+    let before_warm = solver.stats();
+    let warm_why = solver
+        .why_no(&mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads)
+        .expect("warm why_no must not exhaust MAX_STEPS");
+    let after_warm = solver.stats();
+    let warm_steps = (after_warm.frames - before_warm.frames)
+        + (after_warm.candidates - before_warm.candidates)
+        + (after_warm.reruns - before_warm.reruns);
+    let warm_hits = after_warm.cache_hits - before_warm.cache_hits;
+    assert_eq!(warm_why.leaf, crate::why_no::Leaf::NoImpl, "warm why_no leaf: {:?}", warm_why.leaf);
+    assert!(warm_why.steps.len() >= 2, "warm why_no chain should descend into failing clause: {:?}", warm_why.steps);
+    assert!(warm_hits > 0, "warm why_no must reuse cached Yes subgoals (Rule 23), got 0 hits");
+    assert!(warm_steps < 1_000, "warm why_no expected < 1,000 steps, got {warm_steps}");
+
+    // Cold solver: `why_no` directly with an empty global cache must still memoize subgoals.
+    let mut cold_tys = TestTys::new();
+    let mut cold_vars = std::collections::HashMap::new();
+    let mut cold_solver = Solver::new_in(alloc);
+    let mut cold_reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let cold_env = cold_solver.env(&mut cold_tys, &world, &[], &mut cold_reads).expect("cold env");
+    let cold_digest = parse_goal(&mut cold_tys, &mut cold_vars, 1);
+    let cold_why = cold_solver
+        .why_no(&mut cold_tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env: cold_env, pred: cold_digest.pred, bound: cold_digest.bound }, &mut cold_reads)
+        .expect("cold why_no must not exhaust MAX_STEPS");
+    let cold_st = cold_solver.stats();
+    let cold_steps = cold_st.frames + cold_st.candidates + cold_st.reruns;
+    assert_eq!(cold_why.leaf, crate::why_no::Leaf::NoImpl, "cold why_no leaf: {:?}", cold_why.leaf);
+    assert_eq!(cold_why.steps.len(), warm_why.steps.len(), "cold and warm why_no chains must agree");
+    assert!(cold_st.cache_hits > 0, "cold why_no must hit global cache on repeated Yes subgoals (Rule 23)");
+    assert!(cold_steps < 5_000, "cold why_no expected < 5,000 steps, got {cold_steps}");
+}
+
+/// Companion regression for `why_maybe`: an ambiguous `Hmac<Sha256>` goal with an unresolved
+/// output size reuses cached decided (`Yes`/`No`) subgoals instead of re-solving the `typenum`
+/// and `CoreWrapper` DAG exponentially.
+#[test]
+fn cost_hmac_sha2_why_maybe_uses_global_cache() {
+    let hmac_ambig = "CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, ?0>>>>";
+    let text = hmac_sha2_text(&format!("goal {hmac_ambig}: Mac => maybe\n"));
+
+    let prelude = parse_file(PRELUDE).expect("prelude");
+    let f = parse_file(&text).expect("fixture");
+    let [case] = f.cases.as_slice() else { panic!("expected one case") };
+    let mut decls: Vec<(u32, &DeclA)> = Vec::new();
+    decls.extend(prelude.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(f.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(case.decls.iter().map(|(l, d)| (*l, d)));
+    let world = World::build(&decls).expect("world");
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let mut tys = TestTys::new();
+    let mut vars = std::collections::HashMap::new();
+    let mut solver = Solver::new_in(alloc);
+    let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+    let CheckA::Goal(p) = &case.goals[0].check else { panic!("goal") };
+    let mut out = Vec::new();
+    {
+        let mut a = Arena { tys: &mut tys, vars: &mut vars };
+        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[0].line, p, &mut out).expect("pred");
+    }
+    let cl = out.remove(0);
+
+    let ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads).expect("eval");
+    assert!(matches!(ans, Answer::Maybe(_)), "expected Maybe, got {ans:?}");
+
+    let before = solver.stats();
+    let why = solver
+        .why_maybe(&mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads)
+        .expect("why_maybe must not exhaust MAX_STEPS");
+    let after = solver.stats();
+    let steps = (after.frames - before.frames) + (after.candidates - before.candidates) + (after.reruns - before.reruns);
+    let hits = after.cache_hits - before.cache_hits;
+    assert!(!matches!(why.leaf, crate::why_maybe::Leaf::NotMaybe), "expected ambiguous leaf, got {:?}", why.leaf);
+    assert!(hits > 0, "why_maybe must reuse cached decided subgoals (Rule 23), got 0 hits");
+    assert!(steps < 2_000, "why_maybe expected < 2,000 steps, got {steps}");
+}

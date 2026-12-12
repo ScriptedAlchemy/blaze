@@ -1,6 +1,6 @@
 [package]
 name = "blaze-typeck"
-description = "blaze's per-body type-check driver, written new (docs/v2/plan/design/typeck.md): one body in, one record out; every outside fact read through a sealed recorder; an explicit work stack in rustc's order; results and diagnostics in portable columns"
+description = "blaze's per-body type-check driver, written new (docs/plan/design/typeck.md): one body in, one record out; every outside fact read through a sealed recorder; an explicit work stack in rustc's order; results and diagnostics in portable columns"
 publish = false
 
 version.workspace = true
@@ -27,6 +27,13 @@ blaze-ty.workspace = true
 blaze-solve.workspace = true
 blaze-id.workspace = true
 blaze-ids.workspace = true
+blaze-format-core.workspace = true
+blaze-machine.workspace = true
+blaze-formal.workspace = true
+blaze-code-db.workspace = true
+blaze-lint-defs.workspace = true
+blaze-phf.workspace = true
+edition.workspace = true
 
 [features]
 # `fixture` (a hand-written world and body builder, on `std`, its allocator the test heap

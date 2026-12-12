@@ -17,13 +17,12 @@
 //! ([`DirStore::build_scripts`], blaze-record's [`Store`]): a put never replaces bytes, and
 //! other bytes under a held key are refused.
 
+#[cfg(test)]
 use std::path::Path;
 
-use bstd::args::ArgList;
 use bstd::cx::{Cx, CxSpawn};
-use bstd::env::Vars;
 use bstd::fs::{Content, Dir, Durable, FsError, FsKind, ReadWrite};
-use bstd::io::{Io, Limits, NativeWorld, OpenError};
+use bstd::io::OpenError;
 use bstd::mem::TASK_FRAME;
 use core::time::Duration;
 use bstd::path::Path as BPath;
@@ -36,10 +35,9 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};
 use blaze_record::{Kind, Store, Tally};
 
-use crate::{
-    module::Exported,
-    sandbox::{Package, answer_now},
-};
+#[cfg(feature = "runtime")]
+use crate::guarded::Scratch;
+use crate::module::Exported;
 
 /// What a record file ends in: the digest of every byte before it under this domain. A file
 /// whose end is not its body's seal is a crash's torn write (a publish is not synced: records
@@ -94,8 +92,7 @@ impl OnDir {
         name: &RecordName,
         max_bytes: u64,
         single_read_plant: bool,
-        alloc: Alloc<'a>,
-    ) -> Result<Option<AVec<'a, u8>>, FilesError> {
+    ) -> Result<Option<AVec<'a, u8>>, FilesError> using alloc: Alloc<'a> {
         let cx = self.cx(name)?;
         let file = match self.dir.open_read(&cx, &Self::path(name)?) {
             Ok(file) => file,
@@ -136,15 +133,9 @@ impl OnDir {
             return Err(FilesError::OtherBytes { name: *name });
         }
         bytes.truncate(filled);
-        let Some(body_len) = bytes.len().checked_sub(SEAL_LEN) else {
+        let Some(body_len) = unseal_record(bytes.as_slice()).map(<[u8]>::len) else {
             return Ok(None);
         };
-        let Some((body, seal)) = bytes.as_slice().split_at_checked(body_len) else {
-            return Ok(None);
-        };
-        if ContentId::of(SEAL, body).0 != seal {
-            return Ok(None);
-        }
         bytes.truncate(body_len);
         Ok(Some(bytes))
     }
@@ -202,33 +193,24 @@ impl OnDir {
         self.dir.lock_exclusive(&cx, &Self::path(name)?).map_err(FilesError::Effect)
     }
 
-    /// Reads and seal-verifies `name` (bounded at `max_bytes`) through `guard`'s opened root
-    /// capability so the read and lock always target the exact same directory inode.
-    fn read_sealed_bounded_under_lock<'a>(
+    /// Compares the seal-verified body of `name` with `expected` through the lock's opened
+    /// directory. A missing or invalid record has no body to compare.
+    #[cfg(feature = "runtime")]
+    fn compare_sealed_bounded_under_lock(
         &self,
         guard: &bstd::fs::FileLock,
         name: &RecordName,
         max_bytes: u64,
         single_read_plant: bool,
-        alloc: Alloc<'a>,
-    ) -> Result<Option<AVec<'a, u8>>, FilesError> {
+        expected: &[u8],
+    ) -> Result<Option<bool>, FilesError> using alloc: Alloc<'_> {
         let cx = self.cx(name)?;
-        let mut bytes = match guard.read_bounded(&cx, &Self::path(name)?, max_bytes, single_read_plant, alloc).map_err(FilesError::Effect)? {
+        let bytes = match guard.read_bounded(&cx, &Self::path(name)?, max_bytes, single_read_plant, alloc).map_err(FilesError::Effect)? {
             bstd::fs::BoundedRead::Absent | bstd::fs::BoundedRead::Oversized => return Ok(None),
             bstd::fs::BoundedRead::Grew => return Err(FilesError::OtherBytes { name: *name }),
             bstd::fs::BoundedRead::Whole(bytes) => bytes,
         };
-        let Some(body_len) = bytes.len().checked_sub(SEAL_LEN) else {
-            return Ok(None);
-        };
-        let Some((body, seal)) = bytes.as_slice().split_at_checked(body_len) else {
-            return Ok(None);
-        };
-        if ContentId::of(SEAL, body).0 != seal {
-            return Ok(None);
-        }
-        bytes.truncate(body_len);
-        Ok(Some(bytes))
+        Ok(unseal_record(bytes.as_slice()).map(|body| body == expected))
     }
 
     /// Atomically publishes `whole` at `name` through `guard`'s opened root capability so the
@@ -265,15 +247,156 @@ impl OnDir {
     }
 }
 
-/// A world over the folder `store` for a program's start (an example, a test), and that
-/// folder, its root. A command's driver hands its own world instead.
-pub fn native_world(store: &Path) -> Result<(Io, Dir<ReadWrite>), FilesError> {
+#[derive(Clone, Copy)]
+enum RecordIgnore {
+    BootIdUnavailable,
+    FsUnavailable,
+    NormUtf8,
+}
+
+impl bstd::error::Why for RecordIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::BootIdUnavailable => "record-boot-id: boot voucher is an optional fast path; absence falls back to full table checks",
+            Self::FsUnavailable => "record-fs-unavailable: world lacks fs capability; mapped to HomeWhy::NoSecondTree",
+            Self::NormUtf8 => "record-norm-utf8: replacing ASCII backslashes in a valid &str cannot produce invalid UTF-8",
+        }
+    }
+}
+
+/// Short static reason string for a [`bstd::fs::HomeWhy`] refusal.
+pub const fn home_why_str(why: &bstd::fs::HomeWhy) -> &'static str {
+    match why {
+        bstd::fs::HomeWhy::NotAbsolute => "path is not absolute",
+        bstd::fs::HomeWhy::Dotted => "path contains invalid segments",
+        bstd::fs::HomeWhy::Open(_) => "could not open filesystem driver",
+        bstd::fs::HomeWhy::Fs(_) => "filesystem operation refused",
+        bstd::fs::HomeWhy::NotPrivate { .. } => "directory is not private to this user",
+        bstd::fs::HomeWhy::NoSecondTree => "world has no second filesystem tree",
+    }
+}
+
+/// Splits an absolute host path into its root anchor (`"/"` on Unix, `"C:\\"` on Windows) and its
+/// slash-separated relative remainder beneath that root.
+fn split_abs_root<'a>(abs: &'a str, buf: &'a mut [u8; 4096]) -> Option<(&'a str, &'a str)> {
+    if let Some(rest) = abs.strip_prefix('/') {
+        let trimmed = rest.trim_matches('/');
+        return Some(("/", trimmed));
+    }
+    let bytes = abs.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let (root, tail) = abs.split_at_checked(3)?;
+        let rest = tail.trim_matches(['/', '\\']);
+        if !rest.contains('\\') {
+            return Some((root, rest));
+        }
+        let dst_slice = buf.get_mut(..rest.len())?;
+        for (dst, &b) in dst_slice.iter_mut().zip(rest.as_bytes()) {
+            *dst = if b == b'\\' { b'/' } else { b };
+        }
+        let norm = match core::str::from_utf8(dst_slice) {
+            Ok(s) => s,
+            Err(err) => {
+                bstd::error::ignored(err, RecordIgnore::NormUtf8);
+                return None;
+            }
+        };
+        return Some((root, norm));
+    }
+    None
+}
+
+/// Opens one reusable filesystem-root [`Dir<ReadWrite>`] capability through the command's existing
+/// `fs` anchored at `anchor` (e.g. `work` or `home`). Callers derive subdirectories via
+/// [`subdir_for_abs`] without ever creating nested `bstd::io::Io` / `io_uring` instances (Rule 75).
+pub fn open_fs_root(cx: &Cx, fs: &bstd::fs::Fs, anchor: &str) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+    let mut norm_buf = [0u8; 4096];
+    let Some((root_prefix, rel)) = split_abs_root(anchor, &mut norm_buf) else {
+        return Err(bstd::fs::HomeError {
+            home: anchor.into(),
+            why: bstd::fs::HomeWhy::NotAbsolute,
+        });
+    };
+    let rel_str = if rel.is_empty() { "tmp" } else { rel };
+    let rel_path = match BPath::new(rel_str) {
+        Ok(p) => p,
+        Err(_) => {
+            return Err(bstd::fs::HomeError {
+                home: anchor.into(),
+                why: bstd::fs::HomeWhy::Dotted,
+            });
+        }
+    };
+    let dir = fs.home(cx, root_prefix, &rel_path)?;
+    match dir.world().need_fs() {
+        Ok(root_fs) => Ok(root_fs.root()),
+        Err(_) => Err(bstd::fs::HomeError {
+            home: anchor.into(),
+            why: bstd::fs::HomeWhy::NoSecondTree,
+        }),
+    }
+}
+
+/// Opens one reusable filesystem-root [`Dir<ReadWrite>`] capability directly from a program entry's
+/// [`bstd::io::Io`] handle without creating any nested `Io` / `io_uring` ring (Rule 75).
+pub fn open_fs_root_from_io(cx: &Cx, io: &bstd::io::Io, anchor: &str) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+    let fs = match io.need_fs() {
+        Ok(fs) => fs,
+        Err(err) => {
+            bstd::error::ignored(err, RecordIgnore::FsUnavailable);
+            return Err(bstd::fs::HomeError {
+                home: anchor.into(),
+                why: bstd::fs::HomeWhy::NoSecondTree,
+            });
+        }
+    };
+    open_fs_root(cx, &fs, anchor)
+}
+
+/// Narrows a filesystem-root [`Dir<ReadWrite>`] capability to the absolute host path `abs`
+/// without creating a new `Io` driver or `io_uring` ring.
+pub fn subdir_for_abs(fs_root: &Dir<ReadWrite>, abs: &str) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+    use blaze_own::Share as _;
+    let mut norm_buf = [0u8; 4096];
+    let Some((_root_prefix, rel)) = split_abs_root(abs, &mut norm_buf) else {
+        return Err(bstd::fs::HomeError {
+            home: abs.into(),
+            why: bstd::fs::HomeWhy::NotAbsolute,
+        });
+    };
+    if rel.is_empty() {
+        return Ok(fs_root.share());
+    }
+    let rel_path = match BPath::new(rel) {
+        Ok(p) => p,
+        Err(_) => {
+            return Err(bstd::fs::HomeError {
+                home: abs.into(),
+                why: bstd::fs::HomeWhy::Dotted,
+            });
+        }
+    };
+    Ok(fs_root.subdir(&rel_path))
+}
+
+/// Test-only helper: opens a standalone native world over `store`. Production code MUST reuse the
+/// caller's existing `bstd::io::Io` / `Dir<ReadWrite>` capability instead (Rule 75; nested
+/// `Io::native` calls exhaust Linux `RLIMIT_MEMLOCK` with `io_uring_setup ENOMEM`).
+#[cfg(test)]
+pub(crate) fn native_world(store: &Path) -> Result<(bstd::io::Io, Dir<ReadWrite>), FilesError> {
+    use bstd::args::ArgList;
+    use bstd::env::Vars;
+    use bstd::io::{Io, Limits, NativeWorld};
     let io = Io::native(NativeWorld {
         root: store,
         threads: 1,
-        env: Vars::given(Vec::new()),
-        args: ArgList::given(Vec::new()),
-        host_name: std::sync::Arc::from(""),
+        env: Vars::given(Default::default()),
+        args: ArgList::given(Default::default()),
+        host_name: Default::default(),
         seed: Some(0),
         above: 0,
         limits: Limits::USUAL,
@@ -281,6 +404,19 @@ pub fn native_world(store: &Path) -> Result<(Io, Dir<ReadWrite>), FilesError> {
     .map_err(FilesError::World)?;
     let root = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     Ok((io, root))
+}
+
+/// Test-only helper: opens a standalone native filesystem root (`"/"` on Unix, drive root on
+/// Windows) for tests that exercise production functions accepting `fs_root: &Dir<ReadWrite>`.
+#[cfg(test)]
+pub(crate) fn native_fs_root_for_test(anchor: &Path) -> Result<(bstd::io::Io, Dir<ReadWrite>), FilesError> {
+    let abs = anchor.to_str().unwrap_or("/");
+    let mut norm_buf = [0u8; 4096];
+    let root_prefix = match split_abs_root(abs, &mut norm_buf) {
+        Some((prefix, _)) => prefix,
+        None => "/",
+    };
+    native_world(Path::new(root_prefix))
 }
 
 /// A record file that could not be read or written, naming it.
@@ -388,6 +524,21 @@ impl DirStore {
         DirStore::within(cx, boot, store, "proc-macro/records")
     }
 
+    /// Expansion records under the absolute store folder `abs_store`, reusing the caller's
+    /// existing `fs_root` capability without creating a nested `Io` / `io_uring` ring (Rule 75).
+    pub fn expansions_under(fs_root: &Dir<ReadWrite>, abs_store: &str) -> Result<DirStore, bstd::fs::HomeError> {
+        let dir = subdir_for_abs(fs_root, abs_store)?;
+        let io = dir.world();
+        let boot = match io.boot() {
+            Ok(b) => Some(b),
+            Err(err) => {
+                bstd::error::ignored(err, RecordIgnore::BootIdUnavailable);
+                None
+            }
+        };
+        Ok(DirStore::expansions(io.spawner(), boot, &dir))
+    }
+
     /// The spawn answers' records (`spawn_records::Recorded`), `build-script/records` beneath the
     /// store's folder `store`. A script run itself is kept by no store here: its only cache is
     /// the command's `Script` task record (D115).
@@ -395,20 +546,16 @@ impl DirStore {
         DirStore::within(cx, boot, store, "build-script/records")
     }
 
+    /// Content-addressed compiler probe answer records (`<store>/probes/`, Rule 21): each record
+    /// is written once, sealed, and keyed by the normalized `ProbeKey` covering probe source,
+    /// target, toolchain digest, edition, and checker identity.
+    pub fn probes(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>) -> DirStore {
+        DirStore::within(cx, boot, store, "probes")
+    }
+
     fn within(cx: CxSpawn, boot: Option<blaze_core::Boot>, store: &Dir<ReadWrite>, at: &'static str) -> DirStore {
         let at = BPath::new(at).expect("a records folder's name is a relative path by construction");
         DirStore::on(OnDir { cx, boot, dir: store.subdir(&at) }, RecordPlant::None)
-    }
-
-    /// The expansion records under `<store>/proc-macro/records`, over a world opened here.
-    /// DEBT, for removal: kept only for the names lane's examples (blaze-real
-    /// examples/names_load, blaze-world examples/names.rs), which hand no world; every other
-    /// caller makes [`DirStore::expansions`] from its own.
-    pub fn new(store: &Path) -> DirStore {
-        match native_world(store) {
-            Ok((io, root)) => DirStore::expansions(io.spawner(), io.boot().ok(), &root),
-            Err(error) => panic!("the expansion records at {}: {error}", store.display()),
-        }
     }
 
     /// The store over `files`; `plant` is [`RecordPlant::None`] but in the simulation.
@@ -528,9 +675,12 @@ impl DirStore {
     /// A build script's C compiler probe's answer record (`c_tasks_probe::encode_answer`):
     /// `c-probe/<64 hex of the canonical ProbeKey>`, bounded at [`crate::probe_clang::MAX_RECORD_BYTES`]
     /// before allocating.
+    #[cfg(feature = "runtime")]
     pub(crate) fn get_c_probe<'a>(&self, key: &ContentId, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, FilesError> {
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
-        self.files.read_sealed_bounded(&Self::named(b"c-probe/", key), crate::probe_clang::MAX_RECORD_BYTES, single_read, alloc)
+        with alloc = alloc {
+            self.files.read_sealed_bounded(&Self::named(b"c-probe/", key), crate::probe_clang::MAX_RECORD_BYTES, single_read)
+        }
     }
 
     /// Keeps a C compiler probe's answer record using atomic compare-and-publish
@@ -540,14 +690,13 @@ impl DirStore {
     ///   (rule 21) so nondeterministic answers are never silently overwritten.
     /// - Present and torn/corrupted/oversized (`> MAX_RECORD_BYTES`): rejected before allocating
     ///   and replaced atomically via `publish`, followed by bounded re-verification.
+    #[cfg(feature = "runtime")]
     pub(crate) fn put_c_probe(&self, key: &ContentId, bytes: &[u8]) -> Result<(), FilesError> {
         let name = Self::named(b"c-probe/", key);
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| FilesError::Stopped { name })?;
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
-        let mut whole = blaze_own::Vec::with_capacity_in(bytes.len() + SEAL_LEN, alloc);
-        whole.extend_from_slice(bytes);
-        whole.extend_from_slice(&ContentId::of(SEAL, bytes).0);
+        let whole = with alloc = alloc { sealed_probe(bytes) };
         if self.plant == RecordPlant::BlindOverwrite {
             return self.files.publish(&name, whole.as_slice());
         }
@@ -555,19 +704,21 @@ impl DirStore {
             return Ok(());
         }
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
-        if let Some(held) = self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read, alloc)? {
+        let held = with alloc = alloc {
+            self.files.read_sealed_bounded(&name, crate::probe_clang::MAX_RECORD_BYTES, single_read)?
+        };
+        if let Some(held) = held {
             return if held.as_slice() == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
         }
-        self.repair_c_probe_after_invalid(&name, bytes, alloc)
+        with alloc = alloc { self.repair_c_probe_after_invalid(&name, bytes) }
     }
 
     /// Repair path taken after `publish_if_absent` saw an existing entry and the initial bounded
     /// read found it invalid (torn/corrupted/oversized): acquires `c-probe/.repair.lock`, re-checks
     /// under the lock so a concurrent valid repair is never overwritten, and atomically publishes.
-    fn repair_c_probe_after_invalid(&self, name: &RecordName, bytes: &[u8], alloc: Alloc<'_>) -> Result<(), FilesError> {
-        let mut whole = blaze_own::Vec::with_capacity_in(bytes.len() + SEAL_LEN, alloc);
-        whole.extend_from_slice(bytes);
-        whole.extend_from_slice(&ContentId::of(SEAL, bytes).0);
+    #[cfg(feature = "runtime")]
+    fn repair_c_probe_after_invalid(&self, name: &RecordName, bytes: &[u8]) -> Result<(), FilesError> using alloc: Alloc<'_> {
+        let whole = sealed_probe(bytes);
         let lock_name = RecordName::from_ascii(b"c-probe/.repair.lock");
         let repair_guard = if self.plant == RecordPlant::UnserializedRepair {
             None
@@ -576,10 +727,12 @@ impl DirStore {
         };
         let single_read = self.plant == RecordPlant::SingleReadCProbe;
         let result = if let Some(guard) = repair_guard.as_ref() {
-            match self.files.read_sealed_bounded_under_lock(guard, name, crate::probe_clang::MAX_RECORD_BYTES, single_read, alloc) {
-                Ok(Some(held)) => {
-                    if held.as_slice() == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name: *name }) }
-                }
+            let compared = self.files.compare_sealed_bounded_under_lock(
+                guard, name, crate::probe_clang::MAX_RECORD_BYTES, single_read, bytes,
+            );
+            match compared {
+                Ok(Some(true)) => Ok(()),
+                Ok(Some(false)) => Err(FilesError::OtherBytes { name: *name }),
                 Ok(None) => self.files.publish_under_lock(guard, name, whole.as_slice()),
                 Err(err) => Err(err),
             }
@@ -955,27 +1108,89 @@ struct Cursor<'b> {
 }
 
 impl<'b> Cursor<'b> {
+    #[cfg(feature = "runtime")]
+    fn read<T>(
+        &mut self,
+        what: &'static str,
+        f: impl FnOnce(&mut blaze_format::cursor::Reader<'b>) -> Result<T, blaze_format::cursor::Error>,
+    ) -> Result<T, Corrupt> {
+        let mut reader = blaze_format::cursor::Reader::new(self.bytes);
+        let value = f(&mut reader).map_err(|_| Corrupt(what))?;
+        self.bytes = reader.remaining();
+        Ok(value)
+    }
+
     fn take(&mut self, n: usize, what: &'static str) -> Result<&'b [u8], Corrupt> {
-        if self.bytes.len() < n {
-            return Err(Corrupt(what));
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.take(n))
         }
-        let (head, rest) = self.bytes.split_at(n);
-        self.bytes = rest;
-        Ok(head)
+        #[cfg(not(feature = "runtime"))]
+        {
+            let (head, rest) = self.bytes.split_at_checked(n).ok_or(Corrupt(what))?;
+            self.bytes = rest;
+            Ok(head)
+        }
+    }
+
+    fn array<const N: usize>(&mut self, what: &'static str) -> Result<&'b [u8; N], Corrupt> {
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.array::<N>())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let (head, rest) = self.bytes.split_first_chunk::<N>().ok_or(Corrupt(what))?;
+            self.bytes = rest;
+            Ok(head)
+        }
     }
 
     fn u8(&mut self, what: &'static str) -> Result<u8, Corrupt> {
-        Ok(self.take(1, what)?[0])
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.u8())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let (&byte, rest) = self.bytes.split_first().ok_or(Corrupt(what))?;
+            self.bytes = rest;
+            Ok(byte)
+        }
     }
 
     fn u32(&mut self, what: &'static str) -> Result<u32, Corrupt> {
-        let b = self.take(4, what)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.u32())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            self.array::<4>(what).map(|bytes| u32::from_le_bytes(*bytes))
+        }
+    }
+
+    fn bytes_u32(&mut self, what: &'static str) -> Result<&'b [u8], Corrupt> {
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.bytes_u32())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            let len = usize::try_from(self.u32(what)?).map_err(|_| Corrupt(what))?;
+            self.take(len, what)
+        }
     }
 
     fn str(&mut self, what: &'static str) -> Result<&'b str, Corrupt> {
-        let len = self.u32(what)? as usize;
-        core::str::from_utf8(self.take(len, what)?).map_err(|_| Corrupt(what))
+        #[cfg(feature = "runtime")]
+        {
+            self.read(what, |r| r.str_u32())
+        }
+        #[cfg(not(feature = "runtime"))]
+        {
+            core::str::from_utf8(self.bytes_u32(what)?).map_err(|_| Corrupt(what))
+        }
     }
 
     fn origin(&mut self) -> Result<TokenOrigin, Corrupt> {
@@ -988,7 +1203,7 @@ impl<'b> Cursor<'b> {
     fn answer(&mut self) -> Result<ReadAnswer, Corrupt> {
         Ok(match self.u8("a read's answer")? {
             0 => ReadAnswer::Absent,
-            1 => ReadAnswer::Digest(ContentId(self.take(32, "a read's digest")?.try_into().map_err(|_| Corrupt("a read's digest"))?)),
+            1 => ReadAnswer::Digest(ContentId(*self.array::<32>("a read's digest")?)),
             _ => return Err(Corrupt("a read's answer tag")),
         })
     }
@@ -1001,7 +1216,7 @@ fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: A
     let mut tokens = TokenStream::new_in(alloc);
     let count = c.u32("the token count")?;
     for _ in 0..count {
-        let kind: [u8; 8] = c.take(8, "a token")?.try_into().map_err(|_| Corrupt("a token"))?;
+        let &kind = c.array::<8>("a token")?;
         let kind = token_of(kind).ok_or(Corrupt("a token's kind"))?;
         let text = c.str("a token's text")?;
         tokens.push(kind, text, ctx).map_err(|_| Corrupt("a token that does not fit"))?;
@@ -1034,13 +1249,20 @@ fn tail_of<'a>(mut c: Cursor<'_>, alloc: Alloc<'a>) -> Result<(AVec<'a, ProcDiag
         };
         diagnostics.push(diagnostic);
     }
-    let len = c.u32("the text")? as usize;
     let mut text: AVec<'a, u8> = AVec::new_in(alloc);
-    text.extend_from_slice(c.take(len, "the text")?);
+    text.extend_from_slice(c.bytes_u32("the text")?);
     if !c.bytes.is_empty() {
         return Err(Corrupt("bytes after the record's end"));
     }
     Ok((diagnostics, text))
+}
+
+#[cfg(feature = "runtime")]
+fn sealed_probe<'a>(body: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+    let mut whole = Scratch::with_capacity(body.len() + SEAL_LEN);
+    whole.extend_from_slice(body);
+    whole.extend_from_slice(&ContentId::of(SEAL, body).0);
+    whole
 }
 
 /// Why a record could not be read or kept.

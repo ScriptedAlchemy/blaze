@@ -21,15 +21,17 @@ Only the latest release, and `main`, get fixes.
 - **The daemon runs your build.** It runs as your user and loads workspaces. It writes no
   build file into the checkout: a workspace builds into its directory under blaze's root
   (`$BLAZE_HOME`, else `~/.cache/blaze`).
-- **Build scripts and proc macros run in a sandbox.** Every build script is compiled by
-  blaze and run in the sandbox tests run in; proc macros are compiled to WebAssembly and run
-  in Wasmtime, in the daemon. Where no sandbox can be made, blaze stops with an error and
+- **Build scripts and proc macros run in a sandbox.** Pure-Rust proc macros and build scripts
+  are compiled by blaze to native host modules with zero-`unsafe` safe-Rust instrumented `std`
+  (`blaze-comptime-sys`) and run under explicit grants; code requiring `unsafe` or native tools
+  is confined via an explicit allowlist and OS sandboxing (Seatbelt on macOS, Landlock and
+  seccomp on Linux) or blaze's micro-VM. Where no sandbox can be made, blaze stops with an error and
   does not run them outside one, unless you opt out by a documented setting. The sandbox bounds what user code of a build can read and
   write; it has not been reviewed as a security boundary against hostile code. Tests and the
   programs `blaze run` starts are your code run as you: plain `blaze test` runs them outside
-  any sandbox, as cargo does. See [docs/v2/plan.md](../docs/v2/plan.md), "8. User code is
+  any sandbox, as cargo does. See [docs/plan.md](../docs/plan.md), "8. User code is
   sandboxed, and its reads are its key", and
-  [proc-macros.md](../docs/v2/plan/design/proc-macros.md).
+  [proc-macros.md](../docs/plan/design/proc-macros.md).
 - **The daemon's socket is for one user.** It lives in a directory that must be owned by
   you with mode 0700, the socket is 0600, and a connection from another user is refused
   before its request is read. `blaze serve --http ADDR` listens on TCP only with a bearer
@@ -43,4 +45,4 @@ Only the latest release, and `main`, get fixes.
   the lock file, and the toolchain and the pinned LLVM against the sha256 blaze pins.
 - **blaze refuses what its checks find, and they are not all of rustc's.** Its borrow checker
   refuses the errors it finds, which is not yet every error rustc gives, so a program rustc
-  rejects may build. See [docs/v2/plan/design/flow.md](../docs/v2/plan/design/flow.md).
+  rejects may build. See [docs/plan/design/flow.md](../docs/plan/design/flow.md).

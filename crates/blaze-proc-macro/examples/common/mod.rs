@@ -5,26 +5,44 @@ use std::path::{Path, PathBuf};
 
 use blaze_proc_macro::{
     module::{CrateId, LockedPackages, ModuleRecord, Source, package_files_digest_in, read_module},
-    record::{DirStore, native_world},
+    record::DirStore,
     sandbox::{Files, Package},
 };
 
-/// The expansion records under the folder `store`, through a world this program opens over it.
-pub fn expansion_records(store: &Path) -> DirStore {
-    let (io, root) = native_world(store).unwrap_or_else(|error| panic!("the records at {}: {error}", store.display()));
-    DirStore::expansions(io.spawner(), io.boot().ok(), &root)
+/// The expansion records under the folder `store`, reusing the entry's `fs_root` capability.
+pub fn expansion_records(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, store: &Path) -> Result<DirStore, bstd::fs::HomeError> {
+    DirStore::expansions_under(fs_root, store.to_str().unwrap_or("/"))
+}
+
+/// Typed error returned from example entry points so failures exit non-zero cleanly without
+/// ambient `eprintln!` or `process::exit`.
+pub struct RunError(pub blaze_own::String<blaze_own::Alloc<'static>>);
+
+impl RunError {
+    pub fn new(alloc: blaze_own::Alloc<'static>, args: core::fmt::Arguments<'_>) -> Self {
+        let mut out = blaze_own::String::new_in(alloc);
+        let _ = core::fmt::Write::write_fmt(&mut out, args);
+        Self(out)
+    }
+}
+
+impl core::fmt::Debug for RunError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0.as_str())
+    }
 }
 
 /// The modules in the store, read through their identities: a key the crate computes
 /// differently from the builder's reads as missing.
-pub fn modules(store: &Path, checkout: &Path) -> Vec<ModuleRecord> {
+pub fn modules(
+    store: &Path,
+    checkout: &Path,
+    locked: &LockedPackages<'_, '_>,
+    alloc: blaze_own::Alloc<'static>,
+) -> Result<Vec<ModuleRecord>, RunError> {
     let mut out = Vec::new();
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(store.join("proc-macro/modules")).expect("the module store").flatten().map(|it| it.path()).collect();
     dirs.sort();
-    let alloc = blaze_own::testing::heap().alloc();
-    let lock_text = std::fs::read(checkout.join("Cargo.lock")).expect("the checkout's lock");
-    let lock = blaze_manifest::lock::Lock::read(&lock_text, alloc).unwrap_or_else(|e| panic!("the checkout's Cargo.lock: {e}"));
-    let locked = LockedPackages::of(&lock);
     for dir in dirs {
         let identity = std::fs::read_to_string(dir.join("identity")).expect("a module's identity");
         let field = |name: &str| identity.lines().find_map(|line| line.strip_prefix(name).and_then(|it| it.strip_prefix(' '))).unwrap_or("").to_owned();
@@ -37,7 +55,8 @@ pub fn modules(store: &Path, checkout: &Path) -> Vec<ModuleRecord> {
             blaze_own::String::new_in(alloc)
         } else {
             let dir = package_dir(checkout, &name).expect("the path package in the checkout");
-            package_files_digest_in(&dir, alloc).expect("the path package's files")
+            package_files_digest_in(&dir, alloc)
+                .map_err(|e| RunError::new(alloc, format_args!("the path package's files: {e}")))?
         };
         let (commit, path) = git.split_once(' ').unwrap_or(("", ""));
         let source = if !files.is_empty() {
@@ -48,7 +67,7 @@ pub fn modules(store: &Path, checkout: &Path) -> Vec<ModuleRecord> {
             Source::Registry { checksum: &checksum }
         };
         let deps = locked.closure(&name, &version).expect("the macro crate's closure in the lock");
-        let id = CrateId { name: &name, version: &version, source, deps: &deps, features: &features };
+        let id = CrateId { name: &name, version: &version, source, deps: &deps, features: &features, compiler: "" };
         match read_module(store, &id) {
             // The identity of a record an older builder keyed otherwise now names another
             // folder of the store (visited in its own turn): this one is no module of today's.
@@ -59,7 +78,7 @@ pub fn modules(store: &Path, checkout: &Path) -> Vec<ModuleRecord> {
             Err(error) => println!("module {}: {error}", dir.display()),
         }
     }
-    out
+    Ok(out)
 }
 
 /// The folder of the package named `name` in the checkout: the one whose `Cargo.toml` says

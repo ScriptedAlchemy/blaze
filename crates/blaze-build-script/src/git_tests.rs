@@ -403,7 +403,90 @@ fn committer_dates_in_every_zone() {
     let mut mem = Mem::default();
     mem.put(&loose_path(&id), &loose("commit", &body));
     mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
-    assert!(matches!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI"]), Err(Refused::Commit { .. })));
+    assert!(matches!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI"]).unwrap_err(), Refused::Commit { .. }));
+}
+
+/// Issue #2908: author and committer date placeholders (`%ad`, `%cd`, `%aI`, `%cI`, `%ai`, `%ci`,
+/// `%as`, `%cs`, `%at`, `%ct`) and `--date=...` (`default`, `short`, `iso`, `iso-strict`, `unix`,
+/// `raw`, `format:<strftime>`) formatted deterministically from the commit's stored timestamps
+/// and timezone offsets.
+#[test]
+fn author_and_committer_dates_and_date_flag_formats() {
+    // Distinct author and committer timestamps + zones so mixing them up is immediately caught.
+    let body = format!(
+        "tree {}\nauthor Alice <a@b> 1796241471 -0800\ncommitter Bob <b@c> 1700000000 +0530\n\nmsg\n",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    )
+    .into_bytes();
+    let id = Oid::of(Kind::Commit, &body);
+    let mut mem = Mem::default();
+    mem.put(&loose_path(&id), &loose("commit", &body));
+    mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
+
+    // Exact issue #2908 reproducer: `git show --no-patch --format=%ad --date=format:%Y%m%d`
+    assert_eq!(
+        ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=format:%Y%m%d"]).unwrap(),
+        "20261202\n"
+    );
+    // Reverse flag order and `HEAD` argument, plus `--date <val>` two-arg form.
+    assert_eq!(
+        ask(&mut mem, "", &["show", "--date=short", "--no-patch", "--format=%ad", "HEAD"]).unwrap(),
+        "2026-12-02\n"
+    );
+    assert_eq!(
+        ask(&mut mem, "", &["show", "-s", "--date", "short", "--format=%cd"]).unwrap(),
+        "2023-11-15\n"
+    );
+
+    // Every standalone placeholder for both author and committer.
+    assert_eq!(
+        ask(&mut mem, "", &["log", "-1", "--pretty=format:%aI|%ai|%as|%at|%cI|%ci|%cs|%ct|%%"]).unwrap(),
+        "2026-12-02T11:57:51-08:00|2026-12-02 11:57:51 -0800|2026-12-02|1796241471|2023-11-15T03:43:20+05:30|2023-11-15 03:43:20 +0530|2023-11-15|1700000000|%"
+    );
+
+    // Every `--date=` mode applied to both `%ad` and `%cd`.
+    let cases = [
+        ("default", "Wed Dec 2 11:57:51 2026 -0800 | Wed Nov 15 03:43:20 2023 +0530"),
+        ("short", "2026-12-02 | 2023-11-15"),
+        ("iso", "2026-12-02 11:57:51 -0800 | 2023-11-15 03:43:20 +0530"),
+        ("iso8601", "2026-12-02 11:57:51 -0800 | 2023-11-15 03:43:20 +0530"),
+        ("iso-strict", "2026-12-02T11:57:51-08:00 | 2023-11-15T03:43:20+05:30"),
+        ("iso8601-strict", "2026-12-02T11:57:51-08:00 | 2023-11-15T03:43:20+05:30"),
+        ("unix", "1796241471 | 1700000000"),
+        ("raw", "1796241471 -0800 | 1700000000 +0530"),
+        ("format:%Y-%m-%d %H:%M:%S %z", "2026-12-02 11:57:51 -0800 | 2023-11-15 03:43:20 +0530"),
+        ("format:%F %T %:z (%a %b %e) %s", "2026-12-02 11:57:51 -08:00 (Wed Dec  2) 1796241471 | 2023-11-15 03:43:20 +05:30 (Wed Nov 15) 1700000000"),
+    ];
+    for (mode, want) in cases {
+        let flag = format!("--date={mode}");
+        assert_eq!(
+            ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad | %cd", &flag]).unwrap(),
+            want,
+            "mode={mode}"
+        );
+    }
+
+    // Omitted `--date=` defaults to `DateFormat::Default`.
+    assert_eq!(
+        ask(&mut mem, "", &["log", "-1", "--pretty=format:%ad"]).unwrap(),
+        "Wed Dec 2 11:57:51 2026 -0800"
+    );
+
+    // Unsupported `--date=` mode is refused with `Refused::DateMode`, not bare `CannotAnswerYet`.
+    let err = ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=relative"]).unwrap_err();
+    assert_eq!(err, Refused::DateMode);
+    assert!(err.to_string().contains("--date="), "{err}");
+
+    // Unsupported strftime specifier in `--date=format:` is refused naming it.
+    let err = ask(&mut mem, "", &["show", "--no-patch", "--format=%ad", "--date=format:%Q"]).unwrap_err();
+    assert_eq!(err, Refused::DateFormat([b'Q', 0]));
+    assert!(err.to_string().contains("%Q"), "{err}");
+
+    // Unknown log placeholder formats cleanly via Display (no raw byte array or NUL byte).
+    let err = ask(&mut mem, "", &["log", "-1", "--pretty=format:%an"]).unwrap_err();
+    assert_eq!(err, Refused::Placeholder(*b"an"));
+    let msg = err.to_string();
+    assert!(msg.contains("%an") && msg.contains("%ad"), "{msg}");
 }
 
 // ---- (b) hostile objects ----
@@ -596,7 +679,9 @@ fn write_index(mem: &mut Mem, version: u32, entries: &[(&str, &[u8], i64)], at_t
 }
 
 fn porcelain(mem: &mut Mem, untracked: bool) -> Result<std::string::String, Refused> {
-    status(".git", ".git", "", untracked, false, TREE, mem, Alloc::global()).map(|s| s.as_str().to_string())
+    let alloc = Alloc::global();
+    let text = with alloc = alloc { status(".git", ".git", "", untracked, false, TREE, mem) }?;
+    Ok(text.0.as_str().to_string())
 }
 
 /// A file whose stat equals its entry's, older than the index, is clean without being read.
@@ -654,7 +739,10 @@ fn index_untracked_uses_negation_nested_and_info_exclude_rules() {
     mem.put(".git/info/exclude", b"excluded.txt\n");
     mem.put("excluded.txt", b"x");
     assert_eq!(porcelain(&mut mem, true).unwrap(), "?? important.tmp\n?? nested/\n");
-    assert_eq!(status(".git", ".git", "", true, true, TREE, &mut mem, Alloc::global()).unwrap().as_str(), "?? important.tmp\n?? nested/kept.txt\n?? nested/other.txt\n");
+    let alloc = Alloc::global();
+    let text = with alloc = alloc { status(".git", ".git", "", true, true, TREE, &mut mem) };
+    let text = text.unwrap();
+    assert_eq!(text.0.as_str(), "?? important.tmp\n?? nested/kept.txt\n?? nested/other.txt\n");
 }
 
 /// An entry path git would never write (`verify_path`): `..`, absolute, `.git` inside.
@@ -662,7 +750,8 @@ fn index_untracked_uses_negation_nested_and_info_exclude_rules() {
 fn hostile_index_paths_outside_the_worktree() {
     for path in ["../x", "/etc/passwd", "a/../../x", ".git/config", "a//b", "A/.GIT/x"] {
         let bytes = index(2, &[(path, b"x", 1000)]);
-        assert!(matches!(parse_index(&bytes, Alloc::global()), Err(Refused::IndexPath { at: 12 })), "{path}");
+        let alloc = Alloc::global();
+        assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexPath { at: 12 })), "{path}");
     }
 }
 
@@ -673,7 +762,8 @@ fn hostile_index_v4_entry_ending_at_the_checksum() {
     let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x01".to_vec();
     bytes.extend(std::iter::repeat_n(0u8, 62));
     bytes.extend(std::iter::repeat_n(0x80u8, 20));
-    assert!(matches!(parse_index(&bytes, Alloc::global()), Err(Refused::IndexMalformed { .. })));
+    let alloc = Alloc::global();
+    assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexMalformed { .. })));
 }
 
 // ---- (c) property ----
@@ -763,7 +853,8 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
                 return Err(id);
             }
         }
-        let _ = parse_index(&files[2], Alloc::global());
+        let alloc = Alloc::global();
+        let _ = with alloc = alloc { parse_index(&files[2]) };
     }
     Ok(())
 }
@@ -848,7 +939,9 @@ mod after {
             mem.put(&format!("d/e/g{at:02}.txt"), b"x");
         }
         let mut counting = Counting::new(&mut mem);
-        let text = status(".git", ".git", "", true, true, TREE, &mut counting, alloc).expect("the status");
+        let status_text = with alloc = alloc { status(".git", ".git", "", true, true, TREE, &mut counting) };
+        let status_text = status_text.expect("the status");
+        let text = status_text.0.as_str();
         assert!(text.contains("?? d/f00.txt\n") && text.contains("?? d/e/g31.txt\n"), "{text}");
         assert!(!text.contains("skip.txt") && !text.contains("deep.tmp"), "{text}");
         for file in [".git/info/exclude", ".gitignore", "d/.gitignore", "d/e/.gitignore"] {
@@ -891,17 +984,18 @@ mod after {
     }
 
     const BULK: usize = 8;
+    const STORE_SAMPLE_PATH: &blaze_paths::ConstPath = &blaze_paths::home::paths::STORE.join("s");
     const CREATE: [&str; 14] = [
         "a.txt", "b.txt", "src/new.rs", "src/deep/q.rs", "u/x.txt", "u/v/z.txt", "t/one.txt", "t/two/three.txt", "k.tmp", "u/keep.tmp", "nested/n.txt", "nested/m.tmp", ".blaze/x.txt",
-        ".blaze/v2/store/s",
+        STORE_SAMPLE_PATH.as_str(),
     ];
     /// blaze's own folder in the checkout, its ignore file and the bytes that ignore all of it
     /// (blaze-cli sweep.rs `HOME_IGNORE`, `HOME_IGNORE_TEXT`), and the profile every command
     /// writes there.
-    const BLAZES: &str = ".blaze";
+    const BLAZES: &str = blaze_paths::ROOT;
     const BLAZES_IGNORE: &str = ".blaze/.gitignore";
     const IGNORE_ALL: &[u8] = b"*\n";
-    const PROFILE: &str = ".blaze/v2/profile.txt";
+    const PROFILE: &str = blaze_paths::checkout::PROFILE;
     const CONTENTS: [&[u8]; 3] = [b"one\n", b"two two\n", b"3\n"];
     const IGNORE_FILES: [&str; 3] = [".gitignore", "u/.gitignore", "t/.gitignore"];
     const IGNORE_LINES: [&str; 6] = ["*.tmp", "u/", "!keep.tmp", "v/", "three.txt", "two/"];
@@ -1154,17 +1248,21 @@ mod after {
                 false => covered,
             });
             let mut counting = Counting::new(&mut self.mem);
-            let after = status_after(self.previous.as_ref(), covered.as_ref(), true, all, ".git", ".git", "", |_, _| Ok(TREE), now, &mut counting, alloc, plant)
+            let after = with alloc = alloc {
+                status_after(self.previous.as_ref(), covered.as_ref(), true, all, ".git", ".git", "", |_, _| Ok(TREE), now, &mut counting, plant)
+            };
+            let after = after
                 .map_err(|why| Broken::Harness(format!("the status after refused: {why:?}")))?;
             let asked = std::mem::take(&mut counting.asked);
-            let whole = whole(".git", ".git", "", true, all, TREE, &mut self.mem, alloc).map_err(|why| Broken::Harness(format!("the whole status refused: {why:?}")))?;
+            let whole = with alloc = alloc { whole(".git", ".git", "", true, all, TREE, &mut self.mem) };
+            let whole = whole.map_err(|why| Broken::Harness(format!("the whole status refused: {why:?}")))?;
             match after.made {
                 Made::Whole(why) if !expected.contains(&why) => return Err(Broken::Oracle(StatusBroken::WholeWithoutReason { why })),
                 Made::Incremental { .. } if !expected.is_empty() => return Err(Broken::Oracle(StatusBroken::ReasonIgnored { expected: format!("{expected:?}") })),
                 _ => {}
             }
-            if after.answer.text.as_str() != whole.text.as_str() {
-                return Err(Broken::Oracle(StatusBroken::Differs { after: after.answer.text.as_str().to_owned(), whole: whole.text.as_str().to_owned() }));
+            if after.answer.text.as_str() != whole.text.0.as_str() {
+                return Err(Broken::Oracle(StatusBroken::Differs { after: after.answer.text.as_str().to_owned(), whole: whole.text.0.as_str().to_owned() }));
             }
             if let Made::Incremental { .. } = after.made
                 && let Some((_, path)) = asked.iter().find(|(_, path)| !self.reached(path, all))

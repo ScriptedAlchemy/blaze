@@ -110,8 +110,17 @@ impl Facts for Lane {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         self.wide.adt(k)
     }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        self.wide.drop_args(k)
+    }
     fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
         self.wide.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        self.wide.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        self.wide.drop_lifetimes(k)
     }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
         self.wide.callee(k)
@@ -726,14 +735,16 @@ impl Facts for DynFacts {
         }
         self.lane.adt(k)
     }
-    fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
-        self.lane.inst_needs_drop(ty)
-    }
     fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
         self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, args, _)| args)
     }
     fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
         self.drops.iter().find(|&&(a, ..)| a == adt).map(|&(_, _, strict)| strict)
+    fn inst_needs_drop(&self, ty: PTy) -> Option<bool> {
+        self.lane.inst_needs_drop(ty)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        self.lane.drop_lifetimes(k)
     }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
         self.lane.callee(k)
@@ -1969,7 +1980,7 @@ fn closure_fn_ptr_param_shared_late_return_and_borrow_soundness() {
     );
 }
 
-/// Regression & soundness test for `crates/blaze-emit/src/sota/isel.rs`:
+/// Regression & soundness test for `crates/blaze-emit/src/opt/isel.rs`:
 /// `|cb: fn(&'static S)| { ... }` with `WrittenRegion::Static` on an input slot:
 /// - POSITIVE: calling `cb(get_static())` where `get_static() -> &'static S` passes borrowck.
 /// - NEGATIVE (borrow soundness): calling `cb(&local)` where `local` is a stack local MUST be

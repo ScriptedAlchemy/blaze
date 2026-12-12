@@ -10,7 +10,7 @@ use edition::PackageEdition;
 use super::meta::{AUTHORS, META_KEYS, README};
 use super::{DepKind, ExtraKind, Feature, LayoutError, ManifestId, Span, Text};
 
-type It<'d, 't, 'a> = Item<'d, 't, Alloc<'a>>;
+type It<'d, 't, 'id> = Item<'d, 't, 'id>;
 
 /// What a manifest's `[workspace]` says.
 pub(super) struct RawWorkspace<'a> {
@@ -71,6 +71,8 @@ pub(super) struct RawTarget<'a> {
     pub path: Option<Text<'a>>,
     pub proc_macro: bool,
     pub crate_types: Vec<Text<'a>, Alloc<'a>>,
+    /// `doctest` on `[lib]`; `None` when not written (Cargo defaults to `true` for `[lib]`).
+    pub doctest: Option<bool>,
     /// `required-features`; empty when not written (the Cargo Book, "Cargo Targets", "The
     /// `required-features` field": "specifies which features the target needs in order to be
     /// built"; it has an effect on `[[bin]]`, `[[example]]`, `[[test]]` and `[[bench]]`).
@@ -138,6 +140,111 @@ impl<'a> GitRef<'a> {
     }
 }
 
+/// One artifact kind requested by a `-Z bindeps` dependency (`artifact = "..."` or
+/// `artifact = [...]`).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ArtifactKind<'a> {
+    /// `artifact = "bin"`: all binary targets of the dependency.
+    Bin,
+    /// `artifact = "bin:<name>"`: a specific binary target of the dependency.
+    BinName(Text<'a>),
+    /// `artifact = "cdylib"`.
+    Cdylib,
+    /// `artifact = "staticlib"`.
+    Staticlib,
+}
+
+impl<'a> ArtifactKind<'a> {
+    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> ArtifactKind<'b> {
+        match self {
+            ArtifactKind::Bin => ArtifactKind::Bin,
+            ArtifactKind::BinName(name) => ArtifactKind::BinName(String::from_str_in(name.as_str(), alloc)),
+            ArtifactKind::Cdylib => ArtifactKind::Cdylib,
+            ArtifactKind::Staticlib => ArtifactKind::Staticlib,
+        }
+    }
+
+    pub fn push_to(&self, out: &mut Text<'_>) {
+        match self {
+            ArtifactKind::Bin => out.push_str("bin"),
+            ArtifactKind::BinName(name) => {
+                out.push_str("bin:");
+                out.push_str(name.as_str());
+            }
+            ArtifactKind::Cdylib => out.push_str("cdylib"),
+            ArtifactKind::Staticlib => out.push_str("staticlib"),
+        }
+    }
+
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+        let mut out = String::new_in(alloc);
+        self.push_to(&mut out);
+        out
+    }
+}
+
+/// A `-Z bindeps` artifact dependency specification parsed from a dependency table
+/// (`artifact = ...`, optional `lib = true|false`, optional `target = "..."`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ArtifactSpec<'a> {
+    /// One or more requested artifact kinds (`bin`, `bin:<name>`, `cdylib`, `staticlib`),
+    /// never empty.
+    pub kinds: Vec<ArtifactKind<'a>, Alloc<'a>>,
+    /// Whether the dependency's library target is also linked (`lib = true`; Cargo defaults
+    /// to `false` when `artifact` is specified).
+    pub lib: bool,
+    /// Optional artifact build target (`target = "target"` or a target triple such as
+    /// `"wasm32-unknown-unknown"`).
+    pub target: Option<Text<'a>>,
+}
+
+impl<'a> ArtifactSpec<'a> {
+    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> ArtifactSpec<'b> {
+        let mut kinds = Vec::with_capacity_in(self.kinds.len(), alloc);
+        for kind in self.kinds.iter() {
+            kinds.push(kind.clone_in(alloc));
+        }
+        ArtifactSpec {
+            kinds,
+            lib: self.lib,
+            target: self.target.as_ref().map(|t| String::from_str_in(t.as_str(), alloc)),
+        }
+    }
+
+    pub fn push_to(&self, out: &mut Text<'_>) {
+        if let [only] = self.kinds.as_slice() {
+            out.push_str("artifact = \"");
+            only.push_to(out);
+            out.push('"');
+        } else {
+            out.push_str("artifact = [");
+            for (i, kind) in self.kinds.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('"');
+                kind.push_to(out);
+                out.push('"');
+            }
+            out.push(']');
+        }
+        if self.lib {
+            out.push_str(", lib = true");
+        }
+        if let Some(target) = &self.target {
+            out.push_str(", target = \"");
+            out.push_str(target.as_str());
+            out.push('"');
+        }
+    }
+
+    pub fn describe_in<'b>(&self, alloc: Alloc<'b>) -> Text<'b> {
+        let mut out = String::new_in(alloc);
+        self.push_to(&mut out);
+        out
+    }
+}
+
 /// One dependency as written.
 pub(super) struct RawDep<'a> {
     pub key: Text<'a>,
@@ -152,6 +259,9 @@ pub(super) struct RawDep<'a> {
     pub optional: bool,
     pub default_features: Option<bool>,
     pub features: Vec<Text<'a>, Alloc<'a>>,
+    pub artifact: Option<Vec<ArtifactKind<'a>, Alloc<'a>>>,
+    pub artifact_lib: Option<bool>,
+    pub artifact_target: Option<Text<'a>>,
     pub span: Span,
 }
 
@@ -166,33 +276,32 @@ pub(super) struct Raw<'a> {
 
 /// Reads `text`, the manifest `id`, whose path is `path` (for the error).
 pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Raw<'a>, LayoutError<'a>> {
-    let doc = match Document::parse_in(text, Limits::CARGO, alloc) {
-        Ok(doc) => doc,
-        Err(error) => return Err(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error }),
-    };
-    let r = Reader { text, id, alloc };
-    let root = doc.root();
-    let workspace = match root.get("workspace") {
-        Some(ws) => Some(r.workspace(ws)?),
-        None => None,
-    };
-    let package = match root.get("package") {
-        Some(package) => Some(r.package(root, package)?),
-        None => None,
-    };
-    let mut patches = Vec::new_in(alloc);
-    if let Some(patch) = root.get("patch") {
-        r.table(patch, "patch")?;
-        for source in patch.children() {
-            let source_key = source.key();
-            let mut deps = Vec::new_in(alloc);
-            r.deps(source, "patch", DepKind::Normal, None, &mut deps)?;
-            for dep in deps {
-                patches.push((String::from_str_in(source_key, alloc), dep));
+    Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
+        let r = Reader { text, id, alloc };
+        let root = doc.root();
+        let workspace = match root.get("workspace") {
+            Some(ws) => Some(r.workspace(ws)?),
+            None => None,
+        };
+        let package = match root.get("package") {
+            Some(package) => Some(r.package(root, package)?),
+            None => None,
+        };
+        let mut patches = Vec::new_in(alloc);
+        if let Some(patch) = root.get("patch") {
+            r.table(patch, "patch")?;
+            for source in patch.children() {
+                let source_key = source.key();
+                let mut deps = Vec::new_in(alloc);
+                r.deps(source, "patch", DepKind::Normal, None, &mut deps)?;
+                for dep in deps {
+                    patches.push((String::from_str_in(source_key, alloc), dep));
+                }
             }
         }
-    }
-    Ok(Raw { workspace, package, patches })
+        Ok(Raw { workspace, package, patches })
+    })
+    .map_err(|error| LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })?
 }
 
 struct Reader<'s, 'a> {
@@ -205,7 +314,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The range of `item`'s line: from the start of the line its key (or header) starts on,
     /// to the end of its value (or header); a table made by dotted keys ends at its last
     /// value's end.
-    fn line(&self, item: It<'_, '_, 'a>) -> Span {
+    fn line(&self, item: It<'_, '_, '_>) -> Span {
         let from = match item.key_span().is_empty() {
             true => item.span().start,
             false => item.key_span().start.min(item.span().start),
@@ -220,25 +329,25 @@ impl<'s, 'a> Reader<'s, 'a> {
         Span::new(self.id, start, end)
     }
 
-    fn expected(&self, item: It<'_, '_, 'a>, key: &'static str, kind: &'static str) -> LayoutError<'a> {
+    fn expected(&self, item: It<'_, '_, '_>, key: &'static str, kind: &'static str) -> LayoutError<'a> {
         LayoutError::Expected { at: self.line(item), key, kind }
     }
 
-    fn text(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
+    fn text(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
         match item.as_str() {
             Some(text) => Ok(String::from_str_in(text, self.alloc)),
             None => Err(self.expected(item, key, "a string")),
         }
     }
 
-    fn opt_text(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<Option<Text<'a>>, LayoutError<'a>> {
+    fn opt_text(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<Text<'a>>, LayoutError<'a>> {
         match table.get(key) {
             Some(item) => self.text(item, key).map(Some),
             None => Ok(None),
         }
     }
 
-    fn opt_bool(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<Option<bool>, LayoutError<'a>> {
+    fn opt_bool(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<bool>, LayoutError<'a>> {
         match table.get(key) {
             Some(item) => match item.as_bool() {
                 Some(b) => Ok(Some(b)),
@@ -248,7 +357,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
 
-    fn texts(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<Vec<Text<'a>, Alloc<'a>>, LayoutError<'a>> {
+    fn texts(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Vec<Text<'a>, Alloc<'a>>, LayoutError<'a>> {
         if item.kind() != Kind::Array {
             return Err(self.expected(item, key, "an array of strings"));
         }
@@ -259,14 +368,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         Ok(out)
     }
 
-    fn table(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<(), LayoutError<'a>> {
+    fn table(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<(), LayoutError<'a>> {
         match item.kind() {
             Kind::Table => Ok(()),
             _ => Err(self.expected(item, key, "a table")),
         }
     }
 
-    fn workspace(&self, ws: It<'_, '_, 'a>) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
+    fn workspace(&self, ws: It<'_, '_, '_>) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
         self.table(ws, "workspace")?;
         let members = match ws.get("members") {
             Some(members) => {
@@ -311,7 +420,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.rs):
     /// `authors` an array of strings joined with `:`; `readme` a path, `true` (`README.md`) or
     /// `false` (`""`); every other key a string.
-    fn meta_value(&self, item: It<'_, '_, 'a>, at: usize) -> Result<Text<'a>, LayoutError<'a>> {
+    fn meta_value(&self, item: It<'_, '_, '_>, at: usize) -> Result<Text<'a>, LayoutError<'a>> {
         let key = META_KEYS[at];
         if at == AUTHORS {
             let authors = self.texts(item, key)?;
@@ -332,14 +441,14 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.text(item, key)
     }
 
-    fn resolver(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
+    fn resolver(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
         match table.get("resolver") {
             Some(item) => Ok(Some((self.text(item, key)?, self.line(item)))),
             None => Ok(None),
         }
     }
 
-    fn edition_value(&self, item: It<'_, '_, 'a>) -> Result<(PackageEdition, Span), LayoutError<'a>> {
+    fn edition_value(&self, item: It<'_, '_, '_>) -> Result<(PackageEdition, Span), LayoutError<'a>> {
         let span = self.line(item);
         let Some(written) = item.as_str() else { return Err(self.expected(item, "edition", "a string")) };
         match PackageEdition::of_manifest(written) {
@@ -349,7 +458,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// `true` when `item` is `{ workspace = true }` (or `x.workspace = true`).
-    fn inherits(&self, item: It<'_, '_, 'a>, key: &'static str) -> Result<bool, LayoutError<'a>> {
+    fn inherits(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<bool, LayoutError<'a>> {
         if item.kind() != Kind::Table {
             return Ok(false);
         }
@@ -359,7 +468,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
 
-    fn package(&self, root: It<'_, '_, 'a>, package: It<'_, '_, 'a>) -> Result<RawPackage<'a>, LayoutError<'a>> {
+    fn package(&self, root: It<'_, '_, '_>, package: It<'_, '_, '_>) -> Result<RawPackage<'a>, LayoutError<'a>> {
         self.table(package, "package")?;
         let span = self.line(package);
         let name = match package.get("name") {
@@ -487,7 +596,7 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     /// A `[[test]]`, `[[example]]` or `[[bench]]` table: `name`, `path`, `harness`, `test` and
     /// `required-features` (the Cargo Book, "Cargo Targets", "Configuring a target").
-    fn extra(&self, table: It<'_, '_, 'a>, key: &'static str, kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
+    fn extra(&self, table: It<'_, '_, '_>, key: &'static str, kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
         self.table(table, key)?;
         let required_features = match table.get("required-features") {
             Some(item) => self.texts(item, "required-features")?,
@@ -504,7 +613,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         })
     }
 
-    fn target(&self, table: It<'_, '_, 'a>, key: &'static str) -> Result<RawTarget<'a>, LayoutError<'a>> {
+    fn target(&self, table: It<'_, '_, '_>, key: &'static str) -> Result<RawTarget<'a>, LayoutError<'a>> {
         self.table(table, key)?;
         let proc_macro = match self.opt_bool(table, "proc-macro")? {
             Some(it) => it,
@@ -522,6 +631,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                 Some(item) => self.texts(item, "crate-type")?,
                 None => Vec::new_in(self.alloc),
             },
+            doctest: self.opt_bool(table, "doctest")?,
             required_features,
             span: self.line(table),
         })
@@ -530,7 +640,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The three dependency tables of `table` (the root, or a `target.<cfg>`).
     fn dep_tables(
         &self,
-        table: It<'_, '_, 'a>,
+        table: It<'_, '_, '_>,
         target: Option<&Text<'a>>,
         underscores_refused: bool,
         out: &mut Vec<RawDep<'a>, Alloc<'a>>,
@@ -560,7 +670,7 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     fn deps(
         &self,
-        deps: It<'_, '_, 'a>,
+        deps: It<'_, '_, '_>,
         key: &'static str,
         kind: DepKind,
         target: Option<&Text<'a>>,
@@ -575,7 +685,7 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     fn dep(
         &self,
-        dep: It<'_, '_, 'a>,
+        dep: It<'_, '_, '_>,
         key: &'static str,
         kind: DepKind,
         target: Option<&Text<'a>>,
@@ -593,6 +703,9 @@ impl<'s, 'a> Reader<'s, 'a> {
             optional: false,
             default_features: None,
             features: Vec::new_in(self.alloc),
+            artifact: None,
+            artifact_lib: None,
+            artifact_target: None,
             span: self.line(dep),
         };
         if let Some(version) = dep.as_str() {
@@ -615,6 +728,26 @@ impl<'s, 'a> Reader<'s, 'a> {
         if let Some(features) = dep.get("features") {
             raw.features = self.texts(features, key)?;
         }
+        raw.artifact = self.opt_artifact(dep)?;
+        raw.artifact_lib = self.opt_bool(dep, "lib")?;
+        raw.artifact_target = match dep.get("target") {
+            Some(item) => {
+                let text = self.text(item, "target")?;
+                if text.is_empty() || text.as_str().bytes().any(|b| b.is_ascii_whitespace()) {
+                    return Err(self.expected(item, "target", "a non-empty target triple or `\"target\"`"));
+                }
+                Some(text)
+            }
+            None => None,
+        };
+        if raw.artifact.is_none() && !raw.workspace {
+            if let Some(lib_item) = dep.get("lib") {
+                return Err(self.expected(lib_item, "lib", "only valid alongside `artifact = ...`"));
+            }
+            if let Some(target_item) = dep.get("target") {
+                return Err(self.expected(target_item, "target", "only valid alongside `artifact = ...`"));
+            }
+        }
         if let Some(url) = self.opt_text(dep, "git")? {
             let reference = match (self.opt_text(dep, "branch")?, self.opt_text(dep, "tag")?, self.opt_text(dep, "rev")?) {
                 (None, None, None) => GitRef::DefaultBranch,
@@ -629,5 +762,81 @@ impl<'s, 'a> Reader<'s, 'a> {
             return Err(LayoutError::GitAndPath { at: raw.span });
         }
         Ok(raw)
+    }
+
+    fn opt_artifact(&self, table: It<'_, '_, '_>) -> Result<Option<Vec<ArtifactKind<'a>, Alloc<'a>>>, LayoutError<'a>> {
+        let Some(item) = table.get("artifact") else {
+            return Ok(None);
+        };
+        if let Some(text) = item.as_str() {
+            let kind = self.parse_artifact_kind(item, text)?;
+            let mut kinds = Vec::with_capacity_in(1, self.alloc);
+            kinds.push(kind);
+            return Ok(Some(kinds));
+        }
+        if item.kind() != Kind::Array {
+            return Err(self.expected(
+                item,
+                "artifact",
+                "an artifact kind (`\"bin\"`, `\"bin:<name>\"`, `\"cdylib\"`, `\"staticlib\"`) or a non-empty array of them",
+            ));
+        }
+        let mut kinds: Vec<ArtifactKind<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut has_all_bins = false;
+        let mut has_named_bin = false;
+        for entry in item.children() {
+            let Some(text) = entry.as_str() else {
+                return Err(self.expected(
+                    entry,
+                    "artifact",
+                    "an artifact kind string (`\"bin\"`, `\"bin:<name>\"`, `\"cdylib\"`, `\"staticlib\"`)",
+                ));
+            };
+            let kind = self.parse_artifact_kind(entry, text)?;
+            if kinds.iter().any(|existing| existing == &kind) {
+                return Err(self.expected(entry, "artifact", "unique artifact kinds without duplicates"));
+            }
+            match &kind {
+                ArtifactKind::Bin => {
+                    if has_named_bin {
+                        return Err(self.expected(entry, "artifact", "either `\"bin\"` or `\"bin:<name>\"`, not both"));
+                    }
+                    has_all_bins = true;
+                }
+                ArtifactKind::BinName(_) => {
+                    if has_all_bins {
+                        return Err(self.expected(entry, "artifact", "either `\"bin\"` or `\"bin:<name>\"`, not both"));
+                    }
+                    has_named_bin = true;
+                }
+                ArtifactKind::Cdylib | ArtifactKind::Staticlib => {}
+            }
+            kinds.push(kind);
+        }
+        if kinds.is_empty() {
+            return Err(self.expected(
+                item,
+                "artifact",
+                "a non-empty array of artifact kinds (`\"bin\"`, `\"bin:<name>\"`, `\"cdylib\"`, `\"staticlib\"`)",
+            ));
+        }
+        Ok(Some(kinds))
+    }
+
+    fn parse_artifact_kind(&self, item: It<'_, '_, '_>, text: &str) -> Result<ArtifactKind<'a>, LayoutError<'a>> {
+        match text {
+            "bin" => Ok(ArtifactKind::Bin),
+            "cdylib" => Ok(ArtifactKind::Cdylib),
+            "staticlib" => Ok(ArtifactKind::Staticlib),
+            _ => {
+                if let Some(name) = text.strip_prefix("bin:") {
+                    if !name.is_empty() && !name.contains(':') && !name.bytes().any(|b| b.is_ascii_whitespace()) {
+                        return Ok(ArtifactKind::BinName(String::from_str_in(name, self.alloc)));
+                    }
+                    return Err(self.expected(item, "artifact", "`\"bin:<name>\"` with a valid non-empty binary name"));
+                }
+                Err(self.expected(item, "artifact", "one of `\"bin\"`, `\"bin:<name>\"`, `\"cdylib\"`, or `\"staticlib\"`"))
+            }
+        }
     }
 }

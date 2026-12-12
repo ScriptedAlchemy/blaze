@@ -23,7 +23,7 @@ pub struct CallKey(pub [u8; 32]);
 pub struct Seed(pub [u8; 32]);
 
 impl Seed {
-    pub const CONTEXT: &'static str = "blaze-comptime 2026-11-20 random stream of a call";
+    pub const CONTEXT: &'static str = "blaze-comptime random stream of a call 1";
 
     pub fn of(key: CallKey) -> Seed {
         Seed(blaze_blake3::derive_key(Seed::CONTEXT, &key.0))
@@ -62,8 +62,7 @@ pub struct Fuel {
 }
 
 impl Fuel {
-    /// A proc macro: 2^34 instructions (Wasmtime's fuel today, `host.rs:105` of
-    /// blaze-proc-macro), else 10 s of CPU, and 2^22 calls.
+    /// A proc macro: 2^34 instructions, else 10 s of CPU, and 2^22 calls.
     pub const MACRO: Fuel = Fuel { instructions: 1 << 34, cpu_ns: 10_000_000_000, calls: 1 << 22 };
     /// A build script: 2^36 instructions (the script host's today), else 60 s of CPU, and
     /// 2^24 calls.

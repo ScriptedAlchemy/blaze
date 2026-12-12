@@ -30,14 +30,9 @@ use blaze_sys::{
     },
 };
 use core::ffi::c_int;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::wait::{Clock, Deadline, Waited};
-
-/// The descriptor the child's end is given as.
-pub const CHILD_FD: u32 = 3;
-
-/// The length prefix of a message: its body's length, big-endian.
-pub const PREFIX: usize = 4;
 
 /// The most bytes one read asks for.
 const READ_MOST: usize = 64 << 10;
@@ -49,101 +44,9 @@ const READ_MOST: usize = 64 << 10;
 /// past `kern.ipc.maxsockbuf`, 8 MiB by default.)
 const SOCKET_BUF: c_int = 256 << 10;
 
-/// What a channel step was, for its error.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChannelOp {
-    /// `socketpair`.
-    Pair,
-    /// Setting close-on-exec, non-blocking or `SO_NOSIGPIPE` on an end.
-    Flags,
-    /// Setting an end's `SO_SNDBUF` or `SO_RCVBUF` to [`SOCKET_BUF`].
-    Buffers,
-    /// Waiting for an end to be readable or writable (`poll`).
-    Wait,
-    Read,
-    Write,
-}
-
-/// Why a channel step failed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChannelError {
-    /// The system refused `op` with this error number.
-    Os { op: ChannelOp, os: i32 },
-    /// The peer closed its end inside a message: `have` of its `want` bytes came.
-    Torn { have: usize, want: usize },
-    /// A message's length is past the `most` its reader takes.
-    TooLong { len: u32, most: u32 },
-    /// The peer's end is closed: what was being written cannot arrive.
-    Hangup,
-    /// The deadline passed with `sent` of `of` bytes written: the peer reads a torn stream from
-    /// here on, so the caller ends the child.
-    WriteDeadline { sent: usize, of: usize },
-    /// Bytes given to [`Channel::send`] that are not whole messages: `at` is where the last
-    /// whole one ends.
-    NotWhole { at: usize, of: usize },
-}
-
-impl core::fmt::Display for ChannelError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            ChannelError::Os { op, os } => write!(f, "the channel's {op:?}: {}", io::Error::from_raw_os_error(os)),
-            ChannelError::Torn { have, want } => {
-                write!(f, "the child closed its channel inside a message ({have} of {want} bytes)")
-            }
-            ChannelError::TooLong { len, most } => {
-                write!(f, "a channel message of {len} bytes, past the {most} its reader takes")
-            }
-            ChannelError::Hangup => f.write_str("the child's end of the channel is closed"),
-            ChannelError::WriteDeadline { sent, of } => {
-                write!(f, "the deadline passed with {sent} of {of} bytes written to the child's channel")
-            }
-            ChannelError::NotWhole { at, of } => {
-                write!(f, "{of} bytes to send are not whole channel messages (the last whole one ends at {at})")
-            }
-        }
-    }
-}
-
-impl core::error::Error for ChannelError {}
-
-/// How a read by deadline went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Read {
-    /// This many bytes came.
-    Bytes(usize),
-    /// The writer's end is closed and nothing is left.
-    Closed,
-    /// The deadline passed with nothing to read.
-    Deadline,
-}
-
-/// How an incremental non-blocking/bounded write went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Write {
-    /// This many bytes were written into the channel.
-    Bytes(usize),
-    /// The deadline passed with the channel's send buffer still full (0 bytes written).
-    Deadline,
-}
-
-/// Which directions of a [`Channel`] became ready in [`Channel::wait_ready`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct ChannelReady {
-    pub readable: bool,
-    pub writable: bool,
-}
-
-/// How [`Channel::recv_message`] went.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Message {
-    /// The inbox starts with a whole message of `len` bytes, its prefix counted (more bytes may
-    /// follow it: a read takes what is there).
-    Whole { len: usize },
-    /// The deadline passed first; what came is in the inbox.
-    Deadline,
-    /// The child's end is closed at a message boundary, with nothing left.
-    Closed,
-}
+pub use crate::linked_types::{
+    CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read, Write, whole_messages,
+};
 
 /// The child's end, until the child is started with it: then dropped, so the parent holds the
 /// one end and sees the child's close.
@@ -171,6 +74,68 @@ impl ChildEnd {
 pub struct DeadlineFd {
     fd: OwnedFd,
     what: &'static str,
+}
+
+/// Coalesced cross-thread wake pipe multiplexed into [`Channel::wait_ready_or_wake`] so
+/// background worker completions wake the parent `poll()` in ~2 µs without any millisecond
+/// polling tick.
+///
+/// N concurrent worker [`WakePipe::notify`] calls coalesce to a single 1-byte non-blocking pipe
+/// write guarded by `armed`; the coordinator calls [`WakePipe::clear_if_armed`] before `poll()`
+/// and re-drains worker completion channels whenever `clear_if_armed` returned `true` (zero
+/// missed wakeups).
+pub struct WakePipe {
+    read: OwnedFd,
+    write: OwnedFd,
+    armed: AtomicBool,
+}
+
+impl WakePipe {
+    /// Allocates a new non-blocking, close-on-exec wake pipe.
+    pub fn new() -> Result<WakePipe, ChannelError> {
+        let (read, write) = crate::raw::pipe().map_err(|error| io_os(ChannelOp::Pair, &error))?;
+        blaze_sys::posix::io::set_nonblocking(Fd::new(read.as_raw_fd()), true)
+            .map_err(|errno| sys(ChannelOp::Flags, errno))?;
+        blaze_sys::posix::io::set_nonblocking(Fd::new(write.as_raw_fd()), true)
+            .map_err(|errno| sys(ChannelOp::Flags, errno))?;
+        Ok(WakePipe { read, write, armed: AtomicBool::new(false) })
+    }
+
+    /// Signals the waiting coordinator thread. Coalesces N concurrent calls into at most one
+    /// 1-byte non-blocking pipe write while `armed` is set.
+    #[inline]
+    pub fn notify(&self) {
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            let byte = [1u8; 1];
+            loop {
+                match blaze_sys::posix::io::write(Fd::new(self.write.as_raw_fd()), &byte) {
+                    Ok(_) | Err(Errno::Again | Errno::Pipe) => break,
+                    Err(Errno::Intr) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// If armed, drains all pending wake bytes and clears `armed` with `SeqCst` ordering,
+    /// returning `true` so the coordinator re-checks completion channels before sleeping in
+    /// `poll()` (guaranteeing zero missed wakeups).
+    #[inline]
+    pub fn clear_if_armed(&self) -> bool {
+        if !self.armed.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        loop {
+            match blaze_sys::posix::io::read(Fd::new(self.read.as_raw_fd()), &mut buf) {
+                Ok(0) | Err(Errno::Again) => break,
+                Ok(_) | Err(Errno::Intr) => continue,
+                Err(_) => break,
+            }
+        }
+        self.armed.store(false, Ordering::SeqCst);
+        true
+    }
 }
 
 /// The parent's end of a channel.
@@ -245,12 +210,28 @@ impl DeadlineFd {
     }
 
     /// Waits for `events` by `deadline`, returning the `revents` set when ready or `None` on
-    /// deadline.
+    /// deadline or when the process's active [`crate::interrupt::CommandInterrupt`] self-pipe
+    /// wakes.
     fn poll_events(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<Option<PollEvents>, ChannelError> {
-        let mut poll = [PollFd::new(Fd::new(self.fd.as_raw_fd()), events)];
-        // wakes: the kernel, when the peer writes, reads or closes, or the deadline.
-        match crate::wait::readable(self.what, &mut poll, deadline.finite(), clock) {
-            Ok(Waited::Ready(_)) => Ok(Some(poll[0].found())),
+        let interrupt_fd = crate::interrupt::active_wake_fd();
+        let mut poll = [
+            PollFd::new(Fd::new(self.fd.as_raw_fd()), events),
+            PollFd::new(Fd::new(interrupt_fd.unwrap_or(-1)), PollEvents::IN),
+        ];
+        let count = if interrupt_fd.is_some() { 2 } else { 1 };
+        // wakes: the kernel, when the peer writes, reads or closes, a stop signal rings the
+        // command interrupt self-pipe, or the deadline.
+        match crate::wait::readable(self.what, &mut poll[..count], deadline.finite(), clock) {
+            Ok(Waited::Ready(_)) => {
+                let rev = poll[0].found();
+                if rev != PollEvents::NONE {
+                    Ok(Some(rev))
+                } else {
+                    // Woken by command interrupt self-pipe: return promptly so caller observes
+                    // cancellation immediately without sleeping to the full deadline.
+                    Ok(None)
+                }
+            }
             Ok(Waited::Deadline) => Ok(None),
             Err(error) => Err(ChannelError::Os {
                 op: ChannelOp::Wait,
@@ -355,7 +336,9 @@ impl Channel {
                     continue;
                 }
                 Err(Errno::Intr) => continue,
-                Err(Errno::Pipe | Errno::ConnReset) => return Err(ChannelError::Hangup),
+                // On macOS XNU (`uipc_send`), a `socketpair(AF_UNIX, SOCK_STREAM)` whose peer exits
+                // can clear `SS_ISCONNECTED` and return `ENOTCONN` in addition to `EPIPE`/`ECONNRESET`.
+                Err(Errno::Pipe | Errno::ConnReset | Errno::NotConn) => return Err(ChannelError::Hangup),
                 Err(Errno::Again) => {}
                 Err(errno) => return Err(sys(ChannelOp::Write, errno)),
             }
@@ -379,6 +362,37 @@ impl Channel {
         deadline: Deadline,
         clock: &impl Clock,
     ) -> Result<ChannelReady, ChannelError> {
+        self.wait_ready_or_wake(want_read, want_write, None, deadline, clock).map(|(ready, _)| ready)
+    }
+
+    /// Waits up to `deadline` in a single `poll` call multiplexed over this channel (`want_read` /
+    /// `want_write`), an optional [`WakePipe`] (`PollEvents::IN` on its read end), and the
+    /// process's active [`crate::interrupt::CommandInterrupt`] self-pipe (`wake_fd`). Returns
+    /// `(ready, woken)` where `woken` is `true` when `wake` or the command interrupt pipe signaled.
+    pub fn wait_ready_or_wake(
+        &self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        deadline: Deadline,
+        clock: &impl Clock,
+    ) -> Result<(ChannelReady, bool), ChannelError> {
+        let res = self.wait_ready_or_wake_fd(want_read, want_write, wake, None, deadline, clock)?;
+        Ok((res.channel, res.woken))
+    }
+
+    /// Waits up to `deadline` in a single `poll` call multiplexed over this channel (`want_read` /
+    /// `want_write`), an optional [`WakePipe`], and an optional extra readable descriptor (such as
+    /// a child PTY master fd for zero-latency split-pane output streaming).
+    pub fn wait_ready_or_wake_fd(
+        &self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        extra_read: Option<Fd>,
+        deadline: Deadline,
+        clock: &impl Clock,
+    ) -> Result<PollReady, ChannelError> {
         let mut events = PollEvents::NONE;
         if want_read {
             events = events | PollEvents::IN;
@@ -386,18 +400,78 @@ impl Channel {
         if want_write {
             events = events | PollEvents::OUT;
         }
-        if events == PollEvents::NONE || deadline.passed(clock.now()) {
-            return Ok(ChannelReady::default());
+        let interrupt_fd = crate::interrupt::active_wake_fd();
+        if (events == PollEvents::NONE && wake.is_none() && extra_read.is_none() && interrupt_fd.is_none()) || deadline.passed(clock.now()) {
+            return Ok(PollReady::default());
         }
-        match self.end.poll_events(events, deadline, clock)? {
-            Some(rev) => {
-                let hup = rev.bits() & (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits() != 0;
-                Ok(ChannelReady {
-                    readable: want_read && (rev.contains(PollEvents::IN) || hup),
-                    writable: want_write && (rev.contains(PollEvents::OUT) || hup),
-                })
+        let mut poll = [
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
+            PollFd::new(Fd::new(-1), PollEvents::NONE),
+        ];
+        let mut count = 0usize;
+        let ch_idx = if events != PollEvents::NONE {
+            poll[count] = PollFd::new(Fd::new(self.end.fd.as_raw_fd()), events);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let wake_idx = if let Some(w) = wake {
+            poll[count] = PollFd::new(Fd::new(w.read.as_raw_fd()), PollEvents::IN);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let extra_idx = if let Some(fd) = extra_read {
+            poll[count] = PollFd::new(fd, PollEvents::IN);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let interrupt_idx = if let Some(fd) = interrupt_fd {
+            poll[count] = PollFd::new(Fd::new(fd), PollEvents::IN);
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        // wakes: the kernel, when the peer writes/reads/closes, a worker rings `wake`, `extra_read`
+        // receives child PTY output, a stop signal rings the command interrupt self-pipe, or `deadline` passes.
+        match crate::wait::readable(self.end.what, &mut poll[..count], deadline.finite(), clock) {
+            Ok(Waited::Ready(_)) => {
+                let hup_mask = (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits();
+                let channel = match ch_idx {
+                    Some(i) => {
+                        let rev = poll[i].found();
+                        let hup = rev.bits() & hup_mask != 0;
+                        ChannelReady {
+                            readable: want_read && (rev.contains(PollEvents::IN) || hup),
+                            writable: want_write && (rev.contains(PollEvents::OUT) || hup),
+                        }
+                    }
+                    None => ChannelReady::default(),
+                };
+                let worker_woken = wake_idx.is_some_and(|i| poll[i].found().contains(PollEvents::IN));
+                let interrupt_woken = interrupt_idx.is_some_and(|i| poll[i].found().contains(PollEvents::IN));
+                let extra_readable = extra_idx.is_some_and(|i| {
+                    let rev = poll[i].found();
+                    rev.contains(PollEvents::IN) || (rev.bits() & hup_mask != 0)
+                });
+                Ok(PollReady { channel, woken: worker_woken || interrupt_woken, extra_readable })
             }
-            None => Ok(ChannelReady::default()),
+            Ok(Waited::Deadline) => Ok(PollReady::default()),
+            Err(error) => Err(ChannelError::Os {
+                op: ChannelOp::Wait,
+                os: error.io_error().and_then(io::Error::raw_os_error).unwrap_or(0),
+            }),
         }
     }
 
@@ -420,19 +494,6 @@ impl Channel {
         }
         Ok(())
     }
-}
-
-/// Where the last whole message at the front of `bytes` ends (a work list over the prefixes).
-pub fn whole_messages(bytes: &[u8]) -> usize {
-    let mut at = 0;
-    while let Some(prefix) = bytes[at..].first_chunk::<PREFIX>() {
-        let end = at + PREFIX + u32::from_be_bytes(*prefix) as usize;
-        if end > bytes.len() {
-            break;
-        }
-        at = end;
-    }
-    at
 }
 
 fn sys(op: ChannelOp, errno: Errno) -> ChannelError {
@@ -623,5 +684,43 @@ mod tests {
         assert!(saw_backpressure, "8 KiB socket must exercise partial-write backpressure");
         assert_eq!(&child_got[..], &parent_out[..], "all 512 KiB arrived intact");
         assert_eq!(&parent_got[..], &child_out[..], "all 256 KiB received intact");
+    }
+
+    #[test]
+    fn wake_pipe_coalesces_and_wakes_wait_ready_or_wake_immediately() {
+        let clock = Monotonic::new();
+        let (parent, _child) = pair().expect("pair");
+        let wake = WakePipe::new().expect("wake pipe");
+
+        // N concurrent notifies coalesce without blocking, and wake `wait_ready_or_wake`
+        // immediately rather than waiting out the 500 ms poll deadline.
+        for _ in 0..64 {
+            wake.notify();
+        }
+        let t0 = clock.now();
+        let (ready, woken) = parent
+            .wait_ready_or_wake(true, false, Some(&wake), Deadline::after(t0, Duration::from_millis(500)), &clock)
+            .expect("wait_ready_or_wake");
+        let elapsed = clock.now().saturating_sub(t0);
+        assert!(woken, "wait_ready_or_wake must report woken=true");
+        assert!(!ready.readable, "peer wrote nothing");
+        assert!(elapsed < Duration::from_millis(100), "wake pipe must wake immediately, took {elapsed:?}");
+
+        // After draining, a new notify from another thread wakes a live `poll()` well before 500 ms.
+        wake.clear_if_armed();
+        let wake_ref = &wake;
+        let t1 = clock.now();
+        let (_ready2, woken2) = std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                wake_ref.notify();
+            });
+            parent
+                .wait_ready_or_wake(true, false, Some(wake_ref), Deadline::after(t1, Duration::from_millis(500)), &clock)
+                .expect("wait_ready_or_wake thread wake")
+        });
+        let elapsed2 = clock.now().saturating_sub(t1);
+        assert!(woken2, "background thread notify must wake poll()");
+        assert!(elapsed2 < Duration::from_millis(250), "background wake must beat 500 ms timeout, took {elapsed2:?}");
     }
 }

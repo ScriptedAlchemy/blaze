@@ -1,94 +1,33 @@
 //! Invariant lifetime branding ([`Brand`], [`with_brand`]), branded allocator capabilities
 //! ([`BrandedAlloc`], [`BrandedBump`]), and contextual teardown ([`DropWith`]).
 //!
-//! See `docs/v2/plan/design/drop-with.md` for the full design.
+//! See `docs/plan/design/drop-with.md` for the full design.
 
 use core::{
     alloc::{Allocator, Layout},
     any::type_name,
-    fmt,
-    marker::PhantomData,
-    mem::{DropGuard, size_of},
+    mem::{DropGuard, ManuallyDrop, size_of},
+    ops::{Deref, DerefMut},
     ptr::{self, NonNull},
 };
 
+pub use blaze_fixed::{Brand, with_brand};
+
 use crate::{
-    Alloc, Bump, BumpAlloc, Headed,
+    Alloc, Bump, BumpAlloc, Headed, Provide,
     alloc_ref::{ExtendTop, Extension},
     error::{AllocFailure, fail_in},
     vec::Refused,
 };
 
-/// Zero-sized invariant lifetime brand.
-///
-/// Two scopes entered via [`with_brand`] produce distinct `'id` lifetimes that the borrow checker
-/// can never unify. Pairing a container ([`FrameVec`](crate::FrameVec),
-/// [`UnmanagedVec`](crate::UnmanagedVec)) with a brand statically proves at compile time that it
-/// can only grow, shrink, or free through the exact allocator or arena that created its buffer.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Brand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
-
-const _: () = assert!(size_of::<Brand<'_>>() == 0);
-
-impl<'id> Brand<'id> {
-    /// Crate-internal sentinel for zero-allocation empty branded containers (`new()`).
-    ///
-    /// An empty container owns no allocation; its `'id` is unified with the first
-    /// [`BrandedAlloc`] or [`BrandedBump`] passed to an allocating operation and remains invariant
-    /// thereafter.
-    pub(crate) const PHANTOM: Self = Brand(PhantomData);
-}
-
-impl fmt::Debug for Brand<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Brand")
-    }
-}
-
-/// Enters a generative scope with a fresh, unique invariant [`Brand<'id>`].
-///
-/// The higher-ranked `for<'id>` bound guarantees that two calls to `with_brand` yield distinct
-/// lifetimes `'id1` and `'id2` that can never be unified at compile time.
-///
-/// ```compile_fail
-/// use blaze_own::{BrandedAlloc, Inline, UnmanagedVec, with_brand};
-///
-/// let a = Inline::<256>::new();
-/// let b = Inline::<256>::new();
-/// with_brand(|id1| {
-///     let alloc1 = BrandedAlloc::new(&a, id1);
-///     let mut v = UnmanagedVec::<u64>::new();
-///     v.push(&alloc1, 1);
-///     with_brand(|id2| {
-///         let alloc2 = BrandedAlloc::new(&b, id2);
-///         v.push(&alloc2, 2); // error: `'id1` and `'id2` cannot unify
-///     });
-/// });
-/// ```
-///
-/// ```compile_fail
-/// use blaze_own::{ArenaBase, Inline, with_brand};
-///
-/// let buf1 = Inline::<256>::new();
-/// let buf2 = Inline::<256>::new();
-/// with_brand(|id1| {
-///     let arena1 = ArenaBase::with_capacity_in(64, &buf1, id1);
-///     let r = arena1.alloc_ref32(42u64).unwrap();
-///     with_brand(|id2| {
-///         let arena2 = ArenaBase::with_capacity_in(64, &buf2, id2);
-///         let _ = arena2.get(r); // error: `'id1` and `'id2` cannot unify
-///     });
-/// });
-/// ```
-#[inline]
-pub fn with_brand<R>(f: impl for<'id> FnOnce(Brand<'id>) -> R) -> R {
-    f(Brand(PhantomData))
-}
-
 /// An allocator `A` paired with a unique invariant [`Brand<'id>`].
 ///
-/// Used with [`UnmanagedVecIdx<'id, T, I>`](crate::UnmanagedVecIdx) so every growth, shrink, and
+/// Used with [`UnmanagedVecIdx<'id, T, I>`](crate::UnmanagedVecIdx) and
+/// [`UnmanagedString<'id, I>`](crate::UnmanagedString) so every growth, shrink, and
 /// [`DropWith`] teardown is statically tied to the allocator instance that owns the backing block.
+/// Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store it as a field and
+/// must accept `&BrandedAlloc<'id, A>` as a method argument instead.
+#[blaze::capability]
 #[derive(Clone, Copy, Debug)]
 pub struct BrandedAlloc<'id, A> {
     alloc: A,
@@ -121,6 +60,13 @@ impl<'id, A> BrandedAlloc<'id, A> {
     }
 }
 
+impl<'a, 'id, 'b> Provide<'a, Alloc<'b>> for BrandedAlloc<'id, Alloc<'b>> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc
+    }
+}
+
 /// A bulk-reclaimed bump/frame arena `A` paired with an invariant [`Brand<'id>`]: the one value
 /// is [`Arena<'a>`] (`BrandedBump<'a, Bump<'a>>`), whose brand is the arena borrow's own
 /// lifetime (see [`Arena`] for why that is sound).
@@ -130,7 +76,11 @@ impl<'id, A> BrandedAlloc<'id, A> {
 /// [`Arena::of`] and [`Arena::of_frame`] are the only ways to one, so a
 /// branded container's brand is always the lifetime its memory is borrowed for. (A generative
 /// `with_brand` brand paired with a bump handle let a `FrameVec<'id>` outlive the arena
-/// borrow, since `'id` was free of it; that constructor is gone.)
+/// borrow, since `'id` was free of it; that constructor is gone.) Marked `#[blaze::capability]`
+/// so `#![blaze::sans_io]` ADTs cannot store it as a field and must accept `&BrandedBump<'id, A>`
+/// as a method argument instead.
+#[blaze::capability]
+#[blaze::bump_alloc]
 #[derive(Clone, Copy, Debug)]
 pub struct BrandedBump<'id, A> {
     alloc: A,
@@ -176,7 +126,7 @@ impl<'id, A> BrandedBump<'id, A> {
 ///
 /// Unlike [`Drop`], `DropWith` receives an external capability or context `C` (such as
 /// `&BrandedAlloc<'id, A>`, `&GpuDevice<'dev>`, or `&mut Slab<'s>`) without storing it inside the
-/// value. Under blaze's linear-type checker (`docs/v2/plan/design/drop-with.md`), a
+/// value. Under blaze's linear-type checker (`docs/plan/design/drop-with.md`), a
 /// `#[blaze::linear]` value implementing `DropWith<C>` is torn down automatically whenever exactly
 /// one live, unborrowed binding of type `C` is in scope. That elaboration is not built yet: the
 /// linearity check refuses a linear value left at its scope's end, so call `drop_with` (or the
@@ -210,25 +160,89 @@ impl<T: DropWith<C>, U: DropWith<C>, C: Copy> DropWith<C> for (T, U) {
     fn drop_with(self, cx: C) {
         let (first, second) = self;
         // Run `second.drop_with(cx)` even if `first.drop_with(cx)` unwinds.
-        let _guard = DropGuard::new(second, move |s| s.drop_with(cx));
+        let _guard = LinearGuard::new(second, move |s| s.drop_with(cx));
         first.drop_with(cx);
     }
 }
 
-impl<'a> Brand<'a> {
-    /// The brand of an arena borrowed for `'a`: the borrow's own lifetime, not a generative
-    /// one. Crate-private: [`Arena::of`] is its one caller.
-    ///
-    /// # Safety
-    ///
-    /// The brand is paired with a [`Bump<'a>`], so every block allocated through it stays live
-    /// for all of `'a`. Why a lifetime brand is then sound for every arena container of this
-    /// crate ([`crate::FrameVec`], [`crate::FrameString`], [`crate::FrameDeque`], and
-    /// blaze-hash's `FrameMap`) is [`Arena`]'s documentation, point by point.
-    #[inline(always)]
-    pub(crate) const unsafe fn of_arena_borrow() -> Brand<'a> {
-        Brand(PhantomData)
+/// Scoped teardown guard for `#[blaze::linear]` values (counterpart to [`core::mem::DropGuard`]).
+///
+/// [`LinearGuard::new`] takes ownership of `value` (`#[blaze::consumes]`) and pairs it with a
+/// teardown closure `f: FnOnce(T)`. Either [`LinearGuard::dismiss`] returns `value` by value
+/// (restoring its linear obligation in the caller) and drops `f` without calling it, or dropping
+/// the guard invokes `f(value)` so `value` is explicitly consumed on early return or unwind.
+pub struct LinearGuard<T, F: FnOnce(T)> {
+    value: ManuallyDrop<T>,
+    f: ManuallyDrop<F>,
+}
+
+impl<T, F: FnOnce(T)> LinearGuard<T, F> {
+    /// Guards `value` with teardown closure `f`, which runs if the guard drops without being
+    /// dismissed.
+    #[inline]
+    pub fn new(#[blaze::consumes] value: T, f: F) -> Self {
+        Self { value: ManuallyDrop::new(value), f: ManuallyDrop::new(f) }
     }
+
+    /// Consumes the guard without running its teardown closure, returning the guarded value.
+    #[inline]
+    pub fn dismiss(#[blaze::consumes] guard: Self) -> T {
+        let mut guard = ManuallyDrop::new(guard);
+        // SAFETY: `guard` is wrapped in `ManuallyDrop` so `Drop::drop` will not run; `value` is
+        // taken out once and `f` is dropped once.
+        let value = unsafe { ManuallyDrop::take(&mut guard.value) };
+        // SAFETY: `f` has not been dropped or taken and `guard` will not drop again.
+        unsafe { ManuallyDrop::drop(&mut guard.f) };
+        value
+    }
+}
+
+impl<T, F: FnOnce(T)> Deref for LinearGuard<T, F> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T, F: FnOnce(T)> DerefMut for LinearGuard<T, F> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for LinearGuard<T, F> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `Drop::drop` runs at most once (and never after `dismiss`), so `value` and `f`
+        // are each taken out once.
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        let f = unsafe { ManuallyDrop::take(&mut self.f) };
+        f(value);
+    }
+}
+
+/// Linear-preserving counterpart to [`core::mem::replace`]: moves `src` into `dest` and returns
+/// the previous value by value without dropping either.
+#[inline]
+pub fn replace_linear<T>(#[blaze::consumes] dest: &mut T, #[blaze::consumes] src: T) -> T {
+    core::mem::replace(dest, src)
+}
+
+/// Linear-preserving counterpart to [`core::mem::swap`]: exchanges `*a` and `*b` in place without
+/// dropping either value.
+#[inline]
+pub fn swap_linear<T>(#[blaze::consumes] a: &mut T, #[blaze::consumes] b: &mut T) {
+    core::mem::swap(a, b);
+}
+
+/// Linear-preserving counterpart to [`Option::take`]: replaces `*slot` with `None` and returns the
+/// previous value by value without dropping it.
+#[inline]
+pub fn take_option<T>(#[blaze::consumes] slot: &mut Option<T>) -> Option<T> {
+    slot.take()
 }
 
 /// A bump arena borrowed for `'a`, as a value: one word, `Copy`. What a function takes to build
@@ -589,3 +603,17 @@ unsafe fn place<'a, T>(at: NonNull<T>, value: T) -> &'a mut T {
 }
 
 const _: () = assert!(size_of::<Arena<'static>>() == size_of::<usize>());
+
+impl<'a, 'b> Provide<'a, Alloc<'b>> for Arena<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'b> {
+        self.alloc()
+    }
+}
+
+impl<'a, 'b> Provide<'a, Bump<'b>> for Arena<'b> {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'b> {
+        self.bump()
+    }
+}

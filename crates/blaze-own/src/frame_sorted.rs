@@ -1,19 +1,12 @@
 //! [`FrameSortedMap`] and [`FrameSortedSet`]: ordered by key over one sorted [`FrameVec`] in an
-//! arena, holding no allocator (`UNMANAGED-RULES` section 2: "`SortedMap` / `BTreeMap` that
-//! is small or read-mostly"). The arena twins of [`SortedMap`](crate::SortedMap) and
-//! [`SortedSet`](crate::SortedSet): the same search, range and order check (`sorted.rs`'s
-//! `search`, `range_of`, `first_unsorted`, one home), the same costs (a lookup `O(log n)`
-//! compares on one array, an insert or remove `O(n)` moves; build from sorted entries with
-//! `from_sorted` where you can), and a method that may grow takes the arena first
+//! arena, holding no allocator (`UNMANAGED-RULES` section 2: "small or read-mostly sorted maps").
+//! Uses `sorted.rs`'s `search`, `range_of`, and `first_unsorted` (one home), with the same costs
+//! (a lookup `O(log n)` compares on one array, an insert or remove `O(n)` moves; build from sorted
+//! entries with `from_sorted` where you can), and a method that may grow takes the arena first
 //! (`map.insert(&arena, k, v)`). It never frees, grows or shrinks through the arena
 //! (`Arena`'s point 1); dropping it drops its entries.
 //!
 //! **Size.** 16 bytes, the vector's (pointer, `u32` length, `u32` capacity).
-//!
-//! **Not a twin by storage.** `SortedMap` stores a `Vec<(K, V), A>`, which frees what it
-//! replaces; a storage parameter over both would put the arena on every call of the one and
-//! none of the other. The logic that is the same is shared as functions over the slice; the
-//! rest is the delegation to the vector.
 
 use core::{borrow::Borrow, cmp::Ordering, fmt, mem, ops::RangeBounds};
 
@@ -93,7 +86,7 @@ impl<'a, K, V> FrameSortedMap<'a, K, V> {
     }
 
     pub fn pop_first(&mut self) -> Option<(K, V)> {
-        if self.entries.is_empty() { None } else { Some(self.entries.remove(0)) }
+        if self.entries.is_empty() { None } else { Some(self.entries.remove_shift(0)) }
     }
 
     pub fn clear(&mut self) {
@@ -166,7 +159,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
     fn put(&mut self, arena: &Arena<'a>, at: usize, entry: (K, V)) -> Result<(), Refused<(K, V)>> {
         #[cfg(test)]
         let at = if crate::plant::on(crate::plant::Plant::FrameSortedInsertAppends) { self.entries.len() } else { at };
-        self.entries.try_insert(arena, at, entry)
+        self.entries.try_insert_shift(arena, at, entry)
     }
 
     /// [`FrameSortedMap::insert`], the key and value given back with why when the map must
@@ -262,7 +255,7 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
         K: Borrow<Q>,
     {
         let at = self.find(key).ok()?;
-        Some(self.entries.remove(at))
+        Some(self.entries.remove_shift(at))
     }
 
     /// The entries with keys in `range`, in key order: two searches, then a slice walk.
@@ -379,7 +372,7 @@ impl<'m, 'a, K, V> OccupiedFrameSortedEntry<'m, 'a, K, V> {
     }
 
     pub fn remove_entry(self) -> (K, V) {
-        self.map.entries.remove(self.at)
+        self.map.entries.remove_shift(self.at)
     }
 
     pub fn remove(self) -> V {
@@ -504,7 +497,7 @@ impl<'a, T: Ord> FrameSortedSet<'a, T> {
     pub fn try_insert(&mut self, arena: &Arena<'a>, value: T) -> Result<bool, Refused<T>> {
         match self.find(&value) {
             Ok(_) => Ok(false),
-            Err(at) => self.values.try_insert(arena, at, value).map(|()| true),
+            Err(at) => self.values.try_insert_shift(arena, at, value).map(|()| true),
         }
     }
 
@@ -531,7 +524,7 @@ impl<'a, T: Ord> FrameSortedSet<'a, T> {
         T: Borrow<Q>,
     {
         let at = self.find(value).ok()?;
-        Some(self.values.remove(at))
+        Some(self.values.remove_shift(at))
     }
 }
 

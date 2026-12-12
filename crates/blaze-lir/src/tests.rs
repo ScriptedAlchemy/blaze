@@ -13,8 +13,8 @@ use blaze_sim::{Config, Tape};
 
 use crate::{
     builder::{
-        AsmOperand, AsmPiece, BuildError, Builder, DataReloc, Facts, Full, MemAttrs, Param, RegKind,
-        RequestsOnly, Sink, Variadic,
+        AsmOperand, AsmPiece, BuildError, Builder, DataReloc, DefaultSink, Facts, Full, MemAttrs,
+        Param, RegKind, RequestsOnly, Sink, Variadic,
     },
     flags::{AtomicRmw, FlagClass, Flags, FloatCond, IntCond, Ordering},
     func::{
@@ -114,7 +114,7 @@ struct Tables {
 }
 
 /// Builds a plan into a sink.
-struct Gen<S: Sink> {
+struct Gen<S: Sink<TestHeap>> {
     b: Builder<TestHeap, S>,
     pool: Vec<(Value, Ty)>,
     /// How many of `pool` are the entry block's, which dominate every block.
@@ -125,7 +125,7 @@ struct Gen<S: Sink> {
     rets: Vec<Ty>,
 }
 
-impl<S: Sink> Gen<S> {
+impl<S: DefaultSink<TestHeap>> Gen<S> {
     fn new(plan: &Plan) -> Gen<S> {
         let mut b = Builder::<TestHeap, S>::new_in(plan.ptr_bits, TestHeap);
         let params: Vec<Param> = plan.params.iter().map(|&w| param(pick(&TYS, w), w)).collect();
@@ -207,8 +207,11 @@ impl<S: Sink> Gen<S> {
             crate::ty::Form::Vector => {
                 let n = ty.const_words() as usize;
                 let bits = ty.bits(self.b.ptr_bits());
-                let mut words = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
-                words.resize(n, seed);
+                let mut words = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<u32>| with alloc = blaze_own::testing::heap().alloc() { v.free() },
+    );
+                with alloc = blaze_own::testing::heap().alloc() { words.resize(n, seed) };
                 let spare = 32 * n as u32 - bits;
                 if spare > 0 {
                     words[n - 1] &= u32::MAX >> spare;
@@ -230,7 +233,7 @@ impl<S: Sink> Gen<S> {
                         };
                         self.b.iconst(ty, value)
                     }
-                    Scalar::None => self.b.uninit(Ty::I8),
+                    Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => self.b.uninit(ty),
                 }
             }
         };
@@ -589,7 +592,7 @@ fn param(ty: Ty, word: u32) -> Param {
     param
 }
 
-fn build<S: Sink>(plan: &Plan) -> Builder<TestHeap, S> {
+fn build<S: DefaultSink<TestHeap>>(plan: &Plan) -> Builder<TestHeap, S> {
     let mut made = Gen::<S>::new(plan);
     for i in 0..plan.blocks.len() {
         made.block(plan, i);
@@ -609,11 +612,11 @@ fn a_record_reads_back_as_the_function() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let func = generated(&plan(tape));
         let view = func.view();
-        let bytes = persist::to_bytes(&view);
+        let bytes = persist::to_bytes_in(&view, TestHeap);
         let aligned = Aligned::copy_from(&bytes);
         let read = persist::read(&aligned).expect("a record written reads");
         assert_eq!(read, view);
-        assert_eq!(persist::to_bytes(&read), bytes, "a record read and written again is the same bytes");
+        assert_eq!(persist::to_bytes_in(&read, TestHeap), bytes, "a record read and written again is the same bytes");
         verify(read).expect("a record read is the function verified");
     });
 }
@@ -653,7 +656,7 @@ fn the_walk_requests_what_the_function_refers_to() {
 fn corrupted_bytes_are_refused_without_a_panic() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let func = generated(&plan(tape));
-        let mut bytes = persist::to_bytes(&func.view());
+        let mut bytes = persist::to_bytes_in(&func.view(), TestHeap);
         let flips = tape.vec(1..=4, "flips", |tape| (tape.int::<u32>("flip at"), tape.int::<u8>("flip bits")));
         for (at, byte) in flips {
             let at = at as usize % bytes.len();

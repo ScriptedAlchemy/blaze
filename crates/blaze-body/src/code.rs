@@ -255,6 +255,7 @@ pub mod ty_tag {
     pub const FOREIGN: u32 = 31;
     pub const RECORD: u32 = 32;
     pub const UNION: u32 = 33;
+    pub const OUT_REF: u32 = 34;
 }
 
 /// The statement tags. 0 is no form.
@@ -273,12 +274,16 @@ pub mod tag {
     pub const SIZE_OF: u16 = 12;
     pub const ALIGN_OF: u16 = 13;
     pub const THREAD_LOCAL: u16 = 14;
+    pub const OFFSET_OF: u16 = 15;
+    pub const FORMAT_ARGS: u16 = 16;
     pub const STORAGE_LIVE: u16 = 20;
     pub const STORAGE_DEAD: u16 = 21;
     pub const ACTIVATE: u16 = 22;
     pub const FAKE_READ: u16 = 23;
     pub const SET_DISCRIMINANT: u16 = 24;
     pub const DEINIT: u16 = 25;
+    pub const DEFER: u16 = 26;
+    pub const ASSUME: u16 = 27;
     pub const GOTO: u16 = 40;
     pub const SWITCH: u16 = 41;
     pub const CALL: u16 = 42;
@@ -292,6 +297,7 @@ pub mod tag {
     pub const INLINE_ASM: u16 = 50;
     pub const TAIL_CALL: u16 = 51;
     pub const CANCELLED: u16 = 52;
+    pub const DO: u16 = 53;
 }
 
 /// For each fieldless enum: its number and its text name, one table each.
@@ -334,7 +340,7 @@ macro_rules! codes {
     };
 }
 
-codes!(BorrowKind { Shared = 0 "shared", Mut = 1 "mut", TwoPhase = 2 "2ph", Shallow = 3 "shallow" });
+codes!(BorrowKind { Shared = 0 "shared", Mut = 1 "mut", TwoPhase = 2 "2ph", Shallow = 3 "shallow", Out = 4 "out" });
 
 codes!(BinOp {
     Add = 0 "add",
@@ -560,6 +566,12 @@ pub fn encode_stmt(k: StmtKind) -> StmtWords {
                 Value::SizeOf(t) => (w.tag, w.b) = (tag::SIZE_OF, t.0),
                 Value::AlignOf(t) => (w.tag, w.b) = (tag::ALIGN_OF, t.0),
                 Value::ThreadLocalAddr(c) => (w.tag, w.b) = (tag::THREAD_LOCAL, c.0),
+                Value::OffsetOf { ty, fields_start, fields_len } => {
+                    (w.tag, w.b, w.c, w.d) = (tag::OFFSET_OF, ty.0, fields_start, fields_len);
+                }
+                Value::FormatArgs { template, args } => {
+                    (w.tag, w.b, w.c, w.d) = (tag::FORMAT_ARGS, template, args.start, args.end);
+                }
             }
         }
         StmtKind::StorageLive(l) => (w.tag, w.a) = (tag::STORAGE_LIVE, l.0),
@@ -568,6 +580,11 @@ pub fn encode_stmt(k: StmtKind) -> StmtWords {
         StmtKind::FakeRead(p) => (w.tag, w.a) = (tag::FAKE_READ, p.0),
         StmtKind::SetDiscriminant { place, variant } => (w.tag, w.a, w.b) = (tag::SET_DISCRIMINANT, place.0, variant),
         StmtKind::Deinit(p) => (w.tag, w.a) = (tag::DEINIT, p.0),
+        StmtKind::Defer(b) => (w.tag, w.a) = (tag::DEFER, b.0),
+        StmtKind::Assume(cond) => {
+            w.tag = tag::ASSUME;
+            (w.flags, w.a) = operand_bits(cond);
+        }
         StmtKind::Goto(b) => (w.tag, w.a) = (tag::GOTO, b.0),
         StmtKind::Switch { on, cases, otherwise } => {
             w.tag = tag::SWITCH;
@@ -610,6 +627,11 @@ pub fn encode_stmt(k: StmtKind) -> StmtWords {
             w.tag = tag::TAIL_CALL;
             (w.a, w.b, w.c) = (callee.0, args.start, args.end);
         }
+        StmtKind::Do { operand, dest, resume, cancel } => {
+            w.tag = tag::DO;
+            (w.flags, w.a) = operand_bits(operand);
+            (w.b, w.c, w.d) = (dest.0, resume.0, cancel.0);
+        }
     }
     w
 }
@@ -643,12 +665,16 @@ pub fn decode_stmt(w: StmtWords) -> Option<StmtKind> {
         tag::SIZE_OF => assign(Value::SizeOf(PTy(w.b))),
         tag::ALIGN_OF => assign(Value::AlignOf(PTy(w.b))),
         tag::THREAD_LOCAL => assign(Value::ThreadLocalAddr(Const(w.b))),
+        tag::OFFSET_OF => assign(Value::OffsetOf { ty: PTy(w.b), fields_start: w.c, fields_len: w.d }),
+        tag::FORMAT_ARGS => assign(Value::FormatArgs { template: w.b, args: Ops { start: w.c, end: w.d } }),
         tag::STORAGE_LIVE => StmtKind::StorageLive(Local(w.a)),
         tag::STORAGE_DEAD => StmtKind::StorageDead(Local(w.a)),
         tag::ACTIVATE => StmtKind::Activate(Loan(w.a)),
         tag::FAKE_READ => StmtKind::FakeRead(Place(w.a)),
         tag::SET_DISCRIMINANT => StmtKind::SetDiscriminant { place: Place(w.a), variant: w.b },
         tag::DEINIT => StmtKind::Deinit(Place(w.a)),
+        tag::DEFER => StmtKind::Defer(Block(w.a)),
+        tag::ASSUME => StmtKind::Assume(first(w, w.a)?),
         tag::GOTO => StmtKind::Goto(Block(w.a)),
         tag::SWITCH => StmtKind::Switch {
             on: first(w, w.a)?,
@@ -686,6 +712,12 @@ pub fn decode_stmt(w: StmtWords) -> Option<StmtKind> {
         tag::TAIL_CALL => StmtKind::TailCall {
             callee: CalleeId(w.a),
             args: Ops { start: w.b, end: w.c },
+        },
+        tag::DO => StmtKind::Do {
+            operand: first(w, w.a)?,
+            dest: Place(w.b),
+            resume: Block(w.c),
+            cancel: Block(w.d),
         },
         _ => return None,
     };
@@ -776,6 +808,7 @@ pub fn encode_const(d: ConstDecl) -> ConstWords {
         ConstKind::StaticAddr(key) => (item(key), 5, NONE, NONE),
         ConstKind::Anon(e) => ([0; 4], 6, e.0, NONE),
         ConstKind::Param(i) => ([0; 4], 7, i, NONE),
+        ConstKind::CStr { start, len } => ([0; 4], 8, start, len),
     };
     ConstWords { bits, ty: d.ty.0, kind, a, b }
 }
@@ -793,6 +826,7 @@ pub fn decode_const(w: ConstWords) -> Option<ConstDecl> {
         5 => ConstKind::StaticAddr(key),
         6 => ConstKind::Anon(ExprId(w.a)),
         7 => ConstKind::Param(w.a),
+        8 => ConstKind::CStr { start: w.a, len: w.b },
         _ => return None,
     };
     let d = ConstDecl { kind, ty: PTy(w.ty) };
@@ -981,6 +1015,10 @@ pub fn encode_ty(n: PNode) -> TyWords {
                 _ => ty_tag::PTR,
             }
         }
+        PNode::OutRef(t) => {
+            w[0] = t.0;
+            ty_tag::OUT_REF
+        }
         PNode::Array(t, len) => {
             (w[0], w[1]) = (t.0, len.0);
             ty_tag::ARRAY
@@ -1081,6 +1119,7 @@ pub fn decode_ty(r: TyWords) -> Option<PNode> {
         ty_tag::RECORD => PNode::Record(RecordSchema(name_at(w, 0).0), list_at(w, 2)),
         ty_tag::UNION => PNode::Union(list_at(w, 0)),
         ty_tag::REF => PNode::Ref(mutbl_of(w[0])?, PTy(w[1])),
+        ty_tag::OUT_REF => PNode::OutRef(PTy(w[0])),
         ty_tag::PTR => PNode::Ptr(mutbl_of(w[0])?, PTy(w[1])),
         ty_tag::ARRAY => PNode::Array(PTy(w[0]), PTy(w[1])),
         ty_tag::SLICE => PNode::Slice(PTy(w[0])),
@@ -1114,7 +1153,7 @@ pub fn decode_ty(r: TyWords) -> Option<PNode> {
 /// entries): what verify and the builder check against the node's own handle.
 pub fn ty_children(n: PNode, mut ty: impl FnMut(PTy), mut list: impl FnMut(List)) {
     match n {
-        PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => ty(t),
+        PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => ty(t),
         PNode::Array(a, b) | PNode::Future(_, a, b) => {
             ty(a);
             ty(b);
@@ -1177,6 +1216,7 @@ pub fn map_ty_lists(n: PNode, mut f: impl FnMut(List) -> List) -> PNode {
         | PNode::Str
         | PNode::Never
         | PNode::Ref(..)
+        | PNode::OutRef(_)
         | PNode::Ptr(..)
         | PNode::Array(..)
         | PNode::Slice(_)

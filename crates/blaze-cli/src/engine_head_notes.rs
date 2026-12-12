@@ -273,7 +273,10 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
         }
         let mut bad = false;
         head_notes(block, &mut |words| match parse(words) {
-            Some((_, _, head, why, group)) => all.push((group.unwrap_or(why), head)),
+            Some((_, _, head, why, group)) => {
+                let reason = group.unwrap_or(why);
+                all.push((reason, head));
+            }
             None => bad = true,
         })
         .map_err(|why| CliError::Text { what: why.what })?;

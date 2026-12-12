@@ -11,8 +11,9 @@
 //! | [`place`] | every body behind its launcher slot in this process, outside symbols by `dlsym`, the entry called | blaze-run's `Parent` launching a child with lazy stubs |
 //! | `run` | the straight line: check, build, emit, place, call | the request machine's tasks |
 
-#![feature(allocator_api)]
-#![feature(thread_local)]
+#![feature(allocator_api, thread_local)]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 
 pub mod argv;
 pub mod backend_plan;
@@ -29,6 +30,8 @@ pub mod crates;
 mod fn_shim;
 pub mod front_words;
 pub mod front2;
+pub(crate) mod guarded;
+pub mod hot_meta;
 pub mod library_set;
 mod natives;
 pub mod native_links;
@@ -44,7 +47,9 @@ pub mod seam;
 pub mod stub;
 pub mod symbols;
 pub mod tls_index;
+pub mod toolchain_image;
 pub mod trap;
+pub mod unified;
 
 #[cfg(test)]
 mod tests;

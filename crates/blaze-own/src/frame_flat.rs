@@ -1,16 +1,11 @@
 //! [`FrameTexts`] and [`FrameLists`]: many short strings, and many short rows, as one buffer and
-//! one array of `u32` ends in an arena, holding no allocator. The arena twins of
-//! [`Texts`](crate::Texts) and [`Lists`](crate::Lists) (`UNMANAGED-RULES` section 2: "`Vec<String>`,
-//! `Vec<Vec<T>>`"): the same layout, limit (at most `u32::MAX` bytes or items, refused with
-//! `CapacityOverflow`) and walk (`texts::Iter`, `lists::Iter`, one home each); a method that may
-//! grow takes the arena first (`texts.push(&arena, "a")`). Nothing frees, grows or shrinks
+//! one array of `u32` ends in an arena, holding no allocator (`UNMANAGED-RULES` section 2:
+//! "`Vec<String>`, `Vec<Vec<T>>`"): at most `u32::MAX` bytes or items (refused with
+//! `CapacityOverflow`), sharing `texts::Iter` and `lists::Iter` (one home each); a method that
+//! may grow takes the arena first (`texts.push(&arena, "a")`). Nothing frees, grows or shrinks
 //! through the arena (`Arena`'s point 1); dropping one drops the items.
 //!
 //! **Size.** 32 bytes: two [`FrameVec`]s.
-//!
-//! **Not a twin by storage.** `Texts<A>` stores two `Vec<_, A>`, each freeing what it replaces;
-//! a storage parameter over both would put the arena on every call of the one and none of the
-//! other. What is the same, the walk and the limit, is shared; the rest delegates to the vectors.
 
 use core::{mem, str};
 
@@ -178,6 +173,15 @@ impl<'a, T> FrameLists<'a, T> {
         Ok(FrameLists { items: FrameVec::try_with_capacity_in(arena, items)?, ends: FrameVec::try_with_capacity_in(arena, rows)? })
     }
 
+    /// [`FrameLists::try_with_capacity_in`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn with_capacity_in(arena: &Arena<'a>, rows: usize, items: usize) -> FrameLists<'a, T> {
+        match Self::try_with_capacity_in(arena, rows, items) {
+            Ok(lists) => lists,
+            Err(failure) => arena.fail(failure),
+        }
+    }
+
     /// The number of rows.
     #[inline]
     pub fn len(&self) -> usize {
@@ -189,10 +193,22 @@ impl<'a, T> FrameLists<'a, T> {
         self.ends.is_empty()
     }
 
+    /// Total number of items across all rows.
+    #[inline]
+    pub fn items_len(&self) -> usize {
+        self.items.len()
+    }
+
     /// Every row's items end to end.
     #[inline]
     pub fn items(&self) -> &[T] {
         self.items.as_slice()
+    }
+
+    /// Every row's items end to end, mutable in place (row boundaries stay fixed).
+    #[inline]
+    pub fn items_mut(&mut self) -> &mut [T] {
+        self.items.as_mut_slice()
     }
 
     /// Where each row ends in [`FrameLists::items`].
@@ -226,6 +242,51 @@ impl<'a, T> FrameLists<'a, T> {
         match self.get(row) {
             Some(items) => items,
             None => out_of_bounds("FrameLists::row", row, self.len()),
+        }
+    }
+
+    /// Row `row`, mutable in place.
+    ///
+    /// # Panics
+    ///
+    /// When `row >= len()`.
+    #[track_caller]
+    pub fn row_mut(&mut self, row: usize) -> &mut [T] {
+        if row >= self.len() {
+            out_of_bounds("FrameLists::row_mut", row, self.len());
+        }
+        let start = self.start(row);
+        let end = self.ends[row] as usize;
+        &mut self.items[start..end]
+    }
+
+    /// Appends a row cloned from `slice`, returning its row index; leaves `self` unchanged on
+    /// refusal or `u32` end overflow.
+    pub fn try_push_slice(&mut self, arena: &Arena<'a>, slice: &[T]) -> Result<usize, AllocFailure>
+    where
+        T: Clone,
+    {
+        let start = self.items.len();
+        let end = end_of(LISTS, start, slice.len())?;
+        self.ends.try_reserve(arena, 1)?;
+        self.items.try_extend_from_slice(arena, slice)?;
+        let row = self.ends.len();
+        if self.ends.try_push(arena, end).is_err() {
+            self.items.truncate(start);
+            unreachable!("FrameLists: the row end's room was reserved before the slice");
+        }
+        Ok(row)
+    }
+
+    /// [`FrameLists::try_push_slice`], panicking with the refusal, naming the arena.
+    #[track_caller]
+    pub fn push_slice(&mut self, arena: &Arena<'a>, slice: &[T]) -> usize
+    where
+        T: Clone,
+    {
+        match self.try_push_slice(arena, slice) {
+            Ok(row) => row,
+            Err(failure) => arena.fail(failure),
         }
     }
 
@@ -296,6 +357,26 @@ impl<T> Default for FrameLists<'_, T> {
         FrameLists::new()
     }
 }
+
+impl<'b, T> IntoIterator for &'b FrameLists<'_, T> {
+    type Item = &'b [T];
+    type IntoIter = crate::lists::Iter<'b, T>;
+
+    #[inline]
+    fn into_iter(self) -> crate::lists::Iter<'b, T> {
+        self.iter()
+    }
+}
+
+impl<T: PartialEq> PartialEq<FrameLists<'_, T>> for FrameLists<'_, T> {
+    #[inline]
+    fn eq(&self, other: &FrameLists<'_, T>) -> bool {
+        self.ends.as_slice() == other.ends.as_slice()
+            && self.items.as_slice() == other.items.as_slice()
+    }
+}
+
+impl<T: Eq> Eq for FrameLists<'_, T> {}
 
 impl<T: core::fmt::Debug> core::fmt::Debug for FrameLists<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

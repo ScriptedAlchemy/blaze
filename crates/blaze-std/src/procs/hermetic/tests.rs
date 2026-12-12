@@ -163,7 +163,7 @@ struct Accepted {
     stdout: StdVec<u8>,
     stderr: StdVec<u8>,
     exact: bool,
-    reads: StdVec<(u8, String, Seen)>,
+    reads: StdVec<(u16, String, Seen)>,
     reads_digest: Digest,
 }
 
@@ -243,8 +243,8 @@ fn one_run(case: &Case, start: Duration, plant: impl Planted<HermeticPlant>) -> 
     Ok(Outcome { result, started: port.started(), confined: port.confined(), env, reported, files })
 }
 
-fn root_of(path: &str) -> Option<(u8, &str)> {
-    for (spelling, root) in [("/t/", 0u8), ("/w/pkg/", 1), ("/o/", 2)] {
+fn root_of(path: &str) -> Option<(u16, &str)> {
+    for (spelling, root) in [("/t/", 0u16), ("/w/pkg/", 1), ("/o/", 2)] {
         if let Some(rest) = path.strip_prefix(spelling) {
             return Some((root, rest));
         }
@@ -298,10 +298,10 @@ fn oracle(case: &Case, outcome: &Outcome) -> Result<(), Broken<HermeticBroken>> 
         }
     }
     // 5. Every read is in the list.
-    let wanted: StdVec<(u8, String)> = if accepted.exact {
+    let wanted: StdVec<(u16, String)> = if accepted.exact {
         outcome.reported.iter().filter_map(|path| root_of(path).map(|(root, rest)| (root, String::from(rest)))).collect()
     } else {
-        [(1u8, String::from("src/lib.c")), (1, String::from("src/x.h"))].into()
+        [(1u16, String::from("src/lib.c")), (1, String::from("src/x.h"))].into()
     };
     for (root, path) in wanted {
         if !accepted.reads.iter().any(|(r, p, _)| *r == root && *p == path) {
@@ -428,9 +428,14 @@ fn fs_err_to_fault_preserves_distinct_stopped_reasons_instead_of_collapsing_to_e
             super::Rule::BoundedProgress,
             "HostStopped belongs to Rule::BoundedProgress"
         );
-        let rendered = alloc::format!("{}", super::HermeticError::new("clang-23", fault));
-        assert!(rendered.contains("HostStopped"), "rendered error missing HostStopped: {rendered}");
-        assert!(rendered.contains("open elf inode record"), "rendered error missing call name: {rendered}");
+        let mut rendered = blaze_own::FixedString::<256>::new();
+        let _ = core::fmt::write(&mut rendered, format_args!("{}", super::HermeticError::new("clang-23", fault)));
+        assert!(rendered.as_str().contains("HostStopped"), "rendered error missing HostStopped: {}", rendered.as_str());
+        assert!(
+            rendered.as_str().contains("open elf inode record"),
+            "rendered error missing call name: {}",
+            rendered.as_str()
+        );
     }
 
     // Distinct Stopped reasons must remain distinguishable from each other.

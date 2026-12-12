@@ -13,10 +13,11 @@
 //!   a block, by construction: made only by [`Aligned::new`] (which checks), or from a
 //!   task's frame ([`AlignedMut::in_frame`], which asks the frame for that alignment).
 //! - [`DeviceFacts`]: the device as it says it is, read once when it is opened.
-//! - [`Durable`]: bstd's file meaning, the same three values. `No`: nothing asked of the
-//!   device; `Started`: the write handed to the device and its write-back begun, waited for by
-//!   nothing; `Yes`: once the call returns a crash keeps the write (`RWF_DSYNC` on a raw
-//!   device, a write then a flush on a file).
+//! - [`Durable`]: bstd's file meaning (`No`, `Started`, `Barrier`, `Yes`). `No`: nothing asked
+//!   of the device; `Started`: write-back begun, waited for by nothing; `Barrier`: ordering
+//!   barrier without a full drive-cache flush (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux);
+//!   `Yes`: once the call returns a crash keeps the write (`RWF_DSYNC` on a raw device, a write
+//!   then a flush on a file).
 //! - [`BlockError`]: the device and the range, the operation, and why.
 //!
 //! # The seam
@@ -35,9 +36,20 @@
 //! the conformance suite (`block/tests.rs`), with blaze-core's own plant of a tear below the
 //! atomic unit.
 
+pub mod device_io;
+#[cfg(target_os = "linux")]
+pub mod direct_io;
+pub mod io;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod mapped_file;
 pub mod over_file;
 pub mod over_sim;
 pub mod raw;
+pub mod slab;
+pub mod superblock;
+pub mod wal;
+#[cfg(test)]
+mod storage_tests;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +65,22 @@ use blaze_mem::Frame;
 use crate::{Stopped, cx::Cx, fs::FsError};
 
 pub use crate::fs::Durable;
+pub use self::device_io::DeviceBlockIo;
+#[cfg(target_os = "linux")]
+pub use self::direct_io::DirectIo;
+pub use self::io::{BlockIo, BlockIoExt, PAGE_BYTES, PageBuf, StoragePlant};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use self::mapped_file::MappedFileIo;
+pub use self::over_sim::SimBlockIo;
+pub use self::slab::{AppendSlab, SlabConfig, SlabOffset};
+pub use self::superblock::{
+    AlternatingSuperblock, SUPERBLOCK_DIGEST_OFFSET, SUPERBLOCK_HEADER_BYTES, SUPERBLOCK_MAX_PAYLOAD,
+    SUPERBLOCK_PAGE_BYTES, SuperblockHeader, SuperblockState,
+};
+pub use self::wal::{
+    CompactedEntry, DEFAULT_WAL_BASE_LBA, DEFAULT_WAL_BLOCKS, RingWal, WAL_MAGIC, WAL_RECORD_HEADER_LEN, WalConfig,
+    WalRecord, WalWatermark,
+};
 pub use self::{over_file::OverFile, over_sim::OverSim, raw::RawDevice};
 
 /// A block's size in bytes: a power of two from 512 to 65,536.
@@ -98,7 +126,7 @@ impl BlockSize {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub const fn divides(self, other: BlockSize) -> bool {
-        other.get() % self.get() == 0
+        matches!(other.get().checked_rem(self.get()), Some(0))
     }
 }
 
@@ -192,7 +220,9 @@ impl Plants for BlockPlant {}
 
 fn whole(addr: usize, len: usize, size: BlockSize, plant: impl Planted<BlockPlant>) -> Result<(), Misaligned> {
     let n = size.get() as usize;
-    match (addr % n == 0 && len % n == 0 && len > 0) || plant.has(BlockPlant::AlignmentNotEnforced) {
+    match (addr.checked_rem(n) == Some(0) && len.checked_rem(n) == Some(0) && len > 0)
+        || plant.has(BlockPlant::AlignmentNotEnforced)
+    {
         true => Ok(()),
         false => Err(Misaligned { addr, len, size }),
     }
@@ -240,7 +270,7 @@ impl<'a> Aligned<'a> {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
-        Blocks(self.bytes.len() as u64 / of.bytes())
+        Blocks((self.bytes.len() as u64).checked_div(of.bytes()).unwrap_or(0))
     }
 }
 
@@ -320,6 +350,21 @@ impl<'a> AlignedMut<'a> {
         Aligned { bytes: self.bytes, size: self.size }
     }
 
+    /// Reborrow the mutable aligned buffer for a shorter lifetime.
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    pub fn as_aligned_mut_reborrow(&mut self) -> AlignedMut<'_> {
+        AlignedMut { bytes: self.bytes, size: self.size }
+    }
+
+    /// Consume the wrapper and return the backing `'a` mutable byte slice.
+    #[blaze::pure]
+    #[blaze::nopanic]
+    #[blaze::noalloc]
+    pub fn into_bytes(self) -> &'a mut [u8] {
+        self.bytes
+    }
+
     /// The block it is whole multiples of.
     #[blaze::pure]
     #[blaze::nopanic]
@@ -333,7 +378,7 @@ impl<'a> AlignedMut<'a> {
     #[blaze::nopanic]
     #[blaze::noalloc]
     pub fn blocks(&self, of: BlockSize) -> Blocks {
-        Blocks(self.bytes.len() as u64 / of.bytes())
+        Blocks((self.bytes.len() as u64).checked_div(of.bytes()).unwrap_or(0))
     }
 }
 
@@ -426,7 +471,7 @@ impl DeviceFacts {
     #[blaze::noalloc]
     pub fn bytes(&self) -> u64 {
         // Checked at `new`.
-        self.size.0 * self.logical.bytes()
+        self.size.0.wrapping_mul(self.logical.bytes())
     }
 }
 
@@ -462,10 +507,22 @@ pub enum BlockKind {
     /// The facts the device gave cannot be a device's.
     Facts(FactsError),
     /// What the operation needs is not built yet: the effect or call it names
-    /// (docs/v2/plan/design/store-next.md, "D182").
-    Unbuilt { needs: &'static str },
+    /// (docs/plan/design/store-next.md, "D182").
+        Unbuilt { needs: &'static str },
     /// The context stopped the wait.
     Stopped(Stopped),
+    /// Both alternating superblock slots are corrupt or unusable; never silently starts empty.
+    NoHead,
+    /// On-disk record or metadata failed framing, alignment, or checksum validation.
+    Corrupt { what: &'static str },
+    /// The ring WAL has no room for the appended record until compacted.
+    WalFull,
+    /// Invalid configuration, alignment, or argument passed to a block storage primitive.
+    InvalidArg { what: &'static str },
+    /// Simulated power loss interrupted the block operation.
+    PowerLoss,
+    /// An OS system call through `blaze-sys` failed with raw errno `code`.
+    Errno { call: &'static str, code: u16 },
 }
 
 /// A block operation that failed: the device, the range, the operation and why.
@@ -512,6 +569,12 @@ impl fmt::Display for BlockError {
             BlockKind::Facts(error) => write!(f, ": {error}"),
             BlockKind::Unbuilt { needs } => write!(f, ": needs {needs}, which is not built (D182)"),
             BlockKind::Stopped(stopped) => write!(f, ": {stopped}"),
+            BlockKind::NoHead => write!(f, ": neither alternating superblock slot holds a valid head"),
+            BlockKind::Corrupt { what } => write!(f, ": corrupt storage data ({what})"),
+            BlockKind::WalFull => write!(f, ": ring WAL is full and requires compaction"),
+            BlockKind::InvalidArg { what } => write!(f, ": invalid block storage argument ({what})"),
+            BlockKind::PowerLoss => write!(f, ": simulated power loss"),
+            BlockKind::Errno { call, code } => write!(f, ": {call} failed with errno {code}"),
         }
     }
 }
@@ -527,24 +590,24 @@ pub trait Device {
     /// Its name, for errors.
     fn name(&self) -> &FileName;
     /// `into` filled from `at`.
-    fn read(&mut self, cx: &Cx, at: Lba, into: &mut [u8]) -> Result<(), BlockKind>;
+    fn read(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, into: &mut [u8]) -> Result<(), BlockKind>;
     /// `bytes` written at `at` as durably as `durable` says; `atomic`: the caller asked that a
     /// crash not tear it (checked against the facts by [`Block`]).
-    fn write(&mut self, cx: &Cx, at: Lba, bytes: &[u8], durable: Durable, atomic: bool) -> Result<(), BlockKind>;
+    fn write(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, bytes: &[u8], durable: Durable, atomic: bool) -> Result<(), BlockKind>;
     /// Every write that completed before this durable once it returns.
-    fn flush(&mut self, cx: &Cx) -> Result<(), BlockKind>;
+    fn flush(#[blaze::consumes] &mut self, cx: &Cx) -> Result<(), BlockKind>;
     /// `len` blocks at `at` given back to the device.
-    fn discard(&mut self, cx: &Cx, at: Lba, len: Blocks) -> Result<(), BlockKind>;
+    fn discard(#[blaze::consumes] &mut self, cx: &Cx, at: Lba, len: Blocks) -> Result<(), BlockKind>;
 }
 
 /// The block grant: a device, its facts, and the plant seam.
-pub struct Block<D: Device, P: Planted<BlockPlant>> {
+pub struct Block<#[blaze::linear] D: Device, P: Planted<BlockPlant>> {
     device: D,
     facts: DeviceFacts,
     plant: P,
 }
 
-impl<D: Device, P: Planted<BlockPlant>> Block<D, P> {
+impl<#[blaze::linear] D: Device, P: Planted<BlockPlant>> Block<D, P> {
     /// The grant over `device`.
     pub fn new(device: D, plant: P) -> Block<D, P> {
         let facts = device.facts();
@@ -557,6 +620,7 @@ impl<D: Device, P: Planted<BlockPlant>> Block<D, P> {
     }
 
     /// The device itself, given back.
+    #[blaze::consumes]
     pub fn into_device(self) -> D {
         self.device
     }

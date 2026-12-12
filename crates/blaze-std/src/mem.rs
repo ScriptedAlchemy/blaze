@@ -1,4 +1,4 @@
-//! Memory is explicit (docs/v2/plan/design/std.md, "Memory is explicit"): what bstd hands back
+//! Memory is explicit (docs/plan/design/std.md, "Memory is explicit"): what bstd hands back
 //! is made in an allocator its caller handed in.
 //!
 //! | allocator | from | lives |
@@ -46,16 +46,20 @@ use core::alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator
 use core::ptr::NonNull;
 
 pub use blaze_own::{
-    Alloc, BBox, BString, BVec, Bump, BumpAlloc, CloneIn, DefaultIn, Erased, FrameDeque,
-    FrameDrain, FrameIntoIter, FrameSink, FrameString, FrameVec, FromIn, FromStrIn, IntoIn,
-    LocalShare, ParseIn, Share, SharedAlloc, ToOwnedIn,
+    Alloc, BBox, BString, BVec, Brand, BrandedAlloc, BrandedBump, Bump, BumpAlloc, CloneIn,
+    DefaultIn, DropWith, Erased, FrameDeque, FrameDrain, FrameIntoIter, FrameSink, FrameString,
+    FrameVec, FromIn, FromStrIn, IntoIn, LargeUnmanagedString, LargeUnmanagedVec, LinearGuard,
+    LocalShare, ParseIn, PatchSlot, Provide, ScratchBuf, ScratchFull, Share, SharedAlloc,
+    SliceWriter, SmallUnmanagedString, SmallUnmanagedVec, ToOwnedIn, UnmanagedString, UnmanagedVec,
+    replace_linear, swap_linear, take_option, with_alloc, with_brand,
 };
 /// blaze-own's arena handle, the one the `Frame*` containers take first (`v.push(&arena, x)`),
 /// named so beside bstd's own [`Arena`] (a named arena with a limit, whose handle it is:
 /// [`Arena::as_arena`]), as [`RequestArena`] is.
 pub use blaze_own::Arena as FrameArena;
 pub use blaze_own::pod::{
-    self, AnyBitPattern, CastError, CheckedBitPattern, NoUninit, Pod, TransparentWrapper, Zeroable,
+    self, AnyBitPattern, BitValid, CastError, CheckedBitPattern, NoUninit, Pod, PodCastError,
+    TransparentWrapper, Zeroable,
 };
 pub use blaze_mem::{
     AppendVec, ArenaLocal, Block, Built, Cache, Column, Frame, FromUtf8Error, HUGE_PAGE, Handle,
@@ -65,7 +69,7 @@ pub use blaze_mem::{
 pub use blaze_mem::Arena as RequestArena;
 pub mod fast;
 pub use fast::{
-    GenMap, KindSet, SmallVec, interp_search_by_prefix, simd_count_byte, simd_find_byte_any4,
+    KindSet, interp_search_by_prefix, simd_count_byte, simd_find_byte_any4,
     simd_mismatch, simd_prefix_sum_u32,
 };
 
@@ -84,6 +88,7 @@ pub const TASK_FRAME: usize = 64 << 20;
 /// a pinned box (`Box::pin_in(future, heap)`), which needs an allocator that never reuses a
 /// live block ([`StaticAllocator`]): a frame or an arena is not one, since either can be reset
 /// or dropped under a box that was forgotten. Everything shorter lives in `cx.frame()`.
+#[blaze::capability]
 #[derive(Clone, Copy)]
 pub struct Heap {
     heap: &'static blaze_own::Heap,
@@ -125,6 +130,20 @@ impl Heap {
 impl core::fmt::Debug for Heap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("Heap")
+    }
+}
+
+impl<'a> Provide<'a, Alloc<'static>> for Heap {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'static> {
+        self.alloc()
+    }
+}
+
+impl<'a> Provide<'a, SharedAlloc<'static>> for Heap {
+    #[inline(always)]
+    fn provide(&'a self) -> SharedAlloc<'static> {
+        self.shared()
     }
 }
 
@@ -236,8 +255,8 @@ impl<'a> Bytes<'a> {
     }
 
     /// `more` added at the end, or [`Stopped::OutOfMemory`] with the bytes as they were.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn try_extend(&mut self, more: &[u8]) -> Result<(), Stopped> {
         self.try_reserve(more.len())?;
         self.bytes.extend_from_slice(more);
@@ -245,8 +264,8 @@ impl<'a> Bytes<'a> {
     }
 
     /// Room for `more` bytes past the end, or [`Stopped::OutOfMemory`].
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn try_reserve(&mut self, more: usize) -> Result<(), Stopped> {
         self.bytes
             .try_reserve(more)
@@ -256,8 +275,8 @@ impl<'a> Bytes<'a> {
     /// `more` zero bytes added at the end, lent back to be filled (by a
     /// [`crate::pending::Pending`] read), or [`Stopped::OutOfMemory`] with the bytes as they
     /// were.
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::noalloc(trusted = "allocates only from caller's explicit Frame, never ambient global heap (ignoring pthread Mutex::init OnceBox in Region::grow)")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn grow_zeroed(&mut self, more: usize) -> Result<&mut [u8], Stopped> {
         self.try_reserve(more)?;
         let at = self.bytes.len();
@@ -266,13 +285,14 @@ impl<'a> Bytes<'a> {
     }
 
     /// Only the first `len` bytes kept; nothing changes if it holds no more.
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "blaze_own::Vec::truncate only shrinks len and never panics for u8")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn truncate(&mut self, len: usize) {
         self.bytes.truncate(len);
     }
 
+    #[blaze::pure(trusted = "borrows the backing byte slice via from_raw_parts without mutating ambient state")]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -294,7 +314,7 @@ impl<'a> Bytes<'a> {
         self.bytes.is_empty()
     }
 
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "Vec<u8>::clear truncates to 0 without underflow or Drop panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn clear(&mut self) {
@@ -334,7 +354,7 @@ impl Mem {
     pub fn arena(&self, name: &'static str, limit: usize) -> Result<Arena, Stopped> {
         let reserve = match self.io.plant() {
             Plant::ArenaUnlimited => TASK_FRAME,
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded => limit,
+            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => limit,
         };
         let frame = Frame::with_reserve(reserve, Tag::Other)
             .map_err(|_| Stopped::OutOfMemory { arena: name, asked: limit })?;
@@ -345,6 +365,7 @@ impl Mem {
 /// Memory for a result that outlives its task: named, with a limit, freed when dropped.
 /// Not linear: dropping it frees its memory and there is nothing else to finish, so leaving
 /// one is not a mistake the checker should refuse.
+#[blaze::bump_alloc]
 pub struct Arena {
     name: &'static str,
     limit: usize,
@@ -409,13 +430,13 @@ impl Arena {
     }
 
     /// Copies `text` into this arena, returning a `&mut str` reclaimed when the arena drops.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn alloc_str(&self, text: &str) -> &mut str {
         self.frame.alloc_str(text)
     }
 
     /// Copies `values` into this arena, returning a `&mut [T]` reclaimed when the arena drops.
-    #[blaze::nonblocking]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &mut [T] {
         self.frame.alloc_slice_copy(values)
     }
@@ -426,3 +447,28 @@ impl core::fmt::Debug for Arena {
         write!(f, "Arena({}: {} of {})", self.name, self.used(), self.limit)
     }
 }
+
+impl<'a> Provide<'a, Alloc<'a>> for Arena {
+    #[inline(always)]
+    fn provide(&'a self) -> Alloc<'a> {
+        Alloc::of(self.alloc())
+    }
+}
+
+impl<'a> Provide<'a, Bump<'a>> for Arena {
+    #[inline(always)]
+    fn provide(&'a self) -> Bump<'a> {
+        Bump::of(self.alloc())
+    }
+}
+
+impl<'a> Provide<'a, FrameArena<'a>> for Arena {
+    #[inline(always)]
+    fn provide(&'a self) -> FrameArena<'a> {
+        self.as_arena()
+    }
+}
+
+#[cfg(all(test, not(blaze_stage0_rustc)))]
+#[path = "mem_cap_tests.rs"]
+mod tests;

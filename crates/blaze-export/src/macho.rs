@@ -25,18 +25,28 @@
 //! minimum; that each `dyld_chained_starts_in_segment` may sit 8-aligned.
 
 use blaze_code::record::Symbol;
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::cap::Map;
 use blaze_ids::Hasher;
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{String, Vec as CapVec};
 
 use crate::bytes;
 use crate::commands::{self, Command, Commands, CommandsError, Header, Section, Segment, segment_size};
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
-use crate::layout::{FixTo, Laid, Plan};
-use crate::native_dylib::DYLIB_VERSION;
+use crate::input::DEFAULT_PRODUCER;
+pub use crate::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
+use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, dedup_by};
+use crate::native_dylib::{
+    DYLIB_VERSION, EXPORT_KIND_REGULAR, FLAT_LOOKUP, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB,
+    MH_DYLDLINK, MH_DYLIB, MH_NO_REEXPORTED_DYLIBS, MH_TWOLEVEL, N_SECT_EXT, TrieError,
+    encode_export_trie,
+};
 use crate::native_merge::{self, Merged, NATIVE_DATA, NATIVE_TEXT, Sect};
-use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
+use crate::par::{
+    ExportLinkTimes, ExportRunner, SequentialExportRunner, parallel_blake3_seeded, parallel_copy,
+    resize_zero,
+};
 use crate::plant::{self, Plant};
 use crate::sign;
 
@@ -47,8 +57,13 @@ pub const PAGE: u64 = 0x4000;
 pub(crate) const MH_MAGIC_64: u32 = 0xFEED_FACF;
 pub(crate) const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 const MH_EXECUTE: u32 = 2;
+const MH_NOUNDEFS: u32 = 0x1;
 /// `MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE`.
-const MH_FLAGS: u32 = 0x1 | 0x4 | 0x80 | 0x20_0000;
+const MH_FLAGS: u32 = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | 0x20_0000;
+/// `MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_NO_REEXPORTED_DYLIBS`.
+const MH_DYLIB_FLAGS: u32 = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_NO_REEXPORTED_DYLIBS;
+/// Section name in `__TEXT` holding the null-terminated compiler provenance stamp.
+pub(crate) const BLAZE_VER_SECTION: &str = "__blaze_ver";
 
 pub(crate) const LC_SEGMENT_64: u32 = 0x19;
 pub(crate) const LC_SYMTAB: u32 = 0x2;
@@ -101,15 +116,19 @@ const STRIDE: u64 = 4;
 const N_SECT: u8 = 0x0e;
 /// `N_EXT` with `N_UNDF`: an undefined external symbol.
 const N_UNDEF_EXT: u8 = 0x01;
-const INDIRECT_SYMBOL_LOCAL: u32 = 0x8000_0000;
 /// `SET_LIBRARY_ORDINAL(n_desc, 1)`: libSystem, the first `LC_LOAD_DYLIB`.
 const LIBSYSTEM_ORDINAL: u16 = 1 << 8;
+/// `SET_LIBRARY_ORDINAL(n_desc, DYNAMIC_LOOKUP_ORDINAL)` (`<mach-o/nlist.h>`): flat lookup across
+/// all loaded dylibs when the image loads libraries beyond libSystem (`#[link]` dylibs/frameworks).
+const DYNAMIC_LOOKUP_ORDINAL: u16 = 0xFE << 8;
 /// `N_WEAK_REF` (`<mach-o/nlist.h>`): undefined weak reference (`#[linkage = "extern_weak"]`).
 const N_WEAK_REF: u16 = 0x0040;
+/// `INDIRECT_SYMBOL_LOCAL` (`<mach-o/loader.h>`): GOT slot resolved locally (rebased, not imported).
+const INDIRECT_SYMBOL_LOCAL: u32 = 0x8000_0000;
 
 /// `__TEXT`'s sections, each always written (an empty one has size 0): `__text`, `__eh_frame`,
-/// `__gcc_except_tab`, `__unwind_info`.
-const TEXT_SECTIONS: usize = 4;
+/// `__gcc_except_tab`, `__unwind_info`, `__blaze_ver`.
+const TEXT_SECTIONS: usize = 5;
 /// `__DATA_CONST`'s sections at most: `__got`, `__mod_init_func`, `__const`.
 const DATA_CONST_SECTIONS: usize = 3;
 /// `__DATA`'s sections at most: `__data`, `__bss`.
@@ -125,8 +144,33 @@ pub fn plan() -> Plan {
 /// The layout plan: the code starts past [`command_room`], 16-aligned. The room is fixed before
 /// the layout from the native image's libraries alone (`native_merge::libraries`), so the code's
 /// place depends on them, never on which optional segments the program has.
-pub fn plan_for(native_libraries: Option<&[AString<'_>]>) -> Plan {
-    Plan { page: PAGE, text_at: up(command_room(native_libraries), 16), const_head: 0 }
+pub fn plan_for(native_libraries: Option<&[String]>) -> Plan {
+    plan_for_with_sections(native_libraries, 0, 0)
+}
+
+/// [`plan_for`] reserving header room for `extra_const_sections` custom `section_64` headers in
+/// `__DATA_CONST` and `extra_data_sections` in `__DATA`.
+pub fn plan_for_with_sections(native_libraries: Option<&[String]>, extra_const_sections: usize, extra_data_sections: usize) -> Plan {
+    Plan { page: PAGE, text_at: up(command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections), 16), const_head: 0 }
+}
+
+/// The layout plan for a Mach-O `MH_DYLIB` whose `LC_ID_DYLIB` carries `install_name`.
+pub fn plan_for_dylib(install_name: &str, native_libraries: Option<&[String]>) -> Plan {
+    plan_for_dylib_with_sections(install_name, native_libraries, 0, 0)
+}
+
+/// [`plan_for_dylib`] reserving header room for custom `section_64` headers.
+pub fn plan_for_dylib_with_sections(
+    install_name: &str,
+    native_libraries: Option<&[String]>,
+    extra_const_sections: usize,
+    extra_data_sections: usize,
+) -> Plan {
+    Plan {
+        page: PAGE,
+        text_at: up(command_room_dylib_with_sections(install_name, native_libraries, extra_const_sections, extra_data_sections), 16),
+        const_head: 0,
+    }
 }
 
 /// The executable's header and load commands at their largest, in bytes: the list
@@ -135,29 +179,66 @@ pub fn plan_for(native_libraries: Option<&[AString<'_>]>) -> Plan {
 /// `Command::size` and `segment_size` the writer's bytes follow. `write_native` checks the list
 /// it builds against the room this kept, as a typed error in every build
 /// (`ExportError::HeaderRoom`).
-pub fn command_room(native_libraries: Option<&[AString<'_>]>) -> u64 {
+pub fn command_room(native_libraries: Option<&[String]>) -> u64 {
+    command_room_with_sections(native_libraries, 0, 0)
+}
+
+pub fn command_room_with_sections(native_libraries: Option<&[String]>, extra_const_sections: usize, extra_data_sections: usize) -> u64 {
     // __PAGEZERO, __TEXT, __DATA_CONST, __DATA and __LINKEDIT; the native image's two.
-    let mut room =
-        commands::HEADER + segment_size(0) + segment_size(TEXT_SECTIONS as u64) + segment_size(DATA_CONST_SECTIONS as u64) + segment_size(DATA_SECTIONS as u64) + segment_size(0);
+    let mut room = commands::HEADER
+        + segment_size(0)
+        + segment_size(u64::try_from(TEXT_SECTIONS).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
+        + segment_size(0);
     if native_libraries.is_some() {
-        room += segment_size(native_merge::CODE_SECTIONS as u64) + segment_size(native_merge::DATA_SECTIONS as u64);
+        room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
+            + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
     }
-    tail(&Tail::default(), native_libraries.unwrap_or(&[]), |command| room += command.size());
+    tail(&Tail::default(), native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
     room
 }
 
-/// What the executable's commands after its segments say: `__LINKEDIT`'s pieces as file
-/// offsets and sizes, the symbol counts (local function symbols then undefined imports), the entry.
+/// The dylib's header and load commands at their largest, in bytes (no `__PAGEZERO`, no
+/// `LC_LOAD_DYLINKER`, no `LC_MAIN`; adds `LC_ID_DYLIB` and `LC_DYLD_EXPORTS_TRIE`).
+pub fn command_room_dylib(install_name: &str, native_libraries: Option<&[String]>) -> u64 {
+    command_room_dylib_with_sections(install_name, native_libraries, 0, 0)
+}
+
+pub fn command_room_dylib_with_sections(
+    install_name: &str,
+    native_libraries: Option<&[String]>,
+    extra_const_sections: usize,
+    extra_data_sections: usize,
+) -> u64 {
+    let mut room = commands::HEADER
+        + segment_size(u64::try_from(TEXT_SECTIONS).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
+        + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
+        + segment_size(0);
+    if native_libraries.is_some() {
+        room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
+            + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
+    }
+    tail_dylib(&Tail::default(), install_name, native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
+    room
+}
+
+/// What the Mach-O commands after segments say: `__LINKEDIT`'s pieces as file offsets and sizes,
+/// the symbol counts (local symbols, external defined symbols, undefined imports), and entry.
 #[derive(Clone, Copy, Default)]
 struct Tail {
     fixups: (u64, u64),
-    /// The symbol table contains locals, public definitions, then undefined imports.
+    trie: (u64, u64),
+    /// `symoff`, local function symbol count (`nlocalsym`), external defined count (`nextdefsym`),
+    /// undefined external import count (`nundefsym`), and indirect GOT entry count (`nindirectsyms`).
     symtab_at: u64,
     n_local: u64,
-    n_defined: u64,
-    n_imports: u64,
+    n_extdef: u64,
+    n_undef: u64,
+    n_indirect: u64,
     strtab: (u64, u64),
-    indirect: (u64, u64),
+    indirect_at: u64,
     entry: u64,
     starts: (u64, u64),
     signature: (u64, u64),
@@ -165,18 +246,20 @@ struct Tail {
 
 /// The executable's commands after its segments, in order: [`write_native`] builds them with
 /// the file's values and [`command_room`] with zeros, so the room is this list's size.
-fn tail<'n>(t: &Tail, libraries: &'n [AString<'_>], mut push: impl FnMut(Command<'n>)) {
+fn tail<'n>(t: &Tail, libraries: impl IntoIterator<Item = &'n str>, mut push: impl FnMut(Command<'n>)) {
     push(Command::LinkeditData { cmd: LC_DYLD_CHAINED_FIXUPS, off: t.fixups.0, size: t.fixups.1 });
-    push(Command::Symtab { symoff: t.symtab_at, nsyms: t.n_local + t.n_defined + t.n_imports, stroff: t.strtab.0, strsize: t.strtab.1 });
+    push(Command::Symtab { symoff: t.symtab_at, nsyms: t.n_local + t.n_undef, stroff: t.strtab.0, strsize: t.strtab.1 });
+    // Local function symbols first (0..n_local), then undefined imports (n_local..n_local + n_undef),
+    // one indirect row per GOT cell pointing at its undefined symbol index (or INDIRECT_SYMBOL_LOCAL).
     push(Command::Dysymtab {
         fields: [
             0, t.n_local,
-            t.n_local, t.n_defined,
-            t.n_local + t.n_defined, t.n_imports,
+            t.n_local, 0,
+            t.n_local, t.n_undef,
             0, 0,
             0, 0,
             0, 0,
-            t.indirect.0, t.indirect.1,
+            t.indirect_at, t.n_indirect,
             0, 0,
             0, 0,
         ],
@@ -189,26 +272,46 @@ fn tail<'n>(t: &Tail, libraries: &'n [AString<'_>], mut push: impl FnMut(Command
     // among all of them); timestamp 2, as ld64 writes it.
     push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: LIB_SYSTEM, timestamp: 2, current: LIB_SYSTEM_CURRENT, compat: LIB_SYSTEM_COMPAT });
     for path in libraries {
-        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path.as_str(), timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
+        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path, timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
     }
     push(Command::LinkeditData { cmd: LC_FUNCTION_STARTS, off: t.starts.0, size: t.starts.1 });
     push(Command::LinkeditData { cmd: LC_CODE_SIGNATURE, off: t.signature.0, size: t.signature.1 });
 }
 
-/// Library command room includes its install name and export trie, but never LC_MAIN.
-pub fn plan_library_for(libraries: Option<&[AString<'_>]>, name: &str) -> Plan {
-    // Executable room is a safe bound for all segments; include variable LC_ID_DYLIB.
-    let id = Command::Dylib { cmd: 0xD, name, timestamp: 1, current: DYLIB_VERSION, compat: DYLIB_VERSION };
-    Plan { page: PAGE, text_at: up(command_room(libraries) + id.size() + 16, 16), const_head: 0 }
-}
-
-fn library_tail<'n>(t: &Tail, libraries: &'n [AString<'_>], name: &'n str, trie: (u64, u64), mut push: impl FnMut(Command<'n>)) {
-    push(Command::Dylib { cmd: 0xD, name, timestamp: 1, current: DYLIB_VERSION, compat: DYLIB_VERSION });
-    push(Command::LinkeditData { cmd: 0x8000_0033, off: trie.0, size: trie.1 });
-    tail(t, libraries, |cmd| match cmd {
-        Command::Main { .. } | Command::Dylinker { .. } => {}
-        other => push(other),
+/// The dylib's commands after its segments, in order (`LC_ID_DYLIB`, `LC_DYLD_CHAINED_FIXUPS`,
+/// `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_UUID`, `LC_BUILD_VERSION`,
+/// `LC_LOAD_DYLIB`s, `LC_FUNCTION_STARTS`, `LC_CODE_SIGNATURE`; no `LC_LOAD_DYLINKER` or `LC_MAIN`).
+fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: impl IntoIterator<Item = &'n str>, mut push: impl FnMut(Command<'n>)) {
+    push(Command::Dylib { cmd: LC_ID_DYLIB, name: install_name, timestamp: 1, current: DYLIB_VERSION, compat: DYLIB_VERSION });
+    push(Command::LinkeditData { cmd: LC_DYLD_CHAINED_FIXUPS, off: t.fixups.0, size: t.fixups.1 });
+    push(Command::LinkeditData { cmd: LC_DYLD_EXPORTS_TRIE, off: t.trie.0, size: t.trie.1 });
+    push(Command::Symtab {
+        symoff: t.symtab_at,
+        nsyms: t.n_local + t.n_extdef + t.n_undef,
+        stroff: t.strtab.0,
+        strsize: t.strtab.1,
     });
+    push(Command::Dysymtab {
+        fields: [
+            0, t.n_local,
+            t.n_local, t.n_extdef,
+            t.n_local + t.n_extdef, t.n_undef,
+            0, 0,
+            0, 0,
+            0, 0,
+            t.indirect_at, t.n_indirect,
+            0, 0,
+            0, 0,
+        ],
+    });
+    push(Command::Uuid);
+    push(Command::BuildVersion { platform: PLATFORM_MACOS, minos: MIN_MACOS, sdk: MIN_MACOS });
+    push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: LIB_SYSTEM, timestamp: 2, current: LIB_SYSTEM_CURRENT, compat: LIB_SYSTEM_COMPAT });
+    for path in libraries {
+        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path, timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
+    }
+    push(Command::LinkeditData { cmd: LC_FUNCTION_STARTS, off: t.starts.0, size: t.starts.1 });
+    push(Command::LinkeditData { cmd: LC_CODE_SIGNATURE, off: t.signature.0, size: t.signature.1 });
 }
 
 fn up(n: u64, to: u64) -> u64 {
@@ -237,6 +340,8 @@ struct Seg {
 pub(crate) struct Target36(u64);
 
 impl Target36 {
+    pub(crate) const ZERO: Target36 = Target36(0);
+
     /// `offset`, or `None` when its 36-bit field cannot hold it.
     pub(crate) const fn new(offset: u64) -> Option<Target36> {
         if offset >> 36 == 0 { Some(Target36(offset)) } else { None }
@@ -318,80 +423,163 @@ pub(crate) struct ChainTooLarge {
 /// `fixups` are sorted by address, `slot` reads one as (image offset, what it becomes); `imports`
 /// holds each import row in order. Shared by the executable ([`write`]) and the native dylib
 /// (`native_dylib.rs`): one encoder of the format.
-pub(crate) fn chained_fixups<'a, 'n, F>(
+pub(crate) fn chained_fixups<'n, F: Sync>(
     fixups: &[F],
-    slot: impl Fn(&F) -> (u64, Chain),
+    slot: impl Fn(&F) -> (u64, Chain) + Sync,
     segs: &[ChainSeg],
     rows: ImportRows,
     imports: &[ChainImport<'n>],
-    alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, AVec<'a, (u64, u64)>), ChainTooLarge> {
-    let mut slots: AVec<'a, (u64, u64)> = Vec::with_capacity_in(fixups.len(), alloc);
-    for (k, f) in fixups.iter().enumerate() {
-        let (at, to) = slot(f);
-        let page_of = |at: u64| at / PAGE;
-        let next = match fixups.get(k + 1).map(&slot) {
-            Some((n, _)) if page_of(n) == page_of(at) => (n - at) / STRIDE,
-            _ => 0,
-        };
-        let value = match to {
-            // `dyld_chained_ptr_64_rebase`: target (36 bits), high8 (8), reserved (7), next (12),
-            // bind (1). Each field is its own typed value ([`Target36`], `u8`), so nothing here
-            // can overlap another: a target past 36 bits was refused where the chain was made.
-            Chain::Rebase { target, high8 } => target.get() | (u64::from(high8) << 36) | (next << 51),
-            Chain::Bind { import } => {
-                if import >= 1 << 24 {
-                    return Err(ChainTooLarge { what: "a chained bind's 24-bit ordinal", len: u64::from(import), at: Some(at) });
-                }
-                if usize::try_from(import).ok().is_none_or(|idx| idx >= imports.len()) {
-                    return Err(ChainTooLarge { what: "a chained bind's import index", len: u64::from(import), at: Some(at) });
-                }
-                u64::from(import) | (next << 51) | (1 << 63)
-            }
-        };
-        slots.push((at, value));
-    }
+) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainTooLarge> using alloc: Alloc<'_> {
+    chained_fixups_par(fixups, slot, segs, rows, imports, &SequentialExportRunner)
+}
 
-    let mut blob: AVec<'a, u8> = Vec::new_in(alloc);
+/// Parallel [`chained_fixups`]: encodes chained pointer values in parallel across `fixups` and
+/// fills each fixup segment's `dyld_chained_starts_in_segment` page-start table in parallel via
+/// `runner`. Output bytes are bit-for-bit identical to [`chained_fixups`] (Rule 25).
+pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
+    fixups: &[F],
+    slot: impl Fn(&F) -> (u64, Chain) + Sync,
+    segs: &[ChainSeg],
+    rows: ImportRows,
+    imports: &[ChainImport<'n>],
+    runner: &R,
+) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainTooLarge> using alloc: Alloc<'_> {
+    let slot_ref = &slot;
+    let imports_len = imports.len();
+    let mut encoded = CapVec::from_elem(Ok((0, 0)), fixups.len());
+    runner.for_each_chunk_mut(encoded.as_mut_slice(), 512, |start, chunk| {
+        for (i, out_slot) in chunk.iter_mut().enumerate() {
+            let k = start + i;
+            let Some(item) = fixups.get(k) else { continue };
+            let (at, to) = slot_ref(item);
+            let next = match fixups.get(k + 1).map(slot_ref) {
+                Some((n, _)) if n / PAGE == at / PAGE => (n - at) / STRIDE,
+                _ => 0,
+            };
+            *out_slot = match to {
+                // `dyld_chained_ptr_64_rebase`: target (36 bits), high8 (8), reserved (7), next (12),
+                // bind (1). Each field is its own typed value ([`Target36`], `u8`), so nothing here
+                // can overlap another: a target past 36 bits was refused where the chain was made.
+                Chain::Rebase { target, high8 } => Ok((at, target.get() | (u64::from(high8) << 36) | (next << 51))),
+                Chain::Bind { import } => {
+                    if import >= 1 << 24 {
+                        Err(ChainTooLarge { what: "a chained bind's 24-bit ordinal", len: u64::from(import), at: Some(at) })
+                    } else if usize::try_from(import).ok().is_none_or(|idx| idx >= imports_len) {
+                        Err(ChainTooLarge { what: "a chained bind's import index", len: u64::from(import), at: Some(at) })
+                    } else {
+                        Ok((at, u64::from(import) | (next << 51) | (1 << 63)))
+                    }
+                }
+            };
+        }
+    });
+    let encoded = LinearGuard::new(encoded, move |v| v.drop_with(alloc));
+    let mut slots = LinearGuard::new(CapVec::with_capacity(fixups.len()), move |v| v.drop_with(alloc));
+    for &entry in encoded.iter() {
+        slots.push(entry?);
+    }
+    LinearGuard::dismiss(encoded).free();
+
+    let mut blob = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     // `dyld_chained_fixups_header`, its offsets filled below.
     for _ in 0..7 {
         bytes::u32(&mut blob, 0);
     }
     bytes::pad(&mut blob, 8);
     let starts_at = blob.len();
-    bytes::u32(&mut blob, segs.len() as u32);
+    let segs_len = u32::try_from(segs.len()).map_err(|_| ChainTooLarge { what: "chained segment count", len: u64::MAX, at: None })?;
+    bytes::u32(&mut blob, segs_len);
     let infos_at = blob.len();
     for _ in segs {
         bytes::u32(&mut blob, 0);
     }
+
+    // Plan each fixup segment's exact byte range in `blob` and binary-search its sorted fixup slice.
+    struct SegPlan {
+        seg_vm: u64,
+        pages: usize,
+        pad_lead: usize,
+        fixup_lo: usize,
+        fixup_hi: usize,
+    }
+    let segs_region_start = blob.len();
+    let mut seg_plans = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut seg_splits = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    seg_splits.push(0);
+    let mut cursor = segs_region_start;
     for (s, seg) in segs.iter().enumerate() {
         if !seg.fixups {
             continue;
         }
-        bytes::pad(&mut blob, 8);
-        let at = blob.len();
-        bytes::set32(&mut blob, infos_at + 4 * s, (at - starts_at) as u32);
-        let pages = (seg.vm_size / PAGE) as usize;
+        let aligned = (cursor + 7) & !7;
+        let pad_lead = aligned - cursor;
+        let rel = u32::try_from(aligned - starts_at)
+            .map_err(|_| ChainTooLarge { what: "a chained segment info offset", len: u64::MAX, at: None })?;
+        bytes::set32(&mut blob, infos_at + 4 * s, rel);
+        let pages = usize::try_from(seg.vm_size / PAGE)
+            .map_err(|_| ChainTooLarge { what: "a segment's 16-bit page count", len: seg.vm_size, at: None })?;
         if pages > usize::from(u16::MAX) {
             return Err(ChainTooLarge { what: "a segment's 16-bit page count", len: seg.vm_size, at: None });
         }
-        bytes::u32(&mut blob, (22 + 2 * pages) as u32);
-        bytes::u16(&mut blob, PAGE as u16);
-        bytes::u16(&mut blob, DYLD_CHAINED_PTR_64_OFFSET);
-        bytes::u64(&mut blob, seg.vm);
-        bytes::u32(&mut blob, 0); // max_valid_pointer: 64-bit
-        bytes::u16(&mut blob, pages as u16);
-        let first = blob.len();
-        for _ in 0..pages {
-            bytes::u16(&mut blob, DYLD_CHAINED_PTR_START_NONE);
-        }
-        // Each page's first fixup (fixups are sorted by address).
-        for (at, _) in fixups.iter().map(&slot).filter(|&(at, _)| at >= seg.vm && at < seg.vm + seg.vm_size).rev() {
-            let page = ((at - seg.vm) / PAGE) as usize;
-            let offset = ((at - seg.vm) % PAGE) as u16;
-            blob[first + 2 * page..first + 2 * page + 2].copy_from_slice(&offset.to_le_bytes());
-        }
+        let seg_bytes = 22usize
+            .checked_add(2usize.checked_mul(pages).ok_or(ChainTooLarge { what: "a segment's page table", len: seg.vm_size, at: None })?)
+            .ok_or(ChainTooLarge { what: "a segment's page table", len: seg.vm_size, at: None })?;
+        let seg_end = aligned.checked_add(seg_bytes).ok_or(ChainTooLarge { what: "a segment's page table", len: seg.vm_size, at: None })?;
+        let fixup_lo = slots.partition_point(|&(at, _)| at < seg.vm);
+        let fixup_hi = slots.partition_point(|&(at, _)| at < seg.vm.saturating_add(seg.vm_size));
+        seg_plans.push(SegPlan { seg_vm: seg.vm, pages, pad_lead, fixup_lo, fixup_hi });
+        seg_splits.push(seg_end - segs_region_start);
+        cursor = seg_end;
     }
+
+    // Fill every fixup segment's `dyld_chained_starts_in_segment` header & page starts in parallel.
+    resize_zero(&mut blob, cursor);
+    if !seg_plans.is_empty() {
+        let mut seg_done = CapVec::from_elem(None, seg_plans.len());
+        let seg_plans_slice = seg_plans.as_slice();
+        let seg_splits_slice = seg_splits.as_slice();
+        let slots_slice = slots.as_slice();
+        if let Some(region) = blob.get_mut(segs_region_start..cursor) {
+            runner.map_splits_mut(region, seg_splits_slice, seg_done.as_mut_slice(), |part_idx, slice| {
+                let Some(plan) = seg_plans_slice.get(part_idx) else { return };
+                let Some(dst) = slice.get_mut(plan.pad_lead..) else { return };
+                let size_u32 = u32::try_from(22 + 2 * plan.pages).unwrap_or(u32::MAX);
+                let page_u16 = u16::try_from(PAGE).unwrap_or(0);
+                let pages_u16 = u16::try_from(plan.pages).unwrap_or(0);
+                if let Some(hdr) = dst.get_mut(..22) {
+                    hdr.split_at_mut(4).0.copy_from_slice(&size_u32.to_le_bytes());
+                }
+                if let Some(d) = dst.get_mut(4..6) { d.copy_from_slice(&page_u16.to_le_bytes()); }
+                if let Some(d) = dst.get_mut(6..8) { d.copy_from_slice(&DYLD_CHAINED_PTR_64_OFFSET.to_le_bytes()); }
+                if let Some(d) = dst.get_mut(8..16) { d.copy_from_slice(&plan.seg_vm.to_le_bytes()); }
+                if let Some(d) = dst.get_mut(16..20) { d.copy_from_slice(&0u32.to_le_bytes()); }
+                if let Some(d) = dst.get_mut(20..22) { d.copy_from_slice(&pages_u16.to_le_bytes()); }
+                let none_le = DYLD_CHAINED_PTR_START_NONE.to_le_bytes();
+                for p in 0..plan.pages {
+                    let off = 22 + 2 * p;
+                    if let Some(cell) = dst.get_mut(off..off + 2) {
+                        cell.copy_from_slice(&none_le);
+                    }
+                }
+                // Each page's first fixup (`slots_slice` is sorted by address).
+                if let Some(seg_slots) = slots_slice.get(plan.fixup_lo..plan.fixup_hi) {
+                    for &(at, _) in seg_slots.iter().rev() {
+                        let rel = at - plan.seg_vm;
+                        if let (Ok(page), Ok(offset)) = (usize::try_from(rel / PAGE), u16::try_from(rel % PAGE)) {
+                            let off = 22 + 2 * page;
+                            if let Some(cell) = dst.get_mut(off..off + 2) {
+                                cell.copy_from_slice(&offset.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        seg_done.free();
+    }
+    LinearGuard::dismiss(seg_plans).free();
+    LinearGuard::dismiss(seg_splits).free();
+
     match rows {
         ImportRows::Plain => bytes::pad(&mut blob, 4),
         ImportRows::Addend64 => bytes::pad(&mut blob, 8),
@@ -408,10 +596,11 @@ pub(crate) fn chained_fixups<'a, 'n, F>(
                     return Err(ChainTooLarge { what: "a DYLD_CHAINED_IMPORT row's 8-bit ordinal", len: u64::from(row.ordinal), at: None });
                 }
                 if row.addend != 0 {
-                    return Err(ChainTooLarge { what: "an addend in a DYLD_CHAINED_IMPORT row, which holds none", len: row.addend as u64, at: None });
+                    return Err(ChainTooLarge { what: "an addend in a DYLD_CHAINED_IMPORT row, which holds none", len: u64::from_le_bytes(row.addend.to_le_bytes()), at: None });
                 }
+                let name_u32 = u32::try_from(name_at).map_err(|_| ChainTooLarge { what: "a chained import's 23-bit name offset", len: name_at, at: None })?;
                 // `dyld_chained_import`: lib_ordinal, weak_import, name_offset.
-                bytes::u32(&mut blob, u32::from(row.ordinal) | (u32::from(row.weak) << 8) | ((name_at as u32) << 9));
+                bytes::u32(&mut blob, u32::from(row.ordinal) | (u32::from(row.weak) << 8) | (name_u32 << 9));
             }
             ImportRows::Addend64 => {
                 if name_at > u64::from(u32::MAX) {
@@ -419,10 +608,10 @@ pub(crate) fn chained_fixups<'a, 'n, F>(
                 }
                 // `dyld_chained_import_addend64`: lib_ordinal, weak_import, reserved, name_offset; addend.
                 bytes::u64(&mut blob, u64::from(row.ordinal) | (u64::from(row.weak) << 16) | (name_at << 32));
-                bytes::u64(&mut blob, row.addend as u64);
+                bytes::u64(&mut blob, u64::from_le_bytes(row.addend.to_le_bytes()));
             }
         }
-        name_at += (row.lead.len() + row.name.len() + 1) as u64;
+        name_at += u64::try_from(row.lead.len() + row.name.len() + 1).unwrap_or(u64::MAX);
     }
     let symbols_at = blob.len();
     for row in imports.iter() {
@@ -433,10 +622,13 @@ pub(crate) fn chained_fixups<'a, 'n, F>(
     bytes::pad(&mut blob, 8);
     let imports_count = u32::try_from(imports.len())
         .map_err(|_| ChainTooLarge { what: "the chained import count", len: u64::try_from(imports.len()).unwrap_or(u64::MAX), at: None })?;
+    let starts_at_u32 = u32::try_from(starts_at).map_err(|_| ChainTooLarge { what: "chained fixups starts offset", len: u64::MAX, at: None })?;
+    let imports_at_u32 = u32::try_from(imports_at).map_err(|_| ChainTooLarge { what: "chained fixups imports offset", len: u64::MAX, at: None })?;
+    let symbols_at_u32 = u32::try_from(symbols_at).map_err(|_| ChainTooLarge { what: "chained fixups symbols offset", len: u64::MAX, at: None })?;
     bytes::set32(&mut blob, 0, 0); // fixups_version
-    bytes::set32(&mut blob, 4, starts_at as u32);
-    bytes::set32(&mut blob, 8, imports_at as u32);
-    bytes::set32(&mut blob, 12, symbols_at as u32);
+    bytes::set32(&mut blob, 4, starts_at_u32);
+    bytes::set32(&mut blob, 8, imports_at_u32);
+    bytes::set32(&mut blob, 12, symbols_at_u32);
     bytes::set32(&mut blob, 16, imports_count);
     let format = match rows {
         ImportRows::Plain => DYLD_CHAINED_IMPORT,
@@ -444,83 +636,289 @@ pub(crate) fn chained_fixups<'a, 'n, F>(
     };
     bytes::set32(&mut blob, 20, format);
     bytes::set32(&mut blob, 24, 0); // symbols_format: not compressed
-    Ok((blob, slots))
+    Ok((LinearGuard::dismiss(blob), LinearGuard::dismiss(slots)))
 }
 
-struct Chained<'a, 'n> {
-    blob: AVec<'a, u8>,
-    slots: AVec<'a, (u64, u64)>,
-    program_imports: AVec<'a, ChainImport<'n>>,
-    got: AVec<'a, Chain>,
+/// Returns `(lead, name_bytes)` for a Mach-O symbol table / chained-import name: strips
+/// `VERBATIM` (`\x01`) with no leading `_`, otherwise prepends `_`.
+fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
+    match name.as_bytes().split_first() {
+        Some((&blaze_native::resolve::VERBATIM, rest)) => (b"", rest),
+        _ => (b"_", name.as_bytes()),
+    }
+}
+
+/// Resolves program import `import` locally when defined by the merged native image (`native.direct`)
+/// or when it names a Mach-O linker-synthesized symbol (`section$start$...`, `section$end$...`,
+/// `segment$...`, `___dso_handle`, `__mh_*_header`).
+fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_>>, is_dylib: bool, import: u32) -> Option<u64> {
+    if let Some(target) = native.and_then(|m| {
+        m.direct
+            .binary_search_by_key(&import, |&(row, _)| row)
+            .ok()
+            .and_then(|i| m.direct.get(i))
+            .map(|&(_, target)| target)
+    }) {
+        return Some(target);
+    }
+    usize::try_from(import)
+        .ok()
+        .and_then(|idx| laid.imports.get(idx))
+        .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::MacosArm64, is_dylib, imp.name))
+}
+
+/// Strips a single leading `_` (or `VERBATIM` `\x01` + `_`) from a Mach-O symbol name so C and
+/// Rust import names can be matched uniformly against known pure-C dylib symbol namespaces.
+fn strip_macho_sym_prefix(name: &[u8]) -> &[u8] {
+    let name = name.strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(name);
+    name.strip_prefix(b"_").unwrap_or(name)
+}
+
+/// Returns true if any undefined symbol in `kept` (program imports) or `native` (C object imports)
+/// satisfies `pred` on its unprefixed C symbol name.
+fn any_undef_symbol(
+    laid: &Laid<'_, '_>,
+    kept: &[u32],
+    native: Option<&Merged<'_>>,
+    mut pred: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    for &k in kept {
+        if let Ok(idx) = usize::try_from(k)
+            && let Some(imp) = laid.imports.get(idx)
+            && pred(strip_macho_sym_prefix(imp.name.as_bytes()))
+        {
+            return true;
+        }
+    }
+    if let Some(m) = native {
+        for imp in m.imports.iter() {
+            if pred(strip_macho_sym_prefix(imp.name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Dead-strips provably unused `LC_LOAD_DYLIB` entries from `native.libraries` (analogous to
+/// `ld64 -dead_strip_dylibs`; `/usr/lib/libSystem.B.dylib` is always emitted first by `tail` /
+/// `tail_dylib`):
+/// - When the image has zero undefined external symbols at all (`kept.is_empty()` and
+///   `native.imports.is_empty()`), no extra dylib can satisfy a bind, so all extra dylibs are
+///   dropped.
+/// - Pure-C system dylibs with closed symbol namespaces (`libiconv`, `libz`, `libresolv`) are
+///   dropped unless at least one undefined symbol actually references that library's namespace
+///   (eliminating the stray 0-symbol `/usr/lib/libiconv.2.dylib` pulled in by `libc`'s unused
+///   `#[link(name = "iconv")]`).
+/// - Objective-C dylibs, frameworks, and unknown third-party dylibs are preserved whenever the
+///   image has undefined imports, since ObjC classes may be looked up dynamically at runtime.
+fn dead_strip_libraries<'n>(
+    laid: &Laid<'_, '_>,
+    kept: &[u32],
+    native: Option<&'n Merged<'_>>,
+) -> CapVec<&'n str> using alloc: Alloc<'_> {
+    let mut out = CapVec::new();
+    let Some(m) = native else {
+        return out;
+    };
+    if m.libraries.is_empty() {
+        return out;
+    }
+    if kept.is_empty() && m.imports.is_empty() {
+        return out;
+    }
+    for lib in m.libraries.iter() {
+        let keep = match lib.as_str() {
+            "/usr/lib/libiconv.2.dylib" | "/usr/lib/libiconv.dylib" => any_undef_symbol(laid, kept, native, |s| {
+                s.starts_with(b"iconv") || s.starts_with(b"libiconv") || s.starts_with(b"_libiconv")
+            }),
+            "/usr/lib/libz.1.dylib" | "/usr/lib/libz.dylib" => any_undef_symbol(laid, kept, native, |s| {
+                s.starts_with(b"deflate")
+                    || s.starts_with(b"inflate")
+                    || s.starts_with(b"adler32")
+                    || s.starts_with(b"crc32")
+                    || s.starts_with(b"compress")
+                    || s.starts_with(b"uncompress")
+                    || s.starts_with(b"gz")
+                    || s.starts_with(b"zlib")
+                    || s == b"zError"
+                    || s == b"get_crc_table"
+            }),
+            "/usr/lib/libresolv.9.dylib" | "/usr/lib/libresolv.dylib" => any_undef_symbol(laid, kept, native, |s| {
+                s.starts_with(b"res_")
+                    || s.starts_with(b"dn_")
+                    || s.starts_with(b"ns_")
+                    || s.starts_with(b"__res_")
+                    || s.starts_with(b"b64_")
+                    || s.starts_with(b"p_")
+                    || s.starts_with(b"sym_")
+            }),
+            _ => true,
+        };
+        if keep {
+            out.push(lib.as_str());
+        }
+    }
+    out
 }
 
 /// The chained fixups blob, and each fixup slot's encoded value by image offset: the
-/// program's imports are libSystem's (ordinal 1), named with the platform's `_`; a native
-/// image's (native_merge.rs) follow, by flat lookup, with their addends (`Addend64` rows then).
-fn chained<'a, 'n>(laid: &Laid<'_, 'n>, native: Option<&Merged<'_, '_>>, library: bool, segs: &[Seg], alloc: Alloc<'a>) -> Result<Chained<'a, 'n>, ExportError> {
-    let mut chain_segs: AVec<'a, ChainSeg> = Vec::with_capacity_in(segs.len(), alloc);
+/// program's imports are named with the platform's `_` and bind to libSystem (ordinal 1) when
+/// libSystem is the sole dylib, or by flat lookup (`FLAT_LOOKUP`, `BIND_SPECIAL_DYLIB_FLAT_LOOKUP`)
+/// across all `LC_LOAD_DYLIB`s when a merged native image brings additional live libraries (e.g.
+/// `libobjc.A.dylib`, frameworks); a native image's own imports (native_merge.rs) follow, by flat
+/// lookup (or ordinal 1 when all extra dylibs were dead-stripped), with their addends (`Addend64` rows then).
+/// Populates `active_libraries` with the live non-libSystem `LC_LOAD_DYLIB` install names.
+fn chained_par<'n, R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    native: Option<&'n Merged<'_>>,
+    is_dylib: bool,
+    segs: &[Seg],
+    runner: &R,
+) -> Result<(CapVec<u8>, CapVec<(u64, u64)>, CapVec<u32>, CapVec<Option<u32>>, CapVec<&'n str>), ExportError> using alloc: Alloc<'_> {
+    let mut chain_segs = LinearGuard::new(CapVec::with_capacity(segs.len()), move |v| v.drop_with(alloc));
     for seg in segs {
         chain_segs.push(ChainSeg { vm: seg.vm, vm_size: seg.vm_size, fixups: seg.fixups });
     }
-    let rebase = |target: u64| Chain::untagged(target).ok_or(ExportError::TooLarge { what: REBASE_TOO_FAR, len: target });
-    let mut kept = Vec::with_capacity_in(laid.imports.len(), alloc);
-    let mut bindings = Vec::with_capacity_in(laid.imports.len(), alloc);
-    let mut direct = native.into_iter().flat_map(|m| m.direct.iter().copied()).peekable();
-    for (k, import) in laid.imports.iter().enumerate() {
-        let k = field32(k, "a program import row")?;
-        let to = if let Some((_, target)) = direct.next_if(|&(row, _)| row == k) {
-            rebase(target)?
-        } else if library && import.is_dso_handle() {
-            rebase(0)?
-        } else {
-            let row = field32(kept.len(), "a chained import row")?;
-            kept.push(ChainImport { lead: b"_", name: import.name.as_bytes(), ordinal: 1, weak: import.weak, addend: 0 });
-            Chain::Bind { import: row }
-        };
-        bindings.push(to);
-    }
-    // The program's slots (all before its end), then the image's (all after it): sorted.
-    let mut all: AVec<'a, (u64, Chain)> = Vec::with_capacity_in(laid.fixups.len() + native.map_or(0, |m| m.fixups.len()), alloc);
-    for f in laid.fixups.iter() {
-        let to = match f.to {
-            FixTo::Rebase { target } => rebase(target)?,
-            FixTo::Bind { import } => {
-                let binding = usize::try_from(import).ok().and_then(|i| bindings.get(i));
-                *binding.ok_or(ExportError::MachBind { at: f.at, import })?
+    // A program import defined by the native image or synthesized by the linker becomes a rebase;
+    // the rows left keep their order (`kept`, and each import's new row in `row_of`).
+    // Pre-resolve into a `Sync` slice (`direct_of`) so the parallel fixup pass captures no `!Sync`
+    // `Laid` reference and resolves each fixup in O(1).
+    let mut kept = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
+    let mut row_of = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
+    let mut direct_of = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
+    for k in 0..laid.imports.len() {
+        let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
+        match resolve_direct_macho(laid, native, is_dylib, k_u32) {
+            None => {
+                let next_row = u32::try_from(kept.len()).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
+                row_of.push(Some(next_row));
+                direct_of.push(None);
+                kept.push(k_u32);
             }
-        };
-        all.push((f.at, to));
+            Some(target) => {
+                row_of.push(None);
+                direct_of.push(Some(target));
+            }
+        }
     }
+    // Resolve program fixups to `Chain` entries in parallel, then append native fixups (sorted).
+    let prog_fixups = laid.fixups.as_slice();
+    let row_of_slice = row_of.as_slice();
+    let direct_of_slice = direct_of.as_slice();
+    let mut prog_chains = CapVec::from_elem(Ok((0, Chain::Bind { import: 0 })), prog_fixups.len());
+    runner.for_each_chunk_mut(prog_chains.as_mut_slice(), 512, |start, chunk| {
+        let rebase = |target: u64| Chain::untagged(target).ok_or(ExportError::TooLarge { what: REBASE_TOO_FAR, len: target });
+        for (i, slot) in chunk.iter_mut().enumerate() {
+            let Some(&f) = prog_fixups.get(start + i) else { continue };
+            *slot = match f.to {
+                FixTo::Rebase { target } => rebase(target).map(|to| (f.at, to)),
+                FixTo::Bind { import } => match usize::try_from(import).ok().and_then(|idx| direct_of_slice.get(idx).copied().flatten()) {
+                    Some(target) => rebase(target).map(|to| (f.at, to)),
+                    None => usize::try_from(import)
+                        .ok()
+                        .and_then(|idx| row_of_slice.get(idx).copied().flatten())
+                        .ok_or(ExportError::TooLarge { what: "a program import index", len: u64::from(import) })
+                        .map(|row| (f.at, Chain::Bind { import: row })),
+                },
+            };
+        }
+    });
+    LinearGuard::dismiss(direct_of).free();
+    let prog_chains = LinearGuard::new(prog_chains, move |v| v.drop_with(alloc));
+    let mut all = LinearGuard::new(
+        CapVec::with_capacity(laid.fixups.len() + native.map_or(0, |m| m.fixups.len())),
+        move |v| v.drop_with(alloc),
+    );
+    for &entry in prog_chains.iter() {
+        all.push(entry?);
+    }
+    LinearGuard::dismiss(prog_chains).free();
     if let Some(m) = native {
-        all.extend_from_slice(&m.fixups);
+        // Rebase native import ordinals when synthetic program imports left `kept` (so `m.fixups`'s
+        // `first_row` counted `laid.imports.len() - m.direct.len()`, whereas `kept.len()` may be
+        // smaller by the number of synthetically resolved program imports).
+        let native_base_orig = laid.imports.len().saturating_sub(m.direct.len());
+        let native_base_actual = kept.len();
+        let shift_ord = u32::try_from(native_base_orig.saturating_sub(native_base_actual))
+            .map_err(|_| ExportError::TooLarge { what: "a chained import base", len: u64::MAX })?;
+        if shift_ord == 0 {
+            all.extend_from_slice(&m.fixups);
+        } else {
+            for &(at, chain) in m.fixups.iter() {
+                let adj = match chain {
+                    Chain::Bind { import } => Chain::Bind { import: import.saturating_sub(shift_ord) },
+                    other => other,
+                };
+                all.push((at, adj));
+            }
+        }
     }
+    let active_libraries = LinearGuard::new(dead_strip_libraries(laid, &kept, native), move |v| v.drop_with(alloc));
     let (rows, count) = match native {
         None => (ImportRows::Plain, kept.len()),
         Some(m) => (ImportRows::Addend64, kept.len() + m.imports.len()),
     };
-    let mut all_imports: AVec<'a, ChainImport<'_>> = Vec::with_capacity_in(count, alloc);
-    all_imports.extend_from_slice(&kept);
-    if let Some(m) = native {
-        all_imports.extend_from_slice(&m.imports);
+    let program_ordinal = if !active_libraries.is_empty() {
+        FLAT_LOOKUP
+    } else {
+        1
+    };
+    let mut all_imports = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
+    for &k in kept.iter() {
+        let Some(imp) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+            return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
+        };
+        let (lead, name) = macho_sym_parts(imp.name);
+        all_imports.push(ChainImport { lead, name, ordinal: program_ordinal, weak: imp.weak, addend: 0 });
     }
-    let (blob, slots) = chained_fixups(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, alloc)
+    if let Some(m) = native {
+        if active_libraries.is_empty() {
+            for &imp in m.imports.iter() {
+                all_imports.push(ChainImport { ordinal: 1, ..imp });
+            }
+        } else {
+            all_imports.extend_from_slice(&m.imports);
+        }
+    }
+    let (blob, slots) = chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, runner)
         .map_err(|e| ExportError::TooLarge { what: e.what, len: e.len })?;
-    Ok(Chained { blob, slots, program_imports: kept, got: bindings })
+    Ok((blob, slots, LinearGuard::dismiss(kept), LinearGuard::dismiss(row_of), LinearGuard::dismiss(active_libraries)))
 }
 
-fn field32(n: usize, what: &'static str) -> Result<u32, ExportError> {
-    u32::try_from(n).map_err(|_| ExportError::TooLarge { what, len: u64::try_from(n).unwrap_or(u64::MAX) })
+/// One resolved symbol exported by a Mach-O `MH_DYLIB` (already prefixed with `_` for macOS C ABI,
+/// sorted ascending and unique by `name`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DylibExport<'n> {
+    pub name: &'n [u8],
+    pub at: u64,
 }
 
-/// A segment's command: at its image offset past `__PAGEZERO`, which is at 0.
+enum OutputKind<'e> {
+    Executable,
+    Dylib {
+        install_name: &'e str,
+        exports: &'e [DylibExport<'e>],
+    },
+}
+
+/// A segment's command: at its image offset past `base` (`__PAGEZERO` is always at 0).
 fn segment(seg: &Seg, base: u64) -> Segment<'static> {
     let vmaddr = if seg.name == "__PAGEZERO" { 0 } else { base + seg.vm };
     Segment { name: seg.name, vmaddr, vm_size: seg.vm_size, file: seg.file, file_size: seg.file_size, prot: seg.prot, flags: seg.flags }
 }
 
 /// `section_64`: `addr` an image offset, `offset` its file offset (0 for zero fill).
-fn section(name: &'static str, seg: &'static str, addr: u64, size: u64, offset: u64, align: u32, flags: u32, base: u64) -> Section<'static> {
+fn section<'s>(name: &'s str, seg: &'s str, base: u64, addr: u64, size: u64, offset: u64, align: u32, flags: u32) -> Section<'s> {
     Section { name, seg, addr: base + addr, size, offset, align, flags, reserved1: 0 }
+}
+
+fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
+    u64::try_from(n).map_err(|_| ExportError::TooLarge { what, len: u64::MAX })
+}
+
+fn usize_of(n: u64, what: &'static str) -> Result<usize, ExportError> {
+    usize::try_from(n).map_err(|_| ExportError::TooLarge { what, len: n })
 }
 
 /// Returns `(sanitized_len, has_nul)` in one pass over `name`'s bytes (for Mach-O `strtab`).
@@ -537,8 +935,8 @@ fn sanitized_info(name: &str) -> (usize, bool) {
 /// Writes `laid` as a Mach-O executable into `out` (its contents replaced): the file, whole,
 /// signed. `identifier` is the signature's; `seed` joins the content in the file's `LC_UUID`
 /// (the profile's digest, or zeros). Returns the UUID.
-pub fn write<'a>(laid: &Laid<'_, '_>, eh: &EhSections<'_>, identifier: &str, seed: &[u8; 32], out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<[u8; 16], ExportError> {
-    write_native(laid, eh, None, &[], identifier, seed, out, alloc)
+pub fn write(laid: &Laid<'_, '_>, eh: &EhSections, identifier: &str, seed: &[u8; 32], out: &mut CapVec<u8>) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_native(laid, eh, None, &[], identifier, seed, out)
 }
 
 /// [`write`] with the program's native image merged (native_merge.rs) and optional local
@@ -547,101 +945,201 @@ pub fn write<'a>(laid: &Laid<'_, '_>, eh: &EhSections<'_>, identifier: &str, see
 /// `MH_HAS_TLV_DESCRIPTORS` when it has thread-locals. The layout's plan must be [`plan_for`]
 /// of the image's libraries: a header past the room it kept is `ExportError::HeaderRoom`.
 #[allow(clippy::too_many_arguments)]
-pub fn write_native<'a>(
+pub fn write_native(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<[u8; 16], ExportError> {
+    out: &mut CapVec<u8>,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut times = ExportLinkTimes::default();
-    write_native_par(laid, eh, native, symbol_names, identifier, seed, out, alloc, &SequentialExportRunner, &mut times)
-}
-
-/// Writes reached Rust records as a genuine MH_DYLIB, without any process entry.
-#[allow(clippy::too_many_arguments)]
-pub fn write_library_native<'a>(
-    laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
-    exports: &[crate::CExport<'_>],
-    identifier: &str,
-    seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<[u8; 16], ExportError> {
-    let mut times = ExportLinkTimes::default();
-    write_library_native_par(laid, eh, native, exports, &[], identifier, seed, out, alloc, &SequentialExportRunner, &mut times)
+    write_native_par(laid, eh, native, symbol_names, identifier, seed, out, &SequentialExportRunner, &mut times)
 }
 
 /// Parallel [`write_native`]: O(1) symbol name index, single exact reservation of `link` and `out`,
 /// parallel `__text` copy, and parallel 4 KiB ad-hoc SHA-256 page signing (bit-for-bit identical
 /// to [`write_native`], Rule 25).
 #[allow(clippy::too_many_arguments)]
-pub fn write_native_par<'a, R: ExportRunner>(
+pub fn write_native_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_form(laid, eh, native, None, symbol_names, identifier, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_native_with_producer_par(laid, eh, native, symbol_names, identifier, DEFAULT_PRODUCER, seed, out, runner, times)
 }
 
-/// Parallel shared-library writer over the same serializer as the executable.
+/// Parallel [`write_native_par`] with an explicit compiler provenance string (`__TEXT,__blaze_ver`).
 #[allow(clippy::too_many_arguments)]
-pub fn write_library_native_par<'a, R: ExportRunner>(
+pub fn write_native_with_producer_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
-    exports: &[crate::CExport<'_>],
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
+    producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_form(laid, eh, native, Some(exports), symbol_names, identifier, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_image_par(laid, None, eh, native, symbol_names, identifier, producer, OutputKind::Executable, seed, out, runner, times)
+}
+
+/// Direct-write variant of [`write_native_with_producer_par`] (`mold`-style): copies and relocates
+/// `__TEXT,__text` directly from `members` via `text_plan` into the final pre-sized `out` buffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_native_with_producer_direct_par<R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    members: &[Member<'_>],
+    text_plan: &TextEmitPlan<'_>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
+    symbol_names: &[(Symbol, &str)],
+    identifier: &str,
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut CapVec<u8>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_image_par(
+        laid,
+        Some((members, text_plan)),
+        eh,
+        native,
+        symbol_names,
+        identifier,
+        producer,
+        OutputKind::Executable,
+        seed,
+        out,
+        runner,
+        times,
+    )
+}
+
+/// Parallel Mach-O `MH_DYLIB` writer: no `__PAGEZERO`, `__TEXT` at `vmaddr = 0`, `LC_ID_DYLIB`
+/// with `install_name`, `LC_DYLD_EXPORTS_TRIE` & `LC_SYMTAB` external defined symbols for
+/// `exports`, no `LC_MAIN` or `LC_LOAD_DYLINKER`, ad-hoc signed with `is_main = false`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_dylib_par<R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
+    symbol_names: &[(Symbol, &str)],
+    identifier: &str,
+    install_name: &str,
+    exports: &[DylibExport<'_>],
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut CapVec<u8>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_image_par(
+        laid,
+        None,
+        eh,
+        native,
+        symbol_names,
+        identifier,
+        producer,
+        OutputKind::Dylib { install_name, exports },
+        seed,
+        out,
+        runner,
+        times,
+    )
+}
+
+/// Direct-write variant of [`write_dylib_par`] (`mold`-style).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_dylib_direct_par<R: ExportRunner>(
+    laid: &Laid<'_, '_>,
+    members: &[Member<'_>],
+    text_plan: &TextEmitPlan<'_>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
+    symbol_names: &[(Symbol, &str)],
+    identifier: &str,
+    install_name: &str,
+    exports: &[DylibExport<'_>],
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut CapVec<u8>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_image_par(
+        laid,
+        Some((members, text_plan)),
+        eh,
+        native,
+        symbol_names,
+        identifier,
+        producer,
+        OutputKind::Dylib { install_name, exports },
+        seed,
+        out,
+        runner,
+        times,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_form<'a, R: ExportRunner>(
+const STRTAB_CHUNK_SYMS: usize = 512;
+const SLOT_CHUNK: usize = 2048;
+
+fn write_image_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
-    exports: Option<&[crate::CExport<'_>]>,
+    text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
+    producer: &str,
+    kind: OutputKind<'_>,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    let library = exports.is_some();
-    let base = if library { 0 } else { BASE };
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let t_write = runner.now_ns();
+    if producer.as_bytes().contains(&0) {
+        return Err(ExportError::InvalidExportName { what: "producer string" });
+    }
+    let is_dylib = matches!(kind, OutputKind::Dylib { .. });
+    let base = if is_dylib { 0 } else { BASE };
     let has_const = !laid.konst.is_empty();
     let has_data = !laid.data.is_empty() || laid.zero_len > 0;
-    // `__TEXT` holds the code and, after it, the unwind tables (eh_out.rs).
-    let text_size = up(eh.end(), PAGE);
-    let const_size = up(laid.konst.len() as u64, PAGE);
-    let data_file = up(laid.data.len() as u64, PAGE);
+    // `__TEXT` holds the code, the unwind tables (eh_out.rs), and the null-terminated `__blaze_ver` stamp.
+    let ver_at = eh.end();
+    let ver_len = u64_of(producer.len().saturating_add(1), "__TEXT,__blaze_ver")?;
+    let ver_end = ver_at.checked_add(ver_len).ok_or(ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
+    if has_const && ver_end > laid.const_at {
+        return Err(ExportError::HeaderRoom { what: "__TEXT,__blaze_ver", need: ver_end, room: laid.const_at });
+    }
+    if !has_const && has_data && ver_end > laid.data_at {
+        return Err(ExportError::HeaderRoom { what: "__TEXT,__blaze_ver", need: ver_end, room: laid.data_at });
+    }
+    if !has_const && !has_data && ver_end > laid.end {
+        return Err(ExportError::HeaderRoom { what: "__TEXT,__blaze_ver", need: ver_end, room: laid.end });
+    }
+    let text_size = up(ver_end, PAGE);
+    let const_size = up(u64_of(laid.konst.len(), "__DATA_CONST")?, PAGE);
+    let data_file = up(u64_of(laid.data.len(), "__DATA")?, PAGE);
     let mut file_end = text_size;
-    let mut segs: AVec<'_, Seg> = Vec::new_in(alloc);
-    let none = 0;
-    if !library {
-        segs.push(Seg { name: "__PAGEZERO", vm: 0, vm_size: BASE, file: 0, file_size: 0, prot: none, flags: 0, fixups: false });
+    let mut segs = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    if !is_dylib {
+        segs.push(Seg { name: "__PAGEZERO", vm: 0, vm_size: BASE, file: 0, file_size: 0, prot: 0, flags: 0, fixups: false });
     }
     segs.push(Seg { name: "__TEXT", vm: 0, vm_size: text_size, file: 0, file_size: text_size, prot: VM_PROT_READ | VM_PROT_EXECUTE, flags: 0, fixups: false });
     if has_const {
@@ -662,7 +1160,16 @@ fn write_form<'a, R: ExportRunner>(
             true => (0, 0),
             false => (laid.data_at, data_file),
         };
-        segs.push(Seg { name: "__DATA", vm: laid.data_at, vm_size: laid.end - laid.data_at, file, file_size, prot: VM_PROT_READ | VM_PROT_WRITE, flags: 0, fixups: true });
+        segs.push(Seg {
+            name: "__DATA",
+            vm: laid.data_at,
+            vm_size: laid.end - laid.data_at,
+            file,
+            file_size,
+            prot: VM_PROT_READ | VM_PROT_WRITE,
+            flags: 0,
+            fixups: true,
+        });
         if file_size > 0 {
             file_end = laid.data_at + data_file;
         }
@@ -674,7 +1181,16 @@ fn write_form<'a, R: ExportRunner>(
     if let Some(m) = native {
         native_file = up(file_end, PAGE);
         let code = m.data_at - m.text_at;
-        segs.push(Seg { name: NATIVE_TEXT, vm: m.text_at, vm_size: code, file: native_file, file_size: code, prot: VM_PROT_READ | VM_PROT_EXECUTE, flags: 0, fixups: false });
+        segs.push(Seg {
+            name: NATIVE_TEXT,
+            vm: m.text_at,
+            vm_size: code,
+            file: native_file,
+            file_size: code,
+            prot: VM_PROT_READ | VM_PROT_EXECUTE,
+            flags: 0,
+            fixups: false,
+        });
         let data_file = up(m.file_end.max(m.data_at) - m.data_at, PAGE);
         segs.push(Seg {
             name: NATIVE_DATA,
@@ -689,71 +1205,183 @@ fn write_form<'a, R: ExportRunner>(
         file_end = native_file + code + data_file;
         vm_end = m.end;
     }
-    // `__LINKEDIT`'s pieces, at offsets from its start.
-    let Chained { blob: fixups_blob, slots, program_imports, got } = chained(laid, native, library, &segs_with_linkedit(&segs, vm_end, alloc), alloc)?;
-    let mut link: AVec<'_, u8> = Vec::new_in(alloc);
-    let link_off = file_end;
-    let fixups_at = link.len() as u64;
-    link.extend_from_slice(&fixups_blob);
-    bytes::pad(&mut link, 8);
-    let mut export_names: AVec<'_, AVec<'_, u8>> = Vec::new_in(alloc);
-    let mut export_homes: AVec<'_, u64> = Vec::new_in(alloc);
-    if let Some(exports) = exports {
-        let mut previous: Option<&[u8]> = None;
-        for e in exports {
-            if e.name.is_empty() || e.name.contains(&0) || previous.is_some_and(|p| p >= e.name) {
-                return Err(ExportError::ExportName { symbol: e.symbol });
+
+    // Build all non-`__LINKEDIT` sections once so both `LC_SEGMENT_64` and `n_sect` lookup
+    // for dylib external defined symbols agree by construction.
+    let n = laid.imports.len();
+    let got_size = 8 * u64_of(n, "GOT count")?;
+    let text_sections: [Section<'_>; TEXT_SECTIONS] = [
+        section("__text", "__TEXT", base, laid.text_at, laid.text_len_bytes(), laid.text_at, 4, S_CODE),
+        section("__eh_frame", "__TEXT", base, eh.eh_frame_at, u64_of(eh.eh_frame.len(), "__eh_frame")?, eh.eh_frame_at, 3, S_EH_FRAME),
+        section("__gcc_except_tab", "__TEXT", base, eh.except_tab_at, u64_of(eh.except_tab.len(), "__gcc_except_tab")?, eh.except_tab_at, 2, S_REGULAR),
+        section("__unwind_info", "__TEXT", base, eh.unwind_info_at, u64_of(eh.unwind_info.len(), "__unwind_info")?, eh.unwind_info_at, 2, S_REGULAR),
+        section(BLAZE_VER_SECTION, "__TEXT", base, ver_at, ver_len, ver_at, 0, S_REGULAR),
+    ];
+    let mut const_sections = LinearGuard::new(
+        CapVec::with_capacity(DATA_CONST_SECTIONS + laid.placed_sections.len()),
+        move |v| v.drop_with(alloc),
+    );
+    {
+        let mut cursor = laid.got_at + got_size;
+        if n > 0 {
+            const_sections.push(section("__got", "__DATA_CONST", base, laid.got_at, got_size, laid.got_at, 3, S_NON_LAZY_SYMBOL_POINTERS));
+        }
+        if let Some((at, len)) = laid.inits {
+            cursor = at + len;
+            const_sections.push(section("__mod_init_func", "__DATA_CONST", base, at, len, at, 3, S_MOD_INIT_FUNC_POINTERS));
+        }
+        let const_start = up(cursor, 16);
+        let rest = laid.regular_const_end.saturating_sub(const_start);
+        if rest > 0 {
+            const_sections.push(section("__const", "__DATA_CONST", base, const_start, rest, const_start, 4, S_REGULAR));
+        }
+        for s in laid.placed_sections.iter() {
+            if !s.writable {
+                const_sections.push(section(s.section, "__DATA_CONST", base, s.at, s.len, s.at, s.align.trailing_zeros(), S_REGULAR));
             }
-            previous = Some(e.name);
-            let home = laid.placed.iter().find(|p| p.symbol == e.symbol).ok_or(ExportError::ExportNotPlaced { symbol: e.symbol })?.at;
-            let mut name = Vec::new_in(alloc);
-            name.push(b'_');
-            name.extend_from_slice(e.name);
-            export_names.push(name);
-            export_homes.push(home);
         }
     }
-    let mut rows = Vec::new_in(alloc);
-    for (name, &home) in export_names.iter().zip(export_homes.iter()) {
-        rows.push((&name[..], 0, home));
+    let mut data_sections = LinearGuard::new(
+        CapVec::with_capacity(DATA_SECTIONS + laid.placed_sections.len()),
+        move |v| v.drop_with(alloc),
+    );
+    {
+        let reg_data_len = laid.regular_data_end.saturating_sub(laid.data_at);
+        if reg_data_len > 0 {
+            data_sections.push(section("__data", "__DATA", base, laid.data_at, reg_data_len, laid.data_at, 4, S_REGULAR));
+        }
+        for s in laid.placed_sections.iter() {
+            if s.writable {
+                data_sections.push(section(s.section, "__DATA", base, s.at, s.len, s.at, s.align.trailing_zeros(), S_REGULAR));
+            }
+        }
+        if laid.zero_len > 0 {
+            data_sections.push(section("__bss", "__DATA", base, laid.zero_at, laid.zero_len, 0, 4, S_ZEROFILL));
+        }
     }
-    let trie = if library {
-        crate::native_dylib::export_trie_rows(&rows, alloc).map_err(|e| match e {
-            crate::native_dylib::DylibError::TooLarge { what, len } => ExportError::TooLarge { what, len },
-            _ => ExportError::Remeasured { what: "the C export trie", measured: rows.len() as u64, written: 0 },
-        })?
-    } else { Vec::new_in(alloc) };
-    let trie_at = u64::from(field32(link.len(), "the Mach-O export trie offset")?);
-    if library {
+
+    let dylib_exports: &[DylibExport<'_>] = match kind {
+        OutputKind::Executable => &[],
+        OutputKind::Dylib { exports, .. } => exports,
+    };
+    let mut extdef_nsect = LinearGuard::new(CapVec::with_capacity(dylib_exports.len()), move |v| v.drop_with(alloc));
+    if !dylib_exports.is_empty() {
+        let mut sect_ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        for seg in segs.iter() {
+            match seg.name {
+                "__TEXT" => {
+                    for s in text_sections.iter() {
+                        sect_ranges.push((s.addr - base, s.size));
+                    }
+                }
+                "__DATA_CONST" => {
+                    for s in const_sections.iter() {
+                        sect_ranges.push((s.addr - base, s.size));
+                    }
+                }
+                "__DATA" => {
+                    for s in data_sections.iter() {
+                        sect_ranges.push((s.addr - base, s.size));
+                    }
+                }
+                NATIVE_TEXT | NATIVE_DATA => {
+                    let sects: &[Sect] = match native {
+                        Some(m) if seg.name == NATIVE_TEXT => &m.code,
+                        Some(m) => &m.data,
+                        None => &[],
+                    };
+                    for s in sects {
+                        sect_ranges.push((s.at, s.len));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for exp in dylib_exports {
+            let inside = sect_ranges.iter().position(|&(s_addr, s_len)| exp.at >= s_addr && exp.at < s_addr + s_len);
+            let sect_idx = inside
+                .or_else(|| sect_ranges.iter().position(|&(s_addr, s_len)| exp.at == s_addr + s_len))
+                .ok_or(ExportError::TooLarge { what: "a dylib export outside every section", len: exp.at })?;
+            let n_sect = u8::try_from(sect_idx + 1).map_err(|_| ExportError::TooLarge {
+                what: "a dylib export's section index past 255",
+                len: u64::try_from(sect_idx + 1).unwrap_or(u64::MAX),
+            })?;
+            extdef_nsect.push(n_sect);
+        }
+    }
+
+    // `__LINKEDIT`'s pieces, at offsets from its start.
+    let chain_segments = LinearGuard::new(segs_with_linkedit(&segs, vm_end), move |v| v.drop_with(alloc));
+    let (fixups_blob, slots, kept_imports, import_row_of, active_libraries) = chained_par(
+        laid,
+        native,
+        is_dylib,
+        &chain_segments,
+        runner,
+    )?;
+    LinearGuard::dismiss(chain_segments).free();
+    let fixups_blob = LinearGuard::new(fixups_blob, move |v| v.drop_with(alloc));
+    let slots = LinearGuard::new(slots, move |v| v.drop_with(alloc));
+    let kept_imports = LinearGuard::new(kept_imports, move |v| v.drop_with(alloc));
+    let import_row_of = LinearGuard::new(import_row_of, move |v| v.drop_with(alloc));
+    let active_libraries = LinearGuard::new(active_libraries, move |v| v.drop_with(alloc));
+    let mut link = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let link_off = file_end;
+    let fixups_at = u64_of(link.len(), "fixups offset")?;
+    link.extend_from_slice(&fixups_blob);
+    bytes::pad(&mut link, 8);
+    let (trie_at, trie_len) = if is_dylib {
+        let mut trie_entries = LinearGuard::new(CapVec::with_capacity(dylib_exports.len()), move |v| v.drop_with(alloc));
+        for exp in dylib_exports {
+            trie_entries.push((exp.name, EXPORT_KIND_REGULAR, exp.at));
+        }
+        let trie = encode_export_trie(&trie_entries).map_err(|e| match e {
+            TrieError::Shape { what, .. } => ExportError::InvalidExportName { what },
+            TrieError::TooLarge { what, len } => ExportError::TooLarge { what, len },
+            TrieError::Alloc => ExportError::TooLarge { what: "LC_DYLD_EXPORTS_TRIE allocation", len: u64::MAX },
+        })?;
+        let trie = LinearGuard::new(trie, move |v| v.drop_with(alloc));
+        let at = u64_of(link.len(), "exports trie offset")?;
+        let len = u64_of(trie.len(), "exports trie length")?;
         link.extend_from_slice(&trie);
         bytes::pad(&mut link, 8);
-    }
-    let starts_at = link.len() as u64;
-    let mut homes: AVec<'_, u64> = Vec::with_capacity_in(laid.placed.len(), alloc);
+        (at, len)
+    } else {
+        (0u64, 0u64)
+    };
+    let starts_at = u64_of(link.len(), "function starts offset")?;
+    let mut homes = LinearGuard::new(CapVec::with_capacity(laid.placed.len()), move |v| v.drop_with(alloc));
     for p in laid.placed.iter() {
         homes.push(p.at);
     }
     homes.sort_unstable();
-    homes.dedup();
+    dedup_by(&mut homes, |a, b| a == b);
     let mut last = 0u64;
     for &home in homes.iter() {
-        blaze_leb128::write_u64_in(&mut link, home - last);
+        bytes::uleb(&mut link, home - last);
         last = home;
     }
     link.push(0);
     bytes::pad(&mut link, 8);
-    let starts_len = link.len() as u64 - starts_at;
-    let symtab_at = u64::try_from(link.len()).map_err(|_| ExportError::TooLarge { what: "the Mach-O symbol table offset", len: u64::MAX })?;
-    // Build a deterministic O(1) index of `symbol_names` (keeping the lexicographically smallest
-    // name on duplicate `Symbol`, matching `sort_unstable + dedup_by_key` byte-for-byte — Rule 25)
-    // and resolve each placed function in placement order (`laid.placed`).
-    let mut local_syms: AVec<'_, (&str, usize, bool, u64)> = Vec::new_in(alloc);
+    let starts_len = u64_of(link.len(), "function starts end")? - starts_at;
+    let symtab_at = u64_of(link.len(), "the Mach-O symbol table offset")?;
+    // Parallelize `sanitized_info` scans over `symbol_names`, then build a deterministic O(1)
+    // index (keeping the lexicographically smallest name on duplicate `Symbol`, matching
+    // `sort_unstable + dedup_by_key` byte-for-byte — Rule 25) and resolve in placement order.
+    let mut local_syms = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     let mut strtab_est = 2usize;
     if !symbol_names.is_empty() {
-        let mut name_map: Map<Symbol, (&str, usize, bool), FixedState, Alloc<'a>> =
-            Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(symbol_names.len()) });
-        for &(sym, name) in symbol_names {
-            let (slen, has_nul) = sanitized_info(name);
+        let mut sanitized = CapVec::with_capacity(symbol_names.len());
+        sanitized.resize(symbol_names.len(), (0, false));
+        runner.for_each_chunk_mut(sanitized.as_mut_slice(), 512, |start, chunk| {
+            for (i, slot) in chunk.iter_mut().enumerate() {
+                if let Some(&(_, name)) = symbol_names.get(start + i) {
+                    *slot = sanitized_info(name);
+                }
+            }
+        });
+        let mut name_map: Map<Symbol, (&str, usize, bool)> = Map::with_capacity(symbol_names.len());
+        for (&(sym, name), &(slen, has_nul)) in symbol_names.iter().zip(sanitized.iter()) {
             if slen == 0 {
                 continue;
             }
@@ -775,27 +1403,18 @@ fn write_form<'a, R: ExportRunner>(
                 strtab_est = strtab_est.saturating_add(slen + 2);
             }
         }
+        name_map.free();
+        sanitized.free();
     }
     let n_local = local_syms.len();
-    let n = got.len();
-    let n_defined = export_names.len();
-    let n_imports = program_imports.len();
-    for name in export_names.iter() {
-        strtab_est = strtab_est.saturating_add(name.len() + 1);
-    }
-    for import in program_imports.iter() {
-        strtab_est = strtab_est.saturating_add(import.lead.len() + import.name.len() + 1);
-    }
-    let link_tail_est = (n_local + n_defined + n_imports).saturating_mul(16) + n.saturating_mul(4) + strtab_est + 32;
-    link.reserve(link_tail_est);
+    let n_extdef = dylib_exports.len();
+    let n_undef = kept_imports.len();
+    let mut local_strx = LinearGuard::new(CapVec::with_capacity(n_local), move |v| v.drop_with(alloc));
+    let mut extdef_strx = LinearGuard::new(CapVec::with_capacity(n_extdef), move |v| v.drop_with(alloc));
+    let mut import_strx = LinearGuard::new(CapVec::with_capacity(n_undef), move |v| v.drop_with(alloc));
     let mut strx = 2u32;
-    for &(_name, slen, _has_nul, value) in local_syms.iter() {
-        // `nlist_64`: n_strx, n_type (`N_SECT`), n_sect (`1` = `__TEXT,__text`), n_desc, n_value.
-        bytes::u32(&mut link, strx);
-        bytes::u8(&mut link, N_SECT);
-        bytes::u8(&mut link, 1);
-        bytes::u16(&mut link, 0);
-        bytes::u64(&mut link, value);
+    for &(_name, slen, _has_nul, _value) in local_syms.iter() {
+        local_strx.push(strx);
         let step = slen
             .checked_add(2)
             .and_then(|v| u32::try_from(v).ok())
@@ -804,107 +1423,242 @@ fn write_form<'a, R: ExportRunner>(
             .checked_add(step)
             .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
     }
-    for (name, &home) in export_names.iter().zip(export_homes.iter()) {
-        bytes::u32(&mut link, strx);
-        bytes::u8(&mut link, N_SECT | N_UNDEF_EXT);
-        bytes::u8(&mut link, 1);
-        bytes::u16(&mut link, 0);
-        bytes::u64(&mut link, base + home);
-        let step = field32(name.len() + 1, "an export name's Mach-O string table length")?;
-        strx = strx.checked_add(step).ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+    for exp in dylib_exports {
+        extdef_strx.push(strx);
+        strtab_est = strtab_est.saturating_add(exp.name.len() + 1);
+        let step = exp
+            .name
+            .len()
+            .checked_add(1)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+        strx = strx
+            .checked_add(step)
+            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
     }
-    for import in program_imports.iter() {
-        // `nlist_64`: n_strx, n_type, n_sect, n_desc, n_value.
-        bytes::u32(&mut link, strx);
-        bytes::u8(&mut link, N_UNDEF_EXT);
-        bytes::u8(&mut link, 0);
-        bytes::u16(&mut link, LIBSYSTEM_ORDINAL | if import.weak { N_WEAK_REF } else { 0 });
-        bytes::u64(&mut link, 0);
-        let step = field32(import.lead.len() + import.name.len() + 1, "an import name's Mach-O string table length")?;
-        strx = strx.checked_add(step).ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
-    }
-    let indirect_at = link.len() as u64;
-    for binding in got.iter() {
-        let symbol = match *binding {
-            Chain::Rebase { .. } => INDIRECT_SYMBOL_LOCAL,
-            Chain::Bind { import } => field32(n_local + n_defined, "the Mach-O defined symbol count")?
-                .checked_add(import).ok_or(ExportError::TooLarge { what: "the Mach-O indirect symbol index", len: u64::from(import) })?,
+    for &k in kept_imports.iter() {
+        let Some(import) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+            return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
         };
-        bytes::u32(&mut link, symbol);
+        let (lead, nb) = macho_sym_parts(import.name);
+        import_strx.push(strx);
+        let total = lead.len().saturating_add(nb.len()).saturating_add(1);
+        strtab_est = strtab_est.saturating_add(total);
+        let step = u32::try_from(total)
+            .ok()
+            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+        strx = strx
+            .checked_add(step)
+            .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
     }
-    let strtab_at = u64::try_from(link.len()).map_err(|_| ExportError::TooLarge { what: "the Mach-O string table offset", len: u64::MAX })?;
-    link.extend_from_slice(b" \0");
-    for &(name, _slen, has_nul, _) in local_syms.iter() {
-        link.push(b'_');
-        if !has_nul {
-            link.extend_from_slice(name.as_bytes());
+    let strtab_raw_len = usize::try_from(strx)
+        .map_err(|_| ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
+    let total_syms = n_local.saturating_add(n_extdef).saturating_add(n_undef);
+    let link_tail_est = total_syms.saturating_mul(16) + n.saturating_mul(4) + strtab_est + 32;
+    link.reserve(link_tail_est);
+
+    // Write `nlist_64` entries in parallel directly into `link`.
+    let nlist_start = link.len();
+    let nlist_bytes = total_syms
+        .checked_mul(16)
+        .ok_or(ExportError::TooLarge { what: "the Mach-O symbol table", len: u64::MAX })?;
+    resize_zero(&mut link, nlist_start + nlist_bytes);
+    if total_syms > 0 {
+        let local_syms_slice = local_syms.as_slice();
+        let local_strx_slice = local_strx.as_slice();
+        let extdef_strx_slice = extdef_strx.as_slice();
+        let extdef_nsect_slice = extdef_nsect.as_slice();
+        let import_strx_slice = import_strx.as_slice();
+        let kept_slice = kept_imports.as_slice();
+        let imports_slice = laid.imports.as_slice();
+        let extdef_end = n_local.saturating_add(n_extdef);
+        let import_ordinal_desc = if !active_libraries.is_empty() {
+            DYNAMIC_LOOKUP_ORDINAL
         } else {
-            for &b in name.as_bytes() {
-                if b != 0 {
-                    link.push(b);
+            LIBSYSTEM_ORDINAL
+        };
+        if let Some(nlist_region) = link.get_mut(nlist_start..nlist_start + nlist_bytes) {
+            let (entries, _) = nlist_region.as_chunks_mut::<16>();
+            runner.for_each_chunk_mut(entries, 512, |start, chunk| {
+                for (i, slot) in chunk.iter_mut().enumerate() {
+                    let idx = start + i;
+                    if idx < n_local {
+                        let Some(&s) = local_strx_slice.get(idx) else { continue };
+                        let Some(&(_, _, _, val)) = local_syms_slice.get(idx) else { continue };
+                        let s_le = s.to_le_bytes();
+                        let v_le = val.to_le_bytes();
+                        *slot = [
+                            s_le[0], s_le[1], s_le[2], s_le[3],
+                            N_SECT, 1, 0, 0,
+                            v_le[0], v_le[1], v_le[2], v_le[3], v_le[4], v_le[5], v_le[6], v_le[7],
+                        ];
+                    } else if idx < extdef_end {
+                        let ext_idx = idx - n_local;
+                        let Some(&s) = extdef_strx_slice.get(ext_idx) else { continue };
+                        let Some(&sect) = extdef_nsect_slice.get(ext_idx) else { continue };
+                        let Some(exp) = dylib_exports.get(ext_idx) else { continue };
+                        let s_le = s.to_le_bytes();
+                        let v_le = (base + exp.at).to_le_bytes();
+                        *slot = [
+                            s_le[0], s_le[1], s_le[2], s_le[3],
+                            N_SECT_EXT, sect, 0, 0,
+                            v_le[0], v_le[1], v_le[2], v_le[3], v_le[4], v_le[5], v_le[6], v_le[7],
+                        ];
+                    } else {
+                        let undef_idx = idx - extdef_end;
+                        let Some(&s) = import_strx_slice.get(undef_idx) else { continue };
+                        let Some(&orig_idx) = kept_slice.get(undef_idx) else { continue };
+                        let Some(imp) = usize::try_from(orig_idx).ok().and_then(|j| imports_slice.get(j)) else { continue };
+                        let desc = import_ordinal_desc | if imp.weak { N_WEAK_REF } else { 0 };
+                        let s_le = s.to_le_bytes();
+                        let d_le = desc.to_le_bytes();
+                        *slot = [
+                            s_le[0], s_le[1], s_le[2], s_le[3],
+                            N_UNDEF_EXT, 0, d_le[0], d_le[1],
+                            0, 0, 0, 0, 0, 0, 0, 0,
+                        ];
+                    }
                 }
-            }
+            });
         }
-        link.push(0);
     }
-    for name in export_names.iter() {
-        link.extend_from_slice(name);
-        link.push(0);
+    let indirect_at = u64_of(link.len(), "the indirect symbol table offset")?;
+    let undef_base = n_local.saturating_add(n_extdef);
+    for row in import_row_of.iter() {
+        let entry = match *row {
+            Some(r) => undef_base
+                .checked_add(usize::try_from(r).unwrap_or(usize::MAX))
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or(ExportError::TooLarge { what: "the indirect symbol table index", len: u64::MAX })?,
+            None => INDIRECT_SYMBOL_LOCAL,
+        };
+        bytes::u32(&mut link, entry);
     }
-    for import in program_imports.iter() {
-        link.extend_from_slice(import.lead);
-        link.extend_from_slice(import.name);
-        link.push(0);
+    let strtab_at = u64_of(link.len(), "the Mach-O string table offset")?;
+    let strtab_start = link.len();
+    resize_zero(&mut link, strtab_start + strtab_raw_len);
+    if let Some(lead) = link.get_mut(strtab_start..strtab_start + 2) {
+        lead.copy_from_slice(b" \0");
+    }
+
+    // Populate `strtab` in parallel chunks via `map_splits_mut`.
+    let local_strtab_end = extdef_strx
+        .first()
+        .or_else(|| import_strx.first())
+        .and_then(|&v| usize::try_from(v).ok())
+        .unwrap_or(strtab_raw_len);
+    if n_local > 0 {
+        let num_chunks = n_local.div_ceil(STRTAB_CHUNK_SYMS);
+        let mut splits = CapVec::with_capacity(num_chunks + 1);
+        splits.push(0);
+        for c in 1..num_chunks {
+            let sym_i = c * STRTAB_CHUNK_SYMS;
+            let off = local_strx
+                .get(sym_i)
+                .and_then(|&v| usize::try_from(v).ok())
+                .unwrap_or(2)
+                .saturating_sub(2);
+            splits.push(off);
+        }
+        splits.push(local_strtab_end.saturating_sub(2));
+        let mut done: CapVec<Option<()>> = CapVec::from_elem(None, num_chunks);
+        let local_syms_slice = local_syms.as_slice();
+        if let Some(region) = link.get_mut(strtab_start + 2..strtab_start + local_strtab_end) {
+            runner.map_splits_mut(region, splits.as_slice(), done.as_mut_slice(), |part_idx, slice| {
+                let lo = part_idx * STRTAB_CHUNK_SYMS;
+                let hi = (lo + STRTAB_CHUNK_SYMS).min(n_local);
+                let Some(sym_chunk) = local_syms_slice.get(lo..hi) else { return };
+                let mut pos = 0usize;
+                for &(name, _slen, has_nul, _) in sym_chunk {
+                    if let Some(slot) = slice.get_mut(pos) {
+                        *slot = b'_';
+                    }
+                    pos += 1;
+                    if !has_nul {
+                        let nb = name.as_bytes();
+                        let end = pos + nb.len();
+                        if let Some(dst) = slice.get_mut(pos..end) {
+                            dst.copy_from_slice(nb);
+                        }
+                        pos = end;
+                    } else {
+                        for &b in name.as_bytes() {
+                            if b != 0 {
+                                if let Some(slot) = slice.get_mut(pos) {
+                                    *slot = b;
+                                }
+                                pos += 1;
+                            }
+                        }
+                    }
+                    if let Some(slot) = slice.get_mut(pos) {
+                        *slot = 0;
+                    }
+                    pos += 1;
+                }
+            });
+        }
+        done.free();
+        splits.free();
+    }
+    let mut str_pos = strtab_start + local_strtab_end;
+    for exp in dylib_exports {
+        let nb = exp.name;
+        if let Some(dst) = link.get_mut(str_pos..str_pos + nb.len()) {
+            dst.copy_from_slice(nb);
+        }
+        if let Some(slot) = link.get_mut(str_pos + nb.len()) {
+            *slot = 0;
+        }
+        str_pos += nb.len() + 1;
+    }
+    for &k in kept_imports.iter() {
+        let Some(import) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
+            return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
+        };
+        let (lead, nb) = macho_sym_parts(import.name);
+        if !lead.is_empty() {
+            if let Some(dst) = link.get_mut(str_pos..str_pos + lead.len()) {
+                dst.copy_from_slice(lead);
+            }
+            str_pos += lead.len();
+        }
+        if let Some(dst) = link.get_mut(str_pos..str_pos + nb.len()) {
+            dst.copy_from_slice(nb);
+        }
+        if let Some(slot) = link.get_mut(str_pos + nb.len()) {
+            *slot = 0;
+        }
+        str_pos += nb.len() + 1;
     }
     bytes::pad(&mut link, 8);
-    let strtab_len = u64::try_from(link.len()).map_err(|_| ExportError::TooLarge { what: "the Mach-O string table size", len: u64::MAX })? - strtab_at;
-    bytes::pad(&mut link, 16);
-    let code_limit = link_off + link.len() as u64;
+    let strtab_len = u64_of(link.len(), "the Mach-O string table size")? - strtab_at;
+    bytes::pad(&mut link, sign::ALIGNMENT);
+    let link_pre_sig = u64_of(link.len(), "__LINKEDIT")?;
+    let code_limit = link_off + link_pre_sig;
     let sig_len = sign::len(identifier, code_limit);
-    let link_len = link.len() as u64 + sig_len;
-    let link_seg = Seg { name: "__LINKEDIT", vm: vm_end, vm_size: up(link_len, PAGE), file: link_off, file_size: link_len, prot: VM_PROT_READ, flags: 0, fixups: false };
+    let link_len = link_pre_sig + sig_len;
+    let link_seg = Seg {
+        name: "__LINKEDIT",
+        vm: vm_end,
+        vm_size: up(link_len, PAGE),
+        file: link_off,
+        file_size: link_len,
+        prot: VM_PROT_READ,
+        flags: 0,
+        fixups: false,
+    };
     segs.push(link_seg);
 
     // The header and load commands, built first as a list (commands.rs): `ncmds` and
-    // `sizeofcmds` are the list's, and the room `plan_for` kept before the code (`text_at`,
-    // [`command_room`] of the same commands at their largest) is checked against it in every
-    // build.
-    let got_size = 8 * n as u64;
-    let mut cmds = Commands::new(alloc);
+    // `sizeofcmds` are the list's, and the room `plan_for` / `plan_for_dylib` kept before the
+    // code (`text_at`) is checked against it in every build.
+    let mut cmds = LinearGuard::new(Commands::new(), |cmds| cmds.free());
     for seg in segs.iter() {
         match seg.name {
-            "__TEXT" => {
-                let sections: [Section<'_>; TEXT_SECTIONS] = [
-                    section("__text", "__TEXT", laid.text_at, laid.text.len() as u64, laid.text_at, 4, S_CODE, base),
-                    section("__eh_frame", "__TEXT", eh.eh_frame_at, eh.eh_frame.len() as u64, eh.eh_frame_at, 3, S_EH_FRAME, base),
-                    section("__gcc_except_tab", "__TEXT", eh.except_tab_at, eh.except_tab.len() as u64, eh.except_tab_at, 2, S_REGULAR, base),
-                    section("__unwind_info", "__TEXT", eh.unwind_info_at, eh.unwind_info.len() as u64, eh.unwind_info_at, 2, S_REGULAR, base),
-                ];
-                cmds.segment(segment(seg, base), sections);
-            }
-            "__DATA_CONST" => {
-                let mut cursor = laid.got_at + got_size;
-                let mod_init = laid.inits.map(|(at, len)| {
-                    cursor = at + len;
-                    section("__mod_init_func", "__DATA_CONST", at, len, at, 3, S_MOD_INIT_FUNC_POINTERS, base)
-                });
-                let const_start = up(cursor, 16);
-                let rest = laid.const_end().saturating_sub(const_start);
-                let sections: [Option<Section<'_>>; DATA_CONST_SECTIONS] = [
-                    (n > 0).then(|| section("__got", "__DATA_CONST", laid.got_at, got_size, laid.got_at, 3, S_NON_LAZY_SYMBOL_POINTERS, base)),
-                    mod_init,
-                    (rest > 0).then(|| section("__const", "__DATA_CONST", const_start, rest, const_start, 4, S_REGULAR, base)),
-                ];
-                cmds.segment(segment(seg, base), sections.into_iter().flatten());
-            }
-            "__DATA" => {
-                let data = laid.data.len() as u64;
-                let sections: [Option<Section<'_>>; DATA_SECTIONS] = [
-                    (data > 0).then(|| section("__data", "__DATA", laid.data_at, data, laid.data_at, 4, S_REGULAR, base)),
-                    (laid.zero_len > 0).then(|| section("__bss", "__DATA", laid.zero_at, laid.zero_len, 0, 4, S_ZEROFILL, base)),
-                ];
-                cmds.segment(segment(seg, base), sections.into_iter().flatten());
-            }
+            "__TEXT" => cmds.segment(segment(seg, base), text_sections),
+            "__DATA_CONST" => cmds.segment(segment(seg, base), const_sections.iter().copied()),
+            "__DATA" => cmds.segment(segment(seg, base), data_sections.iter().copied()),
             NATIVE_TEXT | NATIVE_DATA => {
                 let sects: &[Sect] = match native {
                     Some(m) if seg.name == NATIVE_TEXT => &m.code,
@@ -913,120 +1667,1194 @@ fn write_form<'a, R: ExportRunner>(
                 };
                 let sections = sects.iter().map(|s| {
                     let offset = if s.zero { 0 } else { s.at - seg.vm + seg.file };
-                    section(s.name, seg.name, s.at, s.len, offset, s.align_log2, s.flags, base)
+                    section(s.name, seg.name, base, s.at, s.len, offset, s.align_log2, s.flags)
                 });
                 cmds.segment(segment(seg, base), sections);
             }
             _ => cmds.segment(segment(seg, base), []),
         }
     }
-    let n_local_u64 = u64::try_from(n_local).map_err(|_| ExportError::TooLarge { what: "the Mach-O local symbol count", len: u64::MAX })?;
-    let n_imports_u64 = u64::try_from(n_imports).map_err(|_| ExportError::TooLarge { what: "the Mach-O import symbol count", len: u64::MAX })?;
+    let n_local_u64 = u64_of(n_local, "the Mach-O local symbol count")?;
+    let n_extdef_u64 = u64_of(n_extdef, "the Mach-O exported symbol count")?;
+    let n_undef_u64 = u64_of(n_undef, "the Mach-O undefined import symbol count")?;
+    let n_indirect_u64 = u64_of(n, "the Mach-O indirect symbol count")?;
     let t = Tail {
-        fixups: (link_off + fixups_at, fixups_blob.len() as u64),
+        fixups: (link_off + fixups_at, u64_of(fixups_blob.len(), "fixups length")?),
+        trie: (link_off + trie_at, trie_len),
         symtab_at: link_off + symtab_at,
         n_local: n_local_u64,
-        n_defined: n_defined as u64,
-        n_imports: n_imports_u64,
+        n_extdef: n_extdef_u64,
+        n_undef: n_undef_u64,
+        n_indirect: n_indirect_u64,
         strtab: (link_off + strtab_at, strtab_len),
-        indirect: (link_off + indirect_at, n as u64),
+        indirect_at: link_off + indirect_at,
         entry: laid.entry,
         starts: (link_off + starts_at, starts_len),
         signature: (code_limit, sig_len),
     };
-    let libraries: &[AString<'_>] = match native {
-        Some(m) => &m.libraries,
-        None => &[],
+    let libraries = active_libraries.iter().copied();
+    let (header, what_header) = match kind {
+        OutputKind::Executable => {
+            tail(&t, libraries, |command| cmds.push(command));
+            (Header { filetype: MH_EXECUTE, flags: MH_FLAGS | native.map_or(0, |m| m.header_flags()) }, "the executable")
+        }
+        OutputKind::Dylib { install_name, .. } => {
+            tail_dylib(&t, install_name, libraries, |command| cmds.push(command));
+            (Header { filetype: MH_DYLIB, flags: MH_DYLIB_FLAGS | native.map_or(0, |m| m.header_flags()) }, "the dylib")
+        }
     };
-    if library {
-        let trie_len = u64::from(field32(trie.len(), "the Mach-O export trie length")?);
-        library_tail(&t, libraries, identifier, (link_off + trie_at, trie_len), |command| cmds.push(command));
-    } else {
-        tail(&t, libraries, |command| cmds.push(command));
-    }
     out.clear();
-    let final_file_len = usize::try_from(code_limit.saturating_add(sig_len))
-        .map_err(|_| ExportError::TooLarge { what: "the Mach-O output size", len: code_limit.saturating_add(sig_len) })?;
+    let final_file_len = usize_of(code_limit.saturating_add(sig_len), "the Mach-O output size")?;
+    let code_limit_usize = usize_of(code_limit, "the Mach-O pre-signature size")?;
+    let link_off_usize = usize_of(link_off, "__LINKEDIT offset")?;
     out.reserve_exact(final_file_len);
-    let header =
-        Header { filetype: if library { 6 } else { MH_EXECUTE }, flags: (if library { 0x4 | 0x80 | 0x10_0000 } else { MH_FLAGS }) | native.map_or(0, |m| m.header_flags()) };
-    let uuid_at = match cmds.write(out, header, laid.text_at) {
+    let written = cmds.write(out, header, laid.text_at);
+    LinearGuard::dismiss(cmds).free();
+    let uuid_at = match written {
         Ok(written) => written.uuid_at,
-        Err(CommandsError::Room { need, room }) => {
-            return Err(ExportError::HeaderRoom { what: "the executable", need, room });
-        }
-        Err(CommandsError::Field { what, value }) => {
-            return Err(ExportError::TooLarge { what, len: value });
-        }
+        Err(CommandsError::Room { need, room }) => return Err(ExportError::HeaderRoom { what: what_header, need, room }),
+        Err(CommandsError::Field { what, value }) => return Err(ExportError::TooLarge { what, len: value }),
     };
 
-    // The regions at their offsets, the fixups' slots in them.
-    out.resize(laid.text_at as usize, 0);
-    // Direct single-pass copy into pre-reserved capacity avoids an extra full-size zero-fill pass.
-    out.extend_from_slice(&laid.text);
-    out.resize(eh.eh_frame_at as usize, 0);
-    out.extend_from_slice(&eh.eh_frame);
-    out.resize(eh.except_tab_at as usize, 0);
-    out.extend_from_slice(&eh.except_tab);
-    out.resize(eh.unwind_info_at as usize, 0);
-    out.extend_from_slice(&eh.unwind_info);
-    out.resize(text_size as usize, 0);
-    if has_const {
-        let const_at = usize::try_from(laid.const_at).map_err(|_| ExportError::TooLarge { what: "__DATA_CONST offset", len: laid.const_at })?;
-        out.resize(const_at, 0);
-        out.extend_from_slice(&laid.konst);
-        out.resize((laid.const_at + const_size) as usize, 0);
+    // Single bulk zero-extend to `code_limit` (`memcpy` chunks), then `mold`-style direct parallel
+    // section writes + relocation patching straight into disjoint slices of `out`.
+    resize_zero(out, code_limit_usize);
+
+    let text_at_usize = usize_of(laid.text_at, "__text offset")?;
+    let text_len_usize = usize_of(laid.text_len_bytes(), "__text length")?;
+    let mut direct_reloc_ns = 0u64;
+    if let Some((members, text_plan)) = text_emit {
+        let t_reloc_emit = runner.now_ns();
+        let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + text_len_usize) else {
+            return Err(ExportError::TooLarge { what: "__text output slice", len: laid.text_at + laid.text_len_bytes() });
+        };
+        text_plan.emit_into_par(members, laid.imports.as_slice(), text_dst, runner)?;
+        direct_reloc_ns = runner.now_ns().saturating_sub(t_reloc_emit);
+        times.reloc_ns = times.reloc_ns.saturating_add(direct_reloc_ns);
+    } else if !laid.text.is_empty() {
+        let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + laid.text.len()) else {
+            return Err(ExportError::TooLarge { what: "__text output slice", len: laid.text_at + laid.text_len_bytes() });
+        };
+        parallel_copy(runner, &laid.text, text_dst);
+    }
+
+    let eh_frame_at = usize_of(eh.eh_frame_at, "__eh_frame offset")?;
+    if !eh.eh_frame.is_empty()
+        && let Some(dst) = out.get_mut(eh_frame_at..eh_frame_at + eh.eh_frame.len())
+    {
+        parallel_copy(runner, &eh.eh_frame, dst);
+    }
+    let except_tab_at = usize_of(eh.except_tab_at, "__gcc_except_tab offset")?;
+    if !eh.except_tab.is_empty()
+        && let Some(dst) = out.get_mut(except_tab_at..except_tab_at + eh.except_tab.len())
+    {
+        parallel_copy(runner, &eh.except_tab, dst);
+    }
+    let unwind_info_at = usize_of(eh.unwind_info_at, "__unwind_info offset")?;
+    if !eh.unwind_info.is_empty()
+        && let Some(dst) = out.get_mut(unwind_info_at..unwind_info_at + eh.unwind_info.len())
+    {
+        parallel_copy(runner, &eh.unwind_info, dst);
+    }
+    let ver_at_usize = usize_of(ver_at, "__blaze_ver offset")?;
+    if let Some(dst) = out.get_mut(ver_at_usize..ver_at_usize + producer.len()) {
+        dst.copy_from_slice(producer.as_bytes());
+    }
+    if has_const && !laid.konst.is_empty() {
+        let const_at = usize_of(laid.const_at, "__DATA_CONST offset")?;
+        if let Some(dst) = out.get_mut(const_at..const_at + laid.konst.len()) {
+            parallel_copy(runner, &laid.konst, dst);
+        }
     }
     if has_data && !laid.data.is_empty() {
-        out.resize(laid.data_at as usize, 0);
-        out.extend_from_slice(&laid.data);
-        out.resize((laid.data_at + data_file) as usize, 0);
+        let data_at = usize_of(laid.data_at, "__DATA offset")?;
+        if let Some(dst) = out.get_mut(data_at..data_at + laid.data.len()) {
+            parallel_copy(runner, &laid.data, dst);
+        }
     }
-    if let Some(m) = native {
-        out.resize(native_file as usize, 0);
-        out.extend_from_slice(m.bytes);
-        out.resize(file_end as usize, 0);
+    if let Some(m) = native && !m.bytes.is_empty() {
+        let native_off = usize_of(native_file, "native segment offset")?;
+        if let Some(dst) = out.get_mut(native_off..native_off + m.bytes.len()) {
+            parallel_copy(runner, m.bytes, dst);
+        }
     }
-    // `__LINKEDIT`'s offset was measured before the regions were written, and every load
-    // command above already names it: refused in every build when the regions came out other.
-    if out.len() as u64 != link_off {
-        return Err(ExportError::Remeasured { what: "the executable's regions before __LINKEDIT", measured: link_off, written: out.len() as u64 });
+    if !link.is_empty()
+        && let Some(dst) = out.get_mut(link_off_usize..link_off_usize + link.len())
+    {
+        parallel_copy(runner, &link, dst);
     }
     // A slot's file offset: its image offset, but for the native image's (moved in the file).
     let file_of = |at: u64| native.map_or(at, |m| m.file_of(at, native_file));
     let late = plant::on(Plant::SignBeforeLastFixup) && !slots.is_empty();
     let written = if late { slots.len() - 1 } else { slots.len() };
-    for &(at, value) in slots[..written].iter() {
-        bytes::set64(out, file_of(at) as usize, value);
+    if native.is_none() && written >= 512 {
+        // `slots` is strictly sorted ascending by 8-byte aligned file offset `at < link_off`,
+        // so partitioning `out[..link_off]` at chunk start offsets yields disjoint mutable slices.
+        let active_slots = slots.get(..written).unwrap_or(&[]);
+        let num_chunks = written.div_ceil(SLOT_CHUNK);
+        let mut splits = LinearGuard::new(CapVec::with_capacity(num_chunks + 1), move |v| v.drop_with(alloc));
+        splits.push(0);
+        for c in 1..num_chunks {
+            if let Some(&(slot_at, _)) = active_slots.get(c * SLOT_CHUNK) {
+                splits.push(usize_of(slot_at, "chained fixup slot")?);
+            }
+        }
+        splits.push(link_off_usize);
+        let mut done: CapVec<Option<Result<(), ExportError>>> = CapVec::from_elem(None, num_chunks);
+        let splits_slice = splits.as_slice();
+        if let Some(pre_link) = out.get_mut(..link_off_usize) {
+            runner.map_splits_mut(pre_link, splits_slice, done.as_mut_slice(), |part_idx, slice| {
+                let base = splits_slice.get(part_idx).copied().unwrap_or(0);
+                let lo = part_idx * SLOT_CHUNK;
+                let hi = (lo + SLOT_CHUNK).min(written);
+                if let Some(chunk_slots) = active_slots.get(lo..hi) {
+                    for &(at, value) in chunk_slots {
+                        let off = usize_of(at, "chained fixup slot")?;
+                        let local = off.saturating_sub(base);
+                        if let Some(cell) = slice.get_mut(local..local + 8) {
+                            cell.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+        let result = done.iter().copied().flatten().try_for_each(|res| res);
+        done.free();
+        result?;
+    } else if let Some(active_slots) = slots.get(..written) {
+        for &(at, value) in active_slots {
+            bytes::set64(out, usize_of(file_of(at), "chained fixup slot")?, value);
+        }
     }
-    out.extend_from_slice(&link);
-    times.write_ns = runner.now_ns().saturating_sub(t_write);
+    times.write_ns = runner.now_ns().saturating_sub(t_write).saturating_sub(direct_reloc_ns);
 
-    // The identity of the content, then the signature over every byte before it.
+    // Parallel BLAKE3 Merkle subtree `LC_UUID` (bit-for-bit identical to sequential `Hasher::new`),
+    // then parallel 4 KiB SHA-256 `LC_CODE_SIGNATURE`.
     let t_uuid = runner.now_ns();
-    let mut hasher = Hasher::new(UUID_DOMAIN);
-    hasher.update(seed);
-    hasher.update(&out[..]);
-    let digest = hasher.finish().0;
+    let hash_input = out.get(..code_limit_usize).unwrap_or(&[]);
+    let digest = parallel_blake3_seeded(UUID_DOMAIN, seed, hash_input, runner);
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&digest[..16]);
-    out[uuid_at..uuid_at + 16].copy_from_slice(&uuid);
+    if let Some(dst) = out.get_mut(uuid_at..uuid_at + 16) {
+        dst.copy_from_slice(&uuid);
+    }
     times.uuid_ns = runner.now_ns().saturating_sub(t_uuid);
 
     let t_sign = runner.now_ns();
-    sign::sign_par(out, identifier, text_size, !library, runner);
-    if late {
-        let (at, value) = slots[slots.len() - 1];
-        bytes::set64(out, file_of(at) as usize, value);
+    sign::sign_cap(out, identifier, text_size, !is_dylib, runner);
+    if late
+        && let Some(&(at, value)) = slots.last()
+    {
+        bytes::set64(out, usize_of(file_of(at), "chained fixup slot")?, value);
     }
     times.sign_ns = runner.now_ns().saturating_sub(t_sign);
     Ok(uuid)
 }
 
 /// The segments in load-command order with `__LINKEDIT` last, as the chained fixups count them.
-fn segs_with_linkedit<'a>(segs: &[Seg], end: u64, alloc: Alloc<'a>) -> AVec<'a, Seg> {
-    let mut all: AVec<'a, Seg> = Vec::with_capacity_in(segs.len() + 1, alloc);
+fn segs_with_linkedit(segs: &[Seg], end: u64) -> CapVec<Seg> using alloc: Alloc<'_> {
+    let mut all = CapVec::with_capacity(segs.len() + 1);
     all.extend_from_slice(segs);
     all.push(Seg { name: "__LINKEDIT", vm: end, vm_size: 0, file: 0, file_size: 0, prot: VM_PROT_READ, flags: 0, fixups: false });
     all
+}
+
+const MACHO_AUX_DIGEST_DOMAIN: &str = "blaze-export macho aux digest 1";
+const CS_HASHTYPE_SHA256: u8 = 2;
+
+/// Computes the deterministic BLAKE3 digest of writer-owned non-text Mach-O metadata
+/// (`EhSections`, deduplicated `symbol_names`, and code-signature `identifier`) for
+/// [`SlotTable::from_laid`] and [`DeltaPlan::plan_from_laid`].
+pub fn macho_aux_digest(
+    eh: &EhSections,
+    symbol_names: &[(Symbol, &str)],
+    identifier: &str,
+    alloc: Alloc<'_>,
+) -> [u8; 32] {
+    let mut h = Hasher::new(MACHO_AUX_DIGEST_DOMAIN);
+    h.update(&eh.eh_frame_at.to_le_bytes());
+    h.update(&u64::try_from(eh.eh_frame.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(eh.eh_frame.as_slice());
+    h.update(&eh.except_tab_at.to_le_bytes());
+    h.update(&u64::try_from(eh.except_tab.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(eh.except_tab.as_slice());
+    h.update(&eh.unwind_info_at.to_le_bytes());
+    h.update(&u64::try_from(eh.unwind_info.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(eh.unwind_info.as_slice());
+    h.update(&u64::try_from(identifier.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(identifier.as_bytes());
+
+    with alloc = alloc {
+        let mut canon = CapVec::with_capacity(symbol_names.len());
+        for &(sym, name) in symbol_names {
+            let (slen, _) = sanitized_info(name);
+            if slen > 0 {
+                canon.push((sym, name));
+            }
+        }
+        canon.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        dedup_by(&mut canon, |later, kept| later.0 == kept.0);
+        h.update(&u64::try_from(canon.len()).unwrap_or(u64::MAX).to_le_bytes());
+        for &(sym, name) in canon.iter() {
+            h.update(&sym.0);
+            h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+        canon.free();
+    }
+    h.finish().0
+}
+
+#[inline]
+fn read_le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    let slice = bytes.get(at..end)?;
+    let arr = <[u8; 4]>::try_from(slice).ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_le_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    let slice = bytes.get(at..end)?;
+    let arr = <[u8; 8]>::try_from(slice).ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+#[inline]
+fn read_be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    let slice = bytes.get(at..end)?;
+    let arr = <[u8; 4]>::try_from(slice).ok()?;
+    Some(u32::from_be_bytes(arr))
+}
+
+#[inline]
+fn read_be_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    let slice = bytes.get(at..end)?;
+    let arr = <[u8; 8]>::try_from(slice).ok()?;
+    Some(u64::from_be_bytes(arr))
+}
+
+#[inline]
+fn name16_eq(field: &[u8], expected: &[u8]) -> bool {
+    if field.len() != 16 || expected.len() > 16 {
+        return false;
+    }
+    let (Some(head), Some(tail)) = (field.get(..expected.len()), field.get(expected.len()..)) else {
+        return false;
+    };
+    head == expected && tail.iter().all(|&b| b == 0)
+}
+
+#[inline]
+fn mark_dirty_pages(start: usize, len: usize, page_bytes: usize, dirty_pages: &mut CapVec<usize>) using alloc: Alloc<'_> {
+    if len == 0 || page_bytes == 0 {
+        return;
+    }
+    let first = start / page_bytes;
+    let last = start.saturating_add(len.saturating_sub(1)) / page_bytes;
+    for p in first..=last {
+        dirty_pages.push(p);
+    }
+}
+
+struct ParsedMachoPatchLayout {
+    text_sect_off: usize,
+    text_sect_size: usize,
+    uuid_off: Option<usize>,
+    code_limit: usize,
+    page_bytes: usize,
+    n_code_slots: usize,
+    hash_table_off: usize,
+}
+
+fn inspect_macho_for_patch(
+    image: &[u8],
+    plan: &DeltaPlan<'_>,
+) -> Result<ParsedMachoPatchLayout, PatchSkipReason> {
+    if image.is_empty() {
+        return Err(PatchSkipReason::MissingExistingImage);
+    }
+    let magic = read_le_u32(image, 0).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let cputype = read_le_u32(image, 4).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let filetype = read_le_u32(image, 12).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let ncmds = read_le_u32(image, 16).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let sizeofcmds_u32 = read_le_u32(image, 20).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || filetype != MH_EXECUTE {
+        return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+    }
+    let sizeofcmds = usize::try_from(sizeofcmds_u32)
+        .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    let cmds_end = 32usize
+        .checked_add(sizeofcmds)
+        .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+    if cmds_end > image.len() {
+        return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+    }
+
+    let mut text_seg_filesize: Option<u64> = None;
+    let mut text_sect: Option<(u64, u64)> = None;
+    let mut uuid_off: Option<usize> = None;
+    let mut sig_cmd: Option<(usize, usize)> = None;
+
+    let mut at = 32usize;
+    for _ in 0..ncmds {
+        let cmd = read_le_u32(image, at).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        let cmdsize_u32 = read_le_u32(image, at.saturating_add(4))
+            .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        let cmdsize = usize::try_from(cmdsize_u32)
+            .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        let next = at
+            .checked_add(cmdsize)
+            .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+        if cmdsize < 8 || !cmdsize.is_multiple_of(8) || next > cmds_end {
+            return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+        }
+
+        match cmd {
+            LC_SEGMENT_64 => {
+                if cmdsize < 72 {
+                    return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+                }
+                let seg_name = image
+                    .get(at.saturating_add(8)..at.saturating_add(24))
+                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                let fileoff = read_le_u64(image, at.saturating_add(40))
+                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                let filesize = read_le_u64(image, at.saturating_add(48))
+                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                let nsects_u32 = read_le_u32(image, at.saturating_add(64))
+                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                let nsects = usize::try_from(nsects_u32)
+                    .map_err(|_| PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                let expect_size = 72usize
+                    .checked_add(nsects.checked_mul(80).ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?)
+                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                if cmdsize != expect_size {
+                    return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+                }
+                if name16_eq(seg_name, b"__TEXT") {
+                    if fileoff != 0 || usize::try_from(filesize).is_err() {
+                        return Err(PatchSkipReason::TextOffsetMismatch);
+                    }
+                    text_seg_filesize = Some(filesize);
+                    for k in 0..nsects {
+                        let s = at.saturating_add(72).saturating_add(k.saturating_mul(80));
+                        let sect_name = image
+                            .get(s..s.saturating_add(16))
+                            .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                        if name16_eq(sect_name, b"__text") {
+                            let sect_size = read_le_u64(image, s.saturating_add(40))
+                                .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?;
+                            let sect_off = u64::from(
+                                read_le_u32(image, s.saturating_add(48))
+                                    .ok_or(PatchSkipReason::HeaderOrLoadCommandMismatch)?,
+                            );
+                            text_sect = Some((sect_off, sect_size));
+                        }
+                    }
+                }
+            }
+            LC_UUID => {
+                if cmdsize != 24 {
+                    return Err(PatchSkipReason::HeaderOrLoadCommandMismatch);
+                }
+                uuid_off = Some(at.saturating_add(8));
+            }
+            LC_CODE_SIGNATURE => {
+                if cmdsize != 16 {
+                    return Err(PatchSkipReason::SignatureMissing);
+                }
+                let dataoff = usize::try_from(
+                    read_le_u32(image, at.saturating_add(8)).ok_or(PatchSkipReason::SignatureMissing)?,
+                )
+                .map_err(|_| PatchSkipReason::SignatureMissing)?;
+                let datasize = usize::try_from(
+                    read_le_u32(image, at.saturating_add(12)).ok_or(PatchSkipReason::SignatureMissing)?,
+                )
+                .map_err(|_| PatchSkipReason::SignatureMissing)?;
+                sig_cmd = Some((dataoff, datasize));
+            }
+            _ => {}
+        }
+        at = next;
+    }
+
+    let text_seg_len = text_seg_filesize.ok_or(PatchSkipReason::TextOffsetMismatch)?;
+    let (sect_off_u64, sect_size_u64) = text_sect.ok_or(PatchSkipReason::TextOffsetMismatch)?;
+    if sect_off_u64 != plan.text_at || sect_size_u64 != plan.text_len {
+        return Err(PatchSkipReason::TextOffsetMismatch);
+    }
+    let text_sect_off = usize::try_from(sect_off_u64).map_err(|_| PatchSkipReason::TextOffsetMismatch)?;
+    let text_sect_size = usize::try_from(sect_size_u64).map_err(|_| PatchSkipReason::TextOffsetMismatch)?;
+    let text_sect_end = text_sect_off
+        .checked_add(text_sect_size)
+        .ok_or(PatchSkipReason::TextOffsetMismatch)?;
+    if text_sect_end > image.len() {
+        return Err(PatchSkipReason::TextOffsetMismatch);
+    }
+
+    // Validate `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` SHA-256 slot table).
+    let (sig_off, sig_size) = sig_cmd.ok_or(PatchSkipReason::SignatureMissing)?;
+    let sig_end = sig_off.checked_add(sig_size).ok_or(PatchSkipReason::SignatureMissing)?;
+    if !sig_off.is_multiple_of(sign::ALIGNMENT) || sig_end != image.len() || text_sect_end > sig_off || cmds_end > sig_off {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let sig_blob = image.get(sig_off..sig_end).ok_or(PatchSkipReason::SignatureMissing)?;
+    if sig_blob.len() < sign::BLOB_HEADER {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let sb_magic = read_be_u32(sig_blob, 0).ok_or(PatchSkipReason::SignatureMissing)?;
+    let sb_len = usize::try_from(read_be_u32(sig_blob, 4).ok_or(PatchSkipReason::SignatureMissing)?)
+        .map_err(|_| PatchSkipReason::SignatureMissing)?;
+    let sb_count = read_be_u32(sig_blob, 8).ok_or(PatchSkipReason::SignatureMissing)?;
+    let index_end = usize::try_from(sb_count).ok().and_then(|count| count.checked_mul(8))
+        .and_then(|bytes| 12usize.checked_add(bytes)).ok_or(PatchSkipReason::SignatureMissing)?;
+    if sb_magic != sign::SUPER_BLOB || sb_len > sig_size || sb_count == 0 || index_end > sb_len {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let mut cd_rel: Option<usize> = None;
+    let bounded_count = usize::try_from(sb_count).unwrap_or(0).min(16);
+    for i in 0..bounded_count {
+        let idx_off = 12usize.saturating_add(i.saturating_mul(8));
+        let slot_type = read_be_u32(sig_blob, idx_off).ok_or(PatchSkipReason::SignatureMissing)?;
+        let slot_off = read_be_u32(sig_blob, idx_off.saturating_add(4))
+            .ok_or(PatchSkipReason::SignatureMissing)?;
+        if slot_type == 0 {
+            cd_rel = usize::try_from(slot_off).ok();
+            break;
+        }
+    }
+    let cd_rel_off = cd_rel.ok_or(PatchSkipReason::SignatureMissing)?;
+    let cd_abs_off = sig_off.checked_add(cd_rel_off).ok_or(PatchSkipReason::SignatureMissing)?;
+    if cd_rel_off < index_end {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let cd_slice = image.get(cd_abs_off..sig_off + sb_len).ok_or(PatchSkipReason::SignatureMissing)?;
+    if cd_slice.len() < sign::DIRECTORY_HEADER {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+
+    let cd_magic = read_be_u32(cd_slice, 0).ok_or(PatchSkipReason::SignatureMissing)?;
+    let cd_length = usize::try_from(read_be_u32(cd_slice, 4).ok_or(PatchSkipReason::SignatureMissing)?)
+        .map_err(|_| PatchSkipReason::SignatureMissing)?;
+    let cd_version = read_be_u32(cd_slice, 8).ok_or(PatchSkipReason::SignatureMissing)?;
+    let hash_offset = usize::try_from(read_be_u32(cd_slice, 16).ok_or(PatchSkipReason::SignatureMissing)?)
+        .map_err(|_| PatchSkipReason::SignatureMissing)?;
+    let n_special_slots = read_be_u32(cd_slice, 24).ok_or(PatchSkipReason::SignatureMissing)?;
+    let n_code_slots = usize::try_from(read_be_u32(cd_slice, 28).ok_or(PatchSkipReason::SignatureMissing)?)
+        .map_err(|_| PatchSkipReason::SignatureMissing)?;
+    let code_limit_32 = u64::from(read_be_u32(cd_slice, 32).ok_or(PatchSkipReason::SignatureMissing)?);
+    let hash_size = *cd_slice.get(36).ok_or(PatchSkipReason::SignatureMissing)?;
+    let hash_type = *cd_slice.get(37).ok_or(PatchSkipReason::SignatureMissing)?;
+    let page_shift = *cd_slice.get(39).ok_or(PatchSkipReason::SignatureMissing)?;
+    let code_limit_64 = read_be_u64(cd_slice, 56).ok_or(PatchSkipReason::SignatureMissing)?;
+    let exec_seg_limit = read_be_u64(cd_slice, 72).ok_or(PatchSkipReason::SignatureMissing)?;
+
+    if cd_magic != sign::CODE_DIRECTORY
+        || cd_length < sign::DIRECTORY_HEADER
+        || cd_length > cd_slice.len()
+        || n_special_slots != 0
+        || usize::from(hash_size) != sign::HASH
+        || hash_type != CS_HASHTYPE_SHA256
+        || page_shift == 0
+        || page_shift > 20
+    {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let page_bytes = 1usize
+        .checked_shl(u32::from(page_shift))
+        .ok_or(PatchSkipReason::SignatureMissing)?;
+    let effective_limit = if code_limit_64 != 0 { code_limit_64 } else { code_limit_32 };
+    let sig_off_u64 = u64::try_from(sig_off).map_err(|_| PatchSkipReason::SignatureMissing)?;
+    if effective_limit != sig_off_u64 {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    if cd_version >= sign::VERSION && exec_seg_limit != text_seg_len {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    if n_code_slots != sig_off.div_ceil(page_bytes) {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let hash_table_len = n_code_slots
+        .checked_mul(sign::HASH)
+        .ok_or(PatchSkipReason::SignatureMissing)?;
+    let hash_table_end = hash_offset
+        .checked_add(hash_table_len)
+        .ok_or(PatchSkipReason::SignatureMissing)?;
+    if hash_offset < sign::DIRECTORY_HEADER || hash_table_end > cd_length {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let hash_table_off = cd_abs_off
+        .checked_add(hash_offset)
+        .ok_or(PatchSkipReason::SignatureMissing)?;
+
+    Ok(ParsedMachoPatchLayout {
+        text_sect_off,
+        text_sect_size,
+        uuid_off,
+        code_limit: sig_off,
+        page_bytes,
+        n_code_slots,
+        hash_table_off,
+    })
+}
+
+/// Attempts an in-place Mach-O delta patch-link over `existing_image` using `plan`:
+///
+/// 1. Validates the Mach-O header, `__TEXT,__text` file offset/size, and `LC_CODE_SIGNATURE`
+///    `CS_CodeDirectory` (`CSMAGIC_CODEDIRECTORY`, `pageSize`, `nCodeSlots`, `hashOffset`,
+///    `hashType == SHA-256`, `execSegLimit`).
+/// 2. Pre-validates every patch slot in `plan` before mutating any byte (all-or-nothing, Rule 3).
+/// 3. Overwrites ONLY the changed function bytes inside `__TEXT,__text`.
+/// 4. When `uuid_seed` is `Some(seed)` and at least one function changed, recomputes `LC_UUID`
+///    identically to [`write_native_par`] and marks the UUID page(s) dirty.
+/// 5. Recomputes ONLY the deduplicated sorted set of touched `1 << pageSize` (4 KiB) SHA-256
+///    page hashes directly into the `CodeDirectory` slot table.
+///
+/// Never silently falls back (Rule 3): returns [`PatchOutcome::NeedFullLink`] with a typed
+/// [`PatchSkipReason`] whenever an in-place patch cannot safely apply.
+pub fn try_patch_macho_in_place(
+    existing_image: &mut [u8],
+    plan: &DeltaPlan<'_>,
+    uuid_seed: Option<&[u8; 32]>,
+    alloc: Alloc<'_>,
+) -> Result<PatchOutcome, ExportError> {
+    try_patch_macho_observed(existing_image, plan, uuid_seed, &mut |_| {}, alloc)
+}
+
+/// Events name completed phases and the exact byte ranges written by the patcher.
+pub(crate) enum PatchEvent {
+    Validated,
+    Written { offset: usize, len: usize },
+    SlotsPatched,
+    UuidUpdated,
+    Signed,
+}
+
+pub(crate) fn try_patch_macho_observed(
+    existing_image: &mut [u8],
+    plan: &DeltaPlan<'_>,
+    uuid_seed: Option<&[u8; 32]>,
+    observe: &mut impl FnMut(PatchEvent),
+    alloc: Alloc<'_>,
+) -> Result<PatchOutcome, ExportError> {
+    with alloc = alloc {
+        patch_macho_in_place(existing_image, plan, uuid_seed, observe)
+    }
+}
+
+fn patch_macho_in_place(
+    existing_image: &mut [u8],
+    plan: &DeltaPlan<'_>,
+    uuid_seed: Option<&[u8; 32]>,
+    observe: &mut impl FnMut(PatchEvent),
+) -> Result<PatchOutcome, ExportError> using alloc: Alloc<'_> {
+    let parsed = match inspect_macho_for_patch(existing_image, plan) {
+        Ok(p) => p,
+        Err(reason) => return Ok(PatchOutcome::NeedFullLink { reason }),
+    };
+
+    let text_end = parsed
+        .text_sect_off
+        .saturating_add(parsed.text_sect_size);
+    if uuid_seed.is_some() && !plan.is_empty() && parsed.uuid_off.is_none() {
+        return Ok(PatchOutcome::NeedFullLink {
+            reason: PatchSkipReason::HeaderOrLoadCommandMismatch,
+        });
+    }
+
+    // Pre-validate EVERY patch slot before mutating `existing_image` (atomic all-or-nothing).
+    for idx in 0..plan.patches_len() {
+        let Some((slot, bytes)) = plan.patch(idx) else {
+            return Ok(PatchOutcome::NeedFullLink {
+                reason: PatchSkipReason::RelocLayoutChanged,
+            });
+        };
+        let (Ok(off), Ok(cap)) = (usize::try_from(slot.file_offset), usize::try_from(slot.slot_cap)) else {
+            return Ok(PatchOutcome::NeedFullLink {
+                reason: PatchSkipReason::TextOffsetMismatch,
+            });
+        };
+        let Some(end) = off.checked_add(bytes.len()) else {
+            return Ok(PatchOutcome::NeedFullLink {
+                reason: PatchSkipReason::TextOffsetMismatch,
+            });
+        };
+        let Some(cap_end) = off.checked_add(cap) else {
+            return Ok(PatchOutcome::NeedFullLink {
+                reason: PatchSkipReason::TextOffsetMismatch,
+            });
+        };
+        if bytes.len() > cap || off < parsed.text_sect_off || end > text_end || cap_end > text_end {
+            return Ok(PatchOutcome::NeedFullLink {
+                reason: PatchSkipReason::TextOffsetMismatch,
+            });
+        }
+    }
+
+    observe(PatchEvent::Validated);
+    if plan.is_empty() {
+        return Ok(PatchOutcome::Patched { patched_fns: 0, rehashed_pages: 0 });
+    }
+
+    let mut dirty_pages = LinearGuard::new(
+        CapVec::with_capacity(plan.patches_len().saturating_mul(2)),
+        move |v| v.drop_with(alloc),
+    );
+
+    // Overwrite ONLY the changed function slots inside `__TEXT,__text`.
+    for idx in 0..plan.patches_len() {
+        let Some((slot, bytes)) = plan.patch(idx) else {
+            continue;
+        };
+        let Ok(off) = usize::try_from(slot.file_offset) else {
+            continue;
+        };
+        let Some(end) = off.checked_add(bytes.len()) else {
+            continue;
+        };
+        if let Some(dst) = existing_image.get_mut(off..end) {
+            dst.copy_from_slice(bytes);
+            observe(PatchEvent::Written { offset: off, len: bytes.len() });
+            mark_dirty_pages(off, bytes.len(), parsed.page_bytes, &mut dirty_pages);
+        }
+    }
+
+    observe(PatchEvent::SlotsPatched);
+    // Optionally refresh `LC_UUID` identically to `write_native_par` and mark its page(s) dirty.
+    if let (Some(seed), Some(uoff)) = (uuid_seed, parsed.uuid_off) {
+        let Some(uend) = uoff.checked_add(16) else {
+            return Ok(PatchOutcome::NeedFullLink {
+                reason: PatchSkipReason::HeaderOrLoadCommandMismatch,
+            });
+        };
+        if let Some(uuid_slot) = existing_image.get_mut(uoff..uend) {
+            uuid_slot.fill(0);
+        }
+        if let Some(payload) = existing_image.get(..parsed.code_limit) {
+            let mut hasher = Hasher::new(UUID_DOMAIN);
+            hasher.update(seed);
+            hasher.update(payload);
+            let digest = hasher.finish().0;
+            if let Some(uuid_slot) = existing_image.get_mut(uoff..uend)
+                && let Some(first16) = digest.get(..16)
+            {
+                uuid_slot.copy_from_slice(first16);
+                observe(PatchEvent::Written { offset: uoff, len: 16 });
+                mark_dirty_pages(uoff, 16, parsed.page_bytes, &mut dirty_pages);
+            }
+        }
+    }
+
+    observe(PatchEvent::UuidUpdated);
+    // Deduplicate & sort touched 4 KiB page indices, then re-hash ONLY those `k` pages into the
+    // `CS_CodeDirectory` SHA-256 slot table!
+    dirty_pages.sort_unstable();
+    dedup_by(&mut dirty_pages, |a, b| a == b);
+
+    for &page in dirty_pages.iter() {
+        if page >= parsed.n_code_slots {
+            return Ok(PatchOutcome::NeedFullLink {
+                reason: PatchSkipReason::SignatureMissing,
+            });
+        }
+        let written = sign::refresh_page(existing_image, parsed.code_limit, parsed.hash_table_off, page, parsed.page_bytes);
+        observe(PatchEvent::Written { offset: written.start, len: written.len() });
+    }
+    observe(PatchEvent::Signed);
+
+    Ok(PatchOutcome::Patched {
+        patched_fns: plan.patches_len(),
+        rehashed_pages: dirty_pages.len(),
+    })
+}
+
+#[cfg(test)]
+mod par_tests {
+    use core::fmt::Write as _;
+
+    use super::*;
+    use blaze_code::record::{Space, Target};
+    use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
+    use blaze_tier::record::{
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encode,
+        read as read_v2, seal,
+    };
+    use crate::input::{
+        Data, DataPlace, DataWord, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier,
+    };
+    use crate::tests::ThreadExportRunner;
+    use blaze_own::FixedString;
+    use crate::{check, export_records_par};
+
+    struct MachoTestDeclares;
+    impl Declares for MachoTestDeclares {
+        fn declared(&self, t: Target) -> Option<Declare<'_>> {
+            match t.space {
+                Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
+                Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
+                Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
+                Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
+                Space::Outside | Space::WeakOutside => None,
+            }
+        }
+    }
+
+    fn push_outside(r: &mut Emitted<'_>, name: &str) -> u32 {
+        let sym = Symbol::of_name(name);
+        let idx = u32::try_from(r.targets.len()).unwrap();
+        r.targets.push(Target { space: Space::Outside, symbol: sym });
+        let at = u32::try_from(r.text.len()).unwrap();
+        let len = u32::try_from(name.len()).unwrap();
+        r.text.extend_from_slice(name.as_bytes());
+        r.names.push((sym, at, len));
+        idx
+    }
+
+    fn encode_test_record(record: Emitted<'_>) -> CapVec<u8> using alloc: Alloc<'_> {
+        let mut bytes = blaze_own::Vec::new_in(alloc);
+        encode(&seal(record).unwrap(), &mut bytes);
+        CapVec::from_slice(bytes.as_slice())
+    }
+
+    fn test_name(args: core::fmt::Arguments<'_>) -> FixedString<64> {
+        let mut name = FixedString::new();
+        name.write_fmt(args).unwrap();
+        name
+    }
+
+    #[test]
+    fn macho_write_native_par_is_byte_identical_across_worker_counts_with_fixups_eh_and_symtab() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            assert_macho_parallel_determinism();
+        }
+    }
+
+    fn assert_macho_parallel_determinism() using alloc: Alloc<'_> {
+        let main_sym = Symbol::of_name("main");
+        let pers_sym = Symbol::of_name("personality");
+        let ro_sym = Symbol::of_name("ro_table");
+        let rw_sym = Symbol::of_name("rw_table");
+
+        let mut records = CapVec::new();
+        let mut owned_names = CapVec::new();
+
+        // Personality (no frame)
+        {
+            let mut r = Emitted::new_in(alloc);
+            r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+            records.push((pers_sym, encode_test_record(r)));
+            owned_names.push((pers_sym, test_name(format_args!("rust_eh_personality"))));
+        }
+
+        // 700 functions (> STRTAB_CHUNK_SYMS = 512) with C imports, landing pads, NUL-containing
+        // and duplicate symbol names to exercise every parallel path in `eh_out` and `macho`.
+        let num_fns = 700usize;
+        for idx in 0..num_fns {
+            let sym = if idx == 0 {
+                main_sym
+            } else {
+                Symbol::of_name(test_name(format_args!("m_fn_{idx}")).as_str())
+            };
+            let mut r = Emitted::new_in(alloc);
+            r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes());
+            r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes());
+            let ext = push_outside(&mut r, if idx % 2 == 0 { "puts" } else { "exit" });
+            r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
+            r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
+            r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes());
+            r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: ext, addend: 0 });
+            r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: ext, addend: 0 });
+            let imm = u32::try_from(idx & 0xFFFF).unwrap();
+            r.code.extend_from_slice(&(0x5280_0000u32 | (imm << 5)).to_le_bytes());
+            for _ in 0..6 {
+                r.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+            }
+            r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+            r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+            if idx % 3 == 0 {
+                r.unwind_frame = Some(Frame { x_pairs: 0b00101, d_pairs: 0b0001 });
+                r.unwind.push(UnwindRow { start: 24, len: 12, landing: 52, action: Action::Cleanup });
+            } else {
+                r.unwind_frame = Some(Frame::PLAIN);
+            }
+            declare(&mut r, &MachoTestDeclares).unwrap();
+            records.push((sym, encode_test_record(r)));
+            let owned = if idx % 17 == 0 {
+                test_name(format_args!("crate::mod\0_fn_{idx}"))
+            } else {
+                test_name(format_args!("crate::mod_fn_{idx}"))
+            };
+            owned_names.push((sym, owned));
+            if idx == 5 {
+                // Duplicate symbol with lexicographically smaller name to verify deterministic dedup.
+                owned_names.push((sym, test_name(format_args!("aaa_canonical_name"))));
+            }
+        }
+
+        // Data items in BOTH `__DATA_CONST` (ReadOnly) and `__DATA` (Writable) with pointer fixups
+        // across multiple 16 KiB pages so per-segment chained fixups run across multiple segments.
+        let ro_bytes = CapVec::from_elem(0u8, 32 * 1024);
+        let rw_bytes = CapVec::from_elem(0u8, 32 * 1024);
+        let ro_words: [DataWord; 4] = core::array::from_fn(|p| DataWord {
+            at: u32::try_from(p * 8192).unwrap(),
+            target: Some(Target { space: Space::Func, symbol: main_sym }),
+            addend: 0,
+        });
+        let rw_words: [DataWord; 4] = core::array::from_fn(|p| DataWord {
+            at: u32::try_from(p * 8192).unwrap(),
+            target: Some(Target { space: Space::Static, symbol: ro_sym }),
+            addend: 0,
+        });
+        let data_items = [
+            Data {
+                target: Target { space: Space::Static, symbol: ro_sym },
+                bytes: ro_bytes.as_slice(),
+                align: 8,
+                words: &ro_words,
+                outside: &[],
+                place: DataPlace::ReadOnly,
+            },
+            Data {
+                target: Target { space: Space::Static, symbol: rw_sym },
+                bytes: rw_bytes.as_slice(),
+                align: 8,
+                words: &rw_words,
+                outside: &[],
+                place: DataPlace::Writable,
+            },
+        ];
+
+        let mut funcs = CapVec::with_capacity(records.len());
+        for (s, b) in records.iter() {
+            funcs.push(RecordFunction { symbol: *s, record: read_v2(b.as_slice()).unwrap(), tier: Tier::Fast });
+        }
+        let mut sym_names = CapVec::with_capacity(owned_names.len());
+        for (s, n) in owned_names.iter() {
+            sym_names.push((*s, n.as_str()));
+        }
+
+        let prog = RecordsProgramIn {
+            name: "macho_par_det",
+            functions: &funcs,
+            data: &data_items,
+            entry: Entry::CMain { main: main_sym },
+            panic: Panic::Unwind,
+            personality: Some(pers_sym),
+            tls: None,
+            profile: None,
+            natives: None,
+            exports: &[],
+            inits: &[],
+            bootstrap_init: None,
+            symbol_names: &sym_names,
+            producer: None,
+        };
+
+        let mut seq_out = blaze_own::Vec::new_in(alloc);
+        let (seq_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut seq_out, alloc, &SequentialExportRunner)
+            .expect("sequential Mach-O export");
+        check::macho(&seq_out).expect("sequential Mach-O validates");
+
+        for workers in [2usize, 4, 8] {
+            let mut par_out = blaze_own::Vec::new_in(alloc);
+            let runner = ThreadExportRunner::new_forced(workers);
+            let (par_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut par_out, alloc, &runner)
+                .expect("parallel Mach-O export");
+            assert_eq!(par_exp, seq_exp, "Mach-O Exported metadata mismatch at {workers} workers");
+            assert_eq!(
+                par_out.as_slice(),
+                seq_out.as_slice(),
+                "Mach-O bytes differ between sequential and {workers}-worker parallel write_native_par + eh_sections_with_par (Rule 25)"
+            );
+            check::macho(&par_out).expect("parallel Mach-O validates");
+        }
+        funcs.free();
+        sym_names.free();
+        owned_names.free();
+        records.drop_with_fn(alloc, |(_, bytes)| bytes.drop_with(alloc));
+        ro_bytes.free();
+        rw_bytes.free();
+    }
+
+    #[test]
+    fn macho_delta_patch_link_matches_full_rebuild_bit_for_bit_and_rejects_every_skip_reason() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            assert_macho_delta_matches_rebuild();
+        }
+    }
+
+    fn assert_macho_delta_matches_rebuild() using alloc: Alloc<'_> {
+        use crate::eh_out::{eh_room, eh_sections};
+        use crate::layout::{Member, lay_out};
+
+        fn make_fn_record(imm: u16, extra_nops: usize, call_target: Option<Symbol>) -> CapVec<u8> using alloc: Alloc<'_> {
+            let mut r = Emitted::new_in(alloc);
+            r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp fp, lr, [sp, #-16]!
+            r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov fp, sp
+            r.code.extend_from_slice(&(0x5280_0000u32 | (u32::from(imm) << 5)).to_le_bytes()); // mov w0, #imm
+            if let Some(target_sym) = call_target {
+                let at = u32::try_from(r.code.len()).unwrap();
+                r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes()); // adrp x16
+                r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes()); // ldr x16
+                r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes()); // blr x16
+                let t = u32::try_from(r.targets.len()).unwrap();
+                r.targets.push(Target { space: Space::Func, symbol: target_sym });
+                r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: t, addend: 0 });
+                r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
+            }
+            for _ in 0..extra_nops {
+                r.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()); // nop
+            }
+            r.code.extend_from_slice(&0xA8C1_7BFDu32.to_le_bytes()); // ldp fp, lr, [sp], #16
+            r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+            r.unwind_frame = Some(Frame::PLAIN);
+            declare(&mut r, &MachoTestDeclares).unwrap();
+            encode_test_record(r)
+        }
+
+        fn build_full<'a, 'r>(
+            syms: &[Symbol],
+            recs: &'r [CapVec<u8>],
+            data_items: &'r [Data<'r>],
+            main_sym: Symbol,
+            names: &[(Symbol, &str)],
+            seed: &[u8; 32],
+        ) -> (Laid<'a, 'r>, [u8; 32], CapVec<u8>) using alloc: Alloc<'a> {
+            let mut members = CapVec::with_capacity(recs.len());
+            for (s, b) in syms.iter().zip(recs.iter()) {
+                members.push(Member {
+                    symbol: *s,
+                    record: read_v2(b.as_slice()).unwrap(),
+                    tier: Some(Tier::Fast),
+                });
+            }
+            let tail = eh_room(&members, None, Platform::MacosArm64).unwrap();
+            let laid = lay_out(&members, data_items, main_sym, None, plan(), tail, alloc).unwrap();
+            let eh = eh_sections(&laid, &members, None, Platform::MacosArm64).unwrap();
+            let aux = macho_aux_digest(&eh, names, "delta_test", alloc);
+            let mut img = CapVec::new();
+            write_native(&laid, &eh, None, names, "delta_test", seed, &mut img).unwrap();
+            eh.free();
+            members.free();
+            (laid, aux, img)
+        }
+
+        let main_sym = Symbol::of_name("delta_main");
+        let callee_sym = Symbol::of_name("delta_callee_target");
+        let ro_sym = Symbol::of_name("delta_ro");
+
+        // 200 distinct functions (~200+ KiB binary -> > 50 4 KiB CodeDirectory pages).
+        let num_fns = 200usize;
+        let target_idx = 100usize;
+        let mut syms = CapVec::with_capacity(num_fns);
+        let mut base_recs = CapVec::with_capacity(num_fns);
+        let mut owned_names = CapVec::with_capacity(num_fns);
+
+        for idx in 0..num_fns {
+            let sym = if idx == 0 {
+                main_sym
+            } else if idx == 1 {
+                callee_sym
+            } else {
+                Symbol::of_name(test_name(format_args!("delta_fn_{idx}")).as_str())
+            };
+            syms.push(sym);
+            // Each function ~160 bytes (32 NOPs + prologue/call/epilogue) so image spans 50+ 4 KiB pages.
+            let call = if idx == 0 || idx == target_idx { Some(callee_sym) } else { None };
+            base_recs.push(make_fn_record(u16::try_from(idx + 1).unwrap(), 32, call));
+            owned_names.push((sym, test_name(format_args!("pkg::delta_fn_{idx}"))));
+        }
+
+        let ro_bytes = [0u8; 64];
+        let ro_words = [DataWord {
+            at: 0,
+            target: Some(Target { space: Space::Func, symbol: main_sym }),
+            addend: 0,
+        }];
+        let data_items = [Data {
+            target: Target { space: Space::Static, symbol: ro_sym },
+            bytes: &ro_bytes,
+            align: 8,
+            words: &ro_words,
+            outside: &[],
+            place: DataPlace::ReadOnly,
+        }];
+        let mut sym_names = CapVec::with_capacity(owned_names.len());
+        for (s, n) in owned_names.iter() {
+            sym_names.push((*s, n.as_str()));
+        }
+
+        let seed = [0x3Cu8; 32];
+        let (base_laid, base_aux, base_img) = build_full(&syms, &base_recs, &data_items, main_sym, &sym_names, &seed);
+        let base_facts = check::macho(&base_img).expect("baseline Mach-O valid");
+        assert!(base_facts.pages >= 10, "expected >= 10 4 KiB code-signature pages (got {})", base_facts.pages);
+
+        let prev_slots = SlotTable::from_laid(&base_laid, base_aux, alloc).expect("baseline SlotTable");
+        base_laid.free();
+
+        // 1. Edit ONE function (`target_idx`, same size, different immediate): full rebuild vs delta patch!
+        let mut edited_recs = CapVec::with_capacity(base_recs.len());
+        for (i, b) in base_recs.iter().enumerate() {
+            if i == target_idx {
+                edited_recs.push(make_fn_record(0xBEEF, 32, Some(callee_sym)));
+            } else {
+                edited_recs.push(CapVec::from_slice(b.as_slice()));
+            }
+        }
+        let (edited_laid, edited_aux, full_rebuild_img) = build_full(&syms, &edited_recs, &data_items, main_sym, &sym_names, &seed);
+        assert_ne!(base_img.as_slice(), full_rebuild_img.as_slice());
+
+        let delta_plan = DeltaPlan::plan_from_laid(&prev_slots, &edited_laid, edited_aux, alloc)
+            .expect("1-fn edit must produce a valid DeltaPlan");
+        assert_eq!(delta_plan.patches_len(), 1, "only the 1 edited function should be patched");
+
+        let mut patched_img = CapVec::from_slice(base_img.as_slice());
+        let outcome = try_patch_macho_in_place(patched_img.as_mut_slice(), &delta_plan, Some(&seed), alloc)
+            .expect("delta patch should not error");
+        match outcome {
+            PatchOutcome::Patched { patched_fns, rehashed_pages } => {
+                assert_eq!(patched_fns, 1);
+                assert!(
+                    rehashed_pages >= 1 && rehashed_pages <= 3,
+                    "must rehash only touched __text page(s) + UUID page (got {rehashed_pages} of {})",
+                    base_facts.pages
+                );
+            }
+            PatchOutcome::NeedFullLink { reason } => panic!("unexpected full link: {reason}"),
+        }
+        check::macho(&patched_img).expect("patched Mach-O must pass full signature + structure check");
+        assert_eq!(
+            patched_img.as_slice(),
+            full_rebuild_img.as_slice(),
+            "in-place Mach-O delta patch must be BIT-FOR-BIT IDENTICAL to full rebuild (including __text, LC_UUID, and entire SHA-256 CodeDirectory slot table!)"
+        );
+
+        // 2. Direct `plan_changed_members` (zero full relayout) with a SHRUNK function body:
+        //    pads trailing bytes in slot with ARM64 NOP (0xD503_201F) and rehashes ONLY touched pages!
+        let shrunk_rec = make_fn_record(0xCAFE, 20, Some(callee_sym));
+        let shrunk_member = [Member {
+            symbol: syms[target_idx],
+            record: read_v2(shrunk_rec.as_slice()).unwrap(),
+            tier: Some(Tier::Fast),
+        }];
+        let shrunk_plan = DeltaPlan::plan_changed_members(
+            &prev_slots,
+            &shrunk_member,
+            |_| None,
+            |_| None,
+            |_| None,
+            alloc,
+        )
+        .expect("shrunk member must fit in existing slot");
+        assert_eq!(shrunk_plan.patches_len(), 1);
+        let (pslot, pbytes) = shrunk_plan.patch(0).unwrap();
+        let orig_slot = prev_slots.slot_of(syms[target_idx]).unwrap();
+        assert!(pslot.code_len < orig_slot.code_len);
+        assert_eq!(u64::try_from(pbytes.len()).unwrap(), orig_slot.code_len);
+        // Trailing bytes past `pslot.code_len` must be ARM64 `NOP` (`0xD503_201F`).
+        for chunk in pbytes[usize::try_from(pslot.code_len).unwrap()..].chunks_exact(4) {
+            assert_eq!(chunk, &0xD503_201Fu32.to_le_bytes());
+        }
+        let mut shrunk_img = CapVec::from_slice(base_img.as_slice());
+        let shrunk_outcome = try_patch_macho_in_place(shrunk_img.as_mut_slice(), &shrunk_plan, None, alloc)
+            .expect("shrunk delta patch");
+        match shrunk_outcome {
+            PatchOutcome::Patched { patched_fns, rehashed_pages } => {
+                assert_eq!(patched_fns, 1);
+                assert!(rehashed_pages >= 1 && rehashed_pages <= 2);
+            }
+            PatchOutcome::NeedFullLink { reason } => panic!("unexpected full link on shrunk fn: {reason}"),
+        }
+        check::macho(&shrunk_img).expect("shrunk patched Mach-O must pass SHA-256 CodeDirectory verification");
+
+        // 3. Explicit negative controls (`PatchSkipReason` — Rule 3, zero silent fallbacks!).
+        // 3a. Empty image -> MissingExistingImage
+        assert_eq!(
+            try_patch_macho_in_place(&mut [], &delta_plan, None, alloc).unwrap(),
+            PatchOutcome::NeedFullLink { reason: PatchSkipReason::MissingExistingImage }
+        );
+        // 3b. Bad magic -> HeaderOrLoadCommandMismatch
+        let mut bad_hdr = CapVec::from_slice(base_img.as_slice());
+        bad_hdr[0] ^= 0xFF;
+        assert_eq!(
+            try_patch_macho_in_place(bad_hdr.as_mut_slice(), &delta_plan, None, alloc).unwrap(),
+            PatchOutcome::NeedFullLink { reason: PatchSkipReason::HeaderOrLoadCommandMismatch }
+        );
+        // 3c. Function grew past its aligned slot -> FunctionGrewPastSlot
+        let grown_rec = make_fn_record(0xDEAD, 80, Some(callee_sym));
+        let grown_member = [Member {
+            symbol: syms[target_idx],
+            record: read_v2(grown_rec.as_slice()).unwrap(),
+            tier: Some(Tier::Fast),
+        }];
+        let grown_err = expect_patch_skip(DeltaPlan::plan_changed_members(&prev_slots, &grown_member, |_| None, |_| None, |_| None, alloc));
+        assert!(matches!(
+            grown_err,
+            PatchSkipReason::FunctionGrewPastSlot { symbol, need, have }
+                if symbol == syms[target_idx] && need > have
+        ));
+        // 3d. Unknown function -> FunctionSetChanged
+        let unknown_member = [Member {
+            symbol: Symbol::of_name("brand_new_fn"),
+            record: read_v2(shrunk_rec.as_slice()).unwrap(),
+            tier: Some(Tier::Fast),
+        }];
+        assert_eq!(
+            expect_patch_skip(DeltaPlan::plan_changed_members(&prev_slots, &unknown_member, |_| None, |_| None, |_| None, alloc)),
+            PatchSkipReason::FunctionSetChanged
+        );
+        // 3e. Aux/symtab digest changed -> DataOrSymtabChanged
+        let mut diff_aux = edited_aux;
+        diff_aux[0] ^= 0x01;
+        assert_eq!(
+            expect_patch_skip(DeltaPlan::plan_from_laid(&prev_slots, &edited_laid, diff_aux, alloc)),
+            PatchSkipReason::DataOrSymtabChanged
+        );
+        // 3f. Corrupted CodeDirectory magic -> SignatureMissing
+        let mut bad_sig = CapVec::from_slice(base_img.as_slice());
+        // Locate SuperBlob magic `0xFADE_0CC0` at the tail and corrupt it.
+        let sb_magic = sign::SUPER_BLOB.to_be_bytes();
+        let sb_pos = bad_sig
+            .windows(4)
+            .rposition(|w| w == sb_magic)
+            .expect("SuperBlob magic present");
+        bad_sig[sb_pos] ^= 0xFF;
+        assert_eq!(
+            try_patch_macho_in_place(bad_sig.as_mut_slice(), &delta_plan, None, alloc).unwrap(),
+            PatchOutcome::NeedFullLink { reason: PatchSkipReason::SignatureMissing }
+        );
+        delta_plan.free();
+        shrunk_plan.free();
+        edited_laid.free();
+        edited_recs.drop_with_alloc_elems(alloc);
+        base_recs.drop_with_alloc_elems(alloc);
+        grown_rec.free();
+        shrunk_rec.free();
+        bad_sig.free();
+        bad_hdr.free();
+        shrunk_img.free();
+        patched_img.free();
+        full_rebuild_img.free();
+        base_img.free();
+        sym_names.free();
+        owned_names.free();
+        syms.free();
+    }
+
+    fn expect_patch_skip(result: Result<DeltaPlan<'_>, PatchSkipReason>) -> PatchSkipReason using alloc: Alloc<'_> {
+        match result {
+            Err(reason) => reason,
+            Ok(plan) => {
+                plan.free();
+                panic!("unexpected delta plan");
+            }
+        }
+    }
 }

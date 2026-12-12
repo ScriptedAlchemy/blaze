@@ -1,5 +1,5 @@
 //! ambient: what each crate takes from Rust's `std` and `alloc`, and from their collections, only
-//! goes down (docs/v2/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no
+//! goes down (docs/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no
 //! third-party crate; AGENTS.md nothing-ambient, rule 75). `DOC` below is what its usage error
 //! prints; it says what each count is, what the text scan misses, which code is a test's, and
 //! the rule.
@@ -21,7 +21,7 @@
 //! (AGENTS.md one-concept-one-home). A manifest is read by the small TOML reader here.
 
 /// What the usage error prints.
-const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and from their collections, only goes down (docs/v2/plan/design/bottom.md; AGENTS.md nothing-ambient, rule 75).
+const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and from their collections, only goes down (docs/plan/design/bottom.md; AGENTS.md nothing-ambient, rule 75).
 
     blaze run -q -p scripts --bin ambient -- '{"command": "check", "base": "<rev>"}'
     blaze run -q -p scripts --bin ambient -- '{"command": "write"}'
@@ -34,7 +34,7 @@ const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and 
                       files moved in whole from other crates as they stood at the base, less
                       those moved out, and no moved file holds more than it did (CI)
               write   write the list from the tree as it is
-              findings  print every site as a `blaze_script::finding` document (for `advise`)
+              findings  print every site as a `blaze_script::finding` document
               tests-check, tests-write, tests-report  the tests' count (D72), at the end
     root     the checkout (".")
     base      the commit the change is against, or null: its list (`git show`) holds every
@@ -123,8 +123,8 @@ use blaze_script::{
     git,
     input::{self, Fields, Input, InputError},
     ratchet::{
-        self, BaseError, Hit, Members, Moves, Since, Tests, added_lines, comment_end, crate_of, ident_len, is_ident, item_end, module_files, quote_end,
-        string_end, test_path, word_end,
+        self, APPS_MANIFEST, BaseError, Hit, Members, Moves, Since, Tests, Workspaces, added_lines, comment_end, crate_of, ident_len, is_ident, item_end,
+        module_files, quote_end, string_end, test_path, word_end,
     },
     read_text, universal_newlines,
 };
@@ -164,7 +164,7 @@ const SCRIPT: &str = "ambient";
 const LIST: &str = "tools/ratchets/std-alloc.txt";
 const TEST_DIRS: [&str; 2] = ["tests", "benches"];
 /// The crates whose collections are blaze's own: a name imported from one is not `std`'s.
-const OWN: [&str; 4] = ["blaze_own", "own", "blaze_mem", "blaze_hash"];
+const OWN: [&str; 5] = ["blaze_own", "bstd", "own", "blaze_mem", "blaze_hash"];
 /// The first segments of a path inside the crate: a name imported by one is the crate's.
 const LOCAL: [&str; 3] = ["crate", "self", "super"];
 /// The first segments under which a collection is `std`'s or `alloc`'s.
@@ -179,7 +179,7 @@ const DEFINING: [&str; 5] = ["struct", "enum", "union", "trait", "type"];
 /// The two forms of a crate root's attribute that make it `#![no_std]`.
 const NO_STD: [&str; 2] = ["#![no_std]", "#![cfg_attr(not(test), no_std)]"];
 /// What every message about a crate over its row ends with.
-const RULE: &str = "docs/v2/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no third-party crate; \
+const RULE: &str = "docs/plan/design/bottom.md: blaze's own code uses no `std`, no `alloc` and no third-party crate; \
                     AGENTS.md nothing-ambient (rule 75): the allocator is passed in and named";
 /// What to write instead, for each column's message.
 const INSTEAD_STD: &str = "take the item from `core` (`core::fmt`, `core::mem`), or from blaze's own crate for it \
@@ -187,11 +187,14 @@ const INSTEAD_STD: &str = "take the item from `core` (`core::fmt`, `core::mem`),
                            crate that is still on `std` and pass its result in";
 const INSTEAD_IS_STD: &str = "put `#![no_std]` at the crate's root, with `extern crate std;` under `#[cfg(test)]` if its \
                               tests need it: a new crate starts on `core` alone";
-const INSTEAD_ALLOC: &str = "use blaze-own's collections over `core::alloc::Allocator` (`blaze_own::Vec<T, A>`, \
-                             `Vec::with_capacity_in(n, alloc)`), the allocator passed in by the caller";
-const INSTEAD_VEC_BOX: &str = "use blaze-own's (`blaze_own::Vec<T, A>`, `Box<T, A>`, `String<A>`, `Rc`, `Arc`, \
-                               `SortedMap`, `VecDeque`) or blaze-hash's maps, each in the allocator the caller \
-                               passes: `use blaze_own::{Vec, Box};` makes the bare names blaze-own's in the file";
+const INSTEAD_ALLOC: &str = "use zero-stored-allocator branded collections: `bstd::brand::{UnmanagedVec, UnmanagedString}` + \
+                             `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, \
+                             FrameString, FrameMap}` + `&Arena<'a>` for bump/frame lifetimes (never store `<A: Allocator>`, \
+                             `Vec<T, A>`, `String<A>`, `AVec`, or `AString` in ADTs)";
+const INSTEAD_VEC_BOX: &str = "use zero-stored-allocator branded collections: `bstd::brand::{UnmanagedVec, UnmanagedString}` + \
+                               `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, \
+                               FrameString, FrameBox, FrameDeque, FrameMap, FrameSet, FrameSortedMap}` + `&Arena<'a>` for \
+                               bump/frame lifetimes (never introduce stored-allocator `<A: Allocator>` / `AVec` / `AString` ADTs)";
 /// The list's first lines.
 const HEADER: &str = "# What each crate takes from Rust's `std` and `alloc`, outside test code, by crate (its\n\
                       # directory under crates/): lines naming `std` as a path's first segment; 1 when the crate's\n\
@@ -199,7 +202,7 @@ const HEADER: &str = "# What each crate takes from Rust's `std` and `alloc`, out
                       # collection or owning pointer (`Vec`, `Box`, `String`, `Rc`, `Arc`, `BTreeMap`, `BTreeSet`,\n\
                       # `VecDeque`, `BinaryHeap`, `HashMap`, `HashSet`) not imported from blaze's own crates. Only shrinks;\n\
                       # a crate with no row is held to 0 in every column, except by a file moved in whole from another crate,\n\
-                      # counted as it stood at the base (docs/v2/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{\"command\": \"write\"}`), checked in CI.\n\
+                      # counted as it stood at the base (docs/plan/design/bottom.md). Written by scripts/src/bin/ambient.rs (`{\"command\": \"write\"}`), checked in CI.\n\
                       # crate\tstd\tis_std\talloc\tvec_box\n";
 
 struct Args {
@@ -217,6 +220,7 @@ impl Input for Args {
                 "command",
                 &[
                     "check",
+                    "check-all",
                     "write",
                     "findings",
                     "tests-check",
@@ -231,7 +235,6 @@ impl Input for Args {
                     "reach-report",
                     "reach-sites",
                     "producers-check",
-                    "producers-write",
                     "producers-sites",
                     "sansio-check",
                     "sansio-write",
@@ -302,8 +305,7 @@ impl Kind {
         }
     }
 
-    /// The kind as a finding (`blaze_script::finding`), for `advise`, which refines a line's by
-    /// tools/std-map.json's class of what it names.
+    /// The kind as a structured finding.
     const fn finding(self) -> finding::Kind {
         finding::Kind { name: self.name(), label: self.what(), rule: "75 nothing-ambient", instead: self.instead(), mechanical: false }
     }
@@ -444,7 +446,7 @@ fn module_decl(line: &str) -> Option<&str> {
 }
 
 /// Whether the crate root `text` says `#![no_std]` (or `#![cfg_attr(not(test), no_std)]`) at
-/// the start of a line: nostd.rs's pattern, `(?m)^#!\[(?:no_std|cfg_attr\(not\(test\), no_std\))\]`.
+/// the start of a line.
 fn declares_no_std(text: &str) -> bool {
     text.split('\n').any(|line| NO_STD.iter().any(|it| line.starts_with(it)))
 }
@@ -482,6 +484,8 @@ struct Scanned {
     test_producers: Vec<(usize, ProducerUse)>,
     /// Its text says `#![no_std]` (read for a test target's root).
     no_std: bool,
+    /// Its text mentions `sans_io` (avoids re-reading files without it in `sansio`).
+    has_sans_io_attr: bool,
 }
 
 /// One `mod <name>;` a file declares out of line.
@@ -568,6 +572,7 @@ fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
     (out.test_producers, out.producers) =
         producers::producer_uses(text).into_iter().partition(|(line, _)| whole || test[line - 1]);
     out.no_std = declares_no_std(text);
+    out.has_sans_io_attr = text.contains("sans_io");
     out
 }
 
@@ -889,7 +894,12 @@ fn path_file(parts: &[String], named: &str) -> String {
 fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeError> {
     let manifest = root.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest).map_err(|e| TreeError::Unreadable { path: "Cargo.toml".to_owned(), why: e.to_string() })?;
-    let members = Members::of(&text);
+    let apps_text = match std::fs::read_to_string(root.join(APPS_MANIFEST)) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(TreeError::Unreadable { path: APPS_MANIFEST.to_owned(), why: e.to_string() }),
+    };
+    let members = Workspaces::of(&text, apps_text.as_deref());
     let (mut sources, mut manifests) = (Vec::new(), Vec::new());
     let mut todo = vec![vec!["crates".to_owned()]];
     // Bounded: each directory is listed once, and links to directories are not followed.
@@ -901,7 +911,7 @@ fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeE
             let mut parts = dir.clone();
             parts.push(name.clone());
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            // A directory right under crates/ that the root workspace does not hold (its own
+            // A directory right under crates/ that neither workspace holds (its own
             // workspace, or a parked crate) is not the repository's code: not counted.
             if is_dir && parts.len() == 2 && !members.holds(&parts.join("/")) {
                 continue;
@@ -994,7 +1004,12 @@ struct Walked {
 /// Each crate's sites outside test code, in file and line order, its root's `is_std` first; a
 /// crate with none is absent.
 fn count(root: &Path) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
-    let Walked { scanned, skipped, packages, .. } = walk(root)?;
+    let walked = walk(root)?;
+    count_from(root, &walked)
+}
+
+fn count_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
+    let Walked { scanned, skipped, packages, .. } = walked;
     let mut out: BTreeMap<String, Vec<Site>> = BTreeMap::new();
     // A package under a `tests` or `benches` directory is a test's fixture, not a crate.
     for parts in packages.iter().filter(|it| !test_path(it)) {
@@ -1011,7 +1026,7 @@ fn count(root: &Path) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
         if found.sites.is_empty() || skipped.contains(&path) {
             continue;
         }
-        let krate = crate_of(root, &parts, &mut manifests);
+        let krate = crate_of(root, parts, &mut manifests);
         out.entry(krate)
             .or_default()
             .extend(found.sites.iter().map(|(line, kind)| Site { path: path.clone(), line: *line, what: *kind }));
@@ -1021,21 +1036,54 @@ fn count(root: &Path) -> Result<BTreeMap<String, Vec<Site>>, TreeError> {
 
 /// The tree's files scanned, and which are test code (see [`Walked`]).
 fn walk(root: &Path) -> Result<Walked, TreeError> {
-    let tests = Tests::new(SCRIPT);
     let (files, packages) = tree_files(root)?;
+    let n = files.len();
+    let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut raw_scanned: Vec<Option<Result<Scanned, TreeError>>> = (0..n).map(|_| None).collect();
+    let slots = std::sync::Mutex::new(&mut raw_scanned);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let files_ref = &files;
+            let next_ref = &next;
+            let slots_ref = &slots;
+            scope.spawn(move || {
+                let tests = Tests::new(SCRIPT);
+                let mut local: Vec<(usize, Result<Scanned, TreeError>)> = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let parts = &files_ref[idx];
+                    let path = parts.join("/");
+                    let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
+                    let res = std::fs::read(&full)
+                        .map_err(|e| TreeError::Unreadable { path, why: e.to_string() })
+                        .map(|bytes| {
+                            let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
+                            scan_file_with(&tests, &text)
+                        });
+                    local.push((idx, res));
+                }
+                if let Ok(mut guard) = slots_ref.lock() {
+                    for (idx, res) in local {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
     let known: BTreeSet<String> = files.iter().map(|it| it.join("/")).collect();
-    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::new();
+    let mut scanned: Vec<(Vec<String>, Scanned)> = Vec::with_capacity(n);
     // The files not counted: test code, and the modules it declares.
     let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut testing: BTreeSet<String> = BTreeSet::new();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for parts in files {
+    for (parts, item) in files.into_iter().zip(raw_scanned.into_iter()) {
+        let found = item.expect("every file index scanned")?;
         let path = parts.join("/");
-        let full = parts.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        // What is not UTF-8 becomes U+FFFD, as untyped.rs reads it.
-        let bytes = std::fs::read(&full).map_err(|e| TreeError::Unreadable { path: path.clone(), why: e.to_string() })?;
-        let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
-        let found = scan_file_with(&tests, &text);
         if test_path(&parts) || found.test {
             skipped.insert(path.clone());
         }
@@ -1043,11 +1091,11 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
             testing.insert(path.clone());
         }
         for decl in &found.mods {
-            let files = match &decl.path {
+            let mod_files = match &decl.path {
                 Some(named) => vec![path_file(&parts, named)],
                 None => module_files(&path, &decl.name, false).into(),
             };
-            for file in files {
+            for file in mod_files {
                 if !known.contains(&file) {
                     continue;
                 }
@@ -1322,6 +1370,33 @@ fn main_with(it: &Args) {
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
+    if it.command == "check-all" {
+        let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        let base = it.base.as_deref();
+        let mut failed: Vec<&'static str> = Vec::new();
+        if !check_std_alloc(&root, base, &walked) {
+            failed.push("std and alloc");
+        }
+        if !sansio::check_with_walked(&root, base, &walked) {
+            failed.push("sans-io and bare");
+        }
+        if !in_tests::check_with_walked(&root, base, &walked) {
+            failed.push("std and alloc in tests");
+        }
+        if !heap::check_with_walked(&root, base, &walked) {
+            failed.push("heap from nowhere");
+        }
+        if !reach::check_with_walked(&root, base, &walked) {
+            failed.push("ambient reach");
+        }
+        if !producers::check_with_walked(&root, base, &walked) {
+            failed.push("producer strings");
+        }
+        if !failed.is_empty() {
+            fail(SCRIPT, &format!("{} check(s) failed: {}", failed.len(), failed.join(", ")));
+        }
+        return;
+    }
     if it.command.starts_with("tests-") {
         in_tests::main_with(&it.command, it.base.as_deref(), &root);
         return;
@@ -1340,6 +1415,13 @@ fn main_with(it: &Args) {
     }
     if it.command.starts_with("sansio-") {
         sansio::main_with(&it.command, it.base.as_deref(), &root);
+        return;
+    }
+    if it.command == "check" {
+        let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        if !check_std_alloc(&root, it.base.as_deref(), &walked) {
+            std::process::exit(1);
+        }
         return;
     }
     let counts = count(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
@@ -1370,15 +1452,19 @@ fn main_with(it: &Args) {
         }
         return;
     }
+}
+
+fn check_std_alloc(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let counts = count_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let Some(listed) = read_text(&root.join(LIST)) else {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, since, moves) = match &it.base {
+    let (base_rows, since, moves) = match base {
         Some(base) => {
-            let (rows, since) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let (rows, since) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
             let moves = match rows {
-                Some(_) => ratchet::moves_since(&root, base, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
+                Some(_) => ratchet::moves_since(root, base, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
                     ratchet::by_file(&count(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))), |it| it.column())
                 })
                 .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
@@ -1400,9 +1486,10 @@ fn main_with(it: &Args) {
     if !wrong.is_empty() {
         let lines: Vec<String> = wrong.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
         eprintln!("{}", lines.join("\n"));
-        std::process::exit(1);
+        return false;
     }
     println!("{SCRIPT}: {}, each crate at its row in {LIST}", summary(&counts));
+    true
 }
 
 fn expect(holds: bool, what: &str) {
@@ -1694,7 +1781,7 @@ fn selftest() {
             && said[0].contains("`a` has 7 lines naming a collection of `std` or `alloc`")
             && said[0].contains("over its row's `vec_box` 6")
             && said[0].contains("new: crates/a/src/lib.rs:4)")
-            && said[0].contains("blaze_own::Vec<T, A>")
+            && said[0].contains("bstd::brand::{UnmanagedVec, UnmanagedString}")
             && said[0].contains("rule 75"),
         &format!("one collection added is caught and named: {said:?}"),
     );
@@ -1770,6 +1857,41 @@ fn selftest() {
             && parse_rows("\t1\t0\t0\t0\n").is_err(),
         "a bad row is refused, naming its line",
     );
+    // Dual-workspace union (`Cargo.toml` W1 + `apps/Cargo.toml` W2): a W2 crate excluded from W1
+    // stays gated through W2, while parked crates and `crates/harness` stay excluded from both.
+    let dual_tmp = TempDir::new("ambient-dual-selftest-").unwrap_or_else(|e| failed(&e));
+    let put_dual = |path: &str, text: &str| {
+        let full = dual_tmp.path().join(path);
+        let made = full.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&full, text));
+        made.unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &format!("{path} is not written: {e}")));
+    };
+    let w1_toml = "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/w2app\", \"crates/parked\", \"crates/harness\"]\n";
+    let w2_toml = "[workspace]\nmembers = [\"../crates/w2app\", \"../crates/harness/h-app\", \"my-app\"]\nexclude = [\"../crates/harness\"]\n";
+    put_dual("Cargo.toml", w1_toml);
+    put_dual(APPS_MANIFEST, w2_toml);
+    put_dual("crates/w1core/Cargo.toml", "[package]\nname = \"w1core\"\n");
+    put_dual("crates/w1core/src/lib.rs", "#![no_std]\n");
+    put_dual("crates/w2app/Cargo.toml", "[package]\nname = \"w2app\"\n");
+    put_dual("crates/w2app/src/lib.rs", "#![no_std]\nuse std::fs;\n");
+    put_dual("crates/parked/Cargo.toml", "[package]\nname = \"parked\"\n");
+    put_dual("crates/parked/src/lib.rs", uses_std);
+    let dual_ws = Workspaces::of(w1_toml, Some(w2_toml));
+    expect(
+        dual_ws.holds("crates/w1core")
+            && dual_ws.holds("crates/w2app")
+            && dual_ws.holds("crates/harness/h-app")
+            && dual_ws.holds("apps/my-app")
+            && !dual_ws.holds("crates/parked")
+            && !dual_ws.holds("crates/harness"),
+        &format!("dual-workspace membership union: {dual_ws:?}"),
+    );
+    let dual_counts = count(dual_tmp.path()).unwrap_or_else(|e| failed(&e));
+    expect(
+        dual_counts == BTreeMap::from([("w2app".to_owned(), sites_of("crates/w2app/src/lib.rs", &[(2, Kind::Std)]))]),
+        &format!("dual-workspace count gates W2 crates and skips parked: {}", shown(&dual_counts)),
+    );
+    drop(dual_tmp);
+
     in_tests::selftest();
     heap::selftest();
     reach::selftest();
@@ -1778,9 +1900,8 @@ fn selftest() {
     println!("{SCRIPT} selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+pub(crate) fn run_cli(args: &[String]) {
+    match args {
         [one] if one == "selftest" => selftest(),
         [one] => main_with(&input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -1795,6 +1916,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

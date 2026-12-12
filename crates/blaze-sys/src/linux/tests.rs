@@ -155,6 +155,7 @@ fn the_number_table_is_libcs() {
         ("DUP", libc::SYS_dup),
         ("DUP3", libc::SYS_dup3),
         ("PREADV", libc::SYS_preadv),
+        ("PWRITEV", libc::SYS_pwritev),
         ("FALLOCATE", libc::SYS_fallocate),
         ("MEMFD_CREATE", libc::SYS_memfd_create),
         ("MINCORE", libc::SYS_mincore),
@@ -201,6 +202,8 @@ fn the_number_table_is_libcs() {
         ("MOVE_MOUNT", libc::SYS_move_mount),
         ("MOUNT_SETATTR", libc::SYS_mount_setattr),
         ("PIVOT_ROOT", libc::SYS_pivot_root),
+        ("GETSID", libc::SYS_getsid),
+        ("GETCPU", libc::SYS_getcpu),
     ];
     // Every row of the table is checked, and in the table's order: a call added to one and
     // not the other fails here.

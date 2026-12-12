@@ -1,7 +1,7 @@
-//! `blaze export` (docs/v2/plan/design/bottom.md, section 11, "Commands"; run.md, "Export
+//! `blaze export` (docs/plan/design/bottom.md, section 11, "Commands"; run.md, "Export
 //! (writer, 2026-11-16)"): one native executable from the code records of everything a program
-//! reaches, which runs with no blaze on the machine. Written once, whole; not incremental; keeps
-//! nothing; nothing patches a file in place.
+//! reaches, which runs with no blaze on the machine. The Unix path API can reserve function
+//! slots and update an existing executable through a shared mapping.
 //!
 //! | module | what |
 //! |---|---|
@@ -24,9 +24,10 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod bytes;
+pub mod bundle;
 pub mod check;
 mod commands;
 pub mod eh_out;
@@ -34,35 +35,45 @@ pub mod elf;
 pub mod error;
 pub mod export;
 pub mod input;
+#[path = "incremental_host.rs"]
+pub mod incremental;
 pub mod layout;
-/// Direct `blaze-lir` -> Wasmtime 64 (`memory64`) compiler backend.
-pub mod lir_wasm64;
 pub mod macho;
 pub mod native_dylib;
 pub mod native_so;
 pub mod native_merge;
-pub mod optimized;
 pub mod par;
+pub mod pe;
 mod plant;
 pub mod sign;
 pub mod start;
-/// Wasmtime 64 (`memory64`) `.wasm` module writer & validator for Blaze's sans-IO host ring ABI.
-pub mod wasm64;
 
-pub use error::ExportError;
-pub use export::{Exported, Panics, export, export_par, export_with_native_exports};
-pub use par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
-pub use input::{CExport, Data, DataPlace, DataWord, Entry, Function, InitStatic, Panic, Platform, Profile, ProgramIn, Tier, TlsRuntime};
-pub use lir_wasm64::{
-    LirWasm64Error, LirWasm64Func, LirWasm64Global, LirWasm64GlobalValue, LirWasm64Import,
-    LirWasm64Module, LirWasm64RelocTarget, LirWasm64Static, LirWasm64StaticReloc,
-    compile_lir_wasm64,
+pub use blaze_tier::record::{
+    Declare as RecordDeclare, DeclaredKind as RecordDeclaredKind, Declares as RecordDeclares,
+    Emitted as TierEmitted, FormError, MAGIC as RECORD_MAGIC, RecordView, Reloc as TierReloc,
+    RelocKind as TierRelocKind, declare as declare_record, encode as encode_record,
+    read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
-pub use optimized::{Function02, ProgramIn02, export_optimized, v1_to_v2};
-pub use wasm64::{
-    HOST_IMPORT_COUNT, HOST_MODULE, ValType, Wasm64Check, Wasm64Data, Wasm64Error,
-    Wasm64ExportGlobal, Wasm64Exported, Wasm64Func, Wasm64Import, Wasm64Opts, Wasm64Program,
-    check_wasm64, export_wasm64, exports_func, imports_func,
+pub use error::ExportError;
+#[allow(unused_imports, reason = "The incremental path API is empty on hosts without the Unix writer.")]
+pub use incremental::api::*;
+pub use export::{
+    DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
+    export_records, export_records_dylib, export_records_dylib_par,
+    export_records_dylib_par_with_sections, export_records_dylib_with_sections,
+    export_records_macho_delta, export_records_par, export_records_par_macho_delta,
+    export_records_par_with_sections, export_records_par_with_slots, export_records_with_sections,
+    export_records_with_slots, materialize_record_bytes, raw_record_digest, read_macho_uuid,
+    read_producer, records_delta_inputs_digest, summarize_records_macho_delta,
+};
+pub use layout::{
+    DeltaPlan, GotSlot, PatchOutcome, PatchSkipReason, PatchedSlot, PlacedSection,
+    SLOT_TABLE_MAGIC, SlotEntry, SlotMeta, SlotTable, SlotTableCodecError, parse_link_section,
+};
+pub use par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
+pub use input::{
+    CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, Entry, InitStatic, Panic,
+    Platform, Profile, RecordFunction, RecordsProgramIn, SectionStatic, Tier, TlsRuntime,
 };
 
 #[cfg(test)]

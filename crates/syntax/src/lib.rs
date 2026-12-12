@@ -42,6 +42,7 @@ mod syntax_error;
 mod syntax_node;
 #[cfg(test)]
 mod tests;
+mod util;
 mod validation;
 
 pub mod algo;
@@ -59,8 +60,10 @@ use core::{cell::RefCell, marker::PhantomData};
 
 use blaze_mem::scratch::Scratch;
 
-use stdx::format_to;
+use crate::util::format_to;
 use std::sync::Arc;
+
+pub use crate::util::Either;
 
 pub use crate::{
     ast::{AstNode, AstToken},
@@ -75,7 +78,8 @@ pub use parser::{BlazeEdition, Edition, Extensions, LexedStr, SyntaxKind, T, Unk
 pub use parser::unescape;
 pub use crate::small_str::SmolStr;
 pub use syntax_tree::{
-    Direction, Expand, FlatTree, FlatTreeBuilder, IMAGE_LAYOUT, NodeOrToken, SyntaxText, Text,
+    Direction, Expand, FlatTree, FlatTreeBuilder, FlatTreeSink, IMAGE_LAYOUT, NodeOrToken,
+    SyntaxText, Text,
     TextRange, TextSize, TokenAtOffset, WalkEvent, api::Preorder,
 };
 

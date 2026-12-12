@@ -24,33 +24,38 @@
 //! Every wait is capped by the task's deadline, which, passing first, is
 //! [`RunFault::Stopped`].
 
+#[cfg(any(unix, windows))]
 use alloc::{string::String, vec::Vec};
 use core::alloc::Allocator;
 use core::{fmt, time::Duration};
 
 pub use blaze_core::linked::{
-    channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, Read, Write, whole_messages},
+    channel::{CHILD_FD, ChannelError, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write, whole_messages},
     run::{Input, Output, ParentDeath, Streams},
 };
+#[cfg(unix)]
+use blaze_core::linked::channel::{self, Channel, DeadlineFd};
+#[cfg(windows)]
+use blaze_core::linked::channel::DeadlinePipe;
+#[cfg(any(unix, windows))]
 use blaze_core::{
     Command, Sandbox,
     linked::{
         LinkError, LinkedChild,
-        channel::{self, Channel, DeadlineFd},
         run::{RunLink, start_run},
     },
-    wait::Deadline,
 };
+use blaze_core::wait::Deadline;
 
-use super::{DriverClock, Exit, Spawner, Waited};
-use crate::{
-    Stopped,
-    cx::Cx,
-    io::Io,
-    procs::ProcId,
-};
+#[cfg(any(unix, windows))]
+use super::DriverClock;
+use super::{Exit, Spawner, Waited};
+#[cfg(any(unix, windows))]
+use crate::{Stopped, io::Io};
+use crate::{cx::Cx, procs::ProcId};
 
 /// The span a run child's waits are named by in a [`Stopped::Deadline`].
+#[cfg(any(unix, windows))]
 const RUN_SPAN: &str = "bstd::procs run child";
 
 /// What to start: the program (a path, or a name found on `env`'s `PATH`), its `argv[0]`
@@ -119,54 +124,7 @@ pub struct DetachedSpec<'a> {
     pub dir: &'a str,
 }
 
-/// What a step on a run child was.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RunStep {
-    Start,
-    Recv,
-    Send,
-    Wait,
-    Kill,
-    /// SIGTERM sent to it ([`RunChild::terminate`]).
-    Terminate,
-    ReadOutput,
-}
-
-/// How a step on a run child failed.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
-pub enum RunFault {
-    /// blaze-core refused or failed it, saying `what`, with raw OS errno `os` (0 when none).
-    Host { what: &'static str, os: i32 },
-    /// The channel: torn, too long, hung up, a write past its deadline, a system error.
-    Channel(ChannelError),
-    /// The task's deadline passed first, or the task was cancelled.
-    Stopped(Stopped),
-}
-
-/// A step on a run child that failed: the step, the child (none before it started) and how.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
-pub struct RunError {
-    pub step: RunStep,
-    pub proc: Option<ProcId>,
-    pub fault: RunFault,
-}
-
-impl fmt::Display for RunError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.proc {
-            Some(proc) => write!(f, "bstd::procs run child {proc}, {:?}: ", self.step)?,
-            None => write!(f, "bstd::procs run child, {:?}: ", self.step)?,
-        }
-        match &self.fault {
-            RunFault::Host { what, os: 0 } => write!(f, "the host refused: {what}"),
-            RunFault::Host { what, os } => write!(f, "the host refused: {what}: {}", blaze_core::linked::OsError(*os)),
-            RunFault::Channel(error) => write!(f, "{error}"),
-            RunFault::Stopped(stopped) => write!(f, "{stopped}"),
-        }
-    }
-}
-
-impl core::error::Error for RunError {}
+pub use crate::procs::{RunError, RunFault, RunStep};
 
 /// A child's end: how it ended, and what is left of it ([`RunChild::Left`]: a served child's
 /// channel end, still read for what it wrote before its end; nothing for a simulation's).
@@ -220,6 +178,33 @@ pub trait RunChild: Sized {
         Ok(ChannelReady { readable: want_read, writable: want_write })
     }
 
+    /// Waits up to `deadline` multiplexed over this child's channel and an optional [`WakePipe`].
+    /// Default delegates to [`RunChild::wait_ready`] for simulated children.
+    fn wait_ready_or_wake(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        _wake: Option<&WakePipe>,
+        deadline: Deadline,
+    ) -> Result<(ChannelReady, bool), RunError> {
+        self.wait_ready(want_read, want_write, deadline).map(|r| (r, false))
+    }
+
+    /// Waits up to `deadline` multiplexed over this child's channel, an optional [`WakePipe`],
+    /// and an optional extra readable descriptor (e.g. a child PTY master fd). Default delegates
+    /// to [`RunChild::wait_ready_or_wake`] for simulated children.
+    fn wait_ready_or_wake_fd(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        _extra_read: Option<blaze_sys::Fd>,
+        deadline: Deadline,
+    ) -> Result<PollReady, RunError> {
+        let (channel, woken) = self.wait_ready_or_wake(want_read, want_write, wake, deadline)?;
+        Ok(PollReady { channel, woken, extra_readable: false })
+    }
+
     /// How it ended, by `deadline` (it is reaped, and only what it left is given), or the child
     /// back, still running. A wait that fails drops the child (native: killed and reaped).
     fn wait(self, deadline: Deadline) -> Result<RunWaited<Self>, RunError>;
@@ -236,14 +221,22 @@ pub trait RunChild: Sized {
 
 /// A started run child with no channel, running while this value lives. Dropped before its
 /// end, it is killed and reaped (blaze-core's `LinkedChild`).
+#[cfg(any(unix, windows))]
 pub struct Run {
     child: LinkedChild,
     own_group: bool,
     rest: Rest,
 }
 
+/// Unconstructible run child on targets without native linked-process spawning.
+#[cfg(not(any(unix, windows)))]
+pub struct Run {
+    never: core::convert::Infallible,
+}
+
 /// What of a run outlives its end: its id, the driver's clock and the starting task's deadline
 /// (every wait is capped by it).
+#[cfg(any(unix, windows))]
 struct Rest {
     proc: ProcId,
     io: Io,
@@ -252,24 +245,57 @@ struct Rest {
 
 /// A run started with its channel ([`Spawner::start_served`]): the only child the channel steps
 /// are offered on.
+#[cfg(unix)]
 pub struct Served {
     run: Run,
     channel: Channel,
 }
 
+/// Unconstructible served child on non-Unix targets until native served-process channels land
+/// (issue `#1389`).
+#[cfg(not(unix))]
+pub struct Served {
+    never: core::convert::Infallible,
+}
+
 /// What a served child leaves at its end: its channel's parent end, still read for what the
 /// child wrote before it ended (then [`Message::Closed`]), and the clock.
+#[cfg(unix)]
 pub struct ServedEnd {
     channel: Channel,
     rest: Rest,
 }
 
+/// Unconstructible served-child end on non-Unix targets until native served-process channels land
+/// (issue `#1389`).
+#[cfg(not(unix))]
+pub struct ServedEnd {
+    never: core::convert::Infallible,
+}
+
 /// The read end of a piped standard output or error ([`Output::Pipe`]), read by deadline.
+#[cfg(unix)]
 pub struct OutPipe {
     fd: DeadlineFd,
     proc: ProcId,
     io: Io,
     task: Deadline,
+}
+
+/// The read end of a piped standard output or error ([`Output::Pipe`]) on Windows, read by
+/// deadline over a non-inheritable anonymous pipe handle.
+#[cfg(windows)]
+pub struct OutPipe {
+    fd: DeadlinePipe,
+    proc: ProcId,
+    io: Io,
+    task: Deadline,
+}
+
+/// Unconstructible output pipe on targets without native piped child streams.
+#[cfg(not(any(unix, windows)))]
+pub struct OutPipe {
+    never: core::convert::Infallible,
 }
 
 /// The read ends of a run's streams asked as [`Output::Pipe`], given once, with the child.
@@ -284,6 +310,7 @@ pub struct Started<C> {
     pub pipes: Pipes,
 }
 
+#[cfg(any(unix, windows))]
 fn make_command(program: &str, args: &[&str], env: &[(&str, &str)], dir: &str) -> Command {
     // blaze-core's `Command` holds std's path and string types, made here from text through
     // `From<String>`: the allocator is the global one its fields name.
@@ -298,17 +325,12 @@ fn make_command(program: &str, args: &[&str], env: &[(&str, &str)], dir: &str) -
     }
 }
 
+#[cfg(any(unix, windows))]
 impl Spawner {
-    /// `spec` started with no channel: its streams as named, its group its own where asked.
-    /// Refused before it starts when the task's deadline has passed; what blaze-core refuses by
-    /// name ([`blaze_core::linked::LinkOp`]) is [`RunFault::Host`].
-    pub fn start(&self, cx: &Cx, spec: &RunSpec<'_>) -> Result<Started<Run>, RunError> {
-        self.start_with(cx, spec, &[], None)
-    }
-
-    /// `spec` started detached in a new session (`setsid` on Linux, `POSIX_SPAWN_SETSID` on macOS)
-    /// with `/dev/null` stdio and every other descriptor closed on exec. Returns the started
-    /// process's [`ProcId`]; the child is not linked to this process and outlives it.
+    /// `spec` started detached in a new session (`setsid` on Linux, `POSIX_SPAWN_SETSID` on macOS,
+    /// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows) with null stdio and no inherited
+    /// parent handles. Returns the started process's [`ProcId`]; the child is not linked to this
+    /// process and outlives it.
     pub fn start_detached(&self, cx: &Cx, spec: &DetachedSpec<'_>) -> Result<ProcId, RunError> {
         let refuse = |fault| RunError { step: RunStep::Start, proc: None, fault };
         let task = cx.deadline();
@@ -318,6 +340,59 @@ impl Spawner {
         let command = make_command(spec.program, spec.args, spec.env, spec.dir);
         let pid = blaze_core::linked::run::start_detached(&command).map_err(|error: LinkError| refuse(RunFault::Host { what: error.op.what(), os: error.os }))?;
         Ok(ProcId(pid))
+    }
+}
+
+#[cfg(windows)]
+impl Spawner {
+    /// `spec` started natively on Windows via `CreateProcessW` + `CreatePipe` +
+    /// `JobObject(KILL_ON_JOB_CLOSE)`: its streams as named, its group its own where asked.
+    pub fn start(&self, cx: &Cx, spec: &RunSpec<'_>) -> Result<Started<Run>, RunError> {
+        use blaze_own::Share as _;
+        let refuse = |fault| RunError { step: RunStep::Start, proc: None, fault };
+        let task = cx.deadline();
+        if task.passed(self.io.now()) {
+            return Err(refuse(RunFault::Stopped(Stopped::Deadline { span: RUN_SPAN, at: task.get() })));
+        }
+        let command = make_command(spec.program, spec.args, spec.env, spec.dir);
+        let link = RunLink {
+            own_group: spec.own_group,
+            streams: spec.streams,
+            arg0: spec.arg0.map(|it| it.as_ref()),
+            parent_death: spec.parent_death,
+        };
+        let started = start_run(&command, &link)
+            .map_err(|error: LinkError| refuse(RunFault::Host { what: error.op.what(), os: error.os }))?;
+        let proc = ProcId(started.child.pid());
+        let stdout = started.stdout.map(|fd| OutPipe { fd, proc, io: self.io.share(), task });
+        let stderr = started.stderr.map(|fd| OutPipe { fd, proc, io: self.io.share(), task });
+        let rest = Rest { proc, io: self.io.share(), task };
+        Ok(Started {
+            child: Run { child: started.child, own_group: spec.own_group, rest },
+            pipes: Pipes { stdout, stderr },
+        })
+    }
+
+    /// Refuses loudly on Windows: `start_served` uses the Unix FD-3/FD-4 socketpair protocol.
+    pub fn start_served(&self, _cx: &Cx, _spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {
+        Err(RunError {
+            step: RunStep::Start,
+            proc: None,
+            fault: RunFault::Channel(ChannelError::Unsupported {
+                op: blaze_core::linked::channel::ChannelOp::Pair,
+                what: "bstd::procs::Spawner::start_served requires Unix FD-3/FD-4 socketpair protocol (unsupported on Windows, issue #1389)",
+            }),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Spawner {
+    /// `spec` started with no channel: its streams as named, its group its own where asked.
+    /// Refused before it starts when the task's deadline has passed; what blaze-core refuses by
+    /// name ([`blaze_core::linked::LinkOp`]) is [`RunFault::Host`].
+    pub fn start(&self, cx: &Cx, spec: &RunSpec<'_>) -> Result<Started<Run>, RunError> {
+        self.start_with(cx, spec, &[], None)
     }
 
     /// `spec` started confined: the child enters `confine` last before its program runs (D177;
@@ -446,6 +521,7 @@ impl Spawner {
     }
 }
 
+#[cfg(any(unix, windows))]
 impl Rest {
     fn error(&self, step: RunStep, fault: RunFault) -> RunError {
         RunError { step, proc: Some(self.proc), fault }
@@ -462,6 +538,7 @@ impl Rest {
     }
 
     /// A read of `channel` by `deadline` (capped by the task's).
+    #[cfg(unix)]
     fn recv<A: Allocator>(&self, channel: &mut Channel, into: &mut blaze_own::Vec<u8, A>, most: u32, deadline: Deadline) -> Result<Message, RunError> {
         let (until, task_first) = self.capped(deadline);
         match channel.recv_message(into, most, until, &DriverClock(&self.io)) {
@@ -472,6 +549,7 @@ impl Rest {
     }
 }
 
+#[cfg(any(unix, windows))]
 impl Run {
     /// Its process id; also its group's where it leads one.
     pub fn id(&self) -> ProcId {
@@ -526,6 +604,7 @@ impl Run {
     }
 }
 
+#[cfg(unix)]
 impl Served {
     /// Its process id; also its group's where it leads one.
     pub fn id(&self) -> ProcId {
@@ -533,6 +612,7 @@ impl Served {
     }
 }
 
+#[cfg(unix)]
 impl RunChild for Served {
     type Left = ServedEnd;
 
@@ -570,11 +650,35 @@ impl RunChild for Served {
     }
 
     fn wait_ready(&mut self, want_read: bool, want_write: bool, deadline: Deadline) -> Result<ChannelReady, RunError> {
+        self.wait_ready_or_wake(want_read, want_write, None, deadline).map(|(ready, _)| ready)
+    }
+
+    fn wait_ready_or_wake(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        deadline: Deadline,
+    ) -> Result<(ChannelReady, bool), RunError> {
+        let res = self.wait_ready_or_wake_fd(want_read, want_write, wake, None, deadline)?;
+        Ok((res.channel, res.woken))
+    }
+
+    fn wait_ready_or_wake_fd(
+        &mut self,
+        want_read: bool,
+        want_write: bool,
+        wake: Option<&WakePipe>,
+        extra_read: Option<blaze_sys::Fd>,
+        deadline: Deadline,
+    ) -> Result<PollReady, RunError> {
         let rest = &self.run.rest;
         let (until, task_first) = rest.capped(deadline);
-        match self.channel.wait_ready(want_read, want_write, until, &DriverClock(&rest.io)) {
-            Ok(ready) if !ready.readable && !ready.writable && task_first => Err(rest.stopped(RunStep::Recv, until)),
-            Ok(ready) => Ok(ready),
+        match self.channel.wait_ready_or_wake_fd(want_read, want_write, wake, extra_read, until, &DriverClock(&rest.io)) {
+            Ok(res) if !res.channel.readable && !res.channel.writable && !res.woken && !res.extra_readable && task_first => {
+                Err(rest.stopped(RunStep::Recv, until))
+            }
+            Ok(res) => Ok(res),
             Err(error) => Err(rest.error(RunStep::Recv, RunFault::Channel(error))),
         }
     }
@@ -598,6 +702,7 @@ impl RunChild for Served {
     }
 }
 
+#[cfg(unix)]
 impl ServedEnd {
     /// The ended child's id (its pid is reaped: nothing is sent to it).
     pub fn id(&self) -> ProcId {
@@ -616,6 +721,7 @@ impl ServedEnd {
     }
 }
 
+#[cfg(any(unix, windows))]
 impl OutPipe {
     /// Up to `into.len()` bytes by `deadline` (capped by the starting task's): [`Read::Closed`]
     /// once the child and all it started have closed the pipe.
@@ -633,19 +739,315 @@ impl OutPipe {
 }
 
 impl fmt::Debug for Run {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Run({})", self.rest.proc)
+    fn fmt(&self, #[cfg_attr(not(any(unix, windows)), expect(unused_variables, reason = "Run is unconstructible on unsupported targets"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(any(unix, windows))]
+        {
+            write!(f, "Run({})", self.rest.proc)
+        }
+        #[cfg(not(any(unix, windows)))]
+        match self.never {}
     }
 }
 
 impl fmt::Debug for Served {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Served({})", self.run.rest.proc)
+    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "Served is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(unix)]
+        {
+            write!(f, "Served({})", self.run.rest.proc)
+        }
+        #[cfg(not(unix))]
+        match self.never {}
     }
 }
 
 impl fmt::Debug for ServedEnd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ServedEnd({})", self.rest.proc)
+    fn fmt(&self, #[cfg_attr(not(unix), expect(unused_variables, reason = "ServedEnd is unconstructible off Unix"))] f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(unix)]
+        {
+            write!(f, "ServedEnd({})", self.rest.proc)
+        }
+        #[cfg(not(unix))]
+        match self.never {}
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl Spawner {
+    /// Refuses loudly on targets without native linked-child spawning.
+    pub fn start(&self, _cx: &Cx, _spec: &RunSpec<'_>) -> Result<Started<Run>, RunError> {
+        Err(RunError {
+            step: RunStep::Start,
+            proc: None,
+            fault: RunFault::Host {
+                what: "bstd::procs::Spawner::start is not implemented on this OS",
+                os: 0,
+            },
+        })
+    }
+
+    /// Refuses loudly on targets without native detached-child spawning.
+    pub fn start_detached(&self, _cx: &Cx, _spec: &DetachedSpec<'_>) -> Result<ProcId, RunError> {
+        Err(RunError {
+            step: RunStep::Start,
+            proc: None,
+            fault: RunFault::Host {
+                what: "bstd::procs::Spawner::start_detached is not implemented on this OS",
+                os: 0,
+            },
+        })
+    }
+
+    /// Refuses loudly on targets without native served-child channels.
+    pub fn start_served(&self, _cx: &Cx, _spec: &RunSpec<'_>) -> Result<Started<Served>, RunError> {
+        Err(RunError {
+            step: RunStep::Start,
+            proc: None,
+            fault: RunFault::Channel(ChannelError::Unsupported {
+                op: blaze_core::linked::channel::ChannelOp::Pair,
+                what: "bstd::procs::Spawner::start_served is not implemented on this OS",
+            }),
+        })
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl Run {
+    pub fn id(&self) -> ProcId {
+        match self.never {}
+    }
+
+    pub fn now(&self) -> Duration {
+        match self.never {}
+    }
+
+    pub fn wait(self, _deadline: Deadline) -> Result<Waited<Run>, RunError> {
+        match self.never {}
+    }
+
+    pub fn kill(self) -> Result<Exit, RunError> {
+        match self.never {}
+    }
+
+    pub fn terminate(&mut self) -> Result<(), RunError> {
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl Served {
+    pub fn id(&self) -> ProcId {
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl RunChild for Served {
+    type Left = ServedEnd;
+
+    fn now(&self) -> Duration {
+        match self.never {}
+    }
+
+    fn recv_message<A: Allocator>(
+        &mut self,
+        _into: &mut blaze_own::Vec<u8, A>,
+        _most: u32,
+        _deadline: Deadline,
+    ) -> Result<Message, RunError> {
+        match self.never {}
+    }
+
+    fn send(&mut self, _bytes: &[u8], _deadline: Deadline) -> Result<(), RunError> {
+        match self.never {}
+    }
+
+    fn send_some(&mut self, _bytes: &[u8], _deadline: Deadline) -> Result<Write, RunError> {
+        match self.never {}
+    }
+
+    fn wait_ready(&mut self, _want_read: bool, _want_write: bool, _deadline: Deadline) -> Result<ChannelReady, RunError> {
+        match self.never {}
+    }
+
+    fn wait_ready_or_wake(
+        &mut self,
+        _want_read: bool,
+        _want_write: bool,
+        _wake: Option<&WakePipe>,
+        _deadline: Deadline,
+    ) -> Result<(ChannelReady, bool), RunError> {
+        match self.never {}
+    }
+
+    fn wait_ready_or_wake_fd(
+        &mut self,
+        _want_read: bool,
+        _want_write: bool,
+        _wake: Option<&WakePipe>,
+        _extra_read: Option<blaze_sys::Fd>,
+        _deadline: Deadline,
+    ) -> Result<PollReady, RunError> {
+        match self.never {}
+    }
+
+    fn wait(self, _deadline: Deadline) -> Result<RunWaited<Served>, RunError> {
+        match self.never {}
+    }
+
+    fn kill(self) -> Result<Reaped<ServedEnd>, RunError> {
+        match self.never {}
+    }
+
+    fn terminate(&mut self) -> Result<(), RunError> {
+        match self.never {}
+    }
+}
+
+#[cfg(not(unix))]
+impl ServedEnd {
+    pub fn id(&self) -> ProcId {
+        match self.never {}
+    }
+
+    pub fn now(&self) -> Duration {
+        match self.never {}
+    }
+
+    pub fn recv_message<A: Allocator>(
+        &mut self,
+        _into: &mut blaze_own::Vec<u8, A>,
+        _most: u32,
+        _deadline: Deadline,
+    ) -> Result<Message, RunError> {
+        match self.never {}
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+impl OutPipe {
+    pub fn read(&self, _into: &mut [u8], _deadline: Deadline) -> Result<Read, RunError> {
+        match self.never {}
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+
+    fn drain(pipe: &OutPipe, bound: Deadline) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
+        let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+        let mut buf = [0u8; 256];
+        loop {
+            match pipe.read(&mut buf, bound).expect("OutPipe::read") {
+                Read::Bytes(n) => out.extend_from_slice(&buf[..n]),
+                Read::Closed => break,
+                Read::Deadline => panic!("OutPipe::read hit deadline before child closed pipe"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn windows_host_spawner_runs_cmd_pipes_exit_codes_and_refuses_served() {
+        let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
+        let spawner = io.need_host().and_then(|host| host.spawner()).expect("Host::spawner on Windows");
+        let cx = io.cx(Duration::from_secs(30), crate::mem::TASK_FRAME).expect("task cx");
+        let bound = Deadline::after(io.now(), Duration::from_secs(20));
+
+        // 1. stdout pipe + Exit::Exited(0)
+        let hello_spec = RunSpec {
+            program: "cmd.exe",
+            arg0: None,
+            args: &["/C", "echo", "hello"],
+            env: &[],
+            dir: ".",
+            streams: Streams::PIPED,
+            own_group: true,
+            parent_death: ParentDeath::STRONGEST,
+        };
+        let Started { child, pipes } = spawner.start(&cx, &hello_spec).expect("Spawner::start hello");
+        let stdout = pipes.stdout.expect("stdout OutPipe");
+        let got = drain(&stdout, bound);
+        let Waited::Ended(exit) = child.wait(bound).expect("Run::wait") else {
+            panic!("cmd.exe still running");
+        };
+        assert_eq!(exit, Exit::Exited(0));
+        assert_eq!(core::str::from_utf8(&got).expect("utf8").trim(), "hello");
+
+        // 2. Exit::Exited(7)
+        let exit7_spec = RunSpec {
+            program: "cmd.exe",
+            arg0: None,
+            args: &["/C", "exit", "/B", "7"],
+            env: &[],
+            dir: ".",
+            streams: Streams::PIPED,
+            own_group: true,
+            parent_death: ParentDeath::STRONGEST,
+        };
+        let Started { child, .. } = spawner.start(&cx, &exit7_spec).expect("Spawner::start exit 7");
+        let Waited::Ended(exit) = child.wait(bound).expect("Run::wait exit 7") else {
+            panic!("cmd.exe exit 7 still running");
+        };
+        assert_eq!(exit, Exit::Exited(7));
+
+        // 3. start_detached returns a valid PID
+        let detached = DetachedSpec {
+            program: "cmd.exe",
+            args: &["/C", "exit", "/B", "0"],
+            env: &[],
+            dir: ".",
+        };
+        let pid = spawner.start_detached(&cx, &detached).expect("Spawner::start_detached");
+        assert!(pid.0 > 0, "expected positive detached PID, got {pid}");
+
+        // 4. start_served returns typed ChannelError::Unsupported on Windows
+        let served_err = spawner.start_served(&cx, &hello_spec).err().expect("start_served must fail loudly on Windows");
+        assert!(
+            matches!(served_err.fault, RunFault::Channel(ChannelError::Unsupported { .. })),
+            "expected typed ChannelError::Unsupported, got {served_err:?}"
+        );
+    }
+
+    #[test]
+    fn windows_spawner_kill_on_job_close_cleans_up_dropped_run() {
+        let io = crate::test::native(crate::rt::start_dir()).expect("native Windows world");
+        let spawner = io.need_host().and_then(|host| host.spawner()).expect("Host::spawner on Windows");
+        let cx = io.cx(Duration::from_secs(30), crate::mem::TASK_FRAME).expect("task cx");
+        let spec = RunSpec {
+            program: "cmd.exe",
+            arg0: None,
+            args: &["/C", "ping -n 30 127.0.0.1 > NUL"],
+            env: &[],
+            dir: ".",
+            streams: Streams { stdin: Input::Null, stdout: Output::Null, stderr: Output::Null },
+            own_group: true,
+            parent_death: ParentDeath::STRONGEST,
+        };
+        let Started { child, .. } = spawner.start(&cx, &spec).expect("Spawner::start sleeper");
+        let pid = child.id().0;
+        let soon = Deadline::after(child.now(), Duration::from_millis(50));
+        let Waited::Running(child) = child.wait(soon).expect("short wait") else {
+            panic!("sleeper exited unexpectedly early");
+        };
+        assert_eq!(blaze_sys::windows::threading::is_process_alive(pid), Ok(true));
+
+        drop(child);
+
+        let clock = blaze_core::wait::Monotonic::new();
+        let limit = Deadline::after(blaze_core::wait::Clock::now(&clock), Duration::from_secs(5));
+        let mut dead = false;
+        while !limit.passed(blaze_core::wait::Clock::now(&clock)) {
+            if blaze_sys::windows::threading::is_process_alive(pid) == Ok(false) {
+                dead = true;
+                break;
+            }
+            let _ = blaze_core::wait::sleep_until(
+                "poll dropped Run exit",
+                Deadline::after(blaze_core::wait::Clock::now(&clock), Duration::from_millis(20)),
+                &clock,
+            );
+        }
+        assert!(dead, "dropped Run pid {pid} survived KILL_ON_JOB_CLOSE");
     }
 }

@@ -143,8 +143,8 @@ fn a_non_copy_repeat_of_two_is_e0277_at_the_operand() {
 fn a_non_copy_repeat_of_a_generic_length_is_e0277() {
     let w = world();
     let c = case(&w, w.g, None, |b, v| {
-        let v = b.local(v);
-        (rep_generic(b, v), v)
+        let v_e = b.local(v);
+        (rep_generic(b, v_e), v_e)
     });
     assert_copy_unmet_at_operand(&w, &c);
 }
@@ -168,8 +168,8 @@ fn repeats_that_need_no_copy_are_accepted() {
             (rep_n(b, e, 1), e)
         }, "[S; 1]"),
         ("[v; 0]", w.f, |b, v| {
-            let v = b.local(v);
-            (rep_n(b, v, 0), v)
+            let v_e = b.local(v);
+            (rep_n(b, v_e, 0), v_e)
         }, "[S; 0]"),
         ("[NONCOPY; 3]", w.f, |b, _| {
             let e = b.path(&["NONCOPY"]);

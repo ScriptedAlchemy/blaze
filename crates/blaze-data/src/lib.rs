@@ -18,7 +18,7 @@
 //!
 //! Reading a value into a type is [`FromValue`] over a [`Cursor`], whose errors name the path
 //! (`a.b[3]: expected text, found integer`); writing a type into one is [`ToValue`]. Both are
-//! written by hand today. They are shaped for docs/v2/plan/design/std.md's `bstd::data`, where
+//! written by hand today. They are shaped for docs/plan/design/std.md's `bstd::data`, where
 //! `Encode`/`Decode` come from a type's fields by reflection: a struct's `from_value` is one
 //! [`Cursor::fields`] with one `take(name)` per field, and its `to_value` one `Map::insert` per
 //! field, which is exactly what a field walk generates and what [`fields!`] writes today.
@@ -61,6 +61,9 @@ mod lossy;
 mod map;
 mod path;
 mod plant;
+#[cfg(not(blaze_stage0_rustc))]
+pub mod pointer;
+pub mod reflect;
 mod traits;
 #[cfg(feature = "std")]
 #[allow(blaze::std_use, reason = "the `std` feature alone: impls for std's `String`, `Vec` and `PathBuf`")]
@@ -88,6 +91,7 @@ pub use lossy::{
 pub use map::{Map, Taken};
 pub use plant::DataPlant;
 pub use path::{At, Cursor, Extra, Fields, Shape, ShapeError, Step, write_step};
+pub use reflect::{FieldDesc, ReflectType, TypeReflect, TypeTag};
 pub use traits::{FromValue, ToValue};
 pub use value::{Int, Kind, Value};
 pub use walk::{Build, Order, Visit, Walk};

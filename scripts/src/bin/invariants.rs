@@ -1,6 +1,6 @@
 //! invariants: blaze's invariants, refinements and reference models as a list people and tools
 //! read. The port of `harness/v2/invariants.py`, deleted once both were run on the same tree and
-//! agreed (docs/v2/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what its
+//! agreed (docs/plan/design/scripts.md, "Ports and their parity"). `DOC` below is what its
 //! usage error prints; it says what a statement is and what the commands do.
 //!
 //!     blaze run -q -p scripts --bin invariants -- '{"command": "check"}'
@@ -11,8 +11,8 @@
 
 /// What the usage error prints: harness/v2/invariants.py's docstring, with this script's commands.
 const DOC: &str = r#"invariants.py: blaze's invariants, refinements and reference models as a list people and tools
-read (docs/v2/plan.md, "Proof by check"). The code is their one home; this script finds them,
-holds each to its proof, and writes the list, docs/v2/plan/invariants.md.
+read (docs/plan.md, "Proof by check"). The code is their one home; this script finds them,
+holds each to its proof, and writes the list, docs/plan/invariants.md.
 
 A statement is a doc comment on the item that states or checks it, opening with one of
 
@@ -39,7 +39,7 @@ oracle proves nothing).
 
 An entry's id is `<crate>::<item>`, so it moves only when the item is renamed.
 
-Each invariant and refinement has a level, the strength of the evidence for it (docs/v2/plan.md,
+Each invariant and refinement has a level, the strength of the evidence for it (docs/plan.md,
 "The ladder"):
 
     tested         a property test found no counterexample
@@ -51,7 +51,7 @@ The level is read from the file (it uses the simulation, or the model checker), 
 statement's opening, which wins: `/// The invariant (proved: proofs/Store/Map.lean): ...`. A proof
 named must be a file in the tree.
 
-The claims (docs/v2/plan/design/claims.md): every promise of a doc comment and how it is held.
+The claims (docs/plan/design/claims.md): every promise of a doc comment and how it is held.
 
     an item of `# Guarantees` or `# Invariants`   evidenced: ends `Evidence: [`a_test`]` or
                                                   `Evidence: Lean `Name``; unverified: ends
@@ -87,7 +87,7 @@ use blaze_script::{
 };
 
 const SCRIPT: &str = "invariants.py";
-const LIST: &str = "docs/v2/plan/invariants.md";
+const LIST: &str = "docs/plan/invariants.md";
 const KINDS: [(&str, &str); 3] =
     [("invariant", "Invariants"), ("refinement", "Refinements"), ("model", "Reference models")];
 const LEVELS: [&str; 4] = ["tested", "simulated", "model-checked", "proved"];
@@ -116,11 +116,11 @@ impl Patterns {
         Patterns {
             open: re(r"^\s*/// The (invariant|refinement|reference model)(?: \(([a-z-]+)(?:: ([^)]+))?\))?: (.*)$"),
             doc: re(r"^\s*///(?: (.*))?$"),
-            item: re(r"^\s*(?:pub(?:\([^)]*\))? )?(?:const |async |unsafe )*(?:fn|struct|enum|trait|type) (\w+)"),
-            control: re(r"^\s*fn (the_oracle_catches_\w+)\("),
+            item: re(r"^\s*(?:pub(?:\([^)]*\))? )?(?:(?:unit|property|simulation|model) )?(?:const |async |unsafe )*(?:fn|struct|enum|trait|type) (\w+)"),
+            control: re(r"^\s*(?:(?:unit|property|simulation|model) )?fn (the_oracle_catches_\w+)\("),
             // `#[bstd::test]` (in bstd itself, `#[crate::test]`) runs its test on the simulation
-            // without the file naming it (docs/v2/plan/design/bstd-sim-test.md); a blaze-sim
-            // simulation holds its answers in a `Flight` (docs/v2/plan/design/sim.md). The engine
+            // without the file naming it (docs/plan/design/bstd-sim-test.md); a blaze-sim
+            // simulation holds its answers in a `Flight` (docs/plan/design/sim.md). The engine
             // alone (`blaze_sim::check`) marks a property test, which is tested, not simulated.
             sim: re(r"\bsim::|\bSim\b|\bFlight\b|#\[(?:bstd|crate)::test\b"),
             effect: re(r"^\s*#\[blaze::(nopanic|noalloc|nonblocking|pure)(?:\((.*)\))?\]"),
@@ -222,7 +222,9 @@ fn inferred(p: &Patterns, text: &str) -> &'static str {
     if text.contains("blaze_check::") {
         return "model-checked";
     }
-    if p.sim.is_match(text) {
+    if (text.contains("sim::") || text.contains("Sim") || text.contains("Flight") || text.contains("::test"))
+        && p.sim.is_match(text)
+    {
         return "simulated";
     }
     "tested"
@@ -235,11 +237,13 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
     let lines = splitlines(text);
     let mut i = 0;
     while i < lines.len() {
-        if let Some(control) = p.control.captures(lines[i]) {
+        if lines[i].contains("the_oracle_catches_")
+            && let Some(control) = p.control.captures(lines[i])
+        {
             controls.push(control[1].to_owned());
         }
-        let opened = p.open.captures(lines[i]);
-        let Some(opened) = opened.filter(|_| !(i > 0 && p.doc.is_match(lines[i - 1]))) else {
+        let opened = if lines[i].contains("/// The ") { p.open.captures(lines[i]) } else { None };
+        let Some(opened) = opened.filter(|_| !(i > 0 && lines[i - 1].trim_start().starts_with("///") && p.doc.is_match(lines[i - 1]))) else {
             i += 1;
             continue;
         };
@@ -364,6 +368,23 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
     let mut tests: Vec<String> = Vec::new();
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for (at, line) in lines.iter().enumerate() {
+        let trimmed = lstrip(line);
+        let maybe_item = trimmed.starts_with("pub")
+            || trimmed.starts_with("fn ")
+            || trimmed.starts_with("struct ")
+            || trimmed.starts_with("enum ")
+            || trimmed.starts_with("trait ")
+            || trimmed.starts_with("type ")
+            || trimmed.starts_with("const ")
+            || trimmed.starts_with("async ")
+            || trimmed.starts_with("unsafe ")
+            || trimmed.starts_with("unit ")
+            || trimmed.starts_with("property ")
+            || trimmed.starts_with("simulation ")
+            || trimmed.starts_with("model ");
+        if !maybe_item {
+            continue;
+        }
         let Some(item) = p.item.captures(line) else { continue };
         let name = item[1].to_owned();
         // The attribute and comment lines above the item, then its doc comment.
@@ -379,12 +400,15 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
         }
         let mut doc: Vec<(usize, &str)> = Vec::new();
         while top > 0 {
+            if !lstrip(lines[top - 1]).starts_with("///") {
+                break;
+            }
             let Some(said) = p.doc.captures(lines[top - 1]) else { break };
             doc.push((top - 1, said.get(1).map_or("", |m| m.as_str())));
             top -= 1;
         }
         doc.reverse();
-        if p.function.is_match(line) && (test_file || attrs.iter().any(|it| p.test_attr.is_match(it))) {
+        if line.contains("fn ") && p.function.is_match(line) && (test_file || attrs.iter().any(|it| it.contains("test") && p.test_attr.is_match(it))) {
             tests.push(name.clone());
         }
         let item = if module.is_empty() { name.clone() } else { format!("{module}::{name}") };
@@ -404,6 +428,9 @@ fn scan_claims(p: &Patterns, path: &str, text: &str) -> (Vec<Claim>, Vec<String>
             });
         };
         for attr in attrs.iter().rev() {
+            if !attr.starts_with("#[blaze::") {
+                continue;
+            }
             let Some(effect) = p.effect.captures(attr) else { continue };
             let said = format!("`{name}` is {}", &effect[1]);
             match p.trusted.captures(effect.get(2).map_or("", |m| m.as_str())) {
@@ -545,7 +572,7 @@ fn claims_listing(found: &Found) -> String {
         "## Claims".to_owned(),
         String::new(),
         "Every promise of a doc comment or an effect attribute and how it is held".to_owned(),
-        "(docs/v2/plan/design/claims.md): an item of `# Guarantees` or `# Invariants` ending in".to_owned(),
+        "(docs/plan/design/claims.md): an item of `# Guarantees` or `# Invariants` ending in".to_owned(),
         "`Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.".to_owned(),
         "A checked attribute and an obligation are counted, not listed.".to_owned(),
         String::new(),
@@ -674,30 +701,78 @@ fn find(p: &Patterns, root: &Path) -> Found {
         .filter(|path| !excluded.iter().any(|dir| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/'))))
         .collect();
     listed.sort_unstable();
+    let n = listed.len();
+    let workers = std::thread::available_parallelism().map_or(4, |w| w.get()).clamp(1, 4).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    struct PerFile {
+        claims: Vec<Claim>,
+        tests: Vec<(String, String, String)>,
+        entries: Vec<Entry>,
+        controls: Vec<String>,
+    }
+    let mut slots: Vec<Option<Result<PerFile, String>>> = (0..n).map(|_| None).collect();
+    let slots_mutex = std::sync::Mutex::new(&mut slots);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let listed_ref = &listed;
+            let next_ref = &next;
+            let slots_ref = &slots_mutex;
+            scope.spawn(move || {
+                let mut local: Vec<(usize, Result<PerFile, String>)> = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let path = listed_ref[idx];
+                    let Some(text) = read_text(&root.join(path)) else { continue };
+                    let test_file = path.ends_with("tests.rs") || path.contains("/tests/");
+                    let maybe_claims = test_file
+                        || text.contains("test")
+                        || text.contains("#[blaze::")
+                        || text.contains("Guarantees")
+                        || text.contains("Invariants")
+                        || text.contains("Safety");
+                    let (claims, its_tests) = if maybe_claims { scan_claims(p, path, &text) } else { (Vec::new(), Vec::new()) };
+                    let tests = if !its_tests.is_empty() {
+                        let level = inferred(p, &text);
+                        let krate = crate_of(path);
+                        its_tests.into_iter().map(|name| (krate.clone(), name, level.to_owned())).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !text.contains("/// The ") && !text.contains("fn the_oracle_catches_") {
+                        local.push((idx, Ok(PerFile { claims, tests, entries: Vec::new(), controls: Vec::new() })));
+                        continue;
+                    }
+                    let res = scan(p, path, &text).map(|(entries, controls)| PerFile { claims, tests, entries, controls });
+                    local.push((idx, res));
+                }
+                if let Ok(mut guard) = slots_ref.lock() {
+                    for (idx, res) in local {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
     let mut entries: Vec<Entry> = Vec::new();
     let mut controls: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut claims: Vec<Claim> = Vec::new();
     let mut tests: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for path in listed {
-        let Some(text) = read_text(&root.join(path)) else { continue };
-        let (claimed, its_tests) = scan_claims(p, path, &text);
-        claims.extend(claimed);
-        if !its_tests.is_empty() {
-            let level = inferred(p, &text);
-            for name in its_tests {
-                tests.entry((crate_of(path), name)).or_default().push(level.to_owned());
-            }
-        }
-        if !text.contains("/// The ") && !text.contains("fn the_oracle_catches_") {
-            continue;
-        }
-        let (found, its) = scan(p, path, &text).unwrap_or_else(|said| {
+    for (path, item) in listed.into_iter().zip(slots.into_iter()) {
+        let Some(res) = item else { continue };
+        let pf = res.unwrap_or_else(|said| {
             eprintln!("{said}");
             std::process::exit(1)
         });
-        entries.extend(found);
-        if !its.is_empty() {
-            controls.insert(path.to_owned(), its);
+        claims.extend(pf.claims);
+        for (krate, name, level) in pf.tests {
+            tests.entry((krate, name)).or_default().push(level);
+        }
+        entries.extend(pf.entries);
+        if !pf.controls.is_empty() {
+            controls.insert(path.to_owned(), pf.controls);
         }
     }
     Found { entries, controls, claims, tests }
@@ -1059,10 +1134,9 @@ fn claims_selftest(p: &Patterns) {
     );
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn run_cli(args: &[String]) {
     let p = Patterns::new();
-    match args.as_slice() {
+    match args {
         [one] if one == "selftest" => selftest(&p),
         [one] => main_with(&p, &input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -1070,6 +1144,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 [package]
 name = "astlog-core"
+workspace = "../../../apps"
 description = "Datalog over tree-sitter syntax trees: patterns as relations, joins as rules, rewrites as templates"
 publish = false
 
@@ -16,9 +17,6 @@ astlog-engine.workspace = true
 blaze-hash.workspace = true
 edit-applier.workspace = true
 tree-sitter.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

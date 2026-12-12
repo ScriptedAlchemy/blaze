@@ -106,7 +106,7 @@ pub(super) enum Rung {
     Lands(Block),
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether drops built now get unwind ladders: the build unwinds, the block is live, it is
     /// not cleanup code, and the body may unwind.
     fn ladder_applies(&self) -> bool {
@@ -123,21 +123,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             return Ok(());
         }
-        let base = self.owed.len();
+        let base = self.owed.0.len();
         // Top first: steps[0] on top, then steps[1], ..., the last step deepest.
         for &step in steps.iter().rev() {
-            self.owed.push(step);
+            with alloc = self.cap_alloc {
+                self.owed.0.push(step);
+            }
         }
         let mut result = Ok(());
         for &step in steps {
             // The step itself leaves the stack: what is owed now is the steps after it.
-            self.owed.pop();
+            self.owed.0.pop();
             result = self.ladder_step(step, kill);
             if result.is_err() {
                 break;
             }
         }
-        self.owed.truncate(base);
+        self.owed.0.truncate(base);
         result
     }
 
@@ -147,10 +149,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if !self.ladder_applies() {
             return self.perform(step, false);
         }
-        let base = self.owed.len();
-        self.owed.push(after);
+        let base = self.owed.0.len();
+        with alloc = self.cap_alloc {
+            self.owed.0.push(after);
+        }
         let result = self.ladder_step(step, false);
-        self.owed.truncate(base);
+        self.owed.0.truncate(base);
         result
     }
 
@@ -171,10 +175,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if !self.cleanup {
             return Err(malformed("a frame's owed drops performed outside a landing block (a build bug)"));
         }
-        if below > self.scope_pats.len() {
+        if below > self.scope_pats.0.len() {
             return Err(malformed("a frame's owed drops past the open drop scopes"));
         }
-        if vals > self.vals.len() {
+        if vals > self.vals.0.len() {
             return Err(malformed("a frame's owed drops past the value stack"));
         }
         let steps = self.exit_steps(0..below, 0..vals)?;
@@ -203,7 +207,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// A landing block's drops of the whole frame (walk/unwind.rs `call_unwinding`): every
     /// open drop scope's entries and every waiting operand, in exit order.
     pub(super) fn drop_frame(&mut self) -> Result<(), BuildError> {
-        let frame = DropStep::Frame { below: self.scope_pats.len(), vals: self.vals.len() };
+        let frame = DropStep::Frame { below: self.scope_pats.0.len(), vals: self.vals.0.len() };
         self.perform(frame, false)
     }
 
@@ -225,7 +229,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     steps.push(DropStep::Waiting(top));
                 }
             }
-            steps.push(DropStep::Held(self.scope_pats[i]));
+            steps.push(DropStep::Held(self.scope_pats.0[i]));
         }
         while top > rows.start {
             top -= 1;
@@ -241,9 +245,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         match h {
             Held::Rest { .. } | Held::Moved { .. } | Held::Temp { .. } => true,
             Held::EnvPlace(j) => self.env_place_pending(j),
-            Held::Pat(p) => match self.owned.get(p.ix()).copied().and_then(super::LocalOwn::as_drop) {
+            Held::Pat(p) => match self.pat_state.owned().get(p.ix()).copied().and_then(super::LocalOwn::as_drop) {
                 Some(Owned { flag: Some(_), .. }) => true,
-                Some(Owned { flag: None, .. }) => self.init[p.ix()],
+                Some(Owned { flag: None, .. }) => self.pat_flag(p.ix(), super::PAT_INIT).unwrap_or(false),
                 None => false,
             },
         }
@@ -251,15 +255,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
 
     /// Whether the parts of layout `l` (its glue after its own `Drop`) make any call.
     fn parts_need_drop(&self, l: usize) -> bool {
-        let layout = &self.layouts[l];
+        let layout = &self.layouts.0[l];
+        if let Some((first, len)) = layout.shape.enum_rows() {
+            return (first..first + len).any(|v| {
+                let (ff, fl) = self.layout_variants.0[v as usize];
+                self.fields_need_drop(ff, fl)
+            });
+        }
         match layout.shape {
             Shape::Fields { .. } if layout.is_union => false,
             Shape::Fields { first, len } => self.fields_need_drop(first, len),
-            Shape::Enum { first, len, .. } => (first..first + len).any(|v| {
-                let (ff, fl) = self.layout_variants[v as usize];
-                self.fields_need_drop(ff, fl)
-            }),
             Shape::Array { elem, .. } => self.repr_needs_drop(elem),
+            _ => false,
         }
     }
 
@@ -270,13 +277,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if self.co.is_some() {
             return Ok(true);
         }
-        for i in 0..self.owed.len() {
-            let owes = match self.owed[i] {
+        for i in 0..self.owed.0.len() {
+            let owes = match self.owed.0[i] {
                 DropStep::Held(h) => self.held_pending(h),
                 DropStep::Parts { l, .. } => self.parts_need_drop(l as usize),
                 DropStep::Waiting(row) => self.row_owes(row)?,
                 DropStep::Frame { below, vals } => {
-                    let below = self.scope_pats.get(..below).ok_or(malformed("a frame's owed drops past the open drop scopes"))?;
+                    let below = self.scope_pats.0.get(..below).ok_or(malformed("a frame's owed drops past the open drop scopes"))?;
                     self.waiting_owned(vals)? || below.iter().any(|&h| self.held_pending(h))
                 }
                 DropStep::Field { .. }
@@ -302,19 +309,24 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.call_terminating(callee, sig, values)?;
             return Ok(());
         }
-        let (pad, fresh) = match (unwinds, self.rung) {
-            (true, Rung::Lands(pad)) => (Some(pad), false),
+        let (pad, fresh, flush_shared) = match (unwinds, self.rung) {
+            (true, Rung::Lands(pad)) => (Some(pad), false, false),
             (true, Rung::Unasked) => {
                 if self.owes_anything()? {
-                    let pad = self.landing_block(BlockKind::Cleanup);
-                    self.rung = Rung::Lands(pad);
-                    (Some(pad), true)
+                    if let Some(pad) = self.reserve_ladder_landing()? {
+                        self.rung = Rung::Lands(pad);
+                        (Some(pad), false, true)
+                    } else {
+                        let pad = self.landing_block(BlockKind::Cleanup);
+                        self.rung = Rung::Lands(pad);
+                        (Some(pad), true, false)
+                    }
                 } else {
                     self.rung = Rung::Plain;
-                    (None, false)
+                    (None, false, false)
                 }
             }
-            _ => (None, false),
+            _ => (None, false, false),
         };
         let Some(pad) = pad else {
             match callee {
@@ -330,24 +342,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             Callee::Direct(reference) => self.b.invoke(Flags::NONE, reference, sig, values, normal, pad),
             Callee::Pointer(p) => self.b.invoke_indirect(Flags::NONE, p, sig, values, normal, pad),
         };
-        if fresh {
+        if flush_shared {
+            self.flush_shared_cleanups()?;
+        } else if fresh {
             self.fill_ladder_pad(pad)?;
         }
         self.begin(normal);
         Ok(())
     }
 
-    /// Fills landing block `pad`: its exception, every owed step top first as cleanup code
-    /// (plain calls, state left as it was), then `resume`. The builder's current block must
-    /// have its terminator.
+    /// Fills landing block `pad`: its exception, every unshared owed step top first as cleanup
+    /// code (plain calls, state left as it was), then jumps to the shared cleanup tail (or
+    /// `resume`s). The builder's current block must have its terminator.
     fn fill_ladder_pad(&mut self, pad: Block) -> Result<(), BuildError> {
+        let tail = self.shared_ladder_tail()?;
         self.begin(pad);
         let exception = self.b.param(Ty::PTR);
         self.cleanup = true;
         let mut result = Ok(());
         // Cleanup code builds no ladder, so nothing pushes onto `owed` while it is read.
-        for i in (0..self.owed.len()).rev() {
-            let step = self.owed[i];
+        for i in (tail.consumed..self.owed.0.len()).rev() {
+            let step = self.owed.0[i];
             result = self.perform(step, false);
             if result.is_err() {
                 break;
@@ -355,7 +370,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         }
         self.cleanup = false;
         result?;
-        self.b.resume(exception);
+        match tail.end {
+            super::unwind_share::LadderEnd::Jump(entry) => self.jump(entry, &[exception]),
+            super::unwind_share::LadderEnd::Inline | super::unwind_share::LadderEnd::Resume => {
+                self.b.resume(exception);
+            }
+        }
         Ok(())
     }
 
@@ -368,78 +388,95 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// dropped when another operand of its expression "breaks out of the expression, returns,
     /// or panics".
     pub(super) fn drop_scope(&mut self, start: usize, floor: usize, kill: bool) -> Result<(), BuildError> {
-        let n = self.scope_pats.len();
+        let n = self.scope_pats.0.len();
         if start > n {
             return Err(malformed("a scope exit past the open drop scopes"));
         }
-        if floor > self.vals.len() {
+        if floor > self.vals.0.len() {
             return Err(malformed("a scope exit's operands past the value stack"));
         }
-        let steps = self.exit_steps(start..n, floor..self.vals.len())?;
+        let steps = self.exit_steps(start..n, floor..self.vals.0.len())?;
         if !self.ladder_applies() {
             for &step in steps.iter() {
                 self.perform(step, kill)?;
             }
             return Ok(());
         }
-        let base = self.owed.len();
-        self.owed.push(DropStep::Frame { below: start, vals: floor });
+        let base = self.owed.0.len();
+        with alloc = self.cap_alloc {
+            self.owed.0.push(DropStep::Frame { below: start, vals: floor });
+        }
         let result = self.drops_with_ladder(&steps, kill);
-        self.owed.truncate(base);
+        self.owed.0.truncate(base);
         result
     }
 
     /// The drop glue of ground type `g` (layout `l`) at `p` after a `Box`'s contents, or of
     /// any other type: its own `Drop::drop`, whose landing drops all its parts, then its parts.
     pub(super) fn drop_impl_then_parts(&mut self, g: PTy, l: usize, p: Value) -> Result<(), BuildError> {
-        let mut steps = Vec::with_capacity_in(2, self.alloc);
-        if let Some(item) = self.layouts[l].drop_fn {
+        let mut steps = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(2), self.cap_alloc)
+        };
+        if let Some(item) = self.layouts.0[l].drop_fn {
             let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
-            steps.push(DropStep::Impl { instance: Instance { item, args }, p });
+            with alloc = self.cap_alloc {
+                steps.0.push(DropStep::Impl { instance: Instance { item, args }, p });
+            }
         }
         let l = u32::try_from(l).map_err(|_| malformed("a layout index past u32"))?;
-        steps.push(DropStep::Parts { l, p });
-        self.drops_with_ladder(&steps, false)
+        with alloc = self.cap_alloc {
+            steps.0.push(DropStep::Parts { l, p });
+        }
+        self.drops_with_ladder(&steps.0, false)
     }
 
     /// The parts of the value of layout `l` at `p`: a struct's fields in declaration order
     /// (none of a union), the live variant's fields (a `switch` on the discriminant, as a
     /// `match` reads it, to each variant with a field that needs drop; every other variant and
     /// a niche's `None` drop nothing), an array's elements first to last.
-    fn drop_parts(&mut self, l: usize, p: Value) -> Result<(), BuildError> {
-        match self.layouts[l].shape {
-            Shape::Fields { .. } if self.layouts[l].is_union => {}
+    pub(super) fn drop_parts(&mut self, l: usize, p: Value) -> Result<(), BuildError> {
+        match self.layouts.0[l].shape {
+            Shape::Fields { .. } if self.layouts.0[l].is_union => {}
             Shape::Fields { first, len } => self.drop_fields(p, first, len)?,
-            Shape::Enum { id, first, len } => {
+            shape @ (Shape::Enum { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. }) => {
+                let (first, len) = shape.enum_rows().ok_or(malformed("an enum drop without variant rows"))?;
                 let exit = self.create();
-                let mut cases = Vec::with_capacity_in(len as usize, self.alloc);
-                let mut bodies = Vec::with_capacity_in(len as usize, self.alloc);
+                let mut cases = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+                };
+                let mut bodies = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+                };
                 for v in 0..len {
-                    let (ff, fl) = self.layout_variants[(first + v) as usize];
+                    let (ff, fl) = self.layout_variants.0[(first + v) as usize];
                     if !self.fields_need_drop(ff, fl) {
                         continue;
                     }
                     let block = self.create();
-                    cases.push((self.discriminant_case(id, v)?, block));
-                    bodies.push((block, ff, fl));
+                    with alloc = self.cap_alloc {
+                        cases.0.push((self.variant_case(l as u32, v)?, block));
+                    }
+                    with alloc = self.cap_alloc {
+                        bodies.0.push((block, v, ff, fl));
+                    }
                 }
-                let d = self.read_discriminant(id, (p, 0))?;
-                self.switch(d, exit, &cases);
-                for &(block, ff, fl) in bodies.iter() {
+                let d = self.read_variant_discriminant(l as u32, (p, 0))?;
+                self.switch(d, exit, &cases.0);
+                for &(block, v, ff, fl) in bodies.0.iter() {
                     self.begin(block);
-                    self.drop_fields(p, ff, fl)?;
+                    self.drop_fields_of(p, ff, fl, Some((l as u32, v)))?;
                     self.jump(exit, &[]);
                 }
                 self.begin(exit);
             }
-            Shape::Array { elem: Repr::Agg(el), len, stride } if self.layouts[el as usize].needs_drop => {
-                let et = self.layouts[el as usize].ty;
+            Shape::Array { elem: Repr::Agg(el), len, stride } if self.layouts.0[el as usize].needs_drop => {
+                let et = self.layouts.0[el as usize].ty;
                 let data = self.address((p, 0));
                 let zero = self.b.iconst(Ty::I64, 0);
                 let n = self.b.iconst(Ty::I64, u128::from(len));
                 self.elements(et, data, zero, n, stride)?;
             }
-            Shape::Array { .. } => {}
+            _ => {}
         }
         Ok(())
     }
@@ -448,17 +485,31 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// `p`, in declaration order, each a step of a ladder (field k's landing drops the fields
     /// after it).
     pub(super) fn drop_fields(&mut self, p: Value, first: u32, len: u32) -> Result<(), BuildError> {
-        let mut steps = Vec::with_capacity_in(len as usize, self.alloc);
+        self.drop_fields_of(p, first, len, None)
+    }
+
+    fn drop_fields_of(&mut self, p: Value, first: u32, len: u32, variant_layout: Option<(u32, u32)>) -> Result<(), BuildError> {
+        let mut steps = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+        };
         for i in first..first + len {
-            let (_, off, repr) = self.layout_fields[i as usize];
+            let (_, off, repr) = self.layout_fields.0[i as usize];
             if let Repr::Agg(fl) = repr
-                && self.layouts[fl as usize].needs_drop
+                && self.layouts.0[fl as usize].needs_drop
             {
-                let off = i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?;
-                steps.push(DropStep::Field { g: self.layouts[fl as usize].ty, at: (p, off) });
+                let at = if let Some((l, v)) = variant_layout {
+                    let (_, _, tag) = self.variant_rows(l, v)?;
+                    let at = self.variant_field_place(l, i, (p, 0))?;
+                    self.canonical_variant_field(tag, v, repr, at)
+                } else {
+                    (p, i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?)
+                };
+                with alloc = self.cap_alloc {
+                    steps.0.push(DropStep::Field { g: self.layouts.0[fl as usize].ty, at });
+                }
             }
         }
-        self.drops_with_ladder(&steps, false)
+        self.drops_with_ladder(&steps.0, false)
     }
 
     /// A LIR loop over elements `from..len` (`i64`s) of ground type `elem` at `data`, `stride`
@@ -483,5 +534,214 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.jump(header, &[next]);
         self.begin(exit);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_lir::builder::Variadic;
+    use blaze_lir::func::{BlockKind, Conv, RefKind, SlotKind};
+    use blaze_lir::{Block, Op};
+    use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
+    use blaze_typeck::{
+        Adt, AdtKind, CtorKind, Field, ItemKey, List, Name, PNode, PTy, PTys, Pat, PatId, PortableTys, Range, UintTy,
+        Variant,
+    };
+
+    use super::super::{Callee, Held, Home, LocalOwn, Owned, PAT_INIT, Walk, empty_record_for_tests, empty_view_for_tests};
+    use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use crate::{Abi, Adts, BuildError, Instance, OverflowChecks, Panic, Subst, UbChecks};
+
+    const OWNER: ItemKey = ItemKey(1);
+    const DROP_ADT: ItemKey = ItemKey(10);
+    const DROP_FN: ItemKey = ItemKey(11);
+    const DROP_IN_PLACE: ItemKey = ItemKey(12);
+    const CALLEE: ItemKey = ItemKey(13);
+
+    struct ScalingAdts<'a> {
+        adt_tys: PortableTys<'a>,
+        variants: [Variant; 1],
+        fields: [Field; 1],
+    }
+
+    impl<'a> ScalingAdts<'a> {
+        fn new(alloc: Alloc<'a>) -> Self {
+            let mut adt_tys = PortableTys::new_in(alloc);
+            let u32_ty = adt_tys.intern(PNode::Uint(UintTy::U32)).expect("intern u32");
+            ScalingAdts {
+                adt_tys,
+                variants: [Variant {
+                    key: DROP_ADT,
+                    name: Name::of("G"),
+                    ctor: CtorKind::Braces,
+                    fields: List { start: 0, len: 1 },
+                }],
+                fields: [Field { name: Name::of("x"), ty: u32_ty }],
+            }
+        }
+    }
+
+    impl LayoutFacts for ScalingAdts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            (key == DROP_ADT).then(|| Adt {
+                kind: AdtKind::Struct,
+                generics: 0,
+                variants: &self.variants,
+                fields: &self.fields,
+                types: self.adt_tys.view(),
+            })
+        }
+
+        fn repr(&self, _key: ItemKey) -> Result<ReprAttrs, Missing> {
+            Ok(ReprAttrs::default())
+        }
+
+        fn discriminant(&self, _key: ItemKey, _variant: u32) -> Result<Option<i128>, Missing> {
+            Ok(None)
+        }
+
+        fn valid_range(&self, _key: ItemKey) -> Result<ValidRange, Missing> {
+            Ok(ValidRange { start: None, end: None })
+        }
+    }
+
+    impl Adts for ScalingAdts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            LayoutFacts::adt(self, key)
+        }
+
+        fn facts(&self) -> &dyn LayoutFacts {
+            self
+        }
+
+        fn panic(&self) -> Panic {
+            Panic::Unwind
+        }
+
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+
+        fn ub_checks(&self) -> UbChecks {
+            UbChecks::Off
+        }
+
+        fn lang_fn(&self, name: &str) -> Option<ItemKey> {
+            (name == "drop_in_place").then_some(DROP_IN_PLACE)
+        }
+
+        fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
+            match ground.view().get(ty).copied() {
+                Some(PNode::Adt(k, _)) if k == DROP_ADT => Ok(Some(DROP_FN)),
+                _ => Ok(None),
+            }
+        }
+
+        fn abi(&self, _item: ItemKey) -> Option<Abi> {
+            Some(Abi::Rust)
+        }
+    }
+
+    /// Builds a verified function with `live_locals` live dropping locals (`D`), `calls` unwinding
+    /// calls (`C`), and a full scope-exit drop ladder, returning `(cleanup_pads, cold_steps,
+    /// cleanup_drop_calls)`.
+    fn build_unwind_counts(live_locals: usize, calls: usize) -> (usize, usize, usize) {
+        let alloc = blaze_own::testing::heap().alloc();
+        let adts = ScalingAdts::new(alloc);
+        let mut pats = Vec::with_capacity_in(live_locals, alloc);
+        let mut pat_ranges = Vec::with_capacity_in(live_locals, alloc);
+        for i in 0..live_locals {
+            pats.push(Pat::Wild);
+            let start = i as u32;
+            pat_ranges.push(Range { start, end: start + 1 });
+        }
+        let mut body = empty_view_for_tests(OWNER, PTys::EMPTY);
+        body.pats = &pats;
+        body.pat_ranges = &pat_ranges;
+        let checked = empty_record_for_tests(alloc);
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let built = with_brand(|brand| {
+            let erased = blaze_own::Erased::new(alloc);
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut w = LinearGuard::new(
+                Walk::new(&body, &checked, &mut subst, &adts, alloc, erased.handle(), &balloc),
+                move |w| w.free(&balloc),
+            );
+            let void_sig = w.b.sig(Conv::C, Variadic::No, &[], &[]);
+            w.b.set_signature(void_sig);
+            let entry = w.create();
+            w.reach(entry);
+            w.begin(entry);
+
+            let g_ty = w.ground.intern(PNode::Adt(DROP_ADT, List::EMPTY)).expect("intern G");
+            let g_repr = w.repr(g_ty).unwrap_or_else(|_| panic!("layout G failed"));
+            for i in 0..live_locals {
+                let slot = w.b.slot(4, 2, SlotKind::Named);
+                w.b.slot_live(slot);
+                w.pat_state.slots_mut()[i] = Some((Home::Slot(slot), g_repr));
+                w.pat_state.owned_mut()[i] = LocalOwn::Drop(Owned { ty: g_ty, flag: None, rest: None });
+                w.pat_state.flags_mut()[i] |= PAT_INIT;
+                with alloc = w.cap_alloc {
+                    w.scope_pats.0.push(Held::Pat(PatId(i as u32)));
+                }
+            }
+
+            let place = w.refs.len() as u32;
+            w.refs.push(Instance { item: CALLEE, args: List::EMPTY });
+            let callee_ref = w.b.reference(RefKind::Func, place);
+            for _ in 0..calls {
+                w.call_unwinding(Callee::Direct(callee_ref), void_sig, &[]).expect("call_unwinding");
+            }
+            w.drop_scope(0, w.vals.0.len(), true).expect("drop_scope");
+            w.b.ret(&[]);
+
+            LinearGuard::dismiss(w).into_built(&balloc).expect("verified LIR")
+        });
+        let view = built.func.view();
+        let mut cleanup_pads = 0usize;
+        let mut cold_steps = 0usize;
+        let mut cleanup_drop_calls = 0usize;
+        for b in 0..view.blocks() {
+            let block = Block(b as u32);
+            match view.block_kind(block) {
+                BlockKind::Cleanup => {
+                    cleanup_pads += 1;
+                    cleanup_drop_calls += view
+                        .block(block)
+                        .filter(|&inst| view.ops[inst] == Op::Call as u8)
+                        .count();
+                }
+                BlockKind::Cold => {
+                    cold_steps += 1;
+                    cleanup_drop_calls += view
+                        .block(block)
+                        .filter(|&inst| view.ops[inst] == Op::Call as u8)
+                        .count();
+                }
+                _ => {}
+            }
+        }
+        (cleanup_pads, cold_steps, cleanup_drop_calls)
+    }
+
+    /// Suffix-DAG cleanup sharing keeps unwind blocks and cleanup drop calls strictly $O(D)$
+    /// across $C$ calls under $D$ live locals, rather than $O(C \times D + D^2)$.
+    #[test]
+    fn shared_cleanup_scales_linearly_in_live_locals_and_is_constant_in_calls() {
+        let (pads_small_c, cold_small_c, drops_small_c) = build_unwind_counts(24, 4);
+        let (pads_large_c, cold_large_c, drops_large_c) = build_unwind_counts(24, 40);
+        assert_eq!(cold_small_c, 24, "one shared cold step block per live local");
+        assert_eq!(pads_small_c, 24, "one shared pad for all calls plus D - 1 ladder pads");
+        assert_eq!(drops_small_c, 24, "each live local's cleanup drop emitted once");
+
+        // Growing C by 10x adds zero cleanup blocks and zero cleanup drop calls.
+        assert_eq!((pads_large_c, cold_large_c, drops_large_c), (pads_small_c, cold_small_c, drops_small_c));
+
+        // Doubling D from 24 to 48 doubles blocks linearly (48), not quadratically.
+        let (pads_double_d, cold_double_d, drops_double_d) = build_unwind_counts(48, 40);
+        assert_eq!(cold_double_d, 48);
+        assert_eq!(pads_double_d, 48);
+        assert_eq!(drops_double_d, 48);
     }
 }

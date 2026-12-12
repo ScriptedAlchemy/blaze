@@ -19,9 +19,11 @@
 use core::fmt;
 
 use blaze_file_items::{Outline, syntax_kind};
-use blaze_hash::{HashMap, HashSet};
+use blaze_hash::HashMap;
+use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::Hasher;
+use blaze_own::cap::Vec;
 use blaze_own::{AString, AVec, Alloc, BString, Bump};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
@@ -32,6 +34,8 @@ use blaze_surface::{
 
 use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_toolchain};
 use blaze_surface::tool_attrs::TOOLS;
+
+use crate::guarded::{Guarded, guard};
 
 use super::Variant;
 use super::attr_value::{AttrCall, AttrValueRefusal, attr_string, read_call};
@@ -194,21 +198,39 @@ impl Target<'static> {
         target_features: &["fxsr", "sse", "sse2"],
     };
 
-    /// The host's own target.
-    pub const fn host() -> Target<'static> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            Self::AARCH64_APPLE_DARWIN
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            Self::AARCH64_UNKNOWN_LINUX_GNU
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            Self::X86_64_UNKNOWN_LINUX_GNU
-        }
-    }
+    /// `x86_64-pc-windows-msvc`, a dev build (from pinned `rustc --print cfg`).
+    pub const X86_64_PC_WINDOWS_MSVC: Target<'static> = Target {
+        os: "windows",
+        arch: "x86_64",
+        family: "windows",
+        pointer_width: "64",
+        endian: "little",
+        env: "msvc",
+        vendor: "pc",
+        debug_assertions: true,
+        reliable_f16: true,
+        reliable_f128: true,
+        reliable_f128_math: false,
+        atomic_widths: &["8", "16", "32", "64", "128", "ptr"],
+        target_features: &["cmpxchg16b", "fxsr", "lahfsahf", "sse", "sse2", "sse3", "x87"],
+    };
+
+    /// `aarch64-pc-windows-msvc`, a dev build (from pinned `rustc --print cfg`).
+    pub const AARCH64_PC_WINDOWS_MSVC: Target<'static> = Target {
+        os: "windows",
+        arch: "aarch64",
+        family: "windows",
+        pointer_width: "64",
+        endian: "little",
+        env: "msvc",
+        vendor: "pc",
+        debug_assertions: true,
+        reliable_f16: true,
+        reliable_f128: true,
+        reliable_f128_math: false,
+        atomic_widths: &["8", "16", "32", "64", "128", "ptr"],
+        target_features: &["neon"],
+    };
 }
 
 impl fmt::Display for Target<'_> {
@@ -674,6 +696,18 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // text) is a tool attribute: inert here, and read as a flag.
                     attrs.arbitrary_ints |=
                         name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "arbitrary_ints");
+                    // `#[blaze::drop_with]` on `DropWith<C>`: registers the trait as the
+                    // `blaze_drop_with` lang item so every downstream crate resolves it directly.
+                    attrs.drop_with |=
+                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "drop_with");
+                    // `#[blaze::provide]` on `Provide<C>`: registers the trait as the
+                    // `blaze_provide` lang item for implicit `using` capability coercion.
+                    attrs.provide |=
+                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "provide");
+                    // `#[blaze::immovable]` on ADTs: address-stable immovable type (never `Copy`,
+                    // never moved after initialization; constructed in place via `let` or `&out T`).
+                    attrs.immovable |=
+                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "immovable");
                     // An attribute macro: a path no tool owns, or a name neither built in nor
                     // written after a derive (there it is the derive's helper, inert). The
                     // first one, outermost, takes the item (the Reference's order).
@@ -855,23 +889,13 @@ impl<'a> CLex<'a> {
                     };
                     return Some(CTok::Str { body: &text[start..end], token });
                 }
-                b'r' if raw_str_hashes(bytes, self.at).is_some() => {
+                b'r' if raw_str_open(bytes, self.at).is_some() => {
                     let tok_start = self.at;
-                    let hashes = raw_str_hashes(bytes, tok_start).unwrap_or(0);
-                    let body_start = tok_start + 2 + hashes;
-                    let mut end = body_start;
-                    let mut found = None;
-                    while let Some(&b) = bytes.get(end) {
-                        if b == b'"' {
-                            let after = end + 1;
-                            if bytes.get(after..after + hashes).is_some_and(|s| s.iter().all(|&x| x == b'#')) {
-                                found = Some((end, after + hashes));
-                                break;
-                            }
-                        }
-                        end += 1;
-                    }
-                    let Some((body_end, tok_end)) = found else {
+                    let Some((body_start, hashes)) = raw_str_open(bytes, tok_start) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    let Some((body_end, tok_end)) = raw_str_close(bytes, body_start, hashes) else {
                         self.bad = true;
                         return None;
                     };
@@ -899,13 +923,142 @@ impl<'a> CLex<'a> {
     }
 }
 
-/// If `bytes[at..]` starts a raw string literal (`r"..."` or `r#"..."#`), returns its `#` count.
-fn raw_str_hashes(bytes: &[u8], at: usize) -> Option<usize> {
+/// Whether `b` can continue a Rust identifier (ASCII ident byte or non-ASCII UTF-8 byte).
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// If `bytes[at..]` starts a Rust raw string literal (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`),
+/// returns `(body_start, hashes)` where `bytes[body_start - 1] == b'"'`. Requires the preceding
+/// byte not to be an identifier byte so identifiers ending in `r`/`br`/`cr` never trigger.
+fn raw_str_open(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    if at > 0 && is_ident_byte(bytes[at - 1]) {
+        return None;
+    }
+    let prefix_len = match bytes.get(at)? {
+        b'r' => 1,
+        b'b' | b'c' if bytes.get(at + 1) == Some(&b'r') => 2,
+        _ => return None,
+    };
     let mut hashes = 0usize;
-    while bytes.get(at + 1 + hashes) == Some(&b'#') {
+    while bytes.get(at + prefix_len + hashes) == Some(&b'#') {
         hashes += 1;
     }
-    (bytes.get(at + 1 + hashes) == Some(&b'"')).then_some(hashes)
+    (bytes.get(at + prefix_len + hashes) == Some(&b'"'))
+        .then_some((at + prefix_len + hashes + 1, hashes))
+}
+
+/// Scans from `body_start` (immediately after the opening `"`) to the matching `"` followed by
+/// `hashes` `#` bytes, returning `Some((body_end, tok_end))`, or `None` if unclosed.
+fn raw_str_close(bytes: &[u8], body_start: usize, hashes: usize) -> Option<(usize, usize)> {
+    let mut end = body_start;
+    while let Some(&b) = bytes.get(end) {
+        if b == b'"' {
+            let after = end + 1;
+            if let Some(tok_end) = after.checked_add(hashes)
+                && bytes.get(after..tok_end).is_some_and(|s| s.iter().all(|&x| x == b'#'))
+            {
+                return Some((end, tok_end));
+            }
+        }
+        end += 1;
+    }
+    None
+}
+
+/// One home for skipping Rust comments (`//..`, nested `/*..*/`), raw string literals
+/// (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`), quoted string literals (`".."`, `b".."`, `c".."`),
+/// and char/byte literals (`','`, `'"'`, `'\''`, `'\u{..}'`, without confusing lifetimes like `'a`
+/// or `'static`) inside attribute text. Returns the byte index immediately after the skipped token
+/// or comment (`bytes.len()` if unclosed), or `None` if `bytes[at..]` does not begin one.
+pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
+    let &c = bytes.get(at)?;
+    if c == b'/' {
+        match bytes.get(at + 1) {
+            Some(&b'/') => {
+                let mut i = at + 2;
+                while bytes.get(i).is_some_and(|&ch| ch != b'\n') {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            Some(&b'*') => {
+                let mut open = 1u32;
+                let mut i = at + 2;
+                while open > 0 {
+                    match (bytes.get(i), bytes.get(i + 1)) {
+                        (Some(&b'/'), Some(&b'*')) => {
+                            open += 1;
+                            i += 2;
+                        }
+                        (Some(&b'*'), Some(&b'/')) => {
+                            open -= 1;
+                            i += 2;
+                        }
+                        (Some(_), Some(_)) => i += 1,
+                        _ => return Some(bytes.len()),
+                    }
+                }
+                return Some(i);
+            }
+            _ => return None,
+        }
+    }
+    if let Some((body_start, hashes)) = raw_str_open(bytes, at) {
+        return Some(match raw_str_close(bytes, body_start, hashes) {
+            Some((_, tok_end)) => tok_end,
+            None => bytes.len(),
+        });
+    }
+    if c == b'"' {
+        let mut i = at + 1;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else if b == b'"' {
+                return Some(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        return Some(bytes.len());
+    }
+    if c == b'\'' {
+        if bytes.get(at + 1) == Some(&b'\\') {
+            let mut i = at + 2;
+            if bytes.get(i).is_some() {
+                i += 1;
+            }
+            let limit = (at + 16).min(bytes.len());
+            while i < limit {
+                match bytes[i] {
+                    b'\'' => return Some(i + 1),
+                    b'\n' => return None,
+                    _ => i += 1,
+                }
+            }
+            return None;
+        }
+        let &first = bytes.get(at + 1)?;
+        if first != b'\'' && first != b'\n' {
+            let width = if first < 0x80 {
+                1
+            } else if first & 0xE0 == 0xC0 {
+                2
+            } else if first & 0xF0 == 0xE0 {
+                3
+            } else if first & 0xF8 == 0xF0 {
+                4
+            } else {
+                return None;
+            };
+            if bytes.get(at + 1 + width) == Some(&b'\'') {
+                return Some(at + 1 + width + 1);
+            }
+        }
+        return None;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -946,8 +1099,14 @@ pub struct Attrs<'t, 'a> {
     pub no_implicit_prelude: bool,
     pub no_std: bool,
     pub no_core: bool,
-    /// `#![blaze::arbitrary_ints]` (docs/v2/plan/design/arbitrary-ints.md).
+    /// `#![blaze::arbitrary_ints]` (docs/plan/design/arbitrary-ints.md).
     pub arbitrary_ints: bool,
+    /// `#[blaze::drop_with]` (docs/plan/design/drop-with.md).
+    pub drop_with: bool,
+    /// `#[blaze::provide]` (`Provide<C>` capability coercion trait).
+    pub provide: bool,
+    /// `#[blaze::immovable]` (address-stable immovable ADT).
+    pub immovable: bool,
     /// `#![recursion_limit = "N"]`: `Ok(limit)` when valid, `Err(content)` when malformed.
     pub recursion_limit: Option<Result<u32, &'t str>>,
     pub tools: AVec<'a, &'t str>,
@@ -1064,6 +1223,9 @@ impl<'a> Attrs<'_, 'a> {
             no_std: false,
             no_core: false,
             arbitrary_ints: false,
+            drop_with: false,
+            provide: false,
+            immovable: false,
             recursion_limit: None,
             tools: AVec::new_in(alloc),
             features: AVec::new_in(alloc),
@@ -1223,34 +1385,89 @@ pub fn prelude_attr(path: &str) -> &str {
 /// What is inside an attribute's outer parentheses, or nothing.
 pub fn args(content: &str) -> &str {
     let content = skip_attr_trivia(content);
-    match (content.find('('), content.rfind(')')) {
-        (Some(open), Some(close)) if close > open => &content[open + 1..close],
-        _ => "",
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let open = i;
+            let mut depth = 1u32;
+            i += 1;
+            while i < bytes.len() {
+                if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
+                    i = next_i;
+                    continue;
+                }
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &content[open + 1..i];
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            return "";
+        }
+        i += 1;
     }
+    ""
 }
 
-/// The first string literal's inside.
+/// The first string literal's inside (plain `".."` or raw `r".."`, `r#".."#`).
 pub fn string_value(content: &str) -> Option<&str> {
-    let open = content.find('"')?;
-    let rest = &content[open + 1..];
-    let close = rest.find('"')?;
-    Some(&rest[..close])
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'))
+            && let Some(next_i) = skip_attr_token_or_comment(bytes, i)
+        {
+            i = next_i;
+            continue;
+        }
+        if let Some((body_start, hashes)) = raw_str_open(bytes, i) {
+            let (body_end, _) = raw_str_close(bytes, body_start, hashes)?;
+            return content.get(body_start..body_end);
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut end = start;
+            while let Some(&b) = bytes.get(end) {
+                if b == b'\\' {
+                    end = (end + 2).min(bytes.len());
+                } else if b == b'"' {
+                    return content.get(start..end);
+                } else {
+                    end += 1;
+                }
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
-/// `text` split at the commas outside brackets and strings; a last part only when it is not
-/// blank.
+/// `text` split at the commas outside brackets, comments, char literals, and strings (plain or
+/// raw); a last part only when it is not blank.
 #[derive(Clone, Debug)]
 pub struct SplitTop<'t> {
     text: &'t str,
     at: usize,
     start: usize,
-    depth: i32,
-    in_str: bool,
+    paren_depth: u32,
+    angle_depth: u32,
 }
 
 impl<'t> SplitTop<'t> {
     pub fn new(text: &'t str) -> SplitTop<'t> {
-        SplitTop { text, at: 0, start: 0, depth: 0, in_str: false }
+        SplitTop { text, at: 0, start: 0, paren_depth: 0, angle_depth: 0 }
     }
 }
 
@@ -1262,49 +1479,20 @@ impl<'t> Iterator for SplitTop<'t> {
         let bytes = text.as_bytes();
         while self.at < bytes.len() {
             let at = self.at;
-            let c = bytes[at];
-            self.at += 1;
-            if self.in_str {
-                if c == b'\\' {
-                    self.at += 1;
-                } else if c == b'"' {
-                    self.in_str = false;
-                }
+            if let Some(next_at) = skip_attr_token_or_comment(bytes, at) {
+                self.at = next_at;
                 continue;
             }
+            let c = bytes[at];
+            self.at += 1;
             match c {
-                b'"' => self.in_str = true,
-                b'/' if bytes.get(self.at) == Some(&b'/') => {
-                    self.at += 1;
-                    while bytes.get(self.at).is_some_and(|&ch| ch != b'\n') {
-                        self.at += 1;
-                    }
+                b'(' | b'[' | b'{' => self.paren_depth += 1,
+                b')' | b']' | b'}' => self.paren_depth = self.paren_depth.saturating_sub(1),
+                b'<' if self.paren_depth == 0 => self.angle_depth += 1,
+                b'>' if self.paren_depth == 0 && (at == 0 || !matches!(bytes[at - 1], b'-' | b'=')) => {
+                    self.angle_depth = self.angle_depth.saturating_sub(1);
                 }
-                b'/' if bytes.get(self.at) == Some(&b'*') => {
-                    let mut open = 1u32;
-                    self.at += 1;
-                    while open > 0 {
-                        match (bytes.get(self.at), bytes.get(self.at + 1)) {
-                            (Some(&b'/'), Some(&b'*')) => {
-                                open += 1;
-                                self.at += 2;
-                            }
-                            (Some(&b'*'), Some(&b'/')) => {
-                                open -= 1;
-                                self.at += 2;
-                            }
-                            (Some(_), Some(_)) => self.at += 1,
-                            _ => break,
-                        }
-                    }
-                    if open > 0 {
-                        self.at = bytes.len();
-                    }
-                }
-                b'(' | b'[' | b'{' | b'<' => self.depth += 1,
-                b')' | b']' | b'}' => self.depth -= 1,
-                b'>' if at == 0 || bytes[at - 1] != b'-' => self.depth -= 1,
-                b',' if self.depth == 0 => {
+                b',' if self.paren_depth == 0 && self.angle_depth == 0 => {
                     let part = &text[self.start..at];
                     self.start = at + 1;
                     return Some(part);
@@ -2235,7 +2423,7 @@ const HARNESS_CLIENT: &str = "::proc_macro::bridge::client::Client::";
 /// One `#[proc_macro]`, `#[proc_macro_attribute]`, or `#[proc_macro_derive(..)]` function
 /// declared in a proc-macro crate's root module (either directly in `lib.rs` or via a
 /// root-level macro expansion such as `derive_more-impl`'s `create_derive!`). Used to build
-/// both the crate's `_DECLS` harness static and the wasm64 module's `macros` export manifest
+/// both the crate's `_DECLS` harness static and the native proc-macro export manifest
 /// in identical order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcHarnessEntry<'a> {
@@ -2827,8 +3015,8 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         scratch,
         bump,
         stack: AVec::new_in(scratch),
-        seen: HashMap::new_in(scratch),
-        checked: HashSet::new_in(scratch),
+        seen: guard(Map::new(), scratch),
+        checked: guard(Set::new(), scratch),
         checks_sent: 0,
         out: Lowered {
             decls: DeclsBuilder::new_in(alloc),
@@ -2876,19 +3064,21 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
             low.proc_macro(*export);
         }
     }
-    let mut runs: AVec<'s, (usize, usize)> = AVec::new_in(scratch);
-    runs.push(children_run(outline, fragment.items));
-    while let Some(run) = runs.last_mut() {
-        if run.0 >= run.1 {
-            runs.pop();
-            continue;
-        }
-        let at = run.0;
-        let item = &outline.items()[at];
-        run.0 = item.end.at();
-        let idx = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
-        if low.item(idx, item) {
-            runs.push(children_run(outline, Some(idx)));
+    with alloc = scratch {
+        let mut runs = guard(Vec::new(), scratch);
+        runs.0.push(children_run(outline, fragment.items));
+        while let Some(run) = runs.0.as_mut_slice().last_mut() {
+            if run.0 >= run.1 {
+                runs.0.pop();
+                continue;
+            }
+            let at = run.0;
+            let item = &outline.items()[at];
+            run.0 = item.end.at();
+            let idx = ItemIndex(u32::try_from(at).expect("an outline's entries are counted in u32"));
+            if low.item(idx, item) {
+                runs.0.push(children_run(outline, Some(idx)));
+            }
         }
     }
     low.out
@@ -2938,9 +3128,9 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     /// `cfg_attr`'s attributes not yet read, for [`Cfg::attr`].
     stack: AVec<'s, &'t str>,
     /// How many entries of each owner, kind and name this fragment has keyed: [`Lower::key`].
-    seen: HashMap<(ItemKey, &'t str, &'t str), u32, Alloc<'s>>,
+    seen: Guarded<'s, Map<(ItemKey, &'t str, &'t str), u32>>,
     /// The attribute checks sent, by path and textual span: [`Lower::attr_checks`].
-    checked: HashSet<(&'t str, usize), Alloc<'s>>,
+    checked: Guarded<'s, Set<(&'t str, usize)>>,
     /// How many of `out.decls.calls` are attribute checks.
     checks_sent: usize,
     out: Lowered<'t, 'a, 'o>,
@@ -2952,10 +3142,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// under two `#[cfg]`s): an item added, removed or moved changes no other item's key, so
     /// no record that names one changes with it (rule 71: positions are never in a key).
     fn key(&mut self, owner: ItemKey, tag: &'t str, name: &'t str) -> ItemKey {
-        let n = self.seen.entry((owner, tag, name)).or_insert(0);
-        let key = key_of(self.krate, owner, tag, name, *n);
-        *n += 1;
-        key
+        with alloc = self.scratch {
+            let n = self.seen.0.entry((owner, tag, name)).or_insert(0);
+            let key = key_of(self.krate, owner, tag, name, *n);
+            *n += 1;
+            key
+        }
     }
 
     fn loc(&self, offset: u32) -> Loc {
@@ -2986,7 +3178,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         for &path in checks {
             let d = &self.out.decls;
             let span = d.macro_rules.len() + d.mods.len() + d.calls.len() - self.checks_sent;
-            if !self.checked.insert((path, span)) {
+            let first = with alloc = self.scratch {
+                self.checked.0.insert((path, span))
+            };
+            if !first {
                 continue;
             }
             let Some(parsed) = parse_path_marked_in(path, self.krate, &|s| self.mark_of(s), self.scratch, self.alloc) else {
@@ -3025,8 +3220,8 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let mut k = 0;
         while k < attrs.others.len() {
             if tool_segment(attrs.others[k]).is_some_and(|t| self.tools.contains(&t)) {
-                attrs.others.remove(k);
-                attrs.derives_before.remove(k);
+                attrs.others.remove_shift(k);
+                attrs.derives_before.remove_shift(k);
             } else {
                 k += 1;
             }
@@ -3229,6 +3424,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         {
             let loc = self.loc(at);
             self.out.langs.push(LangSrc { name: lang, key, loc });
+        } else if attrs.drop_with && matches!(item.detail, ItemDetail::Trait { .. }) {
+            let loc = self.loc(at);
+            self.out.langs.push(LangSrc { name: "blaze_drop_with", key, loc });
+        } else if attrs.provide && matches!(item.detail, ItemDetail::Trait { .. }) {
+            let loc = self.loc(at);
+            self.out.langs.push(LangSrc { name: "blaze_provide", key, loc });
         }
         let impl_header = matches!(item.detail, ItemDetail::Impl).then(|| self.impl_header(item));
         if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), impl_header, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
@@ -3876,17 +4077,19 @@ pub fn crate_root<'t, 'a>(
             None => notes.push(RootNote::MacroUseNotInGraph { name: entry.name }),
         }
     }
-    let mut exports: AVec<'a, (&'t str, ItemKey, MacroShapes)> = AVec::new_in(alloc);
-    let mut seen: HashSet<&'t str, Alloc<'a>> = HashSet::new_in(alloc);
-    for &(name, def, shapes) in input.macro_exports {
-        if seen.insert(name) {
-            exports.push((name, def, shapes));
-        } else {
-            notes.push(RootNote::MacroExportedTwice { name });
+    with alloc = alloc {
+        let mut exports = guard(Vec::new(), alloc);
+        let mut seen = guard(Set::new(), alloc);
+        for &(name, def, shapes) in input.macro_exports {
+            if seen.0.insert(name) {
+                exports.0.push((name, def, shapes));
+            } else {
+                notes.push(RootNote::MacroExportedTwice { name });
+            }
         }
+        exports.0.sort_unstable();
+        cr.macro_exports.extend_from_slice(exports.0.as_slice());
     }
-    exports.sort();
-    cr.macro_exports.extend_from_slice(&exports);
     // The tool namespaces (`blaze` among them): the lowering's own set, the same function.
     cr.tools.extend_from_slice(&crate_tools(attrs, alloc));
     // The built-in attribute scope: built-in attributes only (sorted in their one home); the

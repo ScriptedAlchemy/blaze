@@ -64,7 +64,7 @@ pub(in crate::walk) enum LetAnchor {
     Above(ExprId),
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether this body follows the edition-2024 rule for `if let` temporaries.
     pub(in crate::walk) fn if_let_2024(&self) -> bool {
         self.body.edition >= Edition::E2024
@@ -78,14 +78,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if links > 1 && !edition_2024 {
             return Err(unsupported(e, "a `let` chain before edition 2024 (chains are an edition-2024 form)"));
         }
-        let at = self.scope_pats.len() as u32;
-        self.scope_marks.push(at);
+        let at = self.scope_pats.0.len() as u32;
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(at);
+        }
         if edition_2024 {
             // The temporary scope "The pattern-matching condition(s) and consequent body of
             // `if`", at the same mark, nested in the drop scope just opened: a temporary
             // held in it goes before any scope opened later (walk/temps.rs `hold_temp`).
-            self.temp_marks.push(at);
-            self.temp_scopes.push((cond.0, self.scope_marks.len() as u32));
+            with alloc = self.cap_alloc {
+                self.temp_marks.0.push(at);
+                self.temp_scopes.0.push((cond.0, self.scope_marks.0.len() as u32));
+            }
         }
         Ok(edition_2024)
     }
@@ -96,7 +100,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(in crate::walk) fn let_anchor(&self, l: ExprId) -> Result<LetAnchor, BuildError> {
         let mut c = l.0;
         loop {
-            let (up, _) = *self.expr_parent.get(c as usize).ok_or(malformed("an expression past `exprs`"))?;
+            let (up, _) = self.expr_parent_of(c as usize).ok_or(malformed("an expression past `exprs`"))?;
             if up == NO_EXPR {
                 return Err(malformed("a `let` condition outside an `if`"));
             }
@@ -121,9 +125,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// `fail` itself when the region holds nothing that may need a drop or slot end here, else a
     /// new block `link_fail_end` fills once the test is built.
     pub(in crate::walk) fn link_fail(&mut self, fail: Block) -> Result<(Block, bool), BuildError> {
-        let depth = self.scope_marks.len();
-        let mark = *self.scope_marks.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
-        let has_slots = self.co.is_some() && self.scope_slots.iter().any(|&(d, _, _)| d >= depth);
+        let depth = self.scope_marks.0.len();
+        let mark = *self.scope_marks.0.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
+        let has_slots = self.co.is_some() && self.scope_slots.0.iter().any(|&(d, _, _)| d >= depth);
         if !self.pending_from(mark) && !has_slots {
             return Ok((fail, false));
         }
@@ -136,8 +140,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// `fail`. The current block when this is called is left as it was: the caller begins its own
     /// next block.
     pub(in crate::walk) fn link_fail_end(&mut self, undo: Block, fail: Block, extra_slot: Option<blaze_lir::func::SlotId>) -> Result<(), BuildError> {
-        let depth = self.scope_marks.len();
-        let mark = *self.scope_marks.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
+        let depth = self.scope_marks.0.len();
+        let mark = *self.scope_marks.0.last().ok_or(malformed("an `if let` link outside its region"))? as usize;
         self.begin(undo);
         // The `else` goes on in the same expression: no waiting operand is left.
         let top = self.vals.len();

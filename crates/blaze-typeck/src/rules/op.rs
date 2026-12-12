@@ -377,6 +377,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             Yields::Bool => self.common.bool_,
                             Yields::Unit => self.common.unit,
                         };
+                        if assign {
+                            self.invalidate_assigned_idx(lhs)?;
+                        }
                         return Ok(Flow::Done(value));
                     }
                     // Anything else (a reference, a type parameter, a type still unknown, an
@@ -412,10 +415,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             self.push_binop_callee(e, op, assign, f.t, f.u)?;
                         }
                     }
+                    if assign {
+                        self.invalidate_assigned_idx(lhs)?;
+                    }
                     return Ok(Flow::Done(builtin));
                 }
                 if f.b == 1 {
                     self.push_binop_callee(e, op, assign, f.t, f.u)?;
+                    if assign {
+                        self.invalidate_assigned_idx(lhs)?;
+                    }
                     return Ok(Flow::Done(out));
                 }
                 if f.b == 2
@@ -453,7 +462,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match op {
             UnOp::Deref => {
                 match self.view(t) {
-                    TyView::Ref(_, inner) | TyView::Ptr(_, inner) => return Ok(Flow::Done(inner)),
+                    TyView::Ref(_, inner) | TyView::OutRef(inner) | TyView::Ptr(_, inner) => return Ok(Flow::Done(inner)),
                     TyView::Error => return Ok(Flow::Done(t)),
                     _ => {}
                 }
@@ -551,6 +560,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.expr_borrow(f, e, mutbl, operand, true)
     }
 
+    /// `&out place`: produces `&out T` for a place expression of type `T`.
+    pub(crate) fn expr_out_ref(&mut self, f: Frame, _e: ExprId, operand: ExprId) -> Result<Flow, Stop> {
+        if f.state == 0 {
+            self.check_place(operand)?;
+            let hint = match f.expect.to_option() {
+                Some(t) => match self.view(t) {
+                    TyView::OutRef(inner) => {
+                        let inner = self.ty.shallow_resolve(inner);
+                        self.rvalue_hint(inner)?
+                    }
+                    _ => Expectation::None,
+                },
+                None => Expectation::None,
+            };
+            self.resume(f, 1)?;
+            self.push_expr(operand, hint, Then::Nothing)?;
+            return Ok(Flow::Wait);
+        }
+        let inner = self.ret;
+        if self.is_err(inner) {
+            return Ok(Flow::Done(inner));
+        }
+        Ok(Flow::Done(self.mk(TyView::OutRef(inner))?))
+    }
+
     /// `_` outside the left side of an assignment, which `expr_assign` types without this rule.
     pub(crate) fn expr_underscore(&mut self, e: ExprId) -> Result<Flow, Stop> {
         self.diag(DiagCode::UnderscoreExpr, At::Expr(e), UNDERSCORE_LHS_ONLY);
@@ -589,7 +623,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.push_expr(rhs, Expectation::HasType(to), Then::Coerce { to, two_phase: false })?;
                 Ok(Flow::Wait)
             }
-            _ => Ok(Flow::Done(self.common.unit)),
+            _ => {
+                self.invalidate_assigned_idx(lhs)?;
+                Ok(Flow::Done(self.common.unit))
+            }
         }
     }
 

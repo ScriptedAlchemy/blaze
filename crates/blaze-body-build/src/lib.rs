@@ -1,5 +1,5 @@
 //! One drop-elaborated body at one instance's ground arguments to one LIR function
-//! (docs/v2/plan/design/backend-next.md, "One lowering", D119 point 5): a linear pass with a
+//! (docs/plan/design/backend-next.md, "One lowering", D119 point 5): a linear pass with a
 //! substitution. Blocks become LIR blocks and rows become instructions; nothing the body already
 //! says (scopes, temporaries, match lowering, drop flags, overflow checks) is decided again here.
 //!
@@ -60,7 +60,7 @@ mod tests;
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_body::{Block as BodyBlock, Local, Stmt, Verified};
+use blaze_body::{Block as BodyBlock, Local, PTysView, Stmt, Verified, VerifiedUnified};
 use blaze_build::drop_facts::NeedsDropError;
 use blaze_build::intrinsics::IntrinsicError;
 use blaze_build::layout::{LayoutError, LayoutId, Layouts};
@@ -203,11 +203,19 @@ pub(crate) enum Track {
 /// How a value crosses a call of the Rust ABI: blaze-build's one plan, the walk's.
 pub(crate) use blaze_build::abi::Pass;
 
+/// How a body's portable type table is read: borrowed `PTys` (legacy `Kept`) or zero-copy
+/// `PTysView` directly from an mmap'd `BZIR01` record (0 heap allocations, 0 `Vec<PNode>` decode).
+#[derive(Clone, Copy)]
+pub(crate) enum TySource<'a> {
+    Borrowed(PTys<'a>),
+    Unified(PTysView<'a>),
+}
+
 /// The state of one build.
 pub(crate) struct Cx<'a, 'g, 't, A: Allocator + Copy> {
     pub(crate) v: Verified<'a>,
     /// The body's own type table, which its locals, constants and projections name.
-    pub(crate) from: PTys<'a>,
+    pub(crate) from: TySource<'a>,
     /// The fn item whose body is being built (needed for anonymous const blocks and ABI).
     pub(crate) item: ItemKey,
     /// The fn item's calling convention (`Rust`, `C`, or `RustCall`).
@@ -239,6 +247,9 @@ pub(crate) struct Cx<'a, 'g, 't, A: Allocator + Copy> {
     /// Caller-owned `Pass::Ref` parameter buffers `(ptr, size, align)` eligible for reuse as
     /// outgoing `Pass::Ref` argument buffers in `TailCall`.
     pub(crate) ref_params: Vec<(Value, u64, u8), A>,
+    /// `StmtKind::Assign { dest: *out, value: Use(Move(tmp)) }` rows elided because `tmp` was
+    /// placed directly into the caller's `&out` destination pointer (`Held::At(out_ptr)`).
+    pub(crate) elided_out_moves: Vec<Stmt, A>,
     /// By function reference place: the instance, and the reference made for it.
     pub(crate) refs: AllocVec<Instance, A>,
     pub(crate) ref_ids: Vec<RefId, A>,
@@ -269,7 +280,7 @@ pub fn build<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
     let abi = adts.abi(item).ok_or(BuildError::NoAbi { item })?;
-    build_with_abi(body, from, item, abi, false, subst, adts, alloc)
+    build_with_abi(body, TySource::Borrowed(from), item, abi, false, subst, adts, alloc)
 }
 
 /// Builds a closure's own lowered + drop-elaborated body (from `blaze_body_lower::lower_closure`)
@@ -282,12 +293,45 @@ pub fn build_closure_body<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    build_with_abi(body, from, owner, Abi::Rust, true, subst, adts, alloc)
+    build_with_abi(body, TySource::Borrowed(from), owner, Abi::Rust, true, subst, adts, alloc)
+}
+
+/// Builds the root body of a verified `BZIR01` unified record (`VerifiedUnified`) directly over
+/// its zero-copy [`PTysView`] with zero `Vec<PNode>` table decode.
+pub fn build_unified<A: Allocator + Copy>(
+    ir: VerifiedUnified<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    let item = ir.owner();
+    let abi = adts.abi(item).ok_or(BuildError::NoAbi { item })?;
+    build_with_abi(ir.root_body(), TySource::Unified(ir.tys()), item, abi, false, subst, adts, alloc)
+}
+
+/// Builds embedded closure `closure_ordinal` of a verified `BZIR01` unified record directly over
+/// its zero-copy [`PTysView`].
+pub fn build_unified_closure<A: Allocator + Copy>(
+    ir: VerifiedUnified<'_>,
+    closure_ordinal: u32,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    let entry = ir
+        .closures()
+        .iter()
+        .find(|c| c.ordinal == closure_ordinal)
+        .ok_or(BuildError::Malformed { stmt: None, what: "a closure ordinal past the unified record" })?;
+    let body = ir
+        .sub_body(entry.body)
+        .ok_or(BuildError::Malformed { stmt: None, what: "a closure body index past the unified record" })?;
+    build_with_abi(body, TySource::Unified(ir.tys()), ir.owner(), Abi::Rust, true, subst, adts, alloc)
 }
 
 fn build_with_abi<A: Allocator + Copy>(
     body: Verified<'_>,
-    from: PTys<'_>,
+    from: TySource<'_>,
     item: ItemKey,
     abi: Abi,
     is_closure: bool,
@@ -317,6 +361,7 @@ fn build_with_abi<A: Allocator + Copy>(
         ret: Pass::Ignore,
         sret: None,
         ref_params: Vec::new_in(alloc),
+        elided_out_moves: Vec::new_in(alloc),
         refs: AllocVec::new_in(alloc),
         ref_ids: Vec::new_in(alloc),
         statics: AllocVec::new_in(alloc),
@@ -328,7 +373,14 @@ fn build_with_abi<A: Allocator + Copy>(
         stmt: None,
     };
     if !is_closure {
-        cx.b.set_attrs(adts.fn_attrs(item));
+        let mut attrs = adts.fn_attrs(item);
+        if let Some(proof) = adts.pure_proof(item)
+            && proof.item() == item
+            && proof.authorizes_lir_pure()
+        {
+            attrs = attrs.with_pure();
+        }
+        cx.b.set_attrs(attrs);
     }
     cx.frame_inner(is_closure)?;
     cx.blocks()?;

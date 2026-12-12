@@ -69,6 +69,9 @@ struct TailMetadata<'a> {
     findings: Vec<crate::rules::args_inline::TypedFinding, Alloc<'a>>,
     undecided: Vec<crate::rules::unsafety::Undecided, Alloc<'a>>,
     index_mut: Vec<ExprId, Alloc<'a>>,
+    bounds_elided: Vec<ExprId, Alloc<'a>>,
+    call_using_args: Vec<crate::columns::ResolvedUsingArg, Alloc<'a>>,
+    local_region_owners: Vec<(PatId, PatId), Alloc<'a>>,
     coroutine_witnesses: Vec<(ExprId, crate::columns::CoroutineWitness), Alloc<'a>>,
     inferred_output: Option<PTy>,
 }
@@ -93,7 +96,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 list(args, out)
             }
             TyView::Dynamic(l) | TyView::ExTrait(_, l) | TyView::ExProj { args_term: l, .. } => list(l, out),
-            TyView::Ref(_, t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => {
+            TyView::Ref(_, t) | TyView::OutRef(t) | TyView::Ptr(_, t) | TyView::Slice(t) | TyView::Closure(_, t) | TyView::ConstValue { ty: t, .. } => {
                 out.push(t)
             }
             TyView::Future(_, o, i) | TyView::Array(o, i) => {
@@ -127,7 +130,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         use crate::diag::{PendingGoal, UnmetGoal};
         let (PendingGoal::Trait { args, .. } | PendingGoal::Projection { args, .. }) = g;
         let n = self.ty.list_len(args);
-        let mut v: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(n as usize, self.alloc);
+        let mut v: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
         for i in 0..n {
             let t = self.ty.list_get(args, i);
             v.push(self.export(ex, t, at)?);
@@ -280,7 +283,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     #[inline(never)]
     fn export_list(&mut self, ex: &mut Export<'a>, parent: Ty, l: TyList) -> Result<List, CheckError> {
         let n = self.ty.list_len(l);
-        let mut v: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(n as usize, self.alloc);
+        let mut v: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
         for i in 0..n {
             let t = self.ty.list_get(l, i);
             let t = self.ty.shallow_resolve(t);
@@ -309,6 +312,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             TyView::Record(s, l) => PNode::Record(s, self.export_list(ex, x_res, l)?),
             TyView::Union(l) => PNode::Union(self.export_list(ex, x_res, l)?),
             TyView::Ref(m, c) => PNode::Ref(m, one(ex, c, self.ty)?),
+            TyView::OutRef(c) => PNode::OutRef(one(ex, c, self.ty)?),
             TyView::Ptr(m, c) => PNode::Ptr(m, one(ex, c, self.ty)?),
             TyView::Array(c, n) => PNode::Array(one(ex, c, self.ty)?, one(ex, n, self.ty)?),
             TyView::Slice(c) => PNode::Slice(one(ex, c, self.ty)?),
@@ -320,7 +324,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // (typeck.md, "A closure's identity"); its signature goes to `Checked::closures`.
             TyView::Closure(e, _) => {
                 let ordinal = self.closure_ordinal(ex, e)?;
-                let mut ps: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(self.own_params as usize, self.alloc);
+                let mut ps: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(self.own_params).unwrap_or(0), self.alloc);
                 for i in 0..self.own_params {
                     let is_const = self.own_consts.binary_search_by_key(&i, |&(index, _)| index).is_ok();
                     ps.push(ex.out.intern(if is_const { PNode::ConstParam(i) } else { PNode::Param(i) })?);
@@ -339,7 +343,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             TyView::ExTrait(k, l) => PNode::ExTrait(k, self.export_list(ex, x_res, l)?),
             TyView::ExProj { trait_, name, args_term } => {
                 let n = self.ty.list_len(args_term);
-                let mut v: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(n as usize, self.alloc);
+                let mut v: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
                 for i in 0..n {
                     let c = self.ty.list_get(args_term, i);
                     v.push(one(ex, c, self.ty)?);
@@ -375,7 +379,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if ex.cached(x).is_some() {
                 continue;
             }
-            let x_res = self.ty.shallow_resolve(x);
+            let mut x_res = self.ty.shallow_resolve(x);
+            if matches!(self.ty.view(x_res), TyView::Record(..))
+                && let Ok(norm) = self.normalize_record_for_writeback(x_res)
+                && norm != x_res
+            {
+                if let TyView::Record(ns, _) = self.ty.view(norm)
+                    && let Some(names) = self.record_names(ns)
+                {
+                    let mut copied: Vec<crate::ids::Name, Alloc<'a>> = Vec::with_capacity_in(names.len(), self.alloc);
+                    copied.extend_from_slice(names);
+                    ex.out.register_record_schema(ns, &copied).map_err(|_| CheckError::Limit(Limit::Table))?;
+                }
+                x_res = norm;
+            }
             let v = self.ty.view(x_res);
             if !expanded {
                 stack.push((x, true));
@@ -541,6 +558,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let mc = lookup(c)?;
                 if mc == c { cur } else { out.intern(PNode::Ref(m, mc))? }
             }
+            PNode::OutRef(c) => {
+                let mc = lookup(c)?;
+                if mc == c { cur } else { out.intern(PNode::OutRef(mc))? }
+            }
             PNode::Ptr(m, c) => {
                 let mc = lookup(c)?;
                 if mc == c { cur } else { out.intern(PNode::Ptr(m, mc))? }
@@ -689,17 +710,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut expr_ty: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(self.expr_ty.len(), alloc);
         for i in 0..self.expr_ty.len() {
             let t = self.expr_ty[i];
-            expr_ty.push(self.export(ex, t, At::Expr(ExprId(i as u32)))?);
+            let idx = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Steps))?;
+            expr_ty.push(self.export(ex, t, At::Expr(ExprId(idx)))?);
         }
         let mut pat_ty: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(self.pat_ty.len(), alloc);
         for i in 0..self.pat_ty.len() {
             let t = self.pat_ty[i];
-            pat_ty.push(self.export(ex, t, At::Pat(PatId(i as u32)))?);
+            let idx = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Steps))?;
+            pat_ty.push(self.export(ex, t, At::Pat(PatId(idx)))?);
         }
         let mut local_ty: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(self.local_ty.len(), alloc);
         for i in 0..self.local_ty.len() {
             let t = self.local_ty[i];
-            local_ty.push(self.export(ex, t, At::Pat(PatId(i as u32)))?);
+            let idx = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Steps))?;
+            local_ty.push(self.export(ex, t, At::Pat(PatId(idx)))?);
         }
         Ok((expr_ty, pat_ty, local_ty))
     }
@@ -732,7 +756,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // of what was exported, as `export_goal` does (`export_list` names a parent for a
             // missing child, lane TG3).
             let n = self.ty.list_len(args);
-            let mut exported: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(n as usize, self.alloc);
+            let mut exported: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), self.alloc);
             for j in 0..n {
                 let t = self.ty.list_get(args, j);
                 let t = self.ty.resolve(t)?;
@@ -756,7 +780,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for i in 0..self.const_args.len() {
             let (at, args) = self.const_args[i];
             let n = self.ty.list_len(args);
-            let mut exported: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(n as usize, alloc);
+            let mut exported: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(n).unwrap_or(0), alloc);
             for j in 0..n {
                 let t = self.ty.list_get(args, j);
                 let t = self.ty.resolve(t)?;
@@ -1176,6 +1200,34 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut index_mut: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(self.index_mut.len(), alloc);
         index_mut.extend_from_slice(&self.index_mut);
         index_mut.sort_unstable();
+        // Statically proven in-bounds index expressions (`SoaLenEnv`), sorted and deduplicated.
+        let witnesses = self.soa_len_env.witnesses();
+        let mut bounds_elided: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(witnesses.len(), alloc);
+        for w in witnesses {
+            bounds_elided.push(w.expr);
+        }
+        bounds_elided.sort_unstable();
+        bounds_elided.dedup();
+        let mut call_using_args: Vec<crate::columns::ResolvedUsingArg, Alloc<'a>> =
+            Vec::with_capacity_in(self.call_using_args.len(), alloc);
+        for i in 0..self.call_using_args.len() {
+            let (call, ordinal, binding, pass, target_ty) = self.call_using_args[i];
+            let exported = self.export(ex, target_ty, At::Expr(call))?;
+            let exported = self.canonicalize_futures(&mut ex.out, exported)?;
+            call_using_args.push(crate::columns::ResolvedUsingArg {
+                call,
+                ordinal,
+                binding,
+                pass,
+                target_ty: exported,
+            });
+        }
+        call_using_args.sort_unstable_by_key(|a| (a.call, a.ordinal));
+        let mut local_region_owners: Vec<(PatId, PatId), Alloc<'a>> =
+            Vec::with_capacity_in(self.local_region_owners.len(), alloc);
+        local_region_owners.extend_from_slice(&self.local_region_owners);
+        local_region_owners.sort_unstable_by_key(|&(pat, _)| pat);
+        local_region_owners.dedup_by_key(|(pat, _)| *pat);
         let mut coroutine_witnesses = Vec::with_capacity_in(self.futures.len(), alloc);
         coroutine_witnesses.extend(self.futures.iter().map(|f| (f.expr, f.witness)));
         coroutine_witnesses.sort_unstable_by_key(|r| r.0);
@@ -1186,7 +1238,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             None => None,
         };
-        Ok(TailMetadata { findings, undecided, index_mut, coroutine_witnesses, inferred_output })
+        Ok(TailMetadata {
+            findings,
+            undecided,
+            index_mut,
+            bounds_elided,
+            call_using_args,
+            local_region_owners,
+            coroutine_witnesses,
+            inferred_output,
+        })
     }
 
     /// `resolve_type_vars_in_body`: the record, or the needs when writeback's own reads met a
@@ -1230,6 +1291,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             inferred_output: tail.inferred_output,
             suspends: self.suspends,
             index_mut: tail.index_mut,
+            bounds_elided: tail.bounds_elided,
+            call_using_args: tail.call_using_args,
+            local_region_owners: tail.local_region_owners,
             suggests,
             hidden,
             promoted,
@@ -1306,7 +1370,7 @@ fn first_unknown(r: Recs<'_, '_>, alloc: Alloc<'_>) -> Result<Option<crate::erro
             | PNode::ConstParam(_)
             | PNode::ExAuto(_)
             | PNode::Foreign(_) => false,
-            PNode::Ref(_, c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::ConstValue { ty: c, .. } => one(c),
+            PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::ConstValue { ty: c, .. } => one(c),
             PNode::Closure { args, .. } | PNode::Coroutine { args, .. } => any(args)?,
             PNode::Array(a, b) | PNode::Future(_, a, b) => one(a) || one(b),
             PNode::Pat(c, l) => one(c) || any(l)?,
@@ -1385,38 +1449,39 @@ mod tests {
 
     #[test]
     fn many_closures_200_writeback_ordinals_and_hints_are_exact() {
-        use std::vec::Vec as StdVec;
         use crate::ids::{LangItem, Name, UintTy};
         use crate::world::PClause;
 
         const N: usize = 200;
+        let alloc = blaze_own::testing::heap().alloc();
         let mut fx = Fx::new();
-        let sized = fx.tr("Sized", 1, StdVec::new(), &[]);
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
         fx.lang(LangItem::Sized, sized);
         let u8_ = fx.ty(PNode::Uint(UintTy::U8));
         let unit = fx.unit();
         let (p0, p1) = (fx.param(0), fx.param(1));
-        let fn_once = fx.tr("FnOnce", 2, StdVec::new(), &["Output"]);
+        let fn_once = fx.tr("FnOnce", 2, Default::default(), &["Output"]);
         fx.lang(LangItem::FnOnce, fn_once);
         let sup_once = fx.bound(fn_once, &[p0, p1]);
-        let fn_mut = fx.tr("FnMut", 2, std::vec![sup_once], &[]);
+        let fn_mut = fx.tr("FnMut", 2, [sup_once].into(), &[]);
         fx.lang(LangItem::FnMut, fn_mut);
         let sup_mut = fx.bound(fn_mut, &[p0, p1]);
-        let fn_ = fx.tr("Fn", 2, std::vec![sup_mut], &[]);
+        let fn_ = fx.tr("Fn", 2, [sup_mut].into(), &[]);
         fx.lang(LangItem::Fn, fn_);
         let args_tuple = fx.tuple(&[u8_]);
         let fn_args = fx.list(&[p0, args_tuple]);
-        let take_clauses = std::vec![
+        let take_clauses = [
             PClause::Trait { trait_: fn_, args: fn_args },
             PClause::Projection { trait_: fn_once, args: fn_args, name: Name::of("Output"), term: u8_ },
-        ];
+        ]
+        .into();
         fx.func("take", 1, &[p0], u8_, take_clauses);
-        let main = fx.func("main", 0, &[], unit, StdVec::new());
+        let main = fx.func("main", 0, &[], unit, Default::default());
         fx.finish();
 
         let mut b = Bb::new();
-        let mut stmts = StdVec::with_capacity(N);
-        let mut closure_exprs = StdVec::with_capacity(N);
+        let mut stmts = Vec::with_capacity_in(N, alloc);
+        let mut closure_exprs = Vec::with_capacity_in(N, alloc);
         for _ in 0..N {
             let x = b.bind("x");
             let x_use = b.local(x);
@@ -1428,7 +1493,6 @@ mod tests {
         }
         let root = b.block(&stmts, None);
 
-        let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
         let c = match crate::check_with(&b.view(main, root), &fx, &mut cx, &crate::world::Needs::new_in(alloc), Plant::None, alloc).expect("check") {
             crate::Outcome::Done(c) => c,

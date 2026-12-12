@@ -1,0 +1,439 @@
+//! Single canonical home for every Blaze checkout-state and home-shelf path under `.blaze/`.
+//!
+//! Built on [`ConstPath`]: a compile-time validated, zero-dependency, zero-`unsafe` relative path
+//! with `const fn join`, `const fn parent`, `const fn file_name`, and `const fn as_str`.
+//! The root segment `".blaze"` appears **once** in the entire repository (`ROOT_PATH`); every
+//! checkout and home shelf path is constructed from it via `const fn join` (`tools/homes.txt`,
+//! rule 30 `one-concept-one-home`, rule 73 `type-then-lint-then-rule`).
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::std_use)]
+
+use core::fmt;
+use core::ops::Deref;
+
+/// Maximum byte length of a compile-time [`ConstPath`].
+pub const MAX_LEN: usize = 96;
+
+/// Compile-time validated relative path (POSIX `/` separators, no leading `/`, no trailing `/`,
+/// no empty `//` segments, no `.` or `..` traversal, no NUL bytes).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConstPath {
+    buf: [u8; MAX_LEN],
+    len: usize,
+}
+
+impl ConstPath {
+    /// Constructs a validated single-segment or multi-segment relative [`ConstPath`] at compile time.
+    ///
+    /// Panics at compile time if `raw` is empty, exceeds [`MAX_LEN`], starts/ends with `/`,
+    /// contains `//`, `\0`, `\` or a `.`/`..` segment.
+    pub const fn new(raw: &str) -> Self {
+        let bytes = raw.as_bytes();
+        assert!(!bytes.is_empty(), "ConstPath cannot be empty");
+        assert!(bytes.len() <= MAX_LEN, "ConstPath exceeds MAX_LEN");
+        validate_relative_bytes(bytes);
+        let mut buf = [0u8; MAX_LEN];
+        let mut i = 0;
+        while i < bytes.len() {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        Self { buf, len: bytes.len() }
+    }
+
+    /// Joins a validated relative sub-path `seg` onto `self` with `/` at compile time.
+    pub const fn join(&self, seg: &str) -> Self {
+        let rhs = seg.as_bytes();
+        assert!(!rhs.is_empty(), "ConstPath::join segment cannot be empty");
+        validate_relative_bytes(rhs);
+        let new_len = self.len + 1 + rhs.len();
+        assert!(new_len <= MAX_LEN, "ConstPath::join exceeds MAX_LEN");
+        let mut buf = self.buf;
+        buf[self.len] = b'/';
+        let mut i = 0;
+        while i < rhs.len() {
+            buf[self.len + 1 + i] = rhs[i];
+            i += 1;
+        }
+        Self { buf, len: new_len }
+    }
+
+    /// Returns the parent [`ConstPath`], or `None` if `self` has a single segment.
+    pub const fn parent(&self) -> Option<Self> {
+        let mut i = self.len;
+        while i > 0 {
+            i -= 1;
+            if self.buf[i] == b'/' {
+                let mut buf = [0u8; MAX_LEN];
+                let mut j = 0;
+                while j < i {
+                    buf[j] = self.buf[j];
+                    j += 1;
+                }
+                return Some(Self { buf, len: i });
+            }
+        }
+        None
+    }
+
+    /// Returns the final path segment (file or directory name) as `&str`.
+    pub const fn file_name(&self) -> &str {
+        let bytes = self.as_bytes();
+        let mut start = bytes.len();
+        while start > 0 {
+            start -= 1;
+            if bytes[start] == b'/' {
+                start += 1;
+                break;
+            }
+        }
+        let (_, tail) = bytes.split_at(start);
+        match core::str::from_utf8(tail) {
+            Ok(s) => s,
+            Err(_) => panic!("ConstPath is always valid UTF-8"),
+        }
+    }
+
+    /// Returns the path bytes.
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.buf.split_at(self.len).0
+    }
+
+    /// Returns the path as `&str`. Works in `const` contexts via `&'static ConstPath`.
+    pub const fn as_str(&self) -> &str {
+        match core::str::from_utf8(self.as_bytes()) {
+            Ok(s) => s,
+            Err(_) => panic!("ConstPath is always valid UTF-8"),
+        }
+    }
+
+    /// Length in bytes.
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always `false` for a valid [`ConstPath`].
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+const fn validate_relative_bytes(bytes: &[u8]) {
+    assert!(bytes[0] != b'/', "ConstPath must be relative (no leading `/`)");
+    assert!(bytes[bytes.len() - 1] != b'/', "ConstPath must not end with `/`");
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        assert!(b != 0, "ConstPath cannot contain NUL");
+        assert!(b != b'\\', "ConstPath must use POSIX `/` separators");
+        if b == b'/' {
+            let seg_len = i - seg_start;
+            assert!(seg_len > 0, "ConstPath cannot contain empty `//` segment");
+            assert!(
+                !(seg_len == 1 && bytes[seg_start] == b'.'),
+                "ConstPath cannot contain `.` segment"
+            );
+            assert!(
+                !(seg_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.'),
+                "ConstPath cannot contain `..` segment"
+            );
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    let last_len = bytes.len() - seg_start;
+    assert!(
+        !(last_len == 1 && bytes[seg_start] == b'.'),
+        "ConstPath cannot contain `.` segment"
+    );
+    assert!(
+        !(last_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.'),
+        "ConstPath cannot contain `..` segment"
+    );
+}
+
+impl Deref for ConstPath {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for ConstPath {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for ConstPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for ConstPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// The single literal root directory name for Blaze derived state in both a user home
+/// (`$HOME/.blaze`) and a checkout (`<checkout>/.blaze`). Every path below is derived via
+/// [`ConstPath::join`].
+pub const ROOT_PATH: &ConstPath = &ConstPath::new(".blaze");
+
+/// String view of [`ROOT_PATH`].
+pub const ROOT: &str = ROOT_PATH.as_str();
+
+/// Checkout-relative state paths (`<checkout>/.blaze/...`).
+pub mod checkout {
+    use super::{ConstPath, ROOT_PATH};
+
+    /// Relative entry names inside `<checkout>/.blaze`.
+    pub mod names {
+        pub const AT: &str = "at";
+        pub const ANSWER: &str = "answer";
+        pub const CAUSAL: &str = "causal.parquet";
+        pub const FSEVENTS: &str = "fsevents";
+        pub const GITIGNORE: &str = ".gitignore";
+        pub const LAST: &str = "last";
+        pub const LEAVES: &str = "leaves";
+        pub const PACKS: &str = "packs";
+        pub const PROFILE: &str = "profile.txt";
+        pub const RECORDS: &str = "records";
+        pub const START: &str = "start.txt";
+    }
+
+    /// Typed [`ConstPath`] values derived from [`ROOT_PATH`] via `const fn join`.
+    pub mod paths {
+        use super::{ConstPath, ROOT_PATH, names};
+
+        pub const STATE: &ConstPath = ROOT_PATH;
+        pub const AT: &ConstPath = &STATE.join(names::AT);
+        pub const ANSWER: &ConstPath = &STATE.join(names::ANSWER);
+        pub const CAUSAL: &ConstPath = &STATE.join(names::CAUSAL);
+        pub const FSEVENTS: &ConstPath = &STATE.join(names::FSEVENTS);
+        pub const GITIGNORE: &ConstPath = &STATE.join(names::GITIGNORE);
+        pub const LAST: &ConstPath = &STATE.join(names::LAST);
+        pub const LEAVES: &ConstPath = &STATE.join(names::LEAVES);
+        pub const PACKS: &ConstPath = &STATE.join(names::PACKS);
+        pub const PROFILE: &ConstPath = &STATE.join(names::PROFILE);
+        pub const RECORDS: &ConstPath = &STATE.join(names::RECORDS);
+        pub const START: &ConstPath = &STATE.join(names::START);
+    }
+
+    pub const STATE: &str = paths::STATE.as_str();
+    pub const AT: &str = paths::AT.as_str();
+    pub const ANSWER: &str = paths::ANSWER.as_str();
+    pub const CAUSAL: &str = paths::CAUSAL.as_str();
+    pub const FSEVENTS: &str = paths::FSEVENTS.as_str();
+    pub const GITIGNORE: &str = paths::GITIGNORE.as_str();
+    pub const LAST: &str = paths::LAST.as_str();
+    pub const LEAVES: &str = paths::LEAVES.as_str();
+    pub const PACKS: &str = paths::PACKS.as_str();
+    pub const PROFILE: &str = paths::PROFILE.as_str();
+    pub const RECORDS: &str = paths::RECORDS.as_str();
+    pub const START: &str = paths::START.as_str();
+}
+
+/// Home-relative shelf paths (`$HOME/.blaze/...`).
+pub mod home {
+    use super::{ConstPath, ROOT_PATH};
+
+    /// Relative entry names inside `$HOME/.blaze`.
+    pub mod names {
+        pub const BINS: &str = "bins";
+        pub const BINS_CURRENT: &str = "current";
+        pub const BINS_PREVIOUS: &str = "previous";
+        pub const BUILD_SCRIPT: &str = "build-script";
+        pub const BUILD_SCRIPT_MODULES: &str = "modules";
+        pub const C_CACHE: &str = "c-cache";
+        pub const COMPLETIONS: &str = "completions";
+        pub const ENV_SECRET: &str = "env-secret";
+        pub const JOURNAL: &str = "journal";
+        pub const NATIVE_SYSROOT: &str = "native-sysroot-v1";
+        pub const NATIVE_WORK: &str = "native-work";
+        pub const PROC_MACRO: &str = "proc-macro";
+        pub const PROFILES: &str = "profiles";
+        pub const PROFILES_LIVE: &str = "live";
+        pub const REMOTE_CHECKOUTS: &str = "remote-checkouts";
+        pub const RUN: &str = "run";
+        pub const RUN_RECORDS: &str = "records";
+        pub const SDK_ANSWERS: &str = "sdk-answers";
+        pub const SOURCES: &str = "sources";
+        pub const STORE: &str = "store";
+        pub const TOOLCHAIN: &str = "toolchain";
+        pub const V2: &str = "v2";
+        pub const V2_LIVE: &str = "live";
+    }
+
+    /// Typed [`ConstPath`] values derived from [`ROOT_PATH`] via `const fn join`.
+    pub mod paths {
+        use super::{ConstPath, ROOT_PATH, names};
+
+        pub const ROOT: &ConstPath = ROOT_PATH;
+        pub const STORE: &ConstPath = &ROOT.join(names::STORE);
+        pub const TOOLCHAIN: &ConstPath = &ROOT.join(names::TOOLCHAIN);
+        pub const SOURCES: &ConstPath = &ROOT.join(names::SOURCES);
+        pub const BINS: &ConstPath = &ROOT.join(names::BINS);
+        pub const BINS_CURRENT: &ConstPath = &BINS.join(names::BINS_CURRENT);
+        pub const BINS_PREVIOUS: &ConstPath = &BINS.join(names::BINS_PREVIOUS);
+        pub const JOURNAL: &ConstPath = &ROOT.join(names::JOURNAL);
+        pub const BUILD_SCRIPT: &ConstPath = &ROOT.join(names::BUILD_SCRIPT);
+        pub const BUILD_SCRIPT_MODULES: &ConstPath = &BUILD_SCRIPT.join(names::BUILD_SCRIPT_MODULES);
+        pub const PROC_MACRO: &ConstPath = &ROOT.join(names::PROC_MACRO);
+        pub const PROFILES: &ConstPath = &ROOT.join(names::PROFILES);
+        pub const PROFILES_LIVE: &ConstPath = &PROFILES.join(names::PROFILES_LIVE);
+        pub const NATIVE_SYSROOT: &ConstPath = &ROOT.join(names::NATIVE_SYSROOT);
+        pub const NATIVE_WORK: &ConstPath = &ROOT.join(names::NATIVE_WORK);
+        pub const SDK_ANSWERS: &ConstPath = &ROOT.join(names::SDK_ANSWERS);
+        pub const REMOTE_CHECKOUTS: &ConstPath = &ROOT.join(names::REMOTE_CHECKOUTS);
+        pub const RUN: &ConstPath = &ROOT.join(names::RUN);
+        pub const RUN_RECORDS: &ConstPath = &RUN.join(names::RUN_RECORDS);
+        pub const C_CACHE: &ConstPath = &ROOT.join(names::C_CACHE);
+        pub const COMPLETIONS: &ConstPath = &ROOT.join(names::COMPLETIONS);
+        pub const ENV_SECRET: &ConstPath = &ROOT.join(names::ENV_SECRET);
+        pub const V2: &ConstPath = &ROOT.join(names::V2);
+        pub const V2_LIVE: &ConstPath = &V2.join(names::V2_LIVE);
+    }
+
+    pub const ROOT: &str = paths::ROOT.as_str();
+    pub const STORE: &str = paths::STORE.as_str();
+    pub const TOOLCHAIN: &str = paths::TOOLCHAIN.as_str();
+    pub const SOURCES: &str = paths::SOURCES.as_str();
+    pub const BINS: &str = paths::BINS.as_str();
+    pub const BINS_CURRENT: &str = paths::BINS_CURRENT.as_str();
+    pub const BINS_PREVIOUS: &str = paths::BINS_PREVIOUS.as_str();
+    pub const JOURNAL: &str = paths::JOURNAL.as_str();
+    pub const BUILD_SCRIPT: &str = paths::BUILD_SCRIPT.as_str();
+    pub const BUILD_SCRIPT_MODULES: &str = paths::BUILD_SCRIPT_MODULES.as_str();
+    pub const PROC_MACRO: &str = paths::PROC_MACRO.as_str();
+    pub const PROFILES: &str = paths::PROFILES.as_str();
+    pub const PROFILES_LIVE: &str = paths::PROFILES_LIVE.as_str();
+    pub const NATIVE_SYSROOT: &str = paths::NATIVE_SYSROOT.as_str();
+    pub const NATIVE_WORK: &str = paths::NATIVE_WORK.as_str();
+    pub const SDK_ANSWERS: &str = paths::SDK_ANSWERS.as_str();
+    pub const REMOTE_CHECKOUTS: &str = paths::REMOTE_CHECKOUTS.as_str();
+    pub const RUN: &str = paths::RUN.as_str();
+    pub const RUN_RECORDS: &str = paths::RUN_RECORDS.as_str();
+    pub const C_CACHE: &str = paths::C_CACHE.as_str();
+    pub const COMPLETIONS: &str = paths::COMPLETIONS.as_str();
+    pub const ENV_SECRET: &str = paths::ENV_SECRET.as_str();
+    pub const V2: &str = paths::V2.as_str();
+    pub const V2_LIVE: &str = paths::V2_LIVE.as_str();
+}
+
+/// Environment variable names owned by Blaze (one home, never hand-typed across crates).
+pub mod env_vars {
+    /// Override for Blaze's home directory (when unset, `$HOME` on Unix or `%USERPROFILE%` /
+    /// `%LOCALAPPDATA%` on Windows is used).
+    pub const BLAZE_HOME: &str = "BLAZE_HOME";
+    /// POSIX / shell user home directory variable.
+    pub const HOME: &str = "HOME";
+    /// Windows user profile directory (`%USERPROFILE%\.blaze`).
+    pub const USERPROFILE: &str = "USERPROFILE";
+    /// Windows local application data directory (`%LOCALAPPDATA%\blaze`).
+    pub const LOCALAPPDATA: &str = "LOCALAPPDATA";
+    /// Opt-in runtime stats print on `blaze jit-exec` / `blaze run`.
+    pub const BLAZE_STATS: &str = "BLAZE_STATS";
+    /// File descriptor carrying the launcher RPC pipe to a JIT child.
+    pub const BLAZE_LAUNCH_FD: &str = "BLAZE_LAUNCH_FD";
+}
+
+/// Platform executable filename suffix (`".exe"` on Windows, `""` on Unix).
+pub const EXE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { "" };
+
+/// Canonical file name of the main `blaze` CLI binary on the current host.
+pub const BLAZE_BIN: &str = if cfg!(windows) { "blaze.exe" } else { "blaze" };
+
+/// Canonical file name of `blaze-launcher` on the current host.
+pub const LAUNCHER_BIN: &str = if cfg!(windows) { "blaze-launcher.exe" } else { "blaze-launcher" };
+
+/// Canonical file name of `blaze-fact-shim` on the current host.
+pub const FACT_SHIM_BIN: &str = if cfg!(windows) { "blaze-fact-shim.exe" } else { "blaze-fact-shim" };
+
+/// Canonical Blaze home folder name under `%LOCALAPPDATA%` on Windows (`%LOCALAPPDATA%\blaze`).
+pub const WINDOWS_LOCAL_APP_DATA_DIR: &str = "blaze";
+
+/// Splits a host path into `(parent_dir, file_name)`, recognizing both POSIX `/` and Windows `\`
+/// separators. Returns `None` if `path` contains no separator or ends with one.
+pub fn split_parent(path: &str) -> Option<(&str, &str)> {
+    let sep = path.rfind(['/', '\\'])?;
+    let parent = &path[..sep];
+    let file = &path[sep + 1..];
+    if file.is_empty() {
+        return None;
+    }
+    Some((parent, file))
+}
+
+/// Strips a leading absolute root prefix from `path`, accepting POSIX `/` and Windows drive roots
+/// (`C:\...` or `C:/...`). Returns `None` if `path` is relative.
+pub fn strip_absolute_prefix(path: &str) -> Option<&str> {
+    if let Some(rest) = path.strip_prefix('/') {
+        return Some(rest);
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Some(&path[3..]);
+    }
+    None
+}
+
+/// Returns the preferred native path separator for a host (`'\\'` if `path` already uses
+/// backslashes or on Windows when no forward slash is present, otherwise `'/'`).
+pub fn preferred_sep(path: &str) -> char {
+    if path.contains('\\') {
+        '\\'
+    } else if cfg!(windows) && !path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_path_join_parent_and_file_name() {
+        assert_eq!(ROOT, ".blaze");
+        assert_eq!(checkout::CAUSAL, ".blaze/causal.parquet");
+        assert_eq!(checkout::PROFILE, ".blaze/profile.txt");
+        assert_eq!(home::BINS_CURRENT, ".blaze/bins/current");
+        assert_eq!(home::paths::BINS_CURRENT.file_name(), "current");
+        assert_eq!(home::paths::BINS_CURRENT.parent().expect("parent").as_str(), ".blaze/bins");
+        assert_eq!(ROOT_PATH.parent(), None);
+        assert_eq!(home::BUILD_SCRIPT_MODULES, ".blaze/build-script/modules");
+    }
+
+    #[test]
+    fn windows_and_posix_path_helpers() {
+        assert_eq!(split_parent("/opt/blaze/bin/blaze"), Some(("/opt/blaze/bin", "blaze")));
+        assert_eq!(split_parent(r"C:\Users\alice\.blaze\bin\blaze.exe"), Some((r"C:\Users\alice\.blaze\bin", "blaze.exe")));
+        assert_eq!(split_parent("blaze.exe"), None);
+        assert_eq!(split_parent(r"C:\Users\alice\"), None);
+
+        assert_eq!(strip_absolute_prefix("/Users/alice"), Some("Users/alice"));
+        assert_eq!(strip_absolute_prefix(r"C:\Users\alice"), Some(r"Users\alice"));
+        assert_eq!(strip_absolute_prefix("D:/work/repo"), Some("work/repo"));
+        assert_eq!(strip_absolute_prefix("relative/path"), None);
+        assert_eq!(strip_absolute_prefix("C:relative"), None);
+
+        assert_eq!(preferred_sep(r"C:\Users\alice"), '\\');
+        assert_eq!(preferred_sep("/Users/alice"), '/');
+        assert_eq!(WINDOWS_LOCAL_APP_DATA_DIR, "blaze");
+    }
+}

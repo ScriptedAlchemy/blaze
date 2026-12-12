@@ -19,7 +19,8 @@ on:
       - "crates/blaze-llvm-abi/**"
       - "crates/blaze-toolchain/PINNED"
       - "scripts/src/bin/smoke.rs"
-      - "scripts/src/bin/toolchain_cut.rs"
+      - "scripts-release/**"
+      - "crates/blaze-fact-shim/**"
       - "site/install*"
   workflow_run:
     workflows: ["blaze"]

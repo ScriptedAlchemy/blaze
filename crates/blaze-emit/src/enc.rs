@@ -1151,6 +1151,9 @@ pub(crate) struct SysReg {
 
 impl SysReg {
     pub(crate) const TPIDRRO_EL0: SysReg = SysReg { op0: 3, op1: 3, crn: 13, crm: 0, op2: 3 };
+    /// ARMv8.4-DIT (`FEAT_DIT`, C5.2.4): Data Independent Timing register (`op0=3, op1=3, CRn=4, CRm=2, op2=5`).
+    #[allow(dead_code)]
+    pub(crate) const DIT: SysReg = SysReg { op0: 3, op1: 3, crn: 4, crm: 2, op2: 5 };
 
     const fn fields(self) -> u32 {
         (self.op0 << 19) | (self.op1 << 16) | (self.crn << 12) | (self.crm << 8) | (self.op2 << 5)
@@ -1174,10 +1177,45 @@ pub(crate) struct Pstate {
     pub(crate) op2: u32,
 }
 
+impl Pstate {
+    /// ARMv8.4-DIT (`FEAT_DIT`, C5.2.4): PSTATE.DIT immediate target (`op1=3, op2=2`).
+    #[allow(dead_code)]
+    pub(crate) const DIT: Pstate = Pstate { op1: 3, op2: 2 };
+}
+
 /// `msr <pstatefield>, #imm` (C6.2.230, immediate): `1101 0101 0000 0 op1 0100 CRm op2 11111`,
 /// the immediate in CRm.
 pub(crate) const fn msr_imm(field: Pstate, imm: u32) -> u32 {
     0xd500_401f | (field.op1 << 16) | (imm << 8) | (field.op2 << 5)
+}
+
+/// `msr dit, #1` (`FEAT_DIT`, Arm ARM C6.2 MSR immediate): sets `PSTATE.DIT = 1`, forcing
+/// hardware data-independent timing for arithmetic, bitwise, and select instructions on
+/// Apple Silicon (M1–M4) and ARMv8.4+ cores (`0xd503_415f`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn msr_dit_enable() -> u32 {
+    msr_imm(Pstate::DIT, 1)
+}
+
+/// `msr dit, #0` (`FEAT_DIT`, Arm ARM C6.2 MSR immediate): clears `PSTATE.DIT = 0` (`0xd503_405f`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn msr_dit_disable() -> u32 {
+    msr_imm(Pstate::DIT, 0)
+}
+
+/// `mrs xt, dit` (`FEAT_DIT`, Arm ARM C6.2 MRS): reads the current `PSTATE.DIT` bit (bit 24)
+/// into `xt` so nested constant-time functions can save and restore the caller's DIT state
+/// (`0xd53b_42a0 | (rt & 31)`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn mrs_dit(rt: Reg) -> u32 {
+    mrs(SysReg::DIT, rt & 31)
+}
+
+/// `msr dit, xt` (`FEAT_DIT`, Arm ARM C6.2 MSR register): restores `PSTATE.DIT` from bit 24
+/// of `xt` saved by [`mrs_dit`] (`0xd51b_42a0 | (rt & 31)`).
+#[cfg_attr(not(test), expect(dead_code, reason = "ARMv8.4-DIT encoder pinned by enc_tests; wired by constant-time prologue/epilogue"))]
+pub(crate) const fn msr_dit_reg(rt: Reg) -> u32 {
+    msr(SysReg::DIT, rt & 31)
 }
 
 /// The offset of a branch's or literal's field, for patching once its target is placed.
@@ -1392,7 +1430,7 @@ pub(crate) fn logical_imm(value: u64, size: u32) -> Option<u64> {
 }
 
 // -----------------------------------------------------------------------------
-// 128-bit NEON SIMD encoders for `TierName::Sota` auto-vectorization (C7.2)
+// 128-bit NEON SIMD encoders for `TierName::Optimizer` auto-vectorization (C7.2)
 // -----------------------------------------------------------------------------
 
 /// `ldur qt, [rn, #imm9]` (C7.2 LDUR SIMD&FP, 128-bit unscaled signed 9-bit byte offset).
@@ -1524,6 +1562,34 @@ pub(crate) const fn fsub_v(double: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
 /// `fmul vd.T, vn.T, vm.T` (`Q=1`, `double ? 2D : 4S`).
 pub(crate) const fn fmul_v(double: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x6e20_dc00 | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `fdiv vd.T, vn.T, vm.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fdiv_v(double: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x6e20_fc00 | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `fneg vd.T, vn.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fneg_v(double: bool, rd: Reg, rn: Reg) -> u32 {
+    0x6ea0_f800 | (bit(double) << 22) | (rn << 5) | rd
+}
+
+/// `fabs vd.T, vn.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fabs_v(double: bool, rd: Reg, rn: Reg) -> u32 {
+    0x4ea0_f800 | (bit(double) << 22) | (rn << 5) | rd
+}
+
+/// `fsqrt vd.T, vn.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fsqrt_v(double: bool, rd: Reg, rn: Reg) -> u32 {
+    0x6ea1_f800 | (bit(double) << 22) | (rn << 5) | rd
+}
+
+/// `fmin`/`fmax`, with the numeric NaN preference when `numeric` is set.
+pub(crate) const fn fminmax_v(
+    double: bool, is_min: bool, numeric: bool, rd: Reg, rn: Reg, rm: Reg,
+) -> u32 {
+    let base = if numeric { 0x4e20_c400 } else { 0x4e20_f400 };
+    base | (bit(is_min) << 23) | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd
 }
 
 /// `fmla vd.T, vn.T, vm.T` (`vd += vn * vm`, `Q=1`, `double ? 2D : 4S`).
@@ -1696,16 +1762,24 @@ pub(crate) const fn aesmc_v(rd: Reg, rn: Reg) -> u32 {
     0x4e28_6800 | (rn << 5) | rd
 }
 
-/// `sha256h qd, qn, vm.4s` (ARMv8-SHA2 hash update part 1).
-#[allow(dead_code)]
+/// `sha256h qd, qn, vm.4s` (ARMv8-SHA2 hash update part 1, C7.2.266).
 pub(crate) const fn sha256h_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x5e00_4000 | (rm << 16) | (rn << 5) | rd
 }
 
-/// `sha256su0 vd.4s, vn.4s` (ARMv8-SHA2 schedule update 0).
-#[allow(dead_code)]
+/// `sha256h2 qd, qn, vm.4s` (ARMv8-SHA2 hash update part 2, C7.2.267).
+pub(crate) const fn sha256h2_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x5e00_5000 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `sha256su0 vd.4s, vn.4s` (ARMv8-SHA2 schedule update 0, C7.2.268).
 pub(crate) const fn sha256su0_v(rd: Reg, rn: Reg) -> u32 {
     0x5e28_2800 | (rn << 5) | rd
+}
+
+/// `sha256su1 vd.4s, vn.4s, vm.4s` (ARMv8-SHA2 schedule update 1, C7.2.269).
+pub(crate) const fn sha256su1_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x5e00_6000 | (rm << 16) | (rn << 5) | rd
 }
 
 /// `prfm pldl1keep, [rn, #(imm12 * 8)]` (C6.2.253: hardware L1 read prefetch hint, non-faulting).

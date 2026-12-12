@@ -39,8 +39,9 @@ use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::RecordId;
 use blaze_native::descriptor::DescriptorError;
 use blaze_run::SlotId;
+use blaze_sys::posix::thread as dyld;
 #[cfg(target_os = "macos")]
-use blaze_sys::posix::thread::{self as dyld, RtldFlags};
+use blaze_sys::posix::thread::RtldFlags;
 
 use crate::run_mode::{CName, Memory, RunModeError};
 
@@ -404,6 +405,9 @@ pub struct DlNatives {
     /// from it until the process ends.
     handle: *mut c_void,
     thread_data: Option<ThreadData>,
+    /// Load base address (`dli_fbase`) of the opened native image, matching its `__dso_handle`
+    /// (`Synthetic::DsoHandle`, ELF/Mach-O header at offset 0).
+    base: Option<u64>,
     /// Set by [`DlNatives::open_record`] when the initial thread pre-opened the image so
     /// `DT_NEEDED` constructors ran on the initial thread before `main`.
     opened: Option<(RecordId, u64)>,
@@ -425,7 +429,22 @@ impl DlNatives {
         }
         let mut copy = [0u8; PATH_MOST];
         copy[..folder.len()].copy_from_slice(folder);
-        Ok(DlNatives { folder: copy, folder_len: folder.len(), handle: core::ptr::null_mut(), opened: None, thread_data: None, said: [0; SAID_MOST], said_len: 0 })
+        Ok(DlNatives {
+            folder: copy,
+            folder_len: folder.len(),
+            handle: core::ptr::null_mut(),
+            base: None,
+            opened: None,
+            thread_data: None,
+            said: [0; SAID_MOST],
+            said_len: 0,
+        })
+    }
+
+    /// The load base address (`dli_fbase`) of the opened native library, once loaded; `None`
+    /// before [`Natives::open`] succeeds. Matches the guest image's `__dso_handle`.
+    pub fn base(&self) -> Option<u64> {
+        self.base
     }
 
     /// Opens `record` from `folder` immediately on the calling thread (so any `DT_NEEDED` library
@@ -449,13 +468,9 @@ impl DlNatives {
     }
 
     fn keep_dlerror(&mut self) {
-        #[cfg(target_os = "macos")]
-        // SAFETY: the loader's thread-local error text is copied before the next loader call.
-        let text = unsafe { dyld::dlerror() };
-        #[cfg(target_os = "linux")]
         // SAFETY: `dlerror` returns null or a NUL-terminated string owned by the dynamic loader,
         // valid until the next dl* call on this thread; it is copied out before any.
-        let text = unsafe { libc::dlerror() };
+        let text = unsafe { dyld::dlerror() };
         self.said_len = 0;
         if text.is_null() {
             return;
@@ -498,11 +513,11 @@ impl Natives for DlNatives {
         // (5) `RTLD_LOCAL`: its names do not join the process's global lookup, so nothing
         //     loaded later binds against the program's C code by accident.
         #[cfg(target_os = "macos")]
-        // SAFETY: the path names the NUL-terminated library record described above.
-        let handle = unsafe { dyld::dlopen(path.as_ptr().cast(), (RtldFlags::NOW | RtldFlags::LOCAL).bits()) };
+        let flags = (RtldFlags::NOW | RtldFlags::LOCAL).bits();
         #[cfg(target_os = "linux")]
+        let flags = dyld::RTLD_NOW | dyld::RTLD_LOCAL;
         // SAFETY: the path names the NUL-terminated library record described above.
-        let handle = unsafe { libc::dlopen(path.as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let handle = unsafe { dyld::dlopen(path.as_ptr().cast(), flags) };
         if handle.is_null() {
             self.keep_dlerror();
             return Err(NativeError::Open { record });
@@ -511,12 +526,8 @@ impl Natives for DlNatives {
         // The base: the descriptor's image-relative addresses are from the image's first byte,
         // where its Mach-O header (or ELF header) is. `dladdr` of the descriptor names that
         // image's load address.
-        #[cfg(target_os = "macos")]
         // SAFETY: a lookup on a live handle by a NUL-terminated name.
         let descriptor = unsafe { dyld::dlsym(handle, DESCRIPTOR_NAME.as_ptr()) };
-        #[cfg(target_os = "linux")]
-        // SAFETY: a lookup on a live handle by a NUL-terminated name.
-        let descriptor = unsafe { libc::dlsym(handle, DESCRIPTOR_NAME.as_ptr()) };
         if descriptor.is_null() {
             return Err(NativeError::NoDescriptor { record });
         }
@@ -524,10 +535,9 @@ impl Natives for DlNatives {
         let info = dyld::address_info(descriptor).ok_or(NativeError::NoDescriptor { record })?;
         #[cfg(target_os = "linux")]
         let info = {
-            // SAFETY: an all-zero `Dl_info` is a valid value for the call to fill.
-            let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+            let mut info = dyld::Dl_info::ZERO;
             // SAFETY: `descriptor` is an address inside the image just loaded; `info` a live local.
-            let found = unsafe { libc::dladdr(descriptor, &mut info) };
+            let found = unsafe { dyld::dladdr(descriptor, &mut info) };
             if found == 0 {
                 return Err(NativeError::NoDescriptor { record });
             }
@@ -537,8 +547,11 @@ impl Natives for DlNatives {
             return Err(NativeError::NoDescriptor { record });
         }
         let base = info.dli_fbase as u64;
+        self.base = Some(base);
         #[cfg(target_os = "linux")]
-        { self.thread_data = linux::thread_data(record, base)?; }
+        {
+            self.thread_data = linux::thread_data(record, base)?;
+        }
         Ok(base)
     }
 
@@ -546,12 +559,8 @@ impl Natives for DlNatives {
         if self.handle.is_null() {
             return Err(NativeError::Open { record });
         }
-        #[cfg(target_os = "macos")]
         // SAFETY: a lookup on the live handle by a NUL-terminated name.
         let at = unsafe { dyld::dlsym(self.handle, DESCRIPTOR_NAME.as_ptr()) };
-        #[cfg(target_os = "linux")]
-        // SAFETY: a lookup on the live handle by a NUL-terminated name.
-        let at = unsafe { libc::dlsym(self.handle, DESCRIPTOR_NAME.as_ptr()) };
         if at.is_null() {
             return Err(NativeError::NoDescriptor { record });
         }
@@ -585,15 +594,94 @@ impl Natives for DlNatives {
         }
         let mut cname = [0u8; NAME_MOST];
         cname[..name.len()].copy_from_slice(name.as_bytes());
-        #[cfg(target_os = "macos")]
-        // SAFETY: the handle is live and the zero following the copied name terminates it.
-        let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
-        #[cfg(target_os = "linux")]
         // SAFETY: a lookup on the live handle by a NUL-terminated name: the image, then the
-        // libraries it loaded, in load order (dlsym(3) with a handle).
-        let address = unsafe { libc::dlsym(self.handle, cname.as_ptr().cast()) };
-        (!address.is_null()).then_some(address as u64)
+        // libraries it loaded, in load order (dlsym(3) with a handle). On Linux, `blaze-native`
+        // links DSO-bound `libc_nonshared.a` stubs (`pthread_atfork`, `atexit`, `at_quick_exit`,
+        // `__stack_chk_fail_local`) directly into the guest image with its own `__dso_handle`.
+        let address = unsafe { dyld::dlsym(self.handle, cname.as_ptr().cast()) };
+        dlsym_addr(address)
     }
+}
+
+/// The placed JIT program's synthetic `__dso_handle` when running directly inside the launcher
+/// process without a separate guest native shared object. Shared by `LauncherOwn`, `signals::own`,
+/// and [`jit_glibc_nonshared`] so guest `__cxa_finalize(__dso_handle)` / `__unregister_atfork`
+/// target the guest's own registrations rather than the launcher's.
+pub(crate) static GUEST_DSO_HANDLE: u8 = 0;
+
+/// Converts a non-null `dlsym` pointer into a `u64` address without an integer `as` cast.
+#[inline]
+pub(crate) fn dlsym_addr(ptr: *mut c_void) -> Option<u64> {
+    if ptr.is_null() {
+        return None;
+    }
+    u64::try_from(ptr.addr()).ok()
+}
+
+/// Fallback for glibc `libc_nonshared.a` symbols on pure-JIT runs without a guest native `.so`
+/// (`Dlsym::address` and `records::Loaded::outside` on Linux GNU).
+///
+/// When a guest native `.so` IS loaded, `blaze-native` synthesizes DSO-bound stubs directly into
+/// the guest `.so` (using the guest `.so`'s own `__dso_handle`) and `DlNatives::lookup` uses
+/// `dlsym(self.handle, ...)` exclusively. On pure-JIT runs with no guest `.so`, there is no guest
+/// DSO to hold stubs, so these wrappers bind against [`GUEST_DSO_HANDLE`] (matching what guest
+/// JIT code receives for `__dso_handle`) rather than the launcher's own `__dso_handle`.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
+    unsafe extern "C" {
+        fn __register_atfork(
+            prepare: Option<unsafe extern "C" fn()>,
+            parent: Option<unsafe extern "C" fn()>,
+            child: Option<unsafe extern "C" fn()>,
+            dso_handle: *mut c_void,
+        ) -> core::ffi::c_int;
+        fn __cxa_at_quick_exit(
+            func: Option<unsafe extern "C" fn(*mut c_void)>,
+            dso_handle: *mut c_void,
+        ) -> core::ffi::c_int;
+    }
+
+    unsafe extern "C" fn jit_pthread_atfork(
+        prepare: Option<unsafe extern "C" fn()>,
+        parent: Option<unsafe extern "C" fn()>,
+        child: Option<unsafe extern "C" fn()>,
+    ) -> core::ffi::c_int {
+        // SAFETY: forwards to glibc's `__register_atfork` with the JIT guest's own
+        // `GUEST_DSO_HANDLE` (never the launcher's `__dso_handle`).
+        unsafe { __register_atfork(prepare, parent, child, (&raw const GUEST_DSO_HANDLE).cast_mut().cast()) }
+    }
+
+    unsafe extern "C" fn jit_atexit(func: Option<unsafe extern "C" fn(*mut c_void)>) -> core::ffi::c_int {
+        // SAFETY: forwards to glibc's `__cxa_atexit` with `arg = NULL` and the JIT guest's own
+        // `GUEST_DSO_HANDLE` (matching glibc `atexit.oS`, never the launcher's `__dso_handle`).
+        unsafe {
+            crate::libc_interpose::__cxa_atexit(
+                func,
+                core::ptr::null_mut(),
+                (&raw const GUEST_DSO_HANDLE).cast_mut().cast(),
+            )
+        }
+    }
+
+    unsafe extern "C" fn jit_at_quick_exit(func: Option<unsafe extern "C" fn()>) -> core::ffi::c_int {
+        // SAFETY: forwards to glibc's `__cxa_at_quick_exit` with the JIT guest's own
+        // `GUEST_DSO_HANDLE` (never the launcher's `__dso_handle`).
+        unsafe { __cxa_at_quick_exit(func, (&raw const GUEST_DSO_HANDLE).cast_mut().cast()) }
+    }
+
+    if name == "__stack_chk_fail_local" {
+        // SAFETY: `RTLD_DEFAULT` searches loaded images and the CStr is NUL-terminated.
+        let backing = unsafe { blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, c"__stack_chk_fail".as_ptr()) };
+        return dlsym_addr(backing);
+    }
+
+    let stub: *const () = match name {
+        "pthread_atfork" | "__pthread_atfork" => jit_pthread_atfork as *const (),
+        "atexit" => jit_atexit as *const (),
+        "at_quick_exit" => jit_at_quick_exit as *const (),
+        _ => return None,
+    };
+    u64::try_from(stub.addr()).ok()
 }
 
 /// Runs the library's initializers in order on the calling thread: the initial thread at

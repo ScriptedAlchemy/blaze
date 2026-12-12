@@ -118,8 +118,22 @@ pub enum CheckFail {
 /// body's check. Still a root of its own, and a bound no parent holds: the scratch lives in the
 /// long-lived `Store` (front2 heads.rs), which no body's task frame outlives, so it cannot be
 /// that frame's child until the store takes its scratch from the body's frame
-/// (docs/v2/plan/design/bounds-have-parents.md, "Not built").
+/// (docs/plan/design/bounds-have-parents.md, "Not built").
 const ROUND_SCRATCH: usize = 1 << 30;
+
+pub(super) fn with_round_scratch<R>(
+    slot: &mut Option<blaze_mem::Frame>,
+    f: impl FnOnce(blaze_own::Alloc<'_>) -> R,
+) -> Result<R, blaze_mem::MemError> {
+    let frame = match slot {
+        Some(frame) => frame,
+        None => slot.insert(blaze_mem::Frame::with_reserve(ROUND_SCRATCH, blaze_mem::Tag::Infer)?),
+    };
+    Ok(frame.scope(|frame| {
+        let erased = blaze_own::Erased::new(frame);
+        f(erased.handle())
+    }))
+}
 
 impl core::fmt::Display for CheckFail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -401,34 +415,22 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
     done: &mut tc::Checked<'static>,
     facts: &tc::infer::FactCache<'static>,
     alloc: blaze_own::Alloc<'static>,
+    round_alloc: blaze_own::Alloc<'_>,
 ) -> Result<(), CheckFail> {
     if !facts.has_replayed_reads() {
         return Ok(());
     }
-    let mut replayed: blaze_own::Vec<(Question, u64), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let mut replayed = blaze_own::Vec::new_in(round_alloc);
     facts.for_each_replayed_read(|q, h| replayed.push((q, h)));
-    if replayed.is_empty() {
-        return Ok(());
-    }
-    replayed.sort_unstable_by_key(|&(q, _)| q);
-    replayed.dedup_by_key(|pair| pair.0);
-    let mut seen_cache: Option<Seen> = None;
-    for &(q, _) in replayed.iter() {
-        if done.reads.hash_of(&q).is_some() {
-            continue;
-        }
+    merge_read_rows(&mut done.reads, replayed, alloc, |q, first_bucket_read| {
+        let seen = if first_bucket_read {
+            Some(Seen::of_checked_body(r.names, scope.module)
+                .map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?)
+        } else {
+            None
+        };
         match q {
             Question::ImplsOf(trait_, shape) => {
-                let seen = match seen_cache {
-                    Some(s) => s,
-                    None => match Seen::of_checked_body(r.names, scope.module) {
-                        Ok(s) => {
-                            seen_cache = Some(s);
-                            s
-                        }
-                        Err(why) => return Err(CheckFail::Buckets { owner, error: Unfilled::Sight(why) }),
-                    },
-                };
                 let home = trait_home(r.names, r.keys, r.store, trait_, shape).map_err(|error| CheckFail::Head { owner, error })?;
                 let b = r.buckets.get_or_insert_with(|| Buckets::for_source_in(r.names, r.index, alloc));
                 let ba = b.alloc();
@@ -436,7 +438,21 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
                     AdmitError::Tables(error) => CheckFail::Tables { owner, error },
                     AdmitError::Question(error) => CheckFail::ImplQuestion { owner, error },
                 })?;
-                b.sight(r.names, seen, ba).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+                if let Some(seen) = seen {
+                    b.sight(r.names, seen, ba).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+                }
+            }
+            Question::Inherent(shape, _) => {
+                let home = inherent_home(r.names, r.keys, r.store, shape).map_err(|error| CheckFail::Head { owner, error })?;
+                let b = r.buckets.get_or_insert_with(|| Buckets::for_source_in(r.names, r.index, alloc));
+                let bucket_alloc = b.alloc();
+                b.admit_shared(r.names, r.keys, home, Ask::Inherent(shape), bucket_alloc).map_err(|e| match e {
+                    AdmitError::Tables(error) => CheckFail::Tables { owner, error },
+                    AdmitError::Question(error) => CheckFail::ImplQuestion { owner, error },
+                })?;
+                if let Some(seen) = seen {
+                    b.sight(r.names, seen, bucket_alloc).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+                }
             }
             Question::Lang(item) => {
                 if let Ok(Some(lib)) = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, item) {
@@ -445,7 +461,7 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
             }
             Question::TraitDef(t) => {
                 if let Some(lib) = r.keys.library_in(r.names, t) {
-                    if let (Some(head), Some(_)) = (r.store.maps.traits.get(&lib), r.store.trait_defs.get(&t)) {
+                    if let (Some(head), Some(_)) = (r.store.maps.traits.get(&lib), r.store.trait_defs.probe(t).loaded()) {
                         if r.store.from_trait.get().is_none()
                             && head.generics == 2
                             && r.index.lang_name_of(lib).and_then(super::langs::trait_lang).is_none()
@@ -460,6 +476,13 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
             }
             Question::Adt(item) => {
                 if !r.store.adts.contains_key(&item)
+                    && let Some(lib) = r.keys.library_in(r.names, item)
+                {
+                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                }
+            }
+            Question::AdtHeader(item) => {
+                if !r.store.adt_declarations.contains_key(&item)
                     && let Some(lib) = r.keys.library_in(r.names, item)
                 {
                     let _ = crate::resolve::Paths { names: r.names }.detail(lib);
@@ -523,9 +546,40 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
             }
             _ => {}
         }
+        Ok(())
+    })
+}
+
+fn merge_read_rows(
+    reads: &mut tc::ReadList<'static>,
+    mut replayed: blaze_own::Vec<(Question, u64), blaze_own::Alloc<'_>>,
+    alloc: blaze_own::Alloc<'static>,
+    mut replay: impl FnMut(Question, bool) -> Result<(), CheckFail>,
+) -> Result<(), CheckFail> {
+    if replayed.is_empty() {
+        return Ok(());
     }
-    let orig_q = done.reads.rows.column::<0>();
-    let orig_h = done.reads.rows.column::<1>();
+    replayed.sort_unstable_by_key(|&(q, _)| q);
+    replayed.dedup_by_key(|pair| pair.0);
+    let orig_q = reads.rows.column::<0>();
+    let orig_h = reads.rows.column::<1>();
+    let mut direct = 0;
+    replayed.retain(|&(q, _)| {
+        while orig_q.get(direct).is_some_and(|&original| original < q) {
+            direct += 1;
+        }
+        orig_q.get(direct) != Some(&q)
+    });
+    if replayed.is_empty() {
+        return Ok(());
+    }
+    let mut bucket_read_seen = false;
+    for &(q, _) in replayed.iter() {
+        let bucket_read = matches!(q, Question::ImplsOf(..) | Question::Inherent(..));
+        // The first admission's sight failure must precede every later replay side effect.
+        replay(q, bucket_read && !bucket_read_seen)?;
+        bucket_read_seen |= bucket_read;
+    }
     let mut merged: blaze_own::Soa<(Question, u64), blaze_own::Alloc<'static>> =
         blaze_own::Soa::with_capacity_in(orig_q.len() + replayed.len(), alloc);
     let (mut i, mut j) = (0usize, 0usize);
@@ -557,7 +611,7 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
         merged.push((rq, rh));
         j += 1;
     }
-    done.reads.rows = merged;
+    reads.rows = merged;
     Ok(())
 }
 
@@ -631,7 +685,9 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     let allow_facts_reuse = !allow_diags
         && r.store.inferring_output_stack.is_empty()
         && r.store.inferred_outputs.is_empty()
-        && r.store.provisional_impls.is_empty();
+        && r.store.provisional_impls.is_empty()
+        && r.store.stretch_facts_crate.is_some()
+        && r.store.stretch_facts_crate == r.names.crate_of(scope.module);
     let mut round_cx = RoundCx::new(round_alloc, owner, allow_facts_reuse, &mut r.store.stretch_facts);
     let world = world_at(r, scope);
     if root_keys.is_some() {
@@ -688,7 +744,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     match out {
         Outcome::Done(mut done) => {
             if let Some(facts) = round_cx.reused_facts() {
-                if let Err(err) = merge_replayed_reads(r, scope, owner, &mut done, facts, alloc) {
+                if let Err(err) = merge_replayed_reads(r, scope, owner, &mut done, facts, alloc, round_alloc) {
                     round_cx.restore_to(&mut r.store.stretch_facts);
                     return Err(err);
                 }
@@ -800,40 +856,29 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 },
             )?
         } else {
-            let taken = match r.store.round_scratch.take() {
-                Some(frame) => Ok(frame),
-                None => blaze_mem::Frame::with_reserve(ROUND_SCRATCH, blaze_mem::Tag::Infer),
-            };
-            match taken {
-                Ok(mut rf) => {
-                    let res = rf.scope(|frame| {
-                        let erased = blaze_own::Erased::new(frame);
-                        run_one_round(
-                            r,
-                            body,
-                            scope,
-                            owner,
-                            round,
-                            allow_diags,
-                            patched.as_ref(),
-                            &hints,
-                            &mut count,
-                            stalls,
-                            &mut root_keys,
-                            &mut all_gaps,
-                            alloc,
-                            erased.handle(),
-                            None,
-                            |_, _| {},
-                        )
-                    });
-                    r.store.round_scratch = Some(rf);
-                    res?
-                }
-                // Before: the round ran in the caller's allocator instead, so its scratch grew
-                // the caller's frame for the rest of the check (rule 3).
-                Err(error) => return Err(CheckFail::Frame { owner, error }),
-            }
+            let mut slot = r.store.round_scratch.take();
+            let result = with_round_scratch(&mut slot, |scratch| {
+                run_one_round(
+                    r,
+                    body,
+                    scope,
+                    owner,
+                    round,
+                    allow_diags,
+                    patched.as_ref(),
+                    &hints,
+                    &mut count,
+                    stalls,
+                    &mut root_keys,
+                    &mut all_gaps,
+                    alloc,
+                    scratch,
+                    None,
+                    |_, _| {},
+                )
+            });
+            r.store.round_scratch = slot;
+            result.map_err(|error| CheckFail::Frame { owner, error })??
         };
         let (needs, mut fills) = match step {
             RoundStep::CheckErr(error) => {
@@ -1083,7 +1128,7 @@ impl RoundHoles {
         let mut new = 0u32;
         for &q in missing {
             if let Err(at) = self.seen.binary_search_by(|(s, _)| s.cmp(&q)) {
-                self.seen.insert(at, (q, round));
+                self.seen.insert_shift(at, (q, round));
                 new += 1;
             }
         }
@@ -1151,6 +1196,23 @@ pub(crate) fn rounds_fail<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner:
 
 /// The most holes a [`CheckFail::Rounds`] names.
 const MOST_HOLES_SHOWN: usize = 4;
+
+/// What a check refusal says to the person whose program stopped on it (rule 19: by path,
+/// never a key's `Debug`), over the parts a body's world holds: [`CheckFail::Rounds`] in its
+/// own words ([`rounds_fail`] made them by path); [`CheckFail::Head`] as `checking <owner>:
+/// <the head error>`, each item by its path ([`key_shown_in`], item_shown.rs
+/// [`head_error_shown`](super::item_shown::head_error_shown), the one printer of a head error by
+/// path; issue #3043 printed `Head { owner: ItemKey(..), error: Item(ItemKey(..` cut short).
+/// Every other variant still its `Debug` (not yet said by path).
+pub(crate) fn check_fail_shown<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, e: &CheckFail) -> Box<str, Global> {
+    match e {
+        CheckFail::Rounds { .. } => format!("{e}").into_boxed_str(),
+        CheckFail::Head { owner, error } => {
+            format!("checking {}: {}", key_shown_in(names, keys, store, *owner), super::item_shown::head_error_shown(names, error)).into_boxed_str()
+        }
+        other => format!("{other:?}").into_boxed_str(),
+    }
+}
 
 /// A future-like opaque can make the same auto-trait obligation surface once through its
 /// opaque and once through its coroutine interior. They are one obligation at one place, so
@@ -1474,6 +1536,10 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
                 seq.push(Step::Lit(if m == tc::Mutbl::Mut { "&mut " } else { "&" }));
                 seq.push(Step::Ty(i));
             }
+            Ok(tc::PNode::OutRef(i)) => {
+                seq.push(Step::Lit("&out "));
+                seq.push(Step::Ty(i));
+            }
             Ok(tc::PNode::Ptr(m, i)) => {
                 seq.push(Step::Lit(if m == tc::Mutbl::Mut { "*mut " } else { "*const " }));
                 seq.push(Step::Ty(i));
@@ -1648,7 +1714,7 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
 /// The associated item `name` of `trait_` by its declared name, from the trait's members as
 /// filed (rule 19: never its hash alone).
 fn assoc_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, trait_: ItemKey, name: Name) -> String {
-    if let Some(a) = r.store.trait_defs.get(&trait_).and_then(|t| t.assoc.iter().find(|a| a.name == name)) {
+    if let Some(a) = r.store.trait_defs.probe(trait_).loaded().and_then(|t| t.assoc.iter().find(|a| a.name == name)) {
         return item_shown(r, a.item);
     }
     // A synthetic associated type (rpitit.rs `name_of`): the `impl Trait` of a trait fn's
@@ -1735,7 +1801,164 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
     held: &[HeldSlot],
 ) -> Box<str> {
     let ty = |t: Option<tc::PTy>| t.map(|t| ty_shown(r, tys, t));
+    let view_field = |found: Option<tc::PTy>, name: Option<tc::Name>| -> Option<String> {
+        let n = name?;
+        if let Ok(text) = spell.get(n) {
+            return Some(String::from(text));
+        }
+        let Some(Ok(tc::PNode::Adt(adt, _))) = found.map(|t| tys.node(t)) else {
+            return None;
+        };
+        let lib = r.keys.library_in(r.names, adt)?;
+        super::spell::spell_in_item(r.names, lib, n, r.store.work_alloc()).ok().map(String::from)
+    };
+    let spell_name = |name: Option<tc::Name>| match name {
+        Some(n) => match spell.get(n) {
+            Ok(text) => Some(text),
+            Err(super::spell::Unspelled(_)) => None,
+        },
+        None => None,
+    };
+    let concat = |parts: &[&str]| {
+        let mut buf = blaze_own::String::new_in(r.store.work_alloc());
+        for p in parts {
+            buf.push_str(p);
+        }
+        buf.as_str().into()
+    };
     let s = match d.because {
+        None if d.code == tc::DiagCode::ViewFieldOutside => {
+            let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
+            match view_field(d.found, d.name) {
+                Some(f) => format!("field `{f}`{on} is outside this view; add `{f}` to the view `.{{...}}`"),
+                None => format!("field{on} is outside this view; add it to the view `.{{...}}`"),
+            }
+        }
+        None if d.code == tc::DiagCode::ViewMutatingShared => {
+            let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
+            match view_field(d.found, d.name) {
+                Some(f) => format!("cannot mutate field `{f}`{on} through a shared view entry; mark it `mut {f}` in the view"),
+                None => format!("cannot mutate field{on} through a shared view entry; mark it `mut` in the view"),
+            }
+        }
+        None if d.code == tc::DiagCode::ViewInvalidNarrowing => {
+            let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
+            format!("cannot pass partial view{on} where a wider view or whole reference is required")
+        }
+        None if d.code == tc::DiagCode::ViewConflict => {
+            let on = ty(d.found).map_or_else(String::new, |t| format!(" of `{t}`"));
+            match view_field(d.found, d.name) {
+                Some(f) => format!("conflicting partial-view borrows on field `{f}`{on}: cannot borrow `{f}` mutably while another argument also borrows it"),
+                None => format!("conflicting partial-view borrows{on}: overlapping mutable and shared/mutable view arguments"),
+            }
+        }
+        None if d.code == tc::DiagCode::ImmovableMove => {
+            let suffix = ty(d.found).map_or_else(String::new, |t| format!(" (type `{t}`)"));
+            format!(
+                "cannot move an `#[blaze::immovable]` value after initialization; pass `&T`, `&mut T`, or construct in place via `&out T`{suffix}"
+            )
+        }
+        None if d.code == tc::DiagCode::MissingCapability => {
+            let cap_name = spell_name(d.name);
+            let cap_ty = ty(d.expected);
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "missing `using` capability `",
+                    n,
+                    ": ",
+                    t,
+                    "` in scope; add `using (",
+                    n,
+                    ": ",
+                    t,
+                    ")` to this function or bind one with `with (",
+                    n,
+                    " = ...)` / `region`",
+                ]),
+                (None, Some(t)) => concat(&[
+                    "missing `using` capability of type `",
+                    t,
+                    "` in scope; add a `using` clause to this function or bind one with `with (...)` / `region`",
+                ]),
+                (Some(n), None) => concat(&[
+                    "missing `using` capability `",
+                    n,
+                    "` in scope; add it to this function's `using` clause or bind one with `with (",
+                    n,
+                    " = ...)` / `region`",
+                ]),
+                (None, None) => "missing `using` capability in scope; add a `using` clause or bind one with `with (...)` / `region`".into(),
+            }
+        }
+        None if d.code == tc::DiagCode::AmbiguousCapability => {
+            let cap_name = spell_name(d.name);
+            let cap_ty = ty(d.expected);
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "ambiguous `using` capability `",
+                    n,
+                    ": ",
+                    t,
+                    "`: multiple bindings in scope satisfy `",
+                    t,
+                    "`; disambiguate with `with (",
+                    n,
+                    " = ...)` or a `T in r` region annotation",
+                ]),
+                (None, Some(t)) => concat(&[
+                    "ambiguous `using` capability of type `",
+                    t,
+                    "`: multiple bindings in scope satisfy `",
+                    t,
+                    "`; disambiguate with `with (...)` or a `T in r` region annotation",
+                ]),
+                _ => "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`".into(),
+            }
+        }
+        None if d.code == tc::DiagCode::RegionEscape => match ty(d.found) {
+            Some(t) => concat(&[
+                "region-owned value of type `",
+                t.as_str(),
+                "` cannot escape its lexical `region` scope; allocate in a caller-provided region (`-> T in out using (out: ...)`) instead",
+            ]),
+            None => "region-owned value cannot escape its lexical `region` scope; allocate in a caller-provided region (`-> T in out using (out: ...)`) instead".into(),
+        },
+        None if d.code == tc::DiagCode::UnknownRegion => match spell_name(d.name) {
+            Some(n) => concat(&["unknown lexical region `", n, "` in `in ", n, "` annotation"]),
+            None => "unknown lexical region in `in <region>` annotation".into(),
+        },
+        None if d.code == tc::DiagCode::RowMissingField => {
+            let found = ty(d.found);
+            let exp = ty(d.expected);
+            match (found.as_deref(), exp.as_deref()) {
+                (Some(f), Some(e)) => concat(&["record on `", f, "` is missing a required field (required by `", e, "`)"]),
+                (Some(f), None) => concat(&["record on `", f, "` is missing a required field"]),
+                (None, Some(e)) => concat(&["record is missing a required field (required by `", e, "`)"]),
+                (None, None) => "record is missing a required field".into(),
+            }
+        }
+        None if d.code == tc::DiagCode::RowLacksViolated => match ty(d.found) {
+            Some(f) => concat(&["row `Lacks` disjointness violated: record `", f.as_str(), "` already defines this field"]),
+            None => "row `Lacks` disjointness violated: record already defines this field".into(),
+        },
+        None if d.code == tc::DiagCode::RowMissingLacksBound => match ty(d.found) {
+            Some(f) => concat(&["abstract row tail `", f.as_str(), "` is not proven to lack this field; add a `Lacks` bound to the `where` clause"]),
+            None => "abstract row tail is not proven to lack this field; add a `Lacks` bound to the `where` clause".into(),
+        },
+        None if d.code == tc::DiagCode::MachineVerificationFailed => {
+            "state `machine` failed compile-time graph/terminal-state/Büchi liveness verification".into()
+        }
+        None if d.code == tc::DiagCode::ContractViolated => {
+            "refinement contract (`requires`/`ensures`) or wire-offset bound violated (Octagon DBM)".into()
+        }
+        None if d.code == tc::DiagCode::VerifiedByViolation => match spell_name(d.name) {
+            Some(v) => concat(&[
+                "`#[blaze::verified_by]` proof struct may only be constructed inside `",
+                v,
+                "` (Rule 74 verify-once)",
+            ]),
+            None => "`#[blaze::verified_by]` proof struct constructed outside its authorized verifier function (Rule 74)".into(),
+        },
         // E0599 in rustc's words (method/suggest.rs): "the method `get` exists for `W<B>`, but
         // its trait bounds were not satisfied", then the bound (rule 19); a trait candidate's
         // selected impl's failing clause first, "`Cell<i32>: Pure` which is required by
@@ -1775,6 +1998,40 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
             let place = if v.edition >= tc::Edition::E2024 { "unsafe block" } else { "unsafe function or block" };
             format!("{} is unsafe and requires {place}", unsafe_op_shown(r, op))
         }
+        Some(tc::Because::ConstCall(op)) => match op {
+            tc::ConstCallOp::NonConst(Some(callee)) => {
+                let mut out = item_shown(r, callee);
+                out.insert_str(0, "cannot call non-const fn ");
+                out.push_str(" in constant context");
+                out
+            }
+            tc::ConstCallOp::NonConst(None) => {
+                "cannot call non-const function pointer or closure in constant context".into()
+            }
+            tc::ConstCallOp::Unstable { callee, feature } => {
+                let mut out = item_shown(r, callee);
+                out.push_str(" is not yet stable as a const fn");
+                let feat = match r
+                    .store
+                    .fns
+                    .get(&callee)
+                    .and_then(|f| f.const_unstable.as_ref())
+                    .map(|u| u.feature.as_ref())
+                {
+                    Some(feat) => Some(feat),
+                    None => match spell.get(feature) {
+                        Ok(feat) => Some(feat),
+                        Err(super::spell::Unspelled(_)) => None,
+                    },
+                };
+                if let Some(feat) = feat {
+                    out.push_str("; add `#![feature(");
+                    out.push_str(feat);
+                    out.push_str(")]` to the crate attributes to enable");
+                }
+                out
+            }
+        },
         // Every goal's finding (E0277, E0283) carries `Unmet`; what is left is about a node, not a
         // goal: its reason by its content, then its types and the name it looked up, each only
         // where the finding has it (diag-names-something-1: blaze-typeck builds no finding with
@@ -1796,7 +2053,21 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 tc::Because::Reference { rule, says } => format!("the Reference, `{rule}`: \"{says}\""),
                 tc::Because::Count { expected, got } => format!("{expected} wanted, {got} written"),
                 tc::Because::NoSegment => String::from("the path written here (the body keeps no segment of it to name)"),
-                tc::Because::Unmet { .. } | tc::Because::NoLangItem(_) | tc::Because::Path(_) | tc::Because::Unsafe(_) => format!("{other:?}"),
+                tc::Because::DivergentBranch { branch_range, actual, required } => {
+                    let actual_s = tc::Uniformity::of_code(actual)
+                        .map_or("divergent", tc::Uniformity::as_str);
+                    let req_s = tc::Uniformity::of_code(required)
+                        .map_or("uniform", tc::Uniformity::as_str);
+                    format!(
+                        "convergent GPU operation requires `{req_s}` control flow, but branch at {}..{} is `{actual_s}`",
+                        branch_range.start, branch_range.end
+                    )
+                }
+                tc::Because::Unmet { .. }
+                | tc::Because::NoLangItem(_)
+                | tc::Because::Path(_)
+                | tc::Because::Unsafe(_)
+                | tc::Because::ConstCall(_) => format!("{other:?}"),
             };
             node_about(Some(why), ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc())
         }
@@ -2306,6 +2577,31 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     item: ItemKey,
     args: &[tc::PTy],
 ) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>>)>, CheckFail> {
+    let Some(module) = instance_module(r, item)? else {
+        return Ok(None);
+    };
+    let alloc = r.store.work_alloc();
+    let mut slot = r.store.round_scratch.take();
+    let result = with_round_scratch(&mut slot, |scratch| {
+        resolve_instance_in(r, item, module, args, alloc, scratch)
+    });
+    r.store.round_scratch = slot;
+    result.map_err(|error| CheckFail::Frame { owner: item, error })?
+}
+
+pub(super) fn resolve_instance_with_scratch<'n, 's, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    item: ItemKey,
+    args: &[tc::PTy],
+    scratch: blaze_own::Alloc<'s>,
+) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'s>>)>, CheckFail> {
+    let Some(module) = instance_module(r, item)? else {
+        return Ok(None);
+    };
+    resolve_instance_in(r, item, module, args, scratch, scratch)
+}
+
+fn instance_module<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, item: ItemKey) -> Result<Option<LibKey>, CheckFail> {
     let container = match r.keys.origin(item) {
         Some(Origin::Member { container, .. }) if !r.store.impls.contains_key(container) => *container,
         _ => return Ok(None),
@@ -2315,20 +2611,32 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         gaps.push(Gap::NoTraitModule { trait_: container, method: item });
         return Err(CheckFail::Gap { owner: item, gaps });
     };
-    let alloc = r.store.work_alloc();
-    let mut ground = tc::PortableTys::new_in(alloc);
-    let mut g_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
-        blaze_own::Vec::with_capacity_in(args.len(), alloc);
+    Ok(Some(module))
+}
+
+fn resolve_instance_in<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    item: ItemKey,
+    module: LibKey,
+    args: &[tc::PTy],
+    output: blaze_own::Alloc<'a>,
+    scratch: blaze_own::Alloc<'_>,
+) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'a>>)>, CheckFail> {
+    // The existing type copier requires a static-backed destination. Its traversal buffers
+    // and the solver can use lexical scratch while the store keeps its own work allocator.
+    let work = r.store.work_alloc();
+    let mut ground = tc::PortableTys::new_in(work);
+    let mut g_args = blaze_own::Vec::with_capacity_in(args.len(), scratch);
     // `copy_ty_into` refuses a node it cannot copy (an inference hole, an error, a future) or a
     // walk past its bound: a ground call's arguments hold none, so this names the node.
     let uncopied = |node: tc::PTy| CheckFail::Check { owner: item, error: tc::CheckError::Malformed(tc::Malformed::InstanceImportInfer { node }) };
     for &t in args {
-        let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc).ok_or_else(|| uncopied(t))?;
+        let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, scratch).ok_or_else(|| uncopied(t))?;
         g_args.push(copied);
     }
     let args_list = ground.intern_list(&g_args).map_err(|error| CheckFail::Check { owner: item, error })?;
     let spell = Spelling::fixed();
-    let blocks = super::block_traits::BlockTraits::module(alloc);
+    let blocks = super::block_traits::BlockTraits::module(work);
     let self_ = SelfTy::None;
     let scope = BodyScope {
         owner: item,
@@ -2345,7 +2653,7 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     let (mut made, mut hole) = (0u64, None);
     for _ in 0..MOST_ROUNDS {
         let world = BodyWorld { reveal: super::opaque_auto::Reveal::All, ..world_at(r, &scope) };
-        let mut out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        let mut out = tc::resolve_instance(&world, item, args_list, &mut ground, scratch);
         // A trait the LANGUAGE implements at these arguments (a closure's, a fn item's or a fn
         // pointer's `Fn*`, a tuple's `Clone`, an async block's `Future`: the Reference, "Special
         // types and traits"): no impl's text holds it, the solver's builtin rule does, as
@@ -2357,7 +2665,7 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
             let trait_args = r.store.maps.traits.get(&module).map(|t| t.generics as usize).and_then(|n| g_args.get(..n));
             if let Some(trait_args) = trait_args {
-                match tc::holds(&world, trait_, trait_args, &mut ground, alloc) {
+                match tc::holds(&world, trait_, trait_args, &mut ground, scratch) {
                     Ok(true) if world.gaps.borrow().is_empty() => return Ok(None),
                     Ok(_) => {}
                     Err(e) => out = Err(e),
@@ -2376,10 +2684,9 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
                     return Ok(None);
                 }
                 let raw_list = ground.view().list(res.args).map_err(|error| CheckFail::Check { owner: item, error })?;
-                let mut resolved_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
-                    blaze_own::Vec::with_capacity_in(raw_list.len(), alloc);
+                let mut resolved_args = blaze_own::Vec::with_capacity_in(raw_list.len(), output);
                 for &t in raw_list {
-                    let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc).ok_or_else(|| uncopied(t))?;
+                    let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, scratch).ok_or_else(|| uncopied(t))?;
                     resolved_args.push(copied);
                 }
                 return Ok(Some((res.item, resolved_args)));
@@ -2499,7 +2806,7 @@ fn holds_param(v: tc::PTys<'_>, args: tc::List, alloc: blaze_own::Alloc<'static>
             | tc::PNode::ExAuto(_)
             | tc::PNode::Foreign(_) => None,
             tc::PNode::Closure { args: l, .. } | tc::PNode::Coroutine { args: l, .. } => Some(l),
-            tc::PNode::Ref(_, a) | tc::PNode::Ptr(_, a) | tc::PNode::Slice(a) | tc::PNode::ConstValue { ty: a, .. } => {
+            tc::PNode::Ref(_, a) | tc::PNode::OutRef(a) | tc::PNode::Ptr(_, a) | tc::PNode::Slice(a) | tc::PNode::ConstValue { ty: a, .. } => {
                 work.push(a);
                 None
             }
@@ -2777,7 +3084,7 @@ pub(super) fn make_all<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mu
 /// refused: the question then stays a gap, so the back half's asking it refuses by name.
 pub fn answer_impls<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,trait_: ItemKey, shape: tc::Shape) -> Option<blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>>> {
     // Selection reads the trait's head too (`TraitDef`): made with its answer.
-    if !r.store.trait_defs.contains_key(&trait_) {
+    if matches!(r.store.trait_defs.probe(trait_), super::heads::CacheHit::Unknown) {
         let want = super::fill::want_of_key(r.names, r.keys, trait_).ok()?;
         make(r, Fill::Store(want)).ok()?;
     }
@@ -2821,6 +3128,7 @@ fn make_once<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> R
         Fill::InferredOutput(_) => Ok(()),
         Fill::ConstHolds(cond, digest) => eval_where_const(r, cond, digest),
         Fill::DefineOpaque(opaque) => super::opaque_auto::define_for_reveal(r, opaque).map_err(MakeFail::Hidden),
+        Fill::OwnerBody(owner) => super::opaque_auto::define_owner_for_reveal(r, owner).map_err(MakeFail::Hidden),
     }
 }
 
@@ -2832,7 +3140,7 @@ fn eval_where_const<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, cond: It
     }
     let req = {
         let mut pending = r.store.where_const_pending.borrow_mut();
-        pending.iter().position(|p| p.cond == cond && p.digest == digest).map(|idx| pending.remove(idx))
+        pending.iter().position(|p| p.cond == cond && p.digest == digest).map(|idx| pending.remove_shift(idx))
     };
     let Some(req) = req else {
         r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error);
@@ -3211,5 +3519,65 @@ mod round_cap_tests {
             }
         }
         assert_eq!(stopped_at, Some(MOST_ROUNDS), "a stuck loop stops right at MOST_ROUNDS");
+    }
+}
+
+#[cfg(test)]
+mod replay_read_tests {
+    use super::{ItemKey, Name, Question, merge_read_rows};
+    use blaze_own::{Soa, Vec, testing::heap};
+    use blaze_typeck::{ReadList, Shape};
+
+    fn reads(rows: &[(Question, u64)]) -> ReadList<'static> {
+        let mut list = Soa::with_capacity_in(rows.len(), heap().alloc());
+        for &row in rows {
+            list.push(row);
+        }
+        ReadList { rows: list }
+    }
+
+    #[test]
+    fn replay_full_overlap_keeps_read_storage() {
+        let q = Question::FnSig(ItemKey(1));
+        let direct_hash = 11;
+        let replayed_hash = 99;
+        let mut actual = reads(&[(q, direct_hash)]);
+        let before = actual.rows.column::<0>().as_ptr();
+        let alloc = heap().alloc();
+        let replayed = Vec::from_slice_in(&[(q, replayed_hash)], alloc);
+        merge_read_rows(&mut actual, replayed, alloc, |_, _| panic!("overlap must not replay side effects"))
+            .expect("overlap merge");
+        assert_eq!(before, actual.rows.column::<0>().as_ptr());
+        assert_eq!(actual.rows.column::<1>(), &[direct_hash]);
+    }
+
+    #[test]
+    fn replay_merges_sorted_rows_and_requests_sight_once() {
+        let first = Question::FnSig(ItemKey(1));
+        let trait_read = Question::ImplsOf(ItemKey(2), Shape::Param);
+        let second_trait = Question::ImplsOf(ItemKey(3), Shape::Param);
+        let inherent = Question::Inherent(Shape::Param, Name(1));
+        let second_inherent = Question::Inherent(Shape::Param, Name(2));
+        let direct_hash = 20;
+        let replayed_hash = 99;
+        let mut actual = reads(&[(trait_read, direct_hash)]);
+        let alloc = heap().alloc();
+        let replayed = Vec::from_slice_in(
+            &[(second_inherent, 50), (inherent, 40), (trait_read, replayed_hash), (second_trait, 30), (first, 10), (inherent, 40)],
+            alloc,
+        );
+        let mut events = Vec::new_in(alloc);
+        merge_read_rows(&mut actual, replayed, alloc, |q, sight| {
+            events.push((q, sight));
+            Ok(())
+        })
+        .expect("partial-overlap merge");
+        assert_eq!(&*events, &[(first, false), (second_trait, true), (inherent, false), (second_inherent, false)]);
+        assert_eq!(actual, reads(&[(first, 10), (trait_read, direct_hash), (second_trait, 30), (inherent, 40), (second_inherent, 50)]));
+
+        let mut disjoint = reads(&[(trait_read, 20)]);
+        let replayed = Vec::from_slice_in(&[(inherent, 40), (first, 10)], alloc);
+        merge_read_rows(&mut disjoint, replayed, alloc, |_, _| Ok(())).expect("disjoint merge");
+        assert_eq!(disjoint, reads(&[(first, 10), (trait_read, 20), (inherent, 40)]));
     }
 }

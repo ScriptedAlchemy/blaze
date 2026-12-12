@@ -148,6 +148,10 @@ pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, poi
     for _ in 0..PIN_DEPTH {
         let p = match v.ty(t)? {
             lf::TypeRef::Path(p) => p,
+            lf::TypeRef::InRegion { ty: inner, .. } | lf::TypeRef::Refined { base: inner, .. } => {
+                t = inner;
+                continue;
+            }
             // `&Self`, `&mut Self`, or under `Pin`.
             lf::TypeRef::Ref { mutbl, inner, .. } => {
                 if !is_self(v, inner)? {
@@ -179,7 +183,8 @@ pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, poi
             | lf::TypeRef::For { .. }
             | lf::TypeRef::Pat { .. }
             | lf::TypeRef::Record(_)
-            | lf::TypeRef::Union(_) => return Ok(Ok(Receiver::Other)),
+            | lf::TypeRef::Union(_)
+            | lf::TypeRef::OutRef { .. } => return Ok(Ok(Receiver::Other)),
         };
         if is_self(v, t)? {
             // `self: Self` is `self`; `Pin<Self>`: `Self` is no pointer.

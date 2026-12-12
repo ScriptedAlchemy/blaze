@@ -1,5 +1,5 @@
 //! The file effects' calls on Linux, on `blaze-sys`: raw system calls, no `libc` and no
-//! `std::fs` (docs/v2/plan/design/sys.md, "Migration": the first rows off the ban list).
+//! `std::fs` (docs/plan/design/sys.md, "Migration": the first rows off the ban list).
 //!
 //! Each function here is one effect's work behind the boundary it had (`fs::truncate`,
 //! `fs::write_at`, `fs::read`, `fs::append`, `fs::sync`), so the `threads` driver and what the
@@ -164,7 +164,7 @@ pub(crate) fn read(path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
 /// directories where it is missing.
 pub(crate) fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::APPEND;
-    let file = super::making_parent(path, || open(path, flags, Plant::None))?;
+    let file = super::making_parent_unsynced(path, || open(path, flags, Plant::None))?;
     write_all(&Kernel, file.fd(), bytes, None, Plant::None)
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
 /// [`crate::Effect::Truncate`]: as [`super::truncate`], whose error message wraps this one.
 pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
     let flags = OpenFlags::WRITE | OpenFlags::CREATE;
-    let file = super::making_parent(path, || open(path, flags, Plant::None))?;
+    let file = super::making_parent_unsynced(path, || open(path, flags, Plant::None))?;
     sys::ftruncate(file.fd(), len).map_err(|errno| os_error(errno, Plant::None))
 }
 

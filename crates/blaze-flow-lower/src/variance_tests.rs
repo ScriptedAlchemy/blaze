@@ -94,9 +94,13 @@ impl Facts for Var {
     fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
         Some(true)
     }
-    /// `W<'w>` holds `&'w S` (or `Cell<&'w S>`): its drop observes no lifetime.
-    fn drop_lifetimes(&self, adt: blaze_typeck::ItemKey) -> Option<&[bool]> {
-        if adt == self.life { Some(&[false]) } else { None }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    /// Both field shapes (`&'w S` and `Cell<&'w S>`) leave `'w` unobserved on drop.
+    /// Only the field variance changes between the two cases.
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        Some(if k == self.life { &[false] } else { &[] })
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })

@@ -1,6 +1,6 @@
 ---
 status: current
-summary: How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing.
+summary: "How to build, test and change blaze: AI use, where new code goes, rules for code, working in parallel, landing."
 ---
 # Contributing
 
@@ -31,14 +31,12 @@ one level down:
     tools/                    what builds, releases and measures blaze: nix/ (the flake's unit graphs), pgo/
                               (the pinned PGO profiles), typed-input/ (the Python workspace's shared
                               helper), v2/ (the lanes' scripts and queue)
-    docs/                     these documents; docs/future/ the plans for work not started,
-                              fed1eb428d:docs/reports/ working reports, docs/v2/ the v2 plan and the lanes'
-                              requests
-    demo/                     small projects the harnesses build, and the live-reload demo
+    docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
+                              and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
+                              historical working reports
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     licenses/                 NOTICE and the license texts of code blaze includes
-    Cargo.toml, pyproject.toml, flake.nix
-                              the Rust, Python (uv) and Nix workspaces, each with its lock
+    Cargo.toml, flake.nix     the Rust and Nix workspaces, each with its lock
 
 The crates to know first:
 
@@ -62,19 +60,26 @@ and `crates/blaze-lir`. The front end's crates depend on none of blaze's machine
 
 ## rust-analyzer
 
-`crates/syntax`, `crates/parser`, `crates/stdx` and `crates/syntax-tree` started as
+`crates/syntax`, `crates/parser` and `crates/syntax-tree` started as
 rust-analyzer's (DioxusLabs' rustd branch merged with upstream master at `0b21bd6596`); until
 2026-10-28 they were a subtree under vendor/. They are not synced with upstream or with a fork
 repository, and keep rust-analyzer's crate names. Edit them, build and test from the root, and
 commit like any other file. A plain clone builds:
 
-    git clone https://github.com/indexable-inc/blaze && cd blaze
-    sh site/install.sh --version "$(cat .github/blaze-cli-version)"   # the stage-0 blaze CI builds with; .github/blaze-version is only fmt.yaml's
-    blaze build --release -p blaze-cli
+    git clone https://github.com/ScriptedAlchemy/blaze && cd blaze
+    # The merge still retains the pinned Cargo bootstrap for repository scripts and
+    # the smoke generator:
+    cargo +$(cat pins/toolchain) build --release -p blaze-cli
 
-`crates/rustc_abi` is rustc's `rustc_abi` at the pinned nightly's commit, patched in for
-crates.io's `ra-ap-rustc_abi`, the same way. The fork repositories
-(indexable-inc/rust-analyzer, indexable-inc/rustc_abi) are archived.
+The `.github/blaze-cli-version` value (`0.20261205.0`) is the merged upstream stage-0 pin.
+Its verified upstream release has Linux ARM64 assets but no macOS ARM64 asset, and it is not
+automatically a `ScriptedAlchemy/blaze` release tag. For a prebuilt Mac bootstrap, use the fork
+release route in [install.md](install.md) or the separately checksum-verified upstream
+`v0.20261203.1` macOS ARM64 pair with its matching shelf proof.
+
+The upstream `indexable-inc/blaze` repository is the merge source and remains the upstream
+reference. The fork's `indexable-inc/rust-analyzer` and `indexable-inc/rustc_abi` repositories
+are archived history; this lane's origin is `ScriptedAlchemy/blaze`.
 
 ### Where new code goes
 
@@ -110,14 +115,14 @@ held to none; a change over its row is refused with the new sites named
 (`scripts/src/bin/untyped.rs`).
 
 blaze depends on no third-party crate in the end: every crate depends only on crates of this
-workspace, and a new crate starts at none (`docs/v2/plan/design/bottom.md`, "Also decided on
+workspace, and a new crate starts at none (`docs/plan/design/bottom.md`, "Also decided on
 2026-11-15"). The gate holds the way there by crate: each workspace crate's third-party packages
 in its normal and build dependencies, in its dev-dependencies only, and in the closure they reach
 through the workspace's manifests and `Cargo.lock` equal its row in
 `tools/ratchets/third-party.txt`, which only shrinks, and a crate with no row is held to none. A
 fork under `vendor/` counts as third-party unless its manifest says
 `[package.metadata.blaze] ours = true`. A change over its row is refused with the new packages and
-the manifest lines they came in by (`scripts/src/bin/thirdparty.rs`); `docs/v2/plan/third-party.md`
+the manifest lines they came in by (`scripts/src/bin/thirdparty.rs`); `docs/plan/third-party.md`
 says what replaces each.
 
 blaze's own code uses no `std` and no `alloc` in the end: a crate is `#![no_std]` on `core`, takes
@@ -137,9 +142,9 @@ per-crate lists. Against the base, a crate's row may rise only by what files mov
 other crates held at the base, and must fall by what files moved out held there; a moved file may
 not hold more than it held at the base. A move is what git finds a rename (`git diff -M`), never
 declared by hand, so the tree's sum never rises, and a file that is only alike gets no credit. A
-crate held at 0 whatever its row (`tools/ratchets/sans-io-done.txt`) stays there. The rule has one
+crate held at 0 whatever its row stays there. The rule has one
 home, `blaze_script::ratchet::Moves`. After a split, run each list's write command; the lists
-whose write never raises a row (`heap-write`, `reach-write`, `producers-write`, `sansio-write`)
+whose write never raises a row (`heap-write`, `reach-write`, `sansio-write`)
 take `base` too (`{"command": "sansio-write", "base": "<rev>"}`), and then hold the receiving
 crate at what moved in. A split's new crate
 root is a new file, so it must already be `#![no_std]` and pass the per-crate checks, or the list
@@ -176,7 +181,7 @@ one file; everything else reads it or is written from it:
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
-- What mirrors rustc, all from that commit: `crates/rustc_abi` (rustc's `compiler/rustc_abi`),
+- What mirrors rustc, all from that commit: `crates/rustc_lexer`,
   `crates/blaze-proc-macro` (blaze's proc-macro runner, which speaks the pinned
   `library/proc_macro` bridge's protocol by hand and checks it at load), the answers to rustc's
   questions (`pins/answers/rustc.json`), and the code written by hand to agree with rustc:
@@ -199,7 +204,7 @@ a nightly breaks, on the bump's branch `toolchain/bump`, or for trying a nightly
 
 picks the nightly (the newest of the last two weeks whose manifest has every component blaze
 needs on every host it ships for, or the date given), writes `pins/toolchain` and
-`pins.txt`, re-vendors `crates/rustc_abi` from rust-lang/rust at the new commit, merges that
+`pins.txt`, re-vendors `crates/rustc_lexer` from rust-lang/rust at the new commit, merges that
 nightly's standard library into `library/` (`harness/library.py merge`: upstream's changes applied three-way, so blaze's own changes to it
 are kept; a conflict stops it and names the files), moves the pin where else it is written (`site/install.sh`, the
 server's version string, `Cargo.toml`, the flake's rust-overlay input) and
@@ -207,11 +212,8 @@ installs the nightly with rustup. Each step names itself when it fails.
 
 What it leaves to a person, and prints at the end:
 
-1. `python3 harness/answers.py --write` on the Mac, where agent work runs. The target specs
-   depend on the host rustc was built for, and no CI job runs the script, so the Linux hosts'
-   answers are not refreshed by anything yet; then
-   `uv run --frozen python tools/cpus.py '{"write": true}'` for the CPU table
-   (`crates/target-features/src/cpus/table.rs`); commit both.
+1. Refresh `pins/answers/rustc.json` and the CPU table
+   (`crates/target-features/src/cpus/table.rs`) for the new nightly and commit both.
 2. `blaze build -p blaze-cli --release`, fixing what the new `rustc_abi` and standard library
    ask for, and mirroring by hand what changed in rustc: the Rust ABI, vtables, `TypeId`,
    symbol names, new intrinsics and lang items. The move to `nightly-2026-10-25` needed
@@ -308,7 +310,7 @@ yet); `blaze test` takes the `-p` list.
   back to the agent that wrote the code while it still has it in mind. `"dependents": false`
   checks the touched packages alone, for a first answer; the dependents follow.
 - A change to a file every package's check reads (the root manifest, the lock file,
-  `.clippy.toml`, the pinned toolchain) is the workspace's: the script prints `--workspace`,
+  `.rustfmt.toml`, the pinned toolchain) is the workspace's: the script prints `--workspace`,
   which `blaze test` does not take; run `blaze test` alone then.
 - The gate's workspace check does the same first, so a pull request's first compile error
   comes in minutes ([harness.md](harness.md#ci)).
@@ -354,8 +356,8 @@ Several lanes, people or agents, change blaze at once. A lane shares `git`'s met
 main with all the others, so:
 
 - **Work comes from decisions and designs.** A lane is one task: a named piece of a row of
-  [v2/plan/decisions.json](v2/plan/decisions.json) or of a design, done when its check passes. How a session
-  picks, briefs, integrates and lands is [the plan's loop](v2/plan.md#how-the-work-is-run).
+  [v2/plan/decisions.json](plan/decisions.json) or of a design, done when its check passes. How a session
+  picks, briefs, integrates and lands is [the plan's loop](plan.md#how-the-work-is-run).
 - **Work runs on the Mac**: builds, tests, smokes and benches, at most three heavy builds at
   once; no VM and no AWS host. Linux-only work runs in CI. Where neither can do something, stop
   and say what is missing (rule `work-on-the-mac`).
@@ -418,36 +420,46 @@ remove the local branch (`git branch -D <branch>`).
 
 ## The build that ships
 
-The release workflow (`.github/workflows/release.yaml`) installs the release
-`.github/blaze-cli-version` names and builds `blaze` (`blaze-cli`) with it; blaze builds blaze,
-never cargo or rustc.
+The active fork release workflow (`.github/workflows/release.yaml`) builds the complete native
+archive with the pinned Rust/LLVM inputs and the retained Cargo script/bootstrap controls. The
+`.github/blaze-cli-version` pin is the stage-0 compiler used by repository script resolution; in
+this merge it is `0.20261205.0`, whose verified upstream assets are Linux ARM64-only. The fork's
+own macOS ARM64 and Linux ARM64 release jobs are the user-facing release proof. The long-term rule
+remains blaze builds blaze with no cargo/rustc in the product path; the current merge still has
+the explicitly retained pinned-Cargo bootstrap for repository scripts and some release tooling.
 
 Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile-generate`, since its linker writes no profile sections (`crates/blaze-code`), and the profiles pinned earlier were cargo's.
 
 ## LLVM
 
-The fork's `blaze-cli` release export path uses LLVM 23.1.4 through its `llvm` feature.
-`pins/llvm.json` fixes the commit, version and per-target archive SHA-256. Source and release
-workflows fetch the matching archive explicitly with `.github/scripts/llvm.py` and pass its
-prefix as `LLVM_SYS_231_PREFIX`; the ordinary native back end lives in `crates/blaze-emit`.
+The merged tree contains both the upstream native backend direction and the fork's retained LLVM
+release-export path. The active fork `blaze-cli` release build uses the `llvm` Cargo feature
+(`llvm = ["blaze-ladder/llvm"]`) and `crates/blaze-llvm-abi`, an owned narrow C ABI over the
+pinned LLVM 23.1.4 libraries. `pins/llvm.json` fixes the commit, version and per-target archive
+SHA-256; source and release workflows fetch the matching archive explicitly with
+`.github/scripts/llvm.py` and pass its prefix as `LLVM_SYS_231_PREFIX`. The ordinary native back
+end remains in `crates/blaze-emit`.
 
-`vendor/llvm-sys/pin.rs` checks the prefix against that identity before linking. An unset
-prefix, a stock LLVM installation or a different pinned build fails with a diagnostic;
-there is no implicit search of the host's LLVM installations. The release binary links the
-required LLVM libraries statically, so users do not need the builder's LLVM prefix.
+`vendor/llvm-sys/pin.rs` is retained as the shared prefix identity verifier used by
+`crates/blaze-llvm-abi/build.rs`; the old `vendor/llvm-sys` Cargo package is not present as a
+workspace crate. An unset prefix, a stock LLVM installation or a different pinned build fails with
+a diagnostic; there is no implicit search of host LLVM installations. The release binary links
+the required LLVM libraries statically where the pinned recipe does so, so users do not need the
+builder's LLVM prefix.
 
 The archives are built by the `llvm` workflow (`.github/workflows/llvm.yaml`, recipe
-`.github/scripts/llvm.py build`): our fork `indexable-inc/llvm` at the `ix/23.x` commit
-wasm-host's ix-aot pins (LLVM 23.1.4 and our fixes, so both run one LLVM), the X86 and AArch64 targets,
-no zlib, zstd, libxml2 or terminfo, on the release's runners (Ubuntu 22.04 for an old glibc,
-macOS 13 as the deployment target, the static CRT on Windows). For a target `llvm.json` has no
-archive for, run the workflow for it and add the `targets` entry its summary prints. To move the pin, change
-`ref`, `commit` and `version` in `llvm.json`, run the workflow, and write the `targets` its
-summary prints (`llvm.py` with `{"command": "pin", "root": DIR}`), then write the new LLVM's CPU aliases (`apple-m1` of `apple-a14`, which
-`-C target-cpu` takes and `rustc --print target-cpus` leaves out) with
-`uv run --frozen python tools/cpus.py '{"write": true, "fetch_llvm": true}'`, which writes
-crates/target-features/llvm_cpus.json and the CPU table (`target_features::cpus`) from it. LLVM's own release archives do not do: the macOS ones hold
-bitcode, and the Linux ones need zlib, zstd and libxml2.
+`.github/scripts/llvm.py build`): the fork's `indexable-inc/llvm` `ix/23.x` pins LLVM 23.1.4 and
+the fork fixes used by the release emitter, for the X86 and AArch64 targets, without zlib, zstd,
+libxml2 or terminfo. Build runners use Ubuntu 22.04 for an old glibc baseline, macOS 13 as the
+deployment target and the static CRT on Windows where applicable. For a target `llvm.json` has no
+archive for, run the workflow for it and add the `targets` entry its summary prints. To move the
+pin, change `ref`, `commit` and `version` in `llvm.json`, run the workflow, and write the
+`targets` its summary prints (`llvm.py` with `{"command": "pin", "root": DIR}`). Then update the
+CPU aliases with `uv run --frozen python tools/cpus.py '{"write": true, "fetch_llvm": true}'`,
+which writes `crates/target-features/llvm_cpus.json` and the CPU table. Upstream's newer docs
+describe deleting the legacy LLVM tier and using `pins/clang.json` only for reference tooling;
+that direction must not overwrite the active fork release-export contract until the code and smoke
+controls are ported together.
 
 ## Credit
 

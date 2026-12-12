@@ -1374,7 +1374,7 @@ fn struct_vec3_ad_aegraph_and_native_aarch64_x86_64_machine_code_emission() {
     use blaze_build::{Abi, Adts, Intrinsic, OverflowChecks, Panic, Subst};
     use blaze_emit::{Code, Isa, Os, emit};
     use blaze_lir::eval::{Outcome, Val, run_in};
-    use blaze_lir::simplify::aegraph_optimize;
+    use blaze_lir::simplify::{AegraphOpts, aegraph_optimize};
     use blaze_typeck::{Adt, FloatTy, PNode, PortableTys};
 
     // 1. Build a MIR body operating on a plain Rust struct `Vec3 { x: f64, y: f64, z: f64 }`:
@@ -1521,7 +1521,8 @@ fn struct_vec3_ad_aegraph_and_native_aarch64_x86_64_machine_code_emission() {
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
     let built = blaze_body_build::build(v_dx, from.view(), ItemKey(40), &mut subst, &EmitWorld, heap())
         .expect("differentiated Vec3 MIR compiles to verified LIR");
-    let opt = aegraph_optimize(built.func.view(), heap()).expect("LIR aegraph optimizes cleanly");
+    let opt = aegraph_optimize(built.func.view(), AegraphOpts::new(true), heap())
+        .expect("LIR aegraph optimizes cleanly");
     let verified = blaze_lir::verify(opt.func.view()).expect("optimized LIR verifies");
 
     // Verify LIR evaluation: ∂energy/∂x(2, 3, 4) = (2 + 1) + 3 = 6.0
@@ -1540,13 +1541,13 @@ fn struct_vec3_ad_aegraph_and_native_aarch64_x86_64_machine_code_emission() {
 
     // 4. Emit REAL native AArch64 machine code for BOTH macOS (Apple Silicon) AND Linux ARM64!
     let mut arm64_mac = Code::new_in(heap());
-    emit(verified, &[], Isa { lse: true, os: Os::MacOs }, &mut arm64_mac)
+    emit(verified, &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut arm64_mac)
         .expect("AArch64 macOS machine code emission succeeds");
     assert!(!arm64_mac.bytes.is_empty(), "AArch64 macOS machine code must be non-empty");
     assert_eq!(arm64_mac.bytes.len() % 4, 0, "AArch64 instructions are 4-byte aligned");
 
     let mut arm64_linux = Code::new_in(heap());
-    emit(verified, &[], Isa { lse: true, os: Os::Linux }, &mut arm64_linux)
+    emit(verified, &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::Linux }, &mut arm64_linux)
         .expect("AArch64 Linux machine code emission succeeds");
     assert!(!arm64_linux.bytes.is_empty(), "AArch64 Linux machine code must be non-empty");
     assert_eq!(arm64_linux.bytes.len() % 4, 0, "AArch64 instructions are 4-byte aligned");

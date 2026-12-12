@@ -11,17 +11,20 @@
 //! A read is not given its digest here: the merge decides each cell's digest from the same
 //! tables a later run checks it against (names_cells.rs `seen_in`), so the two cannot disagree.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
+use blaze_hash::cap::{Map, Set};
+use crate::guarded::Covariant;
 use blaze_scope::cell_key::{BindingKeys, CellKey};
-use blaze_scope::names_cells::{CellSink, NameCell, Section};
+use blaze_scope::names_cells::{CellSink, NameCell, Section, name_bloom_bits};
 use blaze_surface::Namespace;
 
 /// The most reads one task keeps before it is refused (rule 18): a body that reads more is
 /// [`ReadsFull`], never a list cut short.
 pub const MOST_READS: usize = 1 << 20;
+const MEMO_LIMIT: usize = 1 << 16;
 
 /// One read of a task. Ordered (and so sorted) by its derived `Ord`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -130,6 +133,52 @@ impl TableRead {
     pub fn is_source(self) -> bool {
         matches!(self, Self::Signature { .. } | Self::Text { .. } | Self::File { .. })
     }
+
+    /// Returns the 8-byte crate prefix (`CrateItemKey::prefix`) of the crate semantically
+    /// referenced by this read, or `None` for speculative impl-bucket probes and crate-level
+    /// metadata scans (`TableRead::Impls`, `TableRead::File`, `NameCell::Root`, `Lang`,
+    /// `Incoherent`, `InternalSymbols`, `Links`, `Exports`, `ImplRows`, `Files`, `Extensions`,
+    /// `CfgAtoms`, `Whole`).
+    #[inline]
+    pub fn semantic_dep_prefix(self) -> Option<[u8; 8]> {
+        match self {
+            TableRead::Names(
+                NameCell::Binding { module, .. }
+                | NameCell::Module { module }
+                | NameCell::Textual { module },
+            ) => Some(module.crate_prefix()),
+            TableRead::Names(NameCell::Item { key } | NameCell::Expansion { call: key }) => {
+                Some(key.crate_prefix())
+            }
+            TableRead::Names(NameCell::Members { owner } | NameCell::Variants { owner }) => {
+                Some(owner.crate_prefix())
+            }
+            TableRead::Names(NameCell::MemberOf { member }) => Some(member.crate_prefix()),
+            TableRead::Names(NameCell::VariantOf { variant }) => Some(variant.crate_prefix()),
+            TableRead::Names(NameCell::Beginning { first }) => Some([
+                first[0], first[1], first[2], first[3], first[4], first[5], first[6], first[7],
+            ]),
+            TableRead::Signature { key } | TableRead::Text { key } => Some(key.crate_prefix()),
+            TableRead::Head { item, .. } => Some([
+                item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7],
+            ]),
+            TableRead::Impls { .. }
+            | TableRead::File { .. }
+            | TableRead::Names(
+                NameCell::Root { .. }
+                | NameCell::Lang { .. }
+                | NameCell::Incoherent { .. }
+                | NameCell::InternalSymbols { .. }
+                | NameCell::Links { .. }
+                | NameCell::Exports { .. }
+                | NameCell::ImplRows { .. }
+                | NameCell::Files { .. }
+                | NameCell::Extensions { .. }
+                | NameCell::CfgAtoms { .. }
+                | NameCell::Whole { .. },
+            ) => None,
+        }
+    }
 }
 
 /// Where the view puts each read: the recorder, or a test's sink.
@@ -151,6 +200,30 @@ pub trait ReadSink {
     /// (blaze-scope cell_key.rs `BindingKeys`), byte-equal (rule 21).
     fn binding(&self, module: ItemKey, ns: Namespace, name: &str) {
         self.read(TableRead::Names(NameCell::Binding { module, name: blaze_scope::cell_key::cell_key(ns, name) }));
+    }
+
+    /// A read emitted from a high-frequency query path (`BodyHeadFacts`, `Tables::impls_read`,
+    /// `collect_body_reads`) where the caller's sink may skip re-offering an already-recorded
+    /// head, impl-bucket, or item key within the same body without changing the kept read list.
+    fn read_once_hint(&self, read: TableRead) {
+        self.read(read);
+    }
+
+    /// The read of a crate's `NameCell::Root { krate }`: a sink may deduplicate repeated root
+    /// offers within one body without changing the kept read list.
+    fn root(&self, krate: [u8; 8]) {
+        self.read(TableRead::Names(NameCell::Root { krate }));
+    }
+
+    /// Whether offers are currently muted (a repeated question under [`Repeats::Quiet`]).
+    fn is_muted(&self) -> bool {
+        false
+    }
+
+    /// Whether the stretch's [`StretchFront`] reads have already been bulk-seeded into this sink
+    /// via [`Recorder::seed_preplaced`], so `body_world` does not need to replay them per body.
+    fn front_seeded(&self) -> bool {
+        false
     }
 }
 
@@ -257,8 +330,329 @@ pub enum Repeats {
     Quiet,
 }
 
-/// The direct-mapped filter's slots ([`Recorder::keep`]): a power of two.
-const FILTER_SLOTS: usize = 64;
+/// The direct-mapped filter's slots ([`Recorder::keep`]): a power of two (9 index bits).
+const FILTER_SLOTS: usize = 512;
+
+/// Maximum distinct preplaced slice batches tracked per recorder in `seeded_batches` (rule 18).
+const MOST_SEEDED_BATCHES: usize = 256;
+
+/// Maximum distinct `(module, ns, name)` bindings tracked in [`BindingSeenFilter`] (rule 18).
+const MOST_SEEN_BINDINGS: usize = 1 << 16;
+
+/// L0 direct-mapped slots in [`BindingSeenFilter`] (a power of two).
+const BINDING_FILTER_L0: usize = 64;
+
+fn alloc_filter_slots<'a, T>(alloc: Alloc<'a>) -> Covariant<'a, Vec<Cell<Option<T>>>> {
+    with alloc = alloc {
+        let mut slots = Covariant::new(Vec::with_capacity(FILTER_SLOTS), alloc);
+        slots.extend_from_iter((0..FILTER_SLOTS).map(|_| Cell::new(None)));
+        slots
+    }
+}
+
+/// Compact deduplication filter with `N` inline slots (`N` a power of two):
+/// - Small working sets (`inline_len <= N`): linear scan over `inline[..inline_len]`, 0 allocations.
+/// - Larger working sets (`inline_len == u8::MAX`): spills lazily into a scratch `HashSet` in
+///   `alloc` and repurposes `inline` as an `N`-slot direct-mapped L0 cache in front of the set
+///   (every inline slot holds a genuinely seen key migrated before switching modes, so an all-zero
+///   key can never false-hit).
+pub(super) struct SeenFilter<'a, K: Copy + Eq + core::hash::Hash, const N: usize> {
+    inline: [Cell<K>; N],
+    inline_len: Cell<u8>,
+    overflow: RefCell<Option<Covariant<'a, Set<K>>>>,
+}
+
+impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
+    pub(super) fn new(zero: K) -> Self {
+        const {
+            assert!(N > 0 && N.is_power_of_two() && N < u8::MAX as usize);
+        }
+        Self {
+            inline: core::array::from_fn(|_| Cell::new(zero)),
+            inline_len: Cell::new(0),
+            overflow: RefCell::new(None),
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, key: K, slot: usize) -> bool {
+        let len = self.inline_len.get();
+        if len == u8::MAX {
+            let cell = &self.inline[slot & (N - 1)];
+            if cell.get() == key {
+                return true;
+            }
+            if self.overflow.borrow().as_ref().is_some_and(|set| set.contains(&key)) {
+                cell.set(key);
+                return true;
+            }
+            return false;
+        }
+        for cell in self.inline.iter().take(usize::from(len)) {
+            if cell.get() == key {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn insert(&self, key: K, slot: usize, alloc: Alloc<'a>) {
+        let len = self.inline_len.get();
+        if len == u8::MAX {
+            let mut overflow = self.overflow.borrow_mut();
+            let set = overflow.get_or_insert_with(|| Covariant::new(Set::new(), alloc));
+            with alloc = set.get().1 { set.insert(key); }
+            self.inline[slot & (N - 1)].set(key);
+            return;
+        }
+        let idx = usize::from(len);
+        if let Some(cell) = self.inline.get(idx) {
+            cell.set(key);
+            self.inline_len.set(len.saturating_add(1));
+            return;
+        }
+        // Migrate all `N` already-seen inline keys into the overflow set before enabling
+        // direct-mapped L0 lookups so every inline slot holds a member of `set`.
+        let mut overflow = self.overflow.borrow_mut();
+        let set = overflow.get_or_insert_with(|| {
+            let mut set = Covariant::new(Set::new(), alloc);
+            for cell in self.inline.iter() {
+                with alloc = alloc { set.insert(cell.get()); }
+            }
+            set
+        });
+        with alloc = set.get().1 { set.insert(key); }
+        self.inline[slot & (N - 1)].set(key);
+        self.inline_len.set(u8::MAX);
+    }
+
+    fn clear(&self) {
+        self.inline_len.set(0);
+        if let Some(set) = self.overflow.borrow_mut().as_mut() {
+            set.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BindingSeenEntry {
+    hash: u64,
+    module: ItemKey,
+    ns: Namespace,
+    at: u32,
+    len: u32,
+    next: u32,
+}
+
+struct BindingSeenState<'a> {
+    entries: Covariant<'a, Vec<BindingSeenEntry>>,
+    names: Covariant<'a, Vec<u8>>,
+    buckets: Covariant<'a, Map<u64, u32>>,
+}
+
+/// Exact, collision-free deduplication filter for `(module, ns, name: &str)` binding offers:
+/// compares full `(module, ns, name.as_bytes())` so hash collisions or reused stack `&str`
+/// buffers can never produce false hits (rule 21), with a 64-slot L0 direct-mapped fast path.
+struct BindingSeenFilter<'a> {
+    l0: [Cell<u32>; BINDING_FILTER_L0],
+    state: RefCell<BindingSeenState<'a>>,
+}
+
+#[inline]
+fn binding_seen_hash(module: ItemKey, ns: Namespace, name: &str) -> u64 {
+    use core::hash::Hasher as _;
+    let mut h = blaze_hash::FixedHasher::default();
+    h.write(&module.0.0);
+    h.write_u8(ns as u8);
+    h.write(name.as_bytes());
+    h.finish()
+}
+
+impl<'a> BindingSeenFilter<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            l0: [const { Cell::new(0) }; BINDING_FILTER_L0],
+            state: RefCell::new(BindingSeenState {
+                entries: Covariant::new(Vec::new(), alloc),
+                names: Covariant::new(Vec::new(), alloc),
+                buckets: Covariant::new(Map::new(), alloc),
+            }),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, module: ItemKey, ns: Namespace, name: &str) -> bool {
+        let hash = binding_seen_hash(module, ns, name);
+        let l0_slot = (hash as usize) & (BINDING_FILTER_L0 - 1);
+        let state = self.state.borrow();
+        if state.entries.is_empty() {
+            return false;
+        }
+        let name_bytes = name.as_bytes();
+        let idx1 = self.l0[l0_slot].get();
+        if idx1 != 0
+            && let Some(entry) = state.entries.as_slice().get((idx1 - 1) as usize)
+            && entry.hash == hash
+            && entry.module == module
+            && entry.ns == ns
+            && state
+                .names
+                .as_slice()
+                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
+                == Some(name_bytes)
+        {
+            return true;
+        }
+        let Some(&head) = state.buckets.get().0.get(&hash) else {
+            return false;
+        };
+        let mut cur = head;
+        while cur != u32::MAX {
+            let Some(entry) = state.entries.as_slice().get(cur as usize) else {
+                break;
+            };
+            if entry.module == module
+                && entry.ns == ns
+                && state
+                    .names
+                    .as_slice()
+                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
+                    == Some(name_bytes)
+            {
+                self.l0[l0_slot].set(cur.saturating_add(1));
+                return true;
+            }
+            cur = entry.next;
+        }
+        false
+    }
+
+    fn insert(&self, module: ItemKey, ns: Namespace, name: &str) {
+        let mut state = self.state.borrow_mut();
+        if state.entries.len() >= MOST_SEEN_BINDINGS {
+            return;
+        }
+        let (Ok(idx), Ok(at), Ok(len)) = (
+            u32::try_from(state.entries.len()),
+            u32::try_from(state.names.len()),
+            u32::try_from(name.len()),
+        ) else {
+            return;
+        };
+        if at.checked_add(len).is_none() || idx == u32::MAX {
+            return;
+        }
+        let hash = binding_seen_hash(module, ns, name);
+        let l0_slot = (hash as usize) & (BINDING_FILTER_L0 - 1);
+        let name_bytes = name.as_bytes();
+        if let Some(&head) = state.buckets.get().0.get(&hash) {
+            let mut cur = head;
+            while cur != u32::MAX {
+                let Some(entry) = state.entries.as_slice().get(cur as usize) else {
+                    break;
+                };
+                if entry.module == module
+                    && entry.ns == ns
+                    && state
+                        .names
+                        .as_slice()
+                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
+                        == Some(name_bytes)
+                {
+                    self.l0[l0_slot].set(cur.saturating_add(1));
+                    return;
+                }
+                cur = entry.next;
+            }
+        }
+        let prev_head = state.buckets.get().0.get(&hash).copied().unwrap_or(u32::MAX);
+        with alloc = state.names.get().1 {
+            state.names.extend_from_slice(name_bytes);
+            state.entries.push(BindingSeenEntry {
+                hash,
+                module,
+                ns,
+                at,
+                len,
+                next: prev_head,
+            });
+            state.buckets.insert(hash, idx);
+        }
+        self.l0[l0_slot].set(idx.saturating_add(1));
+    }
+
+    fn clear(&self) {
+        for cell in self.l0.iter() {
+            cell.set(0);
+        }
+        let mut state = self.state.borrow_mut();
+        state.entries.clear();
+        state.names.clear();
+        state.buckets.clear();
+    }
+}
+
+/// Lazily allocated recorder-persistent fast-skip filters shared across every item checked on
+/// one [`Recorder`] (allocated in the recorder's scratch allocator so `ObservedReads` keeps a
+/// minimal stack frame and consecutive items in a multi-item entry reuse warm deduplication).
+pub(super) struct RecorderFilters<'a> {
+    pub(super) head: SeenFilter<'a, u128, 16>,
+    pub(super) root: SeenFilter<'a, [u8; 8], 16>,
+    pub(super) item: SeenFilter<'a, ItemKey, 16>,
+    pub(super) impls: SeenFilter<'a, ([u8; 16], [u8; 16]), 16>,
+    pub(super) module: SeenFilter<'a, ItemKey, 16>,
+    pub(super) textual: SeenFilter<'a, ItemKey, 8>,
+    pub(super) members: SeenFilter<'a, ItemKey, 8>,
+    pub(super) member_of: SeenFilter<'a, ItemKey, 8>,
+    pub(super) variants: SeenFilter<'a, ItemKey, 8>,
+    binding: BindingSeenFilter<'a>,
+}
+
+impl<'a> RecorderFilters<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        let zero_key = ItemKey(blaze_id::ContentId([0; 32]));
+        Self {
+            head: SeenFilter::new(0),
+            root: SeenFilter::new([0; 8]),
+            item: SeenFilter::new(zero_key),
+            impls: SeenFilter::new(([0; 16], [0; 16])),
+            module: SeenFilter::new(zero_key),
+            textual: SeenFilter::new(zero_key),
+            members: SeenFilter::new(zero_key),
+            member_of: SeenFilter::new(zero_key),
+            variants: SeenFilter::new(zero_key),
+            binding: BindingSeenFilter::new(alloc),
+        }
+    }
+
+    #[inline]
+    pub(super) fn binding_contains(&self, module: ItemKey, ns: Namespace, name: &str) -> bool {
+        self.binding.contains(module, ns, name)
+    }
+
+    #[inline]
+    pub(super) fn binding_insert(&self, module: ItemKey, ns: Namespace, name: &str) {
+        self.binding.insert(module, ns, name);
+    }
+
+    fn clear_bindings(&self) {
+        self.binding.clear();
+    }
+
+    fn clear_all(&self) {
+        self.head.clear();
+        self.root.clear();
+        self.item.clear();
+        self.impls.clear();
+        self.module.clear();
+        self.textual.clear();
+        self.members.clear();
+        self.member_of.clear();
+        self.variants.clear();
+        self.binding.clear();
+    }
+}
 
 /// Stretch-scoped binding cell-key cache shared across consecutive bodies in one stretch
 /// (single-threaded per worker, zero locks).
@@ -294,6 +688,13 @@ enum BindingCache<'a> {
     Shared(&'a SharedBindingKeys),
 }
 
+/// Slice projection helper for `core::cell::Ref::map` with late-bound `'a` so bootstrap builds
+/// with pre-fix `blaze` binaries discharge `'a: 'r` cleanly alongside the `blaze-borrow` fix.
+#[inline]
+fn avec_as_slice<'r, 'a, T>(v: &'r AVec<'a, T>) -> &'r [T] {
+    v.as_slice()
+}
+
 /// One task's reads (module docs).
 ///
 /// A read is kept once, when first offered: the common case is the SAME cell read again and
@@ -304,24 +705,33 @@ enum BindingCache<'a> {
 /// stack sample of `engine-check`): every offer was pushed and the whole tape, repeats and all,
 /// sorted at the end: 538 samples in `read`, 265 in the sort's compares.
 pub struct Recorder<'a> {
+    /// The recorder's scratch allocator (for lazy [`RecorderFilters`] allocation).
+    alloc: Alloc<'a>,
     /// First observations still to be handed to the caller, in insertion order.
     reads: RefCell<AVec<'a, TableRead>>,
     /// Every cell seen by this entry, including earlier items' transferred observations.
-    seen: RefCell<blaze_hash::HashSet<ReadKey, Alloc<'a>>>,
+    seen: RefCell<Covariant<'a, Set<ReadKey>>>,
     /// Raw questions whose placement succeeded in this entry. Bounded independently of
     /// the proof: evicting this memo can only cause another placement of the same question.
-    mapped: RefCell<blaze_hash::HashSet<TableRead, Alloc<'a>>>,
+    mapped: RefCell<Covariant<'a, Set<TableRead>>>,
     /// Set while a recorder allocation is in progress, so an unwind identifies its list.
     allocating: Cell<Option<&'static str>>,
     checking: Cell<Option<&'static str>>,
     /// THE DIRECT-MAPPED FILTER in front of `seen`: the key last kept or met at each slot
-    /// ([`slot_of`], a byte of the key, no hash). A repeat of a recent cell is one load and one
-    /// compare; a miss probes `seen` as before.
-    recent: [Cell<Option<ReadKey>>; FILTER_SLOTS],
+    /// ([`slot_of`], 9 bits of the key, no hash). Kept in the recorder's scratch allocator (not on
+    /// the stack) so widening to 512 slots adds 0 stack bytes.
+    recent: Covariant<'a, Vec<Cell<Option<ReadKey>>>>,
     /// Direct-mapped filter in front of `mapped` for raw questions placed via [`Recorder::read_mapped`]:
     /// kept in the recorder's scratch allocator (not on the stack) and only populated after
     /// placement succeeds (or on a `mapped` hit), so a placement error is never hidden.
-    recent_raw: blaze_own::ABox<'a, [Cell<Option<TableRead>>; FILTER_SLOTS]>,
+    recent_raw: Covariant<'a, Vec<Cell<Option<TableRead>>>>,
+    /// Preplaced slices (`(ptr, len, has_binding)`) already seeded into this recorder via
+    /// [`Recorder::seed_preplaced`], so stretch-lived `StretchFront` and `BucketIndex` slices are
+    /// seeded once per recorder instead of re-scanned on every item.
+    seeded_batches: RefCell<Covariant<'a, Vec<(usize, usize, bool)>>>,
+    /// Lazily allocated recorder-persistent [`SeenFilter`] + [`BindingSeenFilter`] table used by
+    /// `ObservedReads` (0 bytes allocated for standalone recorders outside `ObservedReads`).
+    filters: OnceCell<Covariant<'a, blaze_own::cap::Box<RecorderFilters<'a>>>>,
     /// Reads offered since the last item transferred its new cells, including repeats; a
     /// repeated question's muted offers are not ([`Recorder::memo`]).
     offered: Cell<u64>,
@@ -339,13 +749,29 @@ pub struct Recorder<'a> {
     by_kind: [Cell<u64>; ASK_SLOTS],
     /// The crates whose names section this recorder kept whole (`NameCell::Whole { section:
     /// Names }`): few, scanned only when a cell is kept for the first time.
-    wholes: RefCell<AVec<'a, [u8; 8]>>,
+    wholes: RefCell<Covariant<'a, Vec<[u8; 8]>>>,
     full: Cell<bool>,
     /// A test's planted bug: reads of this cell are dropped ([`Recorder::plant_drop`]).
     dropped: Cell<Option<NameCell>>,
+    /// Whether this recorder has already been bulk-seeded with its stretch's pre-placed
+    /// `StretchFront` reads ([`Recorder::mark_front_seeded`]).
+    front_seeded: Cell<bool>,
     /// The binding reads' cell keys, each derived once ([`ReadSink::binding`]): a names lookup
     /// hashes nothing here on a repeat (per-recorder or stretch-shared via [`SharedBindingKeys`]).
     binding_keys: BindingCache<'a>,
+    /// Per-module 128-bit Bloom masks accumulated on `Binding` lookups (Pillar #4 `ModBloom`),
+    /// maintained in strictly ascending `ItemKey` order for deterministic emission and zero heap
+    /// churn across [`Recorder::clear_mod_blooms`] resets.
+    mod_blooms: RefCell<Covariant<'a, Vec<(ItemKey, u128)>>>,
+    /// Set by [`Recorder::clear_mod_blooms`] so repeat binding lookups on a long-lived recorder
+    /// still re-populate the current item's per-module Bloom masks.
+    blooms_reset: Cell<bool>,
+    /// Distinct crate prefixes (`[u8; 8]`) observed from semantic (non-speculative) `TableRead`s
+    /// before any `FrozenCrate` widening, used for exact semantic unused-dependency detection.
+    semantic_deps: RefCell<Covariant<'a, Vec<[u8; 8]>>>,
+    /// Single-slot fast cache of the last recorded semantic crate prefix (avoids `RefCell` borrow
+    /// on consecutive lookups into the same crate).
+    last_semantic_dep: Cell<[u8; 8]>,
 }
 
 impl<'a> Recorder<'a> {
@@ -362,13 +788,16 @@ impl<'a> Recorder<'a> {
 
     fn new_with_cache(opts: RecorderOpts<'a>, binding_keys: BindingCache<'a>) -> Recorder<'a> {
         Recorder {
+            alloc: opts.alloc,
             reads: RefCell::new(AVec::new_in(opts.alloc)),
-            seen: RefCell::new(blaze_hash::HashSet::new_in(opts.alloc)),
-            mapped: RefCell::new(blaze_hash::HashSet::new_in(opts.alloc)),
+            seen: RefCell::new(Covariant::new(Set::new(), opts.alloc)),
+            mapped: RefCell::new(Covariant::new(Set::new(), opts.alloc)),
             allocating: Cell::new(None),
             checking: Cell::new(None),
-            recent: [const { Cell::new(None) }; FILTER_SLOTS],
-            recent_raw: blaze_own::Box::new_in([const { Cell::new(None) }; FILTER_SLOTS], opts.alloc),
+            recent: alloc_filter_slots(opts.alloc),
+            recent_raw: alloc_filter_slots(opts.alloc),
+            seeded_batches: RefCell::new(Covariant::new(Vec::new(), opts.alloc)),
+            filters: OnceCell::new(),
             offered: Cell::new(0),
             repeats: Cell::new(Repeats::Quiet),
             asking: Cell::new(None),
@@ -376,10 +805,85 @@ impl<'a> Recorder<'a> {
             filtered: Cell::new(0),
             covered: Cell::new(0),
             by_kind: [const { Cell::new(0) }; ASK_SLOTS],
-            wholes: RefCell::new(AVec::new_in(opts.alloc)),
+            wholes: RefCell::new(Covariant::new(Vec::new(), opts.alloc)),
             full: Cell::new(false),
             dropped: Cell::new(None),
+            front_seeded: Cell::new(false),
             binding_keys,
+            mod_blooms: RefCell::new(Covariant::new(Vec::new(), opts.alloc)),
+            blooms_reset: Cell::new(false),
+            semantic_deps: RefCell::new(Covariant::new(Vec::new(), opts.alloc)),
+            last_semantic_dep: Cell::new([0u8; 8]),
+        }
+    }
+
+    /// Records a semantically referenced crate prefix (`[u8; 8]`) observed during head/body
+    /// resolution, ignoring zero sentinels and deduplicating in O(1) for consecutive hits.
+    #[inline]
+    pub fn note_semantic_dep(&self, prefix: [u8; 8]) {
+        if prefix == [0u8; 8] || self.last_semantic_dep.get() == prefix {
+            return;
+        }
+        self.last_semantic_dep.set(prefix);
+        let mut deps = self.semantic_deps.borrow_mut();
+        if !deps.contains(&prefix) {
+            with alloc = self.alloc { deps.push(prefix); }
+        }
+    }
+
+    /// Appends all distinct foreign crate prefixes (`prefix != own`) semantically referenced
+    /// through this recorder into `out`, sorted and deduplicated.
+    pub fn collect_semantic_deps<A: core::alloc::Allocator>(&self, own: [u8; 8], out: &mut blaze_own::Vec<[u8; 8], A>) {
+        let deps = self.semantic_deps.borrow();
+        for &p in deps.iter() {
+            if p != own && p != [0u8; 8] {
+                out.push(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// Lazily initializes and returns this recorder's persistent fast-skip filter table
+    /// (`ObservedReads`).
+    #[inline]
+    pub(super) fn filters(&self) -> &RecorderFilters<'a> {
+        self.filters
+            .get_or_init(|| with alloc = self.alloc {
+                Covariant::new(blaze_own::cap::Box::new(RecorderFilters::new(alloc)), alloc)
+            })
+    }
+
+    /// Clears the memo of preplaced slice pointers seeded via [`Recorder::seed_preplaced`].
+    /// Called after a `StretchStore` rollover so reset frame addresses cannot alias new slices.
+    pub fn clear_seeded_batches(&self) {
+        self.seeded_batches.borrow_mut().clear();
+    }
+
+    /// Per-module 128-bit binding Bloom masks accumulated during this task's `Binding` lookups,
+    /// sorted strictly ascending by module [`ItemKey`] (Rule 25). Derefs directly to
+    /// `&[(ItemKey, u128)]` so `Bodies`/`Heads` can feed masks into `Overlay::set_reader_bloom`
+    /// with zero allocation.
+    pub fn mod_blooms(&self) -> core::cell::Ref<'_, [(ItemKey, u128)]> {
+        fn slice<'r>(blooms: &'r Covariant<'_, Vec<(ItemKey, u128)>>) -> &'r [(ItemKey, u128)] {
+            blooms.as_slice()
+        }
+        core::cell::Ref::map(self.mod_blooms.borrow(), slice)
+    }
+
+    /// Direct slice view of [`Recorder::mod_blooms`] when `&mut self` is held (zero `RefCell`
+    /// borrow overhead, matching [`Recorder::take_item`]).
+    pub fn mod_blooms_slice(&mut self) -> &[(ItemKey, u128)] {
+        self.mod_blooms.get_mut().as_slice()
+    }
+
+    /// Resets accumulated per-module Bloom masks in place while retaining the backing allocation
+    /// (zero heap churn between items on a shared stretch recorder).
+    pub fn clear_mod_blooms(&self) {
+        self.mod_blooms.borrow_mut().clear();
+        self.blooms_reset.set(true);
+        if let Some(filters) = self.filters.get() {
+            filters.clear_bindings();
         }
     }
 
@@ -420,8 +924,15 @@ impl<'a> Recorder<'a> {
         let raw = core::mem::size_of::<TableRead>() as u64;
         let list = self.reads.borrow().capacity() as u64 * raw;
         let seen = self.seen.borrow().capacity() as u64 * (slot + 1);
-        let filter = (core::mem::size_of_val(&self.recent) + core::mem::size_of_val(&*self.recent_raw)) as u64;
-        list + seen + filter + self.mapped.borrow().capacity() as u64 * (raw + 1)
+        let filter = (core::mem::size_of_val(self.recent.as_slice()) + core::mem::size_of_val(self.recent_raw.as_slice())) as u64;
+        let blooms = u64::try_from(
+            self.mod_blooms
+                .borrow()
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(ItemKey, u128)>()),
+        )
+        .unwrap_or(u64::MAX);
+        list + seen + filter + self.mapped.borrow().capacity() as u64 * (raw + 1) + blooms
     }
 
     pub fn allocating(&self) -> Option<&'static str> {
@@ -462,6 +973,10 @@ impl<'a> Recorder<'a> {
     #[doc(hidden)]
     pub fn plant_drop(&self, cell: NameCell) {
         self.dropped.set(Some(cell));
+        self.seeded_batches.borrow_mut().clear();
+        if let Some(filters) = self.filters.get() {
+            filters.clear_all();
+        }
     }
 
     /// A head read whole ([`TableRead::Head`]).
@@ -517,7 +1032,7 @@ impl<'a> Recorder<'a> {
     /// The distinct keys retained before the recorder is finished, including a prefix that ended
     /// at [`ReadsFull`].
     pub fn recorded_prefix(&self) -> core::cell::Ref<'_, [TableRead]> {
-        core::cell::Ref::map(self.reads.borrow(), |reads| &reads[..])
+        core::cell::Ref::map(self.reads.borrow(), avec_as_slice)
     }
 
     /// A growing evaluator's distinct keys. A cursor into this slice remains valid until the
@@ -536,6 +1051,164 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Whether offers are currently muted (a repeated question under [`Repeats::Quiet`]).
+    #[inline]
+    pub fn is_muted(&self) -> bool {
+        self.repeats.get() == Repeats::Quiet && self.asking.get().is_some_and(|a| a.repeat)
+    }
+
+    #[inline]
+    pub(super) fn in_repeat_ask(&self) -> bool {
+        self.asking.get().is_some_and(|a| a.repeat)
+    }
+
+    #[inline]
+    pub(super) fn has_plant_drop(&self) -> bool {
+        self.dropped.get().is_some()
+    }
+
+    /// Marks that this recorder has been seeded with its stretch's pre-placed `StretchFront` reads.
+    #[inline]
+    pub fn mark_front_seeded(&self) {
+        self.front_seeded.set(true);
+    }
+
+    /// Bulk-seeds pre-placed `(TableRead, Option<PlacedCell>)` entries (for example a stretch's
+    /// deduplicated `StretchFront` or `BucketIndex` reads) directly into `seen`, `reads`, `recent`,
+    /// and `recent_raw`, acquiring `seen` and `reads` once per batch and tracking stable slice
+    /// batches in `seeded_batches` so stretch-lived slices are scanned once per recorder rather
+    /// than on every item (rule 21: preserves the exact set of kept reads, `MOST_READS` cap,
+    /// `ModBloom` widening, and `dropped` hook).
+    pub fn seed_preplaced(&self, items: &[(TableRead, Option<PlacedCell>)]) {
+        if items.is_empty() {
+            return;
+        }
+        if self.is_muted() {
+            let count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            self.memo.set(self.memo.get().saturating_add(count));
+            return;
+        }
+        let dropped = self.dropped.get();
+        let ptr = items.as_ptr().addr();
+        let len = items.len();
+        let blooms_reset = self.blooms_reset.get();
+        if dropped.is_none()
+            && self
+                .seeded_batches
+                .borrow()
+                .iter()
+                .any(|&(p, l, has_binding)| p == ptr && l == len && (!has_binding || !blooms_reset))
+        {
+            return;
+        }
+        let has_binding = self.seed_preplaced_slice(items, dropped, blooms_reset);
+        if dropped.is_none() && !self.full.get() {
+            let mut batches = self.seeded_batches.borrow_mut();
+            if let Some(existing) = batches.iter_mut().find(|(p, l, _)| *p == ptr && *l == len) {
+                existing.2 = has_binding;
+            } else if batches.len() < MOST_SEEDED_BATCHES {
+                with alloc = self.alloc { batches.push((ptr, len, has_binding)); }
+            }
+        }
+    }
+
+    /// Seeds a single pre-placed `(TableRead, Option<PlacedCell>)` entry without memoizing its
+    /// slice address in `seeded_batches` (safe for temporary stack slices reused across loop
+    /// iterations, such as per-trait own-crate `ImplBucket` probes).
+    pub fn seed_preplaced_one(&self, read: TableRead, cell: Option<PlacedCell>) {
+        if self.is_muted() {
+            self.memo.set(self.memo.get().saturating_add(1));
+            return;
+        }
+        let dropped = self.dropped.get();
+        let blooms_reset = self.blooms_reset.get();
+        let _ = self.seed_preplaced_slice(&[(read, cell)], dropped, blooms_reset);
+    }
+
+    fn seed_preplaced_slice(
+        &self,
+        items: &[(TableRead, Option<PlacedCell>)],
+        dropped: Option<NameCell>,
+        blooms_reset: bool,
+    ) -> bool {
+        let slot_idx = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
+        let mut added = 0u64;
+        let mut has_binding = false;
+        let mut seen = self.seen.borrow_mut();
+        let mut reads = self.reads.borrow_mut();
+        for &(read, cell) in items {
+            if let (TableRead::Names(name), Some(drop_cell)) = (read, dropped)
+                && name == drop_cell
+            {
+                continue;
+            }
+            if matches!(read, TableRead::Names(NameCell::Binding { .. })) {
+                has_binding = true;
+            }
+            let key = match cell {
+                Some(placed) => ReadKey::Placed(placed),
+                None => ReadKey::Raw(read),
+            };
+            let recent = self.recent.as_slice().get(slot_of(key));
+            if recent.is_some_and(|slot| slot.get() == Some(key)) {
+                if blooms_reset
+                    && let TableRead::Names(NameCell::Binding { module, .. }) = read
+                {
+                    self.or_mod_bloom(module, u128::MAX);
+                }
+                continue;
+            }
+            if seen.len() == MOST_READS {
+                if !seen.contains(&key) {
+                    self.full.set(true);
+                }
+                drop(reads);
+                drop(seen);
+                if added > 0 {
+                    self.offered.set(self.offered.get().saturating_add(added));
+                    if let Some(c) = self.by_kind.get(slot_idx) {
+                        c.set(c.get().saturating_add(added));
+                    }
+                }
+                return has_binding;
+            }
+            if seen.len() == seen.capacity() {
+                self.allocating.set(Some("the distinct read key table"));
+            }
+            let fresh = with alloc = self.alloc { seen.insert(key) };
+            if let Some(slot) = recent {
+                slot.set(Some(key));
+            }
+            if fresh {
+                added = added.saturating_add(1);
+                self.allocating.set(Some("the distinct read list"));
+                reads.push(read);
+                self.note_coverage(read);
+            }
+            if (fresh || blooms_reset)
+                && let TableRead::Names(NameCell::Binding { module, .. }) = read
+            {
+                // Pre-placed `NameCell::Binding` carries only the hashed `CellKey`, not `&str`:
+                // conservatively OR all 128 bits (`u128::MAX`) so Bloom filtering has zero false
+                // negatives.
+                self.or_mod_bloom(module, u128::MAX);
+            }
+            self.allocating.set(None);
+            if let Some(raw_slot) = self.recent_raw.as_slice().get(slot_of(ReadKey::Raw(read))) {
+                raw_slot.set(Some(read));
+            }
+        }
+        drop(reads);
+        drop(seen);
+        if added > 0 {
+            self.offered.set(self.offered.get().saturating_add(added));
+            if let Some(c) = self.by_kind.get(slot_idx) {
+                c.set(c.get().saturating_add(added));
+            }
+        }
+        has_binding
+    }
+
     fn check_bound(&self) -> Result<(), ReadsFull> {
         if self.full.get() { Err(ReadsFull { most: MOST_READS }) } else { Ok(()) }
     }
@@ -543,19 +1216,31 @@ impl<'a> Recorder<'a> {
 
 impl ReadSink for Recorder<'_> {
     fn read(&self, read: TableRead) {
+        if let Some(prefix) = read.semantic_dep_prefix() {
+            self.note_semantic_dep(prefix);
+        }
         if self.offer() {
             self.keep(read, None);
         }
     }
 
     fn binding(&self, module: ItemKey, ns: Namespace, name: &str) {
+        self.note_semantic_dep(module.crate_prefix());
         if let Some(read) = self.first_binding(module, ns, name) {
-            self.keep(read, None);
+            self.keep_inner(read, None, true);
         }
     }
 
     fn asking(&self, ask: Option<blaze_typeck::Asking>) {
         self.asking.set(ask);
+    }
+
+    fn is_muted(&self) -> bool {
+        Recorder::is_muted(self)
+    }
+
+    fn front_seeded(&self) -> bool {
+        self.front_seeded.get()
     }
 }
 
@@ -580,21 +1265,55 @@ impl Recorder<'_> {
         true
     }
 
+    fn or_mod_bloom(&self, module: ItemKey, bits: u128) {
+        let mut blooms = self.mod_blooms.borrow_mut();
+        match blooms.binary_search_by_key(&module, |&(k, _)| k) {
+            Ok(at) => {
+                if let Some(entry) = blooms.as_mut_slice().get_mut(at) {
+                    entry.1 |= bits;
+                }
+            }
+            Err(at) => {
+                if blooms.len() == blooms.capacity() {
+                    self.allocating.set(Some("the per-module binding bloom table"));
+                }
+                with alloc = self.alloc { blooms.insert_shift(at, (module, bits)); }
+                self.allocating.set(None);
+            }
+        }
+    }
+
+    fn record_mod_bloom(&self, module: ItemKey, ns: Namespace, name: &str) {
+        self.or_mod_bloom(module, name_bloom_bits(ns, name));
+    }
+
     pub(super) fn first_binding(&self, module: ItemKey, ns: Namespace, name: &str) -> Option<TableRead> {
         if !self.offer() {
             return None;
         }
         self.allocating.set(Some("the binding-name key table"));
+        let dropped = self.dropped.get();
         let out = match &self.binding_keys {
             BindingCache::Owned(keys) => {
                 let binding = keys.borrow_mut().key(module, ns, name);
-                (binding.fresh || self.dropped.get().is_some()).then_some(TableRead::Names(NameCell::Binding { module, name: binding.key }))
+                let emit = binding.fresh || dropped.is_some();
+                let cell = NameCell::Binding { module, name: binding.key };
+                if (emit || self.blooms_reset.get()) && dropped != Some(cell) {
+                    self.allocating.set(None);
+                    self.record_mod_bloom(module, ns, name);
+                }
+                emit.then_some(TableRead::Names(cell))
             }
             BindingCache::Shared(shared) => {
                 // Shared cache covers the whole stretch: every body must still deduplicate via its
                 // own recorder (`keep` / `read_mapped_offered`) so no read is ever dropped.
                 let key = shared.key(ns, name);
-                Some(TableRead::Names(NameCell::Binding { module, name: key }))
+                let cell = NameCell::Binding { module, name: key };
+                if dropped != Some(cell) {
+                    self.allocating.set(None);
+                    self.record_mod_bloom(module, ns, name);
+                }
+                Some(TableRead::Names(cell))
             }
         };
         self.allocating.set(None);
@@ -611,20 +1330,27 @@ impl Recorder<'_> {
         name: &str,
         place: impl FnOnce(TableRead) -> Result<Option<PlacedCell>, E>,
     ) -> Result<(), E> {
+        self.note_semantic_dep(module.crate_prefix());
         if !self.offer() {
             return Ok(());
         }
+        let dropped = self.dropped.get();
         match &self.binding_keys {
             BindingCache::Owned(keys) => {
                 self.allocating.set(Some("the binding-name key table"));
                 let binding = keys.borrow_mut().key(module, ns, name);
                 self.allocating.set(None);
-                if binding.fresh || self.dropped.get().is_some() {
-                    let read = TableRead::Names(NameCell::Binding { module, name: binding.key });
+                let cell = NameCell::Binding { module, name: binding.key };
+                let emit = binding.fresh || dropped.is_some();
+                if (emit || self.blooms_reset.get()) && dropped != Some(cell) {
+                    self.record_mod_bloom(module, ns, name);
+                }
+                if emit {
+                    let read = TableRead::Names(cell);
                     match place(read) {
-                        Ok(cell) => self.keep(read, cell),
+                        Ok(placed) => self.keep_inner(read, placed, true),
                         Err(error) => {
-                            self.keep(read, None);
+                            self.keep_inner(read, None, true);
                             return Err(error);
                         }
                     }
@@ -635,8 +1361,18 @@ impl Recorder<'_> {
                 self.allocating.set(Some("the binding-name key table"));
                 let key = shared.key(ns, name);
                 self.allocating.set(None);
-                let read = TableRead::Names(NameCell::Binding { module, name: key });
-                self.read_mapped_offered(read, || place(read))
+                let cell = NameCell::Binding { module, name: key };
+                let read = TableRead::Names(cell);
+                let recent_hit = !self.blooms_reset.get()
+                    && self
+                        .recent_raw
+                        .as_slice()
+                        .get(slot_of(ReadKey::Raw(read)))
+                        .is_some_and(|slot| slot.get() == Some(read));
+                if !recent_hit && dropped != Some(cell) {
+                    self.record_mod_bloom(module, ns, name);
+                }
+                self.read_mapped_offered_inner(read, || place(read), true)
             }
         }
     }
@@ -645,16 +1381,29 @@ impl Recorder<'_> {
     /// searching the crate list and probing the canonical set. A placement error ends the
     /// check; keep its key out of the memo so a later check cannot hide the error.
     pub(super) fn read_mapped<E>(&self, read: TableRead, place: impl FnOnce() -> Result<Option<PlacedCell>, E>) -> Result<(), E> {
+        if let Some(prefix) = read.semantic_dep_prefix() {
+            self.note_semantic_dep(prefix);
+        }
         if !self.offer() {
             return Ok(());
         }
-        self.read_mapped_offered(read, place)
+        self.read_mapped_offered_inner(read, place, false)
     }
 
-    fn read_mapped_offered<E>(&self, read: TableRead, place: impl FnOnce() -> Result<Option<PlacedCell>, E>) -> Result<(), E> {
-        const MEMO_LIMIT: usize = 1 << 16;
-        let recent = self.recent_raw.get(slot_of(ReadKey::Raw(read)));
+    fn read_mapped_offered_inner<E>(
+        &self,
+        read: TableRead,
+        place: impl FnOnce() -> Result<Option<PlacedCell>, E>,
+        exact_bloom_recorded: bool,
+    ) -> Result<(), E> {
+        let recent = self.recent_raw.as_slice().get(slot_of(ReadKey::Raw(read)));
         if recent.is_some_and(|slot| slot.get() == Some(read)) {
+            if !exact_bloom_recorded
+                && self.blooms_reset.get()
+                && let TableRead::Names(NameCell::Binding { module, .. }) = read
+            {
+                self.or_mod_bloom(module, u128::MAX);
+            }
             self.filtered.set(self.filtered.get().saturating_add(1));
             return Ok(());
         }
@@ -667,11 +1416,11 @@ impl Recorder<'_> {
                     if let Some(slot) = recent {
                         slot.set(Some(read));
                     }
-                    self.keep(read, cell);
+                    self.keep_inner(read, cell, exact_bloom_recorded);
                     Ok(())
                 }
                 Err(error) => {
-                    self.keep(read, None);
+                    self.keep_inner(read, None, exact_bloom_recorded);
                     Err(error)
                 }
             };
@@ -681,6 +1430,12 @@ impl Recorder<'_> {
             if mapped.contains(&read) {
                 if let Some(slot) = recent {
                     slot.set(Some(read));
+                }
+                if !exact_bloom_recorded
+                    && self.blooms_reset.get()
+                    && let TableRead::Names(NameCell::Binding { module, .. }) = read
+                {
+                    self.or_mod_bloom(module, u128::MAX);
                 }
                 return Ok(());
             }
@@ -693,13 +1448,19 @@ impl Recorder<'_> {
         if may_grow {
             self.allocating.set(Some("the raw read placement memo"));
         }
-        let first = mapped.insert(read);
+        let first = with alloc = self.alloc { mapped.insert(read) };
         if may_grow {
             self.allocating.set(None);
         }
         if !first {
             if let Some(slot) = recent {
                 slot.set(Some(read));
+            }
+            if !exact_bloom_recorded
+                && self.blooms_reset.get()
+                && let TableRead::Names(NameCell::Binding { module, .. }) = read
+            {
+                self.or_mod_bloom(module, u128::MAX);
             }
             return Ok(());
         }
@@ -708,13 +1469,13 @@ impl Recorder<'_> {
                 if let Some(slot) = recent {
                     slot.set(Some(read));
                 }
-                self.keep(read, cell);
+                self.keep_inner(read, cell, exact_bloom_recorded);
             }
             Err(error) => {
                 mapped.remove(&read);
                 // Early setup or seed refusal can stop the check before its stored
                 // placement error is returned. The prefix must still name this question.
-                self.keep(read, None);
+                self.keep_inner(read, None, exact_bloom_recorded);
                 return Err(error);
             }
         }
@@ -725,11 +1486,15 @@ impl Recorder<'_> {
     /// whose scope grain can make many raw questions answer the same cell.
     pub fn read_cell(&self, read: TableRead, cell: PlacedCell) {
         if self.offer() {
-            self.keep(read, Some(cell));
+            self.keep_inner(read, Some(cell), false);
         }
     }
 
     pub(super) fn keep(&self, read: TableRead, cell: Option<PlacedCell>) {
+        self.keep_inner(read, cell, false);
+    }
+
+    fn keep_inner(&self, read: TableRead, cell: Option<PlacedCell>, exact_bloom_recorded: bool) {
         if let (TableRead::Names(name), Some(dropped)) = (read, self.dropped.get())
             && name == dropped
         {
@@ -742,6 +1507,12 @@ impl Recorder<'_> {
         // The filter first: a recent repeat is one load and one compare, no hash.
         let recent = &self.recent[slot_of(key)];
         if recent.get() == Some(key) {
+            if !exact_bloom_recorded
+                && self.blooms_reset.get()
+                && let TableRead::Names(NameCell::Binding { module, .. }) = read
+            {
+                self.or_mod_bloom(module, u128::MAX);
+            }
             self.filtered.set(self.filtered.get().saturating_add(1));
             return;
         }
@@ -756,10 +1527,20 @@ impl Recorder<'_> {
         if seen.len() == seen.capacity() {
             self.allocating.set(Some("the distinct read key table"));
         }
-        if seen.insert(key) {
+        let fresh = with alloc = self.alloc { seen.insert(key) };
+        drop(seen);
+        if fresh {
             self.allocating.set(Some("the distinct read list"));
             self.reads.borrow_mut().push(read);
             self.note_coverage(read);
+        }
+        if !exact_bloom_recorded
+            && (fresh || self.blooms_reset.get())
+            && let TableRead::Names(NameCell::Binding { module, .. }) = read
+        {
+            // Non-string `NameCell::Binding` (e.g. replayed or direct `read`) lacks `&str`:
+            // conservatively OR `u128::MAX` so Bloom filtering never drops a true dependency.
+            self.or_mod_bloom(module, u128::MAX);
         }
         self.allocating.set(None);
     }
@@ -774,7 +1555,7 @@ impl Recorder<'_> {
         match cell {
             NameCell::Whole { krate, section: Section::Names } => {
                 self.allocating.set(Some("the whole sections read"));
-                self.wholes.borrow_mut().push(krate);
+                with alloc = self.alloc { self.wholes.borrow_mut().push(krate); }
             }
             NameCell::Binding { .. } | NameCell::Module { .. } | NameCell::Textual { .. } => {
                 let wholes = self.wholes.borrow();
@@ -787,44 +1568,62 @@ impl Recorder<'_> {
     }
 }
 
-/// The filter slot of `key`: one byte of what tells two cells of a body apart (an item key's
-/// last byte, a cell key's first, a head's part), folded with the variant's tag, so the cells
-/// a path walk offers again and again (its module's scope, the prelude's, the crate root) do
-/// not collide by construction. No hash: it is the filter's whole cost.
+/// The filter slot of `key`: 9+ mixed bits of what tells two cells of a body apart (an item key's
+/// tail bytes, a cell key's head bytes, a head's part), folded with the variant's tag, so the
+/// cells a path walk offers again and again (its module's scope, the prelude's, the crate root)
+/// spread across all 512 slots with minimal collision. No hash: it is the filter's whole cost.
 fn slot_of(key: ReadKey) -> usize {
-    let item = |k: ItemKey| k.0.0[31];
-    let b = match key {
-        ReadKey::Placed(p) => p.cell[0] ^ p.subject[31] ^ p.kind,
-        ReadKey::Raw(TableRead::Names(cell)) => match cell {
-            NameCell::Binding { module, name } => item(module) ^ name.0[0],
-            NameCell::Module { module } => item(module) ^ 0x11,
-            NameCell::Textual { module } => item(module) ^ 0x22,
-            NameCell::Root { krate } => krate[7] ^ 0x33,
-            NameCell::Lang { krate } => krate[7] ^ 0x44,
-            NameCell::Incoherent { krate } => krate[7] ^ 0x55,
-            NameCell::InternalSymbols { krate } => krate[7] ^ 0x45,
-            NameCell::Links { krate } => krate[7] ^ 0x46,
-            NameCell::ImplRows { krate } => krate[7] ^ 0x47,
-            NameCell::Files { krate } => krate[7] ^ 0x48,
-            NameCell::Extensions { krate } => krate[7] ^ 0x49,
-            NameCell::CfgAtoms { krate } => krate[7] ^ 0x4a,
-            NameCell::Exports { krate } => krate[7] ^ 0x4b,
-            NameCell::Whole { krate, section } => krate[7] ^ (section as u8) ^ 0x66,
-            NameCell::Variants { owner } => item(owner) ^ 0x77,
-            NameCell::Members { owner } => item(owner) ^ 0x88,
-            NameCell::Item { key } => item(key) ^ 0x99,
-            NameCell::Expansion { call } => item(call) ^ 0xaa,
-            NameCell::MemberOf { member } => item(member) ^ 0xbb,
-            NameCell::VariantOf { variant } => item(variant) ^ 0xcc,
-            NameCell::Beginning { first } => first[15] ^ 0xdd,
-        },
-        ReadKey::Raw(TableRead::Signature { key }) => item(key) ^ 0x0e,
-        ReadKey::Raw(TableRead::Text { key }) => item(key) ^ 0x1e,
-        ReadKey::Raw(TableRead::File { krate, file }) => krate[7] ^ file.to_le_bytes()[0] ^ 0x3e,
-        ReadKey::Raw(TableRead::Head { item: k, part }) => k[15] ^ part.rotate_left(4),
-        ReadKey::Raw(TableRead::Impls { krate, bucket }) => krate[15] ^ bucket[0] ^ 0x2e,
+    let item = |k: ItemKey| {
+        ((usize::from(k.0.0[30]) << 8) | usize::from(k.0.0[31])) ^ (usize::from(k.0.0[3]) << 1)
     };
-    usize::from(b) & (FILTER_SLOTS - 1)
+    let krate8 = |k: [u8; 8]| (usize::from(k[6]) << 8) | usize::from(k[7]);
+    let h: usize = match key {
+        ReadKey::Placed(p) => {
+            let c = (usize::from(p.cell[1]) << 8) | usize::from(p.cell[0]);
+            let s = (usize::from(p.subject[30]) << 8) | usize::from(p.subject[31]);
+            c ^ s ^ (usize::from(p.kind) << 2)
+        }
+        ReadKey::Raw(TableRead::Names(cell)) => match cell {
+            NameCell::Binding { module, name } => {
+                let n = (usize::from(name.0[1]) << 8) | usize::from(name.0[0]);
+                item(module) ^ n
+            }
+            NameCell::Module { module } => item(module) ^ 0x011,
+            NameCell::Textual { module } => item(module) ^ 0x022,
+            NameCell::Root { krate } => krate8(krate) ^ 0x033,
+            NameCell::Lang { krate } => krate8(krate) ^ 0x044,
+            NameCell::Incoherent { krate } => krate8(krate) ^ 0x055,
+            NameCell::InternalSymbols { krate } => krate8(krate) ^ 0x045,
+            NameCell::Links { krate } => krate8(krate) ^ 0x046,
+            NameCell::ImplRows { krate } => krate8(krate) ^ 0x047,
+            NameCell::Files { krate } => krate8(krate) ^ 0x048,
+            NameCell::Extensions { krate } => krate8(krate) ^ 0x049,
+            NameCell::CfgAtoms { krate } => krate8(krate) ^ 0x04a,
+            NameCell::Exports { krate } => krate8(krate) ^ 0x04b,
+            NameCell::Whole { krate, section } => krate8(krate) ^ usize::from(section as u8) ^ 0x066,
+            NameCell::Variants { owner } => item(owner) ^ 0x077,
+            NameCell::Members { owner } => item(owner) ^ 0x088,
+            NameCell::Item { key } => item(key) ^ 0x099,
+            NameCell::Expansion { call } => item(call) ^ 0x0aa,
+            NameCell::MemberOf { member } => item(member) ^ 0x0bb,
+            NameCell::VariantOf { variant } => item(variant) ^ 0x0cc,
+            NameCell::Beginning { first } => {
+                ((usize::from(first[14]) << 8) | usize::from(first[15])) ^ 0x0dd
+            }
+        },
+        ReadKey::Raw(TableRead::Signature { key }) => item(key) ^ 0x10e,
+        ReadKey::Raw(TableRead::Text { key }) => item(key) ^ 0x11e,
+        ReadKey::Raw(TableRead::File { krate, file }) => krate8(krate) ^ (file as usize) ^ 0x13e,
+        ReadKey::Raw(TableRead::Head { item: k, part }) => {
+            ((usize::from(k[14]) << 8) | usize::from(k[15])) ^ (usize::from(part.rotate_left(4)) << 1)
+        }
+        ReadKey::Raw(TableRead::Impls { krate, bucket }) => {
+            let k = (usize::from(krate[14]) << 8) | usize::from(krate[15]);
+            let b = (usize::from(bucket[1]) << 8) | usize::from(bucket[0]);
+            k ^ b ^ 0x12e
+        }
+    };
+    (h ^ (h >> 7)) & (FILTER_SLOTS - 1)
 }
 
 impl CellSink for Recorder<'_> {
@@ -1066,5 +1865,244 @@ mod tests {
         }
         assert_eq!(shared.derived(), names.len() as u64, "each (ns, name) hashed once across all 3 modules");
         assert_eq!(placements, (mods.len() * names.len()) as u32, "each distinct (module, ns, name) placed once per recorder");
+    }
+
+    /// `seed_preplaced` inserts pre-placed cells directly without duplicate offers and warms
+    /// `recent_raw` so subsequent `read_mapped` calls for the same raw read skip placement.
+    #[test]
+    fn seed_preplaced_deduplicates_and_warms_recent_raw() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let r = Recorder::new(RecorderOpts { alloc });
+        let r1 = TableRead::Names(NameCell::Lang { krate: [1; 8] });
+        let r2 = TableRead::Names(NameCell::Root { krate: [1; 8] });
+        let c1 = super::PlacedCell { kind: 1, subject: [1; 32], cell: [0x11; 16] };
+        let c2 = super::PlacedCell { kind: 1, subject: [1; 32], cell: [0x22; 16] };
+        r.seed_preplaced(&[(r1, Some(c1)), (r2, Some(c2)), (r1, Some(c1))]);
+        r.mark_front_seeded();
+        assert!(r.front_seeded());
+        let mut placements = 0u32;
+        r.read_mapped(r1, || {
+            placements += 1;
+            Ok::<_, ()>(Some(c1))
+        })
+        .expect("ok");
+        assert_eq!(placements, 0, "seeded raw read hits recent_raw without calling place");
+        let (list, tally) = r.finish_tallied().expect("within cap");
+        assert_eq!(list.len(), 2);
+        assert_eq!(tally.kept, 2);
+        assert_eq!(tally.offered, 3, "2 seeded distinct cells + 1 read_mapped offer");
+        assert_eq!(tally.filtered, 1, "read_mapped repeat filtered by recent_raw");
+    }
+
+    /// Pillar #4 `ModBloom`: `Recorder` accumulates per-module 128-bit Bloom masks on `Binding`
+    /// lookups in strictly ascending `ItemKey` order (deterministic regardless of lookup order),
+    /// retains capacity across `clear_mod_blooms` (zero heap churn), re-accumulates even repeated
+    /// lookups after reset, and conservatively widens non-string `NameCell::Binding` reads to
+    /// `u128::MAX` so zero false negatives can occur.
+    #[test]
+    fn mod_blooms_accumulate_sorted_zero_churn_and_no_false_negatives() {
+        use blaze_scope::names_cells::{bloom_may_contain, name_bloom_bits};
+        use blaze_surface::Namespace;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let m1 = key(1);
+        let m2 = key(2);
+        let m3 = key(3);
+
+        // Order independence + bitwise OR accumulation on owned cache.
+        let mut r_fwd = Recorder::new(RecorderOpts { alloc });
+        let r_rev = Recorder::new(RecorderOpts { alloc });
+        r_fwd.binding(m1, Namespace::Types, "Vec");
+        r_fwd.binding(m2, Namespace::Values, "sort");
+        r_fwd.binding(m1, Namespace::Macros, "vec");
+        r_rev.binding(m1, Namespace::Macros, "vec");
+        r_rev.binding(m2, Namespace::Values, "sort");
+        r_rev.binding(m1, Namespace::Types, "Vec");
+
+        let want_m1 = name_bloom_bits(Namespace::Types, "Vec") | name_bloom_bits(Namespace::Macros, "vec");
+        let want_m2 = name_bloom_bits(Namespace::Values, "sort");
+        assert_eq!(&*r_fwd.mod_blooms(), &[(m1, want_m1), (m2, want_m2)]);
+        assert_eq!(r_fwd.mod_blooms_slice(), &[(m1, want_m1), (m2, want_m2)]);
+        assert_eq!(&*r_rev.mod_blooms(), &[(m1, want_m1), (m2, want_m2)]);
+        assert!(bloom_may_contain(want_m1, Namespace::Types, "Vec"));
+        assert!(bloom_may_contain(want_m1, Namespace::Macros, "vec"));
+        assert!(bloom_may_contain(want_m2, Namespace::Values, "sort"));
+
+        // `clear_mod_blooms` retains capacity (zero heap churn) and re-populates repeated lookups.
+        let cap_before = r_fwd.mod_blooms.borrow().capacity();
+        let ptr_before = r_fwd.mod_blooms.borrow().as_ptr();
+        r_fwd.clear_mod_blooms();
+        assert!(r_fwd.mod_blooms().is_empty());
+        assert_eq!(r_fwd.mod_blooms.borrow().capacity(), cap_before);
+        r_fwd.binding(m1, Namespace::Types, "Vec");
+        assert_eq!(r_fwd.mod_blooms.borrow().as_ptr(), ptr_before, "reusing cleared buffer must not reallocate");
+        assert_eq!(&*r_fwd.mod_blooms(), &[(m1, name_bloom_bits(Namespace::Types, "Vec"))]);
+
+        // Shared binding cache + `binding_mapped` accumulates exact Bloom bits and survives clear.
+        let shared = super::SharedBindingKeys::new(alloc);
+        let pooled = Recorder::with_shared_bindings(RecorderOpts { alloc }, &shared);
+        pooled
+            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None))
+            .expect("ok");
+        pooled
+            .binding_mapped(m1, Namespace::Values, "ok_or", |_| Ok::<_, ()>(None))
+            .expect("ok");
+        assert_eq!(
+            &*pooled.mod_blooms(),
+            &[(m1, name_bloom_bits(Namespace::Values, "ok_or")), (m2, name_bloom_bits(Namespace::Types, "Option"))]
+        );
+        pooled.clear_mod_blooms();
+        pooled
+            .binding_mapped(m2, Namespace::Types, "Option", |_| Ok::<_, ()>(None))
+            .expect("ok");
+        assert_eq!(&*pooled.mod_blooms(), &[(m2, name_bloom_bits(Namespace::Types, "Option"))]);
+
+        // Direct/replayed `NameCell::Binding` without `&str` conservatively widens to `u128::MAX`.
+        pooled.read(TableRead::Names(NameCell::Binding {
+            module: m3,
+            name: blaze_scope::cell_key::cell_key(Namespace::Types, "Direct"),
+        }));
+        assert_eq!(
+            &*pooled.mod_blooms(),
+            &[(m2, name_bloom_bits(Namespace::Types, "Option")), (m3, u128::MAX)]
+        );
+    }
+
+    /// `seed_preplaced` caches stable slice batches per recorder (skipping repeat scans), resets
+    /// cleanly on `clear_seeded_batches`, re-applies `ModBloom` for batches containing `Binding`
+    /// after `clear_mod_blooms`, and `seed_preplaced_one` never aliases stack-reused addresses.
+    #[test]
+    fn seed_preplaced_caches_batches_and_preserves_blooms_and_single_items() {
+        use blaze_surface::Namespace;
+        let alloc = blaze_own::testing::heap().alloc();
+        let r = Recorder::new(RecorderOpts { alloc });
+        let r1 = TableRead::Names(NameCell::Root { krate: [1; 8] });
+        let r2 = TableRead::Impls { krate: [2; 16], bucket: [0xaa; 16] };
+        let c1 = super::PlacedCell { kind: 1, subject: [1; 32], cell: [0x11; 16] };
+        let c2 = super::PlacedCell { kind: 2, subject: [2; 32], cell: [0x22; 16] };
+        let batch = [(r1, Some(c1)), (r2, Some(c2))];
+        r.seed_preplaced(&batch);
+        assert_eq!(r.seeded_batches.borrow().len(), 1);
+        // Repeat call on the exact same slice skips without changing kept/offered.
+        r.seed_preplaced(&batch);
+        assert_eq!(r.tally().kept, 2);
+        assert_eq!(r.tally().offered, 2);
+
+        // `seed_preplaced_one` in a loop at the same stack slot records every distinct read.
+        for k in 3..8u8 {
+            let rd = TableRead::Impls { krate: [k; 16], bucket: [0xbb; 16] };
+            let pc = super::PlacedCell { kind: 2, subject: [k; 32], cell: [0xbb; 16] };
+            r.seed_preplaced_one(rd, Some(pc));
+        }
+        assert_eq!(r.tally().kept, 7);
+
+        // Batch containing `NameCell::Binding` still re-populates `ModBloom` after `clear_mod_blooms`.
+        let m = key(9);
+        let b_read = TableRead::Names(NameCell::Binding {
+            module: m,
+            name: blaze_scope::cell_key::cell_key(Namespace::Types, "Item"),
+        });
+        let b_batch = [(b_read, None)];
+        r.seed_preplaced(&b_batch);
+        assert_eq!(&*r.mod_blooms(), &[(m, u128::MAX)]);
+        r.clear_mod_blooms();
+        assert!(r.mod_blooms().is_empty());
+        r.seed_preplaced(&b_batch);
+        assert_eq!(&*r.mod_blooms(), &[(m, u128::MAX)]);
+
+        // `clear_seeded_batches` clears the batch memo without losing seen reads.
+        r.clear_seeded_batches();
+        assert!(r.seeded_batches.borrow().is_empty());
+        r.seed_preplaced(&batch);
+        assert_eq!(r.seeded_batches.borrow().len(), 1);
+        let list = r.finish().expect("within cap");
+        assert_eq!(list.len(), 8);
+    }
+
+    /// 512-slot `recent` filter handles > 128 distinct reads without thrashing and keeps exact
+    /// bit-identical read sets against an unfiltered oracle.
+    #[test]
+    fn wide_filter_keeps_exact_set_and_high_hit_rate() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let r = Recorder::new(RecorderOpts { alloc });
+        let mut oracle = blaze_own::AVec::new_in(alloc);
+        let mut pool = blaze_own::AVec::new_in(alloc);
+        for i in 0..160u16 {
+            let mut bytes = [0u8; 32];
+            bytes[30] = (i >> 8) as u8;
+            bytes[31] = (i & 0xff) as u8;
+            bytes[3] = (i.wrapping_mul(37) & 0xff) as u8;
+            let read = TableRead::Names(NameCell::Module { module: ItemKey(ContentId(bytes)) });
+            pool.push(read);
+            oracle.push(read);
+        }
+        for _ in 0..4 {
+            for &rd in pool.iter() {
+                r.read(rd);
+            }
+        }
+        oracle.sort_unstable();
+        oracle.dedup();
+        let (got, tally) = r.finish_tallied().expect("within cap");
+        assert_eq!(&got[..], &oracle[..]);
+        assert_eq!(tally.offered, 640);
+        // With 512 slots and 160 distinct keys, most repeats hit `recent` directly (at 64 slots
+        // all 160 would thrash with 0 hits).
+        assert!(tally.filtered >= 300, "expected wide 512-slot filter to catch repeats, got {}", tally.filtered);
+    }
+
+    /// Semantic dependency-prefix tracking records real semantic lookups (`Binding`, `Item`,
+    /// `Head`, `Signature`, `Text`, `Members`) while excluding speculative probes (`Impls`, `Lang`,
+    /// `Root`, `Links`, `Incoherent`, `Whole`) and the crate's own prefix.
+    #[test]
+    fn semantic_dep_prefixes_filter_speculative_probes_and_own_crate() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let r = Recorder::new(RecorderOpts { alloc });
+        let mk_key = |tag: u8, id: u8| {
+            let mut b = [0u8; 32];
+            b[0] = tag;
+            b[16] = id;
+            ItemKey(ContentId(b))
+        };
+        let own = mk_key(1, 1).crate_prefix();
+        let dep_head = mk_key(2, 1);
+        let dep_item = mk_key(3, 1);
+        let dep_bind = mk_key(4, 1);
+        let ghost_probe = mk_key(5, 1);
+
+        // Speculative probes on `ghost_probe` MUST NOT count as semantic usage.
+        r.read(TableRead::Impls { krate: [5u8; 16], bucket: [0xaa; 16] });
+        r.read(TableRead::Names(NameCell::Root { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::Lang { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::Links { krate: ghost_probe.crate_prefix() }));
+        r.read(TableRead::Names(NameCell::Incoherent { krate: ghost_probe.crate_prefix() }));
+        let mk_head = |key: ItemKey| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&key.0.0[..16]);
+            out
+        };
+        r.read(TableRead::Names(NameCell::Whole {
+            krate: ghost_probe.crate_prefix(),
+            section: blaze_scope::names_cells::Section::Names,
+        }));
+        r.read(TableRead::Names(NameCell::ImplRows { krate: ghost_probe.crate_prefix() }));
+
+        // Own-crate reads MUST be excluded when collecting with `own`.
+        r.read(TableRead::Head { item: mk_head(mk_key(1, 2)), part: 0 });
+        r.read(TableRead::Signature { key: mk_key(1, 3) });
+
+        // Real semantic lookups on foreign deps MUST be recorded (deduplicated & sorted).
+        r.read(TableRead::Head { item: mk_head(dep_head), part: 0 });
+        r.read(TableRead::Head { item: mk_head(dep_head), part: 0 });
+        r.read(TableRead::Names(NameCell::Item { key: dep_item }));
+        r.binding(dep_bind, blaze_surface::Namespace::Types, "Thing");
+
+        let mut got: blaze_own::Vec<[u8; 8], _> = blaze_own::Vec::new_in(alloc);
+        r.collect_semantic_deps(own, &mut got);
+        assert_eq!(
+            got.as_slice(),
+            &[dep_head.crate_prefix(), dep_item.crate_prefix(), dep_bind.crate_prefix()],
+            "expected exact sorted semantic dep prefixes excluding own crate and speculative probes"
+        );
     }
 }

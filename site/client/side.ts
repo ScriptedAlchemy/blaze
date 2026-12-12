@@ -20,10 +20,10 @@
  * outline is the page's own and is set up again on every page (client/lib/page.ts), and a swap closes the drawer.
  */
 
+import { mountAmbientPiano } from './lib/ambient-piano';
 import { PAGE, onPage } from './lib/page';
 import { tipOn } from './lib/tip';
 import { SIDE, handle } from './lib/resize';
-import { CHANGED, KEY as PROGRESS, fresh, load, roll, stateOf, stateWords } from './lib/progress';
 
 type Entry = { u: string; t: string; h: string; x: string };
 
@@ -371,6 +371,51 @@ function shutter() {
 	});
 }
 
+/** Ambient felt-piano toggle in the docs top line (desktop) and phone bar (mobile); persists across SPA swaps. */
+function piano() {
+	const makeButton = (cls: string): HTMLButtonElement => {
+		const b = document.createElement('button');
+		b.type = 'button';
+		b.className = cls;
+		b.setAttribute('aria-pressed', 'false');
+		b.dataset.pianoState = 'idle';
+		b.innerHTML =
+			'<svg class="piano-svg" viewBox="0 0 16 16" aria-hidden="true">' +
+			'<path class="piano-note" d="M6.5 11.5V3.75L12.5 2.5V9.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+			'<circle class="piano-note" cx="4.75" cy="11.75" r="1.75" fill="none" stroke="currentColor" stroke-width="1.4"/>' +
+			'<circle class="piano-note" cx="10.75" cy="9.75" r="1.75" fill="none" stroke="currentColor" stroke-width="1.4"/>' +
+			'<path class="piano-slash" d="M2.5 13.5L13.5 2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>' +
+			'</svg><span class="piano-dot" aria-hidden="true"></span>';
+		return b;
+	};
+	const buttons: HTMLButtonElement[] = [];
+	const top = document.querySelector('.topline');
+	if (top) {
+		const b = makeButton('tl-btn tl-piano');
+		top.append(b);
+		buttons.push(b);
+	}
+	const mbar = document.querySelector('.mbar');
+	if (mbar) {
+		const b = makeButton('menubtn mpiano');
+		mbar.append(b);
+		buttons.push(b);
+	}
+	if (!buttons.length) return;
+	mountAmbientPiano({
+		buttons,
+		onState: (state) => {
+			const label =
+				state === 'playing'
+					? 'Ambient felt piano · Click to mute'
+					: state === 'muted'
+						? 'Ambient felt piano (muted) · Click to play'
+						: 'Ambient felt piano · Click to play';
+			for (const b of buttons) tipOn(b, label);
+		},
+	});
+}
+
 folds();
 glide();
 drawer();
@@ -380,31 +425,3 @@ shutter();
 document.querySelector('.side')?.append(handle(SIDE));
 
 onPage(spy);
-
-/** Each lesson row's mark: not started, started, finished, or every question right the first time. What's new's
- * count: the updates new to the reader. */
-function marks(signal: AbortSignal) {
-	const paint = () => {
-		let saved = load();
-		const log = document.querySelector<HTMLAnchorElement>('.navlist .row[data-updates]');
-		if (log) {
-			saved = roll(saved, (log.dataset.updates ?? '').split(' ').filter(Boolean));
-			const n = fresh(saved).length;
-			const count = log.querySelector<HTMLElement>('.count');
-			if (count) {
-				count.textContent = String(n);
-				count.hidden = n === 0;
-			}
-			log.setAttribute('aria-label', n ? `${log.title}, ${n} new` : log.title);
-		}
-		for (const row of document.querySelectorAll<HTMLAnchorElement>('.navlist .row[data-lesson]')) {
-			const state = stateOf(saved.lessons[row.dataset.lesson!], (row.dataset.quizzes ?? '').split(' ').filter(Boolean));
-			row.dataset.state = state;
-			row.setAttribute('aria-label', `${row.title}, ${stateWords[state]}`);
-		}
-	};
-	paint();
-	addEventListener('storage', (e) => e.key === PROGRESS && paint(), { signal });
-	addEventListener(CHANGED, paint, { signal });
-}
-onPage(marks);

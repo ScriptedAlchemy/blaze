@@ -1,13 +1,20 @@
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::{AString, AVec, Vec, format_in};
 use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
 use super::{
-    CInputs, ClangPin, Mode, NATIVE_EVERY_MODE, PinError, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env, clang_major, clang_pin, depfile_reads,
-    for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate, headers_digest, nix_dynamic_linker_in_flags,
-    placement, shelf_missing_for, sysroot,
+    CInputs, ClangPin, DETERMINISTIC_SCRIPT_ENV, Mode, NATIVE_EVERY_MODE, PinError,
+    PinnedSysrootError, PinnedSysrootSource, SHELF_MEMBERS_LINUX, Shelf, Sysroot, c_env,
+    clang_major, clang_pin, cross_sysroot_pin, default_pinned_sysroot_dir, depfile_reads,
+    for_each_nix_lib_candidate, for_each_nix_rpath_in_flags, for_each_nix_sysroot_candidate,
+    format_pinned_cross_clang_cfg, headers_digest, nix_dynamic_linker_in_flags,
+    pinned_sysroot_env_var, placement, resolve_pinned_sysroot_path, shelf_missing_for, sysroot,
+    verify_pinned_sysroot,
 };
+use crate::env::CallerEnv;
+use crate::guarded::Scratch;
 use crate::native::Runner;
+use crate::shelf_pins::{ShelfPinError, shelf_program};
 
 fn hex(bytes: &[u8; 32]) -> std::string::String {
     format!("{}", blaze_hex::Hex(bytes))
@@ -31,11 +38,13 @@ fn the_pin_table_holds_both_archives() {
     assert_eq!(clang_pin(PIN, "x86_64-pc-windows-msvc"), Err(PinError::NoRow { target: "x86_64-pc-windows-msvc" }));
 }
 
-/// macOS takes the SDK identity; Linux requires its complete pinned header tree.
+/// macOS takes the SDK identity; deferred C on ARM64 Linux takes the pinned header tree.
 #[test]
 fn linux_sysroot_is_pinned_and_a_missing_pin_is_refused() {
     assert_eq!(sysroot(PIN, "aarch64-apple-darwin"), Ok(Sysroot::MacosSdk));
-    let Sysroot::Pinned { sha256 } = sysroot(PIN, "aarch64-unknown-linux-gnu").expect("pinned Linux headers") else { panic!("Linux cannot use an Apple SDK") };
+    let Sysroot::Pinned { sha256 } = sysroot(PIN, "aarch64-unknown-linux-gnu").expect("pinned Linux headers") else {
+        panic!("ARM64 Linux requires the pinned header tree, not a host sysroot")
+    };
     assert_eq!(hex(&sha256).as_str(), "54a314bbbf721ace8624dd8160822603531ba2330c021ebf03848f0fe8353a66");
     let unpinned = r#"{"sysroots":{"aarch64-unknown-linux-gnu":null}}"#;
     let refused = sysroot(unpinned, "aarch64-unknown-linux-gnu").expect_err("no sysroot is pinned");
@@ -44,25 +53,116 @@ fn linux_sysroot_is_pinned_and_a_missing_pin_is_refused() {
     let refused = sysroot(PIN, "x86_64-unknown-linux-gnu").expect_err("no sysroot is pinned for x86_64");
     assert_eq!(refused, PinError::NoSysroot { target: "x86_64-unknown-linux-gnu" });
     assert!(refused.to_string().contains("no sysroot pinned for x86_64-unknown-linux-gnu"), "{refused}");
+    let refused = sysroot(PIN, "riscv64-unknown-linux-gnu").expect_err("no sysroot is pinned for riscv64");
+    assert_eq!(refused, PinError::NoSysroot { target: "riscv64-unknown-linux-gnu" });
+    assert!(refused.to_string().contains("no sysroot pinned for riscv64-unknown-linux-gnu"), "{refused}");
 }
 
-/// Linux shelves do not ship macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
+/// The same program row is admitted for a hosted Linux shelf but not for another shelf model.
 #[test]
-fn linux_shelf_members_do_not_require_macos_only_files() {
+fn hosted_linux_shelf_members_require_an_explicit_hosted_row() {
+    const TARGET: &str = "x86_64-unknown-linux-gnu";
+    const PROGRAM: &str = "libclang.so";
+    const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    let alloc = blaze_own::testing::heap().alloc();
+    let table = |sysroot_row: &str| {
+        format_in!(
+            alloc,
+            r#"{{"sysroots":{{{sysroot_row}}},"shelf_programs":{{"{TARGET}":{{"{PROGRAM}":{{"member":"LLVM/lib/{PROGRAM}","sha256":"{DIGEST}"}},"names":"{PROGRAM}"}}}}}}"#
+        )
+    };
+
+    let hosted = table(r#""x86_64-unknown-linux-gnu":"linux-host""#);
+    assert_eq!(sysroot(hosted.as_str(), TARGET), Ok(Sysroot::LinuxHost));
+    assert_eq!(shelf_program(hosted.as_str(), TARGET, PROGRAM).expect("hosted Linux admits libclang.so").shelf_path, "lib/libclang.so");
+
+    for row in ["", r#""x86_64-unknown-linux-gnu":null"#] {
+        assert_eq!(
+            shelf_program(table(row).as_str(), TARGET, PROGRAM),
+            Err(ShelfPinError::Sysroot(PinError::NoSysroot { target: TARGET }))
+        );
+    }
+    for value in ["macos-sdk", DIGEST] {
+        let row = format_in!(alloc, r#""{TARGET}":"{value}""#);
+        assert_eq!(
+            shelf_program(table(row.as_str()).as_str(), TARGET, PROGRAM),
+            Err(ShelfPinError::Malformed { target: TARGET, program: PROGRAM, field: "member" })
+        );
+    }
+}
+
+/// Hosted Linux shelves require `lib/libclang.so` (for `bindgen`/`clang-sys`); the pinned ARM64
+/// shelf requires its own runtime. Neither includes macOS-only members.
+#[test]
+fn linux_shelves_require_their_own_members() {
     assert!(SHELF_MEMBERS_LINUX.is_sorted());
     assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "lib/libclang.dylib" && m != "bin/ld64.lld"), None);
+    assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "lib/libclang.so"), Some("lib/libclang.so"));
     assert_eq!(shelf_missing_for(Sysroot::LinuxHost, |m| m != "bin/clang-23"), Some("bin/clang-23"));
+    let arm64 = sysroot(PIN, "aarch64-unknown-linux-gnu").expect("pinned Linux headers");
+    assert_eq!(shelf_missing_for(arm64, |m| !matches!(m, "lib/libclang.so" | "bin/lld" | "lib/libclang.dylib" | "bin/ld64.lld")), None);
+    assert_eq!(shelf_missing_for(arm64, |m| m != "runtime/ld-linux-aarch64.so.1"), Some("runtime/ld-linux-aarch64.so.1"));
     assert_eq!(shelf_missing_for(Sysroot::MacosSdk, |m| m != "lib/libclang.dylib"), Some("lib/libclang.dylib"));
 }
 
 #[test]
+fn format_linux_clang_cfg_gates_runtime_linker_paths() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let shelf = Shelf { dir: "/h/shelf", clang_major: "23" };
+    let rpaths = ["/nix/store/extra/lib"];
+    let base_link = super::LinuxClangLink {
+        lib_dir: Some("/nix/store/glibc/lib"),
+        gcc_lib_dir: None,
+        dynamic_linker: Some("/nix/store/glibc/lib/ld-linux-aarch64.so.1"),
+        rpaths: &rpaths,
+        ld_lld: Some("/h/shelf/bin/ld.lld"),
+        embed_runtime_paths: false,
+    };
+    let clean = super::format_linux_clang_cfg("/nix/store/glibc-dev", base_link, &[], shelf, alloc);
+    assert!(clean.as_str().contains("\"-B/nix/store/glibc/lib\"\n"));
+    assert!(clean.as_str().contains("\"-L/nix/store/glibc/lib\"\n"));
+    assert!(clean.as_str().contains("-rtlib=compiler-rt\n"));
+    assert!(!clean.as_str().contains("-Wl,-rpath,"), "default clang.cfg must not embed host rpath: {clean}");
+    assert!(!clean.as_str().contains("-Wl,--dynamic-linker="), "default clang.cfg must not embed host PT_INTERP: {clean}");
+
+    let probe = super::format_linux_clang_cfg(
+        "/nix/store/glibc-dev",
+        super::LinuxClangLink { embed_runtime_paths: true, ..base_link },
+        &[],
+        shelf,
+        alloc,
+    );
+    assert!(probe.as_str().contains("\"-Wl,-rpath,/nix/store/glibc/lib\"\n"));
+    assert!(probe.as_str().contains("\"-Wl,-rpath,/nix/store/extra/lib\"\n"));
+    assert!(probe.as_str().contains("\"-Wl,--dynamic-linker=/nix/store/glibc/lib/ld-linux-aarch64.so.1\"\n"));
+
+    let fhs_with_ld = super::format_linux_clang_cfg(
+        "/usr",
+        super::LinuxClangLink {
+            lib_dir: Some("/usr/lib/aarch64-linux-gnu"),
+            gcc_lib_dir: Some("/usr/lib/gcc/aarch64-linux-gnu/13"),
+            ld_lld: Some("/h/shelf/bin/ld.lld"),
+            ..super::LinuxClangLink::default()
+        },
+        &[],
+        shelf,
+        alloc,
+    );
+    assert!(fhs_with_ld.as_str().contains("\"--sysroot=/\"\n"));
+    assert!(fhs_with_ld.as_str().contains("\"--gcc-install-dir=/usr/lib/gcc/aarch64-linux-gnu/13\"\n"));
+    assert!(fhs_with_ld.as_str().contains("\"-B/usr/lib/gcc/aarch64-linux-gnu/13\"\n"));
+    assert!(fhs_with_ld.as_str().contains("\"-L/usr/lib/gcc/aarch64-linux-gnu/13\"\n"));
+    assert!(fhs_with_ld.as_str().contains("\"-fuse-ld=/h/shelf/bin/ld.lld\"\n"));
+    assert!(!fhs_with_ld.as_str().contains("-rtlib=compiler-rt"), "FHS with gcc_lib_dir should use host libgcc/libstdc++: {fhs_with_ld}");
+}
+
+#[test]
 fn a_depfile_lists_what_the_compile_read() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let text = "out/a.o: /pkg/a.c /SDK/usr/include/stdio.h \\\n  /SDK/usr/include/a\\ b.h\n";
     let mut reads: AVec<'_, AString<'_>> = Vec::new_in(alloc);
     depfile_reads(text, &mut reads, alloc);
-    let reads: std::vec::Vec<&str> = reads.iter().map(|r| r.as_str()).collect();
-    assert_eq!(reads, ["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]);
+    assert!(reads.iter().map(|r| r.as_str()).eq(["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]));
 }
 
 /// The digest is of the set read, not of the order the compiles finished in.
@@ -83,10 +183,13 @@ fn bindgen_is_told_the_shelf_resource_dir() {
     let alloc = blaze_own::testing::heap().alloc();
     let major = clang_major(PIN).expect("the pin's version");
     assert_eq!(major, "23");
-    let shelf = "/h/.blaze/v2/toolchain/clang/5d3179db";
+    let shelf = std::format!("/h/{}/clang/5d3179db", blaze_paths::home::TOOLCHAIN);
     let c = CInputs {
-        shelf: Shelf { dir: shelf, clang_major: major },
+        shelf: Shelf { dir: &shelf, clang_major: major },
+        sysroot_kind: Sysroot::MacosSdk,
         sysroot: "/sdk",
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
         out_dir: "/o",
         package: "/p",
         seen: blaze_expand::seen::SeenRoot::Package,
@@ -94,56 +197,167 @@ fn bindgen_is_told_the_shelf_resource_dir() {
     };
     let env = c_env(&c, alloc);
     let args = env.iter().find(|(k, _)| k.as_str() == "BINDGEN_EXTRA_CLANG_ARGS").map(|(_, v)| v.as_str());
-    assert_eq!(args, Some("-isysroot /sdk -resource-dir /h/.blaze/v2/toolchain/clang/5d3179db/lib/clang/23"));
+    let want_args = std::format!("-isysroot /sdk -resource-dir {shelf}/lib/clang/23");
+    assert_eq!(args, Some(want_args.as_str()));
     assert_eq!(clang_major("{\"version\": \"x.1\"}"), Err(PinError::NoVersion));
     assert_eq!(clang_major("{\"version\": \"23\"}"), Err(PinError::NoVersion));
     assert_eq!(clang_major("{}"), Err(PinError::NoVersion));
 }
 
-/// D69 (3): native for build and run; check keeps wasm but for the five that give nothing so.
+#[test]
+fn c_env_linux_omits_macos_flags_and_sets_ccc_override_options() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let shelf = std::format!("/h/{}/clang/9b27cf26", blaze_paths::home::TOOLCHAIN);
+    let cfg = std::format!("/h/{}/blaze/cfg/k/clang.cfg", blaze_paths::home::NATIVE_WORK);
+    let c = CInputs {
+        shelf: Shelf { dir: &shelf, clang_major: "23" },
+        sysroot_kind: Sysroot::LinuxHost,
+        sysroot: "/nix/store/abc-glibc-dev",
+        sysroot_extra_reads: &["/nix/store/def-linux-headers"],
+        linux_clang_cfg: Some(&cfg),
+        out_dir: "/h/work/out/k",
+        package: "/h/work/pkg/k",
+        seen: blaze_expand::seen::SeenRoot::Package,
+        macos_min: "11.0",
+    };
+    let env = c_env(&c, alloc);
+    let keys: std::vec::Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(keys.is_sorted(), "c_env must remain sorted: {keys:?}");
+    let get = |name: &str| env.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.as_str());
+    assert_eq!(get("SDKROOT"), None, "Linux c_env must not emit macOS SDKROOT");
+    assert_eq!(get("MACOSX_DEPLOYMENT_TARGET"), None, "Linux c_env must not emit MACOSX_DEPLOYMENT_TARGET");
+    let expected_override = std::format!(
+        "#^--config={cfg} s/^-isysroot$/--sysroot/ s/^-isysroot(.+)/--sysroot=\\1/"
+    );
+    assert_eq!(get("CCC_OVERRIDE_OPTIONS"), Some(expected_override.as_str()));
+    let expected_bindgen = std::format!(
+        "--sysroot=/nix/store/abc-glibc-dev -resource-dir {shelf}/lib/clang/23"
+    );
+    assert_eq!(get("BINDGEN_EXTRA_CLANG_ARGS"), Some(expected_bindgen.as_str()));
+    let cflags = get("CFLAGS").expect("CFLAGS");
+    assert!(!cflags.contains("-isysroot"), "Linux CFLAGS must not contain -isysroot: {cflags}");
+    assert!(!cflags.contains("/nix/store"), "Linux CFLAGS must be host-path-free: {cflags}");
+    assert!(!cflags.contains("/h/work"), "Linux CFLAGS must be host-path-free: {cflags}");
+    assert_eq!(cflags, get("CXXFLAGS").expect("CXXFLAGS"));
+
+    // FHS `/usr` sysroot strips `/usr` -> `--sysroot=/` and omits `CCC_OVERRIDE_OPTIONS` when no cfg staged.
+    let fhs = CInputs { sysroot: "/usr", linux_clang_cfg: None, ..c };
+    let fhs_env = c_env(&fhs, alloc);
+    let fhs_get = |name: &str| fhs_env.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.as_str());
+    assert_eq!(fhs_get("CCC_OVERRIDE_OPTIONS"), None);
+    let expected_fhs_bindgen = std::format!("--sysroot=/ -resource-dir {shelf}/lib/clang/23");
+    assert_eq!(fhs_get("BINDGEN_EXTRA_CLANG_ARGS"), Some(expected_fhs_bindgen.as_str()));
+
+    // Control: `Sysroot::MacosSdk` preserves macOS flags and `SDKROOT`/`MACOSX_DEPLOYMENT_TARGET`.
+    let mac = CInputs { sysroot_kind: Sysroot::MacosSdk, sysroot: "/sdk", linux_clang_cfg: None, ..c };
+    let mac_env = c_env(&mac, alloc);
+    let mac_get = |name: &str| mac_env.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.as_str());
+    assert_eq!(mac_get("SDKROOT"), Some("/sdk"));
+    assert_eq!(mac_get("MACOSX_DEPLOYMENT_TARGET"), Some("11.0"));
+    assert_eq!(mac_get("CCC_OVERRIDE_OPTIONS"), None);
+    assert!(mac_get("CFLAGS").expect("CFLAGS").contains("-isysroot /sdk"));
+}
+
+/// Step-A build-script determinism (Issue #2988, Rule 25): `DETERMINISTIC_SCRIPT_ENV` and
+/// `c_env` stay strictly sorted and always provide `LANG=C`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
+/// `TZ=UTC0`, and `ZERO_AR_DATE=1` alongside the pinned clang `CC`/`CXX`/`AR` toolchain.
+#[test]
+fn c_env_includes_step_a_determinism_vars_sorted() {
+    let alloc = blaze_own::testing::heap().alloc();
+    assert!(
+        DETERMINISTIC_SCRIPT_ENV.windows(2).all(|w| w[0].0 < w[1].0),
+        "DETERMINISTIC_SCRIPT_ENV must be strictly sorted by name"
+    );
+    assert_eq!(
+        DETERMINISTIC_SCRIPT_ENV,
+        [
+            ("LANG", "C"),
+            ("LC_ALL", "C"),
+            ("SOURCE_DATE_EPOCH", "0"),
+            ("TZ", "UTC0"),
+            ("ZERO_AR_DATE", "1"),
+        ]
+    );
+    let shelf = std::format!("/h/{}/clang/5d3179db", blaze_paths::home::TOOLCHAIN);
+    let c = CInputs {
+        shelf: Shelf { dir: &shelf, clang_major: "23" },
+        sysroot_kind: Sysroot::MacosSdk,
+        sysroot: "/sdk",
+        sysroot_extra_reads: &[],
+        linux_clang_cfg: None,
+        out_dir: "/o",
+        package: "/p",
+        seen: blaze_expand::seen::SeenRoot::Package,
+        macos_min: "11.0",
+    };
+    let env = c_env(&c, alloc);
+    assert!(
+        env.windows(2).all(|w| w[0].0.as_str() < w[1].0.as_str()),
+        "c_env must be strictly sorted with unique keys"
+    );
+    let get = |k: &str| env.iter().find(|(name, _)| name.as_str() == k).map(|(_, v)| v.as_str());
+    let expected_cc = std::format!("{shelf}/bin/clang");
+    let expected_cxx = std::format!("{shelf}/bin/clang++");
+    let expected_ar = std::format!("{shelf}/bin/llvm-ar");
+    assert_eq!(get("CC"), Some(expected_cc.as_str()));
+    assert_eq!(get("CXX"), Some(expected_cxx.as_str()));
+    assert_eq!(get("AR"), Some(expected_ar.as_str()));
+    for (k, v) in DETERMINISTIC_SCRIPT_ENV {
+        assert_eq!(get(k), Some(v), "c_env missing deterministic var {k}={v}");
+    }
+    assert_eq!(crate::c_tasks_tree::FIXED_ENV, DETERMINISTIC_SCRIPT_ENV);
+}
+
+#[test]
+fn caller_env_does_not_grant_runner_owned_c_toolchain_variables() {
+    for (name, _) in DETERMINISTIC_SCRIPT_ENV {
+        assert!(!CallerEnv::allows(name), "runner-owned deterministic input {name}");
+    }
+    assert!(!CallerEnv::allows("CCC_OVERRIDE_OPTIONS"));
+    assert!(CallerEnv::allows("APP_MODE"));
+}
+
+/// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving its
+/// closure's `because` unit.
 #[test]
 fn the_mode_decides_the_runner() {
     let native = Runner::Native { because: UnitId(3) };
-    let wasm = crate::native::Closure { runner: Runner::Wasm, no_wasm: None };
+    let pure_script = Runner::Native { because: UnitId(7) };
+    let pure = crate::native::Closure { runner: pure_script, no_wasm: None };
     let spawns = crate::native::Closure { runner: native, no_wasm: None };
     let no_wasm = crate::native::Closure { runner: native, no_wasm: Some(UnitId(3)) };
     assert!(NATIVE_EVERY_MODE.is_sorted());
     assert!(crate::native::NO_WASM_CLASS.is_sorted());
     assert!(crate::native::TOOLCHAIN_CLASS.is_sorted());
     for mode in [Mode::Check, Mode::Build, Mode::Run] {
-        assert_eq!(placement(wasm, mode, "sha3-asm"), Runner::Wasm);
+        assert_eq!(placement(pure, mode, "sha3-asm"), pure_script);
         assert_eq!(placement(spawns, mode, "sha3-asm"), native);
-        // turso's pg_query: bindgen in its closure, native in every mode, by no name.
         assert_eq!(placement(no_wasm, mode, "pg_query"), native);
+        assert_eq!(placement(spawns, mode, "zstd-sys"), native);
+        assert_eq!(placement(spawns, mode, "pg_query"), native);
+        assert_eq!(placement(spawns, mode, "libusb1-sys"), native);
     }
-    assert_eq!(placement(spawns, Mode::Check, "zstd-sys"), Runner::Wasm);
-    assert_eq!(placement(spawns, Mode::Build, "zstd-sys"), native);
-    assert_eq!(placement(spawns, Mode::Run, "zstd-sys"), native);
-    // CONTROL (rule 23): pg_query's name with a closure that compiles to wasm checks as wasm:
-    // the closure's class, not the name, placed it.
-    assert_eq!(placement(spawns, Mode::Check, "pg_query"), Runner::Wasm);
-    // N7: libusb1-sys checks as wasm (no sw_vers there; pkg-config from the pins) and builds
-    // native (its C compile).
-    assert_eq!(placement(spawns, Mode::Check, "libusb1-sys"), Runner::Wasm);
-    assert_eq!(placement(spawns, Mode::Build, "libusb1-sys"), native);
 }
 
 #[test]
 fn nix_sysroot_candidates_parses_isystem_and_idirafter_flags() {
-    fn collect(flags: &str) -> std::vec::Vec<&str> {
-        let mut out = std::vec::Vec::new();
-        for_each_nix_sysroot_candidate(flags, |dir| out.push(dir));
+    let alloc = blaze_own::testing::heap().alloc();
+    let collect = |flags: &'static str| {
+        let mut out = with alloc = alloc { Scratch::new() };
+        for_each_nix_sysroot_candidate(flags, |dir| {
+            with alloc = alloc { out.push(dir) }
+        });
         out
-    }
+    };
 
     // Real NixOS `nix-support/libc-cflags` shape (trailing space + -fmacro-prefix-map ignored).
     let libc_cflags = "-idirafter /nix/store/2gh2-glibc-2.44-57-dev/include -fmacro-prefix-map=/nix/store/2gh2-glibc-2.44-57-dev/include=/nix/store/eeee-glibc-2.44-57-dev/include ";
-    assert_eq!(collect(libc_cflags), ["/nix/store/2gh2-glibc-2.44-57-dev"]);
+    assert_eq!(collect(libc_cflags).as_slice(), ["/nix/store/2gh2-glibc-2.44-57-dev"]);
 
     // Joined, quoted, trailing-slash, and multiple flags in `NIX_CFLAGS_COMPILE`.
     let nix_cflags = r#"-O2 -isystem/nix/store/aaa-foo-dev/include -isystem "/nix/store/bbb-glibc-dev/include/" -idirafter '/nix/store/ccc-bar-dev/include' -idirafter/nix/store/ddd-baz-dev/include"#;
     assert_eq!(
-        collect(nix_cflags),
+        collect(nix_cflags).as_slice(),
         [
             "/nix/store/aaa-foo-dev",
             "/nix/store/bbb-glibc-dev",
@@ -159,18 +373,21 @@ fn nix_sysroot_candidates_parses_isystem_and_idirafter_flags() {
 
 #[test]
 fn nix_lib_candidates_parses_crt_and_library_flags() {
-    fn collect(flags: &str) -> std::vec::Vec<&str> {
-        let mut out = std::vec::Vec::new();
-        for_each_nix_lib_candidate(flags, |dir| out.push(dir));
+    let alloc = blaze_own::testing::heap().alloc();
+    let collect = |flags: &'static str| {
+        let mut out = with alloc = alloc { Scratch::new() };
+        for_each_nix_lib_candidate(flags, |dir| {
+            with alloc = alloc { out.push(dir) }
+        });
         out
-    }
+    };
 
     assert_eq!(
-        collect("-B/nix/store/nhph-glibc-2.44-57/lib/ "),
+        collect("-B/nix/store/nhph-glibc-2.44-57/lib/ ").as_slice(),
         ["/nix/store/nhph-glibc-2.44-57/lib"]
     );
     assert_eq!(
-        collect(r#"-rpath /nix/store/x/lib -L /nix/store/a-glibc/lib/ -L"/nix/store/b-glibc/lib" -B '/nix/store/c-glibc/lib/'"#),
+        collect(r#"-rpath /nix/store/x/lib -L /nix/store/a-glibc/lib/ -L"/nix/store/b-glibc/lib" -B '/nix/store/c-glibc/lib/'"#).as_slice(),
         ["/nix/store/a-glibc/lib", "/nix/store/b-glibc/lib", "/nix/store/c-glibc/lib"]
     );
     // Negative controls: relative paths, bare `/`, unrelated flags, dangling `-L`.
@@ -179,11 +396,14 @@ fn nix_lib_candidates_parses_crt_and_library_flags() {
 
 #[test]
 fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
-    fn rpaths(flags: &str) -> std::vec::Vec<&str> {
-        let mut out = std::vec::Vec::new();
-        for_each_nix_rpath_in_flags(flags, |dir| out.push(dir));
+    let alloc = blaze_own::testing::heap().alloc();
+    let rpaths = |flags: &'static str| {
+        let mut out = with alloc = alloc { Scratch::new() };
+        for_each_nix_rpath_in_flags(flags, |dir| {
+            with alloc = alloc { out.push(dir) }
+        });
         out
-    }
+    };
 
     assert_eq!(
         nix_dynamic_linker_in_flags("-dynamic-linker /nix/store/g-glibc/lib/ld-linux-aarch64.so.1 -rpath /nix/store/g-glibc/lib"),
@@ -200,8 +420,197 @@ fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
     assert_eq!(nix_dynamic_linker_in_flags("-dynamic-linker relative/ld.so -L/nix/store/g/lib"), None);
 
     assert_eq!(
-        rpaths("-rpath /nix/store/a/lib/ -Wl,-rpath,/nix/store/b/lib:/nix/store/c/lib -R/nix/store/d/lib --rpath=/nix/store/e/lib"),
+        rpaths("-rpath /nix/store/a/lib/ -Wl,-rpath,/nix/store/b/lib:/nix/store/c/lib -R/nix/store/d/lib --rpath=/nix/store/e/lib").as_slice(),
         ["/nix/store/a/lib", "/nix/store/b/lib", "/nix/store/c/lib", "/nix/store/d/lib", "/nix/store/e/lib"]
     );
     assert!(rpaths("-rpath relative/lib -Wl,-rpath,/ -L/nix/store/a/lib").is_empty());
+}
+
+/// `pins/clang.json` defines `cross_sysroots` schema rows for all 5 targets, and `Sysroot::Pinned`
+/// resolves `BLAZE_SYSROOT_<TRIPLE>` before `~/.blaze/sysroots/<triple>`, verifies SHA-256 once
+/// (Rule 74), and refuses missing/mismatched sysroots loudly with actionable messages (Rule 3).
+#[test]
+fn pinned_sysroot_resolves_verifies_sha256_and_refuses_missing_loudly() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let targets = [
+        ("aarch64-apple-darwin", "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", ".blaze/sysroots/aarch64-apple-darwin", "mach-o"),
+        ("aarch64-unknown-linux-gnu", "BLAZE_SYSROOT_AARCH64_UNKNOWN_LINUX_GNU", ".blaze/sysroots/aarch64-unknown-linux-gnu", "elf64"),
+        ("x86_64-unknown-linux-gnu", "BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU", ".blaze/sysroots/x86_64-unknown-linux-gnu", "elf64"),
+        ("aarch64-pc-windows-msvc", "BLAZE_SYSROOT_AARCH64_PC_WINDOWS_MSVC", ".blaze/sysroots/aarch64-pc-windows-msvc", "coff-pe32+"),
+        ("x86_64-pc-windows-msvc", "BLAZE_SYSROOT_X86_64_PC_WINDOWS_MSVC", ".blaze/sysroots/x86_64-pc-windows-msvc", "coff-pe32+"),
+    ];
+    for (triple, expected_env, expected_rel, expected_fmt) in targets {
+        let row = cross_sysroot_pin(PIN, triple).expect("cross_sysroots row in pins/clang.json");
+        assert_eq!(row.target, triple);
+        assert_eq!(row.env_var, expected_env);
+        assert_eq!(row.rel_dir, expected_rel);
+        assert_eq!(row.format, expected_fmt);
+        assert_eq!(pinned_sysroot_env_var(triple, alloc).as_str(), expected_env);
+        assert_eq!(
+            default_pinned_sysroot_dir("/Users/dev/", triple, alloc).as_str(),
+            std::format!("/Users/dev/{expected_rel}")
+        );
+    }
+    assert_eq!(
+        cross_sysroot_pin(PIN, "riscv64-unknown-linux-gnu").err(),
+        Some(PinError::NoSysroot { target: "riscv64-unknown-linux-gnu" })
+    );
+
+    // `aarch64-apple-darwin` pins Blaze's public open-source Darwin sysroot URL + size + SHA-256.
+    let darwin_pin = cross_sysroot_pin(PIN, "aarch64-apple-darwin").expect("darwin cross_sysroots row");
+    assert_eq!(
+        darwin_pin.url,
+        Some("https://blaze-releases.ix.dev/sysroots/blaze-sysroot-aarch64-apple-darwin-15.0.tar.xz")
+    );
+    assert_eq!(darwin_pin.size, Some(627_472));
+    assert_eq!(
+        darwin_pin.sha256.map(|d| hex(&d)).as_deref(),
+        Some("830013cfbdce3ea04b88b49c929b61424e366d42076aa466fc30000f68456d2c")
+    );
+
+    // Non-HTTPS URL in `cross_sysroots` is refused as Malformed("url").
+    let bad_url_table = r#"{"cross_sysroots": {"aarch64-apple-darwin": {"env_var": "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", "rel_dir": ".blaze/sysroots/aarch64-apple-darwin", "format": "mach-o", "marker": "SDKSettings.json", "url": "http://insecure.example/sysroot.tar.xz", "sha256": null}}}"#;
+    assert_eq!(
+        cross_sysroot_pin(bad_url_table, "aarch64-apple-darwin").err(),
+        Some(PinError::Malformed { target: "aarch64-apple-darwin", field: "url" })
+    );
+
+    // Pinned table with a 64-hex SHA-256 parses as `Sysroot::Pinned { sha256 }`.
+    let digest = [0xABu8; 32];
+    let digest_hex = hex(&digest);
+    let pinned_table = std::format!(
+        r#"{{"sysroots": {{"x86_64-unknown-linux-gnu": "{digest_hex}"}}, "cross_sysroots": {{"x86_64-unknown-linux-gnu": {{"env_var": "BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU", "rel_dir": ".blaze/sysroots/x86_64-unknown-linux-gnu", "format": "elf64", "marker": "include/features.h", "sha256": "{digest_hex}"}}}}}}"#
+    );
+    assert_eq!(
+        sysroot(&pinned_table, "x86_64-unknown-linux-gnu"),
+        Ok(Sysroot::Pinned { sha256: digest })
+    );
+    let pin = cross_sysroot_pin(&pinned_table, "x86_64-unknown-linux-gnu").expect("pinned cross row");
+    assert_eq!(pin.sha256, Some(digest));
+
+    // Precedence: explicit `BLAZE_SYSROOT_<TRIPLE>` wins over `~/.blaze/sysroots/<triple>`.
+    let Ok((env_path, env_src)) = resolve_pinned_sysroot_path(
+        "x86_64-unknown-linux-gnu",
+        Some("/opt/sysroots/x64-linux/"),
+        Some("/Users/dev"),
+        alloc,
+    ) else {
+        panic!("env override path must resolve");
+    };
+    assert_eq!(env_path.as_str(), "/opt/sysroots/x64-linux");
+    assert!(env_src == PinnedSysrootSource::EnvVar);
+
+    // Fallback to `~/.blaze/sysroots/<triple>` when env var is unset or empty.
+    let Ok((home_path, home_src)) = resolve_pinned_sysroot_path(
+        "x86_64-unknown-linux-gnu",
+        None,
+        Some("/Users/dev"),
+        alloc,
+    ) else {
+        panic!("home default path must resolve");
+    };
+    assert_eq!(home_path.as_str(), "/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu");
+    assert!(home_src == PinnedSysrootSource::HomeDefault);
+
+    // Verification succeeds once when SHA-256 matches and produces the Rule 74 proof token.
+    let Ok(verified) = verify_pinned_sysroot(
+        "x86_64-unknown-linux-gnu",
+        home_path.as_str(),
+        home_src,
+        digest,
+        |p| (p == "/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu").then_some(digest),
+    ) else {
+        panic!("matching digest must yield VerifiedPinnedSysroot");
+    };
+    assert_eq!(verified.target(), "x86_64-unknown-linux-gnu");
+    assert_eq!(verified.path(), "/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu");
+    assert_eq!(verified.as_sysroot(), Sysroot::Pinned { sha256: digest });
+
+    let cfg = format_pinned_cross_clang_cfg(
+        &verified,
+        &[("/pkg", "/work/pkg")],
+        Shelf { dir: "/h/shelf", clang_major: "23" },
+        alloc,
+    );
+    assert!(cfg.as_str().contains("\"--target=x86_64-unknown-linux-gnu\"\n"));
+    assert!(cfg.as_str().contains("\"--sysroot=/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu\"\n"));
+    assert!(cfg.as_str().contains("-idirafter\n\"/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu/include\"\n"));
+    assert!(cfg.as_str().contains("\"-ffile-prefix-map=/work/pkg=/pkg\"\n"));
+    assert!(!cfg.as_str().contains("-mmacosx-version-min="));
+
+    // Darwin pinned cross-sysroot adds `-mmacosx-version-min=13.0`.
+    let Ok(darwin_verified) = verify_pinned_sysroot(
+        "aarch64-apple-darwin",
+        "/opt/sysroots/MacOSX.sdk",
+        PinnedSysrootSource::EnvVar,
+        digest,
+        |_| Some(digest),
+    ) else {
+        panic!("matching darwin digest must yield VerifiedPinnedSysroot");
+    };
+    let darwin_cfg = format_pinned_cross_clang_cfg(
+        &darwin_verified,
+        &[("/pkg", "/work/pkg")],
+        Shelf { dir: "/h/shelf", clang_major: "23" },
+        alloc,
+    );
+    assert!(darwin_cfg.as_str().contains("\"--target=aarch64-apple-darwin\"\n"));
+    assert!(darwin_cfg.as_str().contains("\"-mmacosx-version-min=13.0\"\n"));
+    assert!(darwin_cfg.as_str().contains("\"--sysroot=/opt/sysroots/MacOSX.sdk\"\n"));
+
+    // Loud refusal on missing sysroot (Rule 3: names target, exact path, ~/.blaze/sysroots/<triple>, and env var).
+    let Err(missing_err) = verify_pinned_sysroot(
+        "x86_64-unknown-linux-gnu",
+        home_path.as_str(),
+        home_src,
+        digest,
+        |_| None,
+    ) else {
+        panic!("absent sysroot must be refused loudly");
+    };
+    assert!(
+        missing_err
+            == PinnedSysrootError::Missing {
+                target: "x86_64-unknown-linux-gnu",
+                path: home_path.as_str(),
+                source: PinnedSysrootSource::HomeDefault,
+            }
+    );
+    let missing_msg = missing_err.format_message(alloc);
+    assert!(missing_msg.as_str().contains("x86_64-unknown-linux-gnu"), "{}", missing_msg.as_str());
+    assert!(missing_msg.as_str().contains("/Users/dev/.blaze/sysroots/x86_64-unknown-linux-gnu"), "{}", missing_msg.as_str());
+    assert!(missing_msg.as_str().contains("BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU"), "{}", missing_msg.as_str());
+
+    // Loud refusal on SHA-256 mismatch (Rule 74).
+    let tampered = [0xCDu8; 32];
+    let Err(mismatch_err) = verify_pinned_sysroot(
+        "x86_64-unknown-linux-gnu",
+        env_path.as_str(),
+        env_src,
+        digest,
+        |_| Some(tampered),
+    ) else {
+        panic!("tampered sysroot must be refused");
+    };
+    assert!(
+        mismatch_err
+            == PinnedSysrootError::DigestMismatch {
+                target: "x86_64-unknown-linux-gnu",
+                path: env_path.as_str(),
+                want: digest,
+                got: tampered,
+            }
+    );
+    let mismatch_msg = mismatch_err.format_message(alloc);
+    assert!(mismatch_msg.as_str().contains(&digest_hex), "{}", mismatch_msg.as_str());
+    assert!(mismatch_msg.as_str().contains(&hex(&tampered)), "{}", mismatch_msg.as_str());
+
+    // Loud refusal when neither env var nor HOME is set.
+    let Err(no_loc) = resolve_pinned_sysroot_path("aarch64-pc-windows-msvc", None, None, alloc) else {
+        panic!("missing env and HOME must fail loudly");
+    };
+    assert!(no_loc == PinnedSysrootError::NoLocation { target: "aarch64-pc-windows-msvc" });
+    let no_loc_msg = no_loc.format_message(alloc);
+    assert!(no_loc_msg.as_str().contains("BLAZE_SYSROOT_AARCH64_PC_WINDOWS_MSVC"), "{}", no_loc_msg.as_str());
 }

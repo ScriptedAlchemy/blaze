@@ -1,7 +1,7 @@
 //! Ergonomic Compile-Time Type Descriptions (`blaze-ty::type_desc`).
 //!
 //! Replaces positional `Arg(0)` / numeric `FieldOf(&FieldOf(&Arg(0), t), c)` indirection in
-//! `type_of!` (`docs/v2/plan/design/type-of.md`) with direct opaque compiler-interned type
+//! `type_of!` (`docs/plan/design/type-of.md`) with direct opaque compiler-interned type
 //! handles (`TypeDescNode::Of(Ty)` / `TypeDesc::of::<T>()`), named field projections
 //! (`FieldByName`), and first-class construction of records, unions, and pattern types.
 //!
@@ -11,6 +11,8 @@
 use core::fmt;
 
 use blaze_own::{Alloc, Vec};
+
+use crate::guarded::GuardedVec;
 
 use crate::cx::TyCx;
 use crate::ids::{Arg, Mutability, Region, Ty};
@@ -32,6 +34,55 @@ pub struct FieldDesc<'s> {
     pub ty: DescId,
 }
 
+/// One reflected field yielded by [`TypeDescArena::eval_fields_of`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReflectedFieldMeta<'s> {
+    /// Declared identifier of the field (`"0"`, `"1"`, ... for tuples / tuple structs).
+    pub name: &'s str,
+    /// Zero-based declaration index of the field.
+    pub index: u32,
+    /// Resolved interned type of the field.
+    pub ty: Ty,
+}
+
+/// Layout and hot-reload semantic flags resolved for one reflected field of a `#[blaze::hot_state]`
+/// struct (consumed by [`TypeDescArena::eval_hot_fields`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct HotFieldLayout {
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    pub is_pod: bool,
+    pub has_default: bool,
+    pub needs_drop: bool,
+    pub is_immovable: bool,
+}
+
+/// Complete reflected field metadata emitted by [`TypeDescArena::eval_hot_fields`], pairing
+/// [`ReflectedFieldMeta`] with deterministic layout and hot-reload flags.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HotReflectedField<'s> {
+    pub name: &'s str,
+    pub index: u32,
+    pub ty: Ty,
+    pub offset: u32,
+    pub size: u32,
+    pub align: u32,
+    pub is_pod: bool,
+    pub has_default: bool,
+    pub needs_drop: bool,
+    pub is_immovable: bool,
+}
+
+const TUPLE_FIELD_NAMES: [&str; 32] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+    "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+];
+
+fn tuple_field_name(index: u32) -> Option<&'static str> {
+    usize::try_from(index).ok().and_then(|i| TUPLE_FIELD_NAMES.get(i).copied())
+}
+
 /// One node in an arena-allocated compile-time type description graph.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TypeDescNode<'s> {
@@ -40,6 +91,8 @@ pub enum TypeDescNode<'s> {
     /// Named field lookup on a struct or record (`FieldByName(&desc, "age")`), replacing brittle
     /// declaration-order indices.
     FieldByName { base: DescId, name: &'s str },
+    /// Positional field lookup on a tuple, tuple struct, or canonical record (`FieldByIndex(&desc, 0)`).
+    FieldByIndex { base: DescId, index: u32 },
     /// Reference `&'r T` or `&'r uniq T`.
     Ref { mutbl: Mutability, inner: DescId },
     /// Slice `[T]` (valid directly under `Ref`).
@@ -80,6 +133,8 @@ pub enum TypeDescError<'s> {
     NodeLimitExceeded,
     /// `FieldByName` target did not resolve to a struct or record containing `name`.
     FieldNotFound { field: &'s str },
+    /// `FieldByIndex` target did not have a field at `index`.
+    FieldIndexOutOfBounds { index: u32 },
     /// Bare unsized `str` or `[T]` appeared outside a `&` / `&uniq` reference.
     BareUnsized(DescId),
     /// Record construction failed (duplicate/invalid field name).
@@ -98,6 +153,9 @@ impl fmt::Display for TypeDescError<'_> {
             TypeDescError::FieldNotFound { field } => {
                 write!(f, "TypeDesc `FieldByName`: field '{field}' not found on base type")
             }
+            TypeDescError::FieldIndexOutOfBounds { index } => {
+                write!(f, "TypeDesc `FieldByIndex`: field index {index} out of bounds on base type")
+            }
             TypeDescError::BareUnsized(id) => {
                 write!(f, "unsized `str` or `[T]` at TypeDesc node {} must appear under `&` or `&uniq`", id.0)
             }
@@ -111,20 +169,20 @@ impl fmt::Display for TypeDescError<'_> {
 /// Arena storing a compile-time `TypeDesc` tree cleanly without heap-allocated recursive enums.
 #[derive(Debug)]
 pub struct TypeDescArena<'a, 's> {
-    nodes: Vec<TypeDescNode<'s>, Alloc<'a>>,
-    children: Vec<DescId, Alloc<'a>>,
-    fields: Vec<FieldDesc<'s>, Alloc<'a>>,
-    const_members: Vec<ConstPatMember<'s>, Alloc<'a>>,
+    nodes: GuardedVec<'a, TypeDescNode<'s>>,
+    children: GuardedVec<'a, DescId>,
+    fields: GuardedVec<'a, FieldDesc<'s>>,
+    const_members: GuardedVec<'a, ConstPatMember<'s>>,
 }
 
 impl<'a, 's> TypeDescArena<'a, 's> {
     /// Creates an empty [`TypeDescArena`] backed by `alloc`.
     pub fn new(alloc: Alloc<'a>) -> Self {
         Self {
-            nodes: Vec::new_in(alloc),
-            children: Vec::new_in(alloc),
-            fields: Vec::new_in(alloc),
-            const_members: Vec::new_in(alloc),
+            nodes: GuardedVec::new_in(alloc),
+            children: GuardedVec::new_in(alloc),
+            fields: GuardedVec::new_in(alloc),
+            const_members: GuardedVec::new_in(alloc),
         }
     }
 
@@ -142,6 +200,11 @@ impl<'a, 's> TypeDescArena<'a, 's> {
     /// Named field lookup on a struct or record (`FieldByName(base, "age")`).
     pub fn field_by_name(&mut self, base: DescId, name: &'s str) -> DescId {
         self.push_node(TypeDescNode::FieldByName { base, name })
+    }
+
+    /// Positional field lookup on a tuple, tuple struct, or canonical record (`FieldByIndex(base, 0)`).
+    pub fn field_by_index(&mut self, base: DescId, index: u32) -> DescId {
+        self.push_node(TypeDescNode::FieldByIndex { base, index })
     }
 
     /// Reference `&T` or `&uniq T`.
@@ -238,9 +301,9 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         scratch: Alloc<'_>,
     ) -> Result<Ty, TypeDescError<'s>> {
         // Post-order iterative evaluation with memoized `Option<Ty>` per node.
-        let mut results: Vec<Option<Ty>, Alloc<'_>> = Vec::with_capacity_in(self.nodes.len(), scratch);
+        let mut results: GuardedVec<'_, Option<Ty>> = GuardedVec::with_capacity_in(self.nodes.len(), scratch);
         results.resize(self.nodes.len(), None);
-        let mut stack: Vec<(DescId, bool), Alloc<'_>> = Vec::with_capacity_in(16, scratch);
+        let mut stack: GuardedVec<'_, (DescId, bool)> = GuardedVec::with_capacity_in(16, scratch);
         stack.push((root, false));
         let mut visits = 0usize;
 
@@ -259,6 +322,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 match node {
                     TypeDescNode::Of(_) => {}
                     TypeDescNode::FieldByName { base, .. }
+                    | TypeDescNode::FieldByIndex { base, .. }
                     | TypeDescNode::Ref { inner: base, .. }
                     | TypeDescNode::Slice(base)
                     | TypeDescNode::IntPat { base, .. }
@@ -296,6 +360,44 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                         lookup_struct_field(base_ty, name).ok_or(TypeDescError::FieldNotFound { field: name })?
                     }
                 }
+                TypeDescNode::FieldByIndex { base, index } => {
+                    match self.node(base)? {
+                        TypeDescNode::Tuple { start, len } => {
+                            let cs = self.child_slice(start, len, base)?;
+                            let ix = usize::try_from(index)
+                                .map_err(|_| TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let &child = cs.get(ix).ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let cidx = usize::try_from(child.0).map_err(|_| TypeDescError::InvalidNode(child))?;
+                            results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(child))?
+                        }
+                        TypeDescNode::Record { start, len } => {
+                            let fs = self.field_slice(start, len, base)?;
+                            let ix = usize::try_from(index)
+                                .map_err(|_| TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let found = fs.get(ix).ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                            let fidx =
+                                usize::try_from(found.ty.0).map_err(|_| TypeDescError::InvalidNode(found.ty))?;
+                            results.get(fidx).copied().flatten().ok_or(TypeDescError::InvalidNode(found.ty))?
+                        }
+                        _ => {
+                            let bidx = usize::try_from(base.0).map_err(|_| TypeDescError::InvalidNode(base))?;
+                            let base_ty =
+                                results.get(bidx).copied().flatten().ok_or(TypeDescError::InvalidNode(base))?;
+                            if let crate::tys::TyKind::Tuple(list) = cx.tys.ty_kind(base_ty) {
+                                let args = cx.tys.list(list);
+                                let ix = usize::try_from(index)
+                                    .map_err(|_| TypeDescError::FieldIndexOutOfBounds { index })?;
+                                let arg = args.get(ix).copied().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                                arg.ty().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?
+                            } else {
+                                let key = tuple_field_name(index)
+                                    .ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                                lookup_struct_field(base_ty, key)
+                                    .ok_or(TypeDescError::FieldIndexOutOfBounds { index })?
+                            }
+                        }
+                    }
+                }
                 TypeDescNode::Ref { mutbl, inner } => {
                     let iidx = usize::try_from(inner.0).map_err(|_| TypeDescError::InvalidNode(inner))?;
                     let inner_ty = results.get(iidx).copied().flatten().ok_or(TypeDescError::InvalidNode(inner))?;
@@ -308,7 +410,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 }
                 TypeDescNode::Tuple { start, len } => {
                     let cs = self.child_slice(start, len, id)?;
-                    let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(cs.len(), scratch);
+                    let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(cs.len(), scratch);
                     for &c in cs {
                         let cidx = usize::try_from(c.0).map_err(|_| TypeDescError::InvalidNode(c))?;
                         let ty = results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(c))?;
@@ -322,7 +424,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 }
                 TypeDescNode::Record { start, len } => {
                     let fs = self.field_slice(start, len, id)?;
-                    let mut pairs: Vec<(&'s str, Ty), Alloc<'_>> = Vec::with_capacity_in(fs.len(), scratch);
+                    let mut pairs: GuardedVec<'_, (&'s str, Ty)> = GuardedVec::with_capacity_in(fs.len(), scratch);
                     for f in fs {
                         let fidx = usize::try_from(f.ty.0).map_err(|_| TypeDescError::InvalidNode(f.ty))?;
                         let ty = results.get(fidx).copied().flatten().ok_or(TypeDescError::InvalidNode(f.ty))?;
@@ -332,7 +434,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                         pairs.push((f.name, ty));
                     }
                     let rec = RecordTy::from_fields(cx, &pairs, scratch).map_err(TypeDescError::Record)?;
-                    let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(rec.len(), scratch);
+                    let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(rec.len(), scratch);
                     for rf in rec.fields() {
                         args.push(rf.ty.arg());
                     }
@@ -341,14 +443,14 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 }
                 TypeDescNode::Union { start, len } => {
                     let cs = self.child_slice(start, len, id)?;
-                    let mut mems: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(cs.len(), scratch);
+                    let mut mems: GuardedVec<'_, Ty> = GuardedVec::with_capacity_in(cs.len(), scratch);
                     for &c in cs {
                         let cidx = usize::try_from(c.0).map_err(|_| TypeDescError::InvalidNode(c))?;
                         let ty = results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(c))?;
                         mems.push(ty);
                     }
                     let u = UnionTy::from_members(cx, &mems, scratch).map_err(TypeDescError::Union)?;
-                    let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(u.len(), scratch);
+                    let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(u.len(), scratch);
                     for m in u.members() {
                         args.push(m.ty.arg());
                     }
@@ -399,7 +501,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         match self.node(root)? {
             TypeDescNode::Record { start, len } => {
                 let fs = self.field_slice(start, len, root)?;
-                let mut pairs: Vec<(&'s str, Ty), Alloc<'b>> = Vec::with_capacity_in(fs.len(), alloc);
+                let mut pairs: GuardedVec<'b, (&'s str, Ty)> = GuardedVec::with_capacity_in(fs.len(), alloc);
                 for f in fs {
                     let ty = self.eval_ty(cx, f.ty, ref_region, &lookup_struct_field, alloc)?;
                     pairs.push((f.name, ty));
@@ -409,7 +511,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
             }
             TypeDescNode::Union { start, len } => {
                 let cs = self.child_slice(start, len, root)?;
-                let mut mems: Vec<Ty, Alloc<'b>> = Vec::with_capacity_in(cs.len(), alloc);
+                let mut mems: GuardedVec<'b, Ty> = GuardedVec::with_capacity_in(cs.len(), alloc);
                 for &c in cs {
                     mems.push(self.eval_ty(cx, c, ref_region, &lookup_struct_field, alloc)?);
                 }
@@ -437,6 +539,101 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 Ok(EvaluatedDesc::Ty(ty))
             }
         }
+    }
+
+    /// Evaluates `root` and reflects its fields in declaration order (canonical field order for
+    /// structural records, positional `"0"`, `"1"`, ... for tuples, and `lookup_struct_fields`
+    /// for named/tuple ADTs), matching `for const f in fields_of::<T>()`.
+    pub fn eval_fields_of<'b>(
+        &self,
+        cx: &mut TyCx<'_>,
+        root: DescId,
+        ref_region: Region,
+        lookup_struct_field: impl Fn(Ty, &str) -> Option<Ty>,
+        lookup_struct_fields: impl Fn(Ty, &mut Vec<(&'s str, Ty), Alloc<'b>>),
+        alloc: Alloc<'b>,
+    ) -> Result<Vec<ReflectedFieldMeta<'s>, Alloc<'b>>, TypeDescError<'s>>
+    where
+        's: 'b,
+    {
+        let evaluated = self.eval(cx, root, ref_region, lookup_struct_field, alloc)?;
+        let mut out: Vec<ReflectedFieldMeta<'s>, Alloc<'b>> = Vec::new_in(alloc);
+        match evaluated {
+            EvaluatedDesc::Record(rec) => {
+                out.reserve(rec.len());
+                for (idx, field) in rec.fields().iter().enumerate() {
+                    let index = u32::try_from(idx).unwrap_or(u32::MAX);
+                    out.push(ReflectedFieldMeta { name: field.name, index, ty: field.ty });
+                }
+            }
+            EvaluatedDesc::Ty(ty) => match cx.tys.ty_kind(ty) {
+                crate::tys::TyKind::Tuple(list) => {
+                    let args = cx.tys.list(list);
+                    out.reserve(args.len());
+                    for (idx, arg) in args.iter().enumerate() {
+                        let index = u32::try_from(idx).unwrap_or(u32::MAX);
+                        let name = tuple_field_name(index)
+                            .ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                        let fty = arg.ty().ok_or(TypeDescError::FieldIndexOutOfBounds { index })?;
+                        out.push(ReflectedFieldMeta { name, index, ty: fty });
+                    }
+                }
+                _ => {
+                    let mut raw: Vec<(&'s str, Ty), Alloc<'b>> = Vec::new_in(alloc);
+                    lookup_struct_fields(ty, &mut raw);
+                    out.reserve(raw.len());
+                    for (idx, &(name, fty)) in raw.iter().enumerate() {
+                        let index = u32::try_from(idx).unwrap_or(u32::MAX);
+                        out.push(ReflectedFieldMeta { name, index, ty: fty });
+                    }
+                }
+            },
+            EvaluatedDesc::Union(_) | EvaluatedDesc::IntPat { .. } | EvaluatedDesc::ConstSetPat { .. } => {}
+        }
+        Ok(out)
+    }
+
+    /// Evaluates `root` via [`Self::eval_fields_of`] and attaches deterministic layout + hot-reload
+    /// flags (`offset`, `size`, `align`, `is_pod`, `has_default`, `needs_drop`, `is_immovable`)
+    /// from `lookup_field_layout` in declaration order.
+    pub fn eval_hot_fields<'b>(
+        &self,
+        cx: &mut TyCx<'_>,
+        root: DescId,
+        ref_region: Region,
+        lookup_struct_field: impl Fn(Ty, &str) -> Option<Ty>,
+        lookup_struct_fields: impl Fn(Ty, &mut Vec<(&'s str, Ty), Alloc<'b>>),
+        lookup_field_layout: impl Fn(&ReflectedFieldMeta<'s>) -> HotFieldLayout,
+        alloc: Alloc<'b>,
+    ) -> Result<Vec<HotReflectedField<'s>, Alloc<'b>>, TypeDescError<'s>>
+    where
+        's: 'b,
+    {
+        let fields = self.eval_fields_of(
+            cx,
+            root,
+            ref_region,
+            lookup_struct_field,
+            lookup_struct_fields,
+            alloc,
+        )?;
+        let mut out: Vec<HotReflectedField<'s>, Alloc<'b>> = Vec::with_capacity_in(fields.len(), alloc);
+        for f in fields.as_slice() {
+            let layout = lookup_field_layout(f);
+            out.push(HotReflectedField {
+                name: f.name,
+                index: f.index,
+                ty: f.ty,
+                offset: layout.offset,
+                size: layout.size,
+                align: layout.align,
+                is_pod: layout.is_pod,
+                has_default: layout.has_default,
+                needs_drop: layout.needs_drop,
+                is_immovable: layout.is_immovable,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -594,6 +791,188 @@ mod tests {
         assert_eq!(
             arena.eval(&mut cx, d_bad, Region::STATIC, |_, _| None, a).unwrap_err(),
             TypeDescError::Pat(PatTyError::NotStructuralEq)
+        );
+    }
+
+    #[test]
+    fn type_desc_field_by_index_and_eval_fields_of_cover_structs_tuples_and_records() {
+        let h = heap();
+        let a = h.alloc();
+        let mut cx = TyCx::new_in(a);
+
+        let point = cx.tys.adt(Def(20), List::EMPTY);
+        let pair_struct = cx.tys.adt(Def(21), List::EMPTY);
+        let u32_ty = Ty::uint(UintTy::U32);
+        let i64_ty = Ty::int(IntTy::I64);
+        let bool_ty = Ty::BOOL;
+
+        let lookup_field = |ty: Ty, field: &str| -> Option<Ty> {
+            if ty == point {
+                match field {
+                    "x" => Some(u32_ty),
+                    "y" => Some(i64_ty),
+                    _ => None,
+                }
+            } else if ty == pair_struct {
+                match field {
+                    "0" => Some(u32_ty),
+                    "1" => Some(bool_ty),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        let lookup_fields = |ty: Ty, out: &mut Vec<(&'static str, Ty), Alloc<'_>>| {
+            if ty == point {
+                out.push(("x", u32_ty));
+                out.push(("y", i64_ty));
+            } else if ty == pair_struct {
+                out.push(("0", u32_ty));
+                out.push(("1", bool_ty));
+            }
+        };
+
+        let mut arena = TypeDescArena::new(a);
+        let d_point = arena.of_ty(point);
+        let d_pair = arena.of_ty(pair_struct);
+        let d_u32 = arena.of_ty(u32_ty);
+        let d_i64 = arena.of_ty(i64_ty);
+        let d_bool = arena.of_ty(bool_ty);
+        let d_tup = arena.tuple(&[d_u32, d_bool, d_i64]);
+        let d_rec = arena.record(&[
+            FieldDesc { name: "z", ty: d_i64 },
+            FieldDesc { name: "a", ty: d_u32 },
+        ]);
+
+        // 1. Named struct `eval_fields_of`
+        let point_fields = arena
+            .eval_fields_of(&mut cx, d_point, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            point_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "x", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "y", index: 1, ty: i64_ty },
+            ]
+        );
+
+        // 2. Tuple struct `eval_fields_of` + `field_by_index`
+        let pair_fields = arena
+            .eval_fields_of(&mut cx, d_pair, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            pair_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "0", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "1", index: 1, ty: bool_ty },
+            ]
+        );
+        let d_pair_1 = arena.field_by_index(d_pair, 1);
+        let EvaluatedDesc::Ty(pair_1_ty) =
+            arena.eval(&mut cx, d_pair_1, Region::STATIC, lookup_field, a).unwrap()
+        else {
+            panic!("expected Ty");
+        };
+        assert_eq!(pair_1_ty, bool_ty);
+
+        // 3. Tuple `eval_fields_of` + `field_by_index` + out-of-bounds error
+        let tup_fields = arena
+            .eval_fields_of(&mut cx, d_tup, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            tup_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "0", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "1", index: 1, ty: bool_ty },
+                ReflectedFieldMeta { name: "2", index: 2, ty: i64_ty },
+            ]
+        );
+        let d_tup_2 = arena.field_by_index(d_tup, 2);
+        let EvaluatedDesc::Ty(tup_2_ty) =
+            arena.eval(&mut cx, d_tup_2, Region::STATIC, lookup_field, a).unwrap()
+        else {
+            panic!("expected Ty");
+        };
+        assert_eq!(tup_2_ty, i64_ty);
+        let d_tup_oob = arena.field_by_index(d_tup, 9);
+        assert_eq!(
+            arena.eval(&mut cx, d_tup_oob, Region::STATIC, lookup_field, a).unwrap_err(),
+            TypeDescError::FieldIndexOutOfBounds { index: 9 }
+        );
+
+        // 4. Structural record `eval_fields_of` (canonical lexicographical field order)
+        let rec_fields = arena
+            .eval_fields_of(&mut cx, d_rec, Region::STATIC, lookup_field, lookup_fields, a)
+            .unwrap();
+        assert_eq!(
+            rec_fields.as_slice(),
+            &[
+                ReflectedFieldMeta { name: "a", index: 0, ty: u32_ty },
+                ReflectedFieldMeta { name: "z", index: 1, ty: i64_ty },
+            ]
+        );
+
+        // 5. `eval_hot_fields` enriches reflected fields with deterministic offsets/sizes/aligns/flags.
+        let hot_fields = arena
+            .eval_hot_fields(
+                &mut cx,
+                d_rec,
+                Region::STATIC,
+                lookup_field,
+                lookup_fields,
+                |meta| match meta.name {
+                    "a" => HotFieldLayout {
+                        offset: 0,
+                        size: 4,
+                        align: 4,
+                        is_pod: true,
+                        has_default: true,
+                        needs_drop: false,
+                        is_immovable: false,
+                    },
+                    "z" => HotFieldLayout {
+                        offset: 8,
+                        size: 8,
+                        align: 8,
+                        is_pod: true,
+                        has_default: false,
+                        needs_drop: false,
+                        is_immovable: false,
+                    },
+                    _ => HotFieldLayout::default(),
+                },
+                a,
+            )
+            .unwrap();
+        assert_eq!(
+            hot_fields.as_slice(),
+            &[
+                HotReflectedField {
+                    name: "a",
+                    index: 0,
+                    ty: u32_ty,
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                    is_pod: true,
+                    has_default: true,
+                    needs_drop: false,
+                    is_immovable: false,
+                },
+                HotReflectedField {
+                    name: "z",
+                    index: 1,
+                    ty: i64_ty,
+                    offset: 8,
+                    size: 8,
+                    align: 8,
+                    is_pod: true,
+                    has_default: false,
+                    needs_drop: false,
+                    is_immovable: false,
+                },
+            ]
         );
     }
 }

@@ -1,9 +1,7 @@
 //! The lowering's tests: each form's dump, the desugarings against rustc's expansions, the
 //! scopes, the record-equality property, the depth bound and the planted bug's control.
 
-use std::string::String;
-use std::vec::Vec as StdVec;
-use std::{format, vec};
+use std::{format, string::String, thread, vec, vec::Vec as StdVec};
 
 use blaze_ids::ContentId;
 use blaze_sim::{Broke, Config, Tape};
@@ -58,10 +56,14 @@ fn fn_text_prefix_stops_at_the_definition_block() {
     for (text, detail) in [
         ("fn f();", ItemDetail::Fn { body_holds_items: false }),
         ("const X: u8 = { 1 };", ItemDetail::Const { body_holds_items: false }),
-        ("static X: u8 = { 1 };", ItemDetail::Static { body_holds_items: false }),
     ] {
         assert_eq!(signature(text).view().fn_text_prefix(detail), Ok(None), "{text}");
     }
+    let text = "static X: u8 /* = */ = { 1 };";
+    assert_eq!(
+        signature(text).view().fn_text_prefix(ItemDetail::Static { body_holds_items: false }),
+        Ok(Some("static X: u8 /* = */ ".len() as u32)),
+    );
 }
 
 fn dump_of(l: &Lowered<'_, '_>) -> String {
@@ -191,25 +193,28 @@ fn every_signature_form_dumps() {
 /// with every `cfg` true keeps all six.
 #[test]
 fn a_block_item_whose_cfg_is_false_is_no_row() {
-    let items = |text: &str| -> StdVec<String> {
+    let with_items = |text: &str, f: &dyn Fn(&[&str])| {
+        let alloc = blaze_own::testing::heap().alloc();
         let l = body(text);
         let v = l.view();
-        let mut out = StdVec::new();
+        let mut out = blaze_own::Vec::new_in(alloc);
         for s in 0..v.scopes.len() {
             let scope = v.scope(ScopeId(s as u32)).expect("a scope the lowering wrote");
             for i in scope.items.start..scope.items.start + scope.items.len {
                 let row = v.row(RowIdx(i)).expect("a local item's row");
                 let item = v.local_item(row).expect("a local item");
-                out.push(String::from(v.text_at(item.range).expect("its text")));
+                out.push(v.text_at(item.range).expect("its text"));
             }
         }
-        out
+        f(out.as_slice());
     };
     let text = "fn f() -> u32 {\n    #[cfg(windows)]\n    use libc::open64 as open;\n    #[cfg(unix)]\n    use libc::open;\n    #[allow(dead_code)] #[cfg(windows)] fn g() -> u32 { 9 }\n    #[cfg_attr(unix, cfg(windows))] struct S;\n    /// A doc comment.\n    #[cfg(windows)] const C: u32 = 1;\n    #[inline] fn g() -> u32 { 3 }\n    g()\n}";
-    let got = items(text);
-    assert_eq!(got, vec![String::from("#[cfg(unix)]\n    use libc::open;"), String::from("#[inline] fn g() -> u32 { 3 }")], "the kept items of {text}");
-    let all = items(&text.replace("windows", "unix"));
-    assert_eq!(all.len(), 6, "every item with a true cfg is a row: {all:?}");
+    with_items(text, &|got| {
+        assert_eq!(got, &["#[cfg(unix)]\n    use libc::open;", "#[inline] fn g() -> u32 { 3 }"], "the kept items of {text}");
+    });
+    with_items(&text.replace("windows", "unix"), &|all| {
+        assert_eq!(all.len(), 6, "every item with a true cfg is a row: {all:?}");
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -438,7 +443,8 @@ fn postfix_do_lowers_to_typeck_expr_do() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = PortableTys::new_in(alloc);
     for (text, want_dos) in [
         ("fn f(x: R) { x.do; }", 1usize),
         ("fn f(dir: D, opts: O) { dir.open_write(opts).do.flush().do; }", 2usize),
@@ -446,7 +452,7 @@ fn postfix_do_lowers_to_typeck_expr_do() {
     ] {
         let l = body(text);
         assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
-        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
+        let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, alloc).expect(text);
         let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
         assert_eq!(dos, want_dos, "{text}: exprs={:?}", b.exprs);
         assert_eq!(b.coroutine, None, "{text}: `.do` does not wrap in async coroutine");
@@ -476,11 +482,12 @@ fn defer_block_lowers_to_typeck_expr_defer() {
             Ok(0)
         }
     }
-    let mut tys = PortableTys::new_in(blaze_own::testing::heap().alloc());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = PortableTys::new_in(alloc);
     let text = "fn f(x: R) { defer { x.do; }; }";
     let l = body(text);
     assert!(l.view().diags.is_empty(), "{text}: {:?}", l.view().diags);
-    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, blaze_own::testing::heap().alloc()).expect(text);
+    let b = to_typeck(&l.view(), blaze_typeck::ItemKey(0), &mut tys, &mut U8, alloc).expect(text);
     let defers = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Defer(_))).count();
     let dos = b.exprs.iter().filter(|e| matches!(e, blaze_typeck::Expr::Do(_))).count();
     assert_eq!((defers, dos), (1, 1), "{text}: exprs={:?}", b.exprs);
@@ -716,19 +723,10 @@ fn steps_of(text: &str) -> StdVec<parser::OutlineStep<'static>> {
         .collect()
 }
 
-/// Lowers and dumps `text` on a thread of 256 KiB of stack, from steps parsed on a thread of
-/// enough (the parser recurses on nesting; the lowering and the dump do not).
-fn deep(text: &str) -> usize {
-    let steps = std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .stack_size(1 << 30)
-            .spawn_scoped(s, || steps_of(text))
-            .expect("a thread for the parse")
-            .join()
-            .expect("the parse")
-    });
-    std::thread::scope(|s| {
-        std::thread::Builder::new()
+/// Lowers and dumps `text` on a thread of 256 KiB of stack from pre-built `steps`.
+fn deep_from_steps(text: &str, steps: StdVec<parser::OutlineStep<'static>>) -> usize {
+    thread::scope(|s| {
+        thread::Builder::new()
             .stack_size(256 << 10)
             .spawn_scoped(s, move || {
                 let pe = crate::parser_edition(Edition::E2024);
@@ -749,11 +747,54 @@ fn deep(text: &str) -> usize {
     })
 }
 
+/// Lowers and dumps `text` on a thread of 256 KiB of stack, from steps parsed on a thread of
+/// enough (the parser recurses on nesting; the lowering and the dump do not).
+fn deep(text: &str) -> usize {
+    let steps = thread::scope(|s| {
+        thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn_scoped(s, || steps_of(text))
+            .expect("a thread for the parse")
+            .join()
+            .expect("the parse")
+    });
+    deep_from_steps(text, steps)
+}
+
 #[test]
 fn a_hundred_thousand_parens_lower_in_constant_stack() {
+    use parser::{OutlineStep, Step, SyntaxKind};
     let n = 100_000;
     let text = format!("fn f() -> u8 {{ {}1{} }}", "(".repeat(n), ")".repeat(n));
-    assert!(deep(&text) > n);
+    // The parser enforces a bounded recursion limit on source nesting, so synthesize the
+    // 100,000-deep `PAREN_EXPR` step stream from a 1-deep parse and feed it directly to the
+    // lowering machine + dump on a 256 KiB stack.
+    let mut template = steps_of("fn f() -> u8 { (1) }");
+    let open = template
+        .iter()
+        .position(|s| matches!(s, OutlineStep::Step(Step::Enter { kind: SyntaxKind::PAREN_EXPR })))
+        .expect("PAREN_EXPR enter");
+    let inner = open + 2; // after Enter(PAREN_EXPR), Token(L_PAREN)
+    let close = template[inner..]
+        .iter()
+        .position(|s| matches!(s, OutlineStep::Step(Step::Token { kind: SyntaxKind::R_PAREN, .. })))
+        .expect("R_PAREN")
+        + inner;
+    let tail = template.split_off(close);
+    let middle = template.split_off(inner);
+    let mut steps = StdVec::with_capacity(template.len() + middle.len() + tail.len() + 4 * (n - 1));
+    steps.extend(template);
+    for _ in 1..n {
+        steps.push(OutlineStep::Step(Step::Enter { kind: SyntaxKind::PAREN_EXPR }));
+        steps.push(OutlineStep::Step(Step::Token { kind: SyntaxKind::L_PAREN, n_input_tokens: 1 }));
+    }
+    steps.extend(middle);
+    for _ in 1..n {
+        steps.push(OutlineStep::Step(Step::Token { kind: SyntaxKind::R_PAREN, n_input_tokens: 1 }));
+        steps.push(OutlineStep::Step(Step::Exit));
+    }
+    steps.extend(tail);
+    assert!(deep_from_steps(&text, steps) > n);
 }
 
 #[test]
@@ -782,7 +823,7 @@ fn for_leaves_on_none(v: &View<'_>) -> Result<(), String> {
         let Ok(Expr::Break { value: None, target: Some(t) }) = v.expr(none.body) else {
             return Err(format!("e{m}: the None arm does not leave its loop"));
         };
-        let Ok(Expr::Loop { body, source: LoopSource::ForLoop, .. }) = v.expr(t) else {
+        let Ok(Expr::Loop { body, source: LoopSource::ForLoop | LoopSource::ForIndices { .. }, .. }) = v.expr(t) else {
             return Err(format!("e{m}: the None arm's break leaves e{}, no `for` loop", t.0));
         };
         let holds = match v.expr(body) {
@@ -1214,6 +1255,87 @@ fn inline_for_lowers_without_into_iter_desugaring() {
 }
 
 #[test]
+fn for_const_fields_of_and_reflected_field_lower_distinct_from_index() {
+    let h = blaze_own::testing::heap();
+    let alloc = h.alloc();
+    let src = "fn demo<T>(x: &mut T, y: &(T, u32), arr: &[u32; 2]) {
+    for const f in fields_of::<T>() {
+        let _ = x.[f];
+        let _ = &mut x.[f];
+        let _ = y.0.[f];
+        let _ = arr[0];
+    }
+    for const f in bstd::reflect::fields_of::<T>() { let _ = f; }
+    for const f in ::core::reflect::fields_of::<T>() { let _ = f; }
+    for const f in fields::<T>() { let _ = f; }
+}";
+    let lowered = crate::lower_body(src, Edition::E2024, &mut Unix, &mut crate::NoModule, alloc)
+        .expect("for const + x.[f] lowers");
+    let v = lowered.view();
+    assert!(v.unhandled.is_empty(), "unhandled:\n{}", dump_of(&lowered));
+    assert!(v.diags.is_empty(), "diags:\n{}", dump_of(&lowered));
+    assert_eq!(v.langs().count(), 0, "for const must not desugar to IntoIterator");
+    let inline_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::InlineFor { .. })))
+        .count();
+    let reflected_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::ReflectedField { .. })))
+        .count();
+    let index_count = (0..v.exprs.len() as u32)
+        .filter(|&i| matches!(v.expr(ExprId(i)), Ok(Expr::Index { .. })))
+        .count();
+    assert_eq!(inline_count, 4, "expected 4 Expr::InlineFor nodes:\n{}", dump_of(&lowered));
+    assert_eq!(reflected_count, 3, "expected 3 Expr::ReflectedField nodes (including y.0.[f]):\n{}", dump_of(&lowered));
+    assert_eq!(index_count, 1, "expected 1 plain Expr::Index node (`arr[0]`):\n{}", dump_of(&lowered));
+
+    struct DummyTypes;
+    impl crate::typeck::Types for DummyTypes {
+        fn ty(
+            &mut self,
+            _view: &View<'_>,
+            _t: TypeId,
+            tys: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<blaze_typeck::PTy, crate::typeck::Refused> {
+            tys.intern(blaze_typeck::PNode::Param(0)).map_err(crate::typeck::Refused::Check)
+        }
+        fn repeat_len(&mut self, _view: &View<'_>, _len: ExprId) -> Result<u64, crate::typeck::Refused> {
+            Ok(0)
+        }
+        fn const_arg(
+            &mut self,
+            view: &View<'_>,
+            c: crate::ConstIdx,
+            _tys: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<blaze_typeck::PTy, crate::typeck::Refused> {
+            Err(crate::typeck::no_const_arg(view, c))
+        }
+    }
+
+    let mut tys = blaze_typeck::PortableTys::new_in(alloc);
+    let mut dt = DummyTypes;
+    let tb = crate::typeck::to_typeck(&v, blaze_typeck::ItemKey(1), &mut tys, &mut dt, alloc)
+        .expect("to_typeck accepts for const + fields_of + x.[f]");
+    assert_eq!(tb.inline_fors.len(), 4);
+    for site in tb.inline_fors.iter() {
+        assert!(
+            matches!(site.kind, crate::typeck::InlineForKind::Fields { .. }),
+            "expected InlineForKind::Fields, got {:?}",
+            site.kind
+        );
+    }
+
+    // Stray `x.[f]` outside any `for const` / `inline for` loop is explicitly refused.
+    let bad_src = "fn stray(x: u32, f: u32) { let _ = x.[f]; }";
+    let bad_lowered = crate::lower_body(bad_src, Edition::E2024, &mut Unix, &mut crate::NoModule, alloc)
+        .expect("stray x.[f] lowers to ReflectedField");
+    let bad_v = bad_lowered.view();
+    let mut bad_tys = blaze_typeck::PortableTys::new_in(alloc);
+    let mut bad_dt = DummyTypes;
+    let err = crate::typeck::to_typeck(&bad_v, blaze_typeck::ItemKey(2), &mut bad_tys, &mut bad_dt, alloc);
+    assert!(err.is_err(), "stray x.[f] outside for const must be refused");
+}
+
+#[test]
 fn error_unions_and_typed_binding_patterns_lower_cleanly() {
     let h = blaze_own::testing::heap();
     let alloc = h.alloc();
@@ -1449,31 +1571,64 @@ fn rust_2015_trait_anonymous_params_lower_in_trait_context_only() {
 /// against `blaze_pins::RUSTC_RELEASE_TRIPLE` (both when active under `#[cfg(rust_nightly)]` and
 /// when stripped inside a disabled `#[cfg(rust_nightly)]` block), while malformed predicates
 /// (`version(123)`, `version()`, `version("1.76", "1.77")`, `unknown_call("foo")`) still emit
+struct CfgVersionNightly {
+    nightly: bool,
+    cfg_version: bool,
+}
+
+impl Cfg for CfgVersionNightly {
+    fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
+        match (name, value) {
+            ("rust_nightly", None) => {
+                if self.nightly {
+                    CfgAnswer::Yes
+                } else {
+                    CfgAnswer::No
+                }
+            }
+            _ => CfgAnswer::No,
+        }
+    }
+    fn cfg_version_enabled(&self) -> bool {
+        self.cfg_version
+    }
+}
+
+fn collect_kept_items<'a>(v: &View<'a>, out: &mut blaze_own::cap::Vec<&'a str>) using alloc: blaze_own::Alloc<'_> {
+    for s in 0..v.scopes.len() {
+        let scope = v.scope(ScopeId(s as u32)).expect("scope");
+        for i in scope.items.start..scope.items.start + scope.items.len {
+            let row = v.row(RowIdx(i)).expect("local item row");
+            let item = v.local_item(row).expect("local item");
+            out.push(v.text_at(item.range).expect("item text").trim());
+        }
+    }
+}
+
+fn body_ver(text: &str) -> Lowered<'static, '_> {
+    lower_body(
+        text,
+        Edition::E2024,
+        &mut CfgVersionNightly { nightly: true, cfg_version: true },
+        &mut crate::NoModule,
+        blaze_own::testing::heap().alloc(),
+    )
+    .expect("lower with cfg_version")
+}
+
+fn sig_ver(text: &str) -> Lowered<'static, '_> {
+    lower_signature(
+        text,
+        Edition::E2024,
+        &mut CfgVersionNightly { nightly: true, cfg_version: true },
+        blaze_own::testing::heap().alloc(),
+    )
+    .expect("sig with cfg_version")
+}
+
 /// `DiagKind::Syntax` when active.
 #[test]
 fn cfg_version_predicate_and_starlark_map_simd_pattern() {
-    struct Nightly {
-        nightly: bool,
-        cfg_version: bool,
-    }
-    impl Cfg for Nightly {
-        fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
-            match (name, value) {
-                ("rust_nightly", None) => {
-                    if self.nightly {
-                        CfgAnswer::Yes
-                    } else {
-                        CfgAnswer::No
-                    }
-                }
-                _ => CfgAnswer::No,
-            }
-        }
-        fn cfg_version_enabled(&self) -> bool {
-            self.cfg_version
-        }
-    }
-
     let simd_fn = r#"#[inline]
 pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     #[cfg(rust_nightly)]
@@ -1497,18 +1652,6 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
 }"#;
 
     let test_alloc = blaze_own::testing::heap().alloc();
-    let kept_items = |v: &View<'_>| {
-        let mut out = blaze_own::Vec::new_in(test_alloc);
-        for s in 0..v.scopes.len() {
-            let scope = v.scope(ScopeId(s as u32)).expect("scope");
-            for i in scope.items.start..scope.items.start + scope.items.len {
-                let row = v.row(RowIdx(i)).expect("local item row");
-                let item = v.local_item(row).expect("local item");
-                out.push(blaze_own::AString::from_str_in(v.text_at(item.range).expect("item text").trim(), test_alloc));
-            }
-        }
-        out
-    };
 
     // 1. Active `rust_nightly` + `#![feature(cfg_version)]`: `version("1.76")` holds on pinned
     //    nightly, so `SimdPartialEq` and `const LANES: usize = T::LEN;` are kept while
@@ -1516,7 +1659,7 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let active = lower_body(
         simd_fn,
         Edition::E2021,
-        &mut Nightly { nightly: true, cfg_version: true },
+        &mut CfgVersionNightly { nightly: true, cfg_version: true },
         &mut crate::NoModule,
         test_alloc,
     )
@@ -1524,18 +1667,25 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let av = active.view();
     assert!(av.diags.is_empty(), "active diags:\n{}", dump_of(&active));
     assert!(av.unhandled.is_empty(), "active unhandled:\n{}", dump_of(&active));
-    let active_items = kept_items(&av);
+    let mut active_items = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<&str>| with alloc = test_alloc { v.free() },
+    );
+    with alloc = test_alloc { collect_kept_items(&av, &mut active_items) };
     assert!(
-        active_items.iter().any(|it| it.as_str().contains("use std::simd::cmp::SimdPartialEq;")),
-        "expected SimdPartialEq import to be kept: {active_items:?}",
+        active_items.iter().any(|it| it.contains("use std::simd::cmp::SimdPartialEq;")),
+        "expected SimdPartialEq import to be kept: {:?}",
+        active_items.as_slice(),
     );
     assert!(
-        active_items.iter().any(|it| it.as_str().contains("const LANES: usize = T::LEN;")),
-        "expected T::LEN const to be kept: {active_items:?}",
+        active_items.iter().any(|it| it.contains("const LANES: usize = T::LEN;")),
+        "expected T::LEN const to be kept: {:?}",
+        active_items.as_slice(),
     );
     assert!(
-        !active_items.iter().any(|it| it.as_str().contains("const LANES: usize = T::LANES;")),
-        "expected T::LANES const to be stripped: {active_items:?}",
+        !active_items.iter().any(|it| it.contains("const LANES: usize = T::LANES;")),
+        "expected T::LANES const to be stripped: {:?}",
+        active_items.as_slice(),
     );
 
     // 2. Disabled `rust_nightly` (AND `cfg_version: false`, matching stable `starlark_map`):
@@ -1544,7 +1694,7 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let disabled = lower_body(
         simd_fn,
         Edition::E2021,
-        &mut Nightly { nightly: false, cfg_version: false },
+        &mut CfgVersionNightly { nightly: false, cfg_version: false },
         &mut crate::NoModule,
         test_alloc,
     )
@@ -1552,7 +1702,12 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let dv = disabled.view();
     assert!(dv.diags.is_empty(), "disabled diags:\n{}", dump_of(&disabled));
     assert!(dv.unhandled.is_empty(), "disabled unhandled:\n{}", dump_of(&disabled));
-    assert!(kept_items(&dv).is_empty(), "disabled block must leave no local items");
+    let mut disabled_items = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<&str>| with alloc = test_alloc { v.free() },
+    );
+    with alloc = test_alloc { collect_kept_items(&dv, &mut disabled_items) };
+    assert!(disabled_items.is_empty(), "disabled block must leave no local items");
 
     let disabled_with_bad_inner = r#"fn f() -> u32 {
         #[cfg(rust_nightly)]
@@ -1569,7 +1724,7 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
     let dbi = lower_body(
         disabled_with_bad_inner,
         Edition::E2021,
-        &mut Nightly { nightly: false, cfg_version: false },
+        &mut CfgVersionNightly { nightly: false, cfg_version: false },
         &mut crate::NoModule,
         test_alloc,
     )
@@ -1583,28 +1738,6 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
 
     // 3. Active `version(..)` with `cfg_version: true`: plain, escaped (`\x31`), line-continued,
     //    and raw string literals all decode cleanly + no stray `Expr::Lit` emitted into `exprs`.
-    fn body_ver(text: &str) -> Lowered<'static, '_> {
-        struct Ver;
-        impl Cfg for Ver {
-            fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
-                if name == "rust_nightly" && value.is_none() { CfgAnswer::Yes } else { CfgAnswer::No }
-            }
-            fn cfg_version_enabled(&self) -> bool { true }
-        }
-        lower_body(text, Edition::E2024, &mut Ver, &mut crate::NoModule, blaze_own::testing::heap().alloc())
-            .expect("lower with cfg_version")
-    }
-    fn sig_ver(text: &str) -> Lowered<'static, '_> {
-        struct Ver;
-        impl Cfg for Ver {
-            fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
-                if name == "rust_nightly" && value.is_none() { CfgAnswer::Yes } else { CfgAnswer::No }
-            }
-            fn cfg_version_enabled(&self) -> bool { true }
-        }
-        lower_signature(text, Edition::E2024, &mut Ver, blaze_own::testing::heap().alloc())
-            .expect("sig with cfg_version")
-    }
     let active_all = body_ver(
         "fn f() -> u32 { #[cfg(version(\"1.76\"))] { return 1; } #[cfg(version(\"99.0\"))] { return 2; } #[cfg(not(version(\"99.0\")))] { return 3; } #[cfg(version(\"1.76.0\"))] { return 4; } #[cfg(version(\"..\"))] { return 5; } #[cfg(version(\"\\x31.76\"))] { return 6; } #[cfg(version(\"1.\\\n  76\"))] { return 7; } #[cfg(version(r#\"1.76\"#))] { return 8; } 0 }",
     );
@@ -1649,4 +1782,486 @@ pub(crate) fn find_hash_in_array(array: &[u32], hash: u32) -> Option<usize> {
         let has_syntax = bad.view().diags().any(|d| d.is_ok_and(|d| d.kind == DiagKind::Syntax));
         assert!(has_syntax, "{label}: expected DiagKind::Syntax, got:\n{}", dump_of(&bad));
     }
+}
+
+#[test]
+fn for_indices_preserves_pat_and_col_root_in_loop_source() {
+    let lowered = body("fn f(nodes: &Nodes) { for i in nodes.indices() { let _ = i; } }");
+    let v = lowered.view();
+    assert!(v.diags.is_empty(), "for i in nodes.indices() must lower cleanly");
+    let mut found = None;
+    for idx in 0..v.exprs.len() as u32 {
+        if let Ok(Expr::Loop { source: LoopSource::ForIndices { pat, col_root }, .. }) = v.expr(ExprId(idx)) {
+            found = Some((ExprId(idx), pat, col_root));
+        }
+    }
+    let Some((loop_e, pat, col_root)) = found else {
+        panic!("expected LoopSource::ForIndices in lowered body:\n{}", dump_of(&lowered));
+    };
+    assert_ne!(pat, col_root, "loop variable `i` and container root `nodes` must be distinct patterns");
+    assert!(dump_of(&lowered).contains("loop/for-indices"), "dump should label loop/for-indices");
+
+    // Control: regular `for i in 0..10` stays `LoopSource::ForLoop` (not `ForIndices`).
+    let regular = body("fn g() { for i in 0..10 { let _ = i; } }");
+    let rv = regular.view();
+    let has_for_indices = (0..rv.exprs.len() as u32).any(|idx| {
+        matches!(rv.expr(ExprId(idx)), Ok(Expr::Loop { source: LoopSource::ForIndices { .. }, .. }))
+    });
+    assert!(!has_for_indices, "regular for-range loop must remain LoopSource::ForLoop");
+    let _ = loop_e;
+}
+
+#[test]
+fn out_ref_and_requires_ensures_lower_end_to_end() {
+    let init_sig = signature("fn init<'a>(dst: &out u64, buf: &'a out [u8]) {}");
+    let init_sig_dump = dump_of(&init_sig);
+    assert!(init_sig.view().diags.is_empty(), "init sig diags:\n{init_sig_dump}");
+    assert!(init_sig_dump.contains("&out "), "expected `&out ` in signature dump:\n{init_sig_dump}");
+
+    let caller = body("fn caller() { let x: u64; init(&out x); }");
+    let caller_dump = dump_of(&caller);
+    assert!(caller.view().diags.is_empty(), "caller diags:\n{caller_dump}");
+    assert!(caller_dump.contains("(ref-out "), "expected `(ref-out ` expr in caller dump:\n{caller_dump}");
+
+    let get_body = body("fn get(xs: &[u64], i: usize) -> u64 requires(i < xs.len()) { xs[i] }");
+    let get_v = get_body.view();
+    assert!(get_v.diags.is_empty(), "get diags:\n{}", dump_of(&get_body));
+    assert_eq!(get_v.requires().expect("requires").len(), 1, "expected 1 requires clause");
+    assert!(get_v.ensures().expect("ensures").is_empty());
+
+    let inc_body = body("fn inc(x: u64) -> (r: u64) requires(x < 100) ensures(r > x) { x + 1 }");
+    let inc_v = inc_body.view();
+    assert!(inc_v.diags.is_empty(), "inc diags:\n{}", dump_of(&inc_body));
+    assert_eq!(inc_v.requires().expect("requires").len(), 1, "expected 1 requires clause");
+    assert_eq!(inc_v.ensures().expect("ensures").len(), 1, "expected 1 ensures clause");
+    assert!(inc_v.ensures_ret().is_some(), "expected named return binding `r` for ensures");
+}
+
+#[test]
+fn regions_and_using_lower_cleanly() {
+    use crate::columns::head;
+    use crate::machine::sig;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Signature with `using` parameters and `-> Ast in out`.
+    let sig_l = signature("fn parse(src: &str) -> Ast in out using out: &Arena, fs: &Fs;");
+    let sv = sig_l.view();
+    assert!(sv.unhandled.is_empty(), "unhandled:\n{}", dump_of(&sig_l));
+    assert!(sv.diags.is_empty(), "diags:\n{}", dump_of(&sig_l));
+    assert_eq!(sv.head[head::FLAGS] & sig::EXPLICIT_EMPTY_USING, 0);
+    let params = sv.rows(sv.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 3, "1 explicit + 2 trailing using params");
+    let p0 = Param::decode(params[0]).expect("p0");
+    let p1 = Param::decode(params[1]).expect("p1");
+    let p2 = Param::decode(params[2]).expect("p2");
+    assert!(!p0.is_using);
+    assert!(p1.is_using && sv.name_text(p1.using_name.expect("out")).expect("t") == "out");
+    assert!(p2.is_using && sv.name_text(p2.using_name.expect("fs")).expect("t") == "fs");
+    let ret = TypeId(sv.head_opt(head::TY).expect("ret"));
+    assert!(matches!(sv.ty(ret), Ok(TypeRef::InRegion { .. })), "expected TypeRef::InRegion");
+
+    // 2. Signature with explicit empty `using {}`.
+    let empty_sig = signature("fn pure(x: u32) -> u32 using {};");
+    let esv = empty_sig.view();
+    assert!(esv.unhandled.is_empty(), "unhandled:\n{}", dump_of(&empty_sig));
+    assert!(esv.diags.is_empty(), "diags:\n{}", dump_of(&empty_sig));
+    assert_ne!(esv.head[head::FLAGS] & sig::EXPLICIT_EMPTY_USING, 0);
+
+    // 3. Body with `region`, `T in r`, and `with` (bare + paren).
+    let body_l = body(
+        "fn demo(a: &Arena) -> u32 using out: &Arena { region tmp = Arena::new(); let v: Vec<u32> in tmp = make(); let r = with alloc = &tmp { let x: u32 = with(alloc = a) { 1 }; x }; r }",
+    );
+    let bv = body_l.view();
+    assert!(bv.unhandled.is_empty(), "unhandled:\n{}", dump_of(&body_l));
+    assert!(bv.diags.is_empty(), "diags:\n{}", dump_of(&body_l));
+    assert_eq!(crate::super_let::region_stmts(&bv, alloc).len(), 1);
+    assert_eq!(crate::super_let::with_stmts(&bv, alloc).len(), 2);
+    assert_eq!(crate::super_let::with_blocks(&bv, alloc).len(), 2);
+    assert!(
+        (0..bv.types.len() as u32).any(|i| matches!(bv.ty(TypeId(i)), Ok(TypeRef::InRegion { .. }))),
+        "expected TypeRef::InRegion in body"
+    );
+}
+
+#[test]
+fn with_expr_scope_origin_never_points_at_with_keyword() {
+    let text = "fn gather_os(a: u32) -> u32 { const C: u32 = 1; fn helper(x: u32) -> u32 { x + C } with alloc = a { helper(alloc) } }";
+    let lowered = body(text);
+    let view = lowered.view();
+    assert!(view.unhandled.is_empty(), "unhandled:\n{}", dump_of(&lowered));
+    assert!(view.diags.is_empty(), "diags:\n{}", dump_of(&lowered));
+    let alloc = blaze_own::testing::heap().alloc();
+    let with_exprs = crate::super_let::with_blocks(&view, alloc);
+    assert_eq!(with_exprs.len(), 1, "expected 1 WITH_EXPR block");
+    // Every `ScopeOrigin::Item { open }` must point strictly to a `{` byte so `front2/scope_table`
+    // never refuses `ScopeNotScanned` (`statement.item.scope`), and `WITH_EXPR`'s synthetic scope
+    // must keep `ScopeOrigin::Unwritten` (inheriting its enclosing block's module).
+    for i in 0..view.scopes.len() {
+        let id = ScopeId(u32::try_from(i).expect("scope idx"));
+        if let Ok(crate::scope_origin::ScopeOrigin::Item { open }) = view.scope_origin(id) {
+            assert_eq!(
+                text.as_bytes().get(open as usize),
+                Some(&b'{'),
+                "scope {i} origin {open} must point to `{{`, got {:?}",
+                text.get(open as usize..),
+            );
+        }
+    }
+    let Expr::Block { scope, .. } = view.expr(with_exprs[0]).expect("with expr") else {
+        panic!("expected Expr::Block for WITH_EXPR");
+    };
+    assert_eq!(view.scope_origin(scope).expect("with scope origin"), crate::scope_origin::ScopeOrigin::Unwritten);
+}
+
+#[test]
+fn view_types_lower_on_self_and_ref_types() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Mixed `&self.{a, mut b}`: outer ref stays `Not`, field `a` is `Default`, `b` is `Mut`.
+    let sig1 = crate::lower_signature("fn f(&self.{a, mut b}) {}", Edition::E2024, &mut Unix, alloc).expect("lowers");
+    let v1 = sig1.view();
+    assert!(v1.diags.is_empty(), "diags:\n{}", dump_of(&sig1));
+    let rows1 = v1.rows(v1.list(crate::head::PARAMS)).expect("params");
+    let p0 = Param::decode(rows1[0]).expect("p0");
+    assert_eq!(p0.self_kind, SelfKind::Ref(Mutbl::Not), "per-field mut must not mark outer &self as &mut");
+    let vc1 = v1.view_clause(p0.view.expect("has view")).expect("clause");
+    assert!(!vc1.exclude);
+    let frows1 = v1.rows(vc1.fields).expect("fields");
+    assert_eq!(frows1.len(), 2);
+    let vf0 = v1.view_field(frows1[0]).expect("vf0");
+    let vf1 = v1.view_field(frows1[1]).expect("vf1");
+    assert_eq!((v1.name_text(vf0.name).expect("a"), vf0.kind), ("a", ViewFieldKind::Default));
+    assert_eq!((v1.name_text(vf1.name).expect("b"), vf1.kind), ("b", ViewFieldKind::Mut));
+
+    // 2. Complement `&self.{.. - b}` and `&T.{a, mut b}` + `&mut T.{.. - c}`.
+    let sig2 = crate::lower_signature(
+        "fn g(&self.{.. - b}, x: &S.{a, mut b}, y: &mut S.{.. - c}) {}",
+        Edition::E2024,
+        &mut Unix,
+        alloc,
+    )
+    .expect("lowers");
+    let v2 = sig2.view();
+    assert!(v2.diags.is_empty(), "diags:\n{}", dump_of(&sig2));
+    let rows2 = v2.rows(v2.list(crate::head::PARAMS)).expect("params");
+    let ps = Param::decode(rows2[0]).expect("self");
+    let vcs = v2.view_clause(ps.view.expect("self view")).expect("clause");
+    assert!(vcs.exclude);
+    let fself = v2.rows(vcs.fields).expect("fields");
+    assert_eq!(fself.len(), 1);
+    let vfs = v2.view_field(fself[0]).expect("vf");
+    assert_eq!((v2.name_text(vfs.name).expect("b"), vfs.kind), ("b", ViewFieldKind::Exclude));
+
+    let px = Param::decode(rows2[1]).expect("x");
+    let TypeRef::Ref { mutbl: mx, view: vx, .. } = v2.ty(px.ty.expect("ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for x");
+    };
+    assert_eq!(mx, Mutbl::Not);
+    let vcx = v2.view_clause(vx.expect("x view")).expect("clause");
+    assert!(!vcx.exclude);
+    let fx = v2.rows(vcx.fields).expect("fields");
+    assert_eq!(fx.len(), 2);
+    assert_eq!(v2.view_field(fx[1]).expect("mut b").kind, ViewFieldKind::Mut);
+
+    let py = Param::decode(rows2[2]).expect("y");
+    let TypeRef::Ref { mutbl: my, view: vy, .. } = v2.ty(py.ty.expect("ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for y");
+    };
+    assert_eq!(my, Mutbl::Mut);
+    let vcy = v2.view_clause(vy.expect("y view")).expect("clause");
+    assert!(vcy.exclude);
+}
+
+#[test]
+fn lang_2040_f1_pure_and_effect_rows_lower_and_roundtrip() {
+    use crate::columns::head;
+    use crate::machine::sig;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let s1 = signature("pub pure fn add(a: u32, b: u32) -> u32 { a + b }");
+    let v1 = s1.view();
+    assert!(v1.diags.is_empty() && v1.unhandled.is_empty(), "{}", dump_of(&s1));
+    assert_ne!(v1.head[head::FLAGS] & sig::PURE, 0);
+    assert!(v1.fn_effect_row().expect("eff").is_none());
+
+    let src2 = "fn read_file(p: &str) -> Vec<u8> ! {Alloc, Fs, Net, Panic} { Vec::new() }";
+    let s2 = signature(src2);
+    let buf2 = s2.to_record(alloc);
+    let v2 = crate::open(&buf2, src2).expect("open");
+    assert!(v2.diags.is_empty() && v2.unhandled.is_empty(), "{}", dump_of(&s2));
+    assert_eq!(v2.head[head::FLAGS] & sig::PURE, 0);
+    let er2 = v2.fn_effect_row().expect("eff").expect("has effect row");
+    assert!(!er2.is_var);
+    let entries2 = v2.rows(er2.entries).expect("entries");
+    assert_eq!(entries2.len(), 4);
+    let names2: std::vec::Vec<(&str, EffectEntryKind)> = entries2
+        .iter()
+        .map(|&n| {
+            let e = v2.effect_entry(n).expect("entry");
+            (v2.name_text(e.name).expect("name"), e.kind)
+        })
+        .collect();
+    assert_eq!(
+        names2,
+        std::vec![
+            ("Alloc", EffectEntryKind::Concrete),
+            ("Fs", EffectEntryKind::Concrete),
+            ("Net", EffectEntryKind::Concrete),
+            ("Panic", EffectEntryKind::Concrete),
+        ]
+    );
+
+    let src3 = "fn map<E>(f: pure fn(u32) -> u32 ! E) -> u32 ! {Alloc | E} { f(1) }";
+    let s3 = signature(src3);
+    let buf3 = s3.to_record(alloc);
+    let v3 = crate::open(&buf3, src3).expect("open");
+    assert!(v3.diags.is_empty() && v3.unhandled.is_empty(), "{}", dump_of(&s3));
+    let er3 = v3.fn_effect_row().expect("eff").expect("open row");
+    assert!(!er3.is_var);
+    let rows3 = v3.rows(er3.entries).expect("entries");
+    assert_eq!(rows3.len(), 2);
+    let e30 = v3.effect_entry(rows3[0]).expect("e0");
+    let e31 = v3.effect_entry(rows3[1]).expect("e1");
+    assert_eq!((v3.name_text(e30.name).expect("a"), e30.kind), ("Alloc", EffectEntryKind::Concrete));
+    assert_eq!((v3.name_text(e31.name).expect("e"), e31.kind), ("E", EffectEntryKind::RowVar));
+
+    let p0 = Param::decode(v3.rows(v3.list(head::PARAMS)).expect("params")[0]).expect("p0");
+    let TypeRef::FnPtr { pure, effects, .. } = v3.ty(p0.ty.expect("ty")).expect("fn ptr") else {
+        panic!("expected TypeRef::FnPtr");
+    };
+    assert!(pure);
+    let fp_eff = v3.effect_row(effects.expect("fn ptr eff")).expect("row");
+    assert!(fp_eff.is_var);
+    let fp_entries = v3.rows(fp_eff.entries).expect("entries");
+    assert_eq!(fp_entries.len(), 1);
+    let fe0 = v3.effect_entry(fp_entries[0]).expect("fe0");
+    assert_eq!((v3.name_text(fe0.name).expect("E"), fe0.kind), ("E", EffectEntryKind::RowVar));
+}
+
+#[test]
+fn lang_2040_f2_inline_refinement_types_lower_and_roundtrip() {
+    use crate::columns::head;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let src = "fn get(i: usize where i < len, len: usize) -> (r: u8 where r > 0) { 0 }";
+    let s = signature(src);
+    let buf = s.to_record(alloc);
+    let v = crate::open(&buf, src).expect("open");
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+
+    let params = v.rows(v.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 2);
+    let p0 = Param::decode(params[0]).expect("p0");
+    let TypeRef::Refined { base: p0_base, pred: p0_pred } = v.ty(p0.ty.expect("ty")).expect("p0 ty") else {
+        panic!("expected TypeRef::Refined for param 0, got {:?}", v.ty(p0.ty.unwrap()));
+    };
+    assert!(matches!(v.ty(p0_base), Ok(TypeRef::Path(_))));
+    let rp0 = v.refinement_pred(p0_pred).expect("rp0");
+    assert_eq!(v.text_at(rp0.pred).expect("pred text"), "i < len");
+
+    let ret_ty = TypeId(v.head_opt(head::TY).expect("ret"));
+    let TypeRef::Refined { base: r_base, pred: r_pred } = v.ty(ret_ty).expect("ret ty") else {
+        panic!("expected TypeRef::Refined for return type");
+    };
+    assert!(matches!(v.ty(r_base), Ok(TypeRef::Path(_))));
+    let rpr = v.refinement_pred(r_pred).expect("rpr");
+    assert_eq!(v.text_at(rpr.pred).expect("ret pred"), "r > 0");
+
+    // Struct field refinement + paren refinement + `T is where expr`.
+    let st_src = "struct Bounded { idx: usize where idx < 100, val: u8 }";
+    let st = signature(st_src);
+    let sv = st.view();
+    assert!(sv.diags.is_empty() && sv.unhandled.is_empty(), "{}", dump_of(&st));
+    let f0 = Field::decode(sv.rows(sv.list(head::FIELDS)).expect("fields")[0]).expect("f0");
+    let TypeRef::Refined { pred: f0_pred, .. } = sv.ty(f0.ty).expect("f0 ty") else {
+        panic!("expected TypeRef::Refined on struct field");
+    };
+    assert_eq!(sv.text_at(sv.refinement_pred(f0_pred).expect("fp").pred).expect("t"), "idx < 100");
+
+    let ta1 = signature("type Pos = (u32 where self > 0);");
+    let tv1 = ta1.view();
+    assert!(tv1.diags.is_empty() && tv1.unhandled.is_empty(), "{}", dump_of(&ta1));
+    let TypeRef::Refined { pred: tp1, .. } = tv1.ty(TypeId(tv1.head_opt(head::TY).expect("ty"))).expect("ty") else {
+        panic!("expected TypeRef::Refined on paren type alias");
+    };
+    assert_eq!(tv1.text_at(tv1.refinement_pred(tp1).expect("p").pred).expect("t"), "self > 0");
+
+    let ta2 = signature("type NonZero = u32 is where self != 0;");
+    let tv2 = ta2.view();
+    assert!(tv2.diags.is_empty() && tv2.unhandled.is_empty(), "{}", dump_of(&ta2));
+    let TypeRef::Refined { pred: tp2, .. } = tv2.ty(TypeId(tv2.head_opt(head::TY).expect("ty"))).expect("ty") else {
+        panic!("expected TypeRef::Refined on `is where` type alias");
+    };
+    assert_eq!(tv2.text_at(tv2.refinement_pred(tp2).expect("p").pred).expect("t"), "self != 0");
+
+    // Generic `where` clause remains completely unaffected.
+    let generic_sig = signature("fn f<T>(x: T) -> T where T: Copy { x }");
+    let gv = generic_sig.view();
+    assert!(gv.diags.is_empty() && gv.unhandled.is_empty(), "{}", dump_of(&generic_sig));
+    assert_eq!(gv.rows(gv.list(head::WHERE)).expect("where").len(), 1);
+    let gp0 = Param::decode(gv.rows(gv.list(head::PARAMS)).expect("params")[0]).expect("gp0");
+    assert!(matches!(gv.ty(gp0.ty.expect("ty")), Ok(TypeRef::Path(_))));
+}
+
+#[test]
+fn lang_2040_f3_prefix_views_lower_identically_to_postfix() {
+    use crate::columns::head;
+
+    let s = signature("fn step<'a>(&mut {pos} self, &{vel} other: &Body, z: &'a mut {pos, vel} Body) {}");
+    let v = s.view();
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+
+    let params = v.rows(v.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 3);
+
+    // 1. `&mut {pos} self`
+    let p0 = Param::decode(params[0]).expect("p0");
+    assert_eq!(p0.self_kind, SelfKind::Ref(Mutbl::Mut));
+    let vc0 = v.view_clause(p0.view.expect("self view")).expect("vc0");
+    assert!(!vc0.exclude);
+    let f0 = v.rows(vc0.fields).expect("f0");
+    assert_eq!(f0.len(), 1);
+    let vf0 = v.view_field(f0[0]).expect("vf0");
+    assert_eq!((v.name_text(vf0.name).expect("pos"), vf0.kind), ("pos", ViewFieldKind::Default));
+
+    // 2. `&{vel} other: &Body` -> `TypeRef::Ref { mutbl: Not, view: Some(..) }`
+    let p1 = Param::decode(params[1]).expect("p1");
+    let TypeRef::Ref { mutbl: m1, view: v1, .. } = v.ty(p1.ty.expect("p1 ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for other");
+    };
+    assert_eq!(m1, Mutbl::Not);
+    let vc1 = v.view_clause(v1.expect("other view")).expect("vc1");
+    let f1 = v.rows(vc1.fields).expect("f1");
+    assert_eq!(f1.len(), 1);
+    assert_eq!(v.name_text(v.view_field(f1[0]).expect("vf1").name).expect("vel"), "vel");
+
+    // 3. `z: &'a mut {pos, vel} Body` -> `TypeRef::Ref { mutbl: Mut, lifetime: Some('a), view: Some(..) }`
+    let p2 = Param::decode(params[2]).expect("p2");
+    let TypeRef::Ref { mutbl: m2, lifetime: l2, view: v2, .. } = v.ty(p2.ty.expect("p2 ty")).expect("ref") else {
+        panic!("expected TypeRef::Ref for z");
+    };
+    assert_eq!(m2, Mutbl::Mut);
+    assert_eq!(v.name_text(l2.expect("lifetime")).expect("'a"), "'a");
+    let vc2 = v.view_clause(v2.expect("z view")).expect("vc2");
+    let f2 = v.rows(vc2.fields).expect("f2");
+    assert_eq!(f2.len(), 2);
+    assert_eq!(v.name_text(v.view_field(f2[0]).expect("pos").name).expect("n"), "pos");
+    assert_eq!(v.name_text(v.view_field(f2[1]).expect("vel").name).expect("n"), "vel");
+
+    // 4. Mixed `&{pos, mut vel} self` keeps outer ref immutable.
+    let sm = signature("fn mixed(&{pos, mut vel} self) {}");
+    let vm = sm.view();
+    assert!(vm.diags.is_empty(), "{}", dump_of(&sm));
+    let pm = Param::decode(vm.rows(vm.list(head::PARAMS)).expect("params")[0]).expect("pm");
+    assert_eq!(pm.self_kind, SelfKind::Ref(Mutbl::Not));
+    let vcm = vm.view_clause(pm.view.expect("view")).expect("vcm");
+    let fm = vm.rows(vcm.fields).expect("fm");
+    assert_eq!(vm.view_field(fm[0]).expect("pos").kind, ViewFieldKind::Default);
+    assert_eq!(vm.view_field(fm[1]).expect("vel").kind, ViewFieldKind::Mut);
+}
+
+#[test]
+fn lang_2040_f6_comptime_fns_and_params_lower_and_roundtrip() {
+    use crate::columns::head;
+    use crate::machine::sig;
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let src = "pub pure comptime fn layout_of(comptime T: Type, align: usize) -> usize { align }";
+    let s = signature(src);
+    let buf = s.to_record(alloc);
+    let v = crate::open(&buf, src).expect("open");
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+    assert_ne!(v.head[head::FLAGS] & sig::PURE, 0);
+    assert_ne!(v.head[head::FLAGS] & sig::COMPTIME, 0);
+
+    let params = v.rows(v.list(head::PARAMS)).expect("params");
+    assert_eq!(params.len(), 2);
+    let p0 = Param::decode(params[0]).expect("p0");
+    let p1 = Param::decode(params[1]).expect("p1");
+    assert!(p0.flags.is_comptime());
+    assert!(!p1.flags.is_comptime());
+
+    let b = body(src);
+    let bv = b.view();
+    assert!(bv.diags.is_empty() && bv.unhandled.is_empty(), "{}", dump_of(&b));
+    assert_ne!(bv.head[head::FLAGS] & sig::COMPTIME, 0);
+    assert_ne!(bv.head[head::FLAGS] & sig::PURE, 0);
+}
+
+#[test]
+fn lang_2040_f7_machine_item_lowers_and_roundtrips() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = "pub machine Conn { \
+        #[entry] \
+        state Idle { \
+            on Connect => Open, \
+            on Abort => Closed, \
+        } \
+        state Open(fd: u32) { \
+            #[cancel] \
+            on Close if ready => Closed { cleanup(); } \
+            on Send -> Open, \
+        } \
+        state Closed; \
+        fn helper(&self) {} \
+    }";
+    let s = signature(src);
+    let buf = s.to_record(alloc);
+    let v = crate::open(&buf, src).expect("open");
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+
+    let mi = v.machine_item().expect("decode").expect("machine item");
+    assert_eq!(v.name_text(mi.name.expect("name")).expect("t"), "Conn");
+    let states = v.rows(mi.states).expect("states");
+    assert_eq!(states.len(), 3);
+
+    let st0 = v.machine_state(states[0]).expect("st0");
+    assert_eq!(v.name_text(st0.name).expect("Idle"), "Idle");
+    assert!(!st0.is_terminal);
+    assert_eq!(v.rows(st0.attrs).expect("attrs").len(), 1);
+    let tr0 = v.rows(st0.transitions).expect("tr0");
+    assert_eq!(tr0.len(), 2);
+    let t00 = v.machine_transition(tr0[0]).expect("t00");
+    assert_eq!(v.name_text(t00.event).expect("ev"), "Connect");
+    assert_eq!(v.name_text(t00.target).expect("tgt"), "Open");
+    assert!(!t00.has_guard && !t00.has_body);
+
+    let st1 = v.machine_state(states[1]).expect("st1");
+    assert_eq!(v.name_text(st1.name).expect("Open"), "Open");
+    let tr1 = v.rows(st1.transitions).expect("tr1");
+    assert_eq!(tr1.len(), 2);
+    let t10 = v.machine_transition(tr1[0]).expect("t10");
+    assert_eq!(v.name_text(t10.event).expect("ev"), "Close");
+    assert_eq!(v.name_text(t10.target).expect("tgt"), "Closed");
+    assert!(t10.has_guard && t10.has_body);
+    assert_eq!(v.rows(t10.attrs).expect("attrs").len(), 1);
+
+    let st2 = v.machine_state(states[2]).expect("st2");
+    assert_eq!(v.name_text(st2.name).expect("Closed"), "Closed");
+    assert!(st2.is_terminal);
+    assert!(v.rows(st2.transitions).expect("tr2").is_empty());
+
+    let helpers = v.rows(mi.items).expect("helpers");
+    assert_eq!(helpers.len(), 1);
+    let h0 = v.local_item(helpers[0]).expect("h0");
+    assert_eq!(v.name_text(h0.name.expect("helper")).expect("t"), "helper");
+}
+
+#[test]
+fn lang_2040_rule4_contextual_keywords_backwards_compat() {
+    use crate::columns::head;
+    use crate::machine::sig;
+
+    let src = "fn pure(comptime: u32, machine: u32) -> u32 { let pure = comptime + machine; pure }";
+    let s = signature(src);
+    let v = s.view();
+    assert!(v.diags.is_empty() && v.unhandled.is_empty(), "{}", dump_of(&s));
+    assert_eq!(v.head[head::FLAGS] & (sig::PURE | sig::COMPTIME), 0);
+    for &row in v.rows(v.list(head::PARAMS)).expect("params") {
+        let p = Param::decode(row).expect("param");
+        assert!(!p.flags.is_comptime());
+    }
+    let b = body(src);
+    let bv = b.view();
+    assert!(bv.diags.is_empty() && bv.unhandled.is_empty(), "{}", dump_of(&b));
 }

@@ -39,12 +39,22 @@ pub(super) fn with_store<R>(io: &Io, f: impl for<'m, 'r, 's> FnOnce(&bstd::Cx, &
     let fs = io.need_fs().expect("files");
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
-    let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home, opts.place.max_store_bytes, &root, opts.place.checkout, phases.clock(), &err, opts.heap).expect("the store opens");
-    let mut store = crate::store::CommandStore::new(&cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), &err, erased.handle()).expect("the command's store");
+    let opened = match crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), opts.place.max_store_bytes, &root, opts.place.checkout, phases.clock(), &err, opts.heap) {
+        Ok(v) => v,
+        Err(e) => panic!("the store opens: {e:?}"),
+    };
+    let mut store = match crate::store::CommandStore::new(&cx, &opened.lent, false, opened.open_ns, None, phases.clock().clone(), &err, erased.handle()) {
+        Ok(v) => v,
+        Err(e) => panic!("the command's store: {e:?}"),
+    };
     let out = f(&cx, &mut store, &opts, &opened.lent);
-    crate::store::Store::after_answer(&mut store, &cx, &mut blaze_drive::profile::Profile::default()).expect("the store commits");
+    if let Err(e) = crate::store::Store::after_answer(&mut store, &cx, &mut blaze_drive::profile::Profile::default()) {
+        panic!("the store commits: {e:?}");
+    }
     drop(store);
-    crate::store::after_answer_printed(&cx, opened.lent, &opened.home, false, phases.clock(), &err).expect("after the answer");
+    if let Err(e) = crate::store::after_answer_printed(&cx, opened.lent, &opened.home, false, phases.clock(), &err) {
+        panic!("after the answer: {e:?}");
+    }
     out
 }
 
@@ -396,7 +406,7 @@ pub(super) fn commit(last: &AnswerView<'_>, counts: Counts, plant: Plant, tree: 
     }
     assert!(next.moved().count() <= puts.len(), "a request moves at most the cells its rows define");
     let counts = next.counts();
-    let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: counts.findings, owed: 0 };
+    let facts = Facts { files: counts.files, printed: Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, findings: counts.findings, owed: 0 };
     let effects = next.finish(tree, &summary(&facts), &LinesKey([0; 32])).expect("the commit");
     let mut sink = Recording::default();
     match write_effects(&mut sink, names, &effects, alloc) {
@@ -509,7 +519,7 @@ fn a_delta_pins_its_result_and_the_carried_payloads() {
     let names_record = Key(digest(1, 0));
     let expansion = Key(digest(2, 0));
     let lines = Key(digest(3, 0));
-    let facts = Facts { files: 0, printed: Printed { names: true, bodies_whole: true, replayable: true }, findings: 0, owed: 1 };
+    let facts = Facts { files: 0, printed: Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, findings: 0, owed: 1 };
     let old_owed = with_store(&io, |cx, store, opts, lent| {
         let alloc = opts.heap.alloc();
         let scope = scope_record(krate, &[expansion], alloc);
@@ -693,6 +703,42 @@ fn a_page_index_refuses_a_names_record_the_store_lacks() {
     match refused {
         crate::engine_answer_rows::PublishError::ScopeRecord { record, why: crate::engine_answer_rows::ScopeRecordWhy::Missing } if record == names_record => {}
         refused => panic!("refused naming the record: {refused}"),
+    }
+}
+
+/// Bottom-up Merkle guard: a page whose `CrateScope` record exists in the store while one of its
+/// expansion child records is missing is refused by name (`ScopeRecordWhy::MissingChild`), and
+/// neither `beside_key(names_record)` nor `beside_key(page)` is written to the store.
+#[test]
+fn a_page_index_refuses_a_names_record_whose_child_expansion_is_missing() {
+    let io = Io::simulated(SimWorld::new(15, Limits::USUAL));
+    let krate = Name::new(Kind::CrateScope, ContentId([7; 32]));
+    let page = Key(digest(1, 0));
+    let names_record = Key(digest(2, 0));
+    let present_exp = Key(digest(3, 0));
+    let missing_exp = Key(digest(4, 0));
+    let refused = with_store(&io, |cx, store, opts, lent| {
+        let scope = scope_record(krate, &[present_exp, missing_exp], opts.heap.alloc());
+        for (key, bytes) in [(page, b"page".as_slice()), (names_record, scope.as_slice()), (present_exp, b"exp1")] {
+            store.put(cx, key, bytes).expect("store present records");
+        }
+        let err = publish_page(cx, store, opts, lent, page, (krate, names_record)).expect_err("missing expansion child must be refused");
+        assert!(
+            lent.get(&blaze_cas::plain::beside_key(blaze_cas::Key(names_record.0))).expect("probe names beside").is_none(),
+            "missing child must not publish beside_key(names_record)"
+        );
+        assert!(
+            lent.get(&blaze_cas::plain::beside_key(blaze_cas::Key(page.0))).expect("probe page beside").is_none(),
+            "missing child must not publish beside_key(page)"
+        );
+        err
+    });
+    match refused {
+        crate::engine_answer_rows::PublishError::ScopeRecord {
+            record,
+            why: crate::engine_answer_rows::ScopeRecordWhy::MissingChild { child },
+        } if record == names_record && child == missing_exp => {}
+        other => panic!("expected MissingChild naming {missing_exp:?}, got: {other}"),
     }
 }
 

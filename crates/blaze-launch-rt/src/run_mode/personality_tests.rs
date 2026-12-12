@@ -15,12 +15,15 @@
 //! that fn's entry thunk.
 
 use blaze_code::eh::EhError;
-use blaze_code::record::{CodeRecord, Pad, Site, SiteKind, Space, Symbol, Target};
-use blaze_code::unwind::{Action, Frame};
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::unwind::{Action, Frame, Row};
+use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
 use blaze_launch::wire::{List, RecordId};
 use blaze_launch::{Slot, Thread, Tier};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap;
+use crate::guarded::{Guarded, guard};
 use blaze_run::{Nanos, SlotId};
 
 use super::{Act, Event, Memory, Outside, Placing, Plant, RecordSource, RunMode, RunModeError, ThreadKey};
@@ -53,30 +56,32 @@ const ABSPTR: u8 = 0x00;
 /// at the `ret` at 12 as a cleanup (what blaze-build's `call_unwinding` makes for a call with a
 /// value live across it).
 fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+    let mut r = Emitted::new_in(alloc);
     for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
         r.code.extend_from_slice(&inst.to_le_bytes());
     }
     let g = r.target(Target { space: Space::Func, symbol: G });
-    r.sites.push(Site { at: 0, kind: SiteKind::Call, target: g, addend: 0 });
-    r.frame = Frame::PLAIN.word().expect("the plain frame has a word");
-    r.pads.push(Pad { start: 8, len: 4, landing: 12, action: Action::Cleanup.code() });
-    let sealed = r.seal().expect("the record seals");
+    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target: g, addend: 0 });
+    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target: g, addend: 0 });
+    r.unwind_frame = Some(Frame::PLAIN);
+    r.unwind.push(Row { start: 8, len: 4, landing: 12, action: Action::Cleanup });
+    declare(&mut r, &BasicDeclares).expect("the record declares");
+    let sealed = seal(r).expect("the record seals");
     let mut out = Vec::new_in(alloc);
-    sealed.encode(&mut out);
+    encode(&sealed, &mut out);
     out
 }
 
 /// The store: one record.
 struct One {
     id: RecordId,
-    bytes: AVec<'static, u8>,
+    bytes: Guarded<'static, cap::Vec<u8>>,
 }
 
 impl RecordSource for One {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
         match id == self.id {
-            true => Ok(&self.bytes),
+            true => Ok(self.bytes.get().0.as_slice()),
             false => Err(RunModeError::Missing { record: id, errno: 2 }),
         }
     }
@@ -85,15 +90,15 @@ impl RecordSource for One {
 /// The memory: the stubs written, and the entry bytes each Copy step wrote, by slot.
 struct Sim {
     next: u64,
-    stubbed: AVec<'static, SlotId>,
-    entries: AVec<'static, (SlotId, AVec<'static, u8>)>,
-    registered: AVec<'static, SlotId>,
+    stubbed: Guarded<'static, cap::Vec<SlotId>>,
+    entries: Guarded<'static, cap::Vec<(SlotId, Guarded<'static, cap::Vec<u8>>)>>,
+    registered: Guarded<'static, cap::Vec<SlotId>>,
     alloc: Alloc<'static>,
 }
 
 impl Memory for Sim {
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError> {
-        self.stubbed.push(slot);
+        with alloc = self.alloc { self.stubbed.get_mut().0.push(slot); }
         Ok(())
     }
 
@@ -128,12 +133,11 @@ impl Memory for Sim {
         match step {
             Step::Copy => {
                 if let Some((_, bytes, _)) = placing.entry {
-                    let mut kept = Vec::new_in(self.alloc);
-                    kept.extend_from_slice(bytes);
-                    self.entries.push((placing.slot, kept));
+                    let kept = guard(with alloc = self.alloc { cap::Vec::from_slice(bytes) }, self.alloc);
+                    with alloc = self.alloc { self.entries.get_mut().0.push((placing.slot, kept)); }
                 }
             }
-            Step::Register => self.registered.push(placing.slot),
+            Step::Register => with alloc = self.alloc { self.registered.get_mut().0.push(placing.slot) },
             Step::Flush | Step::Store => {}
         }
         Ok(())
@@ -174,12 +178,19 @@ struct Seen {
 fn run(bind: bool) -> Seen {
     let alloc = Alloc::global();
     let bytes = record(alloc);
-    let source = One { id: RecordId(blaze_blake3::hash(&bytes)), bytes };
+    let source = One {
+        id: RecordId(blaze_blake3::hash(&bytes)),
+        bytes: guard(with alloc = alloc {
+            let mut owned = cap::Vec::with_capacity(bytes.len());
+            owned.extend_from_iter(bytes);
+            owned
+        }, alloc),
+    };
     let mut memory = Sim {
         next: AREA,
-        stubbed: Vec::new_in(alloc),
-        entries: Vec::new_in(alloc),
-        registered: Vec::new_in(alloc),
+        stubbed: guard(cap::Vec::new(), alloc),
+        entries: guard(cap::Vec::new(), alloc),
+        registered: guard(cap::Vec::new(), alloc),
         alloc,
     };
     let mut mode = RunMode::new(alloc);
@@ -216,11 +227,14 @@ fn run(bind: bool) -> Seen {
             }
             Act::Wake { .. } => {}
             Act::Promote { .. } => panic!("the personality tests publish no optimized record"),
+            Act::InstallOsr { .. } => panic!("the personality tests install no OSR entry"),
             Act::Stop(stop) => panic!("the run stopped: {stop:?}"),
             Act::Native { record } => panic!("the personality tests send no native library: {record:?}"),
             Act::Statics => panic!("the personality tests send no static"),
             Act::ThreadLocals => panic!("the personality tests send no thread-local"),
             Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory).expect("hook"),
+            Act::HotPatch => mode.apply_hot_patch(&source, &mut memory, Plant::None).expect("hot patch"),
+            Act::UpdateBlob => mode.apply_update_blob(&mut memory).expect("update blob"),
         }
     }
     Seen { placed, memory, p_local }
@@ -261,17 +275,17 @@ fn a_landing_record_is_refused_before_the_personality_and_names_its_thunk_after(
         Err(RunModeError::Eh { record, why: EhError::NoPersonality }) => record,
         other => panic!("before `Personality` a landing record must be refused as NoPersonality, got {other:?}"),
     };
-    assert!(before.memory.entries.is_empty(), "nothing copied for the refused record");
-    assert!(before.memory.registered.is_empty(), "nothing registered for the refused record");
+    assert!(before.memory.entries.get().0.is_empty(), "nothing copied for the refused record");
+    assert!(before.memory.registered.get().0.is_empty(), "nothing registered for the refused record");
 
     let after = run(true);
     assert_eq!(after.placed, Ok(()), "after `Personality` record {record:?} places");
-    assert_eq!(after.memory.registered.as_slice(), &[SlotId(0)], "f's entry registered once");
-    assert_eq!(after.memory.entries.len(), 1, "one entry copied");
-    let (slot, entry) = &after.memory.entries[0];
+    assert_eq!(after.memory.registered.get().0.as_slice(), &[SlotId(0)], "f's entry registered once");
+    assert_eq!(after.memory.entries.get().0.len(), 1, "one entry copied");
+    let (slot, entry) = &after.memory.entries.get().0[0];
     assert_eq!(*slot, SlotId(0), "the entry is f's");
-    assert!(after.memory.stubbed.contains(&after.p_local), "the personality's slot has its stub and thunk");
-    let named = cie_personality(entry);
+    assert!(after.memory.stubbed.get().0.contains(&after.p_local), "the personality's slot has its stub and thunk");
+    let named = cie_personality(entry.get().0.as_slice());
     assert_eq!(named, after.memory.thunk(after.p_local), "the CIE names the personality slot's entry thunk");
     assert_ne!(named, after.memory.thunk(SlotId(0)), "not f's own thunk");
 

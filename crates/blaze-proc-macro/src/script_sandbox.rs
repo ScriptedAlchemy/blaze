@@ -1,5 +1,5 @@
 //! A build script's view of the world: WASI preview 1 answered as Cargo's environment, with no
-//! ambient authority (docs/v2/plan/design/build-scripts.md).
+//! ambient authority (docs/plan/design/build-scripts.md).
 //!
 //! - The package's tree is served read-only at what the crate sees (decision D96,
 //!   [`ScriptRoot`]): a dependency's package at `/package`, a member's workspace at
@@ -20,21 +20,32 @@
 //!   blaze (`blaze_build_script::probe`), a C toolchain program by the C mode, anything else is
 //!   refused. A refusal stops the script: it never returns an error the script could swallow.
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+#![blaze::host_glue]
+
+#[cfg(not(unix))]
+use std::{
+    io::{self, ErrorKind},
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_build_script::git::{self, GitFiles};
 use blaze_build_script::probe::{self, Row, Table};
 use blaze_build_script::probe_ask::{self, Ask, Snippet, Verdict};
-use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
+use blaze_expand::seen::RepoDirError;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
-use blaze_wasi::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
+use crate::vfs::{Answer, Dirent, Errno, Filestat, Filetype, Open, ROOT_FD, Stop, System};
 
-pub use crate::sandbox::Read;
+pub use crate::sandbox::{Read, ScriptRoot};
 
 /// The overflow observation names the first subject past this bound.
 pub const READS_CAP: usize = 1 << 16;
@@ -42,58 +53,6 @@ pub const READS_CAP: usize = 1 << 16;
 /// A script's read-only view of its `links` dependencies' files (brief S1).
 pub mod dep_mount;
 use dep_mount::DepViews;
-
-/// What a script sees as its package's root (decisions D96, D230), owned for [`Script`]: a
-/// registry dependency's package is the tree, served at `/package`; a git dependency's
-/// repository is the tree, served at `/repo`, the package at its dir in it; a member's
-/// workspace is the tree, served at `/workspace`, the member at its dir in it. Read only
-/// through [`ScriptRoot::seen`], so the mount points keep one home (`blaze_expand::seen`, rule
-/// 30) and a dependency is never mistaken for a workspace's root package (both had the folder
-/// `""`; rule 76).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScriptRoot {
-    at: RootAt,
-}
-
-/// Where [`ScriptRoot`]'s tree is: each dir checked by `SeenRoot::git` or `SeenRoot::member`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RootAt {
-    Package,
-    Git(Arc<str>),
-    Member(Arc<str>),
-}
-
-impl blaze_own::Share for ScriptRoot {}
-
-impl ScriptRoot {
-    /// A registry or toolchain dependency's script: it sees `/package`.
-    pub const fn package() -> ScriptRoot {
-        ScriptRoot { at: RootAt::Package }
-    }
-
-    /// A git dependency's script, its package at `dir` in its repository (`""`: at its root):
-    /// it sees `/repo/<dir>` with the repository at `/repo` (D230); a `dir` that is not a
-    /// plain path under it is refused by name.
-    pub fn git(dir: &str) -> Result<ScriptRoot, RepoDirError<'_>> {
-        SeenRoot::git(dir)?;
-        Ok(ScriptRoot { at: RootAt::Git(Arc::from(dir)) })
-    }
-
-    /// A workspace member's script at `dir` under the workspace (`""`: its root package); a
-    /// `dir` that is not a plain path under it is refused by name.
-    pub fn member(dir: &str) -> Result<ScriptRoot, MemberDirError<'_>> {
-        SeenRoot::member(dir)?;
-        Ok(ScriptRoot { at: RootAt::Member(Arc::from(dir)) })
-    }
-
-    pub fn seen(&self) -> SeenRoot<'_> {
-        match &self.at {
-            RootAt::Package => SeenRoot::Package,
-            RootAt::Git(dir) => SeenRoot::Git { dir },
-            RootAt::Member(dir) => SeenRoot::Member { dir },
-        }
-    }
-}
 
 /// Why a fetched package's record gives its script no tree ([`fetched_tree`]).
 #[derive(Debug)]
@@ -323,13 +282,13 @@ pub enum Tree {
 impl blaze_own::Share for Tree {}
 
 /// A file or a folder of the tree.
-enum Node<'t> {
+pub(crate) enum Node<'t> {
     File(Cow<'t, [u8]>),
     Folder(Vec<(Vec<u8>, Filetype)>),
 }
 
 #[derive(Debug)]
-enum TreeFault {
+pub(crate) enum TreeFault {
     Outside(PathBuf),
     Special(PathBuf),
     Submodule { path: PathBuf, submodule: PathBuf, commit: [u8; 20] },
@@ -374,7 +333,7 @@ fn disk_node(root: &RealRoot, rel: &str, plant: impl blaze_own::planted::Planted
     }
     // blaze's own folder and cargo's tagged build folder are no part of the checkout a script
     // sees (blaze_build_script::served): absent, reached by name or through a link. Without
-    // this a run read `.blaze/v2/profile.txt`, which every command rewrites (turso c1851p).
+    // this a run read `.blaze/profile.txt`, which every command rewrites (turso c1851p).
     if let Some(std::path::Component::Normal(first)) = real.strip_prefix(root.path()).ok().and_then(|inner| inner.components().next())
         && !served_at_root(root, first.as_encoded_bytes())
     {
@@ -527,7 +486,7 @@ impl Tree {
 
     /// What `rel` is: its bytes or its entries; `None` when absent. `Err`: a link out of the
     /// tree, or a path inside an unpopulated git submodule.
-    fn node(&self, rel: &str) -> Result<Option<Node<'_>>, TreeFault> {
+    pub(crate) fn node(&self, rel: &str) -> Result<Option<Node<'_>>, TreeFault> {
         match self {
             Tree::Dir(root) => {
                 let fault = |op, error| TreeFault::Io { path: PathBuf::from(rel), op, error };
@@ -668,6 +627,18 @@ pub enum Refusal {
     Spawn(SpawnRefusal),
     /// A wait (`poll_oneoff`).
     Wait,
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Refusal::Path(why) => f.write_str(why),
+            Refusal::OutDir(why) => f.write_str(why),
+            Refusal::Output(why) => f.write_str(why),
+            Refusal::Spawn(why) => write!(f, "{why}"),
+            Refusal::Wait => f.write_str("waited (`poll_oneoff`), which a build script may not"),
+        }
+    }
 }
 
 /// A spawn the sandbox does not answer.
@@ -1422,50 +1393,77 @@ impl ScriptSandbox {
             crate::spawn_route::Route::NotFound => {
                 return Err(self.refuse(Refusal::Spawn(SpawnRefusal::NotFoundUnasked { program: program.clone(), args: owned() })));
             }
-            crate::spawn_route::Route::Rustc if self.script.probes.is_some() => {
-                let probes = self.script.probes.as_ref().map(blaze_own::Share::share).expect("the arm's guard: the checker is on");
-                self.checked_probe(&probes, &args_text, &spawned, args)?
-            }
-            crate::spawn_route::Route::Rustc => match probe_ask::classify(&args_text, alloc) {
-                Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
-                Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
-                // `--print cfg` and the rest: the target's cfg rows are the toolchain record's,
-                // not handed to the script host yet; refused by name, never guessed.
-                Ok(Ask::Print { .. }) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() }))),
-                Ok(Ask::Compile(compile)) => {
-                    let script_cwd;
-                    let cwd = match spawned.cwd.as_deref() {
-                        Some(cwd) => cwd,
-                        None => {
-                            script_cwd = self.script.cwd();
-                            &script_cwd
+            crate::spawn_route::Route::Rustc => {
+                let env = crate::spawn_route::child_env(&self.script.env, &spawned);
+                let bootstrap_gated = env.iter().any(|(k, v)| k == "RUSTC_BOOTSTRAP" && v == "-1");
+                if bootstrap_gated && let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
+                    self.checked_probe(&probes, &args_text, &spawned, args)?
+                } else {
+                    match probe_ask::classify(&args_text, alloc) {
+                        Err(refused) => return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcLine { args: owned(), at: refused.at, why: refused.why }))),
+                        Ok(Ask::Version { verbose }) => (0, probe::version(verbose, &self.script.host, alloc).as_bytes().to_vec(), Vec::new()),
+                        Ok(Ask::Print { what, target }) => {
+                            let env_refs: Vec<(&str, &str)> =
+                                self.script.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                            match crate::script::answer_rustc_print(
+                                what,
+                                target,
+                                &self.script.host,
+                                &self.script.target,
+                                &env_refs,
+                                &args_text,
+                            ) {
+                                Ok(text) => (0, text.into_bytes(), Vec::new()),
+                                Err(_) => {
+                                    if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
+                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                    } else {
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                                    }
+                                }
+                            }
                         }
-                    };
-                    let owned_bytes;
-                    let bytes: Option<&[u8]> = match compile.input {
-                        Snippet::Stdin => Some(spawned.stdin.as_slice()),
-                        Snippet::File(path) => {
-                            owned_bytes = self.snippet_file(cwd, path)?;
-                            owned_bytes.as_deref()
-                        }
-                    };
-                    let Some(bytes) = bytes else {
-                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
-                    };
-                    // probe_ask.rs: no output file is written; every probe of tempo's reads
-                    // only the status.
-                    let answered = probe_ask::answer(&compile, &self.script.host, bytes, &Table { rows: &self.script.table });
-                    match answered.verdict {
-                        Verdict::Accepted(_) => (0, Vec::new(), Vec::new()),
-                        Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
-                        Verdict::Unanswered(_) => {
-                            let snippet = String::from_utf8_lossy(bytes).into_owned();
-                            let (key, target) = (answered.key, answered.target.to_owned());
-                            return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: owned(), snippet, target })));
+                        Ok(Ask::Compile(compile)) => {
+                            let script_cwd;
+                            let cwd = match spawned.cwd.as_deref() {
+                                Some(cwd) => cwd,
+                                None => {
+                                    script_cwd = self.script.cwd();
+                                    &script_cwd
+                                }
+                            };
+                            let owned_bytes;
+                            let bytes: Option<&[u8]> = match compile.input {
+                                Snippet::Stdin => Some(spawned.stdin.as_slice()),
+                                Snippet::File(path) => {
+                                    owned_bytes = self.snippet_file(cwd, path)?;
+                                    owned_bytes.as_deref()
+                                }
+                            };
+                            let Some(bytes) = bytes else {
+                                return Err(self.refuse(Refusal::Spawn(SpawnRefusal::RustcArgs { args: owned() })));
+                            };
+                            // Static fast table first (pinned TEMPO + trivial inner-attribute
+                            // decider); any unanswered probe falls through to Blaze's front-end
+                            // `ScriptProbes` checker + CAS store (Issue #2909).
+                            let answered = probe_ask::answer(&compile, &self.script.host, bytes, &Table { rows: &self.script.table });
+                            match answered.verdict {
+                                Verdict::Accepted(_) => (0, Vec::new(), Vec::new()),
+                                Verdict::Rejected(rejection) => (1, Vec::new(), rejection.stderr(&compile, bytes, alloc).as_bytes().to_vec()),
+                                Verdict::Unanswered(_) => {
+                                    if let Some(probes) = self.script.probes.as_ref().map(blaze_own::Share::share) {
+                                        self.checked_probe(&probes, &args_text, &spawned, args)?
+                                    } else {
+                                        let snippet = String::from_utf8_lossy(bytes).into_owned();
+                                        let (key, target) = (answered.key, answered.target.to_owned());
+                                        return Err(self.refuse(Refusal::Spawn(SpawnRefusal::CannotAnswerYet { key, args: owned(), snippet, target })));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            },
+            }
             crate::spawn_route::Route::CargoVersion => (0, probe::cargo_version(alloc).as_bytes().to_vec(), Vec::new()),
             crate::spawn_route::Route::Git => {
                 let Some(owned_words) = git_words(name, &args_text) else {
@@ -1615,19 +1613,21 @@ pub fn git_answer(tree: &Tree, folder: &str, words: &[&str], alloc: Alloc<'_>) -
 /// The nearest marker consumed by git.rs `find`, relative to the granted tree.
 /// A .git directory without a readable HEAD does not bind the question.
 pub fn status_scope<'f>(tree: &Tree, mut folder: &'f str, alloc: Alloc<'_>) -> &'f str {
-    let mut marker = blaze_own::String::new_in(alloc);
-    while !folder.is_empty() {
-        marker.clear();
-        marker.push_str(folder);
-        marker.push_str("/.git");
-        if !matches!(tree.file_bytes(&marker), Ok(None)) {
-            break;
+    let mut marker = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
+    with alloc = alloc {
+        while !folder.is_empty() {
+            marker.0.clear();
+            marker.0.push_str(folder);
+            marker.0.push_str("/.git");
+            if !matches!(tree.file_bytes(&marker.0), Ok(None)) {
+                break;
+            }
+            marker.0.push_str("/HEAD");
+            if !matches!(tree.file_bytes(&marker.0), Ok(None)) {
+                break;
+            }
+            folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
-        marker.push_str("/HEAD");
-        if !matches!(tree.file_bytes(&marker), Ok(None)) {
-            break;
-        }
-        folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
     }
     folder
 }
@@ -1637,7 +1637,7 @@ pub fn scope_answer(work: &str) -> ContentId {
 }
 
 /// The validated words as a read's subject, using the command's existing buffer.
-fn git_subject(folder: &str, mut command: String) -> String {
+pub(crate) fn git_subject(folder: &str, mut command: String) -> String {
     command.reserve("git:\n".len() + folder.len());
     command.insert(0, '\n');
     command.insert_str(0, folder);
@@ -1666,7 +1666,7 @@ pub(crate) struct GitView<'s> {
     tree: &'s Tree,
     reads: Option<&'s mut Vec<Read>>,
     /// Folders (relative to the root) proven real by `lstat`; sorted by bytes.
-    real_folders: blaze_own::AVec<'s, blaze_own::AString<'s>>,
+    real_folders: crate::guarded::Guarded<'s, blaze_own::cap::Vec<crate::guarded::Guarded<'s, blaze_own::cap::String>>>,
     fault: Option<git::Refused>,
     counts: GitCounts,
 }
@@ -1694,7 +1694,13 @@ impl<'s> GitView<'s> {
     }
 
     fn for_fact(tree: &'s Tree, alloc: Alloc<'s>) -> Self {
-        GitView { tree, reads: None, real_folders: blaze_own::Vec::new_in(alloc), fault: None, counts: GitCounts::default() }
+        GitView {
+            tree,
+            reads: None,
+            real_folders: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            fault: None,
+            counts: GitCounts::default(),
+        }
     }
 
     /// A read of `rel` counted when it is an ignore file.
@@ -1721,7 +1727,7 @@ impl<'s> GitView<'s> {
         }
         for (end, _) in rel.match_indices('/') {
             let folder = &rel[..end];
-            let Err(at) = self.real_folders.binary_search_by(|known| known.as_bytes().cmp(folder.as_bytes())) else { continue };
+            let Err(at) = self.real_folders.0.binary_search_by(|known| known.0.as_bytes().cmp(folder.as_bytes())) else { continue };
             match std::fs::symlink_metadata(root.join(folder)) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(meta) if meta.file_type().is_symlink() => return Reach::ThroughLink,
@@ -1732,8 +1738,11 @@ impl<'s> GitView<'s> {
                     return Reach::Absent;
                 }
             }
-            let alloc = *self.real_folders.allocator();
-            self.real_folders.insert(at, blaze_own::String::from_str_in(folder, alloc));
+            let alloc = self.real_folders.1;
+            with alloc = alloc {
+                let known = crate::guarded::guard(blaze_own::cap::String::from_str(folder), alloc);
+                self.real_folders.0.insert_shift(at, known);
+            }
         }
         Reach::At(root.join(rel))
     }
@@ -1832,7 +1841,6 @@ impl GitFiles for GitView<'_> {
         let tree: &Tree = self.tree;
         match tree {
             Tree::Dir(root) => {
-                use std::os::unix::fs::FileExt;
                 let Some(path) = self.inside(root, rel) else { return false };
                 // The last part is not followed either: a link here is not a file.
                 if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
@@ -1844,7 +1852,52 @@ impl GitFiles for GitView<'_> {
                     return false;
                 }
                 into.resize(start + len, 0);
-                if file.read_exact_at(&mut into[start..], at).is_err() {
+                #[cfg(unix)]
+                let read_ok = {
+                    use std::os::unix::fs::FileExt;
+                    match into.get_mut(start..) {
+                        Some(dst) => file.read_exact_at(dst, at).is_ok(),
+                        None => false,
+                    }
+                };
+                #[cfg(windows)]
+                let read_ok = {
+                    let mut filled = 0usize;
+                    let mut ok = true;
+                    while filled < len {
+                        let off = match u64::try_from(filled) {
+                            Ok(n) => match at.checked_add(n) {
+                                Some(off) => off,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            Err(_err) => {
+                                ok = false;
+                                break;
+                            }
+                        };
+                        let Some(dst) = into.get_mut(start + filled..) else {
+                            ok = false;
+                            break;
+                        };
+                        match file.seek_read(dst, off) {
+                            Ok(0) => {
+                                ok = false;
+                                break;
+                            }
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_err) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok
+                };
+                if !read_ok {
                     into.truncate(start);
                     return false;
                 }
@@ -1863,7 +1916,6 @@ impl GitFiles for GitView<'_> {
         let tree: &Tree = self.tree;
         match tree {
             Tree::Dir(root) => {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
                 let meta = match std::fs::symlink_metadata(self.inside(root, rel)?) {
                     Ok(meta) => meta,
                     Err(error) if missing(&error) => return None,
@@ -1878,16 +1930,55 @@ impl GitFiles for GitView<'_> {
                     t if t.is_file() => git::FileKind::File,
                     _ => git::FileKind::Other,
                 };
-                Some(git::FileStat {
-                    kind,
-                    size: meta.len(),
-                    mtime: (meta.mtime(), meta.mtime_nsec() as u32),
-                    ctime: (meta.ctime(), meta.ctime_nsec() as u32),
-                    ino: meta.ino(),
-                    uid: meta.uid(),
-                    gid: meta.gid(),
-                    executable: meta.permissions().mode() & 0o100 != 0,
-                })
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    Some(git::FileStat {
+                        kind,
+                        size: meta.len(),
+                        mtime: (meta.mtime(), meta.mtime_nsec() as u32),
+                        ctime: (meta.ctime(), meta.ctime_nsec() as u32),
+                        ino: meta.ino(),
+                        uid: meta.uid(),
+                        gid: meta.gid(),
+                        executable: meta.permissions().mode() & 0o100 != 0,
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    let to_unix = |t: io::Result<SystemTime>| -> (i64, u32) {
+                        match t {
+                            Ok(st) => match st.duration_since(UNIX_EPOCH) {
+                                Ok(d) => {
+                                    let secs = match i64::try_from(d.as_secs()) {
+                                        Ok(s) => s,
+                                        Err(_err) => i64::MAX,
+                                    };
+                                    (secs, d.subsec_nanos())
+                                }
+                                Err(e) => {
+                                    let d = e.duration();
+                                    let secs = match i64::try_from(d.as_secs()) {
+                                        Ok(s) => s,
+                                        Err(_err) => i64::MAX,
+                                    };
+                                    (-secs, d.subsec_nanos())
+                                }
+                            },
+                            Err(_err) => (0, 0),
+                        }
+                    };
+                    Some(git::FileStat {
+                        kind,
+                        size: meta.len(),
+                        mtime: to_unix(meta.modified()),
+                        ctime: to_unix(meta.created()),
+                        ino: 0,
+                        uid: 0,
+                        gid: 0,
+                        executable: false,
+                    })
+                }
             }
             Tree::Mem { .. } => match self.tree.node(rel) {
                 Ok(Some(Node::File(bytes))) => Some(git::FileStat { kind: git::FileKind::File, size: bytes.len() as u64, mtime: (0, 0), ctime: (0, 0), ino: 0, uid: 0, gid: 0, executable: false }),
@@ -2212,7 +2303,7 @@ impl System for ScriptSandbox {
         }
     }
 
-    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<&[u8]> {
+    fn readlink(&mut self, _at: u32, _path: &[u8]) -> Answer<Vec<u8>> {
         Ok(Err(Errno::INVAL))
     }
 

@@ -140,11 +140,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     }
 }
 
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&c| c == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
 /// One pure scalar integer e-node inside a single basic block's e-graph.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ENode {
@@ -539,6 +534,8 @@ fn a64_node_cost<A: Allocator>(
 
 /// Runs one round of AArch64-oriented rewrite rules across all active e-classes.
 fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
+    let wave_allocator = blaze_own::Erased::new(eg.alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut unions: Vec<(EId, EId), A> = Vec::new_in(eg.alloc);
     let num_classes = eg.classes.len();
 
@@ -753,25 +750,31 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                     }
 
                     // 3. Structural multi-node rewrites: factoring, associativity, De Morgan, cancellation.
-                    let mut a_nodes: Vec<ENode, A> = Vec::new_in(eg.alloc);
-                    let mut b_nodes: Vec<ENode, A> = Vec::new_in(eg.alloc);
+                    let mut a_nodes = blaze_own::LinearGuard::new(
+                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                        move |v: blaze_own::cap::Vec<ENode>| with alloc = wave_alloc { v.free() },
+                    );
+                    let mut b_nodes = blaze_own::LinearGuard::new(
+                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                        move |v: blaze_own::cap::Vec<ENode>| with alloc = wave_alloc { v.free() },
+                    );
                     if let Some(cls) = eg.classes.get(to_idx(ra)) {
-                        a_nodes.extend_from_slice(&cls.nodes);
+                        with alloc = wave_alloc { a_nodes.extend_from_slice(&cls.nodes) };
                     }
                     if let Some(cls) = eg.classes.get(to_idx(rb)) {
-                        b_nodes.extend_from_slice(&cls.nodes);
+                        with alloc = wave_alloc { b_nodes.extend_from_slice(&cls.nodes) };
                     }
 
                     match op {
                         Op::Add | Op::Sub => {
                             // Factor common multiplier: `(x * c) +/- (y * c) -> (x +/- y) * c`
                             // Factor common shift: `(x << k) +/- (y << k) -> (x +/- y) << k`
-                            for &an in &a_nodes {
+                            for &an in a_nodes.iter() {
                                 if eg.at_budget() {
                                     break;
                                 }
                                 if let ENode::Binary(Op::Mul, x1, x2) = an {
-                                    for &bn in &b_nodes {
+                                    for &bn in b_nodes.iter() {
                                         if let ENode::Binary(Op::Mul, y1, y2) = bn {
                                             let common = if x2 == y2 {
                                                 Some((x1, y1, x2))
@@ -793,7 +796,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                         }
                                     }
                                 } else if let ENode::Binary(Op::Shl, x, k1) = an {
-                                    for &bn in &b_nodes {
+                                    for &bn in b_nodes.iter() {
                                         if let ENode::Binary(Op::Shl, y, k2) = bn
                                             && k1 == k2
                                             && let Some(comb) = eg.add(ENode::Binary(op, x, y), ty, bits)
@@ -806,7 +809,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                             }
                             // Cancellation: `(x + y) - y == x`, `(x - y) + y == x`.
                             if op == Op::Sub {
-                                for &an in &a_nodes {
+                                for &an in a_nodes.iter() {
                                     if let ENode::Binary(Op::Add, x, y) = an {
                                         if y == rb {
                                             unions.push((cid_e, x));
@@ -816,14 +819,14 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                     }
                                 }
                             } else {
-                                for &an in &a_nodes {
+                                for &an in a_nodes.iter() {
                                     if let ENode::Binary(Op::Sub, x, y) = an
                                         && y == rb
                                     {
                                         unions.push((cid_e, x));
                                     }
                                 }
-                                for &bn in &b_nodes {
+                                for &bn in b_nodes.iter() {
                                     if let ENode::Binary(Op::Sub, x, y) = bn
                                         && y == ra
                                     {
@@ -834,9 +837,9 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                         }
                         Op::And => {
                             // De Morgan: `(!x) & (!y) -> !(x | y)`.
-                            for &an in &a_nodes {
+                            for &an in a_nodes.iter() {
                                 if let ENode::Unary(Op::Not, x) = an {
-                                    for &bn in &b_nodes {
+                                    for &bn in b_nodes.iter() {
                                         if let ENode::Unary(Op::Not, y) = bn
                                             && let Some(or_xy) = eg.add(ENode::Binary(Op::Or, x, y), ty, bits)
                                             && let Some(not_or) = eg.add(ENode::Unary(Op::Not, or_xy), ty, bits)
@@ -847,7 +850,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                 }
                             }
                             // Absorption: `x & (x | y) == x`.
-                            for &bn in &b_nodes {
+                            for &bn in b_nodes.iter() {
                                 if let ENode::Binary(Op::Or, x, y) = bn
                                     && (x == ra || y == ra)
                                 {
@@ -857,9 +860,9 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                         }
                         Op::Or => {
                             // De Morgan: `(!x) | (!y) -> !(x & y)`.
-                            for &an in &a_nodes {
+                            for &an in a_nodes.iter() {
                                 if let ENode::Unary(Op::Not, x) = an {
-                                    for &bn in &b_nodes {
+                                    for &bn in b_nodes.iter() {
                                         if let ENode::Unary(Op::Not, y) = bn
                                             && let Some(and_xy) = eg.add(ENode::Binary(Op::And, x, y), ty, bits)
                                             && let Some(not_and) = eg.add(ENode::Unary(Op::Not, and_xy), ty, bits)
@@ -870,7 +873,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                 }
                             }
                             // Absorption: `x | (x & y) == x`.
-                            for &bn in &b_nodes {
+                            for &bn in b_nodes.iter() {
                                 if let ENode::Binary(Op::And, x, y) = bn
                                     && (x == ra || y == ra)
                                 {
@@ -880,7 +883,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                         }
                         Op::Xor => {
                             // Cancellation: `(x ^ y) ^ y == x`.
-                            for &an in &a_nodes {
+                            for &an in a_nodes.iter() {
                                 if let ENode::Binary(Op::Xor, x, y) = an {
                                     if y == rb {
                                         unions.push((cid_e, x));
@@ -889,7 +892,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> u32 {
                                     }
                                 }
                             }
-                            for &bn in &b_nodes {
+                            for &bn in b_nodes.iter() {
                                 if let ENode::Binary(Op::Xor, x, y) = bn {
                                     if y == ra {
                                         unions.push((cid_e, x));
@@ -951,9 +954,11 @@ fn is_superopt_pure(op: Op, ty: Ty, flags: Flags, ptr_bits: u32) -> Option<u32> 
 
 fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, value: u64, loc: u32) -> u32 {
     let bits = ty.bits(ptr_bits);
+    let masked = super::dce::mask_for_ty(ty, ptr_bits, u128::from(value));
+    let value = u64::try_from(masked).unwrap_or(value);
     let idx = to_u32(func.ops.len());
     if bits <= 32 {
-        func.ops.push(op_byte(Op::Iconst));
+        func.ops.push(Op::Iconst.to_byte());
         func.flags.push(0);
         func.tys.push(ty.0);
         func.data.push(trunc_u32(value));
@@ -963,7 +968,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
     }
     match i32::try_from(sext(u128::from(value), bits)) {
         Ok(small) => {
-            func.ops.push(op_byte(Op::Iconst));
+            func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
             func.data.push(small.cast_unsigned());
@@ -974,7 +979,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
             let start = to_u32(func.extra.len());
             func.extra.push(trunc_u32(value));
             func.extra.push(trunc_u32(value >> 32));
-            func.ops.push(op_byte(Op::IconstWide));
+            func.ops.push(Op::IconstWide.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
             func.data.push(start);
@@ -985,40 +990,83 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
     idx
 }
 
+#[derive(Clone, Copy)]
+struct ValFixup {
+    in_extra: bool,
+    slot: u32,
+    old_val: u32,
+    inst: usize,
+}
+
+fn apply_val_fixups<A: Allocator>(
+    fixups: &[ValFixup],
+    val_map: &[u32],
+    func: &mut Func<A>,
+) -> Result<(), SimplifyError> {
+    for &fix in fixups {
+        let mapped = val_map.get(to_idx(fix.old_val)).copied().unwrap_or(NONE);
+        if mapped == NONE {
+            return Err(SimplifyError::Refused {
+                inst: fix.inst,
+                what: "unmapped operand in superopt",
+            });
+        }
+        if fix.in_extra {
+            set_at(&mut func.extra, to_idx(fix.slot), mapped);
+        } else {
+            set_at(&mut func.data, to_idx(fix.slot), mapped);
+        }
+    }
+    Ok(())
+}
+
 fn copy_inst<A: Allocator + Copy>(
     view: &View<'_>,
     inst: usize,
     val_map: &[u32],
+    fixups: &mut Vec<ValFixup, A>,
     func: &mut Func<A>,
-) -> Result<u32, SimplifyError> {
+) -> u32 {
     let op = view.op(inst);
     let flags = at(view.flags, inst);
     let ty = at(view.tys, inst);
     let attrs = at(view.attrs, inst);
     let loc = at(view.locs, inst);
-    let map_val = |v: u32| -> Result<u32, SimplifyError> {
-        let mapped = val_map.get(to_idx(v)).copied().unwrap_or(NONE);
-        if mapped == NONE {
-            Err(SimplifyError::Refused { inst, what: "unmapped operand in superopt" })
-        } else {
-            Ok(mapped)
-        }
-    };
+    let out_idx = to_u32(func.ops.len());
     let data = match op.info().layout {
         Layout::None => 0,
-        Layout::Data(Field::Value) => map_val(at(view.data, inst))?,
+        Layout::Data(Field::Value) => {
+            let v = at(view.data, inst);
+            let mapped = val_map.get(to_idx(v)).copied().unwrap_or(NONE);
+            if mapped == NONE {
+                fixups.push(ValFixup { in_extra: false, slot: out_idx, old_val: v, inst });
+            }
+            mapped
+        }
         Layout::Data(_) => at(view.data, inst),
         Layout::Extra(fields) => {
             let start = to_u32(func.extra.len());
             let words = view.extra;
             let mut pos = to_idx(at(view.data, inst));
             let mut scrutinee = None;
+            let mut push_mapped = |w: u32, func: &mut Func<A>, fixups: &mut Vec<ValFixup, A>| {
+                let mapped = val_map.get(to_idx(w)).copied().unwrap_or(NONE);
+                if mapped == NONE {
+                    fixups.push(ValFixup {
+                        in_extra: true,
+                        slot: to_u32(func.extra.len()),
+                        old_val: w,
+                        inst,
+                    });
+                }
+                func.extra.push(mapped);
+            };
             for &field in fields {
                 match field {
                     Field::Value => {
                         let w = at(words, pos);
                         scrutinee = Some(w);
-                        func.extra.push(map_val(w)?);
+                        push_mapped(w, func, fixups);
                         pos += 1;
                     }
                     Field::Block
@@ -1042,7 +1090,7 @@ fn copy_inst<A: Allocator + Copy>(
                         func.extra.push(block);
                         func.extra.push(n_u32);
                         for k in 0..n {
-                            func.extra.push(map_val(at(words, pos + 2 + k))?);
+                            push_mapped(at(words, pos + 2 + k), func, fixups);
                         }
                         pos += 2 + n;
                     }
@@ -1051,7 +1099,7 @@ fn copy_inst<A: Allocator + Copy>(
                         let n = to_idx(n_u32);
                         func.extra.push(n_u32);
                         for k in 0..n {
-                            func.extra.push(map_val(at(words, pos + 1 + k))?);
+                            push_mapped(at(words, pos + 1 + k), func, fixups);
                         }
                         pos += 1 + n;
                     }
@@ -1080,7 +1128,7 @@ fn copy_inst<A: Allocator + Copy>(
                             func.extra.push(block);
                             func.extra.push(argc_u32);
                             for k in 0..argc {
-                                func.extra.push(map_val(at(words, pos + 2 + k))?);
+                                push_mapped(at(words, pos + 2 + k), func, fixups);
                             }
                             pos += 2 + argc;
                         }
@@ -1090,14 +1138,13 @@ fn copy_inst<A: Allocator + Copy>(
             start
         }
     };
-    let out_idx = to_u32(func.ops.len());
     func.ops.push(at(view.ops, inst));
     func.flags.push(flags);
     func.tys.push(ty);
     func.data.push(data);
     func.attrs.push(attrs);
     func.locs.push(loc);
-    Ok(out_idx)
+    out_idx
 }
 
 enum MatFrame {
@@ -1118,10 +1165,21 @@ fn materialize_class<A: Allocator + Copy>(
     loc: u32,
     alloc: A,
 ) -> Option<u32> {
-    let mut frames: Vec<MatFrame, A> = Vec::with_capacity_in(32, alloc);
-    let mut results: Vec<u32, A> = Vec::with_capacity_in(32, alloc);
-    let mut active: Vec<EId, A> = Vec::with_capacity_in(32, alloc);
-    frames.push(MatFrame::Enter(cid));
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut frames = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
+        move |v: blaze_own::cap::Vec<MatFrame>| with alloc = wave_alloc { v.free() },
+    );
+    let mut results = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    let mut active = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
+        move |v: blaze_own::cap::Vec<EId>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { frames.push(MatFrame::Enter(cid)) };
 
     while let Some(frame) = frames.pop() {
         match frame {
@@ -1130,23 +1188,23 @@ fn materialize_class<A: Allocator + Copy>(
                 let ri = to_idx(root);
                 let existing = class_emitted.get(ri).copied().unwrap_or(NONE);
                 if existing != NONE {
-                    results.push(existing);
+                    with alloc = wave_alloc { results.push(existing) };
                     continue;
                 }
                 if at(visiting, ri) {
-                    for &v in &active {
+                    for &v in active.iter() {
                         set_at(visiting, to_idx(v), false);
                     }
                     return None;
                 }
                 let Some(node) = at(best_node, ri) else {
-                    for &v in &active {
+                    for &v in active.iter() {
                         set_at(visiting, to_idx(v), false);
                     }
                     return None;
                 };
                 let Some(ty) = eg.classes.get(ri).map(|c| c.ty) else {
-                    for &v in &active {
+                    for &v in active.iter() {
                         set_at(visiting, to_idx(v), false);
                     }
                     return None;
@@ -1155,43 +1213,43 @@ fn materialize_class<A: Allocator + Copy>(
                     ENode::Var(orig_v) => {
                         let mapped = val_map.get(to_idx(orig_v)).copied().unwrap_or(NONE);
                         if mapped == NONE {
-                            for &v in &active {
+                            for &v in active.iter() {
                                 set_at(visiting, to_idx(v), false);
                             }
                             return None;
                         }
                         set_at(class_emitted, ri, mapped);
-                        results.push(mapped);
+                        with alloc = wave_alloc { results.push(mapped) };
                     }
                     ENode::Const(c) => {
                         let id = push_const(func, ty, ptr_bits, c, loc);
                         set_at(class_emitted, ri, id);
-                        results.push(id);
+                        with alloc = wave_alloc { results.push(id) };
                     }
                     ENode::Unary(op, a) => {
                         set_at(visiting, ri, true);
-                        active.push(root);
-                        frames.push(MatFrame::FinishUnary { root, op, ty });
-                        frames.push(MatFrame::Enter(a));
+                        with alloc = wave_alloc { active.push(root) };
+                        with alloc = wave_alloc { frames.push(MatFrame::FinishUnary { root, op, ty }) };
+                        with alloc = wave_alloc { frames.push(MatFrame::Enter(a)) };
                     }
                     ENode::Binary(op, a, b) => {
                         set_at(visiting, ri, true);
-                        active.push(root);
-                        frames.push(MatFrame::FinishBinary { root, op, ty });
-                        frames.push(MatFrame::Enter(b));
-                        frames.push(MatFrame::Enter(a));
+                        with alloc = wave_alloc { active.push(root) };
+                        with alloc = wave_alloc { frames.push(MatFrame::FinishBinary { root, op, ty }) };
+                        with alloc = wave_alloc { frames.push(MatFrame::Enter(b)) };
+                        with alloc = wave_alloc { frames.push(MatFrame::Enter(a)) };
                     }
                 }
             }
             MatFrame::FinishUnary { root, op, ty } => {
                 let Some(ma) = results.pop() else {
-                    for &v in &active {
+                    for &v in active.iter() {
                         set_at(visiting, to_idx(v), false);
                     }
                     return None;
                 };
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(op));
+                func.ops.push(op.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(ma);
@@ -1201,11 +1259,11 @@ fn materialize_class<A: Allocator + Copy>(
                 set_at(visiting, ri, false);
                 let _ = active.pop();
                 set_at(class_emitted, ri, idx);
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
             MatFrame::FinishBinary { root, op, ty } => {
                 let (Some(mb), Some(ma)) = (results.pop(), results.pop()) else {
-                    for &v in &active {
+                    for &v in active.iter() {
                         set_at(visiting, to_idx(v), false);
                     }
                     return None;
@@ -1214,7 +1272,7 @@ fn materialize_class<A: Allocator + Copy>(
                 func.extra.push(ma);
                 func.extra.push(mb);
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(op));
+                func.ops.push(op.to_byte());
                 func.flags.push(0);
                 func.tys.push(ty.0);
                 func.data.push(start);
@@ -1224,7 +1282,7 @@ fn materialize_class<A: Allocator + Copy>(
                 set_at(visiting, ri, false);
                 let _ = active.pop();
                 set_at(class_emitted, ri, idx);
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
         }
     }
@@ -1243,10 +1301,34 @@ pub fn superopt_a64<A: Allocator + Copy>(
     mut is_hot: impl FnMut(u32) -> bool,
     alloc: A,
 ) -> Result<SuperoptOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
     if view.blocks() == 0 {
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats: SuperoptStats::default() });
+    }
+
+    let mut hot_blocks = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<bool>| with alloc = wave_alloc { v.free() },
+    );
+    if opts.hot_only {
+        with alloc = wave_alloc { hot_blocks.reserve(view.blocks()) };
+        let mut any_hot = false;
+        for b in 0..view.blocks() {
+            let h = is_hot(to_u32(b));
+            if h {
+                any_hot = true;
+            }
+            with alloc = wave_alloc { hot_blocks.push(h) };
+        }
+        if !any_hot {
+            return Ok(SuperoptOutput {
+                func: view.to_func_in(alloc),
+                stats: SuperoptStats::default(),
+            });
+        }
     }
 
     let mut func = view.to_func_in(alloc);
@@ -1261,6 +1343,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map = filled(len, NONE, &alloc);
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let mut stats = SuperoptStats::default();
     let mut any_rewritten = false;
 
@@ -1270,10 +1353,10 @@ pub fn superopt_a64<A: Allocator + Copy>(
         func.block_kinds.push(at(view.block_kinds, b));
         let range = view.block(Block(b_u32));
 
-        let run_block = !opts.hot_only || is_hot(b_u32);
+        let run_block = !opts.hot_only || hot_blocks.get(b).copied().unwrap_or(false);
         if !run_block {
             for inst in range.start..range.end {
-                let copied = copy_inst(&view, inst, &val_map, &mut func)?;
+                let copied = copy_inst(&view, inst, &val_map, &mut fixups, &mut func);
                 set_at(&mut val_map, inst, copied);
             }
             continue;
@@ -1292,7 +1375,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
         }
         if pure_arith == 0 {
             for inst in range.start..range.end {
-                let copied = copy_inst(&view, inst, &val_map, &mut func)?;
+                let copied = copy_inst(&view, inst, &val_map, &mut fixups, &mut func);
                 set_at(&mut val_map, inst, copied);
             }
             continue;
@@ -1313,6 +1396,10 @@ pub fn superopt_a64<A: Allocator + Copy>(
                 if eid != NONE {
                     return Some(eg.uf.find(eid));
                 }
+            } else if val_map.get(vi).copied().unwrap_or(NONE) == NONE {
+                // Operand defined in a dominating block with a higher block index: skip entering
+                // into the e-graph so copy_inst records a ValFixup cleanly.
+                return None;
             }
             eg.add(ENode::Var(v), ty, bits)
         };
@@ -1464,7 +1551,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
                     continue;
                 }
             }
-            let copied = copy_inst(&view, inst, &val_map, &mut func)?;
+            let copied = copy_inst(&view, inst, &val_map, &mut fixups, &mut func);
             set_at(&mut val_map, inst, copied);
             if eid != NONE {
                 let root = eg.uf.find(eid);
@@ -1476,6 +1563,7 @@ pub fn superopt_a64<A: Allocator + Copy>(
         }
     }
 
+    apply_val_fixups(fixups.as_slice(), val_map.as_slice(), &mut func)?;
     if !any_rewritten {
         return Ok(SuperoptOutput { func: view.to_func_in(alloc), stats });
     }
@@ -1522,11 +1610,17 @@ mod tests {
         let out = superopt_a64(func.view(), SuperoptOpts::apple_silicon(), |_| true, alloc).unwrap();
 
         assert!(out.stats.cost_after < out.stats.cost_before, "expected cost drop: {:?}", out.stats);
-        let mut ops: Vec<Op, TestHeap> = Vec::with_capacity_in(out.func.ops.len(), alloc);
+        let wave_allocator_ops = blaze_own::Erased::new(alloc);
+        let wave_alloc_ops = wave_allocator_ops.handle();
+        let mut ops = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_ops { blaze_own::cap::Vec::with_capacity(out.func.ops.len()) },
+            move |v: blaze_own::cap::Vec<Op>| with alloc = wave_alloc_ops { v.free() },
+        );
         for i in 0..out.func.ops.len() {
-            ops.push(out.func.view().op(i));
+            with alloc = wave_alloc_ops { ops.push(out.func.view().op(i)) };
         }
-        assert!(!ops.as_slice().contains(&Op::Mul), "expected Mul-by-10 factored & synthesized to shift-add: {ops:?}");
+        let ops = ops.as_slice();
+        assert!(!ops.contains(&Op::Mul), "expected Mul-by-10 factored & synthesized to shift-add: {ops:?}");
 
         for &(av, bval) in &[(0u64, 0u64), (1, 2), (7, 13), (u64::MAX, 42), (123_456, 789_012)] {
             let args = [Val::Int(av.into()), Val::Int(bval.into())];

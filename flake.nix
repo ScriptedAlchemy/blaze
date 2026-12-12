@@ -1,5 +1,5 @@
 {
-  description = "blaze: cargo build, test and run from a daemon that keeps your workspace compiled, with live edits";
+  description = "blaze: source-built compiler, distributed helpers, Nix unit graphs and process controls for the merged fork";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -17,29 +17,26 @@
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
         };
-        # The one toolchain blaze is pinned to: the dated nightly in pins/toolchain
-        # (`nightly-YYYY-MM-DD`, moved by harness/toolchain_bump.py, which also moves the
-        # rust-overlay input to one that has it). rust-src is for rust-analyzer in an editor of
-        # this repository; blaze reads none of it (its standard library is library/,
-        # docs/toolchain.md).
+        # The one toolchain blaze is pinned to: the dated nightly in pins/toolchain. The
+        # retained bump scripts also move the rust-overlay input when a newer nightly needs it.
+        # rust-src is for rust-analyzer in an editor; blaze reads its own library/ shelf.
         pin = pkgs.lib.removePrefix "nightly-" (pkgs.lib.fileContents ./pins/toolchain);
         rust = pkgs.rust-bin.nightly.${pin}.default.override {
           extensions = [ "rust-src" ];
         };
-        # The same nightly with rustc_codegen_cranelift, for the setups bench.py compares with
-        # (`--setups`, docs/benchmarks.md).
         nightly = pkgs.rust-bin.nightly.${pin}.default.override {
           extensions = [ "rustc-codegen-cranelift-preview" ];
         };
-        # The one LLVM the `llvm` feature builds against, for every build of it: the dev shells
-        # here, CI (`.#llvm`, .github/actions/toolchain), the flake's `dist` and the release.
-        # pins/llvm.json pins it: LLVM 23.1.4, built for each target by
-        # .github/scripts/llvm.py (the llvm workflow) and fetched here by its sha256. Its static libraries, headers, llvm-config,
-        # llvm-dwarfdump and llvm-pdbutil; LLVM_SYS_231_PREFIX names it, and
-        # vendor/llvm-sys links it statically, and its build script (pin.rs) refuses any other. Its tools were
-        # built on Ubuntu 22.04 with the C++ runtime linked in: on Linux they are pointed at the
-        # store's libc.
+        # The pinned LLVM used by the fork's active `blaze-cli/llvm` release-export path and
+        # `crates/blaze-llvm-abi`. pins/llvm.json supplies archive identities; pin.rs accepts
+        # only the matching LLVM_SYS_231_PREFIX. Upstream's newer non-LLVM direction is not
+        # substituted while the fork release workflow and smoke controls still require this path.
         llvmPin = builtins.fromJSON (builtins.readFile ./pins/llvm.json);
+        triple = {
+          x86_64-linux = "x86_64-unknown-linux-gnu";
+          aarch64-linux = "aarch64-unknown-linux-gnu";
+          aarch64-darwin = "aarch64-apple-darwin";
+        }.${system};
         llvm =
           let pin = llvmPin.targets.${triple} or (throw "pins/llvm.json has no LLVM for ${triple}: run the llvm workflow");
           in pkgs.stdenv.mkDerivation {
@@ -50,27 +47,15 @@
             buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.stdenv.cc.cc.lib ];
             dontConfigure = true;
             dontBuild = true;
-            # The archives are what the release links: not stripped or rewritten.
             dontStrip = true;
             installPhase = "cp -r . $out";
           };
-        # blaze lays out the same archive itself and sets this for llvm-sys's and blaze-stencil's
-        # build scripts over the shell's value (Cargo.toml's [workspace.metadata.blaze.native.llvm]);
-        # the shell's serves a stage 0 older than that table, and tools other than blaze.
         llvmEnv = { LLVM_SYS_231_PREFIX = "${llvm}"; };
-        # The Python workspace uses Nix's pinned interpreter on NixOS, where uv's downloaded
-        # interpreters cannot run. uv itself comes from the same flake.lock as the toolchain.
         scripts = {
           packages = [ pkgs.uv pkgs.python313 pkgs.nodejs ];
           UV_PYTHON = "${pkgs.python313}/bin/python3";
           UV_PYTHON_DOWNLOADS = "never";
         };
-        # What harness/bench.py runs in on the benchmark machine (docs/benchmarks.md): the
-        # pinned toolchain, the LLVM 23 blaze links, and the C side the projects' build
-        # scripts use. Nothing here wraps rustc (no sccache) or replaces the default linker:
-        # mold and wild are on PATH for the setups that ask for them with `-fuse-ld`. Every
-        # library directory here costs every link a `realpath` in Nix's linker wrapper, which
-        # cargo pays and blaze does not: what only one project needs goes in a shell of its own.
         bench = llvmEnv // {
           packages = [
             rust
@@ -86,7 +71,6 @@
             pkgs.zlib
             pkgs.ncurses
           ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-            # bevy's audio, input and windowing crates link these.
             pkgs.alsa-lib
             pkgs.udev
             pkgs.wayland
@@ -94,13 +78,10 @@
             pkgs.mold
             pkgs.wild
           ] ++ [
-            # dx (Dioxus hot-patching): harness/hotpatch.py, which used it, is deleted; it goes with the flake.
             pkgs.dioxus-cli
           ];
           BLAZE_NIGHTLY = "${nightly}";
           inherit (scripts) UV_PYTHON UV_PYTHON_DOWNLOADS;
-          # A C compiler as a distribution ships it: the wrapper's _FORTIFY_SOURCE warns at the
-          # -O0 of a debug build, which fails configure probes (jemalloc's, in fd).
           hardeningDisable = [ "all" ];
         };
         rustPlatform = pkgs.makeRustPlatform {
@@ -108,29 +89,18 @@
           rustc = rust;
         };
         src = self;
-        # The one version, from the workspace's Cargo.toml.
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-        # The current source CLI and its required sibling executables, built by the pinned
-        # Cargo toolchain as release.yaml does. The canonical toolchain shelf is a separate
-        # source-bound input; this package build does not establish fresh-home acceptance.
-        triple = {
-          x86_64-linux = "x86_64-unknown-linux-gnu";
-          aarch64-linux = "aarch64-unknown-linux-gnu";
-          aarch64-darwin = "aarch64-apple-darwin";
-        }.${system};
         dist = rustPlatform.buildRustPackage {
           pname = "blaze-dist";
           inherit version src;
-          # A dirty checkout has no named source commit of its own.
           BLAZE_GIT_SHA = self.shortRev or self.dirtyShortRev or "";
           cargoLock.lockFile = ./Cargo.lock;
           doCheck = false;
           LLVM_SYS_231_PREFIX = "${llvm}";
-          # Keep this source recipe's compiler invocation identical to the release build.
           auditable = false;
           buildPhase = ''
             runHook preBuild
-            cargo build --release --locked --offline --target ${triple} --features blaze-cli/llvm --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve
+            cargo build --release --locked --offline --target ${triple} --features blaze-cli/llvm --bins -p blaze-cli -p blaze-launcher -p blaze-fact-shim -p blaze-dist-local -p blaze-serve
             runHook postBuild
           '';
           installPhase = ''
@@ -139,20 +109,13 @@
             for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
               install -m 755 target/${triple}/release/$binary $out/bin/$binary
             done
-            # The standard library's source, which blaze finds above its programs
-            # (crates/blaze-cargo/src/toolchain/library.rs).
             cp -r library $out/share/blaze/library
             runHook postInstall
           '';
         };
-        # `nix run .#duckdb`: the DuckDB `blaze debug sql`, `blaze explain` and the explorer run,
-        # nixpkgs' at the locked rev, parquet built in, so nothing downloads. Pinned: a nixpkgs
-        # bump that changes it stops here, a visible change.
         duckdb =
           assert pkgs.duckdb.version == "1.5.5";
           pkgs.duckdb;
-        # What `nix profile install` puts on PATH: the same binaries, with the toolchain, and
-        # BLAZE_DUCKDB naming that DuckDB (blaze never looks for one on PATH).
         daemon = pkgs.runCommand "blaze-${version}" {
           nativeBuildInputs = [ pkgs.makeWrapper ];
           meta.mainProgram = "blaze";
@@ -163,13 +126,11 @@
               --set BLAZE_DUCKDB ${duckdb}/bin/duckdb
           done
         '';
-        # `blaze` with the toolchain and the other programs first on PATH.
         run = pkgs.writeShellScriptBin "blaze" ''
           export PATH=${daemon}/bin:${rust}/bin:$PATH
           exec ${daemon}/bin/blaze "$@"
         '';
 
-        # eframe/winit dlopen these at run time.
         guiLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
           libGL
           libxkbcommon
@@ -182,9 +143,8 @@
         ]);
         libPath = pkgs.lib.makeLibraryPath guiLibs;
 
-        # One derivation per cargo unit (tools/nix/units.nix, tools/nix/units/*.json from tools/nix/unit_graph.py):
-        # editing blaze's own source rebuilds only blaze, never the crates it depends on. The
-        # demo's window is built this way.
+        # tools/nix/units.nix and tools/nix/units/*.json provide per-cargo-unit Nix graphs.
+        # The gate's Nix graph/process controls exercise refresh_nix_graphs.py and these graphs.
         units = json: import ./tools/nix/units.nix {
           inherit pkgs rust guiLibs json;
           repo = ./.;
@@ -199,23 +159,22 @@
           makeWrapper ${builtins.head lifeUnits.roots}/bin/life $out/bin/life \
             --prefix LD_LIBRARY_PATH : ${libPath}
         '';
-
-        # The demo's own source and the crates it links (blaze-live, the run side of blaze-inproc
-        # it takes patches through, and its runtime's source in library/, and blaze-api, which its editor sends edits to the daemon
-        # with), with the root manifest their `workspace = true` fields come from, copied to a
-        # writable directory at run time; its crates.io dependencies are vendored from Cargo.lock
-        # so that needs no network.
+        # The deleted crates/blaze-graph path is intentionally absent from this fileset. Its
+        # scheduler mechanisms have moved into surviving blaze-core/blaze-spin/blaze-mem homes;
+        # the Nix graph generator must be regenerated after code resolution if a unit still names it.
         lifeSource = if builtins.pathExists ./crates/blaze-api/Cargo.toml then pkgs.lib.fileset.toSource {
           root = ./.;
           fileset = pkgs.lib.fileset.unions [
             ./Cargo.toml
+            ./apps/Cargo.toml
+            ./Cargo.lock
+            ./apps/Cargo.lock
             ./demo/life
             ./crates/blaze-api
             ./crates/blaze-bytes
             ./crates/blaze-check
             ./crates/blaze-core
             ./crates/blaze-format
-            ./crates/blaze-graph
             ./crates/blaze-ids
             ./crates/blaze-inproc
             ./crates/blaze-inproc-rt
@@ -236,8 +195,6 @@
           ];
         } else throw "the retained Nix life source needs its removed blaze-api/live dependencies and a current source CLI bridge";
         lifeVendor = pkgs.rustPlatform.importCargoLock { lockFile = ./demo/life/Cargo.lock; };
-        # `nix run github:indexable-inc/blaze#life`: the Game of Life window. On macOS on AArch64 the
-        # daemon builds the copy and edits to it show up live; elsewhere the prebuilt window runs.
         life = pkgs.writeShellScriptBin "blaze-life" ''
           export BLAZE_LIFE_SOURCE=${lifeSource} BLAZE_LIFE_VENDOR=${lifeVendor}
           export BLAZE_LIFE_DAEMON_BINS=${dist}/bin BLAZE_LIFE_PREBUILT=${life-bin}/bin/life
@@ -247,16 +204,11 @@
         '';
       in {
         packages = {
-          # `nix profile install github:indexable-inc/blaze`: blaze and the programs it runs, so
-          # `blaze build` works. `#blaze` names it too.
           default = daemon;
           blaze = daemon;
           inherit dist daemon run life life-bin duckdb;
-          # The pinned LLVM: its tools (llvm-dwarfdump), which CI puts on PATH where the harnesses
-          # read debug info, and the prefix a build of the `llvm` feature links.
           inherit llvm;
         };
-        # `nix run github:indexable-inc/blaze -- build` is `blaze build`.
         apps.default = {
           type = "app";
           program = "${run}/bin/blaze";
@@ -273,29 +225,15 @@
           type = "app";
           program = "${duckdb}/bin/duckdb";
         };
-        # `nix develop`: the pinned LLVM (LLVM_SYS_231_PREFIX, its tools on PATH) and a C
-        # toolchain with libstdc++.a, so `cargo build -p blaze-engine` links it in. Rust is
-        # rustup at the pinned nightly: plain `cargo` is pins/toolchain's and `cargo +<toolchain>` works.
         devShells.default = pkgs.mkShell (llvmEnv // {
           packages = scripts.packages ++ [ pkgs.rustup llvm pkgs.unixtools.ps ];
           inherit (scripts) UV_PYTHON UV_PYTHON_DOWNLOADS;
           RUSTUP_TOOLCHAIN = pkgs.lib.fileContents ./pins/toolchain;
-          # The pinned DuckDB that `blaze slow`, `blaze debug sql` and `blaze explain` run (blaze
-          # never looks for one on PATH), as the installed `blaze` wrapper sets it.
           BLAZE_DUCKDB = "${duckdb}/bin/duckdb";
-          # As in the bench shell: the wrapper's _FORTIFY_SOURCE fails configure probes at -O0 in
-          # the C code of the projects the harnesses build.
           hardeningDisable = [ "all" ];
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          # rustup's rustc links x86-64 Linux with its own rust-lld, past the wrapper of the
-          # shell's linker that writes the store's libraries into the binary's RUNPATH: without
-          # this the binary finds neither the store's glibc nor its libgcc_s when it runs.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-Clinker-features=-lld";
         });
-        # What builds, runs and inspects wasm32 programs: wasmtime for wasm32-wasip1 and
-        # `--invoke` of a library's exports,
-        # wasm-tools where the harnesses read objects, wasm-bindgen and node for web guests. The
-        # targets are rustup's: `rustup target add wasm32-wasip1 wasm32-unknown-unknown`.
         devShells.wasm = pkgs.mkShell (llvmEnv // {
           packages = scripts.packages ++ [ pkgs.rustup llvm pkgs.wasmtime pkgs.wasm-tools pkgs.wasm-bindgen-cli ];
           inherit (scripts) UV_PYTHON UV_PYTHON_DOWNLOADS;
@@ -303,15 +241,7 @@
           hardeningDisable = [ "all" ];
         });
         devShells.bench = pkgs.mkShell bench;
-        # Python-only work needs neither LLVM nor a Rust toolchain.
         devShells.scripts = pkgs.mkShell scripts;
-        # What harness/bench.py measures bun in (bunprep.py, fed1eb428d:docs/research/bun.md):
-        # bun's own pinned nightly in place of blaze's, for the cargo side (blaze ignores the pin
-        # and compiles its own library/), with rust-src, which bun's own build of its Rust
-        # (`-Zbuild-std`, run by bunprep.py's plan step) reads std from, and
-        # what bun's own build of its C and C++ needs, as its flake.nix has it: LLVM 23 as the
-        # C and C++ compiler, cmake, ninja, nasm (x86), go, a bun to run its build scripts, and on Linux lld.
-        # blaze itself is built in the bench shell.
         devShells.bench-bun = (pkgs.mkShell.override { stdenv = pkgs.llvmPackages_23.stdenv; }) {
           packages = [
             (pkgs.rust-bin.nightly."2026-09-15".default.override { extensions = [ "rust-src" ]; })
@@ -344,8 +274,6 @@
             export NIX_CFLAGS_LINK="''${NIX_CFLAGS_LINK:+$NIX_CFLAGS_LINK }-fuse-ld=lld"
           '';
         };
-        # The bench shell and what zed's build needs besides (its own nix/build.nix lists the
-        # same): `nix develop .#bench-zed`.
         devShells.bench-zed = pkgs.mkShell (bench // {
           packages = bench.packages ++ [ pkgs.cmake pkgs.protobuf ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.curl
@@ -370,12 +298,9 @@
           ];
           PROTOC = "${pkgs.protobuf}/bin/protoc";
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          # zed's build script looks for glib's headers under /usr/include.
           CXXFLAGS = "-I${pkgs.glib.dev}/include/glib-2.0 -I${pkgs.glib.out}/lib/glib-2.0/include";
           ZSTD_SYS_USE_PKG_CONFIG = "1";
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          # The WebRTC zed links statically, the build its build script would download into
-          # every cold target directory.
           LK_CUSTOM_WEBRTC = pkgs.fetchzip {
             url = "https://github.com/zed-industries/livekit-rust-sdks/releases/download/webrtc-0001d84-4/webrtc-linux-x64-release.zip";
             sha256 = "0hlv1p6fi1lgfdyq8q49gghbqbqnq50icrw7i25g2qwqmpf2jyi7";

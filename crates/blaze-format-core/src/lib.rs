@@ -1,7 +1,7 @@
-//! blaze v2's data format (docs/v2/plan/design/bottom.md section 13): **the bytes in memory are the
-//! bytes on disk**. This crate is the part that defines and reads records, on `core` alone;
-//! blaze-format adds the tiers, the cursor and the codecs, and re-exports all of this at the
-//! paths it always had.
+//! blaze v2's data format (docs/plan/design/bottom.md section 13): **the bytes in memory are the
+//! bytes on disk**. This crate is the part that defines and reads records, the checked
+//! little-endian [`cursor`] and the [`leb`] codec, on `core` alone; blaze-format adds `hex` and
+//! the span side table and re-exports all of this at the paths it always had.
 //!
 //! A long-lived structure (a query's result, a pack of the store, the daemon's image) is a
 //! tree of [`Record`]s in one byte buffer: no pointer, no `Arc`, aligned, little-endian, and
@@ -29,9 +29,8 @@
 //! `unsafe_code` declares, writes ([`Writer`]`<`[`Own`]`<A>>`, made by [`Writer::new`] with the
 //! allocator named, into `blaze_own::Vec<u8, A>`), persists ([`Persist`], [`to_bytes`]) and
 //! reads records. The `alloc` feature adds `alloc`'s `Vec<u8, A>` as a writer's buffer, still in
-//! a named allocator, for the crates not yet moved off it, and the two deprecated items on the
-//! global heap that callers not yet ported use (`Writer::on_the_global_heap_until_ported`,
-//! `Aligned`).
+//! a named allocator, for the crates not yet moved off it, and the deprecated item on the
+//! global heap that callers not yet ported use (`Aligned`).
 //!
 //! The core is sans-IO: it reaches no clock, environment or IO. `#![blaze::sans_io]` is on each
 //! module, not the root, for the reason the root's comment gives; `declared.rs` and
@@ -57,14 +56,17 @@
 // defines no exported macro (as blaze-sim does).
 #![deny(blaze::sans_io_core)]
 
-// Only `alloc`'s `Vec<u8, A>` as a writer's buffer and the two deprecated global-heap items.
+// Only `alloc`'s `Vec<u8, A>` as a writer's buffer and the deprecated global-heap `Aligned`.
 #[cfg(feature = "alloc")]
 extern crate alloc;
 // Tests use std's collections and printing; the crate itself never sees `std`.
 #[cfg(test)]
 extern crate std;
 
+pub mod cursor;
 pub mod declared;
+pub mod derive_record;
+pub mod leb;
 mod offset;
 mod placed;
 mod planted;
@@ -90,7 +92,7 @@ use blaze_ids::{ContentId, Fingerprint};
 pub use crate::offset::{Offset, Unfit};
 pub use crate::placed::Placed;
 pub use crate::verified::{Items, Text, Verified};
-pub use crate::schema::{Part, SCHEMA_DOMAIN, schema, schema_of};
+pub use crate::schema::{Part, SCHEMA_DOMAIN, schema, schema_hash_of, schema_of, schema_tag_of};
 pub use crate::writer::{
     AlignedIn, Own, Persist, WRITER_CAPACITY, WriteBuffer, Writer, WriterIn, WriterOpts,
     read_verified, to_bytes,
@@ -712,8 +714,8 @@ fn verify(buffer: &[u8], key: ContentId) -> Result<(), FormatError> {
 }
 
 record! {
-    /// A span in a span side table (docs/v2/plan/design/bottom.md section 13): the anchor
-    /// is the content ID of the item the span is relative to, `index` its place in that item's
+    /// A span in a span side table (docs/plan/design/bottom.md section 13): the anchor
+        /// is the content ID of the item the span is relative to, `index` its place in that item's
     /// table. Never hashed into code: a formatting edit changes the table, not the code that
     /// names it.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

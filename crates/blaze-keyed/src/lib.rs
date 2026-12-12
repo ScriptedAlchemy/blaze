@@ -1,4 +1,4 @@
-//! The fresh core's vocabulary (docs/v2/plan/design/bottom.md): what every builder of the core
+//! The fresh core's vocabulary (docs/plan/design/bottom.md): what every builder of the core
 //! writes against.
 //!
 //! - [`kind`]: the record kinds as declarations. One trait, [`kind::Kind`], says per kind its key
@@ -6,7 +6,7 @@
 //!   trace and where it is kept. The driver, the store and the memo are generic over it.
 //! - [`record`]: the head every record starts with, the roots, the fact id layout and its
 //!   routing, and read-addressing: a record of a traced kind is filed at the address of its key
-//!   and the answers its work saw (docs/v2/plan/design/read-addressed.md).
+//!   and the answers its work saw (docs/plan/design/read-addressed.md).
 //! - [`store`]: the store's interface (segments, generations, the `Source` and `Verifier`
 //!   seams of the shared cache).
 //! - [`exec`]: the executor, the driver's second static policy: an action is (kind, key,
@@ -23,6 +23,8 @@
 //! - [`front`]: the seam the driver's host calls the front end through: key a unit, write a
 //!   surface or a body record; and [`front::Universe::answer`], the one lookup every side
 //!   answers a fact by.
+//! - [`tracked`]: tracked reads, grain-typed linear key proofs ([`tracked::KeyProof`]), explicit
+//!   coarse digests ([`tracked::CoarseDigest`]), and grain-gated store writes.
 //!
 //! Nothing here does IO, and nothing here depends on the daemon, the query engine or the old
 //! store.
@@ -47,6 +49,7 @@ pub mod program;
 pub mod proof;
 pub mod record;
 pub mod store;
+pub mod tracked;
 
 #[cfg(test)]
 mod tests;

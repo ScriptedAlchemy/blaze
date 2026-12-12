@@ -1,6 +1,6 @@
 [package]
 name = "scripts"
-description = "The repository's scripts, one binary each (src/bin/<name>.rs), built and run by the pinned released blaze: `blaze run -p scripts --bin <name> -- '<json>'` (docs/v2/plan/design/scripts.md)"
+description = "The repository's scripts, one binary each (src/bin/<name>.rs), built and run by the pinned released blaze: `blaze run -p scripts --bin <name> -- '<json>'` (docs/plan/design/scripts.md)"
 publish = false
 
 version.workspace = true
@@ -11,48 +11,49 @@ rust-version.workspace = true
 repository.workspace = true
 
 # Every file of src/bin is a script, a binary cargo finds by its name; `selftest` is its test.
+# `blaze-scripts` is the single multicall binary bundling all 20 gate scripts for fast CI builds.
+[[bin]]
+name = "blaze-scripts"
+path = "src/bin/blaze_scripts.rs"
 
 [dependencies]
-blaze-data.workspace = true
-blaze-toml.workspace = true
+blaze-cli-spec.workspace = true
 blaze-script.workspace = true
-# `discarded`: the per-crate count of blaze-lint's discarded-error findings.
+# `lint_ratchet` & `dups`: unified per-crate ratchets and duplicate/vocab scanning over `blaze-lint`.
 blaze-lint.workspace = true
 # The workspace's one SHA-256, with no dependencies: `smoke` names the binary it ran by its hash.
 blaze-sha256.workspace = true
-# FNV-1a's one home: `lint_table`'s digest of its written file, `dups`'s window hashes.
+# FNV-1a's one home: `lint_table`'s digest of its written file.
 blaze-hash.workspace = true
 # Hex, its one home: digests named in hex, a git source's commit, `%XX` and `\xNN` escapes.
 blaze-hex.workspace = true
-# proc_macro_modules: a module's export section, read with LEB128's one home.
-blaze-leb128.workspace = true
-# `proc_macro_modules`: a git source's files, read from the fetch store's verified pack.
-blaze-fetch.workspace = true
-blaze-git-fetch.workspace = true
-# A refused pack's reason as words (`Shown`).
+# `Shown` and text writers (`ambient`).
 blaze-text.workspace = true
-# proc_macro_modules: the source corrections' allocator and the lexer's vector width (D58).
+# Allocator handles and collections (`blaze-own`).
 blaze-own = { workspace = true, features = ["std"] }
 # A plain `fn main`'s one frame (memory from the OS), handed down in place of a heap from nowhere.
 blaze-mem.workspace = true
 blaze-lex.workspace = true
-# Cargo compiler messages and retained bootstrap producer receipts.
+# The fork's bootstrap module producer and the gate's retained evidence readers.
 serde_json = { workspace = true, features = ["preserve_order"] }
-# toolchain_cut: the toolchain record it writes and the reader it checks against; the sysroot's
-# units (blaze-unit-graph), the layouts and lockfiles it resolves (blaze-manifest), and editions.
-blaze-toolchain.workspace = true
-blaze-unit-graph.workspace = true
-# toolchain_cut, proc_macro_modules: the paths of the pins in a checkout (pins/README.md).
-blaze-pins.workspace = true
-# proc_macro_modules: served package path checks (`blaze-build-script`) and the one hermetic
-# Seatbelt profile renderer (`blaze-roots::seatbelt`, zero extra third-party deps).
+blaze-data.workspace = true
+blaze-toml.workspace = true
 blaze-build-script.workspace = true
-blaze-roots.workspace = true
+blaze-fetch.workspace = true
+blaze-git-fetch.workspace = true
+blaze-leb128.workspace = true
 blaze-manifest = { workspace = true, default-features = false }
+blaze-roots.workspace = true
+# The smoke verifier opens the pinned shelf before issuing any run evidence.
+blaze-toolchain.workspace = true
+# `reality` and the module producer read the pins in a checkout.
+blaze-pins.workspace = true
 edition.workspace = true
+# Canonical `.blaze/` checkout and home paths (`smoke`, `homes`).
+blaze-paths.workspace = true
 
 [dev-dependencies]
-# store_vendor's tests: a test's root allocator (`blaze_own::testing::heap()`, D102).
+# Script tests: a test's root allocator (`blaze_own::testing::heap()`, D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 
 [lints]

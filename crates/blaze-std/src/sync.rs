@@ -1,4 +1,4 @@
-//! Shared mutation across threads, and its cheaper one-thread versions (docs/v2/plan/design/std.md,
+//! Shared mutation across threads, and its cheaper one-thread versions (docs/plan/design/std.md,
 //! "Shared mutation" and "Concurrency: what to reach for"): the plain name is safe across
 //! threads, `Local` marks the version for one thread.
 //!
@@ -9,7 +9,7 @@
 //! | work on parts of one slice or table at once | [`crate::par`] |
 //! | build a table, then share it read-only | [`Building`] then [`Frozen`] |
 //! | readers that never block a writer who replaces the whole value | [`Swap`] |
-//! | compute a key once while others asking for it wait | [`Flight`] |
+//! | compute a key once while others asking for it wait | [`Flight`], [`ShardedFlight`] |
 //! | make one value once while others asking for it wait | [`Once`] |
 //! | cache a pure function's value per key, shared by threads, never waiting | [`Memo`] (its compute [`Immutable`]) |
 //! | hand values from one task to another | [`Chan`] (bounded only) |
@@ -57,6 +57,7 @@ pub mod flight;
 pub mod freeze;
 pub mod home;
 pub mod ranks;
+pub mod sharded_flight;
 #[expect(unsafe_code, reason = "`Swap`'s published pointer and its reclamation, with their SAFETY")]
 pub mod swap;
 // A value made once by its first asker while the others wait through their `Cx`.
@@ -81,6 +82,7 @@ pub use home::{LocalLazy, LocalLock, LocalOnce};
 pub use ranks::{Order, Rank, RankedGuard, RankedLock, Unranked};
 pub use once::{Once, OnceError};
 pub use published::{Published, PublishedError, Publisher};
+pub use sharded_flight::{ClaimResult, FlightGuard, ShardedFlight};
 pub use swap::Swap;
 
 pub use crate::own::{LocalShared, Released, Shared};
@@ -110,7 +112,7 @@ pub mod raw {
 /// so a cancelled scope with a long or infinite deadline wakes promptly instead of hanging.
 const CANCEL_SLICE: core::time::Duration = core::time::Duration::from_millis(2);
 
-/// The one lock, named. Taking it is a wait like any other (docs/v2/plan/design/std.md, "One
+/// The one lock, named. Taking it is a wait like any other (docs/plan/design/std.md, "One
 /// wait"): [`Lock::lock`] takes the task's `Cx`, so the wait has a deadline and a span, and
 /// [`Lock::try_lock`] never waits. There is no `lock()` that waits for ever.
 ///

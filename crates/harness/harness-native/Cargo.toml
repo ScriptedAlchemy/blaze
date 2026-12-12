@@ -1,5 +1,6 @@
 [package]
 name = "harness-native"
+workspace = "../../../apps"
 description = "Native macOS app for the harness: AppKit + Metal, Slang shaders, atlas text, a flecs world of devices and objects (den-native's stack, copied from github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false
@@ -60,8 +61,6 @@ harness-proto.workspace = true
 # Learn, the home: courses, spaced memory and the lesson walk (src/app/learn.rs).
 harness-learn.workspace = true
 harness-ghostty-config.workspace = true
-# Still read by genui's trees, the gallery and the maps card (their move to blaze-data's `Value` is its own piece).
-serde_json.workspace = true
 bytemuck.workspace = true
 png.workspace = true
 libc.workspace = true

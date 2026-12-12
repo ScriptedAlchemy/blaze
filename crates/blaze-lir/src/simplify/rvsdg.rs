@@ -20,12 +20,15 @@
 
 use core::alloc::Allocator;
 
+use blaze_own::Erased;
+
 use super::{
     SimplifyError,
+    aegraph::{AegraphOpts, aegraph_optimize},
     bce::eliminate_redundant_checks,
     dce::{Item, coalesce_cfg, dead, each},
-    egraph::{aegraph_optimize, hoist_loop_invariants, materialize_strength_reduction},
     ifconv::if_convert,
+    licm::hoist_loop_invariants,
     loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
     propagate,
     slp::{slp_vectorize, vectorize_memchr_loops},
@@ -329,7 +332,12 @@ fn inst_port_cost(
 
         Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit => 5,
 
-        Op::Return | Op::Resume | Op::Trap | Op::Cancelled => alu_unit,
+        Op::Return | Op::Resume | Op::Trap | Op::Cancelled | Op::GpuDiscard => alu_unit,
+
+        Op::AddrSpaceCast | Op::GpuBuiltin => alu_unit,
+        Op::GpuBarrier | Op::SubgroupOp | Op::GpuDeriv | Op::TexSample | Op::RayQuery => {
+            alu_unit.saturating_mul(4)
+        }
 
         Op::Add
         | Op::Sub
@@ -378,7 +386,10 @@ fn inst_port_cost(
         | Op::Project
         | Op::FrameAddress
         | Op::ReturnAddress
-        | Op::StackPointer => alu_unit * hw_vec_ops,
+        | Op::StackPointer
+        | Op::StackSave
+        | Op::StackRestore => alu_unit * hw_vec_ops,
+        Op::DynAlloca => alu_unit.saturating_mul(12),
 
         Op::Xor => {
             if is_sha3_fused(view, inst, block_start, model) {
@@ -504,7 +515,7 @@ fn inst_port_cost(
 /// Loop depth weighting: `1x` outside loops, `16x` at depth 1, `256x` at depth 2 (`16^d` up to
 /// depth 5), amortized by loop induction-variable step (`K = 4*lanes` for 4x-unrolled SIMD,
 /// `K = 4` for 4x scalar unrolling) and forward branch execution probabilities.
-pub fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
+fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
     let blocks = view.blocks();
     if blocks == 0 {
         return RegionCost::default();
@@ -801,18 +812,15 @@ fn run_egraph_bundle<A: Allocator + Copy>(
 ) -> Result<Func<A>, SimplifyError> {
     let mut cur = view.to_func_in(alloc);
     for _ in 0..2 {
-        let step = aegraph_optimize(cur.view(), alloc)?;
-        let (sr_func, sr_count) = materialize_strength_reduction(step.func.view(), alloc)?;
-        let (licm_func, hoisted) = hoist_loop_invariants(sr_func.view(), alloc)?;
+        let erased = Erased::new(alloc);
+        let step = aegraph_optimize(cur.view(), AegraphOpts::new(true), erased.handle())?;
+        let (licm_func, hoisted) = hoist_loop_invariants(step.func.view(), alloc)?;
         let prop = propagate(licm_func.view(), alloc)?;
         let cleaned = dead(prop.view(), alloc)?;
         let coalesced = coalesce_cfg(cleaned.view(), alloc)?;
 
         let changed = coalesced.ops.len() != cur.ops.len()
-            || step.stats.gvn_hits > 0
-            || step.stats.identities_folded > 0
-            || step.stats.constants_folded > 0
-            || sr_count > 0
+            || step.stats.any_change()
             || hoisted > 0;
         cur = coalesced;
         if !changed {
@@ -888,7 +896,8 @@ pub fn co_optimize_regions<A: Allocator + Copy>(
     model: PortCostModel,
     alloc: A,
 ) -> Result<RvsdgOutput<A>, SimplifyError> {
-    crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    #[cfg(debug_assertions)]
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
 
     let initial_cost = estimate_function_cost(view, model).total_cost;
     let mut best_func = view.to_func_in(alloc);
@@ -898,7 +907,8 @@ pub fn co_optimize_regions<A: Allocator + Copy>(
 
     // Strategy A: algebraic-first + masked SIMD / loop-nest fusion.
     let cand_a = run_strategy_a(view, model, alloc)?;
-    crate::verify::verify_in(cand_a.view(), cand_a.allocator()).map_err(SimplifyError::Verify)?;
+    #[cfg(debug_assertions)]
+    verify::verify_in(cand_a.view(), cand_a.allocator()).map_err(SimplifyError::Verify)?;
     rounds += 1;
     let cost_a = estimate_function_cost(cand_a.view(), model).total_cost;
     if cost_a < best_cost {
@@ -909,7 +919,8 @@ pub fn co_optimize_regions<A: Allocator + Copy>(
 
     // Strategy B: loop-fusion/interchange-first unlocking cross-loop cancellation & scalar unroll.
     let cand_b = run_strategy_b(view, alloc)?;
-    crate::verify::verify_in(cand_b.view(), cand_b.allocator()).map_err(SimplifyError::Verify)?;
+    #[cfg(debug_assertions)]
+    verify::verify_in(cand_b.view(), cand_b.allocator()).map_err(SimplifyError::Verify)?;
     rounds += 1;
     let cost_b = estimate_function_cost(cand_b.view(), model).total_cost;
     if cost_b < best_cost {
@@ -920,7 +931,8 @@ pub fn co_optimize_regions<A: Allocator + Copy>(
 
     // Strategy C: unswitching-first unlocking invariant branch hoisting + SIMD / memchr.
     let cand_c = run_strategy_c(view, model, alloc)?;
-    crate::verify::verify_in(cand_c.view(), cand_c.allocator()).map_err(SimplifyError::Verify)?;
+    #[cfg(debug_assertions)]
+    verify::verify_in(cand_c.view(), cand_c.allocator()).map_err(SimplifyError::Verify)?;
     rounds += 1;
     let cost_c = estimate_function_cost(cand_c.view(), model).total_cost;
     if cost_c < best_cost {
@@ -929,7 +941,9 @@ pub fn co_optimize_regions<A: Allocator + Copy>(
         chosen_strategy = "strategy_c_unswitch_simd";
     }
 
-    crate::verify::verify_in(best_func.view(), best_func.allocator()).map_err(SimplifyError::Verify)?;
+    if chosen_strategy != "baseline" || cfg!(debug_assertions) {
+        verify::verify_in(best_func.view(), best_func.allocator()).map_err(SimplifyError::Verify)?;
+    }
 
     Ok(RvsdgOutput {
         func: best_func,

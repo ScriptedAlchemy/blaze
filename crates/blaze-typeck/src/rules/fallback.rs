@@ -57,6 +57,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         self.check_casts()?;
         self.check_asms()?;
         self.select()?;
+        // Resolve `using` capabilities and region ownership BEFORE closure capture analysis so
+        // closures calling `using`-requiring functions capture needed outer capability bindings.
+        self.check_using_and_regions()?;
         self.analyze_closures()?;
         // An async block's captures (rules/async_fn.rs): rows of the same table.
         self.analyze_coroutine_captures()?;
@@ -65,6 +68,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // before `analyze_promotions` (so `index_mut` is populated) and before `select_all`, so
         // the `DerefMut` goals it registers are proven with the rest.
         self.mut_places()?;
+        // Enforce partial-borrow view boundaries (`&self.{a, mut b}`, `&T.{a, mut b}`, `&self.{.. - b}`)
+        // on field accesses, mutations, and call-site narrowing (rules/view_types.rs).
+        self.check_view_types()?;
+        // Verify row-polymorphism `Lacks` disjointness obligations and detect duplicate fields
+        // introduced through resolved open row tails (rules/row_poly.rs).
+        self.check_row_lacks()?;
         // Constant promotion (rules/promote.rs): after every type, capture, and mut-index decision
         // the rule reads is fixed.
         self.analyze_promotions()?;

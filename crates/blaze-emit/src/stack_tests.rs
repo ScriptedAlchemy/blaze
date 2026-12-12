@@ -178,7 +178,7 @@ fn caller() -> Func<Global> {
     b.finish_checked().expect("builds")
 }
 
-fn placed(func: &Func<Global>, callee: u64) -> blaze_inproc::exec::Executable {
+fn placed(func: &Func<Global>, callee: u64) -> blaze_launch_rt::exec::Executable {
     let code = emitted(func.view(), &[Via::Address]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     run::place(&code, |_: Fixup| callee)
 }
@@ -188,9 +188,9 @@ const A0: [i64; 3] = [0, -1, 0x0bad_cafe_f00d];
 /// Rust calls the emitted callee: each stacked parameter read from `x29 + 16` at Apple's
 /// packed offsets, and every register one where it was.
 ///
-/// Expected: `test stack_tests::an_emitted_callee_reads_its_stacked_parameters ... ok`.
+/// Expected: `test stack_tests::an_emitted_callee_reads_its_stacked_arguments ... ok`.
 #[test]
-fn an_emitted_callee_reads_its_stacked_parameters() {
+fn an_emitted_callee_reads_its_stacked_arguments() {
     let func = callee();
     let code = emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     let exec = run::place(&code, |_| unreachable!("no literal words"));
@@ -331,7 +331,7 @@ fn the_callee_loads_its_slots_by_the_os() {
     const LDUR_X9_FP_40: u32 = 0xf842_83a9;
     let func = callee();
     let words = |os: Os| -> Vec<u32> {
-        let code = emitted_for(func.view(), &[], Isa { lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
+        let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
         code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
     };
     let (mac, linux) = (words(Os::MacOs), words(Os::Linux));
@@ -365,7 +365,7 @@ fn a_signed_stacked_byte_fills_its_linux_slot() {
     b.ret(&[]);
     let func = b.finish_checked().expect("builds");
     let words = |os: Os| -> Vec<u32> {
-        let code = emitted_for(func.view(), &[Via::Address], Isa { lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
+        let code = emitted_for(func.view(), &[Via::Address], Isa { arch: crate::Arch::Arm64, lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
         code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
     };
     let (mac, linux) = (words(Os::MacOs), words(Os::Linux));

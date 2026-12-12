@@ -1,4 +1,4 @@
-//! The launcher's run mode (docs/v2/plan/design/run.md, "End state (corrected 2026-11-16)",
+//! The launcher's run mode (docs/plan/design/run.md, "End state (corrected 2026-11-16)",
 //! piece 5; bottom.md section 11): the program's process under `blaze run`, its parent on the
 //! socket pair at descriptor 3, its code placed one record at a time on first call.
 //!
@@ -72,23 +72,30 @@
 //! StoreBeforeRegister caught".
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use blaze_code::datum::{self, DatumError, DatumView, FillError, Place as DatumPlace};
 use blaze_code::eh::{self, EhError, Entry, Placed};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
-use blaze_code::record::{CodeView, DecodeError, Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
+use blaze_tier::record::{FormError, RecordView, place_resolved, read as read_record};
 use blaze_code::unwind::UnwindError;
 use blaze_launch::observe::{Kind as ObserveKind, Observe, ObserveWrite, Slotword};
-use blaze_launch::wire::run::{Declared, Down, Failure, HookKind, Needed, Symbol as WireSymbol, Up};
+use blaze_launch::wire::run::{
+    BYTES_HELD_MOST, Declared, Down, Failure, FnSigHash, HookKind, HotPatchRefuse, HotPatchUp,
+    MAX_HOT_BLOB_BYTES, MAX_PATCH_BINDS, Needed, PatchBind, SlotSig, Symbol as WireSymbol, Up,
+};
+use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpRequest, TierUpUp, is_tier_up_frame};
 use blaze_launch::wire::{RecordId, WireError, split};
-use blaze_launch::{Slot, Thread, Tier};
-use blaze_own::{ADeque, AVec, Alloc, Vec, VecDeque};
+use blaze_launch::{MOST_BOOT_IMAGE_BYTES, Slot, Thread, Tier, Txn};
+use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap;
 use blaze_run::first_call::{self, Do, FirstCall, Woken};
 use blaze_run::{CodeRef, FindingsRef, Nanos, SlotId, ThreadId, Why};
 
 use crate::code_unwind::{self, Step};
+use crate::guarded::{Covariant, Guarded, guard};
 use crate::native_lib::{NativeError, PATH_MOST, RecordFiles};
 
 /// The exit status of a program blaze stopped: it could not build or start it, or stopped it
@@ -103,14 +110,58 @@ pub const MOST_OUTSIDE: u32 = 1 << 14;
 /// The most statics one run places, each a word holding its address (run.md, "Statics in the
 /// run").
 pub const MOST_STATICS: u32 = 1 << 16;
-/// The most threads waiting in stubs at once.
-pub const MOST_WAITERS: u32 = 1 << 12;
+/// The most threads waiting in stubs at once (single source of truth in `stub_wait`).
+pub const MOST_WAITERS: u32 = crate::stub_wait::MOST_WAITERS_COUNT;
 /// How long an ask may go unanswered before its waiters fail (rule 18): the parent's own
 /// compile has a shorter deadline, so this fires only when the parent is stuck.
-pub const ASK_BOUND: Nanos = Nanos(300_000_000_000);
+pub const ASK_BOUND: Nanos = Nanos(crate::stub_wait::ASK_BOUND_NS);
 /// The reader thread's wait for the parent's bytes: each one that passes gives the control
 /// thread a tick, so its own wait is bounded by this.
-pub const TICK_MS: i32 = 250;
+pub const TICK_MS: i32 = 5;
+/// Call count threshold at which a `-O0` JIT'd function queues a non-blocking opt tier-up.
+pub const TIER_UP_CALL_THRESHOLD: u32 = blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
+/// Hard bound on concurrent in-flight background opt tier-up requests (Rule 18).
+pub const MAX_INFLIGHT_TIERUP: usize = blaze_launch::wire::tier_up::MAX_INFLIGHT_TIERUP;
+/// Hard bound on hot slots deferred while `inflight == MAX_INFLIGHT_TIERUP` (Rule 18).
+const MAX_PENDING_TIERUP: usize = 256;
+/// Hard bound on active count stubs armed for cold functions in one process (Rule 18).
+const MAX_COUNTED_SLOTS: usize = 16_384;
+/// Hard bound on pre-armed count stubs when `TierUpDown::Enable` arrives on a boot image.
+const MAX_PREARM_COUNT_STUBS: usize = 16_384;
+
+/// Per-symbol JIT tiering lifecycle state (`Cold -> Queued -> Opt | Skipped`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum TierState {
+    /// Executing `-O0` fast-tier code.
+    Cold = 0,
+    /// Threshold reached; non-blocking `TierUpRequest` sent to parent.
+    Queued = 1,
+    /// Promoted to opt optimized machine code; slot word atomically swapped.
+    Opt = 2,
+    /// Parent declined opt tier-up (`TierUpDown::Skip`); stays on `-O0` with inflight slot freed.
+    Skipped = 3,
+}
+
+impl TierState {
+    const fn as_u8(self) -> u8 {
+        match self {
+            TierState::Cold => 0,
+            TierState::Queued => 1,
+            TierState::Opt => 2,
+            TierState::Skipped => 3,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> TierState {
+        match raw {
+            1 => TierState::Queued,
+            2 => TierState::Opt,
+            3 => TierState::Skipped,
+            _ => TierState::Cold,
+        }
+    }
+}
 
 /// Where code records come from when the parent files them: the store's folder the parent wrote
 /// them into, read in place (today's control). A run whose parent sends them inline
@@ -160,6 +211,10 @@ pub enum Act {
     /// Place `record`, `slot`'s optimized code, in the hot region and publish it by one store of
     /// the slot word ([`RunMode::promote`]); no thread waits on it.
     Promote { slot: SlotId, record: RecordId },
+    /// Place `record`, a compiled `Opt` mid-loop OSR entry variant for `(slot, header)`, in the
+    /// hot region, register it in [`crate::poll::global_osr_registry`], and arm `blaze_poll_page`
+    /// ([`RunMode::install_osr`]).
+    InstallOsr { slot: SlotId, header: u32, record: RecordId },
     /// Wake `thread`, waiting in `slot`'s stub, to load the word again: it names the body.
     Wake { thread: Thread, slot: SlotId },
     /// End the process with [`STOPPED`], saying why.
@@ -176,6 +231,12 @@ pub enum Act {
     /// Toggle a live observe stub on or off for `slot` (`Down::Hooks`): installs/removes the
     /// stub and automatically retreats/re-promotes any optimized caller that inlined `slot`.
     Hook { slot: SlotId, kind: HookKind },
+    /// Apply the next queued live [`Down::PatchSlot`] transaction atomically
+    /// ([`RunMode::apply_hot_patch`]).
+    HotPatch,
+    /// Apply the next queued live [`Down::UpdateBlob`] update atomically
+    /// ([`RunMode::apply_update_blob`]).
+    UpdateBlob,
 }
 
 /// Where a record's code is placed: the area in first-call order, or the hot region in the order
@@ -320,6 +381,49 @@ pub trait Memory {
         let _ = (slot, target);
         Ok(())
     }
+    /// Sets the countdown threshold used when emitting new `ObserveKind::Count` stubs.
+    fn set_count_threshold(&mut self, _threshold: u32) {}
+    /// Batched pre-arming of `ObserveKind::Count` stubs for `(slot, body)` pairs, appending each
+    /// stub's run-view address into `out_addrs` (1:1 with `slots`). Implementations may batch the
+    /// code allocation and issue a single `flush_range` for the entire slice.
+    fn prearm_count_stubs(
+        &mut self,
+        slots: &[(SlotId, u64)],
+        out_addrs: &mut AVec<'_, u64>,
+    ) -> Result<(), RunModeError> {
+        for &(slot, _) in slots {
+            out_addrs.push(self.ensure_observe_stub(slot, ObserveKind::Count)?);
+        }
+        Ok(())
+    }
+    /// Drains slots whose `ObserveKind::Count` stubs hit zero (`Counter::queued != 0`) into `hot`.
+    fn drain_hot_counters(&mut self, _hot: &mut AVec<'_, SlotId>) {}
+    /// Drains non-zero observed call counts (`threshold - counter.left > 0`) from all remaining
+    /// `ObserveKind::Count` stubs on child exit so persisted `BPG1` ranks real execution heat.
+    fn drain_call_counts(&mut self, _out: &mut AVec<'_, (SlotId, u32)>) {}
+    /// Allocates and flushes a transactional multi-function commit gate (`flag = 0` followed by
+    /// one `arch::gate_entry` per `(old_addr, new_addr)` pair), appending each entry's run-view
+    /// address into `out_entries` and returning the gate flag's run-view address.
+    fn install_gate(
+        &mut self,
+        pairs: &[(u64, u64)],
+        out_entries: &mut AVec<'_, u64>,
+    ) -> Result<u64, RunModeError> {
+        let _ = (pairs, out_entries);
+        Err(RunModeError::NotBuilt { what: "transactional hot-patch gate on this memory implementation" })
+    }
+    /// Atomically flips the gate flag at `gate_at` from `0` to `1` (`SeqCst`), switching every
+    /// gated function in the transaction to its new body simultaneously.
+    fn commit_gate(&mut self, gate_at: u64) -> Result<(), RunModeError> {
+        let _ = gate_at;
+        Err(RunModeError::NotBuilt { what: "transactional hot-patch gate commit on this memory implementation" })
+    }
+    /// Atomically publishes a live comptime/shader blob under `asset_id`, returning its new
+    /// generation.
+    fn publish_hot_blob(&mut self, asset_id: u64, bytes: &[u8]) -> Result<u64, RunModeError> {
+        let _ = (asset_id, bytes);
+        Ok(1)
+    }
 }
 
 /// Where a static's datum lies (blaze-code datum.rs `Place`): never written, in the code area
@@ -345,6 +449,8 @@ pub enum RunModeError {
     /// The parent declared `slot` for `symbol`, which runs through another slot already, or
     /// declared one slot twice for two symbols.
     Redeclared { slot: Slot, symbol: WireSymbol },
+    /// A tier-up message named a symbol that does not match the slot's declaration.
+    TierUpSlotMismatch { message: &'static str, slot: Slot, symbol: WireSymbol },
     /// A slot number past what the run's reservation holds.
     SlotPast { slot: Slot, most: u32 },
     /// The parent failed a need nobody asked.
@@ -370,7 +476,7 @@ pub enum RunModeError {
     /// The store's folder path with a record's name is longer than a path holds.
     StorePath { len: usize },
     /// The bytes are not a code record.
-    Decode { record: RecordId, why: DecodeError },
+    Decode { record: RecordId, why: FormError },
     /// The record's unwind rows are refused.
     Unwind { record: RecordId, why: UnwindError },
     /// The record's unwind entry could not be made.
@@ -432,6 +538,8 @@ pub enum RunModeError {
     Sent { record: RecordId, why: SentRefused },
     /// An uncaught guest exception unwound out of the program's entry under [`End::Return`].
     Unwound,
+    /// The warm boot image (`BZBI01`, `BLAZE_LAUNCH_IMAGE`) could not be opened, mapped, or validated.
+    BootImage { why: &'static str },
 }
 
 impl From<WireError> for RunModeError {
@@ -468,9 +576,15 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::Redeclared { slot, symbol } => write!(
                 f,
-                "the parent declared slot {} for function {}, and one of them already runs through another (a slot is fixed for the run)",
+                "declare_pair: the parent declared slot {} for function {}, but the slot or function already has a different binding",
                 slot.0,
                 Short(&symbol.0)
+            ),
+            RunModeError::TierUpSlotMismatch { message, slot, symbol } => write!(
+                f,
+                "tier-up {message}: function {} does not match the declaration for slot {}",
+                Short(&symbol.0),
+                slot.0,
             ),
             RunModeError::SlotPast { slot, most } => {
                 write!(f, "slot {} is past the {most} slots the run's reservation holds (run.md, \"Slot table\")", slot.0)
@@ -556,13 +670,19 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::ThreadKey { errno } => write!(f, "the run's thread-local key: pthread_key_create failed with errno {errno}"),
             RunModeError::TlsRoot { offset } => {
-                write!(f, "the run's thread-local root is at offset {offset:#x}, which bit 63 of the descriptor's root cannot say")
+                write!(
+                    f,
+                    "the run's thread-local root slot is unavailable or invalid (offset/memsz {offset:#x}; Linux requires a 2-slot PT_TLS segment with memsz >= 16 and a root offset that preserves bit 63)"
+                )
             }
             RunModeError::Sent { record, why } => {
                 write!(f, "the parent's bytes for record {} (run wire `Bytes`): {why}", Short(&record.0))
             }
             RunModeError::Unwound => {
                 write!(f, "an uncaught panic unwound out of the program's entry")
+            }
+            RunModeError::BootImage { why } => {
+                write!(f, "warm boot image (BLAZE_LAUNCH_IMAGE, BZBI01) failed: {why}")
             }
         }
     }
@@ -576,23 +696,23 @@ const NONE: u32 = u32::MAX;
 /// Append-only open-addressed O(1) map keyed by 32-byte BLAKE3 hashes (`Symbol` / `RecordId`).
 /// Keys are cryptographic digests so the first 8 bytes are already uniformly distributed.
 pub(super) struct HashIndexMap<'a, V> {
-    entries: AVec<'a, ([u8; 32], V)>,
+    entries: Covariant<'a, cap::Vec<([u8; 32], V)>>,
     /// Power-of-two table; 0 = empty, else `entry_index + 1`. Load factor <= 0.5.
-    slots: AVec<'a, u32>,
+    slots: Guarded<'a, cap::Vec<u32>>,
     alloc: Alloc<'a>,
 }
 
 impl<'a, V> HashIndexMap<'a, V> {
     pub(super) fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { entries: Vec::new_in(alloc), slots: Vec::new_in(alloc), alloc }
+        Self { entries: Covariant::new(cap::Vec::new(), alloc), slots: guard(cap::Vec::new(), alloc), alloc }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.get().0.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.get().0.is_empty()
     }
 
     fn slot_of(key: &[u8; 32], mask: usize) -> usize {
@@ -602,14 +722,14 @@ impl<'a, V> HashIndexMap<'a, V> {
     }
 
     fn find(&self, key: &[u8; 32]) -> Result<usize, usize> {
-        let mask = self.slots.len().saturating_sub(1);
+        let mask = self.slots.get().0.len().saturating_sub(1);
         let mut at = Self::slot_of(key, mask);
         loop {
-            match self.slots.get(at).copied() {
+            match self.slots.get().0.get(at).copied() {
                 None | Some(0) => return Err(at),
                 Some(n) => {
                     let idx = usize::try_from(n - 1).unwrap_or(usize::MAX);
-                    if self.entries.get(idx).is_some_and(|entry| entry.0 == *key) {
+                    if self.entries.get().0.get(idx).is_some_and(|entry| entry.0 == *key) {
                         return Ok(idx);
                     }
                     at = (at + 1) & mask;
@@ -619,16 +739,14 @@ impl<'a, V> HashIndexMap<'a, V> {
     }
 
     fn grow(&mut self) {
-        let len = (self.slots.len() * 2).max(16);
-        let mut slots: AVec<'a, u32> = Vec::with_capacity_in(len, self.alloc);
-        slots.resize(len, 0);
-        self.slots = slots;
-        for idx in 0..self.entries.len() {
-            let Some(key) = self.entries.get(idx).map(|entry| entry.0) else {
+        let len = (self.slots.get().0.len() * 2).max(16);
+        self.slots = guard(with alloc = self.alloc { cap::Vec::from_elem(0, len) }, self.alloc);
+        for idx in 0..self.entries.get().0.len() {
+            let Some(key) = self.entries.get().0.get(idx).map(|entry| entry.0) else {
                 continue;
             };
             if let Err(at) = self.find(&key)
-                && let Some(slot) = self.slots.get_mut(at)
+                && let Some(slot) = self.slots.get_mut().0.get_mut(at)
             {
                 *slot = u32::try_from(idx + 1).unwrap_or(u32::MAX);
             }
@@ -636,28 +754,28 @@ impl<'a, V> HashIndexMap<'a, V> {
     }
 
     pub(super) fn contains_key(&self, key: &[u8; 32]) -> bool {
-        !self.slots.is_empty() && self.find(key).is_ok()
+        !self.slots.get().0.is_empty() && self.find(key).is_ok()
     }
 
     pub(super) fn get(&self, key: &[u8; 32]) -> Option<&V> {
-        if self.slots.is_empty() {
+        if self.slots.get().0.is_empty() {
             return None;
         }
         let idx = self.find(key).ok()?;
-        self.entries.get(idx).map(|entry| &entry.1)
+        self.entries.get().0.get(idx).map(|entry| &entry.1)
     }
 
     /// Inserts `(key, value)` if absent. Returns `true` if inserted, `false` if already present.
     pub(super) fn insert(&mut self, key: [u8; 32], value: V) -> bool {
-        if (self.entries.len() + 1) * 2 > self.slots.len() {
+        if (self.entries.get().0.len() + 1) * 2 > self.slots.get().0.len() {
             self.grow();
         }
         match self.find(&key) {
             Ok(_) => false,
             Err(at) => {
-                let idx = self.entries.len();
-                self.entries.push((key, value));
-                if let Some(slot) = self.slots.get_mut(at) {
+                let idx = self.entries.get().0.len();
+                with alloc = self.alloc { self.entries.get_mut().0.push((key, value)); }
+                if let Some(slot) = self.slots.get_mut().0.get_mut(at) {
                     *slot = u32::try_from(idx + 1).unwrap_or(u32::MAX);
                 }
                 true
@@ -670,11 +788,11 @@ impl<'a, V> HashIndexMap<'a, V> {
 struct Numbering<'a> {
     first: FirstCall<'a>,
     /// By local slot: its symbol.
-    symbols: AVec<'a, CodeSymbol>,
+    symbols: Guarded<'a, cap::Vec<CodeSymbol>>,
     /// By local slot: the parent's slot, or [`NONE`].
-    to_wire: AVec<'a, u32>,
+    to_wire: Guarded<'a, cap::Vec<u32>>,
     /// By the parent's slot: the local slot, or [`NONE`].
-    to_local: AVec<'a, u32>,
+    to_local: Guarded<'a, cap::Vec<u32>>,
     /// Every symbol the parent declared, with its local slot: how a C name the program
     /// defines (its symbol `Symbol::of_name`, run_mode/bind.rs) is found in O(1) without numbering it.
     declared: HashIndexMap<'a, SlotId>,
@@ -690,16 +808,18 @@ impl<'a> Numbering<'a> {
     fn number(&mut self, symbol: CodeSymbol) -> Result<(SlotId, bool), RunModeError> {
         let mut dos: AVec<'_, Do> = Vec::new_in(self.alloc);
         let slot = self.first.slot_of(first_call::Symbol(symbol.0), &mut dos)?;
-        let new = slot.index() == self.symbols.len();
+        let new = slot.index() == self.symbols.get().0.len();
         if new {
-            self.symbols.push(symbol);
-            self.to_wire.push(NONE);
+            with alloc = self.alloc {
+                self.symbols.get_mut().0.push(symbol);
+                self.to_wire.get_mut().0.push(NONE);
+            }
         }
         Ok((slot, new))
     }
 
     fn symbol(&self, slot: SlotId) -> CodeSymbol {
-        self.symbols[slot.index()]
+        self.symbols.get().0[slot.index()]
     }
 
     /// The local slot of `symbol` when the parent declared it; `None` numbers nothing.
@@ -708,17 +828,243 @@ impl<'a> Numbering<'a> {
     }
 
     fn wire(&self, slot: SlotId) -> Option<Slot> {
-        match self.to_wire[slot.index()] {
+        match self.to_wire.get().0[slot.index()] {
             NONE => None,
             wire => Some(Slot(wire)),
         }
     }
 
     fn local(&self, slot: Slot) -> Result<SlotId, RunModeError> {
-        match self.to_local.get(slot.0 as usize) {
+        match self.to_local.get().0.get(slot.0 as usize) {
             Some(&local) if local != NONE => Ok(SlotId(local)),
             _ => Err(RunModeError::Undeclared { slot }),
         }
+    }
+}
+
+/// Bounded sans-IO tracker for per-slot JIT tiering (`Cold -> Queued -> Opt`).
+struct TierUpTracker<'a> {
+    enabled: bool,
+    config_dirty: bool,
+    threshold: u32,
+    max_inflight: usize,
+    inflight: usize,
+    counted: usize,
+    promoted_count: usize,
+    states: Guarded<'a, cap::Vec<AtomicU8>>,
+    pending: Guarded<'a, cap::VecDeque<SlotId>>,
+}
+
+impl<'a> TierUpTracker<'a> {
+    fn new(alloc: Alloc<'a>) -> TierUpTracker<'a> {
+        TierUpTracker {
+            enabled: false,
+            config_dirty: false,
+            threshold: TIER_UP_CALL_THRESHOLD,
+            max_inflight: MAX_INFLIGHT_TIERUP,
+            inflight: 0,
+            counted: 0,
+            promoted_count: 0,
+            states: guard(cap::Vec::new(), alloc),
+            pending: guard(cap::VecDeque::new(), alloc),
+        }
+    }
+
+    fn enable(&mut self, threshold: u32, max_inflight: u32) {
+        self.enabled = true;
+        self.config_dirty = true;
+        self.threshold = threshold.max(1);
+        let cap = usize::try_from(max_inflight).unwrap_or(MAX_INFLIGHT_TIERUP);
+        self.max_inflight = cap.clamp(1, MAX_INFLIGHT_TIERUP);
+    }
+
+    fn ensure_slot(&mut self, slot: SlotId) {
+        let want = slot.index().saturating_add(1);
+        let (states, alloc) = self.states.get_mut();
+        with alloc = *alloc {
+            while states.len() < want {
+                states.push(AtomicU8::new(TierState::Cold.as_u8()));
+            }
+        }
+    }
+
+    fn state(&self, slot: SlotId) -> TierState {
+        match self.states.get().0.get(slot.index()) {
+            Some(cell) => TierState::from_u8(cell.load(Ordering::Acquire)),
+            None => TierState::Cold,
+        }
+    }
+
+    fn try_queue(&mut self, slot: SlotId) -> bool {
+        if !self.enabled || self.inflight >= self.max_inflight {
+            return false;
+        }
+        self.ensure_slot(slot);
+        let Some(cell) = self.states.get().0.get(slot.index()) else {
+            return false;
+        };
+        if cell
+            .compare_exchange(
+                TierState::Cold.as_u8(),
+                TierState::Queued.as_u8(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.inflight += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn defer_hot(&mut self, slot: SlotId) {
+        if self.state(slot) != TierState::Cold || self.pending.get().0.len() >= MAX_PENDING_TIERUP {
+            return;
+        }
+        if !self.pending.get().0.iter().any(|&queued| queued == slot) {
+            let (pending, alloc) = self.pending.get_mut();
+            with alloc = *alloc { pending.push_back(slot); }
+        }
+    }
+
+    fn mark_opt(&mut self, slot: SlotId) -> TierState {
+        self.ensure_slot(slot);
+        let Some(cell) = self.states.get().0.get(slot.index()) else {
+            return TierState::Cold;
+        };
+        let prev = TierState::from_u8(cell.swap(TierState::Opt.as_u8(), Ordering::AcqRel));
+        if prev == TierState::Queued {
+            self.inflight = self.inflight.saturating_sub(1);
+        }
+        if prev != TierState::Opt {
+            self.promoted_count = self.promoted_count.saturating_add(1);
+        }
+        prev
+    }
+
+    fn mark_skipped(&mut self, slot: SlotId) -> TierState {
+        self.ensure_slot(slot);
+        let Some(cell) = self.states.get().0.get(slot.index()) else {
+            return TierState::Cold;
+        };
+        let cur = TierState::from_u8(cell.load(Ordering::Acquire));
+        if cur == TierState::Opt {
+            return cur;
+        }
+        let prev = TierState::from_u8(cell.swap(TierState::Skipped.as_u8(), Ordering::AcqRel));
+        if prev == TierState::Queued {
+            self.inflight = self.inflight.saturating_sub(1);
+        }
+        prev
+    }
+
+    fn reset_cold(&mut self, slot: SlotId) {
+        self.ensure_slot(slot);
+        if let Some(cell) = self.states.get().0.get(slot.index()) {
+            let prev = TierState::from_u8(cell.swap(TierState::Cold.as_u8(), Ordering::AcqRel));
+            if prev == TierState::Queued {
+                self.inflight = self.inflight.saturating_sub(1);
+            }
+        }
+    }
+
+    fn can_arm_counter(&self) -> bool {
+        self.enabled && self.counted < MAX_COUNTED_SLOTS
+    }
+}
+
+/// Hard cap on retired code/gate entries retained in the hot-patch generation ring (Rule 18).
+/// Replaced code remains pinned in the append-only JIT code area so any in-flight call frames
+/// executing old instructions return safely.
+pub const MAX_RETIRED_PAGES: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RetiredCodeEntry {
+    generation: u64,
+    slot: SlotId,
+    addr: u64,
+}
+
+struct RetiredCodeRing<'a> {
+    entries: Guarded<'a, cap::Vec<RetiredCodeEntry>>,
+    head: usize,
+    total_retired: u64,
+}
+
+impl<'a> RetiredCodeRing<'a> {
+    fn new(alloc: Alloc<'a>) -> RetiredCodeRing<'a> {
+        RetiredCodeRing { entries: guard(cap::Vec::new(), alloc), head: 0, total_retired: 0 }
+    }
+
+    fn push(&mut self, generation: u64, slot: SlotId, addr: u64) {
+        if addr == 0 {
+            return;
+        }
+        let entry = RetiredCodeEntry { generation, slot, addr };
+        let (entries, alloc) = self.entries.get_mut();
+        if entries.len() < MAX_RETIRED_PAGES {
+            with alloc = *alloc { entries.push(entry); }
+        } else {
+            entries[self.head] = entry;
+            self.head = (self.head + 1) % MAX_RETIRED_PAGES;
+        }
+        self.total_retired = self.total_retired.saturating_add(1);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.get().0.len()
+    }
+}
+
+struct PendingPatch<'a> {
+    txn: Txn,
+    binds: Guarded<'a, cap::Vec<PatchBind>>,
+    together: bool,
+}
+
+/// Verified opt `CodeRecord` bytes delivered via `TierUpDown::Ready`, held under `BYTES_HELD_MOST`.
+struct TierUpRecords<'a> {
+    held: HashIndexMap<'a, Guarded<'a, cap::Vec<u8>>>,
+    counted: u64,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> TierUpRecords<'a> {
+    fn new(alloc: Alloc<'a>) -> TierUpRecords<'a> {
+        TierUpRecords { held: HashIndexMap::new_in(alloc), counted: 0, alloc }
+    }
+
+    fn insert_verified(&mut self, record: RecordId, bytes: &[u8]) -> Result<(), RunModeError> {
+        if self.held.contains_key(&record.0) {
+            return Ok(());
+        }
+        let got = blaze_blake3::hash(bytes);
+        if got != record.0 {
+            return Err(RunModeError::Sent { record, why: SentRefused::Digest { got } });
+        }
+        let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if total > BYTES_HELD_MOST.saturating_sub(self.counted) {
+            return Err(RunModeError::Sent {
+                record,
+                why: SentRefused::HeldFull { total, held: self.counted },
+            });
+        }
+        let mut owned = guard(cap::Vec::new(), self.alloc);
+        with alloc = self.alloc {
+        owned.get_mut().0
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| RunModeError::Sent { record, why: SentRefused::NoRoom { total } })?;
+        owned.get_mut().0.extend_from_slice(bytes);
+        }
+        self.counted = self.counted.saturating_add(total);
+        self.held.insert(record.0, owned);
+        Ok(())
+    }
+
+    fn get(&self, record: RecordId) -> Option<&[u8]> {
+        self.held.get(&record.0).map(|bytes| bytes.get().0.as_slice())
     }
 }
 
@@ -726,18 +1072,18 @@ impl<'a> Numbering<'a> {
 pub struct RunMode<'a> {
     slots: Numbering<'a>,
     /// The parent's bytes not yet a whole frame.
-    inbox: AVec<'a, u8>,
+    inbox: Guarded<'a, cap::Vec<u8>>,
     /// One input per emitted placement, including ordinary publications with zero rows and
     /// optional inlined callee slots for optimized promotions.
     /// A repeated answer that FirstCall coalesces has no placement and takes no entry.
-    position_inputs: ADeque<'a, (Act, AVec<'a, u8>, AVec<'a, Slot>)>,
+    position_inputs: Covariant<'a, cap::VecDeque<(Act, Guarded<'a, cap::Vec<u8>>, Guarded<'a, cap::Vec<Slot>>)>>,
     /// The unified two-word observe + inlining-deoptimization state machine for every slot.
     observe: Observe<Alloc<'a>>,
     /// Frames for the parent, written by the driver ([`RunMode::outbox`]). The wire's encoder
     /// writes onto `alloc`'s vector, so this one is that type, in the run's allocator.
     outbox: std::vec::Vec<u8, Alloc<'a>>,
     /// The parent's words in its last `Failed { NotBuilt }`.
-    said: AVec<'a, u8>,
+    said: Guarded<'a, cap::Vec<u8>>,
     next_id: u64,
     now: Nanos,
     closed: bool,
@@ -751,12 +1097,29 @@ pub struct RunMode<'a> {
     /// Every static placed or being placed, indexed by symbol: its word's number and its address.
     statics: HashIndexMap<'a, StaticAt>,
     /// The statics the parent told and [`Act::Statics`] has not placed yet, in its order.
-    told: AVec<'a, (CodeSymbol, RecordId)>,
+    told: Guarded<'a, cap::Vec<(CodeSymbol, RecordId)>>,
     /// The run's thread-local descriptor and indexes (run_mode/thread_locals.rs).
     thread_locals: thread_locals::ThreadLocals<'a>,
     /// The records the parent sent inline, assembled, checked and held for the run
     /// (run_mode/received.rs, which says where they live and when they are freed).
     received: received::Received<'a>,
+    /// Per-slot tiering state and bounded inflight queue for background opt tier-up.
+    tier_up: TierUpTracker<'a>,
+    /// Verified opt `CodeRecord` bytes delivered inline via `TierUpDown::Ready` / `OsrReady`.
+    tier_up_records: TierUpRecords<'a>,
+    /// Per-local-slot placed fast-tier code base address (`0` until `Region::Area` places it),
+    /// used to bind compiled OSR variants `(fast_base, header) -> variant_entry`.
+    fast_code_at: Guarded<'a, cap::Vec<u64>>,
+    /// Per-local-slot live `FnSigHash` enforced on every `Down::PatchSlot` transaction.
+    sig_hashes: Guarded<'a, cap::Vec<Option<FnSigHash>>>,
+    /// Queued live `Down::PatchSlot` transactions waiting for `Act::HotPatch`.
+    pending_patches: Covariant<'a, cap::VecDeque<PendingPatch<'a>>>,
+    /// Queued live `Down::UpdateBlob` updates waiting for `Act::UpdateBlob`.
+    pending_blobs: Covariant<'a, cap::VecDeque<(u64, Guarded<'a, cap::Vec<u8>>)>>,
+    /// Bounded generation ring of retired code/gate addresses pinned for in-flight call frames.
+    retired_code: RetiredCodeRing<'a>,
+    /// Monotonic hot-reload generation counter incremented on each committed `Down::PatchSlot`.
+    hot_generation: u64,
     alloc: Alloc<'a>,
 }
 
@@ -770,24 +1133,38 @@ struct StaticAt {
     align: u64,
 }
 
+/// Body placement metadata staged during `RunMode::apply_hot_patch` phase 2.
+struct PlacedPatch {
+    local: SlotId,
+    wire: Slot,
+    symbol: CodeSymbol,
+    record: RecordId,
+    sig_hash: FnSigHash,
+    old_body: u64,
+    new_body: u64,
+    code_len: u64,
+    relro_at: u64,
+    relro_len: u64,
+}
+
 impl<'a> RunMode<'a> {
     pub fn new(alloc: Alloc<'a>) -> RunMode<'a> {
         let config = first_call::Config { most_slots: MOST_SLOTS, most_waiters: MOST_WAITERS, ask_bound: ASK_BOUND };
         RunMode {
             slots: Numbering {
                 first: FirstCall::new(config, alloc),
-                symbols: Vec::new_in(alloc),
-                to_wire: Vec::new_in(alloc),
-                to_local: Vec::new_in(alloc),
+                symbols: guard(cap::Vec::new(), alloc),
+                to_wire: guard(cap::Vec::new(), alloc),
+                to_local: guard(cap::Vec::new(), alloc),
                 declared: HashIndexMap::new_in(alloc),
                 bound_outside: HashIndexMap::new_in(alloc),
                 alloc,
             },
-            inbox: Vec::new_in(alloc),
-            position_inputs: VecDeque::new_in(alloc),
+            inbox: guard(cap::Vec::new(), alloc),
+            position_inputs: Covariant::new(cap::VecDeque::new(), alloc),
             observe: Observe::new(0, alloc),
             outbox: std::vec::Vec::new_in(alloc),
-            said: Vec::new_in(alloc),
+            said: guard(cap::Vec::new(), alloc),
             next_id: 1,
             now: Nanos(0),
             closed: false,
@@ -795,11 +1172,50 @@ impl<'a> RunMode<'a> {
             personality: None,
             native: native::NativeState::Waiting,
             statics: HashIndexMap::new_in(alloc),
-            told: Vec::new_in(alloc),
+            told: guard(cap::Vec::new(), alloc),
             thread_locals: thread_locals::ThreadLocals::new(),
             received: received::Received::new(alloc),
+            tier_up: TierUpTracker::new(alloc),
+            tier_up_records: TierUpRecords::new(alloc),
+            fast_code_at: guard(cap::Vec::new(), alloc),
+            sig_hashes: guard(cap::Vec::new(), alloc),
+            pending_patches: Covariant::new(cap::VecDeque::new(), alloc),
+            pending_blobs: Covariant::new(cap::VecDeque::new(), alloc),
+            retired_code: RetiredCodeRing::new(alloc),
+            hot_generation: 0,
             alloc,
         }
+    }
+
+    /// Current live hot-patch generation (0 before any hot patch commits).
+    pub fn hot_generation(&self) -> u64 {
+        self.hot_generation
+    }
+
+    /// Number of retired code/gate entries currently pinned in the bounded generation ring.
+    pub fn retired_code_count(&self) -> usize {
+        self.retired_code.len()
+    }
+
+    /// Current tiering state of `slot` (`Cold`, `Queued`, or `Opt`).
+    pub fn tier_state(&self, slot: SlotId) -> TierState {
+        self.tier_up.state(slot)
+    }
+
+    /// Number of currently in-flight background opt tier-up requests.
+    pub fn inflight_tierup(&self) -> usize {
+        self.tier_up.inflight
+    }
+
+    /// Total distinct slots promoted from cold tier (`Fast` / witness trampoline) into optimized
+    /// hot-region code via [`RunMode::promote`] (both runtime `TierUp` and proactive `BPG1` PGO).
+    pub fn promoted_count(&self) -> usize {
+        self.tier_up.promoted_count
+    }
+
+    /// Enables tiered JIT-on-call with the given call threshold and inflight cap.
+    pub fn enable_tier_up(&mut self, threshold: u32, max_inflight: u32) {
+        self.tier_up.enable(threshold, max_inflight);
     }
 
     /// Numbers the entry's slot (slot 0: nothing is numbered before it) and asks for its stub.
@@ -823,7 +1239,7 @@ impl<'a> RunMode<'a> {
 
     /// The parent's words in the `NotBuilt` failure a [`Stop::Failed`] carries.
     pub fn parent_said(&self) -> &str {
-        core::str::from_utf8(&self.said).unwrap_or("(the parent's words are not UTF-8)")
+        core::str::from_utf8(self.said.get().0.as_slice()).unwrap_or("(the parent's words are not UTF-8)")
     }
 
     /// The symbol of a numbered slot.
@@ -853,27 +1269,80 @@ impl<'a> RunMode<'a> {
                 Ok(())
             }
             Event::Frame(bytes) => {
-                self.inbox.extend_from_slice(bytes);
+                with alloc = self.alloc { self.inbox.get_mut().0.extend_from_slice(bytes); }
                 // Taken out while its frames are read, so a message borrowing from it can be
                 // handled with the rest of `self`.
-                let inbox = core::mem::replace(&mut self.inbox, Vec::new_in(self.alloc));
+                let inbox = core::mem::replace(&mut self.inbox, guard(cap::Vec::new(), self.alloc));
                 let mut used = 0;
                 let mut result = Ok(());
                 while result.is_ok() {
-                    match split(&inbox[used..]) {
+                    match split(&inbox.get().0[used..]) {
                         Ok(Some((item, took))) => {
                             used += took;
-                            result = Down::decode(item).map_err(RunModeError::from).and_then(|(_, down)| self.down(down, out));
+                            if is_tier_up_frame(item) {
+                                result = TierUpDown::decode(item)
+                                    .map_err(RunModeError::from)
+                                    .and_then(|(_, msg)| self.on_tier_up_down(msg, out));
+                            } else {
+                                result = Down::decode(item).map_err(RunModeError::from).and_then(|(_, down)| self.down(down, out));
+                            }
                         }
                         Ok(None) => break,
                         Err(why) => result = Err(why.into()),
                     }
                 }
                 self.inbox = inbox;
-                let left = self.inbox.len() - used;
-                self.inbox.copy_within(used.., 0);
-                self.inbox.truncate(left);
+                let left = self.inbox.get().0.len() - used;
+                self.inbox.get_mut().0.copy_within(used.., 0);
+                self.inbox.get_mut().0.truncate(left);
                 result
+            }
+        }
+    }
+
+    fn on_tier_up_down(&mut self, msg: TierUpDown<'_>, out: &mut AVec<'_, Act>) -> Result<(), RunModeError> {
+        if let Some(cut) = self.received.assembling() {
+            return Err(cut);
+        }
+        match msg {
+            TierUpDown::Enable { threshold, max_inflight } => {
+                self.tier_up.enable(threshold, max_inflight);
+                Ok(())
+            }
+            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values }) => {
+                let local = self.slots.local(slot)?;
+                if self.slots.symbol(local).0 != symbol.0 {
+                    return Err(RunModeError::TierUpSlotMismatch { message: "Ready", slot, symbol });
+                }
+                let state = self.slots.first.state(local)?;
+                // Accept both `Bound` and `Publishing`: when the parent sends `Publish` and a
+                // proactive PGO `TierUpDown::Ready` in the same wire batch, `Act::Place` is
+                // already queued in `out` ahead of `Act::Promote` and executes first in FIFO order.
+                if !matches!(state, first_call::State::Bound(_) | first_call::State::Publishing(_)) {
+                    return Err(RunModeError::NotBuilt {
+                        what: "a record at the optimized tier for a slot whose fast code is not bound yet",
+                    });
+                }
+                self.tier_up_records.insert_verified(record, code_record)?;
+                self.queue_placement(Act::Promote { slot: local, record }, values, out);
+                Ok(())
+            }
+            TierUpDown::Skip { slot, symbol } => {
+                let local = self.slots.local(slot)?;
+                if self.slots.symbol(local).0 != symbol.0 {
+                    return Err(RunModeError::TierUpSlotMismatch { message: "OsrReady", slot, symbol });
+                }
+                let _ = self.tier_up.mark_skipped(local);
+                Ok(())
+            }
+            TierUpDown::OsrReady { slot, symbol, header, record, code_record, values } => {
+                let local = self.slots.local(slot)?;
+                if self.slots.symbol(local).0 != symbol.0 {
+                    return Err(RunModeError::TierUpSlotMismatch { message: "OsrReady", slot, symbol });
+                }
+                self.tier_up_records.insert_verified(record, code_record)?;
+                self.queue_placement(Act::InstallOsr { slot: local, header, record }, values, out);
+                Ok(())
             }
         }
     }
@@ -888,6 +1357,36 @@ impl<'a> RunMode<'a> {
         }
         match down {
             Down::Bytes { record, at, total, part } => self.received.part(record, at, total, part),
+            Down::SlotSig { pairs } => {
+                for SlotSig { slot, sig_hash } in pairs.iter() {
+                    let local = self.slots.local(slot)?;
+                    self.set_sig_hash(local, sig_hash);
+                }
+                Ok(())
+            }
+            Down::PatchSlot { txn, binds, together } => {
+                let mut owned = guard(cap::Vec::new(), self.alloc);
+                for bind in binds.iter() {
+                    if owned.get().0.len() <= MAX_PATCH_BINDS {
+                        with alloc = self.alloc { owned.get_mut().0.push(bind); }
+                    }
+                }
+                with alloc = self.alloc { self.pending_patches.get_mut().0.push_back(PendingPatch { txn, binds: owned, together }); }
+                out.push(Act::HotPatch);
+                Ok(())
+            }
+            Down::UpdateBlob { asset_id, bytes } => {
+                if bytes.len() > MAX_HOT_BLOB_BYTES {
+                    return Err(RunModeError::Wire(WireError::Range {
+                        at: 0,
+                        what: "UpdateBlob payload exceeds MAX_HOT_BLOB_BYTES",
+                    }));
+                }
+                let owned = guard(with alloc = self.alloc { cap::Vec::from_slice(bytes) }, self.alloc);
+                with alloc = self.alloc { self.pending_blobs.get_mut().0.push_back((asset_id, owned)); }
+                out.push(Act::UpdateBlob);
+                Ok(())
+            }
             Down::Declare { pairs } => {
                 for Declared { symbol, slot: wire } in pairs.iter() {
                     let (local, new) = self.declare_pair(symbol, wire)?;
@@ -908,12 +1407,12 @@ impl<'a> RunMode<'a> {
                         return Err(RunModeError::DefinedAfterBound { symbol });
                     }
                     let placed = self.statics.contains_key(&symbol.0);
-                    if placed || self.told.iter().any(|&(it, _)| it == symbol) {
+                    if placed || self.told.get().0.iter().any(|&(it, _)| it == symbol) {
                         return Err(RunModeError::StaticTwice { symbol: told.symbol });
                     }
-                    self.told.push((symbol, RecordId(told.record.0)));
+                    with alloc = self.alloc { self.told.get_mut().0.push((symbol, RecordId(told.record.0))); }
                 }
-                if !self.told.is_empty() {
+                if !self.told.get().0.is_empty() {
                     out.push(Act::Statics);
                 }
                 Ok(())
@@ -927,15 +1426,18 @@ impl<'a> RunMode<'a> {
             Down::Promote { slot, record, inlined, values } => {
                 let local = self.slots.local(slot)?;
                 let state = self.slots.first.state(local)?;
-                if !matches!(state, first_call::State::Bound(_)) {
+                // Accept both `Bound` and `Publishing`: when the parent sends `Publish` and a
+                // proactive PGO `TierUpDown::Ready` in the same wire batch, `Act::Place` is
+                // already queued in `out` ahead of `Act::Promote` and executes first in FIFO order.
+                if !matches!(state, first_call::State::Bound(_) | first_call::State::Publishing(_)) {
                     return Err(RunModeError::NotBuilt {
                         what: "a record at the optimized tier for a slot whose fast code is not bound yet",
                     });
                 }
-                let mut local_inlined: AVec<'a, Slot> = Vec::new_in(self.alloc);
+                let mut local_inlined = guard(cap::Vec::new(), self.alloc);
                 for callee_wire in inlined.iter() {
                     let callee_local = self.slots.local(callee_wire)?;
-                    local_inlined.push(Slot(callee_local.0));
+                    with alloc = self.alloc { local_inlined.get_mut().0.push(Slot(callee_local.0)); }
                 }
                 self.queue_placement_with_inlined(Act::Promote { slot: local, record }, values, local_inlined, out);
                 Ok(())
@@ -945,7 +1447,7 @@ impl<'a> RunMode<'a> {
                     Needed::Slot(slot) => self.slots.local(slot)?,
                     Needed::Symbol(symbol) => {
                         // Only on the way to a stop: a scan, not a second map.
-                        match self.slots.symbols.iter().position(|it| it.0 == symbol.0) {
+                        match self.slots.symbols.get().0.iter().position(|it| it.0 == symbol.0) {
                             Some(index) => SlotId(index as u32),
                             None => return Err(RunModeError::FailedUnasked { symbol }),
                         }
@@ -958,8 +1460,8 @@ impl<'a> RunMode<'a> {
                     Failure::Refused { findings } => Why::Refused(FindingsRef(findings)),
                     Failure::Panicked => Why::Panicked,
                     Failure::NotBuilt { what } => {
-                        self.said.clear();
-                        self.said.extend_from_slice(what.as_bytes());
+                        self.said.get_mut().0.clear();
+                        with alloc = self.alloc { self.said.get_mut().0.extend_from_slice(what.as_bytes()); }
                         Why::NotBuilt { what: "the parent's words follow" }
                     }
                     Failure::Overran { bound } => Why::Overran { bound: Nanos(bound) },
@@ -976,7 +1478,7 @@ impl<'a> RunMode<'a> {
         let state = self.slots.first.state(local)?;
         if tier == Tier::Optimized {
             return match state {
-                first_call::State::Bound(_) => {
+                first_call::State::Bound(_) | first_call::State::Publishing(_) => {
                     self.queue_placement(Act::Promote { slot: local, record }, values, out);
                     Ok(())
                 }
@@ -999,7 +1501,7 @@ impl<'a> RunMode<'a> {
     }
 
     fn queue_placement(&mut self, act: Act, values: &[u8], out: &mut AVec<'_, Act>) {
-        let empty = Vec::new_in(self.alloc);
+        let empty = guard(cap::Vec::new(), self.alloc);
         self.queue_placement_with_inlined(act, values, empty, out);
     }
 
@@ -1007,10 +1509,11 @@ impl<'a> RunMode<'a> {
         &mut self,
         act: Act,
         values: &[u8],
-        inlined: AVec<'a, Slot>,
+        inlined: Guarded<'a, cap::Vec<Slot>>,
         out: &mut AVec<'_, Act>,
     ) {
-        self.position_inputs.push_back((act, Vec::from_slice_in(values, self.alloc), inlined));
+        let values = guard(with alloc = self.alloc { cap::Vec::from_slice(values) }, self.alloc);
+        with alloc = self.alloc { self.position_inputs.get_mut().0.push_back((act, values, inlined)); }
         out.push(act);
     }
 
@@ -1023,19 +1526,19 @@ impl<'a> RunMode<'a> {
         }
         let (local, new) = self.slots.number(CodeSymbol(symbol.0))?;
         let at = wire.0 as usize;
-        if self.slots.to_local.len() <= at {
-            self.slots.to_local.resize(at + 1, NONE);
+        if self.slots.to_local.get().0.len() <= at {
+            with alloc = self.alloc { self.slots.to_local.get_mut().0.resize(at + 1, NONE); }
         }
-        let had_local = self.slots.to_local[at];
-        let had_wire = self.slots.to_wire[local.index()];
+        let had_local = self.slots.to_local.get().0[at];
+        let had_wire = self.slots.to_wire.get().0[local.index()];
         match (had_local, had_wire) {
             (NONE, NONE) => {
                 let symbol = CodeSymbol(symbol.0);
                 if self.slots.bound_outside.contains_key(&symbol.0) {
                     return Err(RunModeError::DefinedAfterBound { symbol });
                 }
-                self.slots.to_local[at] = local.0;
-                self.slots.to_wire[local.index()] = wire.0;
+                self.slots.to_local.get_mut().0[at] = local.0;
+                self.slots.to_wire.get_mut().0[local.index()] = wire.0;
                 // Not found: `to_wire` was NONE, so this symbol was never declared before.
                 self.slots.declared.insert(symbol.0, local);
             }
@@ -1102,7 +1605,16 @@ impl<'a> RunMode<'a> {
         self.lay(slot, record, source, memory, plant, Region::Area)?;
         let mut dos: AVec<'_, Do> = Vec::new_in(self.alloc);
         self.slots.first.published(slot, &mut dos)?;
-        self.carry_dos(&dos, None, &[], out)
+        self.carry_dos(&dos, None, &[], out)?;
+        if self.tier_up.can_arm_counter()
+            && self.tier_up.state(slot) == TierState::Cold
+            && slot.0 < self.observe.len()
+            && matches!(self.observe.word(Slot(slot.0)), Slotword::Body(_))
+        {
+            self.hook(slot, HookKind::Count, memory)?;
+            self.tier_up.counted += 1;
+        }
+        Ok(())
     }
 
     /// Carries [`Act::Promote`]: places `record` in the hot region and publishes it in
@@ -1117,7 +1629,291 @@ impl<'a> RunMode<'a> {
         memory: &mut impl Memory,
         plant: Plant,
     ) -> Result<(), RunModeError> {
-        self.lay(slot, record, source, memory, plant, Region::Hot)
+        self.lay(slot, record, source, memory, plant, Region::Hot)?;
+        let _ = self.tier_up.mark_opt(slot);
+        // Disarm any active `Count` stub even when a proactive PGO `TierUpDown::Ready` arrives
+        // on a `TierState::Cold` slot, so promoted opt calls pay zero countdown overhead.
+        if slot.0 < self.observe.len()
+            && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
+        {
+            self.hook(slot, HookKind::Plain, memory)?;
+        }
+        Ok(())
+    }
+
+    /// Marks `slot` hot when it crossed `TIER_UP_CALL_THRESHOLD`: transitions `Cold -> Queued`
+    /// atomically (under `MAX_INFLIGHT_TIERUP`), removes any active `Count` stub so the function
+    /// pays zero counting overhead while waiting for opt, and enqueues a non-blocking
+    /// `TierUpUp::Request` onto the outbox. Returns `Ok(true)` if queued now, `Ok(false)` if
+    /// already queued/opt or deferred by the inflight cap.
+    pub fn notify_hot(&mut self, slot: SlotId, memory: &mut impl Memory) -> Result<bool, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(false);
+        }
+        if self.tier_up.state(slot) != TierState::Cold {
+            return Ok(false);
+        }
+        let Some(wire_slot) = self.slots.wire(slot) else {
+            return Ok(false);
+        };
+        if self.tier_up.inflight >= self.tier_up.max_inflight {
+            self.tier_up.defer_hot(slot);
+            return Ok(false);
+        }
+        if !self.tier_up.try_queue(slot) {
+            return Ok(false);
+        }
+        if slot.0 < self.observe.len()
+            && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
+        {
+            self.hook(slot, HookKind::Plain, memory)?;
+        }
+        let symbol = WireSymbol(self.slots.symbol(slot).0);
+        let mut frame_buf: AVec<'_, u8> = Vec::new_in(self.alloc);
+        TierUpUp::Request(TierUpRequest { slot: wire_slot, symbol }).encode(self.next_id, &mut frame_buf)?;
+        self.next_id += 1;
+        self.outbox.extend_from_slice(frame_buf.as_slice());
+        Ok(true)
+    }
+
+    /// Enqueues a non-blocking `TierUpUp::OsrRequest` asking the parent to compile an `Opt`
+    /// loop-entry OSR variant for `(slot, header)` at `loop_depth` and `urgency`.
+    pub fn request_osr(
+        &mut self,
+        slot: SlotId,
+        header: u32,
+        loop_depth: u8,
+        urgency: u8,
+    ) -> Result<bool, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(false);
+        }
+        let Some(wire_slot) = self.slots.wire(slot) else {
+            return Ok(false);
+        };
+        let symbol = WireSymbol(self.slots.symbol(slot).0);
+        let clamped_urgency = urgency.min(blaze_launch::wire::tier_up::OSR_URGENCY_MAX);
+        let mut frame_buf: AVec<'_, u8> = Vec::new_in(self.alloc);
+        TierUpUp::OsrRequest {
+            slot: wire_slot,
+            symbol,
+            header,
+            loop_depth,
+            urgency: clamped_urgency,
+        }
+        .encode(self.next_id, &mut frame_buf)?;
+        self.next_id += 1;
+        self.outbox.extend_from_slice(frame_buf.as_slice());
+        Ok(true)
+    }
+
+    /// Carries [`Act::InstallOsr`]: places the compiled `Opt` loop-entry variant `record` into
+    /// `Region::Hot` (`Copy -> Flush -> Register`, leaving `slot`'s main entry word untouched),
+    /// registers `(fast_base, header) -> variant_entry` in [`crate::poll::global_osr_registry`],
+    /// and arms `blaze_poll_page` (`mprotect PROT_NONE`) so the running loop transitions mid-loop.
+    pub fn install_osr(
+        &mut self,
+        slot: SlotId,
+        header: u32,
+        record: RecordId,
+        source: &impl RecordSource,
+        memory: &mut impl Memory,
+    ) -> Result<(), RunModeError> {
+        let placement = Act::InstallOsr { slot, header, record };
+        let queued = self.position_inputs.get().0.front().map(|(act, _, _)| *act);
+        if queued != Some(placement) {
+            return Err(RunModeError::PositionOrder { placement, queued });
+        }
+        let (_, values, _) = self
+            .position_inputs
+            .get_mut().0
+            .pop_front()
+            .expect("the placement at the front was just checked");
+        let mut scratch = std::vec::Vec::new();
+        let bytes = match self.tier_up_records.get(record) {
+            Some(bytes) => bytes,
+            None => self.received.bytes_of(record, source, &mut scratch)?,
+        };
+        let view = read_record(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
+        let code_at = memory.reserve_hot(view.code().len(), 1 << view.code_align())?;
+        let relro_at = memory.reserve(view.relro().len(), 1 << view.relro_align())?;
+        let mut code = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.code().len()) }, self.alloc);
+        let mut code = code.get_mut().0.as_mut_slice();
+        let mut relro = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.relro().len()) }, self.alloc);
+        let mut relro = relro.get_mut().0.as_mut_slice();
+        let symbol = self.slots.symbol(slot);
+        {
+            let mut binder = Binder {
+                slots: &mut self.slots,
+                statics: &self.statics,
+                thread_locals: &mut self.thread_locals,
+                memory: &mut *memory,
+                names: Names::Code(view),
+                record,
+                refused: None,
+            };
+            let placed = place_resolved(
+                &view,
+                symbol,
+                At { code: code_at, relro: relro_at },
+                &mut binder,
+                &mut code,
+                &mut relro,
+                values.get().0.as_slice(),
+            );
+            if let Some(why) = binder.refused {
+                return Err(why);
+            }
+            placed.map_err(|why| RunModeError::Place { record, why })?;
+        }
+        let mut entry_bytes: AVec<'_, u8> = Vec::new_in(self.alloc);
+        let personality = self.personality_at(&*memory);
+        let entry = match unwind.frame() {
+            None => None,
+            Some(_) => {
+                let eh = |why| RunModeError::Eh { record, why };
+                eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut entry_bytes)
+                    .map_err(eh)?;
+                let entry_at = memory.reserve(entry_bytes.len(), 8)?;
+                let parts =
+                    eh::entry(&unwind, Placed { entry_at, code_at, personality }, &mut entry_bytes)
+                        .map_err(eh)?;
+                Some((entry_at, parts))
+            }
+        };
+        let placing = Placing {
+            slot,
+            code_at,
+            code: &code,
+            relro_at,
+            relro: &relro,
+            entry: entry.map(|(at, parts)| (at, &entry_bytes[..], parts)),
+        };
+        // Exact `code_unwind` ordering before exposing the variant entry to the poll handler:
+        // Copy -> Flush -> Register (do NOT overwrite `slot`'s main entry word).
+        memory.carry(Step::Copy, &placing)?;
+        memory.carry(Step::Flush, &placing)?;
+        memory.carry(Step::Register, &placing)?;
+
+        memory.note(fault_report::Row::new(
+            fault_report::Kind::Code,
+            code_at,
+            code.len() as u64,
+            symbol,
+            record,
+        ));
+        if !relro.is_empty() {
+            memory.note(fault_report::Row::new(
+                fault_report::Kind::Relro,
+                relro_at,
+                relro.len() as u64,
+                symbol,
+                record,
+            ));
+        }
+
+        let fast_base = self.fast_code_at.get().0.get(slot.index()).copied().unwrap_or(0);
+        if fast_base != 0 {
+            if crate::poll::global_osr_registry().register_variant(fast_base, header, code_at) {
+                #[cfg(unix)]
+                let _ = crate::poll::arm_poll_page();
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains hot count stubs from `memory`, drains deferred hot slots whenever inflight capacity
+    /// opens up, and enqueues non-blocking `TierUpUp::Request` frames without stalling mutators.
+    pub fn poll_hot_counters(&mut self, memory: &mut impl Memory) -> Result<usize, RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(0);
+        }
+        if self.tier_up.config_dirty {
+            self.tier_up.config_dirty = false;
+            memory.set_count_threshold(self.tier_up.threshold);
+            let bound_slots = self.observe.len().min(u32::try_from(MAX_PREARM_COUNT_STUBS).unwrap_or(u32::MAX));
+            let room = MAX_COUNTED_SLOTS.saturating_sub(self.tier_up.counted);
+            let mut batch_slots = guard(cap::Vec::new(), self.alloc);
+            for idx in 0..bound_slots {
+                if batch_slots.get().0.len() >= room {
+                    break;
+                }
+                let slot = SlotId(idx);
+                if self.tier_up.state(slot) == TierState::Cold
+                    && let Slotword::Body(body) = self.observe.word(Slot(idx))
+                {
+                    with alloc = self.alloc { batch_slots.get_mut().0.push((slot, body)); }
+                }
+            }
+            if !batch_slots.get().0.is_empty() {
+                let mut stub_addrs: AVec<'_, u64> = Vec::with_capacity_in(batch_slots.get().0.len(), self.alloc);
+                memory.prearm_count_stubs(batch_slots.get().0.as_slice(), &mut stub_addrs)?;
+                let mut writes = empty_obs_writes(self.alloc);
+                for (&(slot, _), &stub_addr) in batch_slots.get().0.iter().zip(stub_addrs.iter()) {
+                    self.observe.observe(&[Slot(slot.0)], ObserveKind::Count, |_| stub_addr, &mut writes);
+                }
+                apply_observe_writes(memory, &writes)?;
+                self.tier_up.counted += batch_slots.get().0.len();
+            }
+        }
+        let mut queued = 0usize;
+        while self.tier_up.inflight < self.tier_up.max_inflight {
+            let Some(slot) = self.tier_up.pending.get_mut().0.pop_front() else {
+                break;
+            };
+            if self.notify_hot(slot, memory)? {
+                queued += 1;
+            }
+        }
+        let mut hot: AVec<'_, SlotId> = Vec::new_in(self.alloc);
+        memory.drain_hot_counters(&mut hot);
+        for &slot in hot.iter() {
+            if self.notify_hot(slot, memory)? {
+                queued += 1;
+            }
+        }
+        Ok(queued)
+    }
+
+    /// Synchronously flushes any remaining hot counters (`TierUpUp::Request`) and observed
+    /// real per-slot call counts (`threshold - counter.left > 0`, encoded as `TierUpUp::Heat`)
+    /// onto `self.outbox` right before the child process exits.
+    pub fn flush_exit_counters(&mut self, memory: &mut impl Memory) -> Result<(), RunModeError> {
+        if !self.tier_up.enabled || self.closed || self.stopped {
+            return Ok(());
+        }
+        let _ = self.poll_hot_counters(memory)?;
+        let mut counts: AVec<'_, (SlotId, u32)> = Vec::new_in(self.alloc);
+        memory.drain_call_counts(&mut counts);
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let max_entries = blaze_launch::wire::tier_up::MAX_HEAT_ENTRIES;
+        let mut packed = with alloc = self.alloc {
+            guard(cap::Vec::with_capacity(counts.len().min(max_entries) * blaze_launch::wire::tier_up::HEAT_ENTRY_LEN), self.alloc)
+        };
+        let mut emitted = 0usize;
+        for &(slot, calls) in counts.iter() {
+            if calls == 0 || emitted >= max_entries {
+                continue;
+            }
+            let Some(wire_slot) = self.slots.wire(slot) else {
+                continue;
+            };
+            with alloc = self.alloc {
+                packed.get_mut().0.extend_from_slice(&wire_slot.0.to_le_bytes());
+                packed.get_mut().0.extend_from_slice(&calls.to_le_bytes());
+            }
+            emitted += 1;
+        }
+        if !packed.get().0.is_empty() {
+            let mut frame_buf: AVec<'_, u8> = Vec::new_in(self.alloc);
+            TierUpUp::Heat { entries: packed.get().0.as_slice() }.encode(self.next_id, &mut frame_buf)?;
+            self.next_id += 1;
+            self.outbox.extend_from_slice(frame_buf.as_slice());
+        }
+        Ok(())
     }
 
     /// Carries [`Act::Statics`]: every static told since the last one, placed together (the
@@ -1126,11 +1922,16 @@ impl<'a> RunMode<'a> {
     /// each is filled against the run's words and published ([`Memory::publish_static`]: the
     /// bytes, then the word).
     pub fn place_statics(&mut self, source: &impl RecordSource, memory: &mut impl Memory) -> Result<(), RunModeError> {
-        let count = self.told.len();
-        let mut scratch: std::vec::Vec<std::vec::Vec<u8>> = (0..count).map(|_| std::vec::Vec::new()).collect();
-        let mut metas: AVec<'_, (CodeSymbol, RecordId, StaticAt, Room)> = Vec::with_capacity_in(count, self.alloc);
+        let count = self.told.get().0.len();
+        let mut scratch = guard(with alloc = self.alloc {
+            let mut scratch = cap::Vec::with_capacity(count);
+            scratch.extend_from_iter((0..count).map(|_| std::vec::Vec::new()));
+            scratch
+        }, self.alloc);
+        let scratch = scratch.get_mut().0.as_mut_slice();
+        let mut metas = guard(with alloc = self.alloc { cap::Vec::with_capacity(count) }, self.alloc);
         for i in 0..count {
-            let (symbol, record) = self.told[i];
+            let (symbol, record) = self.told.get().0[i];
             let raw = self.received.bytes_of(record, source, &mut scratch[i])?;
             let view = DatumView::read(raw).map_err(|why| RunModeError::Datum { record, why })?;
             let index = u32::try_from(self.statics.len()).ok().filter(|&n| n < MOST_STATICS).ok_or(RunModeError::StaticsFull)?;
@@ -1145,13 +1946,14 @@ impl<'a> RunMode<'a> {
             if !self.statics.insert(symbol.0, row) {
                 return Err(RunModeError::StaticTwice { symbol: WireSymbol(symbol.0) });
             }
-            metas.push((symbol, record, row, room));
+            with alloc = self.alloc { metas.get_mut().0.push((symbol, record, row, room)); }
         }
-        self.told.clear();
-        for (i, &(symbol, record, row, room)) in metas.iter().enumerate() {
+        self.told.get_mut().0.clear();
+        for (i, &(symbol, record, row, room)) in metas.get().0.iter().enumerate() {
             let raw = self.received.again(record, source, &scratch[i])?;
             let view = DatumView::read(raw).map_err(|why| RunModeError::Datum { record, why })?;
-            let mut bytes: AVec<'_, u8> = Vec::from_elem_in(0, view.bytes().len(), self.alloc);
+            let mut bytes = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.bytes().len()) }, self.alloc);
+            let bytes = bytes.get_mut().0.as_mut_slice();
             {
                 let mut binder = Binder {
                     slots: &mut self.slots,
@@ -1183,7 +1985,7 @@ impl<'a> RunMode<'a> {
     /// inlined read list includes `slot`.
     pub fn hook(&mut self, slot: SlotId, kind: HookKind, memory: &mut impl Memory) -> Result<(), RunModeError> {
         let obs_slot = Slot(slot.0);
-        let mut writes = std::vec::Vec::new_in(self.alloc);
+        let mut writes = empty_obs_writes(self.alloc);
         match kind {
             HookKind::Plain => {
                 self.observe.plain(&[obs_slot], &mut writes);
@@ -1220,15 +2022,21 @@ impl<'a> RunMode<'a> {
             Region::Area => Act::Place { slot, record },
             Region::Hot => Act::Promote { slot, record },
         };
-        let queued = self.position_inputs.front().map(|(act, _, _)| *act);
+        let queued = self.position_inputs.get().0.front().map(|(act, _, _)| *act);
         if queued != Some(placement) {
             return Err(RunModeError::PositionOrder { placement, queued });
         }
-        let (_, values, inlined) = self.position_inputs.pop_front().expect("the placement at the front was just checked");
+        let (_, values, inlined) = self.position_inputs.get_mut().0.pop_front().expect("the placement at the front was just checked");
         let mut scratch = std::vec::Vec::new();
-        let bytes = self.received.bytes_of(record, source, &mut scratch)?;
-        let view = CodeView::read(bytes).map_err(|why| RunModeError::Decode { record, why })?;
-        let unwind = blaze_code::unwind::read(view).map_err(|why| RunModeError::Unwind { record, why })?;
+        let bytes = match region {
+            Region::Hot => match self.tier_up_records.get(record) {
+                Some(bytes) => bytes,
+                None => self.received.bytes_of(record, source, &mut scratch)?,
+            },
+            Region::Area => self.received.bytes_of(record, source, &mut scratch)?,
+        };
+        let view = read_record(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
         let code_at = match region {
             // The record states its own alignments (blaze-code record.rs, form `bzcode06`: a
             // datum aligned past 16 raises the code part's; log2 in the head).
@@ -1236,8 +2044,10 @@ impl<'a> RunMode<'a> {
             Region::Hot => memory.reserve_hot(view.code().len(), 1 << view.code_align())?,
         };
         let relro_at = memory.reserve(view.relro().len(), 1 << view.relro_align())?;
-        let mut code: AVec<'_, u8> = Vec::from_elem_in(0, view.code().len(), self.alloc);
-        let mut relro: AVec<'_, u8> = Vec::from_elem_in(0, view.relro().len(), self.alloc);
+        let mut code = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.code().len()) }, self.alloc);
+        let mut code = code.get_mut().0.as_mut_slice();
+        let mut relro = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.relro().len()) }, self.alloc);
+        let mut relro = relro.get_mut().0.as_mut_slice();
         let symbol = self.slots.symbol(slot);
         {
             let mut binder = Binder {
@@ -1249,7 +2059,7 @@ impl<'a> RunMode<'a> {
                 record,
                 refused: None,
             };
-            let placed = blaze_code::place::place_resolved(&view, symbol, At { code: code_at, relro: relro_at }, &mut binder, &mut code, &mut relro, &values);
+            let placed = place_resolved(&view, symbol, At { code: code_at, relro: relro_at }, &mut binder, &mut code, &mut relro, values.get().0.as_slice());
             if let Some(why) = binder.refused {
                 return Err(why);
             }
@@ -1282,10 +2092,10 @@ impl<'a> RunMode<'a> {
         // Decide the exact body-word / slot-word stores through the unified Observe overlay
         // (preserving active observe stubs and keeping callers on fast tier while any inlined
         // callee is observed).
-        let mut obs_writes = std::vec::Vec::new_in(self.alloc);
+        let mut obs_writes = empty_obs_writes(self.alloc);
         match region {
             Region::Area => self.observe.publish(Slot(slot.0), code_at, &mut obs_writes),
-            Region::Hot => self.observe.publish_optimized(Slot(slot.0), code_at, inlined.as_slice(), &mut obs_writes),
+            Region::Hot => self.observe.publish_optimized(Slot(slot.0), code_at, inlined.get().0.as_slice(), &mut obs_writes),
         }
         let plain_store = obs_writes.iter().any(|w| matches!(w, ObserveWrite::Slot { slot: s, to: Slotword::Body(addr) } if *s == Slot(slot.0) && *addr == code_at));
         let mut publication = Publication { memory, placing: &placing, obs_writes: &obs_writes, plain_store, failed: None };
@@ -1297,11 +2107,373 @@ impl<'a> RunMode<'a> {
         if let Some(why) = publication.failed {
             return Err(why);
         }
+        if region == Region::Area {
+            let idx = slot.index();
+            if self.fast_code_at.get().0.len() <= idx {
+                with alloc = self.alloc { self.fast_code_at.get_mut().0.resize(idx + 1, 0); }
+            }
+            self.fast_code_at.get_mut().0[idx] = code_at;
+            if view.polls() > 0 {
+                let mut pinned: std::vec::Vec<u8, _> = std::vec::Vec::new_in(blaze_launch::KEPT);
+                pinned.extend_from_slice(bytes);
+                let leaked: &'static [u8] = pinned.leak();
+                let _ = crate::poll::global_osr_registry().register_fast_record(
+                    code_at,
+                    code.len() as u64,
+                    leaked,
+                );
+            }
+        }
         memory.note(fault_report::Row::new(fault_report::Kind::Code, code_at, code.len() as u64, symbol, record));
         if !relro.is_empty() {
             memory.note(fault_report::Row::new(fault_report::Kind::Relro, relro_at, relro.len() as u64, symbol, record));
         }
         Ok(())
+    }
+
+    fn set_sig_hash(&mut self, slot: SlotId, sig_hash: FnSigHash) {
+        let idx = slot.index();
+        if self.sig_hashes.get().0.len() <= idx {
+            with alloc = self.alloc { self.sig_hashes.get_mut().0.resize(idx + 1, None); }
+        }
+        self.sig_hashes.get_mut().0[idx] = Some(sig_hash);
+    }
+
+    fn sig_hash(&self, slot: SlotId) -> Option<FnSigHash> {
+        self.sig_hashes.get().0.get(slot.index()).copied().flatten()
+    }
+
+    fn emit_hot_patch_up(&mut self, msg: HotPatchUp) -> Result<(), RunModeError> {
+        msg.encode(self.next_id, &mut self.outbox)?;
+        self.next_id += 1;
+        Ok(())
+    }
+
+    /// Carries [`Act::HotPatch`]: validates every bind in the queued [`Down::PatchSlot`]
+    /// transaction (including the [`FnSigHash`] ABI safety gate) BEFORE mutating any live slot,
+    /// places new machine code into fresh code-area pages (`Step::Copy -> Flush -> Register`),
+    /// swaps slot words atomically (via a commit gate when `together && binds.len() > 1`),
+    /// retreats any opt caller that inlined an edited callee, pins retired body/gate addresses
+    /// in the bounded generation ring, and emits [`HotPatchUp::HotPatchAck`] or
+    /// [`HotPatchUp::HotPatchRefused`] without killing the running child process.
+    pub fn apply_hot_patch(
+        &mut self,
+        source: &impl RecordSource,
+        memory: &mut impl Memory,
+        plant: Plant,
+    ) -> Result<(), RunModeError> {
+        let Some(pending) = self.pending_patches.get_mut().0.pop_front() else {
+            return Ok(());
+        };
+        let txn = pending.txn;
+        let binds = pending.binds;
+        let binds = binds.get().0.as_slice();
+        let together = pending.together;
+
+        if binds.is_empty() || binds.len() > MAX_PATCH_BINDS {
+            return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                txn,
+                slot: Slot(0),
+                reason: HotPatchRefuse::InvalidBatch,
+            });
+        }
+
+        // Phase 1: Validate ALL binds atomically before placing or mutating anything.
+        let mut resolved = guard(with alloc = self.alloc { cap::Vec::with_capacity(binds.len()) }, self.alloc);
+        for &bind in binds.iter() {
+            let Ok(local) = self.slots.local(bind.slot) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::SlotNotDeclared,
+                });
+            };
+            if resolved.get().0.iter().any(|&(prev, _)| prev == local) {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::DuplicateSlot,
+                });
+            }
+            if let Some(expected) = self.sig_hash(local)
+                && expected != bind.sig_hash
+            {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::SigMismatch { expected, got: bind.sig_hash },
+                });
+            }
+            // Verify record bytes exist and decode cleanly before reserving or modifying anything.
+            let mut scratch = std::vec::Vec::new();
+            let raw = match self.tier_up_records.get(bind.record) {
+                Some(bytes) => bytes,
+                None => match self.received.bytes_of(bind.record, source, &mut scratch) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordUnavailable,
+                        });
+                    }
+                },
+            };
+            let Ok(view) = read_record(raw) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            };
+            if view.unwind().is_err() {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            }
+            with alloc = self.alloc { resolved.get_mut().0.push((local, bind)); }
+        }
+
+        // Phase 2: Place every new body into fresh code pages (`Copy -> Flush -> Register`),
+        // without changing any live slot word yet.
+        let mut placed = guard(with alloc = self.alloc { cap::Vec::with_capacity(resolved.get().0.len()) }, self.alloc);
+        let personality = self.personality_at(&*memory);
+        for &(local, bind) in resolved.get().0.iter() {
+            let mut scratch = std::vec::Vec::new();
+            let raw = match self.tier_up_records.get(bind.record) {
+                Some(bytes) => bytes,
+                None => match self.received.bytes_of(bind.record, source, &mut scratch) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordUnavailable,
+                        });
+                    }
+                },
+            };
+            let Ok(view) = read_record(raw) else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            };
+            let Ok(unwind) = view.unwind() else {
+                return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                    txn,
+                    slot: bind.slot,
+                    reason: HotPatchRefuse::RecordInvalid,
+                });
+            };
+            let code_at = match memory.reserve(view.code().len(), 1 << view.code_align()) {
+                Ok(at) => at,
+                Err(RunModeError::AreaFull { .. }) => {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: bind.slot,
+                        reason: HotPatchRefuse::AreaFull,
+                    });
+                }
+                Err(why) => return Err(why),
+            };
+            let relro_at = match memory.reserve(view.relro().len(), 1 << view.relro_align()) {
+                Ok(at) => at,
+                Err(RunModeError::AreaFull { .. }) => {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: bind.slot,
+                        reason: HotPatchRefuse::AreaFull,
+                    });
+                }
+                Err(why) => return Err(why),
+            };
+            let mut code = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.code().len()) }, self.alloc);
+            let mut code = code.get_mut().0.as_mut_slice();
+            let mut relro = guard(with alloc = self.alloc { cap::Vec::from_elem(0, view.relro().len()) }, self.alloc);
+            let mut relro = relro.get_mut().0.as_mut_slice();
+            let symbol = self.slots.symbol(local);
+            {
+                let mut binder = Binder {
+                    slots: &mut self.slots,
+                    statics: &self.statics,
+                    thread_locals: &mut self.thread_locals,
+                    memory: &mut *memory,
+                    names: Names::Code(view),
+                    record: bind.record,
+                    refused: None,
+                };
+                let ok = place_resolved(
+                    &view,
+                    symbol,
+                    At { code: code_at, relro: relro_at },
+                    &mut binder,
+                    &mut code,
+                    &mut relro,
+                    &[],
+                );
+                if binder.refused.is_some() || ok.is_err() {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: bind.slot,
+                        reason: HotPatchRefuse::RecordInvalid,
+                    });
+                }
+            }
+            let mut entry_bytes: AVec<'_, u8> = Vec::new_in(self.alloc);
+            let entry = match unwind.frame() {
+                None => None,
+                Some(_) => {
+                    if eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut entry_bytes).is_err() {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordInvalid,
+                        });
+                    }
+                    let entry_at = match memory.reserve(entry_bytes.len(), 8) {
+                        Ok(at) => at,
+                        Err(RunModeError::AreaFull { .. }) => {
+                            return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                                txn,
+                                slot: bind.slot,
+                                reason: HotPatchRefuse::AreaFull,
+                            });
+                        }
+                        Err(why) => return Err(why),
+                    };
+                    let Ok(parts) = eh::entry(&unwind, Placed { entry_at, code_at, personality }, &mut entry_bytes) else {
+                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                            txn,
+                            slot: bind.slot,
+                            reason: HotPatchRefuse::RecordInvalid,
+                        });
+                    };
+                    Some((entry_at, parts))
+                }
+            };
+            let placing = Placing {
+                slot: local,
+                code_at,
+                code: &code,
+                relro_at,
+                relro: &relro,
+                entry: entry.map(|(at, parts)| (at, &entry_bytes[..], parts)),
+            };
+            // Exact `code_unwind` ordering: Copy -> Flush -> Register before ANY slot store.
+            let _ = plant;
+            memory.carry(Step::Copy, &placing)?;
+            memory.carry(Step::Flush, &placing)?;
+            memory.carry(Step::Register, &placing)?;
+
+            let old_body = if local.0 < self.observe.len() {
+                self.observe.body(Slot(local.0)).unwrap_or(0)
+            } else {
+                0
+            };
+            with alloc = self.alloc { placed.get_mut().0.push(PlacedPatch {
+                local,
+                wire: bind.slot,
+                symbol,
+                record: bind.record,
+                sig_hash: bind.sig_hash,
+                old_body,
+                new_body: code_at,
+                code_len: code.len() as u64,
+                relro_at,
+                relro_len: relro.len() as u64,
+            }); }
+        }
+
+        // Phase 3: Atomic slot-word commit!
+        // When `together && placed.len() > 1` and every slot has a live `old_body`, install a
+        // transactional commit gate (`flag = 0 -> point slots to gate -> store 1 -> direct slots`)
+        // so all patched functions switch together in one atomic `SeqCst` store.
+        let placed = placed.get().0.as_slice();
+        let mut gate_to_retire: Option<u64> = None;
+        if together && placed.len() > 1 && placed.iter().all(|p| p.old_body != 0) {
+            let mut pairs = guard(with alloc = self.alloc { cap::Vec::with_capacity(placed.len()) }, self.alloc);
+            for p in placed.iter() {
+                with alloc = self.alloc { pairs.get_mut().0.push((p.old_body, p.new_body)); }
+            }
+            let mut gate_entries: AVec<'_, u64> = Vec::with_capacity_in(placed.len(), self.alloc);
+            let gate_at = match memory.install_gate(pairs.get().0.as_slice(), &mut gate_entries) {
+                Ok(at) => at,
+                Err(RunModeError::AreaFull { .. }) => {
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
+                        txn,
+                        slot: placed[0].wire,
+                        reason: HotPatchRefuse::AreaFull,
+                    });
+                }
+                Err(why) => return Err(why),
+            };
+            let mut obs_writes = empty_obs_writes(self.alloc);
+            for (p, &entry_addr) in placed.iter().zip(gate_entries.iter()) {
+                self.observe.route_via_gate(Slot(p.local.0), entry_addr, &mut obs_writes);
+            }
+            apply_observe_writes(memory, &obs_writes)?;
+            memory.commit_gate(gate_at)?;
+            gate_to_retire = Some(gate_at);
+        }
+
+        self.hot_generation = self.hot_generation.saturating_add(1);
+        let generation = self.hot_generation;
+        let mut retreated_total = 0u32;
+        let mut obs_writes = empty_obs_writes(self.alloc);
+        for p in placed.iter() {
+            obs_writes.clear();
+            self.observe.publish(Slot(p.local.0), p.new_body, &mut obs_writes);
+            retreated_total = retreated_total.saturating_add(
+                self.observe.invalidate_inliners(Slot(p.local.0), &mut obs_writes),
+            );
+            apply_observe_writes(memory, &obs_writes)?;
+            self.set_sig_hash(p.local, p.sig_hash);
+            self.tier_up.reset_cold(p.local);
+            if p.old_body != 0 {
+                self.retired_code.push(generation, p.local, p.old_body);
+            }
+            memory.note(fault_report::Row::new(
+                fault_report::Kind::Code,
+                p.new_body,
+                p.code_len,
+                p.symbol,
+                p.record,
+            ));
+            if p.relro_len > 0 {
+                memory.note(fault_report::Row::new(
+                    fault_report::Kind::Relro,
+                    p.relro_at,
+                    p.relro_len,
+                    p.symbol,
+                    p.record,
+                ));
+            }
+        }
+        if let Some(gate_at) = gate_to_retire {
+            self.retired_code.push(generation, placed[0].local, gate_at);
+        }
+
+        let patched_count = u32::try_from(placed.len()).unwrap_or(u32::MAX);
+        self.emit_hot_patch_up(HotPatchUp::HotPatchAck {
+            txn,
+            generation,
+            patched: patched_count,
+            retreated: retreated_total,
+        })
+    }
+
+    /// Carries [`Act::UpdateBlob`]: atomically swaps the live comptime/shader blob under
+    /// `asset_id` and emits [`HotPatchUp::BlobUpdated`].
+    pub fn apply_update_blob(&mut self, memory: &mut impl Memory) -> Result<(), RunModeError> {
+        let Some((asset_id, bytes)) = self.pending_blobs.get_mut().0.pop_front() else {
+            return Ok(());
+        };
+        let generation = memory.publish_hot_blob(asset_id, bytes.get().0.as_slice())?;
+        self.emit_hot_patch_up(HotPatchUp::BlobUpdated { asset_id, generation })
     }
 }
 
@@ -1323,7 +2495,7 @@ struct Binder<'s, 'a, M: Memory> {
 /// Where a placement finds a C name's text: the record being placed keeps it.
 #[derive(Clone, Copy)]
 enum Names<'s> {
-    Code(CodeView<'s>),
+    Code(RecordView<'s>),
     Datum(DatumView<'s>),
 }
 
@@ -1543,7 +2715,7 @@ pub enum End {
     /// code) can still reach code not yet placed.
     Exit,
     /// A test entry with an unwind marker (`BLAZE_LAUNCH_UNWOUND_FILE`): on normal return, ends
-    /// through `libc::exit(status)` with the control thread alive so TLS destructors and `atexit`
+    /// through C `exit(status)` with the control thread alive so TLS destructors and `atexit`
     /// handlers (e.g. tokio runtime TLS) can still JIT-resolve unplaced destructors; on an
     /// uncaught guest panic unwind, stops the control thread and returns [`RunModeError::Unwound`]
     /// so the launcher records the unwind marker and ends with `_exit(101)`.
@@ -1699,38 +2871,29 @@ impl RecordFiles for Folder<'_> {
 
 impl RecordSource for Folder<'_> {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
+        use blaze_sys::posix::{io, proc};
+        use blaze_sys::{Errno, Path};
+
         let mut path = [0u8; PATH_MOST];
         crate::native_lib::record_path(self.path, id, &mut path)?;
         let missing = |errno| RunModeError::Missing { record: id, errno };
-        // SAFETY: `path` is a NUL-terminated C string (zeroed past what was written above).
-        let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(missing(errno()));
+        let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
+        let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+            .map_err(|err| missing(i32::from(err.raw())))?;
+        let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
+        let size = usize::try_from(stat.st_size).unwrap_or(0);
+        if size == 0 {
+            return Err(missing(i32::from(Errno::Inval.raw())));
         }
-        // SAFETY: an all-zero `stat` is a valid value for the call to fill.
-        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
-        // SAFETY: `fd` is open; `stat` is a live local.
-        let statted = unsafe { libc::fstat(fd, &mut stat) };
-        let size = stat.st_size as usize;
-        let mapped = match (statted, size) {
-            (0, 0) => Err(missing(libc::EINVAL)),
-            (0, size) => {
-                // SAFETY: a fresh read-only private mapping of a file this process opened;
-                // nothing else is at the address the kernel picks.
-                let at = unsafe { libc::mmap(core::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) };
-                match at == libc::MAP_FAILED {
-                    true => Err(missing(errno())),
-                    false => Ok(at),
-                }
-            }
-            _ => Err(missing(errno())),
-        };
-        // SAFETY: closes the descriptor opened above; a mapping outlives it.
-        unsafe { libc::close(fd) };
-        let at = mapped?;
+        // SAFETY: a fresh read-only private mapping of a file this process opened;
+        // nothing else is at the address the kernel picks.
+        let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
+            .map_err(|err| missing(i32::from(err.raw())))?;
+        // Closes the descriptor opened above; a mapping outlives it.
+        drop(fd);
         // SAFETY: `size` readable bytes at `at`, a mapping never unmapped and never written
         // (private, read-only): valid for any lifetime.
-        let bytes: &[u8] = unsafe { core::slice::from_raw_parts(at.cast::<u8>(), size) };
+        let bytes: &[u8] = unsafe { core::slice::from_raw_parts(at.as_ptr(), size) };
         let got = blaze_blake3::hash(bytes);
         if got != id.0 {
             return Err(RunModeError::Hash { record: id, got });
@@ -1741,46 +2904,38 @@ impl RecordSource for Folder<'_> {
     /// Reads record `id` into `scratch` via `read(2)` and closes the descriptor immediately —
     /// avoiding leaking a permanent `mmap` VMA and 16 KiB macOS page entry per loaded function.
     fn read_into<'a>(&'a self, id: RecordId, scratch: &'a mut std::vec::Vec<u8>) -> Result<&'a [u8], RunModeError> {
+        use blaze_sys::posix::{io, proc};
+        use blaze_sys::{Errno, Path};
+
         let mut path = [0u8; PATH_MOST];
         crate::native_lib::record_path(self.path, id, &mut path)?;
         let missing = |errno| RunModeError::Missing { record: id, errno };
-        // SAFETY: `path` is a NUL-terminated C string.
-        let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(missing(errno()));
-        }
-        // SAFETY: zeroed `stat` filled by `fstat`.
-        let mut stat: libc::stat = unsafe { core::mem::zeroed() };
-        let statted = unsafe { libc::fstat(fd, &mut stat) };
+        let cpath = core::ffi::CStr::from_bytes_until_nul(&path).map_err(|_| missing(i32::from(Errno::Inval.raw())))?;
+        let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+            .map_err(|err| missing(i32::from(err.raw())))?;
+        let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
         let size = usize::try_from(stat.st_size).unwrap_or(0);
-        if statted != 0 || size == 0 {
-            let err = if statted != 0 { errno() } else { libc::EINVAL };
-            // SAFETY: closes the descriptor opened above.
-            unsafe { libc::close(fd) };
-            return Err(missing(err));
+        if size == 0 {
+            return Err(missing(i32::from(Errno::Inval.raw())));
         }
         scratch.resize(size, 0);
         let mut filled = 0usize;
         let mut read_err = 0i32;
         while filled < size {
-            // SAFETY: `scratch[filled..size]` is live writable memory.
-            let n = unsafe { libc::read(fd, scratch.as_mut_ptr().add(filled).cast(), size - filled) };
-            if n > 0 {
-                filled += n as usize;
-            } else if n == 0 {
-                read_err = libc::EIO;
-                break;
-            } else {
-                let e = errno();
-                if e == libc::EINTR {
-                    continue;
+            match io::read(fd.fd(), &mut scratch[filled..size]) {
+                Ok(0) => {
+                    read_err = i32::from(Errno::Io.raw());
+                    break;
                 }
-                read_err = e;
-                break;
+                Ok(n) => filled += n,
+                Err(Errno::Intr) => continue,
+                Err(err) => {
+                    read_err = i32::from(err.raw());
+                    break;
+                }
             }
         }
-        // SAFETY: closes the descriptor opened above.
-        unsafe { libc::close(fd) };
+        drop(fd);
         if filled != size {
             return Err(missing(read_err));
         }
@@ -1791,8 +2946,6 @@ impl RecordSource for Folder<'_> {
         Ok(scratch.as_slice())
     }
 }
-
-use crate::sys::errno;
 
 /// The run's one mapping, by offset from its base: the slot words, the address words (each a
 /// slot's thunk address), the C names' words, the stubs' head and stubs, the entry thunks, the
@@ -1835,7 +2988,7 @@ impl Layout {
 
 /// The process's run memory: one `sys::Code` mapping laid out as [`Layout`] says, its C names
 /// bound by strategy `B` (run_mode/bind.rs).
-struct NativeMemory<'a, B: Bind> {
+pub struct NativeMemory<'a, B: Bind> {
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
     code: crate::sys::Code,
@@ -1846,7 +2999,7 @@ struct NativeMemory<'a, B: Bind> {
     /// The next free byte of the hot region, from the mapping's base.
     hot_next: usize,
     /// The C names bound, sorted by symbol: each with its word's index.
-    outside: AVec<'a, (CodeSymbol, u32)>,
+    outside: Guarded<'a, cap::Vec<(CodeSymbol, u32)>>,
     shared: std::sync::Arc<crate::table::Shared>,
     /// The run's unwind registry's one writer (run_mode/personality.rs `run_registry`): every
     /// placed record's entry is added through it at its publication's Register step.
@@ -1858,14 +3011,25 @@ struct NativeMemory<'a, B: Bind> {
     /// The program's native library once loaded (`Act::Native`): from then on every C name not
     /// claimed by [`Bind::intercept`] is bound through its handle (`native_lib::bind`).
     natives: Option<crate::native_lib::DlNatives>,
+    /// True under [`NativeStart::Lazy`] before `Act::Native` loads the guest `.so`: refuses
+    /// pre-load binding of DSO-handle-dependent symbols (`__dso_handle`, `pthread_atfork`,
+    /// `atexit`, `at_quick_exit`) so pre-load JIT code and post-load `.so` stubs can never
+    /// observe two different `__dso_handle` values.
+    lazy_native_pending: bool,
     /// Shared veneers for `observe::hook_entry`, `observe::span_entry`, and `observe::alloc_entry`
     /// (reachable within ±128 MiB from every observe stub placed in the code area).
     hook_veneer: u64,
     span_veneer: u64,
     alloc_veneer: u64,
-    /// Emitted observe stubs per `(slot, kind)` with their run-view address (each emitted once;
-    /// its trailing `.quad body` is updated atomically by `store_body_word`).
-    observe_stubs: AVec<'a, (SlotId, ObserveKind, u64)>,
+    /// Emitted non-Count observe stubs per `(slot, kind)` with their run-view address (each emitted
+    /// once; its trailing `.quad body` is updated atomically by `store_body_word`).
+    observe_stubs: Guarded<'a, cap::Vec<(SlotId, ObserveKind, u64)>>,
+    /// O(1) slot-indexed run-view address of emitted `ObserveKind::Count` stubs (`0` when absent).
+    count_stub_at: Guarded<'a, cap::Vec<u64>>,
+    /// Active per-slot `ObserveKind::Count` counter addresses in `data_base` (`16`-byte aligned).
+    count_counters: Guarded<'a, cap::Vec<(SlotId, u64)>>,
+    /// Call threshold used when allocating new `ObserveKind::Count` stubs.
+    tier_up_threshold: u32,
 }
 
 /// The writable data area's length: address space only, each page backed by the kernel on its
@@ -1875,19 +3039,20 @@ const DATA_BYTES: usize = 1 << 30;
 /// Maps the writable data area: read-write, zero, never executable, never unmapped (a static
 /// lives as long as the process).
 fn map_data() -> Result<u64, RunModeError> {
+    use blaze_sys::posix::io;
     // SAFETY: a fresh anonymous private mapping at an address the kernel picks: nothing else
     // is there, and no Rust object is aliased by it.
-    let at = unsafe { libc::mmap(core::ptr::null_mut(), DATA_BYTES, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
-    match at == libc::MAP_FAILED {
-        true => Err(RunModeError::DataMap { errno: errno() }),
-        false => Ok(at as u64),
+    unsafe {
+        io::mmap(None, DATA_BYTES, io::Prot::READ | io::Prot::WRITE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0)
     }
+    .map(|at| at.as_ptr() as u64)
+    .map_err(|err| RunModeError::DataMap { errno: i32::from(err.raw()) })
 }
 
 impl<'a, B: Bind> NativeMemory<'a, B> {
     /// `queue` is the allocator of the control thread's queue (`table::Shared`), which crosses
     /// threads and lives for the process; `alloc` holds this thread's own tables.
-    fn new(
+    pub fn new(
         bind: B,
         alloc: Alloc<'a>,
         queue: blaze_own::SharedAlloc<'static>,
@@ -1898,6 +3063,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         let layout = Layout::of(page)?;
         let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
         let base = code.base();
+        #[cfg(unix)]
+        let _ = crate::poll::ensure_poll_page_near(base.saturating_add(layout.whole));
         let mut shared = crate::table::Shared::new(
             MOST_SLOTS,
             base + layout.words,
@@ -1959,16 +3126,20 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             base: base as u64,
             next,
             hot_next,
-            outside: Vec::new_in(alloc),
+            outside: guard(cap::Vec::new(), alloc),
             shared,
             unwind,
             data_base,
             data_next: 0,
             natives: None,
+            lazy_native_pending: false,
             hook_veneer,
             span_veneer,
             alloc_veneer,
-            observe_stubs: Vec::new_in(alloc),
+            observe_stubs: guard(cap::Vec::new(), alloc),
+            count_stub_at: guard(cap::Vec::new(), alloc),
+            count_counters: guard(cap::Vec::new(), alloc),
+            tier_up_threshold: TIER_UP_CALL_THRESHOLD,
         })
     }
 
@@ -2012,11 +3183,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn outside(&mut self, record: RecordId, symbol: CodeSymbol, name: &str, weak: bool) -> Result<Outside, RunModeError> {
-        let found = self.outside.binary_search_by_key(&symbol, |&(it, _)| it);
+        let found = self.outside.get().0.binary_search_by_key(&symbol, |&(it, _)| it);
         let index = match found {
-            Ok(at) => self.outside[at].1,
+            Ok(at) => self.outside.get().0[at].1,
             Err(at) => {
-                let count = self.outside.len() as u32;
+                let count = self.outside.get().0.len() as u32;
                 if count >= MOST_OUTSIDE {
                     return Err(RunModeError::OutsideFull);
                 }
@@ -2029,14 +3200,26 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 let Ok(cname) = core::ffi::CStr::from_bytes_until_nul(&cname) else {
                     return Err(refused("its name is longer than 511 bytes or holds a NUL"));
                 };
+                // Under `NativeStart::Lazy`, never bind DSO-handle-dependent symbols to
+                // `GUEST_DSO_HANDLE` before `Act::Native` loads the guest `.so`; otherwise
+                // registrations made before load and after load would carry different handles.
+                if self.lazy_native_pending && self.natives.is_none() && is_dso_bound_symbol(name) {
+                    return Err(RunModeError::NoNativeLibrary { symbol });
+                }
                 // 1. Runtime-owned interception (`LauncherOwn`, `ObservedBind`) always runs
                 //    first, even when a native library is loaded, so `pthread_create`,
                 //    `_Unwind_RaiseException`, and telemetry wrappers are never bypassed.
+                //    For `__dso_handle`, when a guest native library is loaded, return the guest
+                //    image's load base (matching `Synthetic::DsoHandle` and the image's synthesized
+                //    `atexit`/`pthread_atfork` stubs); otherwise use `LauncherOwn`'s synthetic handle.
                 // 2. Otherwise, a run with its native library binds through the library handle;
                 //    without one, through the run's strategy (`Dlsym` or `Table`).
                 //    For `Space::WeakOutside` (`weak == true`), a missing symbol resolves to 0.
                 let address = match self.bind.intercept(name) {
-                    Some(addr) => addr,
+                    Some(addr) => match (name, self.natives.as_ref().and_then(crate::native_lib::DlNatives::base)) {
+                        ("__dso_handle", Some(native_base)) => native_base,
+                        _ => addr,
+                    },
                     None => match self.natives.as_mut() {
                         Some(natives) => crate::native_lib::bind(Some(natives), record, symbol, name, weak)?,
                         None => match self.bind.address(name, cname) {
@@ -2047,7 +3230,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     },
                 };
                 self.code.store(self.layout.outside + count as usize * 8, address).map_err(RunModeError::Sys)?;
-                self.outside.insert_shift(at, (symbol, count));
+                let (outside, alloc) = self.outside.get_mut();
+                with alloc = *alloc { outside.insert_shift(at, (symbol, count)); }
                 count
             }
         };
@@ -2089,9 +3273,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         match step {
             Step::Copy => {
                 self.code.copy(self.offset(placing.code_at), placing.code).map_err(RunModeError::Sys)?;
-                self.code.copy(self.offset(placing.relro_at), placing.relro).map_err(RunModeError::Sys)?;
+                // `relro` and `.eh_frame` are read-only data (never executed), so they need no
+                // per-write instruction-cache invalidation (`copy_raw`).
+                self.code.copy_raw(self.offset(placing.relro_at), placing.relro).map_err(RunModeError::Sys)?;
                 if let Some((at, bytes, _)) = placing.entry {
-                    self.code.copy(self.offset(at), bytes).map_err(RunModeError::Sys)?;
+                    self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)?;
                 }
             }
             Step::Flush => self.code.settle().map_err(RunModeError::Sys)?,
@@ -2131,9 +3317,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             return Err(RunModeError::StaticsFull);
         }
         match room {
-            // Through the write view (the area is read-only in the run view, as a relro part
-            // is).
-            Room::Code => self.code.copy(self.offset(at), bytes).map_err(RunModeError::Sys)?,
+            // Through the write view (read-only data in the run view, never executed: no icache flush).
+            Room::Code => self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)?,
             Room::Data => {
                 let inside = at.checked_sub(self.data_base).and_then(|off| off.checked_add(bytes.len() as u64)).is_some_and(|end| end <= self.data_next as u64);
                 if !inside {
@@ -2155,8 +3340,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), RunModeError> {
-        // Through the write view: the area is read-only in the run view.
-        self.code.copy(self.offset(at), bytes).map_err(RunModeError::Sys)
+        // Through the write view: read-only data in the run view (TLS descriptor/index words), never executed.
+        self.code.copy_raw(self.offset(at), bytes).map_err(RunModeError::Sys)
     }
 
     fn note(&mut self, row: fault_report::Row) {
@@ -2164,52 +3349,169 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn ensure_observe_stub(&mut self, slot: SlotId, kind: ObserveKind) -> Result<u64, RunModeError> {
-        if let Some(&(_, _, addr)) = self.observe_stubs.iter().find(|&&(s, k, _)| s == slot && k == kind) {
+        if kind == ObserveKind::Count {
+            if let Some(&addr) = self.count_stub_at.get().0.get(slot.index())
+                && addr != 0
+            {
+                return Ok(addr);
+            }
+        } else if let Some(&(_, _, addr)) = self.observe_stubs.get().0.iter().find(|&&(s, k, _)| s == slot && k == kind) {
             return Ok(addr);
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
-            let (stub_bytes, at) = match kind {
+            match kind {
+                ObserveKind::Count => {
+                    let counter_at = self.reserve_data(core::mem::size_of::<crate::observe::Counter>(), 16)?;
+                    let initial = crate::observe::Counter::new(self.tier_up_threshold);
+                    let counter_ptr = usize::try_from(counter_at)
+                        .map_err(|_| RunModeError::DataPast { at: counter_at, len: 16 })?
+                        as *mut crate::observe::Counter;
+                    // SAFETY: `counter_at` is 16-byte aligned inside `data_base..data_base + DATA_BYTES`
+                    // allocated via `reserve_data`, unaliased until the count stub is published below.
+                    unsafe { core::ptr::write(counter_ptr, initial) };
+                    let at = self.reserve(crate::observe::COUNT_STUB, 8)?;
+                    let stub_bytes = crate::observe::count(at, counter_at, 0).map_err(RunModeError::Reach)?;
+                    let off = self.offset(at);
+                    self.code.copy_raw(off, &stub_bytes).map_err(RunModeError::Sys)?;
+                    self.code.flush_range(off, stub_bytes.len()).map_err(RunModeError::Sys)?;
+                    let (counters, alloc) = self.count_counters.get_mut();
+                    with alloc = *alloc { counters.push((slot, counter_at)); }
+                    let (stub_at, alloc) = self.count_stub_at.get_mut();
+                    if stub_at.len() <= slot.index() {
+                        with alloc = *alloc { stub_at.resize(slot.index() + 1, 0); }
+                    }
+                    stub_at[slot.index()] = at;
+                    Ok(at)
+                }
+                #[cfg(target_arch = "x86_64")]
+                ObserveKind::Hook | ObserveKind::Span | ObserveKind::Alloc(_) | ObserveKind::Mark => {
+                    Err(RunModeError::NotBuilt { what: "hook, span, alloc and mark observe stubs on x86-64" })
+                }
+                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Hook => {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
                     let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
-                    (bytes, at)
+                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    let (stubs, alloc) = self.observe_stubs.get_mut();
+                    with alloc = *alloc { stubs.push((slot, kind, at)); }
+                    Ok(at)
                 }
+                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Span => {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
                     let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
                         .map_err(RunModeError::Reach)?;
-                    (bytes, at)
+                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    let (stubs, alloc) = self.observe_stubs.get_mut();
+                    with alloc = *alloc { stubs.push((slot, kind, at)); }
+                    Ok(at)
                 }
+                #[cfg(target_arch = "aarch64")]
                 ObserveKind::Alloc(ak) => {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
                     let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
                         .map_err(RunModeError::Reach)?;
-                    (bytes, at)
+                    self.code.write(self.offset(at), &bytes).map_err(RunModeError::Sys)?;
+                    let (stubs, alloc) = self.observe_stubs.get_mut();
+                    with alloc = *alloc { stubs.push((slot, kind, at)); }
+                    Ok(at)
                 }
-                ObserveKind::Count | ObserveKind::Mark => {
-                    return Err(RunModeError::NotBuilt {
-                        what: "count/mark observe stubs in run_mode (use Hook, Span, or Alloc)",
-                    });
-                }
-            };
-            self.code.write(self.offset(at), &stub_bytes).map_err(RunModeError::Sys)?;
-            self.observe_stubs.push((slot, kind, at));
-            Ok(at)
+                #[cfg(target_arch = "aarch64")]
+                ObserveKind::Mark => Err(RunModeError::NotBuilt {
+                    what: "mark observe stubs in run_mode (use Count, Hook, Span, or Alloc)",
+                }),
+            }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             let _ = (slot, kind);
             Err(RunModeError::NotBuilt { what: "observe stubs on non-AArch64" })
         }
     }
 
-    fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
-        #[cfg(target_arch = "aarch64")]
+    fn prearm_count_stubs(
+        &mut self,
+        slots: &[(SlotId, u64)],
+        out_addrs: &mut AVec<'_, u64>,
+    ) -> Result<(), RunModeError> {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
-            for i in 0..self.observe_stubs.len() {
-                let (s, k, at) = self.observe_stubs[i];
+            if slots.is_empty() {
+                return Ok(());
+            }
+            let mut need_new = 0usize;
+            let mut max_idx = 0usize;
+            for &(slot, _) in slots {
+                max_idx = max_idx.max(slot.index());
+                if self.count_stub_at.get().0.get(slot.index()).copied().unwrap_or(0) == 0 {
+                    need_new += 1;
+                }
+            }
+            let (stub_at, alloc) = self.count_stub_at.get_mut();
+            if stub_at.len() <= max_idx {
+                with alloc = *alloc { stub_at.resize(max_idx + 1, 0); }
+            }
+            if need_new == 0 {
+                for &(slot, _) in slots {
+                    out_addrs.push(self.count_stub_at.get().0[slot.index()]);
+                }
+                return Ok(());
+            }
+            let counter_size = core::mem::size_of::<crate::observe::Counter>();
+            let counters_base = self.reserve_data(need_new * counter_size, 16)?;
+            let stubs_base = self.reserve(need_new * crate::observe::COUNT_STUB, 8)?;
+            let stubs_off = self.offset(stubs_base);
+            let initial = crate::observe::Counter::new(self.tier_up_threshold);
+            let mut alloc_i = 0usize;
+            for &(slot, body) in slots {
+                let existing = self.count_stub_at.get().0[slot.index()];
+                if existing != 0 {
+                    out_addrs.push(existing);
+                    continue;
+                }
+                let counter_at = counters_base + (alloc_i * counter_size) as u64;
+                let counter_ptr = usize::try_from(counter_at)
+                    .map_err(|_| RunModeError::DataPast { at: counter_at, len: counter_size as u64 })?
+                    as *mut crate::observe::Counter;
+                // SAFETY: `counter_at` is 16-byte aligned inside `data_base..data_base + DATA_BYTES`
+                // allocated via `reserve_data`, unaliased until published below.
+                unsafe { core::ptr::write(counter_ptr, initial) };
+                let at = stubs_base + (alloc_i * crate::observe::COUNT_STUB) as u64;
+                let stub_bytes = crate::observe::count(at, counter_at, body).map_err(RunModeError::Reach)?;
+                let off = stubs_off + alloc_i * crate::observe::COUNT_STUB;
+                self.code.copy_raw(off, &stub_bytes).map_err(RunModeError::Sys)?;
+                let (counters, alloc) = self.count_counters.get_mut();
+                with alloc = *alloc { counters.push((slot, counter_at)); }
+                self.count_stub_at.get_mut().0[slot.index()] = at;
+                out_addrs.push(at);
+                alloc_i += 1;
+            }
+            // ONE batched icache flush for the entire pre-armed count-stub slab.
+            self.code
+                .flush_range(stubs_off, need_new * crate::observe::COUNT_STUB)
+                .map_err(RunModeError::Sys)?;
+            Ok(())
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (slots, out_addrs);
+            Err(RunModeError::NotBuilt { what: "observe stubs on non-AArch64" })
+        }
+    }
+
+    fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            if let Some(&at) = self.count_stub_at.get().0.get(slot.index())
+                && at != 0
+            {
+                let body_off = self.offset(at) + crate::observe::body_offset(crate::observe::Kind::Count);
+                self.code.store(body_off, body).map_err(RunModeError::Sys)?;
+            }
+            for i in 0..self.observe_stubs.get().0.len() {
+                let (s, k, at) = self.observe_stubs.get().0[i];
                 if s == slot {
                     let rt_kind = match k {
                         ObserveKind::Count => crate::observe::Kind::Count,
@@ -2223,7 +3525,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 }
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = (slot, body);
         Ok(())
     }
@@ -2231,24 +3533,107 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     fn store_slot_word(&mut self, slot: SlotId, target: u64) -> Result<(), RunModeError> {
         self.code.store(self.layout.words + slot.index() * 8, target).map_err(RunModeError::Sys)
     }
+
+    fn set_count_threshold(&mut self, threshold: u32) {
+        self.tier_up_threshold = threshold.max(1);
+    }
+
+    fn drain_hot_counters(&mut self, hot: &mut AVec<'_, SlotId>) {
+        let mut idx = self.count_counters.get().0.len();
+        while idx > 0 {
+            idx -= 1;
+            let Some(&(slot, counter_at)) = self.count_counters.get().0.get(idx) else {
+                continue;
+            };
+            let Ok(ptr_addr) = usize::try_from(counter_at) else {
+                continue;
+            };
+            let ptr = ptr_addr as *mut crate::observe::Counter;
+            // SAFETY: every address in `self.count_counters` came from `reserve_data(..., 16)` in
+            // this `NativeMemory` (writable, 16-byte aligned, never unmapped for process lifetime).
+            if unsafe { crate::observe::Counter::take_queued(ptr) } {
+                hot.push(slot);
+                let _ = self.count_counters.get_mut().0.remove_swap(idx);
+            }
+        }
+    }
+
+    fn drain_call_counts(&mut self, out: &mut AVec<'_, (SlotId, u32)>) {
+        for &(slot, counter_at) in self.count_counters.get().0.iter() {
+            let Ok(ptr_addr) = usize::try_from(counter_at) else {
+                continue;
+            };
+            let ptr = ptr_addr as *mut crate::observe::Counter;
+            // SAFETY: every address in `self.count_counters` came from `reserve_data(..., 16)` in
+            // this `NativeMemory` (writable, 16-byte aligned, never unmapped for process lifetime).
+            let calls = unsafe { crate::observe::Counter::observed_calls(ptr) };
+            if calls > 0 {
+                out.push((slot, calls));
+            }
+        }
+    }
+
+    fn install_gate(
+        &mut self,
+        pairs: &[(u64, u64)],
+        out_entries: &mut AVec<'_, u64>,
+    ) -> Result<u64, RunModeError> {
+        let head = crate::arch::GATE_HEAD as usize;
+        let entry_size = crate::arch::GATE_ENTRY as usize;
+        let align = crate::arch::GATE_ALIGN as usize;
+        let total = head
+            .checked_add(pairs.len().saturating_mul(entry_size))
+            .ok_or(RunModeError::AreaFull { want: u64::MAX, left: 0 })?;
+        let gate_at = self.reserve(total, align)?;
+        let gate_off = self.offset(gate_at);
+        // Flag = 0: every call routed through the gate executes `old_body` until `commit_gate`.
+        self.code.copy_raw(gate_off, &[0u8; 8]).map_err(RunModeError::Sys)?;
+        for (idx, &(old_body, new_body)) in pairs.iter().enumerate() {
+            let entry_at = gate_at + (head + idx * entry_size) as u64;
+            let bytes = crate::arch::gate_entry(entry_at, gate_at, old_body, new_body)
+                .map_err(RunModeError::Reach)?;
+            self.code
+                .copy_raw(gate_off + head + idx * entry_size, &bytes)
+                .map_err(RunModeError::Sys)?;
+            out_entries.push(entry_at);
+        }
+        self.code.flush_range(gate_off, total).map_err(RunModeError::Sys)?;
+        Ok(gate_at)
+    }
+
+    fn commit_gate(&mut self, gate_at: u64) -> Result<(), RunModeError> {
+        self.code.store(self.offset(gate_at), 1).map_err(RunModeError::Sys)
+    }
+
+    fn publish_hot_blob(&mut self, asset_id: u64, bytes: &[u8]) -> Result<u64, RunModeError> {
+        crate::hot_blob::LIVE_BLOBS.publish(asset_id, bytes).map_err(|err| match err {
+            crate::hot_blob::BlobError::TableFull { .. }
+            | crate::hot_blob::BlobError::RetiredFull { .. } => {
+                RunModeError::DataFull { want: bytes.len() as u64, left: 0 }
+            }
+            crate::hot_blob::BlobError::TooLarge { .. } => {
+                RunModeError::Wire(WireError::Range {
+                    at: 0,
+                    what: "UpdateBlob payload exceeds MAX_HOT_BLOB_BYTES",
+                })
+            }
+        })
+    }
 }
 
 /// The driver's clock: `CLOCK_MONOTONIC`, read at its edge.
 fn now() -> Nanos {
-    let mut at = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `at` is a live local the call fills.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut at) };
-    Nanos(at.tv_sec as u64 * 1_000_000_000 + at.tv_nsec as u64)
+    match blaze_sys::posix::io::clock_gettime(blaze_sys::posix::io::ClockId::Monotonic) {
+        Ok(at) => Nanos(at.sec as u64 * 1_000_000_000 + at.nsec as u64),
+        Err(_) => Nanos(0),
+    }
 }
 
 /// Writes `line` to standard error and ends the process with [`STOPPED`], without running the
 /// program's `atexit` functions (they are its code, and no code can come any more).
 fn stop_process(line: &[u8]) -> ! {
-    // SAFETY: a write of a live buffer to descriptor 2, then the process's end.
-    unsafe {
-        libc::write(2, line.as_ptr().cast(), line.len());
-        libc::_exit(STOPPED)
-    }
+    let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, line);
+    blaze_sys::posix::signal::exit_now(STOPPED)
 }
 
 /// A line in a fixed buffer: the stop's words, made without allocating.
@@ -2277,26 +3662,48 @@ fn stop_with(args: fmt::Arguments<'_>) -> ! {
 
 /// Writes all of `bytes` to the parent's socket, each part after a bounded wait for room.
 fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
+    use blaze_sys::posix::io;
+    use blaze_sys::{Errno, Fd, Timespec};
+
     // The socket held for the whole write, so a crash report's frame never lands inside it.
     let _held = fault_report::hold_channel()?;
+    let fd = Fd::new(fd);
+    let timeout = Timespec::from_duration(core::time::Duration::from_nanos(ASK_BOUND.0));
     while !bytes.is_empty() {
-        let mut poll = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let mut poll = [io::PollFd::new(fd, io::PollEvents::OUT)];
         // The wait "run mode: room on the parent's socket", bounded by the ask's own bound.
-        // SAFETY: one live pollfd.
-        let ready = unsafe { libc::poll(&mut poll, 1, (ASK_BOUND.0 / 1_000_000) as i32) };
-        match ready {
-            0 => return Err(RunModeError::Socket { call: "poll (run mode: room on the parent's socket; deadline passed)", errno: libc::ETIMEDOUT }),
-            n if n < 0 && errno() == libc::EINTR => continue,
-            n if n < 0 => return Err(RunModeError::Socket { call: "poll (run mode: room on the parent's socket)", errno: errno() }),
-            _ => {}
+        match io::poll(&mut poll, Some(timeout)) {
+            Ok(0) => {
+                return Err(RunModeError::Socket {
+                    call: "poll (run mode: room on the parent's socket; deadline passed)",
+                    errno: i32::from(Errno::TimedOut.raw()),
+                });
+            }
+            Err(Errno::Intr) => continue,
+            Err(err) => {
+                return Err(RunModeError::Socket {
+                    call: "poll (run mode: room on the parent's socket)",
+                    errno: i32::from(err.raw()),
+                });
+            }
+            Ok(_) => {}
         }
-        // SAFETY: `bytes` is live for the call.
-        let wrote = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        match wrote {
-            n if n > 0 => bytes = &bytes[n as usize..],
+        match io::write(fd, bytes) {
+            Ok(n) if n > 0 => bytes = &bytes[n..],
             // The same write, interrupted before a byte moved: not a retry of a failed one.
-            n if n < 0 && errno() == libc::EINTR => {}
-            _ => return Err(RunModeError::Socket { call: "write (run mode: a frame to the parent)", errno: errno() }),
+            Err(Errno::Intr) => {}
+            Err(err) => {
+                return Err(RunModeError::Socket {
+                    call: "write (run mode: a frame to the parent)",
+                    errno: i32::from(err.raw()),
+                });
+            }
+            Ok(_) => {
+                return Err(RunModeError::Socket {
+                    call: "write (run mode: a frame to the parent)",
+                    errno: 0,
+                });
+            }
         }
     }
     Ok(())
@@ -2306,40 +3713,60 @@ fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
 /// onto the control thread's queue. A tick is an empty `Event::Frame` (a read never gives one:
 /// zero bytes is the end, sent as `Event::Closed`).
 fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
+    use blaze_sys::posix::io;
+    use blaze_sys::{Errno, Fd, Timespec};
+
     use crate::table::Event as Queued;
 
+    let fd = Fd::new(fd);
+    let timeout = Timespec::from_duration(core::time::Duration::from_millis(TICK_MS as u64));
     let mut buffer = [0u8; 1 << 16];
     loop {
-        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // The wait "run mode: the parent's next bytes", bounded by the tick.
-        // SAFETY: one live pollfd.
-        let ready = unsafe { libc::poll(&mut poll, 1, TICK_MS) };
-        if ready == 0 {
-            shared.send(Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)));
-            continue;
-        }
-        if ready < 0 {
-            if errno() == libc::EINTR {
-                continue;
-            }
-            shared.send(Queued::Closed(format_errno("poll", errno())));
+        if shared.is_stopping() {
             return;
         }
-        // SAFETY: `buffer` is live and writable for its length.
-        let got = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        match got {
-            0 => {
-                shared.send(Queued::Closed(format_errno("read (the parent closed the socket)", 0)));
+        let mut poll = [io::PollFd::new(fd, io::PollEvents::IN)];
+        // The wait "run mode: the parent's next bytes", bounded by the tick.
+        match io::poll(&mut poll, Some(timeout)) {
+            Ok(0) => {
+                if shared.is_stopping() {
+                    return;
+                }
+                shared.send(Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)));
+                continue;
+            }
+            Err(Errno::Intr) => continue,
+            Err(err) => {
+                if !shared.is_stopping() {
+                    shared.send(Queued::Closed(format_errno("poll", i32::from(err.raw()))));
+                }
                 return;
             }
-            n if n > 0 => {
-                let mut chunk = std::vec::Vec::with_capacity_in(n as usize, blaze_launch::KEPT);
-                chunk.extend_from_slice(&buffer[..n as usize]);
+            Ok(_) => {}
+        }
+        if shared.is_stopping() {
+            return;
+        }
+        match io::read(fd, &mut buffer) {
+            Ok(0) => {
+                if !shared.is_stopping() {
+                    shared.send(Queued::Closed(format_errno("read (the parent closed the socket)", 0)));
+                }
+                return;
+            }
+            Ok(n) => {
+                if shared.is_stopping() {
+                    return;
+                }
+                let mut chunk = std::vec::Vec::with_capacity_in(n, blaze_launch::KEPT);
+                chunk.extend_from_slice(&buffer[..n]);
                 shared.send(Queued::Frame(chunk));
             }
-            _ if errno() == libc::EINTR => {}
-            _ => {
-                shared.send(Queued::Closed(format_errno("read", errno())));
+            Err(Errno::Intr) => {}
+            Err(err) => {
+                if !shared.is_stopping() {
+                    shared.send(Queued::Closed(format_errno("read", i32::from(err.raw()))));
+                }
                 return;
             }
         }
@@ -2410,8 +3837,8 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
 ) -> Result<i32, RunModeError> {
     use std::os::fd::AsRawFd;
 
-    if cfg!(not(target_arch = "aarch64")) {
-        return Err(RunModeError::NotBuilt { what: "run mode on x86-64: code records are AArch64 (blaze-code a64)" });
+    if cfg!(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux")))) {
+        return Err(RunModeError::NotBuilt { what: "run mode off arm64 and x86-64 Linux" });
     }
     if native.is_some() && matches!(handed, Handed::Comptime(_)) {
         return Err(RunModeError::NotBuilt { what: "a compile-time program with a native library: its host provides every outside name" });
@@ -2422,6 +3849,72 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         PreparedEntry::Unit(args) | PreparedEntry::CMain(args) | PreparedEntry::Hosted { args, .. } => Some(*args),
         PreparedEntry::Comptime(_) => None,
     };
+    let mut boot_image_buf = [0u8; PATH_MOST];
+    let mut boot_image_digest_buf = [0u8; 128];
+    let (boot_image_len, boot_image_digest_len): (Option<usize>, Option<usize>) = if matches!(handed, Handed::Comptime(_)) {
+        // SAFETY: called on the single initial thread before spawning any launcher thread or
+        // running any guest code; removes internal launcher variables so comptime guest code
+        // never observes them.
+        unsafe {
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr());
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr());
+        }
+        (None, None)
+    } else {
+        // SAFETY: `"BLAZE_LAUNCH_IMAGE"` is a static NUL-terminated C string; called on the
+        // single initial thread before spawning any launcher thread or running any guest code.
+        let path_ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
+        let path_len = if path_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `path_ptr` is a non-null NUL-terminated C string returned by `getenv`.
+            let raw_bytes = unsafe { core::ffi::CStr::from_ptr(path_ptr) }.to_bytes();
+            let copied = if raw_bytes.len() < PATH_MOST {
+                if let Some(dst) = boot_image_buf.get_mut(..raw_bytes.len()) {
+                    dst.copy_from_slice(raw_bytes);
+                }
+                raw_bytes.len()
+            } else {
+                0
+            };
+            Some(copied)
+        };
+        // SAFETY: `"BLAZE_LAUNCH_IMAGE_DIGEST"` is a static NUL-terminated C string; called on the
+        // single initial thread before spawning any launcher thread or running any guest code.
+        let digest_ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr()) };
+        let digest_len = if digest_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `digest_ptr` is a non-null NUL-terminated C string returned by `getenv`.
+            let raw_bytes = unsafe { core::ffi::CStr::from_ptr(digest_ptr) }.to_bytes();
+            let copied = if raw_bytes.len() <= boot_image_digest_buf.len() {
+                if let Some(dst) = boot_image_digest_buf.get_mut(..raw_bytes.len()) {
+                    dst.copy_from_slice(raw_bytes);
+                }
+                raw_bytes.len()
+            } else {
+                0
+            };
+            Some(copied)
+        };
+        // SAFETY: called on the single initial thread before spawning any launcher thread or
+        // running any guest code; removes internal launcher variables so guest code never
+        // observes them.
+        unsafe {
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr());
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr());
+        }
+        (path_len, digest_len)
+    };
+    let boot_image_digest: Option<&[u8]> = boot_image_digest_len.and_then(|len| boot_image_digest_buf.get(..len));
+    let boot_image: Option<(&[u8], Option<&[u8]>)> = boot_image_len
+        .and_then(|len| boot_image_buf.get(..len))
+        .map(|path| (path, boot_image_digest));
+    // Register the Linux `atexit` teardown barrier BEFORE any guest `dlopen`, initializers, or
+    // `main` run so glibc's LIFO `__exit_funcs` stack executes all guest `atexit` handlers first
+    // (with `blaze-run-control` still alive to resolve lazy stubs) and quiesces `blaze-run-control`
+    // strictly BEFORE `_dl_fini()` destroys `libgcc_s`'s unwind btrees (`release_registered_frames`).
+    crate::table::register_exit_quiesce();
     let eager_native = matches!(native, Some(NativeStart::Eager(_)));
     let open_ask: crate::sys::Handoff<Option<RecordId>> = crate::sys::Handoff::new();
     let open_ans: crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>> = crate::sys::Handoff::new();
@@ -2430,7 +3923,18 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     std::thread::scope(|scope| {
         let control = std::thread::Builder::new()
             .name("blaze-run-control".to_owned())
-            .spawn_scoped(scope, || control(raw, source, entry, native, native_args, bind, alloc, open_bridge, &ready));
+            .spawn_scoped(scope, || control(
+                raw,
+                source,
+                entry,
+                native,
+                native_args,
+                boot_image,
+                bind,
+                alloc,
+                open_bridge,
+                &ready,
+            ));
         let Ok(control) = control else {
             return Err(RunModeError::Thread { what: "control" });
         };
@@ -2448,6 +3952,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             Ok(me) => me,
             Err(_) => stop_with(format_args!("blaze: the program could not start: pthread_key_create failed")),
         };
+        let _exit_quiesce = shared.arm_exit_quiesce();
         // The native library's initializers, on this first thread, after the entry is numbered
         // and before it is called (native_lib.rs step 5): an executable's order. They may call
         // Rust words: each is a slot's thunk, served by the control thread, already in its loop.
@@ -2460,13 +3965,15 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         let exit = call_entry(thunk, &entry_call);
         match (exit, end) {
             (EntryExit::Returned(status), End::Exit | End::ExitOrReturnUnwound) => {
+                // Flush hot tier-up counters and real per-slot call-count heat to the parent
+                // socket before `exit(status)` tears down the process, so short CLIs (< 50 ms)
+                // emit `TierUpUp::Request` and `TierUpUp::Heat` reliably (Rule 18 bounded).
+                shared.flush_and_wait(core::time::Duration::from_millis(50));
                 // The main thread stays a mutator to the end: `exit` runs the program's
                 // `atexit` functions and TLS destructors, which are its code and may trigger
                 // demand-compilation through the live control thread.
                 core::mem::forget(me);
-                // SAFETY: ends the process as a C program's return from `main` does; `fd` and
-                // every mapping end with it.
-                unsafe { libc::exit(status) }
+                exit_guest(status)
             }
             (EntryExit::Unwound, End::Exit) => {
                 // An uncaught guest panic unwound out of the entry (for instance a failing
@@ -2479,6 +3986,8 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
                 crate::observe::abort_process()
             }
             (EntryExit::Returned(status), End::Return) => {
+                // Flush hot counters & real call counts before stopping the control thread.
+                shared.flush_and_wait(core::time::Duration::from_millis(50));
                 // The control thread's loop ends at `Stop` (no code is placed after it: the
                 // program's one thread has returned). The wait "run mode: the control thread
                 // stops" is the join; it is bounded by the loop's next event, at most the
@@ -2609,15 +4118,69 @@ fn call_entry(thunk: u64, prepared: &PreparedEntry) -> EntryExit {
 /// nothing before tiers, piece 14), so a hang's report can say how many there were.
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Reads the entry symbol and calling convention of a verified bundle payload.
+pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
+    let (flags, entry) = boot_image_rt::image_header(bytes)?;
+    let form = match flags & (blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) {
+        0 => EntryForm::Unit,
+        blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG => EntryForm::CMain,
+        blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG => EntryForm::Hosted,
+        _ => return Err(RunModeError::BootImage { why: "BZBI01 names two bundled entry calling conventions" }),
+    };
+    Ok(Start { entry, form })
+}
+
+/// Installs a complete BZBI01 image and runs its entry on the initial thread.
+///
+/// The caller checks the bundle digest before calling. The only outside symbols are
+/// those available in the process's loaded system libraries or owned by the launcher.
+pub fn run_bundle(
+    bytes: AVec<'_, u8>,
+    start: Start,
+    handed: Handed,
+    queue: blaze_own::SharedAlloc<'static>,
+) -> Result<core::convert::Infallible, RunModeError> {
+    let (argc, argv) = match (start.form, handed) {
+        (EntryForm::CMain, Handed::CMain) => process_args(),
+        (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => (0, core::ptr::null()),
+        _ => return Err(RunModeError::BootImage { why: "BZBI01 entry calling convention disagrees with arguments" }),
+    };
+    let unwind = personality::run_registry(queue)?;
+    let alloc = queue.local();
+    let mut memory = NativeMemory::new(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind)?;
+    let mut mode = RunMode::new(alloc);
+    let mut acts = Vec::new_in(alloc);
+    let slot = mode.start(start.entry, &mut acts)?;
+    boot_image_rt::load_image_bytes(&bytes, start.entry, &mut mode, &mut memory, true)?;
+    drop(bytes);
+    drop(mode);
+    drop(acts);
+
+    match call_entry_with(memory.thunk(slot), handed, argc, argv) {
+        EntryExit::Returned(status) => exit_guest(status),
+        EntryExit::Unwound => crate::observe::abort_process(),
+    }
+}
+
+fn exit_guest(status: i32) -> ! {
+    // Keep every code mapping live while C exit runs the guest's atexit handlers.
+    #[cfg(target_os = "macos")]
+    blaze_sys::posix::signal::exit(status);
+    // SAFETY: Ends the process as a C program's return from main does.
+    #[cfg(target_os = "linux")]
+    unsafe { blaze_sys::posix::signal::exit(status) }
+}
+
 /// What the control thread hands the first thread: the entry's thunk, the words' owner and the
 /// native library loaded (its initializers are the first thread's to run), or why the program
 /// cannot start.
 type Ready = Result<(u64, std::sync::Arc<crate::table::Shared>, Option<crate::native_lib::Loaded>), RunModeError>;
 
 /// How long the control thread waits for the parent's `Native` when the start names a library
-/// (rule 18): the parent writes it first, before anything is built, so it is on the socket
-/// within the spawn's own time; past this the start is refused ([`NativeError::NotSent`]).
-pub const NATIVE_WAIT_MS: u64 = 10_000;
+/// (rule 18): matches the 60 s cold-start wait bound so large JIT hosts (e.g. `blaze` itself
+/// opening a multi-GB store + native C library image) never fail spuriously at 10 s; past this
+/// the start is refused ([`NativeError::NotSent`]).
+pub const NATIVE_WAIT_MS: u64 = 60_000;
 
 /// A record's id from its 64 lowercase or uppercase hex digits (BLAZE_LAUNCH_NATIVE's value).
 pub fn parse_record(hex: &[u8]) -> Result<RecordId, EntryRefused> {
@@ -2662,21 +4225,54 @@ impl Drop for EagerOpenGate<'_> {
 /// The control thread: maps the run's memory (its tables are in the run's allocator, which
 /// stays on this thread), starts the socket's reader, writes the entry's stub, then is the one
 /// writer of code and words for the life of the process.
-#[expect(clippy::too_many_arguments, reason = "receives the run's handoffs and eager native open bridge")]
+#[expect(clippy::too_many_arguments, reason = "receives the run's handoffs, optional boot image path, and eager native open bridge")]
+/// Ensures the socket reader thread is woken and joined whenever `control` returns (both on
+/// normal `Queued::Stop` / exit quiesce and on early startup error), BEFORE `NativeMemory`
+/// and `_exit_guard` drop.
+struct ReaderGuard<'a, F: FnOnce()> {
+    fd: i32,
+    shared: &'a crate::table::Shared,
+    join: Option<F>,
+}
+
+impl<F: FnOnce()> Drop for ReaderGuard<'_, F> {
+    fn drop(&mut self) {
+        self.shared.stop();
+        #[cfg(target_os = "linux")]
+        match blaze_sys::linux::shutdown(
+            blaze_sys::Fd::new(self.fd),
+            blaze_sys::linux::Shutdown::Read,
+        ) {
+            Ok(()) | Err(blaze_sys::Errno::NotConn | blaze_sys::Errno::BadF | blaze_sys::Errno::Inval) => {}
+            Err(err) => drop(err),
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = self.fd;
+        if let Some(join) = self.join.take() {
+            join();
+        }
+    }
+}
+
+use crate::stub_wait::Answer;
+use crate::table::Event as Queued;
+
 fn control<S: RecordSource + RecordFiles, B: Bind>(
     fd: i32,
     source: &S,
     entry: CodeSymbol,
     native: Option<NativeStart>,
     native_args: Option<crate::native_lib::ProcessArgs>,
+    boot_image: Option<(&[u8], Option<&[u8]>)>,
     bind: B,
     alloc: blaze_own::SharedAlloc<'static>,
     open_bridge: Option<(&crate::sys::Handoff<Option<RecordId>>, &crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>>)>,
     ready: &crate::sys::Handoff<Ready>,
 ) {
-    use crate::stub_wait::Answer;
-    use crate::table::Event as Queued;
-
+    // Declared FIRST so it drops LAST, after `ReaderGuard`, `waiting`, `acts`, `mode`, and
+    // `memory` have finished tearing down — guaranteeing no `__register_frame` or heap write
+    // from `blaze-run-control` / `blaze-run-read` can overlap `_dl_fini()` -> `btree_destroy()`.
+    let mut _exit_guard: Option<crate::table::ControlExitGuard> = None;
     let mut open_gate = EagerOpenGate { bridge: open_bridge };
 
     // The one unwind registry, before any record is placed: the finder installed (macOS) and
@@ -2695,24 +4291,52 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     // and `send`'s never interleave: `fault_report::hold_channel`).
     fault_report::channel(fd);
     let shared = std::sync::Arc::clone(&memory.shared);
+    _exit_guard = Some(shared.enter_control_thread());
     let reader_shared = std::sync::Arc::clone(&shared);
-    let reader = std::thread::Builder::new().name("blaze-run-read".to_owned()).spawn(move || read_socket(fd, reader_shared));
-    if reader.is_err() {
+    let Ok(reader) = std::thread::Builder::new().name("blaze-run-read".to_owned()).spawn(move || read_socket(fd, reader_shared)) else {
         return ready.put(Err(RunModeError::Thread { what: "socket reader" }));
-    }
+    };
+    let _reader_guard = ReaderGuard {
+        fd,
+        shared: &shared,
+        join: Some(move || match reader.join() {
+            Ok(()) => {}
+            Err(panic_payload) => drop(panic_payload),
+        }),
+    };
     let mut mode = RunMode::new(alloc);
     let mut acts: AVec<'_, Act> = Vec::new_in(alloc);
-    let entry = match mode.start(entry, &mut acts) {
+    let entry_symbol = entry;
+    let entry = match mode.start(entry_symbol, &mut acts) {
         Ok(entry) => entry,
         Err(why) => return ready.put(Err(why)),
     };
-    for index in 0..acts.len() {
-        let Act::Stub { slot } = acts[index] else { continue };
-        if let Err(why) = memory.stub(slot) {
+    if let Some((image_path, image_digest)) = boot_image {
+        // When both a `BZBI01` boot image and a native library are present, open the native dylib
+        // FIRST and install its opened `DlNatives` handle in `memory.natives` so `memory.outside(...)`
+        // resolves all native-dylib and framework symbols during `boot_image_rt::load_boot_image`.
+        // When `Act::Native` arrives from the wire afterward, it reuses `memory.natives` without a
+        // duplicate `dlopen`, binds `words` thunks, and hands off C initializers cleanly.
+        if let Some(start) = native
+            && let Err(why) = open_native_for_boot_image(start, source, &mut open_gate, &mut memory)
+        {
             return ready.put(Err(why));
         }
+        // Fast path: mmap content-addressed `BZBI01` image, 1 memcpy per slab, 1 linear rebase
+        // pass, batched `flush_range` (<=3 icache flushes total), and bulk monotonic unwind registration.
+        acts.clear();
+        if let Err(why) = boot_image_rt::load_boot_image(image_path, image_digest, entry_symbol, &mut mode, &mut memory) {
+            return ready.put(Err(why));
+        }
+    } else {
+        for index in 0..acts.len() {
+            let Act::Stub { slot } = acts[index] else { continue };
+            if let Err(why) = memory.stub(slot) {
+                return ready.put(Err(why));
+            }
+        }
+        acts.clear();
     }
-    acts.clear();
     // The entry's thunk goes to the first thread now (for `None` or `NativeStart::Lazy`), or,
     // under `NativeStart::Eager`, once that library is loaded (`Act::Native` below; bounded by
     // `NATIVE_WAIT_MS`, rule 18).
@@ -2722,22 +4346,28 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         }
         Some(NativeStart::Eager(record)) => NativeExpect::Eager { record, since: now() },
         None => NativeExpect::None,
-        Some(NativeStart::Lazy(record)) => NativeExpect::Lazy { record },
+        Some(NativeStart::Lazy(record)) => {
+            memory.lazy_native_pending = true;
+            NativeExpect::Lazy { record }
+        }
     };
     if !matches!(expect, NativeExpect::Eager { .. }) {
         ready.put(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), None)));
     }
     // Threads waiting in a stub: the slot, the thread, and the stub waiters' row its answer
     // goes to (`Waiters::answer`).
-    let mut waiting: AVec<'_, (SlotId, Thread, u32)> = Vec::new_in(alloc);
+    let mut waiting = guard(cap::Vec::new(), alloc);
     loop {
         // The wait "run mode: the next event" (a stub, the parent's bytes, a tick): bounded by
         // the reader's tick, [`TICK_MS`].
         let event = shared.wait();
+        if shared.is_stopping() {
+            return;
+        }
         let now = now();
         let told = match event {
             Queued::Need { slot, thread, row } => {
-                waiting.push((SlotId(slot.0), thread, row));
+                with alloc = alloc { waiting.get_mut().0.push((SlotId(slot.0), thread, row)); }
                 mode.on(Event::Tick(now), &mut acts).and_then(|()| mode.on(Event::Fired { thread, slot: SlotId(slot.0) }, &mut acts))
             }
             Queued::Frame(bytes) if bytes.is_empty() => mode.on(Event::Tick(now), &mut acts),
@@ -2754,6 +4384,15 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                 THREAD_EVENTS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
+            Queued::Flush => {
+                let _ = mode.flush_exit_counters(&mut memory);
+                if !mode.outbox().is_empty() {
+                    let _ = send(fd, mode.outbox());
+                    mode.sent();
+                }
+                shared.mark_flushed();
+                continue;
+            }
             Queued::Stop => return,
         };
         if let Err(why) = told {
@@ -2762,19 +4401,27 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         // A work list: a placement adds the wakes it makes.
         let mut next = 0;
         while next < acts.len() {
+            // If process exit teardown started while draining a speculative publish batch, stop
+            // immediately between completed `Act`s so `_dl_fini` is never delayed or raced.
+            if shared.is_stopping() {
+                return;
+            }
             let act = acts[next];
             next += 1;
             let carried = match act {
                 Act::Stub { slot } => memory.stub(slot),
                 Act::Place { slot, record } => mode.place(slot, record, source, &mut memory, Plant::None, &mut acts),
                 Act::Promote { slot, record } => mode.promote(slot, record, source, &mut memory, Plant::None),
+                Act::InstallOsr { slot, header, record } => mode.install_osr(slot, header, record, source, &mut memory),
                 Act::Statics => mode.place_statics(source, &mut memory),
                 Act::ThreadLocals => mode.make_thread_locals(&mut memory),
                 Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory),
+                Act::HotPatch => mode.apply_hot_patch(source, &mut memory, Plant::None),
+                Act::UpdateBlob => mode.apply_update_blob(&mut memory),
                 Act::Wake { thread, slot } => {
-                    match waiting.iter().position(|(at, who, _)| *at == slot && *who == thread) {
+                    match waiting.get().0.iter().position(|(at, who, _)| *at == slot && *who == thread) {
                         Some(index) => {
-                            let (_, _, row) = waiting.remove_shift(index);
+                            let (_, _, row) = waiting.get_mut().0.remove_shift(index);
                             shared.waiters.answer(row, Answer::Bound);
                         }
                         None => stop_with(format_args!(
@@ -2807,14 +4454,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                 // stopped by name.
                 Act::Native { record } => match core::mem::replace(&mut expect, NativeExpect::None) {
                     NativeExpect::Eager { record: named, .. } if named == record => {
-                        let opened = match open_gate.open(record) {
-                            Some(Ok(natives)) => load_library_opened(&mut mode, natives, &mut memory),
-                            Some(Err(why)) => Err(why),
-                            None => Err(RunModeError::NotBuilt {
-                                what: "eager native library open bridge missing (cannot open on control thread)",
-                            }),
-                        };
-                        match opened {
+                        match load_eager_native(record, &mut mode, &mut open_gate, &mut memory) {
                             Ok(loaded) => {
                                 ready.put(Ok((memory.thunk(entry), std::sync::Arc::clone(&shared), Some(loaded))));
                                 Ok(())
@@ -2823,19 +4463,12 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                         }
                     }
                     NativeExpect::Lazy { record: named } if named == record => {
-                        if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
-                            Err(RunModeError::NotBuilt { what: "a program's native library on this platform (NATIVE.md W5)" })
-                        } else {
-                            match load_library(&mut mode, source, &mut memory) {
-                                Ok(loaded) if cfg!(target_os = "linux") && loaded.inits > 0 => Err(RunModeError::NotBuilt {
-                                    what: "lazy native library initializers on Linux (images with C initializers must load eagerly)",
-                                }),
-                                Ok(loaded) => {
-                                    shared.publish_lazy_inits(loaded);
-                                    Ok(())
-                                }
-                                Err(why) => Err(why),
+                        match load_lazy_native(&mut mode, source, &mut memory) {
+                            Ok(loaded) => {
+                                shared.publish_lazy_inits(loaded);
+                                Ok(())
                             }
+                            Err(why) => Err(why),
                         }
                     }
                     _ => stop_with(format_args!(
@@ -2855,6 +4488,12 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
             return ready.put(Err(RunModeError::Native(NativeError::NotSent { bound_ms: NATIVE_WAIT_MS })));
         }
         acts.clear();
+        if shared.is_stopping() {
+            return;
+        }
+        if let Err(why) = mode.poll_hot_counters(&mut memory) {
+            stop_with(format_args!("blaze: the program stopped: tier-up counter poll failed: {why}"));
+        }
         if !mode.outbox().is_empty() {
             if let Err(why) = send(fd, mode.outbox()) {
                 stop_with(format_args!("blaze: the program stopped: {why}"));
@@ -2888,6 +4527,8 @@ mod native;
 mod personality;
 mod received;
 mod thread_locals;
+#[cfg(all(test, target_arch = "aarch64"))]
+mod hot_patch_tests;
 
 /// Carries `Act::Native`: the library `mode` was told opened from `source`'s folder and its words
 /// and pointer cells filled ([`RunMode::load_native`] through [`crate::native_lib::DlNatives`]),
@@ -2897,7 +4538,7 @@ mod thread_locals;
 ///
 /// What the load rests on (the review rule's "unsafe resting on an assumption", stated here for
 /// the whole load; the calls' own SAFETY comments are in native_lib.rs `DlNatives::open`):
-/// - the file is `<the command's home>/.blaze/v2/run/records/<64 hex>` (BLAZE_LAUNCH_STORE, set by
+/// - the file is `<the command's home>/.blaze/run/records/<64 hex>` (BLAZE_LAUNCH_STORE, set by
 ///   the parent from the command's own `HOME`, a folder only its user writes), named by the
 ///   image record's key, which covers every input of its bytes (rule 21); the parent filed the
 ///   payload of the store's record there once, the store having checked the record's bytes when
@@ -2916,23 +4557,149 @@ fn load_library<S: RecordFiles, B: Bind>(mode: &mut RunMode<'_>, source: &S, mem
     load_library_opened(mode, natives, memory)
 }
 
+/// Symbols whose runtime semantics depend on a single consistent `__dso_handle` across the run.
+const DSO_BOUND_NAMES: [&str; 5] = ["__dso_handle", "pthread_atfork", "__pthread_atfork", "atexit", "at_quick_exit"];
+
+fn is_dso_bound_symbol(name: &str) -> bool {
+    DSO_BOUND_NAMES.contains(&name)
+}
+
+/// Whether the guest native library handle passed to `load_library_opened_with` is newly opened
+/// (must refuse any pre-load DSO-bound symbol binding) or already pre-opened in `memory.natives`
+/// before `boot_image_rt::load_boot_image` (in which case every DSO-bound symbol in
+/// `memory.outside` was already bound against this exact native library handle).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeOpenState {
+    Fresh,
+    PreopenedForBootImage,
+}
+
+fn refuse_prebound_dso_symbols<B: Bind>(memory: &NativeMemory<'_, B>) -> Result<(), RunModeError> {
+    // Refuse to install a guest `.so` whose `__dso_handle` would disagree with an already-bound
+    // DSO-handle-dependent symbol from before the native library was opened.
+    for name in DSO_BOUND_NAMES {
+        let sym = CodeSymbol::of_name(name);
+        if memory.outside.get().0.binary_search_by_key(&sym, |&(it, _)| it).is_ok() {
+            return Err(RunModeError::NoNativeLibrary { symbol: sym });
+        }
+    }
+    Ok(())
+}
+
 fn load_library_opened<B: Bind>(
+    mode: &mut RunMode<'_>,
+    natives: crate::native_lib::DlNatives,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<crate::native_lib::Loaded, RunModeError> {
+    load_library_opened_with(mode, natives, memory, NativeOpenState::Fresh)
+}
+
+fn load_library_opened_with<B: Bind>(
     mode: &mut RunMode<'_>,
     mut natives: crate::native_lib::DlNatives,
     memory: &mut NativeMemory<'_, B>,
+    state: NativeOpenState,
 ) -> Result<crate::native_lib::Loaded, RunModeError> {
+    if state == NativeOpenState::Fresh {
+        refuse_prebound_dso_symbols(memory)?;
+    }
     let loaded = match mode.load_native(&mut natives, memory) {
         Ok(loaded) => loaded,
         Err(RunModeError::Native(NativeError::Open { record })) => return Err(RunModeError::Native(crate::native_lib::open_refused(record, natives.said()))),
         Err(why) => return Err(why),
     };
     memory.natives = Some(natives);
+    memory.lazy_native_pending = false;
     Ok(loaded)
+}
+
+/// Pre-opens the native library before `boot_image_rt::load_boot_image` and installs its handle in
+/// `memory.natives` so `memory.outside(...)` resolves all native-dylib and framework symbols while
+/// rebasing the `BZBI01` slab. The installed [`crate::native_lib::DlNatives`] retains its
+/// pre-opened `(record, base)` tag so the later `Act::Native` reuses it without a duplicate
+/// `dlopen`.
+fn open_native_for_boot_image<S: RecordFiles, B: Bind>(
+    start: NativeStart,
+    source: &S,
+    open_gate: &mut EagerOpenGate<'_>,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<(), RunModeError> {
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        return Err(RunModeError::NotBuilt {
+            what: "a program's native library on this platform (NATIVE.md W5)",
+        });
+    }
+    let natives = match start {
+        NativeStart::Eager(record) => match open_gate.open(record) {
+            Some(Ok(natives)) => natives,
+            Some(Err(why)) => return Err(why),
+            None => {
+                return Err(RunModeError::NotBuilt {
+                    what: "eager native library open bridge missing (cannot open on control thread)",
+                });
+            }
+        },
+        NativeStart::Lazy(record) => crate::native_lib::DlNatives::open_record(source.folder(), record)?,
+    };
+    refuse_prebound_dso_symbols(memory)?;
+    memory.natives = Some(natives);
+    Ok(())
+}
+
+/// Carries `Act::Native` under [`NativeStart::Eager`]: reuses `memory.natives` when already opened
+/// before `boot_image_rt::load_boot_image` (skipping duplicate `dlopen`), else opens on the
+/// initial thread via `open_gate`, binds `words` thunks + pointer rows, and returns the init list.
+fn load_eager_native<B: Bind>(
+    record: RecordId,
+    mode: &mut RunMode<'_>,
+    open_gate: &mut EagerOpenGate<'_>,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<crate::native_lib::Loaded, RunModeError> {
+    if let Some(natives) = memory.natives.take() {
+        return load_library_opened_with(mode, natives, memory, NativeOpenState::PreopenedForBootImage);
+    }
+    match open_gate.open(record) {
+        Some(Ok(natives)) => load_library_opened(mode, natives, memory),
+        Some(Err(why)) => Err(why),
+        None => Err(RunModeError::NotBuilt {
+            what: "eager native library open bridge missing (cannot open on control thread)",
+        }),
+    }
+}
+
+/// Carries `Act::Native` under [`NativeStart::Lazy`]: reuses `memory.natives` when already opened
+/// before `boot_image_rt::load_boot_image` (skipping duplicate `dlopen`), else opens from `source`,
+/// binds `words` thunks + pointer rows, and checks platform lazy-init constraints.
+fn load_lazy_native<S: RecordFiles, B: Bind>(
+    mode: &mut RunMode<'_>,
+    source: &S,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<crate::native_lib::Loaded, RunModeError> {
+    if cfg!(not(any(target_os = "macos", target_os = "linux"))) {
+        return Err(RunModeError::NotBuilt {
+            what: "a program's native library on this platform (NATIVE.md W5)",
+        });
+    }
+    let opened = if let Some(natives) = memory.natives.take() {
+        load_library_opened_with(mode, natives, memory, NativeOpenState::PreopenedForBootImage)
+    } else {
+        load_library(mode, source, memory)
+    };
+    match opened {
+        Ok(loaded) if cfg!(target_os = "linux") && loaded.inits > 0 => Err(RunModeError::NotBuilt {
+            what: "lazy native library initializers on Linux (images with C initializers must load eagerly)",
+        }),
+        other => other,
+    }
 }
 
 pub use bind::{Bind, BindError, Dlsym, LauncherOwn, ObservedBind, Table, TableError};
 pub use received::SentRefused;
-pub use thread_locals::ThreadKey;
+pub use thread_locals::{ThreadKey, x86_64_hosted_root_offset_from_pt_tls};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use thread_locals::linux_aarch64_hosted_tls_root;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use thread_locals::linux_x86_64_hosted_tls_root;
 
 #[cfg(test)]
 mod bind_tests;
@@ -2954,8 +4721,9 @@ mod tests;
 #[cfg(test)]
 mod position_tests {
     use super::*;
-    use blaze_code::record::{CodeRecord, PositionField, PositionPart, PositionRow};
+    use blaze_code::record::{PositionField, PositionPart, PositionRow};
     use blaze_launch::wire::List;
+    use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, seal};
 
     struct Source<'a> {
         record: RecordId,
@@ -2970,10 +4738,15 @@ mod position_tests {
     }
 
     /// A reader observes the resolved relro word when the slot is stored.
-    #[derive(Default)]
     struct MemorySeen {
         next: u64,
-        stored: std::vec::Vec<(SlotId, u32)>,
+        stored: Guarded<'static, cap::Vec<(SlotId, u32)>>,
+    }
+
+    impl Default for MemorySeen {
+        fn default() -> Self {
+            Self { next: 0, stored: guard(cap::Vec::new(), Alloc::global()) }
+        }
     }
 
     impl Memory for MemorySeen {
@@ -2991,7 +4764,8 @@ mod position_tests {
         fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
             if step == Step::Store {
                 let word = placing.relro.try_into().expect("one source line in relro");
-                self.stored.push((placing.slot, u32::from_le_bytes(word)));
+                let (stored, alloc) = self.stored.get_mut();
+                with alloc = *alloc { stored.push((placing.slot, u32::from_le_bytes(word))); }
             }
             Ok(())
         }
@@ -3005,12 +4779,13 @@ mod position_tests {
     #[test]
     fn coalesced_positioned_publications_follow_their_placements() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut code = CodeRecord::new_in(alloc);
+        let mut code = Emitted::new_in(alloc);
         code.code.extend_from_slice(&0xd65f03c0u32.to_le_bytes());
         code.relro.extend_from_slice(&[0; 4]);
-        code.positions.push(PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line });
+        code.position_slots.push(PositionRow { part: PositionPart::Relro, at: 0, item: 91, site: 17, field: PositionField::Line });
+        declare(&mut code, &BasicDeclares).unwrap();
         let mut encoded = Vec::new_in(alloc);
-        code.seal().unwrap().encode(&mut encoded);
+        encode(&seal(code).unwrap(), &mut encoded);
         let record = RecordId(blaze_blake3::hash(&encoded));
         let source = Source { record, bytes: &encoded };
 
@@ -3058,25 +4833,25 @@ mod position_tests {
         // identical record id it is refused before either word is published or input consumed.
         assert_eq!(mode.place(b, record, &source, &mut memory, Plant::None, &mut acts),
             Err(RunModeError::PositionOrder { placement: second, queued: Some(first) }));
-        assert!(memory.stored.is_empty());
+        assert!(memory.stored.get().0.is_empty());
         for index in 0..2 {
             let Act::Place { slot, record } = acts[index] else { unreachable!() };
             mode.place(slot, record, &source, &mut memory, Plant::None, &mut acts).unwrap();
         }
-        assert_eq!(memory.stored, [(a, 13), (b, 29)]);
+        assert_eq!(memory.stored.get().0.as_slice(), &[(a, 13), (b, 29)]);
         assert_eq!(&acts[2..], &[
             Act::Wake { thread: Thread(1), slot: a },
             Act::Wake { thread: Thread(3), slot: a },
             Act::Wake { thread: Thread(2), slot: b },
         ]);
-        assert!(mode.position_inputs.is_empty());
+        assert!(mode.position_inputs.get().0.is_empty());
 
         acts.clear();
         down.clear();
         Down::Positioned { slot: Slot(7), tier: Tier::Zero, record, values: &13u32.to_le_bytes() }.encode(5, &mut down).unwrap();
         mode.on(Event::Frame(&down), &mut acts).unwrap();
         assert!(acts.is_empty(), "a bound slot needs no second placement");
-        assert!(mode.position_inputs.is_empty(), "the repeated answer leaves no input");
+        assert!(mode.position_inputs.get().0.is_empty(), "the repeated answer leaves no input");
         println!("run_mode: slots received lines 13 and 29 once; PositionOrder caught the one-off pairing");
     }
 }
@@ -3272,9 +5047,10 @@ mod weak_outside_tests {
     use core::ffi::CStr;
 
     use blaze_code::place::Words;
-    use blaze_code::record::{CodeRecord, CodeView, Space, Symbol as CodeSymbol, Target};
+    use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
     use blaze_launch::wire::RecordId;
     use blaze_own::Vec;
+    use blaze_tier::record::{Emitted, encode, read as read_record, seal};
 
     use super::bind::{Bind, BindError};
     use super::{Binder, Memory, Names, NativeMemory, RunMode, RunModeError};
@@ -3348,16 +5124,16 @@ mod weak_outside_tests {
             "strong missing symbol must be refused: {strong_missing:?}"
         );
 
-        // 5. Through `Binder` (Words::word and Words::value) over a sealed `CodeView`.
-        let mut rec = CodeRecord::new_in(alloc);
+        // 5. Through `Binder` (Words::word and Words::value) over a sealed `RecordView`.
+        let mut rec = Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
         rec.weak_outside("missing_weak_sym");
         rec.weak_outside("present_sym");
         rec.outside("missing_strong_sym");
         let mut bytes = Vec::new_in(alloc);
-        let Ok(sealed) = rec.seal() else { panic!("record seals") };
-        sealed.encode(&mut bytes);
-        let Ok(view) = CodeView::read(&bytes) else { panic!("view reads") };
+        let Ok(sealed) = seal(rec) else { panic!("record seals") };
+        encode(&sealed, &mut bytes);
+        let Ok(view) = read_record(&bytes) else { panic!("view reads") };
         let mut mode = RunMode::new(alloc);
         let mut binder = Binder {
             record,
@@ -3373,5 +5149,2073 @@ mod weak_outside_tests {
         assert!(binder.word(Target { space: Space::WeakOutside, symbol: missing_sym }, false).is_ok());
         assert!(binder.value(Target { space: Space::Outside, symbol: strong_missing_sym }).is_err());
         assert!(matches!(binder.refused, Some(RunModeError::Outside { symbol, .. }) if symbol == strong_missing_sym));
+    }
+
+    /// Verifies that in a native-`.so` run, `NativeMemory::outside` resolves `__dso_handle` to
+    /// the loaded guest `.so`'s base address (matching the guest `.so`'s synthesized `atexit`
+    /// stub) so `__cxa_finalize(__dso_handle)` finalizes handlers registered through `atexit`,
+    /// while without a guest `.so` it resolves `__dso_handle` to `GUEST_DSO_HANDLE`.
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+    #[test]
+    fn native_memory_dso_handle_matches_loaded_guest_so_atexit() {
+        use core::ffi::c_void;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use blaze_native::Platform;
+        use blaze_native::layout::{Layout as NativeLayout, lay};
+        use blaze_native::libraries::{Library, LibraryKind, Source, source};
+        use blaze_native::resolve::{Plan, Resolution};
+        use blaze_native::synthetic::NonsharedStub;
+        use blaze_own::AVec;
+        use super::{Act, Dlsym, Event, LauncherOwn};
+        use blaze_launch::wire::run::Down;
+
+        unsafe extern "C" {
+            fn __cxa_finalize(dso_handle: *mut c_void);
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let Ok(reg) = crate::unwind_reg::Registry::new_in(16, heap.shared()) else {
+            panic!("unwind registry allocates");
+        };
+        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+
+        // 1. Without a native library: `__dso_handle` resolves to `GUEST_DSO_HANDLE`, matching `Dlsym`'s `atexit`.
+        let Ok(unwind_jit) = reg.writer() else { panic!("unwind writer") };
+        let Ok(mut jit_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_jit) else {
+            panic!("NativeMemory::new for pure JIT");
+        };
+        let rec_id = RecordId([0x71; 32]);
+        let dso_sym = CodeSymbol::of_name("__dso_handle");
+        let atexit_sym = CodeSymbol::of_name("atexit");
+        let jit_dso = jit_mem.outside(rec_id, dso_sym, "__dso_handle", false).expect("JIT __dso_handle");
+        assert_eq!(jit_dso.value, (&raw const crate::native_lib::GUEST_DSO_HANDLE).addr() as u64);
+        drop(jit_mem);
+
+        // 2. With a real guest `.so` loaded: `__dso_handle` resolves to the guest `.so`'s base
+        //    address, matching the guest `.so`'s `atexit` stub.
+        const GUEST_LIB: RecordId = RecordId([0x72; 32]);
+        const GUEST_IDENT: &str = "7272727272727272727272727272727272727272727272727272727272727272";
+        let Ok(Source::Linked(libc_so)) = source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
+            panic!("c resolves on Linux");
+        };
+        let mut imports: AVec<'static, &'static [u8]> = Vec::new_in(alloc);
+        imports.push(b"__cxa_atexit");
+        let mut names: AVec<'static, (&'static [u8], Resolution)> = Vec::new_in(alloc);
+        names.push((b"__cxa_atexit", Resolution::Import { index: 0, weak: false }));
+        names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }));
+        let mut libraries = Vec::new_in(alloc);
+        libraries.push(libc_so);
+        let plan = Plan {
+            objects: Vec::new_in(alloc),
+            names,
+            words: Vec::new_in(alloc),
+            imports,
+            dropped: Vec::new_in(alloc),
+            libraries,
+        };
+        let laid = lay(&plan, &[], NativeLayout::LINUX_ARM64, alloc).expect("lay guest .so");
+        let mut so_bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        blaze_export::native_so::write(&laid, GUEST_IDENT, &mut so_bytes, alloc).expect("write guest .so");
+
+        let folder = std::env::temp_dir().join(format!("blaze-run-mode-dso-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create folder");
+        let mut path = [0u8; crate::native_lib::PATH_MOST];
+        let len = crate::native_lib::record_path(folder.as_os_str().as_encoded_bytes(), GUEST_LIB, &mut path).expect("record path");
+        let file_path = std::path::PathBuf::from(std::str::from_utf8(&path[..len]).expect("UTF-8"));
+        std::fs::write(&file_path, so_bytes.as_slice()).expect("write .so");
+
+        // 2. Under `NativeStart::Lazy` (pending lazy native load), pure symbols bind before load,
+        //    while DSO-bound symbols (`__dso_handle`, `atexit`, `pthread_atfork`) are refused
+        //    until `load_library_opened` installs the guest `.so` — keeping ONE unified handle!
+        let Ok(unwind_so) = reg.writer() else { panic!("unwind writer") };
+        let Ok(mut so_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_so) else {
+            panic!("NativeMemory::new with native .so");
+        };
+        so_mem.lazy_native_pending = true;
+        let memcpy_sym = CodeSymbol::of_name("memcpy");
+        assert!(so_mem.outside(rec_id, memcpy_sym, "memcpy", false).is_ok(), "pure symbol binds before lazy load");
+        assert_eq!(
+            so_mem.outside(rec_id, dso_sym, "__dso_handle", false),
+            Err(RunModeError::NoNativeLibrary { symbol: dso_sym }),
+            "pending lazy native must refuse pre-load `__dso_handle` binding"
+        );
+        assert_eq!(
+            so_mem.outside(rec_id, atexit_sym, "atexit", false),
+            Err(RunModeError::NoNativeLibrary { symbol: atexit_sym }),
+            "pending lazy native must refuse pre-load `atexit` binding"
+        );
+
+        let mut mode = RunMode::new(alloc);
+        let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
+        mode.start(CodeSymbol([0xe1; 32]), &mut acts).expect("start");
+        let mut frame = std::vec::Vec::new();
+        Down::Native { library: GUEST_LIB, words: blaze_launch::wire::List::of(&[]) }
+            .encode(1, &mut frame)
+            .expect("encode Native");
+        acts.clear();
+        mode.on(Event::Frame(&frame), &mut acts).expect("read Native");
+
+        let natives = crate::native_lib::DlNatives::open_record(folder.as_os_str().as_encoded_bytes(), GUEST_LIB)
+            .expect("open guest .so");
+        let guest_base = natives.base().expect("guest .so base recorded");
+        let loaded = super::load_library_opened(&mut mode, natives, &mut so_mem).expect("lazy load_library_opened");
+        assert_eq!(loaded.base, guest_base);
+        assert!(!so_mem.lazy_native_pending);
+
+        let so_dso = so_mem.outside(rec_id, dso_sym, "__dso_handle", false).expect("guest __dso_handle");
+        assert_eq!(so_dso.value, guest_base, "`__dso_handle` must equal the loaded guest `.so` base");
+        assert_ne!(so_dso.value, jit_dso.value);
+
+        static FINALIZED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn on_exit() {
+            FINALIZED.fetch_add(1, Ordering::SeqCst);
+        }
+        let so_atexit = so_mem.outside(rec_id, atexit_sym, "atexit", false).expect("guest atexit");
+        // SAFETY: `so_atexit.value` is the guest `.so`'s synthesized `atexit` stub.
+        let atexit_fn: unsafe extern "C" fn(unsafe extern "C" fn()) -> core::ffi::c_int =
+            unsafe { core::mem::transmute(so_atexit.value as usize) };
+        assert_eq!(unsafe { atexit_fn(on_exit) }, 0);
+        assert_eq!(FINALIZED.load(Ordering::SeqCst), 0);
+        // SAFETY: `so_dso.value` is the guest `.so`'s `__dso_handle`, matching what `so_atexit` passed.
+        unsafe { __cxa_finalize(so_dso.value as usize as *mut c_void) };
+        assert_eq!(FINALIZED.load(Ordering::SeqCst), 1, "`__cxa_finalize(__dso_handle)` must finalize guest `atexit` handler");
+
+        // 3. Control: `load_library_opened` refuses if `__dso_handle` was already cached pre-load.
+        drop(so_mem);
+        let Ok(unwind_ctl) = reg.writer() else { panic!("unwind writer ctl") };
+        let Ok(mut ctl_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_ctl) else {
+            panic!("NativeMemory::new ctl");
+        };
+        assert!(ctl_mem.outside(rec_id, dso_sym, "__dso_handle", false).is_ok());
+        let mut ctl_mode = RunMode::new(alloc);
+        acts.clear();
+        ctl_mode.start(CodeSymbol([0xe2; 32]), &mut acts).expect("start ctl");
+        acts.clear();
+        ctl_mode.on(Event::Frame(&frame), &mut acts).expect("read Native ctl");
+        let ctl_natives = crate::native_lib::DlNatives::open_record(folder.as_os_str().as_encoded_bytes(), GUEST_LIB)
+            .expect("open guest .so ctl");
+        assert_eq!(
+            super::load_library_opened(&mut ctl_mode, ctl_natives, &mut ctl_mem),
+            Err(RunModeError::NoNativeLibrary { symbol: dso_sym }),
+            "load_library_opened must refuse if a DSO-bound symbol was already cached before load"
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+}
+
+/// Allocates an empty `ObserveWrite` buffer for `blaze_launch::observe::Observe` in `alloc`.
+fn empty_obs_writes<'a>(alloc: Alloc<'a>) -> std::vec::Vec<ObserveWrite, Alloc<'a>> {
+    std::vec::Vec::new_in(alloc)
+}
+
+/// Runtime mmap loader for content-addressed `BZBI01` `WarmBootImage`s (`BLAZE_LAUNCH_IMAGE`).
+///
+/// Format invariants match `crates/blaze-cli/src/boot_image.rs` byte-for-byte.
+mod boot_image_rt {
+    use super::*;
+
+    const MAGIC: [u8; 8] = blaze_launch::WARM_BOOT_IMAGE_MAGIC;
+    const VERSION: u32 = 2;
+    const HEADER_LEN: usize = 224;
+    const NONE_U32: u32 = u32::MAX;
+    const FLAG_HAS_TLS: u32 = 1 << 0;
+    const FLAG_CLOSED_PREFIX: u32 = 1 << 1;
+    const FLAG_OPT_PROMOTED: u32 = 1 << 2;
+    const SLOT_FLAG_OPT: u32 = 1 << 0;
+    const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
+    const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP;
+
+    const MOST_OUTSIDE_TEXT: usize = 4 << 20;
+    const MOST_FIXES: usize = 1 << 22;
+    const MOST_UNWIND_SPANS: usize = 1 << 20;
+
+    const SLOT_ROW_LEN: usize = 88;
+    const STATIC_ROW_LEN: usize = 48;
+    const OUTSIDE_ROW_LEN: usize = 44;
+    const TLS_VAR_ROW_LEN: usize = 48;
+    const FIX_ROW_LEN: usize = 12;
+    const UNWIND_ROW_LEN: usize = 24;
+    const OBSERVE_VENEERS_BYTES: usize = 3 * 16;
+
+    /// RAII guard for the read-only `mmap` of a `.bzbi` file.
+    struct MmapGuard {
+        ptr: core::ptr::NonNull<u8>,
+        len: usize,
+    }
+
+    impl Drop for MmapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` and `self.len` came from a successful `io::mmap` in
+            // `map_file` and are unmapped exactly once when `MmapGuard` drops.
+            let _ = unsafe { blaze_sys::posix::io::munmap(self.ptr, self.len) };
+        }
+    }
+
+    fn err(why: &'static str) -> RunModeError {
+        RunModeError::BootImage { why }
+    }
+
+    fn read_u32(bytes: &[u8], at: usize) -> Result<u32, RunModeError> {
+        let end = at.checked_add(4).ok_or_else(|| err("u32 offset overflow"))?;
+        let slice = bytes.get(at..end).ok_or_else(|| err("truncated u32 field"))?;
+        let raw: [u8; 4] = slice.try_into().map_err(|_| err("truncated u32 field"))?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    fn map_file(raw_bytes: &[u8]) -> Result<MmapGuard, RunModeError> {
+        use blaze_sys::Path;
+        use blaze_sys::posix::{io, proc};
+
+        if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
+            return Err(err("image path invalid or too long"));
+        }
+        let mut cpath = [0u8; PATH_MOST];
+        cpath
+            .get_mut(..raw_bytes.len())
+            .ok_or_else(|| err("image path invalid or too long"))?
+            .copy_from_slice(raw_bytes);
+        let cstr = core::ffi::CStr::from_bytes_until_nul(&cpath).map_err(|_| err("image path invalid or too long"))?;
+        let fd = io::open(Path::new(cstr), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
+            .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
+        let stat = proc::stat_fd(fd.fd()).map_err(|_| err("image file size invalid or past cap"))?;
+        let size = usize::try_from(stat.st_size).unwrap_or(0);
+        if size < HEADER_LEN || size > MOST_BOOT_IMAGE_BYTES {
+            return Err(err("image file size invalid or past cap"));
+        }
+        // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
+        // a fresh unaliased address.
+        let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
+            .map_err(|_| err("mmap failed for BLAZE_LAUNCH_IMAGE"))?;
+        drop(fd);
+        Ok(MmapGuard { ptr: at, len: size })
+    }
+
+    pub(super) struct ParsedImage<'b> {
+        pub(super) flags: u32,
+        pub(super) opt_slot_count: u32,
+        pub(super) area_start: usize,
+        pub(super) personality_slot: u32,
+        pub(super) tls_ender_slot: u32,
+        pub(super) tls_desc_static_index: u32,
+        pub(super) tls_desc_area_off: usize,
+        pub(super) code_exec_len: usize,
+        pub(super) area_reserved_len: usize,
+        pub(super) data_reserved_len: usize,
+        pub(super) area_bytes: &'b [u8],
+        pub(super) data_bytes: &'b [u8],
+        pub(super) slots: &'b [u8],
+        pub(super) statics: &'b [u8],
+        pub(super) outside: &'b [u8],
+        pub(super) outside_text: &'b [u8],
+        pub(super) tls_vars: &'b [u8],
+        pub(super) fixes: &'b [u8],
+        pub(super) unwind_spans: &'b [u8],
+    }
+
+    pub(super) fn image_header(bytes: &[u8]) -> Result<(u32, CodeSymbol), RunModeError> {
+        if bytes.len() < HEADER_LEN || bytes.len() > MOST_BOOT_IMAGE_BYTES {
+            return Err(err("image length out of bounds"));
+        }
+        if bytes[..8] != MAGIC {
+            return Err(err("bad BZBI01 magic"));
+        }
+        if read_u32(bytes, 8)? != VERSION {
+            return Err(err("unsupported BZBI01 version"));
+        }
+        let flags = read_u32(bytes, 12)?;
+        let bundle_flags = blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG;
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED | bundle_flags) != 0 {
+            return Err(err("unknown BZBI01 header flags"));
+        }
+        let mut entry = [0; 32];
+        entry.copy_from_slice(&bytes[48..80]);
+        Ok((flags, CodeSymbol(entry)))
+    }
+
+    pub(super) fn parse_image<'b>(
+        bytes: &'b [u8],
+        expected_entry: CodeSymbol,
+        page_size: usize,
+        layout: &Layout,
+    ) -> Result<ParsedImage<'b>, RunModeError> {
+        let (flags, entry) = image_header(bytes)?;
+        if entry != expected_entry {
+            return Err(err("entry symbol does not match BLAZE_LAUNCH_ENTRY"));
+        }
+        let img_page = usize::try_from(read_u32(bytes, 80)?).map_err(|_| err("page_size overflow"))?;
+        let area_start = usize::try_from(read_u32(bytes, 84)?).map_err(|_| err("area_start overflow"))?;
+        let personality_slot = read_u32(bytes, 88)?;
+        let tls_ender_slot = read_u32(bytes, 92)?;
+        let tls_desc_static_index = read_u32(bytes, 96)?;
+        let tls_desc_area_off = usize::try_from(read_u32(bytes, 100)?).map_err(|_| err("tls_desc_area_off overflow"))?;
+        let code_exec_len = usize::try_from(read_u32(bytes, 104)?).map_err(|_| err("code_exec_len overflow"))?;
+        let area_bytes_len = usize::try_from(read_u32(bytes, 108)?).map_err(|_| err("area_bytes_len overflow"))?;
+        let area_reserved_len = usize::try_from(read_u32(bytes, 112)?).map_err(|_| err("area_reserved_len overflow"))?;
+        let data_bytes_len = usize::try_from(read_u32(bytes, 116)?).map_err(|_| err("data_bytes_len overflow"))?;
+        let data_reserved_len = usize::try_from(read_u32(bytes, 120)?).map_err(|_| err("data_reserved_len overflow"))?;
+        let slot_count = usize::try_from(read_u32(bytes, 124)?).map_err(|_| err("slot_count overflow"))?;
+        let static_count = usize::try_from(read_u32(bytes, 128)?).map_err(|_| err("static_count overflow"))?;
+        let outside_count = usize::try_from(read_u32(bytes, 132)?).map_err(|_| err("outside_count overflow"))?;
+        let outside_text_len = usize::try_from(read_u32(bytes, 136)?).map_err(|_| err("outside_text_len overflow"))?;
+        let tls_var_count = usize::try_from(read_u32(bytes, 140)?).map_err(|_| err("tls_var_count overflow"))?;
+        let fix_count = usize::try_from(read_u32(bytes, 144)?).map_err(|_| err("fix_count overflow"))?;
+        let unwind_count = usize::try_from(read_u32(bytes, 148)?).map_err(|_| err("unwind_count overflow"))?;
+
+        let words = usize::try_from(read_u32(bytes, 152)?).map_err(|_| err("words overflow"))?;
+        let address_words = usize::try_from(read_u32(bytes, 156)?).map_err(|_| err("address_words overflow"))?;
+        let outside = usize::try_from(read_u32(bytes, 160)?).map_err(|_| err("outside overflow"))?;
+        let statics = usize::try_from(read_u32(bytes, 164)?).map_err(|_| err("statics overflow"))?;
+        let stubs = usize::try_from(read_u32(bytes, 168)?).map_err(|_| err("stubs overflow"))?;
+        let thunks = usize::try_from(read_u32(bytes, 172)?).map_err(|_| err("thunks overflow"))?;
+        let opt_slot_count = read_u32(bytes, 176)?;
+        if read_u32(bytes, 180)? != 0 || bytes[216..224] != [0u8; 8] {
+            return Err(err("non-zero reserved BZBI01 header bytes"));
+        }
+        if usize::try_from(opt_slot_count).unwrap_or(usize::MAX) > slot_count {
+            return Err(err("opt_slot_count exceeds slot_count"));
+        }
+        if ((flags & FLAG_OPT_PROMOTED) != 0) != (opt_slot_count > 0) {
+            return Err(err("FLAG_OPT_PROMOTED disagrees with opt_slot_count"));
+        }
+
+        let expected_area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+        if img_page != page_size
+            || words != layout.words
+            || address_words != layout.address_words
+            || outside != layout.outside
+            || statics != layout.statics
+            || stubs != layout.stubs
+            || thunks != layout.thunks
+            || area_start != expected_area_start
+        {
+            return Err(err("image geometry does not match launcher reservation layout"));
+        }
+
+        let max_slots = usize::try_from(MOST_SLOTS).unwrap_or(0);
+        let max_statics = usize::try_from(MOST_STATICS).unwrap_or(0);
+        let max_outside = usize::try_from(MOST_OUTSIDE).unwrap_or(0);
+        let max_tls = usize::try_from(blaze_code::tls::CAP).unwrap_or(0);
+        if slot_count == 0
+            || slot_count > max_slots
+            || static_count > max_statics
+            || outside_count > max_outside
+            || outside_text_len > MOST_OUTSIDE_TEXT
+            || tls_var_count > max_tls
+            || fix_count > MOST_FIXES
+            || unwind_count > MOST_UNWIND_SPANS
+        {
+            return Err(err("section count exceeds launcher bounds"));
+        }
+        if code_exec_len > area_bytes_len || area_bytes_len > area_reserved_len {
+            return Err(err("invalid area length ordering"));
+        }
+        if area_start.checked_add(area_reserved_len).is_none_or(|end| end > layout.hot) {
+            return Err(err("image area exceeds code reservation"));
+        }
+        if data_bytes_len > data_reserved_len || data_reserved_len > DATA_BYTES {
+            return Err(err("image data exceeds data reservation"));
+        }
+        if personality_slot != NONE_U32 && usize::try_from(personality_slot).unwrap_or(usize::MAX) >= slot_count {
+            return Err(err("personality_slot out of range"));
+        }
+        let has_tls = (flags & FLAG_HAS_TLS) != 0;
+        if has_tls {
+            if usize::try_from(tls_ender_slot).unwrap_or(usize::MAX) >= slot_count
+                || static_count == 0
+                || usize::try_from(tls_desc_static_index).unwrap_or(usize::MAX) != static_count - 1
+                || tls_desc_area_off < area_bytes_len
+                || !tls_desc_area_off.is_multiple_of(16)
+            {
+                return Err(err("invalid TLS metadata in BZBI01 header"));
+            }
+        } else if tls_ender_slot != NONE_U32 || tls_desc_static_index != NONE_U32 || tls_var_count != 0 {
+            return Err(err("TLS fields set without FLAG_HAS_TLS"));
+        }
+
+        let mut cursor = HEADER_LEN;
+        let take_padded = |cur: &mut usize, raw_len: usize| -> Result<&'b [u8], RunModeError> {
+            let end = cur.checked_add(raw_len).ok_or_else(|| err("section offset overflow"))?;
+            let padded = end.checked_next_multiple_of(8).ok_or_else(|| err("section padding overflow"))?;
+            let pad = bytes.get(end..padded).ok_or_else(|| err("truncated BZBI01 section"))?;
+            if pad.iter().any(|&b| b != 0) {
+                return Err(err("non-zero BZBI01 alignment padding"));
+            }
+            let slice = bytes.get(*cur..end).ok_or_else(|| err("truncated BZBI01 section"))?;
+            *cur = padded;
+            Ok(slice)
+        };
+
+        let area_bytes = take_padded(&mut cursor, area_bytes_len)?;
+        let data_bytes = take_padded(&mut cursor, data_bytes_len)?;
+        let slots = take_padded(&mut cursor, slot_count.checked_mul(SLOT_ROW_LEN).ok_or_else(|| err("slots size overflow"))?)?;
+        let statics_sec = take_padded(&mut cursor, static_count.checked_mul(STATIC_ROW_LEN).ok_or_else(|| err("statics size overflow"))?)?;
+        let outside_sec = take_padded(&mut cursor, outside_count.checked_mul(OUTSIDE_ROW_LEN).ok_or_else(|| err("outside size overflow"))?)?;
+        let outside_text = take_padded(&mut cursor, outside_text_len)?;
+        let tls_vars = take_padded(&mut cursor, tls_var_count.checked_mul(TLS_VAR_ROW_LEN).ok_or_else(|| err("tls_vars size overflow"))?)?;
+        let fixes = take_padded(&mut cursor, fix_count.checked_mul(FIX_ROW_LEN).ok_or_else(|| err("fixes size overflow"))?)?;
+        let unwind_spans = take_padded(&mut cursor, unwind_count.checked_mul(UNWIND_ROW_LEN).ok_or_else(|| err("unwind size overflow"))?)?;
+        if cursor != bytes.len() {
+            return Err(err("trailing bytes after final BZBI01 section"));
+        }
+
+        Ok(ParsedImage {
+            flags,
+            opt_slot_count,
+            area_start,
+            personality_slot,
+            tls_ender_slot,
+            tls_desc_static_index,
+            tls_desc_area_off,
+            code_exec_len,
+            area_reserved_len,
+            data_reserved_len,
+            area_bytes,
+            data_bytes,
+            slots,
+            statics: statics_sec,
+            outside: outside_sec,
+            outside_text,
+            tls_vars,
+            fixes,
+            unwind_spans,
+        })
+    }
+
+    /// Single source of truth in `blaze-launch` (Rule 30): the CAS record digest covers the
+    /// entire image, including its embedded BZBI01 checksum.
+    pub(super) const RECORD_DOMAIN: &str = blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN;
+
+    /// Maps the image at `path` and verifies it against the explicit parent-supplied
+    /// `BLAZE_LAUNCH_IMAGE_DIGEST` (`expected_digest_hex`). Copies executable/read-only/writable
+    /// slabs in 1 memcpy each, binds deduplicated external C symbols, applies rebase fixes in 1 pass,
+    /// populates runtime tables in O(N), issues <=3 batched `flush_range` calls, and registers
+    /// pre-sorted unwind spans in O(N).
+    pub(super) fn load_boot_image<B: Bind>(
+        path: &[u8],
+        expected_digest_hex: Option<&[u8]>,
+        expected_entry: CodeSymbol,
+        mode: &mut RunMode<'_>,
+        memory: &mut NativeMemory<'_, B>,
+    ) -> Result<(), RunModeError> {
+        let digest_hex = expected_digest_hex.ok_or_else(|| {
+            err("BLAZE_LAUNCH_IMAGE requires BLAZE_LAUNCH_IMAGE_DIGEST (parent/launcher version mismatch: rebuild matching blaze and blaze-launcher)")
+        })?;
+        let expected_digest = blaze_hex::decode_array::<32>(digest_hex)
+            .map_err(|_| err("BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars"))?;
+        let guard = map_file(path)?;
+        // SAFETY: `guard.ptr..guard.ptr + guard.len` is a valid read-only private mapping alive
+        // until `guard` drops at the end of this function.
+        let raw = unsafe { core::slice::from_raw_parts(guard.ptr.as_ptr(), guard.len) };
+        if blaze_blake3::derive_key(RECORD_DOMAIN, raw) != expected_digest {
+            return Err(err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"));
+        }
+        load_image_bytes(raw, expected_entry, mode, memory, false)
+    }
+
+    pub(super) fn load_image_bytes<B: Bind>(
+        raw: &[u8],
+        expected_entry: CodeSymbol,
+        mode: &mut RunMode<'_>,
+        memory: &mut NativeMemory<'_, B>,
+        standalone: bool,
+    ) -> Result<(), RunModeError> {
+        let page = crate::sys::page().map_err(RunModeError::Sys)?;
+        let img = parse_image(raw, expected_entry, page, &memory.layout)?;
+
+        if img.area_start < memory.next {
+            return Err(err("area_start overlaps observe veneers"));
+        }
+
+        // 1. Single memcpy for area slab (executable code + RO statics + relro + .eh_frame).
+        memory.code.copy_raw(img.area_start, img.area_bytes).map_err(RunModeError::Sys)?;
+
+        // 2. Single memcpy for initialized writable data; tail up to `data_reserved_len` is already zero.
+        if !img.data_bytes.is_empty() {
+            // SAFETY: `memory.data_base..memory.data_base + DATA_BYTES` is a live writable
+            // anonymous mapping (`map_data`), and `img.data_bytes.len() <= img.data_reserved_len <= DATA_BYTES`
+            // was verified in `parse_image`. No guest code has started yet.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    img.data_bytes.as_ptr(),
+                    memory.data_base as *mut u8,
+                    img.data_bytes.len(),
+                );
+            }
+        }
+        memory.data_next = img.data_reserved_len;
+
+        // 3. Bind every deduplicated external C symbol once and capture its runtime address.
+        let outside_count = img.outside.len() / OUTSIDE_ROW_LEN;
+        let mut outside_addrs = crate::guarded::guard(with alloc = mode.alloc { cap::Vec::with_capacity(outside_count) }, mode.alloc);
+        for (i, row) in img.outside.chunks_exact(OUTSIDE_ROW_LEN).enumerate() {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(&row[0..32]);
+            let name_off = usize::try_from(read_u32(row, 32)?).map_err(|_| err("outside name_off"))?;
+            let name_len = usize::try_from(read_u32(row, 36)?).map_err(|_| err("outside name_len"))?;
+            let weak = match row[40] {
+                0 => false,
+                1 => true,
+                _ => return Err(err("invalid outside weak byte")),
+            };
+            let name_end = name_off.checked_add(name_len).ok_or_else(|| err("outside name overflow"))?;
+            let name_bytes = img.outside_text.get(name_off..name_end).ok_or_else(|| err("outside name out of range"))?;
+            let name = core::str::from_utf8(name_bytes).map_err(|_| err("outside name not UTF-8"))?;
+            let bound = memory.outside(RecordId([0; 32]), CodeSymbol(sym), name, weak)?;
+            if bound.word != memory.at(memory.layout.outside + i * 8) {
+                return Err(err("outside word index mismatch"));
+            }
+            mode.slots.bound_outside.insert(sym, ());
+            with alloc = mode.alloc { outside_addrs.get_mut().0.push(bound.value); }
+        }
+
+        // 4. Apply compact flat rebase table in a single linear pass.
+        for row in img.fixes.chunks_exact(FIX_ROW_LEN) {
+            let offset = usize::try_from(read_u32(row, 0)?).map_err(|_| err("fix offset"))?;
+            let index = usize::try_from(read_u32(row, 4)?).map_err(|_| err("fix index"))?;
+            let slab = row[8];
+            let kind = row[9];
+            let delta = match kind {
+                0 => memory.base,
+                1 => memory.data_base,
+                2 => *outside_addrs.get().0.get(index).ok_or_else(|| err("fix outside index out of range"))?,
+                _ => return Err(err("invalid fix kind")),
+            };
+            match slab {
+                0 => {
+                    let end = offset.checked_add(8).ok_or_else(|| err("area fix overflow"))?;
+                    if end > img.area_bytes.len() {
+                        return Err(err("area fix past area_bytes"));
+                    }
+                    memory.code.add_u64_raw(img.area_start + offset, delta).map_err(RunModeError::Sys)?;
+                }
+                1 => {
+                    let end = offset.checked_add(8).ok_or_else(|| err("data fix overflow"))?;
+                    if end > img.data_bytes.len() {
+                        return Err(err("data fix past data_bytes"));
+                    }
+                    // SAFETY: `offset + 8 <= img.data_bytes.len() <= DATA_BYTES`, pointing inside
+                    // the live writable data mapping before any guest thread runs.
+                    unsafe {
+                        let ptr = (memory.data_base as *mut u8).add(offset);
+                        let mut raw_word = [0u8; 8];
+                        core::ptr::copy_nonoverlapping(ptr, raw_word.as_mut_ptr(), 8);
+                        let updated = u64::from_le_bytes(raw_word).wrapping_add(delta).to_le_bytes();
+                        core::ptr::copy_nonoverlapping(updated.as_ptr(), ptr, 8);
+                    }
+                }
+                _ => return Err(err("invalid fix slab")),
+            }
+        }
+
+        // 5. Populate all slots `0..slot_count` in O(N) using `copy_raw` (no per-slot icache flush).
+        let slot_count = img.slots.len() / SLOT_ROW_LEN;
+        with alloc = mode.alloc { mode.slots.to_local.get_mut().0.resize(slot_count, NONE); }
+        let mut any_stubbed = false;
+        let mut counted_opt_slots = 0u32;
+        let mut dos: AVec<'_, Do> = Vec::new_in(mode.alloc);
+        let mut obs_writes = empty_obs_writes(mode.alloc);
+        for (i, row) in img.slots.chunks_exact(SLOT_ROW_LEN).enumerate() {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(&row[0..32]);
+            let mut rec_id = [0u8; 32];
+            rec_id.copy_from_slice(&row[32..64]);
+            let code_off = read_u32(row, 64)?;
+            let code_len = read_u32(row, 68)?;
+            let relro_off = read_u32(row, 72)?;
+            let relro_len = read_u32(row, 76)?;
+            let slot_flags = read_u32(row, 80)?;
+            if read_u32(row, 84)? != 0 {
+                return Err(err("non-zero BZBI01 slot row padding"));
+            }
+            if slot_flags & !SLOT_FLAGS_KNOWN != 0 {
+                return Err(err("unknown BZBI01 slot row flags"));
+            }
+
+            let slot_u32 = u32::try_from(i).map_err(|_| err("slot index overflow"))?;
+            let local = if i == 0 {
+                if mode.slots.symbol(SlotId(0)).0 != sym {
+                    return Err(err("slot 0 symbol mismatch"));
+                }
+                SlotId(0)
+            } else {
+                let (numbered, new) = mode.slots.number(CodeSymbol(sym))?;
+                if !new || numbered.0 != slot_u32 {
+                    return Err(err("duplicate or misordered slot symbol in BZBI01"));
+                }
+                numbered
+            };
+            *mode.slots.to_local.get_mut().0.get_mut(i).ok_or_else(|| err("slot to_local out of bounds"))? = slot_u32;
+            *mode.slots.to_wire.get_mut().0.get_mut(i).ok_or_else(|| err("slot to_wire out of bounds"))? = slot_u32;
+            mode.slots.declared.insert(sym, local);
+
+            // Emit entry thunk and address word for every slot.
+            let thunk_off = memory.layout.thunks + i * crate::arch::THUNK;
+            let thunk_bytes = crate::arch::thunk(memory.at(thunk_off), memory.word(local)).map_err(RunModeError::Reach)?;
+            memory.code.copy_raw(thunk_off, &thunk_bytes).map_err(RunModeError::Sys)?;
+            memory.code.store(memory.layout.address_words + i * 8, memory.at(thunk_off)).map_err(RunModeError::Sys)?;
+
+            if code_off != NONE_U32 {
+                let code_off_usize = usize::try_from(code_off).map_err(|_| err("code_off"))?;
+                let code_len_usize = usize::try_from(code_len).map_err(|_| err("code_len"))?;
+                if standalone && code_len_usize == 0 {
+                    return Err(err("bundled BZBI01 contains an empty function body"));
+                }
+                #[cfg(target_arch = "aarch64")]
+                if standalone && (!code_off_usize.is_multiple_of(4) || !code_len_usize.is_multiple_of(4)) {
+                    return Err(err("bundled BZBI01 function body is not instruction-aligned"));
+                }
+                if code_off_usize.checked_add(code_len_usize).is_none_or(|end| end > img.code_exec_len) {
+                    return Err(err("slot code range past code_exec_len"));
+                }
+                let code_at = memory.at(img.area_start + code_off_usize);
+                memory.code.store(memory.layout.words + i * 8, code_at).map_err(RunModeError::Sys)?;
+
+                dos.clear();
+                mode.slots.first.know(first_call::Symbol(sym), CodeRef(rec_id), true, &mut dos)?;
+                dos.clear();
+                mode.slots.first.published(local, &mut dos)?;
+
+                obs_writes.clear();
+                mode.observe.publish(Slot(local.0), code_at, &mut obs_writes);
+                if (slot_flags & (SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP)) != 0 {
+                    let _ = mode.tier_up.mark_opt(local);
+                }
+                if (slot_flags & SLOT_FLAG_OPT) != 0 {
+                    counted_opt_slots = counted_opt_slots.saturating_add(1);
+                }
+
+                memory.note(fault_report::Row::new(
+                    fault_report::Kind::Code,
+                    code_at,
+                    u64::from(code_len),
+                    CodeSymbol(sym),
+                    RecordId(rec_id),
+                ));
+                if relro_len > 0 {
+                    let relro_off_usize = usize::try_from(relro_off).map_err(|_| err("relro_off"))?;
+                    let relro_len_usize = usize::try_from(relro_len).map_err(|_| err("relro_len"))?;
+                    if relro_off_usize.checked_add(relro_len_usize).is_none_or(|end| end > img.area_bytes.len()) {
+                        return Err(err("slot relro range past area_bytes"));
+                    }
+                    let relro_at = memory.at(img.area_start + relro_off_usize);
+                    memory.note(fault_report::Row::new(
+                        fault_report::Kind::Relro,
+                        relro_at,
+                        u64::from(relro_len),
+                        CodeSymbol(sym),
+                        RecordId(rec_id),
+                    ));
+                }
+            } else {
+                if standalone {
+                    return Err(err("bundled BZBI01 contains an unplaced function slot"));
+                }
+                if (slot_flags & SLOT_FLAGS_KNOWN) != 0 {
+                    return Err(err("slot tier-up flag set on stubbed BZBI01 slot"));
+                }
+                any_stubbed = true;
+                let stub_off = memory.layout.stubs + crate::arch::STUB_HEAD + i * crate::arch::STUB;
+                let stub_bytes = crate::arch::stub(local.0).map_err(RunModeError::Reach)?;
+                memory.code.copy_raw(stub_off, &stub_bytes).map_err(RunModeError::Sys)?;
+                memory.code.store(memory.layout.words + i * 8, memory.at(stub_off)).map_err(RunModeError::Sys)?;
+            }
+        }
+        if counted_opt_slots != img.opt_slot_count {
+            return Err(err("BZBI01 opt_slot_count disagrees with slot rows"));
+        }
+
+        // 6. Personality routine slot (if present).
+        if img.personality_slot != NONE_U32 {
+            mode.personality = Some(SlotId(img.personality_slot));
+        }
+
+        // 7. Register all non-TLS-descriptor statics and store their static words.
+        let has_tls = (img.flags & FLAG_HAS_TLS) != 0;
+        let static_count = img.statics.len() / STATIC_ROW_LEN;
+        let non_tls_statics = if has_tls { static_count - 1 } else { static_count };
+        for (i, row) in img.statics.chunks_exact(STATIC_ROW_LEN).take(non_tls_statics).enumerate() {
+            let mut sym = [0u8; 32];
+            sym.copy_from_slice(&row[0..32]);
+            let off = usize::try_from(read_u32(row, 32)?).map_err(|_| err("static off"))?;
+            let len = read_u32(row, 36)?;
+            let align = read_u32(row, 40)?;
+            let room = row[44];
+            let (at, kind) = match room {
+                0 => {
+                    let end = off.checked_add(usize::try_from(len).map_err(|_| err("static len"))?)
+                        .ok_or_else(|| err("ro static overflow"))?;
+                    if end > img.area_reserved_len {
+                        return Err(err("ro static past area_reserved_len"));
+                    }
+                    (memory.at(img.area_start + off), fault_report::Kind::ReadOnlyDatum)
+                }
+                1 => {
+                    let end = off.checked_add(usize::try_from(len).map_err(|_| err("static len"))?)
+                        .ok_or_else(|| err("rw static overflow"))?;
+                    if end > img.data_reserved_len {
+                        return Err(err("rw static past data_reserved_len"));
+                    }
+                    (memory.data_base + u64::try_from(off).map_err(|_| err("rw static off"))?, fault_report::Kind::WritableDatum)
+                }
+                _ => return Err(err("invalid static room byte")),
+            };
+            memory.code.store(memory.layout.statics + i * 8, at).map_err(RunModeError::Sys)?;
+            let idx_u32 = u32::try_from(i).map_err(|_| err("static index overflow"))?;
+            if !mode.statics.insert(sym, StaticAt { index: idx_u32, at, len: u64::from(len), align: u64::from(align) }) {
+                return Err(err("duplicate static in BZBI01"));
+            }
+            memory.note(fault_report::Row::new(kind, at, u64::from(len), CodeSymbol(sym), RecordId([0; 32])));
+        }
+
+        // 8. Thread-locals (if present): initialize descriptor and index words through the
+        //    existing `thread_locals` API at exact precomputed offsets in the virtual tail.
+        if has_tls {
+            let desc_row = img
+                .statics
+                .get(non_tls_statics * STATIC_ROW_LEN..(non_tls_statics + 1) * STATIC_ROW_LEN)
+                .ok_or_else(|| err("missing TLS descriptor static row"))?;
+            let mut desc_sym = [0u8; 32];
+            desc_sym.copy_from_slice(&desc_row[0..32]);
+            let ender_idx = usize::try_from(img.tls_ender_slot).map_err(|_| err("tls_ender_slot"))?;
+            let ender_row = img
+                .slots
+                .get(ender_idx * SLOT_ROW_LEN..(ender_idx + 1) * SLOT_ROW_LEN)
+                .ok_or_else(|| err("missing TLS ender slot row"))?;
+            let mut ender_sym = [0u8; 32];
+            ender_sym.copy_from_slice(&ender_row[0..32]);
+
+            memory.next = img.area_start + img.tls_desc_area_off;
+            let mut dummy_acts: AVec<'_, Act> = Vec::new_in(mode.alloc);
+            mode.tell_thread_locals(WireSymbol(desc_sym), WireSymbol(ender_sym), &mut dummy_acts)?;
+            mode.make_thread_locals(memory)?;
+            let expected_desc_at = memory.at(img.area_start + img.tls_desc_area_off);
+            let desc_matches = mode
+                .statics
+                .get(&desc_sym)
+                .is_some_and(|st| st.index == img.tls_desc_static_index && st.at == expected_desc_at);
+            if !desc_matches {
+                return Err(err("TLS descriptor placement mismatch"));
+            }
+
+            for (i, row) in img.tls_vars.chunks_exact(TLS_VAR_ROW_LEN).enumerate() {
+                let mut tv_sym = [0u8; 32];
+                tv_sym.copy_from_slice(&row[0..32]);
+                let tpl_idx = usize::try_from(read_u32(row, 32)?).map_err(|_| err("tls tpl idx"))?;
+                let word_off = usize::try_from(read_u32(row, 36)?).map_err(|_| err("tls word off"))?;
+                let var_index = read_u32(row, 40)?;
+                if usize::try_from(var_index).unwrap_or(usize::MAX) != i || tpl_idx >= non_tls_statics {
+                    return Err(err("invalid TLS variable row"));
+                }
+                let tpl_row = img
+                    .statics
+                    .get(tpl_idx * STATIC_ROW_LEN..(tpl_idx + 1) * STATIC_ROW_LEN)
+                    .ok_or_else(|| err("missing TLS template static row"))?;
+                let mut tpl_sym = [0u8; 32];
+                tpl_sym.copy_from_slice(&tpl_row[0..32]);
+                let tpl = *mode.statics.get(&tpl_sym).ok_or_else(|| err("missing TLS template static"))?;
+                let made = thread_locals::made(&mut mode.thread_locals, RecordId([0; 32]), CodeSymbol(tv_sym))?;
+                let word_at = made.index_word(CodeSymbol(tv_sym), Ok(tpl), memory)?;
+                if word_at != memory.at(img.area_start + word_off) {
+                    return Err(err("TLS index word offset mismatch"));
+                }
+            }
+        }
+        memory.next = img.area_start + img.area_reserved_len;
+
+        // 9. Batched icache invalidation: ONE call for executable code, ONE for thunks, and
+        //    at most ONE for stubs (if any slot stays stubbed).
+        memory.code.flush_range(img.area_start, img.code_exec_len).map_err(RunModeError::Sys)?;
+        memory.code.flush_range(memory.layout.thunks, slot_count * crate::arch::THUNK).map_err(RunModeError::Sys)?;
+        if any_stubbed {
+            memory
+                .code
+                .flush_range(memory.layout.stubs + crate::arch::STUB_HEAD, slot_count * crate::arch::STUB)
+                .map_err(RunModeError::Sys)?;
+        }
+
+        // 10. Bulk-register pre-sorted unwind spans (O(1) monotonic append in `unwind_reg::Writer::add`).
+        let mut prev_hi = 0usize;
+        for (i, row) in img.unwind_spans.chunks_exact(UNWIND_ROW_LEN).enumerate() {
+            let code_lo_off = usize::try_from(read_u32(row, 0)?).map_err(|_| err("unwind code_lo"))?;
+            let code_hi_off = usize::try_from(read_u32(row, 4)?).map_err(|_| err("unwind code_hi"))?;
+            let eh_at_off = usize::try_from(read_u32(row, 8)?).map_err(|_| err("unwind eh_at"))?;
+            let eh_len = read_u32(row, 12)?;
+            let slot = read_u32(row, 16)?;
+            if code_lo_off >= code_hi_off
+                || code_hi_off > img.code_exec_len
+                || (i > 0 && code_lo_off < prev_hi)
+                || eh_len == 0
+                || eh_at_off.checked_add(usize::try_from(eh_len).map_err(|_| err("unwind eh_len"))?).is_none_or(|end| end > img.area_bytes.len())
+            {
+                return Err(err("invalid or unsorted unwind span in BZBI01"));
+            }
+            prev_hi = code_hi_off;
+            let span = crate::unwind_reg::Span {
+                code_lo: memory.at(img.area_start + code_lo_off),
+                code_hi: memory.at(img.area_start + code_hi_off),
+                eh_at: memory.at(img.area_start + eh_at_off),
+                eh_len: u64::from(eh_len),
+                id: u64::from(slot),
+            };
+            // SAFETY: every `.eh_frame` entry and machine-code span was copied into the code
+            // mapping and rebased by step 4; the code mapping is never rewritten or unmapped in
+            // run mode, and spans are validated monotonically disjoint above.
+            unsafe { memory.unwind.add(span) }.map_err(RunModeError::Unwinder)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod boot_image_rt_tests {
+    use super::*;
+
+    #[test]
+    fn parse_image_refuses_bad_magic_and_geometry_mismatch() {
+        let layout = Layout::of(16_384).expect("layout");
+        let entry = CodeSymbol([0x11u8; 32]);
+        let bad = [0u8; 224];
+        assert!(matches!(
+            boot_image_rt::parse_image(&bad, entry, 16_384, &layout),
+            Err(RunModeError::BootImage { .. })
+        ));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn code_copy_raw_and_batched_flush_range_executes() {
+        let page = crate::sys::page().expect("page");
+        let mut code = crate::sys::Code::map(page).expect("map");
+        // mov x0, #42; ret
+        let insts: [u32; 2] = [0xd280_0540, 0xd65f_03c0];
+        let mut bytes = [0u8; 8];
+        bytes[0..4].copy_from_slice(&insts[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&insts[1].to_le_bytes());
+        code.copy_raw(0, &bytes).expect("copy_raw");
+        code.flush_range(0, bytes.len()).expect("flush_range");
+        // SAFETY: `code.base()` holds two valid AArch64 instructions (`mov x0, #42; ret`)
+        // copied and flushed through `flush_range`.
+        let func: extern "C" fn() -> u64 = unsafe { core::mem::transmute(code.base()) };
+        assert_eq!(func(), 42);
+    }
+}
+
+/// Deterministic simulation proof of `BZBI01` boot-image loading combined with `NativeStart::Eager`
+/// and `NativeStart::Lazy` (both `words = []` and `words != []`): single `dlopen` before
+/// `load_boot_image`, handle reuse on `Act::Native` without duplicate `dlopen`, eager `ready`
+/// ordering after `Act::Native`, and deadlock freedom across every failure path (Rule 43).
+#[cfg(test)]
+mod boot_image_native_dst {
+    use blaze_sim::{Broke, Config, Tape, check, control};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Plant {
+        None,
+        /// Planted bug: call `dlopen` a second time on `Act::Native` instead of reusing the
+        /// pre-opened handle installed before `load_boot_image`.
+        DuplicateDlopen,
+        /// Planted bug: load `BZBI01` before opening the native library (breaks `outside` lookup).
+        LoadImageBeforeOpen,
+        /// Planted bug: release `ready` before `Act::Native` binds `words` under `Eager`.
+        ReleaseReadyBeforeActNative,
+        /// Planted bug: omit `EagerOpenGate::drop`'s `open_ask.put(None)` on early control failure.
+        SkipDropWake,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum InitStep {
+        WaitOpenAsk,
+        DoOpen,
+        WaitReady,
+        RunInits,
+        RunEntryLazy,
+        JoinControl,
+        Done,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CtrlStep {
+        Setup,
+        WaitOpenAns,
+        LoadBootImage,
+        ActNative,
+        EventLoop,
+        Done,
+    }
+
+    fn run_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+        let is_eager = tape.below(2, "is_eager") == 0;
+        let has_words = tape.below(2, "has_words") == 0;
+        let early_fail = tape.below(5, "early_fail") == 0;
+        let open_fails = tape.below(4, "open_fails") == 0;
+        let load_image_fails = tape.below(4, "load_image_fails") == 0;
+        let load_native_fails = tape.below(4, "load_native_fails") == 0;
+
+        let mut open_ask: Option<Option<u32>> = None;
+        let mut open_ans: Option<bool> = None;
+        let mut ready: Option<bool> = None;
+        let mut stop_sent = false;
+        let mut gate_armed = is_eager;
+
+        let mut init_step = if is_eager { InitStep::WaitOpenAsk } else { InitStep::WaitReady };
+        let mut ctrl_step = CtrlStep::Setup;
+
+        let mut dlopen_count = 0u32;
+        let mut dlopen_on_init = false;
+        let mut preopened = false;
+        let mut boot_image_loaded = false;
+        let mut words_bound = false;
+        let mut bound_words_count = 0usize;
+        let mut ready_sent_before_words = false;
+        let mut inits_ran_after_words = false;
+        let mut lazy_inits_published = false;
+        let mut lazy_act_native_done = false;
+
+        for _ in 0..96 {
+            if init_step == InitStep::Done && ctrl_step == CtrlStep::Done {
+                if !early_fail && !open_fails && dlopen_count != 1 {
+                    return Err(Broke::Oracle("dlopen must run exactly once (no duplicate dlopen on Act::Native)".into()));
+                }
+                if !early_fail && is_eager && !dlopen_on_init {
+                    return Err(Broke::Oracle("eager dlopen must run on initial thread".into()));
+                }
+                if !early_fail && !open_fails && !load_image_fails && !boot_image_loaded {
+                    return Err(Broke::Oracle("boot image must be loaded after pre-open".into()));
+                }
+                if is_eager && ready_sent_before_words {
+                    return Err(Broke::Oracle("eager ready must wait for Act::Native to bind words before running inits".into()));
+                }
+                if !early_fail && !open_fails && !load_image_fails && !load_native_fails {
+                    let expected_words = if has_words { 2 } else { 0 };
+                    if !words_bound || bound_words_count != expected_words {
+                        return Err(Broke::Oracle("Act::Native must bind all declared words".into()));
+                    }
+                    if is_eager && !inits_ran_after_words {
+                        return Err(Broke::Oracle("eager ready must wait for Act::Native to bind words before running inits".into()));
+                    }
+                    if !is_eager && !lazy_inits_published {
+                        return Err(Broke::Oracle("lazy Act::Native must publish lazy initializers".into()));
+                    }
+                }
+                return Ok(());
+            }
+
+            let init_ready = match init_step {
+                InitStep::WaitOpenAsk => open_ask.is_some(),
+                InitStep::DoOpen | InitStep::RunInits => true,
+                InitStep::WaitReady => ready.is_some(),
+                InitStep::RunEntryLazy => lazy_act_native_done,
+                InitStep::JoinControl => ctrl_step == CtrlStep::Done,
+                InitStep::Done => false,
+            };
+            let ctrl_ready = match ctrl_step {
+                CtrlStep::Setup | CtrlStep::LoadBootImage | CtrlStep::ActNative => true,
+                CtrlStep::WaitOpenAns => open_ans.is_some(),
+                CtrlStep::EventLoop => stop_sent,
+                CtrlStep::Done => false,
+            };
+
+            if !init_ready && !ctrl_ready {
+                return Err(Broke::Oracle("deadlock between initial thread and control thread".into()));
+            }
+
+            let pick_init = match (init_ready, ctrl_ready) {
+                (true, false) => true,
+                (false, true) => false,
+                (true, true) => tape.below(2, "turn") == 0,
+                (false, false) => unreachable!(),
+            };
+
+            if pick_init {
+                match init_step {
+                    InitStep::WaitOpenAsk => match open_ask.take() {
+                        Some(Some(_)) => init_step = InitStep::DoOpen,
+                        Some(None) => init_step = InitStep::WaitReady,
+                        None => return Err(Broke::Oracle("missing open_ask".into())),
+                    },
+                    InitStep::DoOpen => {
+                        dlopen_count += 1;
+                        dlopen_on_init = true;
+                        open_ans = Some(!open_fails);
+                        init_step = InitStep::WaitReady;
+                    }
+                    InitStep::WaitReady => match ready.take() {
+                        Some(true) => {
+                            init_step = if is_eager { InitStep::RunInits } else { InitStep::RunEntryLazy };
+                        }
+                        Some(false) => init_step = InitStep::JoinControl,
+                        None => return Err(Broke::Oracle("missing ready".into())),
+                    },
+                    InitStep::RunInits => {
+                        inits_ran_after_words = words_bound;
+                        stop_sent = true;
+                        init_step = InitStep::JoinControl;
+                    }
+                    InitStep::RunEntryLazy => {
+                        stop_sent = true;
+                        init_step = InitStep::JoinControl;
+                    }
+                    InitStep::JoinControl => {
+                        init_step = InitStep::Done;
+                    }
+                    InitStep::Done => {}
+                }
+            } else {
+                match ctrl_step {
+                    CtrlStep::Setup => {
+                        if early_fail {
+                            if gate_armed && plant != Plant::SkipDropWake {
+                                gate_armed = false;
+                                open_ask = Some(None);
+                            }
+                            ready = Some(false);
+                            ctrl_step = CtrlStep::Done;
+                        } else if plant == Plant::LoadImageBeforeOpen {
+                            ctrl_step = CtrlStep::LoadBootImage;
+                        } else if is_eager {
+                            gate_armed = false;
+                            open_ask = Some(Some(1));
+                            ctrl_step = CtrlStep::WaitOpenAns;
+                        } else {
+                            dlopen_count += 1;
+                            if open_fails {
+                                ready = Some(false);
+                                ctrl_step = CtrlStep::Done;
+                            } else {
+                                preopened = true;
+                                ctrl_step = CtrlStep::LoadBootImage;
+                            }
+                        }
+                    }
+                    CtrlStep::WaitOpenAns => match open_ans.take() {
+                        Some(true) => {
+                            preopened = true;
+                            ctrl_step = CtrlStep::LoadBootImage;
+                        }
+                        Some(false) => {
+                            ready = Some(false);
+                            ctrl_step = CtrlStep::Done;
+                        }
+                        None => return Err(Broke::Oracle("missing open_ans".into())),
+                    },
+                    CtrlStep::LoadBootImage => {
+                        if !preopened {
+                            return Err(Broke::Oracle("boot image loaded before native library was opened".into()));
+                        }
+                        boot_image_loaded = true;
+                        if load_image_fails {
+                            ready = Some(false);
+                            ctrl_step = CtrlStep::Done;
+                        } else if !is_eager {
+                            ready = Some(true);
+                            ctrl_step = CtrlStep::ActNative;
+                        } else {
+                            if plant == Plant::ReleaseReadyBeforeActNative {
+                                ready_sent_before_words = true;
+                                ready = Some(true);
+                            }
+                            ctrl_step = CtrlStep::ActNative;
+                        }
+                    }
+                    CtrlStep::ActNative => {
+                        if plant == Plant::DuplicateDlopen {
+                            dlopen_count += 1;
+                        }
+                        if load_native_fails {
+                            if is_eager {
+                                if ready.is_none() {
+                                    ready = Some(false);
+                                }
+                                ctrl_step = CtrlStep::Done;
+                            } else {
+                                lazy_act_native_done = true;
+                                ctrl_step = CtrlStep::Done;
+                            }
+                        } else {
+                            words_bound = true;
+                            bound_words_count = if has_words { 2 } else { 0 };
+                            if is_eager {
+                                if ready.is_none() {
+                                    ready = Some(true);
+                                }
+                                ctrl_step = CtrlStep::EventLoop;
+                            } else {
+                                lazy_inits_published = true;
+                                lazy_act_native_done = true;
+                                ctrl_step = CtrlStep::EventLoop;
+                            }
+                        }
+                    }
+                    CtrlStep::EventLoop => {
+                        ctrl_step = CtrlStep::Done;
+                    }
+                    CtrlStep::Done => {}
+                }
+            }
+        }
+        Err(Broke::Oracle("protocol did not finish within step bound".into()))
+    }
+
+    #[test]
+    fn bzbi01_native_handoff_is_single_open_ordered_and_deadlock_free() {
+        check(Config::cases(4_000), |tape| run_case(tape, Plant::None));
+    }
+
+    #[test]
+    fn bzbi01_native_handoff_planted_bugs_are_caught() {
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::DuplicateDlopen,
+            "dlopen must run exactly once (no duplicate dlopen on Act::Native)",
+            run_case,
+        );
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::LoadImageBeforeOpen,
+            "boot image loaded before native library was opened",
+            run_case,
+        );
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::ReleaseReadyBeforeActNative,
+            "eager ready must wait for Act::Native to bind words before running inits",
+            run_case,
+        );
+        control(
+            Config::cases(1_000),
+            Plant::None,
+            Plant::SkipDropWake,
+            "deadlock between initial thread and control thread",
+            run_case,
+        );
+    }
+}
+
+/// Real `BZBI01` + real `DlNatives` tests covering `NativeStart::Eager` and `NativeStart::Lazy`,
+/// with both `words = []` and `words != []`, plus Rule-23 control without pre-open.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
+mod boot_image_native_tests {
+    use core::ffi::CStr;
+
+    use blaze_code::record::Symbol as CodeSymbol;
+    #[cfg(target_os = "macos")]
+    use blaze_export::native_dylib::write as write_native_lib;
+    #[cfg(target_os = "linux")]
+    use blaze_export::native_so::write as write_native_lib;
+    use blaze_launch::Slot;
+    use blaze_launch::wire::List;
+    use blaze_launch::wire::RecordId;
+    use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
+    use blaze_native::Platform;
+    use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
+    use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source as native_lib_source};
+    use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+    use blaze_run::SlotId;
+
+    use super::bind::{Bind, BindError};
+    use super::{
+        Act, EagerOpenGate, Event, Folder, Layout, Memory, NativeMemory, NativeStart, RunMode, RunModeError,
+        boot_image_rt, load_eager_native, load_lazy_native, open_native_for_boot_image,
+    };
+    use crate::native_lib::{self, DlNatives, PATH_MOST, RecordFiles};
+
+    const ENTRY_SYM: CodeSymbol = CodeSymbol([0x11; 32]);
+    const EXTRA_WORD_SYM: WireSymbol = WireSymbol([0x22; 32]);
+    const OBSERVE_VENEERS_BYTES: usize = 3 * 16;
+
+    #[cfg(target_os = "macos")]
+    const START: u64 = 0x4000;
+    #[cfg(target_os = "macos")]
+    const GOT_AT: u64 = 0x8000;
+    #[cfg(target_os = "macos")]
+    const DATA_AT: u64 = 0xC000;
+    #[cfg(target_os = "linux")]
+    const START: u64 = 0x1_0000;
+    #[cfg(target_os = "linux")]
+    const GOT_AT: u64 = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const DATA_AT: u64 = 0x3_0000;
+    const WORDS_AT: u64 = DATA_AT + 0x30;
+    const MOV_W0_7: u32 = 0x5280_00E0;
+    const RET: u32 = 0xd65f_03c0;
+
+    /// Binder that resolves nothing — proves `c_seven` in `BZBI01` resolves ONLY through the
+    /// pre-opened `memory.natives` dylib handle.
+    struct EmptyBind;
+
+    impl Bind for EmptyBind {
+        fn address(&mut self, _name: &str, _cname: &CStr) -> Result<u64, BindError> {
+            Err(BindError::NotFound)
+        }
+    }
+
+    fn put32(bytes: &mut [u8], at: u64, value: u32) {
+        let i = usize::try_from(at - START).expect("offset fits usize");
+        bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], at: u64, value: u64) {
+        let i = usize::try_from(at - START).expect("offset fits usize");
+        bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn lib_system() -> Linked<'static> {
+        #[cfg(target_os = "macos")]
+        {
+            const STUB: &[u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
+            let Ok(Source::Stub(at)) = native_lib_source(Platform::MacosArm64, Library { kind: LibraryKind::Dylib, name: "c" }) else {
+                panic!("`c` is named by its stub");
+            };
+            at.linked(STUB).unwrap_or_else(|e| panic!("the stub of `c`: {e}"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match native_lib_source(Platform::LinuxArm64, Library { kind: LibraryKind::Dylib, name: "c" }) {
+                Ok(Source::Linked(linked)) => linked,
+                other => panic!("`c` is glibc's: {other:?}"),
+            }
+        }
+    }
+
+    fn build_native_image(alloc: Alloc<'static>, word_count: u32, inits_count: u32) -> Image<'static> {
+        let words_len = 8 * u64::from(word_count);
+        let inits_at = WORDS_AT + words_len;
+        let inits_len = 8 * u64::from(inits_count);
+        let zero_at = inits_at + inits_len;
+
+        let mut regions: AVec<'static, Placed> = Vec::new_in(alloc);
+        let rows: [(Region, u64, u64, u8); 12] = [
+            (Region::Text, START, 12, 2),
+            (Region::Const, START + 12, 0, 0),
+            (Region::EhFrame, START + 12, 0, 3),
+            (Region::UnwindInfo, START + 12, 0, 2),
+            (Region::Got, GOT_AT, 8, 3),
+            (Region::Data, DATA_AT, 48, 3),
+            (Region::Words, WORDS_AT, words_len, 3),
+            (Region::Inits, inits_at, inits_len, 3),
+            (Region::ThreadVars, zero_at, 0, 3),
+            (Region::ThreadData, zero_at, 0, 0),
+            (Region::ThreadZero, zero_at, 0, 0),
+            (Region::Zero, zero_at, 16, 3),
+        ];
+        for (region, at, len, align_log2) in rows {
+            regions.push(Placed { region, at, len, align_log2 });
+        }
+
+        let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        bytes.resize(usize::try_from(zero_at - START).expect("image size fits usize"), 0);
+        put32(&mut bytes, START, MOV_W0_7);
+        put32(&mut bytes, START + 4, RET);
+        put32(&mut bytes, START + 8, RET);
+        put32(&mut bytes, DATA_AT, native_lib::MAGIC);
+        put32(&mut bytes, DATA_AT + 4, word_count);
+        put32(&mut bytes, DATA_AT + 8, inits_count);
+        put32(&mut bytes, DATA_AT + 12, 0);
+        put64(&mut bytes, DATA_AT + 16, WORDS_AT);
+        put64(&mut bytes, DATA_AT + 24, inits_at);
+        put64(&mut bytes, DATA_AT + 32, zero_at);
+        put64(&mut bytes, DATA_AT + 40, zero_at);
+
+        let mut fixups: AVec<'static, Fixup> = Vec::new_in(alloc);
+        fixups.push(Fixup { at: GOT_AT, to: FixTo::Import { index: 0, addend: 0 } });
+        if inits_count > 0 {
+            fixups.push(Fixup { at: inits_at, to: FixTo::rebase(START + 8) });
+        }
+
+        let mut imports: AVec<'static, Import<'static>> = Vec::new_in(alloc);
+        #[cfg(target_os = "macos")]
+        imports.push(Import { name: b"_puts", weak: false });
+        #[cfg(target_os = "linux")]
+        imports.push(Import { name: b"puts", weak: false });
+
+        let mut exports: AVec<'static, (&'static [u8], u64)> = Vec::new_in(alloc);
+        #[cfg(target_os = "macos")]
+        {
+            exports.push((b"___blaze_native_v1", DATA_AT));
+            exports.push((b"_c_ret", START + 8));
+            exports.push((b"_c_seven", START));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            exports.push((b"__blaze_native_v1", DATA_AT));
+            exports.push((b"c_ret", START + 8));
+            exports.push((b"c_seven", START));
+        }
+
+        let mut words: AVec<'static, &'static [u8]> = Vec::new_in(alloc);
+        if word_count == 2 {
+            #[cfg(target_os = "macos")]
+            {
+                words.push(b"_rust_entry_word");
+                words.push(b"_rust_extra_word");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                words.push(b"rust_entry_word");
+                words.push(b"rust_extra_word");
+            }
+        }
+
+        let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(alloc);
+        libraries.push(lib_system());
+
+        Image {
+            #[cfg(target_os = "macos")]
+            platform: Platform::MacosArm64,
+            #[cfg(target_os = "linux")]
+            platform: Platform::LinuxArm64,
+            regions,
+            bytes,
+            file_start: START,
+            end: zero_at + 16,
+            fixups,
+            tls: Vec::new_in(alloc),
+            imports,
+            exports,
+            words,
+            inits: inits_count,
+            descriptor_at: DATA_AT,
+            libraries,
+            unwind: Vec::new_in(alloc),
+            frames: Vec::new_in(alloc),
+            eh_pointers: Vec::new_in(alloc),
+        }
+    }
+
+    fn write_native_record(folder: &std::path::Path, record: RecordId, word_count: u32, inits_count: u32, alloc: Alloc<'static>) {
+        let hex_bytes = blaze_hex::encode_array::<32, 64>(&record.0);
+        let ident = core::str::from_utf8(&hex_bytes).expect("hex utf8");
+        let img = build_native_image(alloc, word_count, inits_count);
+        let mut bytes: AVec<'static, u8> = Vec::new_in(alloc);
+        write_native_lib(&img, ident, &mut bytes, alloc).unwrap_or_else(|e| panic!("native lib write failed: {e:?}"));
+        let mut path_buf = [0u8; PATH_MOST];
+        let len = native_lib::record_path(folder.as_os_str().as_encoded_bytes(), record, &mut path_buf).expect("record path");
+        let path = std::path::PathBuf::from(core::str::from_utf8(&path_buf[..len]).expect("path utf8"));
+        std::fs::write(&path, bytes.as_slice()).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    }
+
+    fn build_bzbi(entry_sym: [u8; 32], page: usize, layout: &Layout) -> std::vec::Vec<u8> {
+        let area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+        let c_seven_sym = CodeSymbol::of_name("c_seven").0;
+        let outside_name = b"c_seven";
+        let to_u32 = |v: usize| u32::try_from(v).expect("u32");
+
+        let mut buf = std::vec::Vec::with_capacity(512);
+        // Header (224 bytes).
+        buf.extend_from_slice(b"BZBI01\0\0");
+        buf.extend_from_slice(&2u32.to_le_bytes()); // VERSION
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&[0u8; 32]); // digest placeholder (filled below)
+        buf.extend_from_slice(&entry_sym);
+        buf.extend_from_slice(&to_u32(page).to_le_bytes());
+        buf.extend_from_slice(&to_u32(area_start).to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // personality_slot
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // tls_ender_slot
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // tls_desc_static_index
+        buf.extend_from_slice(&0u32.to_le_bytes()); // tls_desc_area_off
+        buf.extend_from_slice(&8u32.to_le_bytes()); // code_exec_len
+        buf.extend_from_slice(&16u32.to_le_bytes()); // area_bytes_len
+        buf.extend_from_slice(&16u32.to_le_bytes()); // area_reserved_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // data_bytes_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // data_reserved_len
+        buf.extend_from_slice(&1u32.to_le_bytes()); // slot_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // static_count
+        buf.extend_from_slice(&1u32.to_le_bytes()); // outside_count
+        buf.extend_from_slice(&to_u32(outside_name.len()).to_le_bytes()); // outside_text_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // tls_var_count
+        buf.extend_from_slice(&1u32.to_le_bytes()); // fix_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // unwind_count
+        buf.extend_from_slice(&to_u32(layout.words).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.address_words).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.outside).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.statics).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.stubs).to_le_bytes());
+        buf.extend_from_slice(&to_u32(layout.thunks).to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // opt_slot_count
+        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        buf.extend_from_slice(&[0u8; 32]); // opt_digest
+        buf.extend_from_slice(&[0u8; 8]); // reserved2
+        assert_eq!(buf.len(), 224);
+
+        let pad8 = |out: &mut std::vec::Vec<u8>| {
+            let padded = out.len().next_multiple_of(8);
+            out.resize(padded, 0);
+        };
+
+        // 1. area_bytes (16 bytes): [0..8] = `mov x0, #42; ret`, [8..16] = 0u64 rebased to `c_seven`.
+        buf.extend_from_slice(&0xd280_0540u32.to_le_bytes());
+        buf.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        pad8(&mut buf);
+
+        // 2. data_bytes (0 bytes).
+        // 3. slots (1 * 88 bytes): slot 0 = ENTRY_SYM bound at code_off 0..8, relro 8..16, flags 0.
+        buf.extend_from_slice(&entry_sym);
+        buf.extend_from_slice(&[0x99u8; 32]); // record_id
+        buf.extend_from_slice(&0u32.to_le_bytes()); // code_off
+        buf.extend_from_slice(&8u32.to_le_bytes()); // code_len
+        buf.extend_from_slice(&8u32.to_le_bytes()); // relro_off
+        buf.extend_from_slice(&8u32.to_le_bytes()); // relro_len
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        buf.extend_from_slice(&0u32.to_le_bytes()); // pad
+        pad8(&mut buf);
+
+        // 4. statics (0 bytes).
+        // 5. outside (1 * 44 bytes): `c_seven`, strong.
+        buf.extend_from_slice(&c_seven_sym);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // name_off
+        buf.extend_from_slice(&to_u32(outside_name.len()).to_le_bytes()); // name_len
+        buf.push(0); // weak = false
+        buf.extend_from_slice(&[0u8; 3]); // pad
+        pad8(&mut buf);
+
+        // 6. outside_text (`c_seven`).
+        buf.extend_from_slice(outside_name);
+        pad8(&mut buf);
+
+        // 7. tls_vars (0 bytes).
+        // 8. fixes (1 * 12 bytes): Area[8..16] += Outside(0).
+        buf.extend_from_slice(&8u32.to_le_bytes()); // offset
+        buf.extend_from_slice(&0u32.to_le_bytes()); // index = 0
+        buf.push(0); // slab = Area
+        buf.push(2); // kind = Outside
+        buf.extend_from_slice(&[0u8; 2]); // pad
+        pad8(&mut buf);
+
+        // 9. unwind_spans (0 bytes).
+        let digest = blaze_blake3::hash(&buf);
+        buf[16..48].copy_from_slice(&digest);
+        buf
+    }
+
+    fn make_memory(shared_alloc: SharedAlloc<'static>) -> NativeMemory<'static, EmptyBind> {
+        let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
+        let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+        let unwind = reg.writer().expect("unwind writer");
+        NativeMemory::new(EmptyBind, shared_alloc.local(), shared_alloc, unwind).expect("NativeMemory::new")
+    }
+
+    fn verify_loaded_image_and_words(
+        memory: &NativeMemory<'_, EmptyBind>,
+        loaded: native_lib::Loaded,
+        area_start: usize,
+        with_words: bool,
+    ) {
+        assert!(memory.natives.is_some(), "DlNatives handle must remain installed after Act::Native");
+
+        // Verify `c_seven` was resolved from the pre-opened native dylib during `load_boot_image`.
+        // SAFETY: `area_start + 8..area_start + 16` is the rebased `relro` word in `memory`'s live code mapping.
+        let c_seven_addr = unsafe { (memory.at(area_start + 8) as *const u64).read() };
+        assert_ne!(c_seven_addr, 0, "c_seven must resolve to a non-null dylib address");
+        // SAFETY: `c_seven_addr` points to `_c_seven`/`c_seven` (`mov w0, #7; ret`) in a dylib never closed.
+        let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(c_seven_addr as usize) };
+        assert_eq!(c_seven(), 7, "rebased native dylib symbol must execute and return 7");
+
+        // Verify slot 0 kept its pre-placed `BZBI01` body (`mov x0, #42; ret`) and was NOT re-stubbed.
+        // SAFETY: `memory.word(SlotId(0))` points to the live 8-byte aligned slot 0 word in `memory`.
+        let slot0_word = unsafe { (memory.word(SlotId(0)) as *const u64).read() };
+        assert_eq!(slot0_word, memory.at(area_start), "BZBI01 slot 0 must keep its placed body");
+        // SAFETY: slot 0 thunk jumps to flushed `mov x0, #42; ret` while `memory` is alive.
+        let entry_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(memory.thunk(SlotId(0)) as usize) };
+        assert_eq!(entry_fn(), 42, "BZBI01 entry thunk must execute and return 42");
+
+        if with_words {
+            // Word 0 -> slot 0 (already in BZBI01); word 1 -> slot 1 (newly declared & stubbed by Act::Native).
+            // SAFETY: `loaded.base + WORDS_AT` is word 0 in the loaded dylib's writable `__blaze_words`.
+            let word0 = unsafe { ((loaded.base + WORDS_AT) as *const u64).read() };
+            // SAFETY: `loaded.base + WORDS_AT + 8` is word 1 in the loaded dylib's writable `__blaze_words`.
+            let word1 = unsafe { ((loaded.base + WORDS_AT + 8) as *const u64).read() };
+            assert_eq!(word0, memory.thunk(SlotId(0)), "word 0 must hold slot 0's thunk");
+            assert_eq!(word1, memory.thunk(SlotId(1)), "word 1 must hold slot 1's thunk");
+
+            // SAFETY: `memory.word(SlotId(1))` points to the live 8-byte aligned slot 1 word in `memory`.
+            let slot1_word = unsafe { (memory.word(SlotId(1)) as *const u64).read() };
+            let expected_stub1 = memory.at(memory.layout.stubs + crate::arch::STUB_HEAD + crate::arch::STUB);
+            assert_eq!(slot1_word, expected_stub1, "new native word slot 1 must be stubbed");
+        }
+    }
+
+    fn send_down_native(mode: &mut RunMode<'_>, lib_id: RecordId, with_words: bool, acts: &mut AVec<'_, Act>) {
+        let pairs = [
+            Declared { symbol: WireSymbol(ENTRY_SYM.0), slot: Slot(0) },
+            Declared { symbol: EXTRA_WORD_SYM, slot: Slot(1) },
+        ];
+        let words: &[Declared] = if with_words { &pairs } else { &[] };
+        let mut frame = std::vec::Vec::new();
+        Down::Native { library: lib_id, words: List::of(words) }.encode(1, &mut frame).expect("Down::Native encodes");
+        acts.clear();
+        mode.on(Event::Frame(&frame), acts).expect("Down::Native accepted");
+        assert_eq!(acts.as_slice(), &[Act::Native { record: lib_id }]);
+    }
+
+    #[test]
+    fn boot_image_digest_mismatch_precedes_slot_installation() {
+        let heap = blaze_own::testing::heap();
+        let page = crate::sys::page().expect("page size");
+        let layout = Layout::of(page).expect("layout");
+        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
+        let other = build_bzbi([0x77; 32], page, &layout);
+        let expected = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &other);
+        let expected_hex: [u8; 64] = blaze_hex::encode_array(&expected);
+        let folder = std::env::temp_dir().join(format!("blaze-bzbi-mismatch-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create test directory");
+        let path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&expected)));
+        std::fs::write(&path, &image).expect("write mismatched image");
+        let mut memory = make_memory(heap.shared());
+        let next = memory.next;
+        let data_next = memory.data_next;
+        let mut mode = RunMode::new(heap.alloc());
+        let mut acts = Vec::new_in(heap.alloc());
+        mode.start(ENTRY_SYM, &mut acts).expect("start");
+        let result = boot_image_rt::load_boot_image(
+            path.as_os_str().as_encoded_bytes(),
+            Some(&expected_hex),
+            ENTRY_SYM,
+            &mut mode,
+            &mut memory,
+        );
+        std::fs::remove_file(&path).expect("remove test image");
+        std::fs::remove_dir(&folder).expect("remove test directory");
+        assert!(matches!(
+            result,
+            Err(RunModeError::BootImage { why: "mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST" })
+        ), "{result:?}");
+        assert_eq!(memory.next, next);
+        assert_eq!(memory.data_next, data_next);
+        assert!(mode.slots.to_local.get().0.is_empty());
+        assert!(mode.slots.declared(ENTRY_SYM).is_none());
+    }
+
+    #[test]
+    fn boot_image_requires_explicit_digest_and_ignores_filename() {
+        let heap = blaze_own::testing::heap();
+        let page = crate::sys::page().expect("page size");
+        let layout = Layout::of(page).expect("layout");
+        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
+        let digest = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &image);
+        let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
+        let folder = std::env::temp_dir().join(format!("blaze-bzbi-explicit-digest-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create test directory");
+        let path = folder.join("arbitrary-non-digest-name.bzbi");
+        std::fs::write(&path, &image).expect("write image");
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+
+        // Missing BLAZE_LAUNCH_IMAGE_DIGEST -> clear version-mismatch error.
+        {
+            let mut memory = make_memory(heap.shared());
+            let mut mode = RunMode::new(heap.alloc());
+            let mut acts = Vec::new_in(heap.alloc());
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(path_bytes, None, ENTRY_SYM, &mut mode, &mut memory);
+            assert!(
+                matches!(err, Err(RunModeError::BootImage { why }) if why.contains("BLAZE_LAUNCH_IMAGE_DIGEST")),
+                "missing digest must report clear version mismatch: {err:?}"
+            );
+        }
+
+        // Malformed BLAZE_LAUNCH_IMAGE_DIGEST -> rejected before mapping.
+        {
+            let mut memory = make_memory(heap.shared());
+            let mut mode = RunMode::new(heap.alloc());
+            let mut acts = Vec::new_in(heap.alloc());
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(path_bytes, Some(b"not-hex"), ENTRY_SYM, &mut mode, &mut memory);
+            assert!(
+                matches!(err, Err(RunModeError::BootImage { why: "BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars" })),
+                "malformed digest must be rejected: {err:?}"
+            );
+        }
+
+        // Valid explicit BLAZE_LAUNCH_IMAGE_DIGEST succeeds even when filename is NOT a digest.
+        // (Reaches `Outside(c_seven)` after passing digest verification and full BZBI01 parsing.)
+        {
+            let mut memory = make_memory(heap.shared());
+            let mut mode = RunMode::new(heap.alloc());
+            let mut acts = Vec::new_in(heap.alloc());
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(path_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
+            let expected_sym = CodeSymbol::of_name("c_seven");
+            assert!(
+                matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
+                "explicit digest must pass even with non-digest filename: {err:?}"
+            );
+        }
+
+        drop(std::fs::remove_dir_all(&folder));
+    }
+
+    #[test]
+    fn bzbi01_with_eager_and_lazy_native_empty_and_nonempty_words() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared_alloc = heap.shared();
+        let page = crate::sys::page().expect("page size");
+        let layout = Layout::of(page).expect("layout");
+        let area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+
+        let folder = std::env::temp_dir().join(format!("blaze-bzbi-native-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("mkdir {}: {e}", folder.display()));
+        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
+        let digest = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &image);
+        let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
+        let bzbi_path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&digest)));
+        std::fs::write(&bzbi_path, &image)
+            .unwrap_or_else(|e| panic!("write {}: {e}", bzbi_path.display()));
+        let bzbi_bytes = bzbi_path.as_os_str().as_encoded_bytes();
+        let source = Folder::new(folder.as_os_str().as_encoded_bytes());
+
+        // Rule 23 control: WITHOUT pre-opening the native library, `load_boot_image` fails to resolve `c_seven`.
+        {
+            let mut memory = make_memory(shared_alloc);
+            let mut mode = RunMode::new(alloc);
+            let mut acts = Vec::new_in(alloc);
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
+            let expected_sym = CodeSymbol::of_name("c_seven");
+            assert!(
+                matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
+                "control without pre-open must fail on c_seven: {err:?}"
+            );
+        }
+
+        // Cases 1 & 2: `BZBI01` + `NativeStart::Eager`, with `words = []` and `words != []`.
+        for (lib_byte, with_words) in [(0x61u8, false), (0x62u8, true)] {
+            let lib_id = RecordId([lib_byte; 32]);
+            let word_count = if with_words { 2 } else { 0 };
+            write_native_record(&folder, lib_id, word_count, 1, alloc);
+
+            let open_ask: crate::sys::Handoff<Option<RecordId>> = crate::sys::Handoff::new();
+            let open_ans: crate::sys::Handoff<Result<DlNatives, RunModeError>> = crate::sys::Handoff::new();
+            let mut open_count = 0u32;
+
+            let loaded = std::thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    let local_alloc = shared_alloc.local();
+                    let mut memory = make_memory(shared_alloc);
+                    let mut mode = RunMode::new(local_alloc);
+                    let mut acts = Vec::new_in(local_alloc);
+                    mode.start(ENTRY_SYM, &mut acts).expect("start");
+                    let mut open_gate = EagerOpenGate { bridge: Some((&open_ask, &open_ans)) };
+
+                    open_native_for_boot_image(NativeStart::Eager(lib_id), &source, &mut open_gate, &mut memory)
+                        .expect("eager pre-open before BZBI01");
+                    boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+                        .expect("BZBI01 loads with pre-opened eager native library");
+
+                    send_down_native(&mut mode, lib_id, with_words, &mut acts);
+                    let loaded = load_eager_native(lib_id, &mut mode, &mut open_gate, &mut memory)
+                        .expect("Act::Native reuses pre-opened eager handle");
+                    verify_loaded_image_and_words(&memory, loaded, area_start, with_words);
+                    loaded
+                });
+                if let Some(rec) = open_ask.take() {
+                    open_count += 1;
+                    assert_eq!(rec, lib_id);
+                    open_ans.put(DlNatives::open_record(source.folder(), rec));
+                }
+                handle.join().expect("scoped eager test thread")
+            });
+
+            assert_eq!(open_count, 1, "eager dlopen must happen exactly once on initial thread");
+            assert_eq!(loaded.record, lib_id);
+            assert_eq!(loaded.inits, 1);
+            native_lib::run_inits(loaded).expect("eager C initializer runs cleanly");
+        }
+
+        // Cases 3 & 4: `BZBI01` + `NativeStart::Lazy`, with `words = []` and `words != []`.
+        let lazy_inits: u32 = if cfg!(target_os = "linux") { 0 } else { 1 };
+        for (lib_byte, with_words) in [(0x63u8, false), (0x64u8, true)] {
+            let lib_id = RecordId([lib_byte; 32]);
+            let word_count = if with_words { 2 } else { 0 };
+            write_native_record(&folder, lib_id, word_count, lazy_inits, alloc);
+
+            let mut memory = make_memory(shared_alloc);
+            let mut mode = RunMode::new(alloc);
+            let mut acts = Vec::new_in(alloc);
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let mut open_gate = EagerOpenGate { bridge: None };
+
+            open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
+                .expect("lazy pre-open before BZBI01");
+            boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+                .expect("BZBI01 loads with pre-opened lazy native library");
+
+            send_down_native(&mut mode, lib_id, with_words, &mut acts);
+            let loaded = load_lazy_native(&mut mode, &source, &mut memory)
+                .expect("Act::Native reuses pre-opened lazy handle");
+            memory.shared.publish_lazy_inits(loaded);
+            assert_eq!(loaded.record, lib_id);
+            assert_eq!(loaded.inits, lazy_inits);
+            verify_loaded_image_and_words(&memory, loaded, area_start, with_words);
+            native_lib::run_inits(loaded).expect("lazy C initializer runs cleanly");
+        }
+
+        // Case 5 (regression for BZBI01 + DSO-bound symbol): binding `__dso_handle` while
+        // `memory.natives` is already pre-opened for `BZBI01` must bind against the guest handle
+        // and NOT be rejected as `NoNativeLibrary` when `Act::Native` subsequently arrives.
+        {
+            let lib_id = RecordId([0x65u8; 32]);
+            write_native_record(&folder, lib_id, 0, lazy_inits, alloc);
+            let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
+            let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+            let unwind = reg.writer().expect("unwind writer");
+            let mut memory = NativeMemory::new(super::LauncherOwn::new(EmptyBind), alloc, shared_alloc, unwind)
+                .expect("NativeMemory::new with LauncherOwn");
+            let mut mode = RunMode::new(alloc);
+            let mut acts = Vec::new_in(alloc);
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let mut open_gate = EagerOpenGate { bridge: None };
+
+            open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
+                .expect("pre-open native before BZBI01");
+            let preopened_base = memory.natives.as_ref().and_then(DlNatives::base).expect("pre-opened base");
+            boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+                .expect("BZBI01 loads with pre-opened native");
+            let dso_sym = CodeSymbol::of_name("__dso_handle");
+            let bound = memory.outside(lib_id, dso_sym, "__dso_handle", false)
+                .expect("binding __dso_handle after pre-open succeeds");
+            assert_eq!(bound.value, preopened_base, "__dso_handle binds to pre-opened guest base");
+
+            send_down_native(&mut mode, lib_id, false, &mut acts);
+            let loaded = load_lazy_native(&mut mode, &source, &mut memory)
+                .expect("Act::Native must accept pre-opened handle after BZBI01 bound __dso_handle");
+            assert_eq!(loaded.base, preopened_base);
+        }
+
+        drop(std::fs::remove_dir_all(&folder));
+    }
+}
+
+#[cfg(test)]
+mod tier_up_tests {
+    use super::*;
+    use blaze_launch::wire::List;
+    use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame};
+    use blaze_tier::record::{Emitted, encode, seal};
+
+    struct EmptySource;
+
+    impl RecordSource for EmptySource {
+        fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
+            Err(RunModeError::Missing { record: id, errno: 2 })
+        }
+    }
+
+    struct TierMem {
+        area_next: u64,
+        hot_next: u64,
+        stub_next: u64,
+        slot_words: Guarded<'static, cap::Vec<(SlotId, u64)>>,
+        body_words: Guarded<'static, cap::Vec<(SlotId, u64)>>,
+        hot_queue: Guarded<'static, cap::VecDeque<SlotId>>,
+        threshold: u32,
+    }
+
+    impl TierMem {
+        fn new() -> TierMem {
+            TierMem {
+                area_next: 0x1000_0000,
+                hot_next: 0x5000_0000,
+                stub_next: 0x2000_0000,
+                slot_words: guard(cap::Vec::new(), Alloc::global()),
+                body_words: guard(cap::Vec::new(), Alloc::global()),
+                hot_queue: guard(cap::VecDeque::new(), Alloc::global()),
+                threshold: TIER_UP_CALL_THRESHOLD,
+            }
+        }
+    }
+
+    impl Memory for TierMem {
+        fn stub(&mut self, _: SlotId) -> Result<(), RunModeError> { Ok(()) }
+        fn word(&self, s: SlotId) -> u64 { 0x0100_0000 + u64::from(s.0) * 8 }
+        fn address_word(&self, s: SlotId) -> u64 { 0x0200_0000 + u64::from(s.0) * 8 }
+        fn thunk(&self, s: SlotId) -> u64 { 0x0300_0000 + u64::from(s.0) * 16 }
+        fn outside(&mut self, _: RecordId, _: CodeSymbol, _: &str, _: bool) -> Result<Outside, RunModeError> {
+            unreachable!("no C names")
+        }
+        fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
+            let at = self.area_next.next_multiple_of(align as u64);
+            self.area_next = at + len as u64;
+            Ok(at)
+        }
+        fn reserve_hot(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
+            let at = self.hot_next.next_multiple_of(align as u64);
+            self.hot_next = at + len as u64;
+            Ok(at)
+        }
+        fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
+            if step == Step::Store {
+                let (words, alloc) = self.slot_words.get_mut();
+                with alloc = *alloc { words.push((placing.slot, placing.code_at)); }
+            }
+            Ok(())
+        }
+        fn reserve_data(&mut self, _: usize, _: usize) -> Result<u64, RunModeError> { unreachable!("no data") }
+        fn static_word(&self, _: u32) -> u64 { unreachable!("no statics") }
+        fn publish_static(&mut self, _: u32, _: u64, _: &[u8], _: Room) -> Result<(), RunModeError> { unreachable!("no statics") }
+        fn thread_key(&mut self, _: u64) -> Result<ThreadKey, RunModeError> { unreachable!("no tls") }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), RunModeError> { unreachable!("no write") }
+        fn ensure_observe_stub(&mut self, _: SlotId, _: ObserveKind) -> Result<u64, RunModeError> {
+            let at = self.stub_next;
+            self.stub_next += 64;
+            Ok(at)
+        }
+        fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
+            let (words, alloc) = self.body_words.get_mut();
+            with alloc = *alloc { words.push((slot, body)); }
+            Ok(())
+        }
+        fn store_slot_word(&mut self, slot: SlotId, target: u64) -> Result<(), RunModeError> {
+            let (words, alloc) = self.slot_words.get_mut();
+            with alloc = *alloc { words.push((slot, target)); }
+            Ok(())
+        }
+        fn set_count_threshold(&mut self, threshold: u32) {
+            self.threshold = threshold;
+        }
+        fn drain_hot_counters(&mut self, hot: &mut AVec<'_, SlotId>) {
+            while let Some(slot) = self.hot_queue.get_mut().0.pop_front() {
+                hot.push(slot);
+            }
+        }
+    }
+
+    fn ret_record(alloc: Alloc<'static>, tag_inst: u32) -> (RecordId, AVec<'static, u8>) {
+        let mut rec = Emitted::new_in(alloc);
+        rec.code.extend_from_slice(&tag_inst.to_le_bytes());
+        rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
+        let mut out = Vec::new_in(alloc);
+        encode(&seal(rec).expect("seal"), &mut out);
+        let id = RecordId(blaze_blake3::hash(&out));
+        (id, out)
+    }
+
+    #[test]
+    fn tier_up_transitions_cold_queued_opt_and_enforces_max_inflight() {
+        let alloc = Alloc::global();
+        let mut mode = RunMode::new(alloc);
+        let mut acts = Vec::new_in(alloc);
+        let mut mem = TierMem::new();
+
+        // Enable tier-up with inflight cap = MAX_INFLIGHT_TIERUP (32).
+        let mut enable_buf = Vec::new_in(alloc);
+        TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: MAX_INFLIGHT_TIERUP as u32 }
+            .encode(1, &mut enable_buf)
+            .expect("encode enable");
+        mode.on(Event::Frame(enable_buf.as_slice()), &mut acts).expect("enable");
+        assert!(acts.is_empty());
+
+        // Declare and place MAX_INFLIGHT_TIERUP + 4 cold functions inline.
+        let total_fns = MAX_INFLIGHT_TIERUP + 4;
+        let (cold_id, cold_bytes) = ret_record(alloc, 0xd280_0000); // mov x0, #0
+        let (opt_id, opt_bytes) = ret_record(alloc, 0xd280_0020); // mov x0, #1
+        assert_ne!(cold_id, opt_id);
+
+        let mut pairs = guard(cap::Vec::new(), alloc);
+        for i in 0..total_fns {
+            let mut sym = [0u8; 32];
+            sym[0] = (i + 1) as u8;
+            with alloc = alloc { pairs.get_mut().0.push(Declared { symbol: WireSymbol(sym), slot: Slot(i as u32) }); }
+        }
+        let pairs = pairs.get().0.as_slice();
+        let mut down = std::vec::Vec::new();
+        Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut down).expect("declare");
+        Down::Bytes {
+            record: cold_id,
+            at: 0,
+            total: cold_bytes.len() as u64,
+            part: cold_bytes.as_slice(),
+        }
+        .encode(3, &mut down)
+        .expect("bytes");
+        for i in 0..total_fns {
+            Down::Publish { slot: Slot(i as u32), tier: Tier::Zero, record: cold_id }
+                .encode(10 + i as u64, &mut down)
+                .expect("publish");
+        }
+        mode.on(Event::Frame(&down), &mut acts).expect("frame");
+        let mut next = 0;
+        while next < acts.len() {
+            match acts[next] {
+                Act::Stub { slot } => mem.stub(slot).expect("stub"),
+                Act::Place { slot, record } => mode.place(slot, record, &EmptySource, &mut mem, Plant::None, &mut acts).expect("place"),
+                other => panic!("unexpected act {other:?}"),
+            }
+            next += 1;
+        }
+        acts.clear();
+
+        // Mark ALL total_fns hot at once: strictly bounded at MAX_INFLIGHT_TIERUP.
+        for i in 0..total_fns {
+            assert_eq!(mode.tier_state(SlotId(i as u32)), TierState::Cold);
+            with alloc = alloc { mem.hot_queue.get_mut().0.push_back(SlotId(i as u32)); }
+        }
+        let queued = mode.poll_hot_counters(&mut mem).expect("poll");
+        assert_eq!(queued, MAX_INFLIGHT_TIERUP);
+        assert_eq!(mode.inflight_tierup(), MAX_INFLIGHT_TIERUP);
+        assert_eq!(mem.threshold, TIER_UP_CALL_THRESHOLD);
+
+        // First 32 are Queued, remaining 4 stay Cold (deferred, never dropped).
+        for i in 0..MAX_INFLIGHT_TIERUP {
+            assert_eq!(mode.tier_state(SlotId(i as u32)), TierState::Queued);
+            // Repeated hot notifications on an already-Queued slot are idempotent.
+            assert!(!mode.notify_hot(SlotId(i as u32), &mut mem).expect("idempotent"));
+        }
+        for i in MAX_INFLIGHT_TIERUP..total_fns {
+            assert_eq!(mode.tier_state(SlotId(i as u32)), TierState::Cold);
+        }
+
+        // Verify outbox carries exactly MAX_INFLIGHT_TIERUP canonical TierUpRequest frames.
+        let mut up = mode.outbox();
+        let mut req_count = 0usize;
+        while let Some((item, took)) = split(up).expect("split up") {
+            assert!(is_tier_up_frame(item));
+            let (_, TierUpUp::Request(req)) = TierUpUp::decode(item).expect("decode req") else {
+                panic!("expected TierUpUp::Request");
+            };
+            assert_eq!(req.slot, Slot(req_count as u32));
+            req_count += 1;
+            up = &up[took..];
+        }
+        assert_eq!(req_count, MAX_INFLIGHT_TIERUP);
+        mode.sent();
+
+        // Deliver opt TierUpReady for slot 0: must place in hot region, swap slot word, and
+        // transition slot 0 Queued -> Opt while freeing 1 inflight slot for deferred slot 32.
+        let mut ready_buf = Vec::new_in(alloc);
+        TierUpDown::Ready(TierUpReady {
+            slot: Slot(0),
+            symbol: pairs[0].symbol,
+            record: opt_id,
+            code_record: opt_bytes.as_slice(),
+            values: &[],
+        })
+        .encode(100, &mut ready_buf)
+        .expect("encode ready");
+        mode.on(Event::Frame(ready_buf.as_slice()), &mut acts).expect("ready frame");
+        assert_eq!(acts.as_slice(), &[Act::Promote { slot: SlotId(0), record: opt_id }]);
+        mode.promote(SlotId(0), opt_id, &EmptySource, &mut mem, Plant::None).expect("promote");
+        acts.clear();
+
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Opt);
+        assert_eq!(mode.inflight_tierup(), MAX_INFLIGHT_TIERUP - 1);
+        let last_slot_store = mem.slot_words.get().0.iter().rev().find(|&&(s, _)| s == SlotId(0)).expect("slot 0 stored");
+        assert!(last_slot_store.1 >= 0x5000_0000, "opt code must be placed in hot region");
+
+        // Next poll drains 1 deferred hot slot (slot 32) up to MAX_INFLIGHT_TIERUP again.
+        let queued_next = mode.poll_hot_counters(&mut mem).expect("poll deferred");
+        assert_eq!(queued_next, 1);
+        assert_eq!(mode.tier_state(SlotId(MAX_INFLIGHT_TIERUP as u32)), TierState::Queued);
+        assert_eq!(mode.inflight_tierup(), MAX_INFLIGHT_TIERUP);
+    }
+
+    #[test]
+    fn proactive_pgo_promote_disarms_count_stub_and_skip_frees_inflight_slot() {
+        let alloc = Alloc::global();
+        let mut mode = RunMode::new(alloc);
+        let mut acts = Vec::new_in(alloc);
+        let mut mem = TierMem::new();
+
+        let mut enable_buf = Vec::new_in(alloc);
+        TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 2 }
+            .encode(1, &mut enable_buf)
+            .expect("encode enable");
+        mode.on(Event::Frame(enable_buf.as_slice()), &mut acts).expect("enable");
+
+        let (cold_id, cold_bytes) = ret_record(alloc, 0xd280_0000);
+        let (opt_id, opt_bytes) = ret_record(alloc, 0xd280_0020);
+
+        let pairs = [
+            Declared { symbol: WireSymbol([1; 32]), slot: Slot(0) },
+            Declared { symbol: WireSymbol([2; 32]), slot: Slot(1) },
+            Declared { symbol: WireSymbol([3; 32]), slot: Slot(2) },
+            Declared { symbol: WireSymbol([4; 32]), slot: Slot(3) },
+        ];
+        let mut down = std::vec::Vec::new();
+        Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut down).expect("declare");
+        Down::Bytes { record: cold_id, at: 0, total: cold_bytes.len() as u64, part: cold_bytes.as_slice() }
+            .encode(3, &mut down)
+            .expect("bytes");
+        for i in 0..pairs.len() {
+            Down::Publish { slot: Slot(i as u32), tier: Tier::Zero, record: cold_id }
+                .encode(10 + i as u64, &mut down)
+                .expect("publish");
+        }
+        mode.on(Event::Frame(&down), &mut acts).expect("frame");
+        let mut next = 0;
+        while next < acts.len() {
+            match acts[next] {
+                Act::Stub { slot } => mem.stub(slot).expect("stub"),
+                Act::Place { slot, record } => mode.place(slot, record, &EmptySource, &mut mem, Plant::None, &mut acts).expect("place"),
+                other => panic!("unexpected act {other:?}"),
+            }
+            next += 1;
+        }
+        acts.clear();
+
+        // Slot 0 is Cold with an active `ObserveKind::Count` stub armed by `place`.
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Cold);
+        assert!(matches!(mode.observe.word(Slot(0)), Slotword::Stub { kind: ObserveKind::Count, .. }));
+
+        // Proactive PGO `TierUpDown::Ready` arrives directly on Cold slot 0: promote MUST disarm
+        // the `Count` stub (`Slotword::Body(hot_addr)`), transition Cold -> Opt, and keep inflight == 0.
+        let mut ready_buf = Vec::new_in(alloc);
+        TierUpDown::Ready(TierUpReady {
+            slot: Slot(0),
+            symbol: pairs[0].symbol,
+            record: opt_id,
+            code_record: opt_bytes.as_slice(),
+            values: &[],
+        })
+        .encode(50, &mut ready_buf)
+        .expect("encode ready");
+        mode.on(Event::Frame(ready_buf.as_slice()), &mut acts).expect("ready");
+        assert_eq!(acts.as_slice(), &[Act::Promote { slot: SlotId(0), record: opt_id }]);
+        mode.promote(SlotId(0), opt_id, &EmptySource, &mut mem, Plant::None).expect("promote");
+        acts.clear();
+
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Opt);
+        assert_eq!(mode.inflight_tierup(), 0);
+        assert!(
+            matches!(mode.observe.word(Slot(0)), Slotword::Body(addr) if addr >= 0x5000_0000),
+            "proactive PGO promote must disarm Count stub and point slot word straight at opt code"
+        );
+
+        // Queue slots 1, 2, 3 with max_inflight = 2 -> slots 1 & 2 Queued, slot 3 deferred.
+        with alloc = alloc { mem.hot_queue.get_mut().0.extend([SlotId(1), SlotId(2), SlotId(3)]); }
+        assert_eq!(mode.poll_hot_counters(&mut mem).expect("poll"), 2);
+        assert_eq!(mode.inflight_tierup(), 2);
+        assert_eq!(mode.tier_state(SlotId(1)), TierState::Queued);
+        assert_eq!(mode.tier_state(SlotId(2)), TierState::Queued);
+        assert_eq!(mode.tier_state(SlotId(3)), TierState::Cold);
+        mode.sent();
+
+        // Parent sends `TierUpDown::Skip` for slot 1 -> transitions Queued -> Skipped and frees 1 slot!
+        let mut skip_buf = Vec::new_in(alloc);
+        TierUpDown::Skip { slot: Slot(1), symbol: pairs[1].symbol }
+            .encode(51, &mut skip_buf)
+            .expect("encode skip");
+        mode.on(Event::Frame(skip_buf.as_slice()), &mut acts).expect("skip");
+        assert!(acts.is_empty());
+        assert_eq!(mode.tier_state(SlotId(1)), TierState::Skipped);
+        assert_eq!(mode.inflight_tierup(), 1);
+
+        // Deferred slot 3 now drains into the freed inflight slot!
+        assert_eq!(mode.poll_hot_counters(&mut mem).expect("poll deferred"), 1);
+        assert_eq!(mode.tier_state(SlotId(3)), TierState::Queued);
+        assert_eq!(mode.inflight_tierup(), 2);
+
+        // A late `TierUpDown::Skip` on already-opt slot 0 is a safe no-op.
+        skip_buf.clear();
+        TierUpDown::Skip { slot: Slot(0), symbol: pairs[0].symbol }
+            .encode(52, &mut skip_buf)
+            .expect("encode late skip");
+        mode.on(Event::Frame(skip_buf.as_slice()), &mut acts).expect("late skip");
+        assert_eq!(mode.tier_state(SlotId(0)), TierState::Opt);
+        assert_eq!(mode.inflight_tierup(), 2);
     }
 }

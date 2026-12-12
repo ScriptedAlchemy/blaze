@@ -1,10 +1,13 @@
 //! The lint tables: rustc's (`rustc.rs`, generated from its source at the pinned commit by
-//! scripts/src/bin/lint_table.rs), and blaze's own lints, written here.
+//! scripts/src/bin/lint_table.rs), blaze's own lints, and Clippy's canonical registry.
 //!
 //! These are `const`s so that the registry numbers and indexes them as blaze is built; the
 //! lints with their ids are `index::ALL`'s, which is where every `&'static Lint` points.
 
-pub(super) use super::rustc::{BUILTIN, INTERNAL, UNREGISTERED};
+pub(super) use super::{
+    clippy::CLIPPY,
+    rustc::{BUILTIN, INTERNAL, UNREGISTERED},
+};
 use super::{
     Level::{Allow, Deny, Warn},
     Lint, ready,
@@ -15,7 +18,7 @@ const fn l(name: &'static str, level: super::Level, desc: &'static str) -> Lint 
 }
 
 /// The lints of the tool `blaze`, blaze's own, always registered: rustc has none of them. The
-/// front end's (docs/fn-cache.md), then blaze-lints' in the order of its `blaze::Lint::ALL`,
+/// front end's, then blaze-lints' in the order of its `blaze::Lint::ALL`,
 /// which its tests hold to this table; those run under `blaze check` and are allowed unless a
 /// level is set (`[workspace.metadata.blaze.lints]`).
 pub(super) const BLAZE: &[Lint] = &[
@@ -25,7 +28,7 @@ pub(super) const BLAZE: &[Lint] = &[
         "detects a `#[blaze::cache]` function whose result depends on more than its arguments",
     ),
     // The cross-configuration reachability lints: one check over every configuration of a
-    // package (its lib, bins, tests, ...), docs/v2/plan/design/conditions.md.
+    // package (its lib, bins, tests, ...), docs/plan/design/conditions.md.
     l("blaze::dead", Warn, "detects an item no configuration of its package that was checked uses (rustc's `dead_code`, over every configuration at once)"),
     l("blaze::test_only", Warn, "detects an item only the tests use, which `#[cfg(test)]` would leave out of every other build"),
     l("blaze::cfg_only", Warn, "detects an item only some configurations use (a feature, a platform, a target), which a `#[cfg]` naming them would leave out of the rest"),
@@ -467,7 +470,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::validated_but_raw", Allow, "detects a function that checks its primitive parameter and returns the same raw value")
         .externally_loaded(),
-    // A promise of a doc comment (docs/v2/plan/design/claims.md).
+    // A promise of a doc comment (docs/plan/design/claims.md).
     l("blaze::claim_contradicts_facts", Allow, "detects a doc comment saying an effect (`never panics`, `does not allocate`) the effect walk refutes, or a `# Panics` section on a function proved not to panic")
         .externally_loaded(),
     l("blaze::claim_is_derivable", Allow, "detects a doc comment saying an effect the effect walk proves, which an attribute would state and check")
@@ -582,7 +585,7 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::anon_tuple_return", Allow, "detects a function returning an anonymous tuple carrying unnamed state (e.g. `(Option<T>, bool)`, `(T, bool)`, or 3+ elements) where a named struct should name each field")
         .externally_loaded(),
     // 3+ adjacent Vec/AVec declarations or struct fields, checked by blaze-lint's `parallel-vecs` rule.
-    l("blaze::parallel_vecs", Allow, "detects 3+ adjacent `Vec`/`AVec` locals or struct fields where a single-allocation `blaze_own::Soa` / `blaze_own::soa!` should share one length, capacity and backing block")
+    l("blaze::parallel_vecs", Allow, "detects 3+ adjacent `Vec`/`AVec` locals or struct fields where a single-allocation `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` / `blaze_own::soa!` should share one length, capacity and backing block")
         .externally_loaded(),
     // Opt-in checked complexity cost contracts (`#[blaze::cost(...)]`), checked by blaze-typeck's `cost-contract` rule.
     l("blaze::cost_contract", Deny, "detects a violation of an opt-in `#[blaze::cost(...)]` time, space, or synchronization contract (loop depth, callee complexity, direct recursion, lock in loop, or malformed cost attribute)")
@@ -595,6 +598,21 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     // No `.do` suspension point inside a `#![blaze::sans_io]` body, checked by blaze-typeck's `suspend-in-sans-io` rule.
     l("blaze::suspend_in_sans_io", Deny, "detects a `.do` suspension point inside a `#![blaze::sans_io]` body")
+        .externally_loaded(),
+    // O(N) collection shift or linear scan inside a loop (O(N^2) risk), checked by blaze-lint's `linear-in-loop` rule.
+    l("blaze::linear_in_loop", Allow, "detects an O(N) collection shift (`insert_shift`, `remove_shift`, `insert(0, ..)`, `remove(0)`) or linear scan (`.iter().{any,find,position,rposition}`, slice/vec `.contains`) inside a loop where a `Map`/`Set`, dense `Id` table, or `push` + sort + dedup avoids O(N^2) scaling")
+        .externally_loaded(),
+    // Coarse key passed to an item-grained query (`#[blaze::coarse_key]` in `#[blaze::item_query]`), checked by blaze-typeck's `coarse-key-in-item-query` rule.
+    l("blaze::coarse_key_in_item_query", Deny, "detects a `#[blaze::coarse_key]` type passed (directly or transitively) as a parameter to a `#[blaze::item_query]` function")
+        .externally_loaded(),
+    // `unsafe` code disallowed unless `--allow-unsafe` is enabled, checked by blaze-lint's `unsafe-disallowed` rule.
+    l("blaze::unsafe_disallowed", Deny, "detects `unsafe` code (`unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`, `#[unsafe(..)]`) when `--allow-unsafe` is not enabled")
+        .externally_loaded(),
+    // Compiler-verified `#[blaze::pod]` invariant (`blaze-typeck` `rules/pod_check.rs`).
+    l("blaze::pod_invariant", Deny, "detects a `#[blaze::pod]` type violating POD invariants (non-C/transparent repr, padding bytes, restricted bit patterns, pointers/refs, Drop glue, or interior mutability)")
+        .externally_loaded(),
+    // Compiler-verified `#[blaze::zeroable]` invariant (`blaze-typeck` `rules/pod_check.rs`).
+    l("blaze::zeroable_invariant", Deny, "detects a `#[blaze::zeroable]` type containing a field for which the all-zero bit pattern is invalid (references, NonZero*, NonNull, enums without a 0 discriminant)")
         .externally_loaded(),
     // blaze-lint's module rules (rules.rs `MODULES`), in rule-id order (49..): each at the
     // level its file states; one a crate turns on by `#![deny(blaze::<lint>)]` is allowed here.
@@ -615,5 +633,64 @@ pub(super) const BLAZE: &[Lint] = &[
     l("blaze::freestanding_bound", Allow, "detects a memory or time bound that stands alone: a root allocator outside the entry, the scheduler and tests, a reservation written as a literal, a bound constant whose doc does not say what it is derived from, a wait bounded by a literal `Duration`")
         .externally_loaded(),
     l("blaze::raw_key_bytes", Warn, "detects a key digest fed by hand in a function that names a digest type: `.update(..)`/`.part(..)` of `to_le_bytes`, `to_ne_bytes` or `as_bytes`, or a `u32::MAX`/`u64::MAX`/`usize::MAX` sentinel, where `blaze_ids::key::KeyWriter` writes typed, tagged parts")
+        .externally_loaded(),
+    l("blaze::fmt_idiom", Warn, "detects hand-rolled hex lookup tables, JSON control-character escapes, and byte-size/duration unit formatters outside `blaze-text`/`blaze-hex`, where `blaze_hex` and `blaze_text` provide canonical zero-alloc helpers")
+        .externally_loaded(),
+    l("blaze::string_dispatch", Warn, "detects a `match` with 5 or more string-literal arms outside parser functions and `#![blaze::spelling_table]` files, where an enum using `bstd::reflect::{EnumMeta, FromKebabStr, FromSnakeStr}` or `bstd::vocab!` belongs")
+        .externally_loaded(),
+    l("blaze::parallel_same_key_maps", Warn, "detects a non-test struct or function holding/taking 3 or more map/set fields/parameters sharing the same normalized key type, where 1 `UnmanagedMap<'id, K, u32>` index + 1 `UnmanagedSoa<'id, Cols>` (and `bstd::packed_flags!` for boolean sets) belongs")
+        .externally_loaded(),
+    l("blaze::parallel_buckets", Warn, "detects a non-test struct holding 3 or more vector fields sharing the same normalized element type, where 1 `bstd::brand::UnmanagedBuckets<'id, T, K>` or `bstd::arena::FrameBuckets<'a, T, K>` (or `UnmanagedSoa` when equal-length) belongs")
+        .externally_loaded(),
+    l("blaze::no_expect_too_many_args", Warn, "detects `#[expect(clippy::too_many_arguments)]` / `#[allow(clippy::too_many_arguments)]` / `#[expect(too_many_arguments)]` in non-test code, where parameters should be grouped into a typed context, `#[blaze::args]` options struct, or SoA struct")
+        .externally_loaded(),
+    l("blaze::shared_lock", Warn, "detects shared locks (`Mutex`, `RwLock`, `SpinLock`, `RawMutex`, `RawRwLock`, `FairMutex`, `ReentrantMutex`, `Condvar`, lock guards, and custom `*Lock`/`*Mutex` primitives) in non-test code where a share-nothing actor (`Inbox<M>`), per-worker local buffer merged at end, immutable snapshot + atomic swap, or SPSC/MPSC ring belongs; silence genuinely cold OS/init seams with `#[expect(blaze::shared_lock, reason = \"...\")]`")
+        .externally_loaded(),
+    l("blaze::alloc_in_loop", Warn, "detects non-escaping fresh heap allocations (`Vec::new`, `String::new`, `HashMap::new`, `BTreeMap::new`, `::with_capacity`, `format!`, `.to_string()`, `.to_owned()`, `.to_vec()`) inside `for`/`while`/`loop` bodies where hoisting above the loop and `.clear()`ing or allocating in a loop-scoped `region` / scratch arena eliminates per-iteration allocation; skips allocations that escape the loop")
+        .externally_loaded(),
+    l("blaze::pointer_chasing_collection", Warn, "detects cache-hostile pointer-chasing collections (`LinkedList`, `Vec<Box<dyn ...>>`) that defeat NEON vectorization and inlining, where flat `Vec`/`VecDeque`, a typed `enum`, or `Soa<T>` belongs")
+        .externally_loaded(),
+    l("blaze::clone_in_loop", Warn, "detects `.clone()` / `Clone::clone(..)` calls inside `for`/`while`/`loop` bodies where borrowing `&T`, `Copy` handles/IDs, or `Soa<T>` avoids per-iteration copies or refcount traffic")
+        .externally_loaded(),
+    l("blaze::indexed_slice_loop", Warn, "detects manual indexed slice scans (`for i in 0..xs.len()` / `while i < xs.len()`) indexing slices by `i` where `.iter()`, `.iter().enumerate()`, `.windows()`, `bstd::iter::zip_exact()`, or `eq_ignore_ascii_case()` eliminates per-element bounds checks, avoids silent truncation, and improves auto-vectorization")
+        .externally_loaded(),
+    l("blaze::zip_truncating", Warn, "detects `.zip(...)` chained on `.iter()` / `.iter_mut()` / slices in non-test code where `bstd::iter::zip_exact` / `try_zip_exact` / `zip_exact_mut` eliminates silent truncation and per-element min-length checks")
+        .externally_loaded(),
+    l("blaze::compile_in_loop", Warn, "detects pattern or automaton compilation (`Pattern::new`, `Pattern::new_in`, `Regex::new`, `RegexSet::new`, `Glob::new`, `Finder::new`, `AhoCorasick::new`) inside a `for`/`while`/`loop` body where hoisting outside the loop avoids rebuilding the state machine every iteration")
+        .externally_loaded(),
+    l("blaze::collect_then_iter", Warn, "detects needless intermediate `.collect()` calls that defeat stream fusion — both chained `.collect::<...>().into_iter()` / `.iter()` / `.iter_mut()` and single-use `let tmp: Vec<_> = expr.collect();` bindings whose only use is linear iteration — where removing `.collect()` lets `stream_fusion` + `inline` + `SROA` fuse the pipeline into one zero-allocation loop")
+        .externally_loaded(),
+    l("blaze::prefer_bstd_battery", Warn, "detects third-party crates.io imports and qualified paths covered by audited first-party `bstd::*` batteries (registry in `blaze_lint_defs::batteries`), guiding users and agents to drop supply-chain risk without leaving `std`")
+        .externally_loaded(),
+    l("blaze::sequential_float_accum", Warn, "detects sequential floating-point accumulation (`let mut acc = 0.0; for/while { acc += ...; }`) where IEEE-754 left-to-right serialization blocks SIMD/GPU tree reductions; suggests `gpu::worklist::reduce_tree` or `bstd::par::reduce` with an explicit `NumericContract`")
+        .externally_loaded(),
+    l("blaze::assert_instead_of_refinement", Warn, "detects leading function-entry guard `assert!(param > 0)` / `!= 0` / `< bound` / `<= bound` assertions where a zero-cost pattern/refinement type (`u32 is 1..`, `usize is 0..N`) or `where const { ... }` moves the check to compile time")
+        .externally_loaded(),
+    l("blaze::raw_thread_math", Warn, "detects raw thread-index stride arithmetic (`global().x * ... + ...`, `local().x * ... + ...`, `thread_id * ...`) or raw `workgroup_barrier()` inside `#[gpu::kernel]` or `Thread`-taking functions where typed `gpu::Chunks`, `gpu::Tiles`, `gpu::layout::Layout`, and phased `SharedWrite::barrier()` belong")
+        .externally_loaded(),
+    l("blaze::branch_divergent_inner_loop", Warn, "detects unbounded or data-dependent `while` / `loop` constructs inside `#[gpu::kernel]` or `#[gpu::fragment]` shaders (allowing bounded `for` loops and `RayQuery::proceed()`) where warp/wavefront divergence suggests bounded loops, branchless selection, or `gpu::worklist::Worklist` wave compaction")
+        .externally_loaded(),
+    l("blaze::dyn_dispatch_in_hot_loop", Warn, "detects `dyn` trait objects (`&dyn`, `&mut dyn`, `&uniq dyn`, `Box<dyn>`) used or called inside `for`/`while`/`loop` bodies or GPU shaders (`#[gpu::kernel]`/`#[gpu::fragment]`/`#[gpu::vertex]`) where an `enum` + `VariantPatTy`, generic `<F: Fn(...)>`, or `for const` comptime dispatch enables inlining and vectorization")
+        .externally_loaded(),
+    l("blaze::aos_hot_traversal", Warn, "detects `for item in slice.iter()` / `for item in &slice` loops accessing only 1 distinct named `.field` on `item` with no whole-struct pass where `bstd::soa` / `bstd::rows` columnar storage improves cache density and GPU coalesced loads")
+        .externally_loaded(),
+    l("blaze::unproven_unsafe", Warn, "detects `unsafe { ... }` blocks lacking a machine-checkable `#[blaze::proof(..)]` obligation, enclosing refinement contract, or local `#[blaze::trust(unsafe, reason = \"..\")]` boundary")
+        .externally_loaded(),
+    l("blaze::unused_dependency", Deny, "detects a dependency declared in `Cargo.toml` that contributes zero semantically resolved items, traits, macros, externs, or link inputs")
+        .crate_level()
+        .externally_loaded(),
+    l("blaze::manual_any_all_find", Warn, "detects imperative search and predicate-flag loops (`let mut found = false; for ... { if ... { found = true; break; } }` and `let mut res = None; ...`) where `.iter().any(...)`, `.all(...)`, or `.find(...)` / `.find_map(...)` belongs")
+        .externally_loaded(),
+    l("blaze::manual_map_filter_push", Warn, "detects imperative map-and-push or filter-and-push loops (`let mut out = Vec/AVec/FrameVec::new...; for x in xs { [if p(x) {] out.push(f(x)); [}] }`) where `.iter().filter(...).map(...).collect_in(...)` belongs")
+        .externally_loaded(),
+    l("blaze::manual_fold_reduce", Warn, "detects imperative scalar/monoid accumulator loops (excluding floats handled by `blaze::sequential_float_accum`) where `.iter().fold(...)` / `.sum()` / associative `reduce` exposes reduction semantics for vectorization")
+        .externally_loaded(),
+    l("blaze::temp_vec_between_loops", Warn, "detects allocating a temporary `Vec`/`AVec`/`FrameVec` populated in one `for` loop and immediately consumed linearly in the next `for` loop without later use, where fusing into a single lazy iterator pipeline avoids intermediate allocation")
+        .externally_loaded(),
+    l("blaze::impure_combinator_capture", Warn, "detects closures inside functional combinators (`.map`, `.filter`, `.filter_map`, `.any`, `.all`, `.find`) that mutate an outer `let mut` local, breaking purity, iterator fusion, and vectorization")
+        .externally_loaded(),
+    l("blaze::manual_option_result_combinator", Warn, "detects trivial 2-arm `match` expressions re-wrapping `Option` (`Some`/`None`) or `Result` (`Ok`/`Err`) with single-expression bodies and no early exits, where `.map(...)` or `.and_then(...)` belongs")
+        .externally_loaded(),
+    l("blaze::prefer_expect_over_allow", Deny, "detects `#[allow(...)]` / `#![allow(...)]` attributes and `#[expect(...)]` / `#![expect(...)]` attributes omitting a non-empty `reason = \"...\"` in first-party code; use `#[expect(..., reason = \"...\")]` so every suppression documents why and self-deletes when the lint stops firing")
         .externally_loaded(),
 ];

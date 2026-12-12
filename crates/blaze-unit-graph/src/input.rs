@@ -3,7 +3,7 @@
 
 use core::cmp::Ordering;
 
-use blaze_manifest::layout::{DepKind, Member, PackageMeta, Source};
+use blaze_manifest::layout::{ArtifactSpec, DepKind, Member, PackageMeta, Source};
 use blaze_own::{AVec, Alloc, String, Vec};
 use edition::PackageEdition;
 
@@ -73,14 +73,35 @@ pub enum DepSource<'a> {
     Path,
     /// By `path`, to a directory that is absolute or leaves the folder the layout reads the
     /// workspace under (blaze-manifest `Source::Outside`): `path` as the manifest writes it
-    /// (manifest text, so nothing of the machine is added). The layout read nothing there, so
-    /// no member or path package answers the lock entry it names; reaching it is
+    /// (manifest text, so nothing of the machine is added). When unanswered for a local package
+    /// — or whenever reached from a non-local (registry/git) package — reaching it is
     /// [`crate::UnitError::PathOutsideAnchor`], naming the package, the dependency and this
     /// path, never a lookup that cannot succeed. It locks as [`DepSource::Path`] does.
     OutsideAnchor { path: Text<'a> },
     /// From a registry, with its requirement (`None`: `*`).
     Registry { req: Option<Text<'a>> },
     Git { url: Text<'a> },
+}
+
+/// A `[patch.<source>]` entry in the root manifest whose `path` left the layout's anchor
+/// (`blaze_manifest::layout::OutsidePatch`): if resolution reaches a `LockSource::Path` entry of
+/// `package` that nothing answered, it refuses with [`crate::UnitError::PathOutsideAnchor`]
+/// naming the patch and its path instead of asking [`crate::StoreSources`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OutsidePatch<'a> {
+    pub source: Text<'a>,
+    pub package: Text<'a>,
+    pub path: Text<'a>,
+}
+
+impl<'a> OutsidePatch<'a> {
+    pub fn from_layout(patch: &blaze_manifest::layout::OutsidePatch<'_>, alloc: Alloc<'a>) -> OutsidePatch<'a> {
+        OutsidePatch {
+            source: String::from_str_in(patch.source.as_str(), alloc),
+            package: String::from_str_in(patch.package.as_str(), alloc),
+            path: String::from_str_in(patch.path.as_str(), alloc),
+        }
+    }
 }
 
 /// A dependency as its package writes it.
@@ -96,6 +117,8 @@ pub struct Dep<'a> {
     pub default_features: bool,
     pub features: AVec<'a, Text<'a>>,
     pub source: DepSource<'a>,
+    /// `-Z bindeps` artifact dependency specification, if any.
+    pub artifact: Option<ArtifactSpec<'a>>,
 }
 
 impl Dep<'_> {
@@ -210,6 +233,7 @@ impl<'a> Package<'a> {
                 default_features: dep.default_features,
                 features: wanted,
                 source,
+                artifact: dep.artifact.as_ref().map(|a| a.clone_in(alloc)),
             });
         }
         let mut patched_from = Vec::with_capacity_in(member.patched_from.len(), alloc);
@@ -356,7 +380,7 @@ pub struct Ask<'a> {
 }
 
 /// Which host-executed target of a package to resolve for a specific execution platform
-/// (e.g. `wasm64-blaze-wasip1` for self-compiled build scripts and proc macros).
+/// (e.g. the native host platform for self-compiled build scripts and proc macros).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum HostUnitKind {
     BuildScript,

@@ -51,10 +51,10 @@ impl ScriptRunner for UsbScript {
         let mut checkout = ReadList::new_in(blaze_own::testing::heap().shared());
         // The simulated graph supplies the task. Admit its package reads under the fetched
         // tree contract, exactly as the libusb1-sys unit in tempo is admitted.
-        let unkept = admit_reads(&[observed], RanAs::Wasm, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
+        let unkept = admit_reads(&[observed], RanAs::Native, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
         let cells: std::vec::Vec<_> = checkout.iter().map(|read| (read.name(), read.answer)).collect();
         let outputs = Outputs::read(b"cargo::rustc-cfg=vendored\n", "/out", OutputLimits::DEFAULT, alloc).expect("the script's cfg");
-        let did = outputs_record(name, &cells, RanAs::Wasm, &outputs, "libusb1-sys 0.7.0");
+        let did = outputs_record(name, &cells, RanAs::Native, &outputs, "libusb1-sys 0.7.0");
         PooledScript { did: Ok(did), used: 0, ns: 0, checkout, unkept }
     }
 }
@@ -95,7 +95,7 @@ fn libusb_pkg_config_reply_certifies_the_second_request() {
 
 const CC_VERSION: &str = "cc-version\ncc\n--version";
 
-/// What `cc --version` read in a wasm script (cc-rs's version check): the pinned clang's
+/// What `cc --version` read in a build script (cc-rs's version check): the pinned clang's
 /// version text, as spawn_route.rs `spawn_fact` records it.
 fn cc_version_read(pins: &FactPins, alloc: blaze_own::Alloc<'_>) -> Read {
     let fact = facts::question("cc", &["--version"]).expect("`cc --version` is a derived fact");
@@ -134,10 +134,10 @@ impl ScriptRunner for CcScript {
         let observed = cc_version_read(&pins, alloc);
         let (plant, status) = kept.expect("the engine plans script reads");
         let mut checkout = ReadList::new_in(blaze_own::testing::heap().shared());
-        let unkept = admit_reads(&[observed], RanAs::Wasm, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
+        let unkept = admit_reads(&[observed], RanAs::Native, &SpawnSetting::facts_only(pins), None, plant, status, &mut checkout, alloc).err();
         let cells: std::vec::Vec<_> = checkout.iter().map(|read| (read.name(), read.answer)).collect();
         let outputs = Outputs::read(b"cargo::rustc-cfg=vendored\n", "/out", OutputLimits::DEFAULT, alloc).expect("the script's cfg");
-        let did = outputs_record(name, &cells, RanAs::Wasm, &outputs, "zstd-sys 2.0.16");
+        let did = outputs_record(name, &cells, RanAs::Native, &outputs, "zstd-sys 2.0.16");
         PooledScript { did: Ok(did), used: 0, ns: 0, checkout, unkept }
     }
 }
@@ -203,7 +203,7 @@ fn incomplete_or_mismatched_pkg_config_observations_stay_unkept() {
         let observed = Read { subject: subject.into(), digest };
         for member in [None, Some("")] {
             let mut cells = ReadList::new_in(heap.shared());
-            let why = admit_reads(core::slice::from_ref(&observed), RanAs::Wasm, &setting, member, ReadsPlant::None, None, &mut cells, heap.alloc())
+            let why = admit_reads(core::slice::from_ref(&observed), RanAs::Native, &setting, member, ReadsPlant::None, None, &mut cells, heap.alloc())
                 .expect_err("an incomplete or unsupported observation cannot keep the script");
             assert_eq!(why.first_rejected().1, subject);
         }
@@ -470,5 +470,95 @@ exit 1
         fs::write(&exe, PROGRAM.replace("probe_v1_", "probe_v2_")).unwrap();
         assert_eq!(changed(&io, &bytes, &pins, &exe), [crate::sweep::SHIM_FILE]);
         println!("truncated native log: both a pin change and an image change invalidate the saved answer");
+    }
+
+    #[test]
+    fn hermetic_native_anyhow_probe_rpc_reads_are_admitted_and_refused_control_rejected() {
+        use blaze_build_script::fact_shim::{LOG_FILE, RUSTC_PROBE_PREFIX};
+        use blaze_ids::ContentId;
+        use blaze_proc_macro::native_facts::{ProbeRpcReceipt, ProbeRpcRefusal, ProbeRpcReport};
+
+        let (_, dir, _) = fixture("native-anyhow-rpc", false);
+        let exe = dir.0.join("bin/pkg-config");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let pins = pins();
+        let setting = SpawnSetting::facts_only(pins.clone());
+        let run = native_facts::prepare(exe.to_str().unwrap(), dir.0.to_str().unwrap(), "anyhow", Some(&pins), alloc).unwrap();
+        let log = Path::new(&run.log_dir).join(LOG_FILE);
+
+        // 1. Answered anyhow probe via ProbeRpcServer: `answered == true`, real `key` + `digest`,
+        //    shim logs `a` + `rustc-probe\n<key_hex>\n<digest_hex>`.
+        let probe_key = ContentId([0x42; 32]);
+        let reply_digest = ContentId([0x99; 32]);
+        let key_hex = blaze_hex::Hex(&probe_key.0);
+        let dig_hex = blaze_hex::Hex(&reply_digest.0);
+        fs::write(&log, format!("a{RUSTC_PROBE_PREFIX}{key_hex}\n{dig_hex}\0")).unwrap();
+        let ok_report = ProbeRpcReport {
+            answered: vec![ProbeRpcReceipt { key: probe_key, digest: reply_digest, code: 0 }],
+            refused: std::vec::Vec::new(),
+        };
+        let asked_ok = native_facts::reads_with_rpc(&run, Some(&pins), Some(&ok_report), alloc).unwrap();
+        assert!(asked_ok.refused.is_empty());
+        assert_eq!(asked_ok.probes.len(), 1);
+        assert_eq!(asked_ok.probes[0].key, probe_key);
+        assert_eq!(asked_ok.probes[0].digest, reply_digest);
+        assert!(asked_ok.reads.iter().all(|r| r.digest.is_some()), "every read must carry a digest: {:?}", asked_ok.reads);
+
+        let mut cells = ReadList::new_in(heap.shared());
+        match crate::scripts::admit_reads_with_probes(
+            &asked_ok.reads,
+            RanAs::Native,
+            &setting,
+            None,
+            None,
+            ReadsPlant::None,
+            None,
+            &mut cells,
+            alloc,
+        ) {
+            Ok(()) => {}
+            Err(crate::scripts::AdmitError::Unkept(no_cell)) => {
+                panic!("admit_reads_with_probes must admit answered HermeticNative anyhow probe: {no_cell:?}");
+            }
+            Err(crate::scripts::AdmitError::FactFailed(why)) => {
+                panic!("admit_reads_with_probes must admit answered HermeticNative anyhow probe: {}", why.as_str());
+            }
+        }
+        assert_eq!(cells.len(), 2, "shim image + pins cells recorded");
+
+        // 2. Control (Rule 3): a refused probe (e.g. Checker::Unknown) produces `digest: None`
+        //    and MUST be rejected by `admit_reads_with_probes` even if the log file was cleared.
+        fs::write(&log, b"").unwrap();
+        let refused_subject = "rustc\n--cfg=anyhow_build_probe\n--edition=2018\nnightly.rs";
+        let bad_report = ProbeRpcReport {
+            answered: std::vec::Vec::new(),
+            refused: vec![ProbeRpcRefusal {
+                subject: refused_subject.to_owned(),
+                why: "blaze cannot answer this probe".to_owned(),
+            }],
+        };
+        let asked_bad = native_facts::reads_with_rpc(&run, Some(&pins), Some(&bad_report), alloc).unwrap();
+        assert!(!asked_bad.refused.is_empty());
+        cells.clear();
+        match crate::scripts::admit_reads_with_probes(
+            &asked_bad.reads,
+            RanAs::Native,
+            &setting,
+            None,
+            None,
+            ReadsPlant::None,
+            None,
+            &mut cells,
+            alloc,
+        ) {
+            Ok(()) => panic!("admit_reads_with_probes must reject refused probe"),
+            Err(crate::scripts::AdmitError::Unkept(no_cell)) => {
+                assert_eq!(no_cell.first_rejected().1, refused_subject);
+            }
+            Err(crate::scripts::AdmitError::FactFailed(why)) => {
+                panic!("expected Unkept refusal for refused probe, got FactFailed: {}", why.as_str());
+            }
+        }
     }
 }

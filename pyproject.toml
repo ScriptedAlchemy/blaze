@@ -32,10 +32,21 @@ include = [
   ".github/scripts/downstream.py",
   ".github/scripts/downstream_build.py",
   "crates/harness/scripts/cef.py",
-  "harness/counters.py",
   "harness/failures.py",
   "harness/toolchain_bump.py",
-  "harness/v2",
+  "harness/agents.py",
+  "harness/clone_out.py",
+  "harness/distributed.py",
+  "harness/exec_observer.py",
+  "harness/exec_observer_child.py",
+  "harness/lane_commit.py",
+  "harness/nostd.py",
+  "harness/ran.py",
+  "harness/real_smoke.py",
+  "harness/report.py",
+  "harness/test_distributed.py",
+  "harness/test_exec_observer.py",
+  "harness/test_real_smoke.py",
   "tools/astlog/scan.py",
   "tools/cpus.py",
   "tools/typed-input",
@@ -46,7 +57,15 @@ include = [
 # These harnesses arrange their sibling imports after computing HERE. Their runtime
 # migration keeps that existing import order; new workspace packages use normal imports.
 [tool.ruff.lint.per-file-ignores]
-"harness/v2/*.py" = ["E402"]
+"harness/clone_out.py" = ["E402"]
+"harness/distributed.py" = ["E402"]
+"harness/exec_observer.py" = ["E402"]
+"harness/exec_observer_child.py" = ["E402"]
+"harness/nostd.py" = ["E402"]
+"harness/real_smoke.py" = ["E402"]
+"harness/test_distributed.py" = ["E402"]
+"harness/test_exec_observer.py" = ["E402"]
+"harness/test_real_smoke.py" = ["E402"]
 
 [tool.pyright]
 include = [
@@ -55,10 +74,21 @@ include = [
   ".github/scripts/downstream.py",
   ".github/scripts/downstream_build.py",
   "crates/harness/scripts/cef.py",
-  "harness/counters.py",
   "harness/failures.py",
   "harness/toolchain_bump.py",
-  "harness/v2",
+  "harness/agents.py",
+  "harness/clone_out.py",
+  "harness/distributed.py",
+  "harness/exec_observer.py",
+  "harness/exec_observer_child.py",
+  "harness/lane_commit.py",
+  "harness/nostd.py",
+  "harness/ran.py",
+  "harness/real_smoke.py",
+  "harness/report.py",
+  "harness/test_distributed.py",
+  "harness/test_exec_observer.py",
+  "harness/test_real_smoke.py",
   "tools/astlog/scan.py",
   "tools/cpus.py",
   "tools/typed-input",
@@ -67,7 +97,7 @@ include = [
 ]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
-# harness/ and harness/v2's scripts import their siblings (`ran`, `memory`) off `sys.path`;
+# Harness scripts import siblings from the harness directory.
 # `typed_input` (the workspace member tools/typed-input) resolves from its source as well as from
 # the environment `uv sync` installs it in, so a pyright outside that environment finds it too.
-extraPaths = ["harness", "harness/v2", "tools/typed-input/src"]
+extraPaths = ["harness", "tools/typed-input/src"]

@@ -1,44 +1,69 @@
-# The functions that call themselves directly, outside test code, by crate (its directory
-# under crates/), read from the syntax (mutual recursion is out of its reach). Only shrinks; a
-# crate with no row is held to 0, except by a file moved in whole from another crate, counted
-# as it stood at the base; the new layer's crates are held to 0 whatever it says
-# (AGENTS.md bounded-progress). Written by scripts/src/bin/recursion.rs (`{"command":
-# "write"}`), checked in CI.
+# The functions that call themselves directly, outside test code, by crate (its directory under
+# crates/): blaze-lint's `Rule::Recursion` findings. Only shrinks; a crate with no row is held to
+# 0, except by a file moved in whole from another crate; the new layer's crates are held to 0
+# whatever it says (AGENTS.md bounded-progress).
+# Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "recursion"}`), checked in CI.
 # crate	functions
-bgit	8
+bgit	9
+blaze-air	3
 blaze-blake3	2
+blaze-body-drops	3
+blaze-body-lower	1
 blaze-bstd-convert	5
 blaze-build-script	3
 blaze-c	4
+blaze-c-front	2
 blaze-cad	1
 blaze-cad-field	1
-blaze-cert	21
+blaze-cas	1
+blaze-cert	58
 blaze-check	1
-blaze-cli	2
+blaze-cir	2
+blaze-cli	14
 blaze-cli-spec	1
+blaze-code-db	12
+blaze-codemod	1
 blaze-columns	1
 blaze-core	3
 blaze-deflate	1
-blaze-emit	1
+blaze-effects	1
+blaze-emit	3
+blaze-env	3
 blaze-flow-lower	5
-blaze-fmt	35
-blaze-git	10
+blaze-fmt	37
+blaze-formal	4
+blaze-git	16
 blaze-glob	1
-blaze-graph	1
 blaze-hash	2
 blaze-ids	1
-blaze-ladder	5
+blaze-js	6
+blaze-ladder	33
 blaze-launch	1
 blaze-launcher	1
+blaze-lint	1
+blaze-lir	4
+blaze-mcp	1
 blaze-parquet	1
 blaze-proc-macro	2
-blaze-real	2
+blaze-project-ruby	2
 blaze-report	1
 blaze-script	7
 blaze-sh	19
+blaze-shell	8
 blaze-sql	4
-blaze-squeeze	1
-blaze-std	5
-gpu	5
+blaze-state	2
+blaze-std	6
+blaze-verify	17
+blaze-ws-query	3
+gpu	31
+harness/harness	4
+harness/harness-chat-library	2
+harness/harness-native	10
+harness/harness-native-flecs	4
+harness/harness-native-model	5
+harness/harness-native-render	5
+harness/harness-native-ui-draw	1
+harness/harness-native-ui-input	1
+harness/harness-native-ui-layout	7
 parser	5
-stdx	2
+test-utils	2

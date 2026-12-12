@@ -31,7 +31,7 @@ use blaze_scope::task::Serial;
 use blaze_surface::Edition;
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
-use super::{Front2Refusal, Linkage, LinkageRefused, linkage_of, linkage_of_for};
+use super::{Front2Refusal, Linkage, LinkageRefused, linkage_of};
 
 #[test]
 fn carried_values_are_honoured() {
@@ -41,29 +41,21 @@ fn carried_values_are_honoured() {
     assert_eq!(linkage_of(AttrMeta::KeyValue, "r#\"external\"#"), Ok(Linkage::External));
     assert_eq!(linkage_of(AttrMeta::KeyValue, "\"\\x65xtern_weak\""), Ok(Linkage::ExternWeak));
     assert_eq!(linkage_of(AttrMeta::KeyValue, "\"\\u{65}xternal\""), Ok(Linkage::External));
-    assert_eq!(linkage_of_for(AttrMeta::KeyValue, "\"weak\"", true), Ok(Linkage::Weak));
-    assert_eq!(linkage_of_for(AttrMeta::KeyValue, "\"\\x77eak\"", true), Ok(Linkage::Weak));
-    assert_eq!(linkage_of_for(AttrMeta::KeyValue, "\"\\u{77}eak\"", true), Ok(Linkage::Weak));
     assert_eq!(linkage_of(AttrMeta::KeyValue, "\"\\x77eak\""), Err(LinkageRefused::Unsupported { value: Linkage::Weak }));
-    std::println!("linkage: external and extern_weak (including escaped string literals) are read (and weak on wasm64)");
+    std::println!("linkage: external and extern_weak (including escaped string literals) are read");
 }
 
 #[test]
 fn values_blaze_does_not_carry_are_refused_by_name() {
     let refused = [Linkage::AvailableExternally, Linkage::Common, Linkage::Internal, Linkage::LinkOnce, Linkage::LinkOnceOdr, Linkage::Weak, Linkage::WeakOdr];
-    assert!(Linkage::ALL.into_iter().filter(|l| !l.carried()).eq(refused), "the values blaze does not carry on native");
+    assert!(Linkage::ALL.into_iter().filter(|l| !l.carried()).eq(refused), "the values blaze does not carry");
     for value in refused {
         let args = std::format!("\"{}\"", value.written());
         assert_eq!(linkage_of(AttrMeta::KeyValue, &args), Err(LinkageRefused::Unsupported { value }), "{args}");
-        if value == Linkage::Weak {
-            assert_eq!(linkage_of_for(AttrMeta::KeyValue, &args, true), Ok(Linkage::Weak), "{args} on wasm");
-        } else {
-            assert_eq!(linkage_of_for(AttrMeta::KeyValue, &args, true), Err(LinkageRefused::Unsupported { value }), "{args} on wasm");
-        }
     }
     let said = std::format!("{}", LinkageRefused::Unsupported { value: Linkage::Weak });
     assert!(said.starts_with("`#[linkage = \"weak\"]` is not supported yet"), "{said}");
-    std::println!("linkage: the seven definition linkages are refused by name on native (six on wasm)");
+    std::println!("linkage: the seven definition linkages are refused by name");
 }
 
 #[test]
@@ -108,12 +100,12 @@ fn a() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-/// `text` solved as a `no_core` crate `linkage` with `cfg` atoms (as ring_in_body_tests.rs `solved` does ring).
-fn solved_with_cfg(text: &str, cfg: &'static [(&'static str, Option<&'static str>)]) -> &'static Names<'static> {
+/// `text` solved as a `no_core` crate named `crate_name` (as ring_in_body_tests.rs `solved` does ring).
+fn solved_as(crate_name: &'static str, text: &str) -> &'static Names<'static> {
     let text: &'static str = std::boxed::Box::leak(std::format!("#![no_core]\n{text}").into_boxed_str());
     let facts = EnvFacts {
-        crate_name: "linkage",
-        package: Some(("linkage", "0.1.0")),
+        crate_name,
+        package: Some((crate_name, "0.1.0")),
         bin: None,
         seen: SeenRoot::Package,
         read_folder: "/linkage/",
@@ -125,15 +117,15 @@ fn solved_with_cfg(text: &str, cfg: &'static [(&'static str, Option<&'static str
     };
     let sources = OneCrate { text, env: CrateEnv::of(facts, a()).unwrap_or_else(|e| panic!("the crate's environment: {e:?}")) };
     let input = CrateInput {
-        name: "linkage",
-        key: CrateItemKey(ContentId::of("blaze-ladder linkage test crate", b"linkage")),
+        name: crate_name,
+        key: CrateItemKey(ContentId::of("blaze-ladder linkage test crate", crate_name.as_bytes())),
         edition: Edition::E2021,
         implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
         root: ROOT,
         shown_from: "/linkage/",
         features: &[],
         deps: &[],
-        cfg,
+        cfg: &[],
         script: None,
     };
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
@@ -143,8 +135,9 @@ fn solved_with_cfg(text: &str, cfg: &'static [(&'static str, Option<&'static str
     blaze_own::Box::leak_static(blaze_own::Box::new_in(names, a()))
 }
 
+/// `text` solved as a `no_core` crate `linkage` (as ring_in_body_tests.rs `solved` does ring).
 fn solved(text: &str) -> &'static Names<'static> {
-    solved_with_cfg(text, &[])
+    solved_as("linkage", text)
 }
 
 /// `symbols_of` of the item named `name`, as tabled.rs and lazy/fill.rs ask it of a library fn.
@@ -200,43 +193,64 @@ fn a_fn_s_linkage_is_read_by_symbols_of() {
 }
 
 #[test]
-fn wasm64_honours_compiler_builtins_weak_linkage_while_wasm32_and_other_linkages_are_refused() {
-    static WASM64_CFG: [(&str, Option<&str>); 4] = [
-        ("target_family", Some("wasm")),
-        ("target_arch", Some("wasm64")),
-        ("target_os", Some("wasi")),
-        ("target_env", Some("p1")),
-    ];
-    static WASM32_CFG: [(&str, Option<&str>); 4] = [
-        ("target_family", Some("wasm")),
-        ("target_arch", Some("wasm32")),
-        ("target_os", Some("wasi")),
-        ("target_env", Some("p1")),
-    ];
-    let src = "#[unsafe(no_mangle)]\n\
-               #[cfg_attr(not(any(all(windows, target_env = \"gnu\"), target_os = \"cygwin\")), linkage = \"weak\")]\n\
-               pub extern \"C\" fn round(x: f64) -> f64 { x }\n\
-               #[linkage = \"linkonce_odr\"] pub fn once_def() {}\n";
-    let names64 = solved_with_cfg(src, &WASM64_CFG);
-    let round = symbols(names64, "round").unwrap_or_else(|e| panic!("wasm64 round: {e:?}"));
-    assert_eq!(round.export.as_deref(), Some("round"));
-    assert!(!round.extern_weak);
-    match symbols(names64, "once_def") {
+fn compiler_builtins_weak_linkage_is_accepted_while_other_linkages_still_refuse() {
+    let names = solved_as(
+        "compiler_builtins",
+        "#[unsafe(no_mangle)] #[linkage = \"weak\"] pub extern \"C\" fn __rust_enable_lse() {}\n\
+         #[linkage = \"linkonce_odr\"] pub fn bad_once() {}\n",
+    );
+    let lse = symbols(names, "__rust_enable_lse").unwrap_or_else(|e| panic!("__rust_enable_lse: {e:?}"));
+    assert_eq!(lse.export.as_deref(), Some("__rust_enable_lse"));
+    assert!(!lse.extern_weak);
+    match symbols(names, "bad_once") {
         Err(Front2Refusal::Linkage { item, refused: LinkageRefused::Unsupported { value: Linkage::LinkOnceOdr } }) => {
-            assert_eq!(&*item, "once_def");
+            assert_eq!(&*item, "bad_once");
         }
-        Err(other) => panic!("wasm64 `once_def` expected Unsupported(LinkOnceOdr), got {other:?}"),
-        Ok(_) => panic!("wasm64 `once_def` expected Unsupported(LinkOnceOdr), got Ok"),
+        Err(other) => panic!("expected LinkOnceOdr refusal in compiler_builtins, got {other:?}"),
+        Ok(_) => panic!("expected LinkOnceOdr refusal in compiler_builtins, got Ok"),
     }
-    // Control: `wasm32-wasip1` has `target_family = "wasm"` but does NOT use the memory64 backend,
-    // so `#[linkage = "weak"]` must still be refused honestly there.
-    let names32 = solved_with_cfg(src, &WASM32_CFG);
-    match symbols(names32, "round") {
-        Err(Front2Refusal::Linkage { item, refused: LinkageRefused::Unsupported { value: Linkage::Weak } }) => {
-            assert_eq!(&*item, "round");
-        }
-        Err(other) => panic!("wasm32 `round` expected Unsupported(Weak), got {other:?}"),
-        Ok(_) => panic!("wasm32 `round` must refuse #[linkage = \"weak\"]"),
+}
+
+#[test]
+fn macro_and_cfg_attr_extern_weak_linkage_preserve_key_value_meta() {
+    let names = solved(
+        "#![feature(decl_macro, linkage)]\n\
+         macro_rules! weak_lit {\n\
+             ($name:ident) => {\n\
+                 unsafe extern \"C\" {\n\
+                     #[linkage = \"extern_weak\"]\n\
+                     static $name: *const u8;\n\
+                 }\n\
+             };\n\
+         }\n\
+         macro_rules! weak_meta_lit {\n\
+             ($name:ident, $l:literal) => {\n\
+                 unsafe extern \"C\" {\n\
+                     #[linkage = $l]\n\
+                     static $name: *const u8;\n\
+                 }\n\
+             };\n\
+         }\n\
+         pub(crate) macro weak_decl($name:ident) {\n\
+             unsafe extern \"C\" {\n\
+                 #[linkage = \"extern_weak\"]\n\
+                 static $name: *const u8;\n\
+             }\n\
+         }\n\
+         weak_lit!(from_macro_rules_lit);\n\
+         weak_meta_lit!(from_macro_rules_meta, \"extern_weak\");\n\
+         weak_decl!(from_decl_macro);\n\
+         unsafe extern \"C\" {\n\
+             #[cfg_attr(all(), linkage = \"extern_weak\")]\n\
+             static from_cfg_attr_on: *const u8;\n\
+             #[cfg_attr(any(), linkage = \"private\")]\n\
+             static from_cfg_attr_off: *const u8;\n\
+         }\n",
+    );
+    for name in ["from_macro_rules_lit", "from_macro_rules_meta", "from_decl_macro", "from_cfg_attr_on"] {
+        let sym = symbols(names, name).unwrap_or_else(|e| panic!("`{name}` should parse `#[linkage = \"extern_weak\"]`: {e:?}"));
+        assert!(sym.extern_weak, "`{name}` must carry extern_weak linkage");
     }
-    std::println!("linkage: wasm64 honours #[linkage = \"weak\"] on compiler_builtins::round; wasm32 and linkonce_odr are refused");
+    let off = symbols(names, "from_cfg_attr_off").unwrap_or_else(|e| panic!("`from_cfg_attr_off`: {e:?}"));
+    assert!(!off.extern_weak, "cfg-disabled linkage must not set extern_weak");
 }

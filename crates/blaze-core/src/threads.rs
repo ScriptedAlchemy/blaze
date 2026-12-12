@@ -1,9 +1,7 @@
 //! A [`Driver`] on the real file system: a few threads run blocking calls, and the thread that
 //! polls keeps the timers. Portable: the reference the other drivers are tested against. Two
 //! appends to one file in flight at once may land in either order, as with any asynchronous
-//! driver; a state machine that needs their order waits for the first. On WASI (the
-//! wasm32-wasip1 seed, docs/future/bootstrap.md), which has no threads, it starts none: each file
-//! call is made as it is submitted, and a poll waits only for a timer.
+//! driver; a state machine that needs their order waits for the first.
 //!
 //! What may wait on a peer for as long as the peer likes (a process, a listen, a receive, a
 //! send, a connect, a watch on Linux) is an errand, run by a pool of threads that grows to the
@@ -61,11 +59,6 @@ const CONNECTIONS: u32 = 1 << 20;
 /// Why a process or a socket fails here.
 #[cfg(windows)]
 const UNIX_ONLY: &str = "processes and sockets are built on Unix only; Windows' are lane usercode's (AppContainer and job objects)";
-/// Why a process or a socket fails here.
-#[cfg(target_os = "wasi")]
-const UNIX_ONLY: &str = "a process spawn, a kill, a listen, a connect, a receive, a send and a hangup are refused on \
-     WASI (the wasm32-wasip1 seed): it has no processes and no sockets; the seed runs build \
-     scripts and proc macros as wasm modules of its own (docs/future/bootstrap.md)";
 
 /// Values in slots of their own, each named by a [`Tag`] and by a generational handle: what a
 /// driver keeps of the spawns, watches and listens in flight. A handle of one removed, or
@@ -84,14 +77,6 @@ pub mod opening;
 #[allow(unsafe_code, reason = "pthread_get_qos_class_np and pthread_set_qos_class_self_np of the calling thread")]
 pub mod qos;
 
-#[cfg_attr(
-    target_os = "wasi",
-    allow(dead_code, reason = "WASI keeps no spawns, watches or listens")
-)]
-#[cfg_attr(
-    target_os = "wasi",
-    expect(blaze::unwired, reason = "wired off WASI; WASI keeps no spawns, watches or listens")
-)]
 pub(crate) mod tagged {
     use blaze_hash::{FixedState, Map, MapOpts};
     use blaze_mem::{Slab, Tag as MemTag};
@@ -314,14 +299,6 @@ impl<T> Mailbox<T> {
     }
 
     /// The next item, waiting for one; `None` once it is closed and empty.
-    #[cfg_attr(
-        target_os = "wasi",
-        allow(dead_code, reason = "WASI has no IO threads to take file effects")
-    )]
-    #[cfg_attr(
-        target_os = "wasi",
-        expect(blaze::unwired, reason = "wired off WASI, which has no IO threads to take file effects")
-    )]
     fn pop(&self) -> Option<T> {
         let mut state = lock(&self.state);
         loop {
@@ -453,8 +430,6 @@ pub struct Threads {
     workers: Vec<JoinHandle<()>>,
     /// By ticks since `start`.
     timers: Wheel<Tag>,
-    /// None on WASI, which watches nothing.
-    #[cfg(not(target_os = "wasi"))]
     watches: Tagged<Watching>,
     /// Stopped watches kept for the next.
     #[cfg(target_os = "linux")]
@@ -480,11 +455,6 @@ pub struct Threads {
     confine: Option<Arc<dyn Confine>>,
     /// Where each sandboxed spawn gets a directory of its own: the root, or the directory
     /// [`Threads::scratch`] made.
-    #[cfg_attr(target_os = "wasi", allow(dead_code, reason = "WASI refuses every spawn"))]
-    #[cfg_attr(
-        target_os = "wasi",
-        expect(blaze::unwired, reason = "wired off WASI, which refuses every spawn")
-    )]
     spawn_dirs: Arc<Path>,
     #[cfg(unix)]
     spawns: Tagged<Arc<Life>>,
@@ -532,7 +502,6 @@ impl Threads {
         });
         // alloc: once per driver, shared with each spawn's errand.
         let spawn_dirs: Arc<Path> = Arc::from(shared.root.as_path());
-        #[cfg(not(target_os = "wasi"))]
         let workers = (0..threads.max(1))
             .map(|n| {
                 let shared = Arc::clone(&shared); // clone: once per worker, the state it shares.
@@ -544,14 +513,6 @@ impl Threads {
             })
             // alloc: once per driver.
             .collect();
-        // WASI (the wasm32-wasip1 seed) starts no thread: each file effect is made as it is
-        // submitted (`Driver::submit`).
-        #[cfg(target_os = "wasi")]
-        let workers = {
-            _ = threads;
-            // alloc: none, an empty list.
-            Vec::new()
-        };
         // clone: a count of the state the host's threads tell through; alloc: once per driver.
         #[cfg(unix)]
         let host = crate::host::Host::new(Arc::new(HostSink(Arc::clone(&shared))));
@@ -566,7 +527,6 @@ impl Threads {
             ready_ends: 0,
             workers,
             timers: Wheel::new(),
-            #[cfg(not(target_os = "wasi"))]
             watches: Tagged::new(RESERVE),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             // alloc: once per driver.
@@ -618,8 +578,7 @@ impl Threads {
     }
 
     /// The same driver, making each sandboxed spawn's own directory under `dir`, made here,
-    /// as [`crate::Native`]'s other drivers do. On WASI, which refuses every spawn, the
-    /// directory is made and nothing is put in it.
+    /// as [`crate::Native`]'s other drivers do.
     pub fn scratch(mut self, dir: impl Into<PathBuf>) -> io::Result<Threads> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
@@ -662,23 +621,6 @@ impl Threads {
             ready.push(Completion { tag, done: Done::Fired });
             *ends += 1;
         });
-    }
-
-    /// What was told, taken from the mailbox; with nothing told, slept until `until` where a
-    /// timer is due by then. On WASI nothing completes while the driver waits: each file effect
-    /// was told as it was submitted, and there are no threads, watches, processes or sockets.
-    /// So with no timer there is nothing to wait for, and a wait never blocks on the mailbox.
-    /// `until` is already cut to the next timer's deadline by `poll`.
-    #[cfg(target_os = "wasi")]
-    fn take_done(&mut self, until: Deadline) {
-        self.shared.done.take_all(&mut self.inbox, Duration::ZERO);
-        if self.inbox.is_empty() && self.timers.next_deadline().is_some() {
-            let clock = crate::wait::Monotonic::since(self.start);
-            let what = "the threads driver's next timer";
-            if let Err(error) = crate::wait::sleep_until(what, until, &clock) {
-                panic!("{error}");
-            }
-        }
     }
 
     /// Takes in what the threads told.
@@ -1097,7 +1039,6 @@ impl Drop for Threads {
 }
 
 /// Runs the file effects this thread takes off the driver's queue until it is closed.
-#[cfg(not(target_os = "wasi"))]
 fn work_on(shared: &Shared) {
     while let Some(effect) = shared.files.pop() {
         if !work(shared, effect) {
@@ -1106,8 +1047,8 @@ fn work_on(shared: &Shared) {
     }
 }
 
-/// Runs one file effect and tells the driver how it went: on an IO thread, or on WASI, which
-/// has none, on the thread that submits it. `false` once the driver's mailbox is closed.
+/// Runs one file effect on an IO thread and tells the driver how it went. `false` once the
+/// driver's mailbox is closed.
 fn work(shared: &Shared, effect: Effect) -> bool {
     let tag = effect.tag();
     let done = shared.counted(|| {
@@ -1169,12 +1110,14 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
         Effect::Write { file, .. }
         | Effect::WriteUnsynced { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::Allocate { file, .. }
         | Effect::Remove { file, .. }
         | Effect::Prewarm { file, .. } => [Some(file.share()), None],
         Effect::RemoveDir { dir, .. } => [Some(dir.share()), None],
         Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => {
             [Some(from.share()), Some(to.share())]
         }
+        Effect::Swap { a, b, .. } => [Some(a.share()), Some(b.share())],
         Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => {
             [Some(to.share()), None]
         }
@@ -1317,12 +1260,16 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::Barrier { .. }
         | Effect::WriteBack { .. }
         | Effect::Truncate { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
         | Effect::Write { .. }
         | Effect::WriteUnsynced { .. }
-        | Effect::WriteAt { .. } => run_kept_write(root, effect),
+        | Effect::WriteAt { .. }
+        | Effect::WriteMany { .. } => run_kept_write(root, effect),
 
         Effect::Rename { .. }
         | Effect::RenameUnsynced { .. }
+        | Effect::Swap { .. }
         | Effect::Mode { .. }
         | Effect::Seal { .. }
         | Effect::Private { .. }
@@ -1330,6 +1277,7 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::Clone { .. }
         | Effect::CopyData { .. }
         | Effect::Prewarm { .. }
+        | Effect::ReadAdvise { .. }
         | Effect::Link { .. }
         | Effect::Stat { .. }
         | Effect::Lstat { .. } => run_kept_meta(root, effect),
@@ -1346,7 +1294,7 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::MapWrite { .. } => run_kept_dir_map(root, effect),
 
         Effect::Lock { .. } | Effect::Unlock { .. } => {
-            unreachable!("file locks are kept by the driver, which takes each as it is asked for")
+            Err(io::Error::other("file locks are kept by the driver, which takes each as it is asked for"))
         }
         Effect::Timer { .. }
         | Effect::Watch { .. }
@@ -1371,12 +1319,10 @@ fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done>
         | Effect::WriteOut { .. }
         | Effect::Now { .. }
         | Effect::Random { .. }
-        | Effect::Roots { .. } => {
-            unreachable!(
-                "timers, watches, processes, sockets, the standard streams, the clock and \
-                 randomness are kept by the driver"
-            )
-        }
+        | Effect::Roots { .. } => Err(io::Error::other(
+            "timers, watches, processes, sockets, the standard streams, the clock and \
+             randomness are kept by the driver",
+        )),
     }
 }
 
@@ -1412,7 +1358,7 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
             })?;
             Ok(Done::ReadMany(parts))
         }
-        _ => unreachable!("dispatched by run_kept"),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_read")),
     }
 }
 
@@ -1455,6 +1401,16 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             fs::truncate(path, len)?;
             Ok(Done::Truncated)
         }),
+        Effect::Allocate { file, len, .. } => at(root, &file, |path| {
+            fs::allocate(path, len)?;
+            Ok(Done::Allocated)
+        })
+        .map_err(|error| named(&file, &error)),
+        Effect::Discard { file, offset, len, .. } => at(root, &file, |path| {
+            fs::discard(path, offset, len)?;
+            Ok(Done::Discarded)
+        })
+        .map_err(|error| named(&file, &error)),
         Effect::Write { file, bytes, .. } => at(root, &file, |path| {
             // durable: carries out `Effect::Write`, whose asker said why
             fs::write_atomically(path, &bytes)?;
@@ -1469,7 +1425,12 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             fs::write_at(path, offset, &bytes)?;
             Ok(Done::Written)
         }),
-        _ => unreachable!("dispatched by run_kept"),
+        Effect::WriteMany { file, at: offset, chunks, .. } => at(root, &file, |path| {
+            let bytes = fs::write_many(path, offset, &chunks)?;
+            Ok(Done::WrittenMany { bytes })
+        })
+        .map_err(|error| named(&file, &error)),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_write")),
     }
 }
 
@@ -1484,6 +1445,11 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
             at(root, &to, |to| fs::rename_unsynced(from, to))?;
             Ok(Done::Renamed)
         }),
+        Effect::Swap { a, b, .. } => at(root, &a, |pa| {
+            at(root, &b, |pb| fs::swap(pa, pb))?;
+            Ok(Done::Swapped)
+        })
+        .map_err(|error| io::Error::new(error.kind(), format!("swapping {a} and {b}: {error}"))),
         Effect::Mode { file, mode, .. } => at(root, &file, |path| {
             fs::set_mode(path, mode)?;
             Ok(Done::Moded)
@@ -1511,6 +1477,11 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
             let bytes = at(root, &file, |file| fs::prewarm(like, file, crate::PREWARM_MOST))?;
             Ok(Done::Prewarmed { bytes })
         }),
+        Effect::ReadAdvise { file, offset, len, .. } => at(root, &file, |path| {
+            fs::read_advise(path, offset, len)?;
+            Ok(Done::Advised)
+        })
+        .map_err(|error| named(&file, &error)),
         Effect::Link { from, to, .. } => at(root, &from, |from| {
             at(root, &to, |to| fs::link(from, to))?;
             Ok(Done::Linked)
@@ -1519,19 +1490,19 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::Lstat { file, .. } => {
             Ok(Done::Stat(at(root, &file, |path| fs::stat(path, false))?))
         }
-        _ => unreachable!("dispatched by run_kept"),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_meta")),
     }
 }
 
 #[inline(never)]
 fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
     match effect {
-        #[cfg(any(unix, target_os = "wasi"))]
+        #[cfg(unix)]
         Effect::Stamp { files, .. } => {
             crate::journal::stamp_rows(&files)?;
             Ok(Done::Stamped(fs::stamps(root, &files)?))
         }
-        #[cfg(any(unix, target_os = "wasi"))]
+        #[cfg(unix)]
         Effect::Entries { dir, .. } => {
             Ok(Done::Entries(Box::new(at_dir(root, &dir, |path| fs::entries(path, &dir))?)))
         }
@@ -1565,7 +1536,7 @@ fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::MapWrite { file, len, .. } => Ok(Done::MappedWrite(
             at(root, &file, |path| fs::map_write(path, len)).map_err(|error| named(&file, &error))?,
         )),
-        _ => unreachable!("dispatched by run_kept"),
+        _ => Err(io::Error::other("unexpected effect dispatched to run_kept_dir_map")),
     }
 }
 
@@ -1606,13 +1577,13 @@ pub(crate) fn read_link(root: &Path, file: &crate::FileName) -> io::Result<Done>
 
 /// The bytes of the symbolic link `file`'s `target`, as [`Effect::ReadLink`] gives them.
 #[cfg(unix)]
-fn link_bytes(_: &crate::FileName, target: std::path::PathBuf) -> io::Result<Vec<u8>> {
+fn link_bytes(_: &crate::FileName, target: PathBuf) -> io::Result<Vec<u8>> {
     Ok(std::os::unix::ffi::OsStringExt::into_vec(target.into_os_string()))
 }
 
 /// The bytes of the symbolic link `file`'s `target`, as [`Effect::ReadLink`] gives them.
 #[cfg(windows)]
-fn link_bytes(file: &crate::FileName, target: std::path::PathBuf) -> io::Result<Vec<u8>> {
+fn link_bytes(file: &crate::FileName, target: PathBuf) -> io::Result<Vec<u8>> {
     match target.into_os_string().into_string() {
         Ok(target) => Ok(target.replace('\\', "/").into_bytes()),
         // alloc: an error path.
@@ -1621,12 +1592,6 @@ fn link_bytes(file: &crate::FileName, target: std::path::PathBuf) -> io::Result<
             format!("{file}: a link's target that is not UTF-8"),
         )),
     }
-}
-
-/// The bytes of the symbolic link `file`'s `target`, as [`Effect::ReadLink`] gives them.
-#[cfg(target_os = "wasi")]
-fn link_bytes(_: &crate::FileName, target: std::path::PathBuf) -> io::Result<Vec<u8>> {
-    Ok(std::os::wasi::ffi::OsStringExt::into_vec(target.into_os_string()))
 }
 
 /// A connection: its socket, shared with the errands reading and writing it.
@@ -2299,7 +2264,7 @@ impl crate::fsevents::Tell for Sink {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "wasi")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 enum Watching {}
 
 /// Why a flush of a watch not in flight fails.
@@ -2471,7 +2436,7 @@ impl Driver for Threads {
                 Effect::Now { tag } => self.tell(tag, crate::host::wall()),
                 #[cfg(not(unix))]
                 Effect::Random { len, tag } => self.tell(tag, crate::host::random(len)),
-                // Refused by name where `crate::trust` reads no store (Windows, WASI).
+                // Refused by name where `crate::trust` reads no store (Windows).
                 #[cfg(not(unix))]
                 Effect::Roots { cert_file, cert_dir, tag } => self.tell(tag, crate::host::roots(cert_file, cert_dir)),
                 #[cfg(not(unix))]
@@ -2500,23 +2465,11 @@ impl Driver for Threads {
                     // alloc: an error path.
                     self.tell(effect.tag(), Done::Failed(IoError(UNIX_ONLY.into())))
                 }
-                #[cfg(not(target_os = "wasi"))]
                 effect => {
                     self.in_flight += 1;
                     if self.shared.files.push(effect).is_err() {
                         unreachable!(
                             "the IO threads' queue is closed only as the driver is dropped"
-                        );
-                    }
-                }
-                // WASI has no threads: the file call is made here, on the thread that submits
-                // it, and told as an IO thread tells it, for the next poll.
-                #[cfg(target_os = "wasi")]
-                effect => {
-                    self.in_flight += 1;
-                    if !work(&self.shared, effect) {
-                        unreachable!(
-                            "the driver's mailbox is closed only as the driver is dropped"
                         );
                     }
                 }
@@ -2535,10 +2488,7 @@ impl Driver for Threads {
                 .map_or(until, |at| until.min(Deadline::at(Duration::from_nanos(at)))),
             false => Deadline::PASSED,
         };
-        #[cfg(not(target_os = "wasi"))]
         self.shared.done.take_all(&mut self.inbox, until.left(self.start.elapsed()));
-        #[cfg(target_os = "wasi")]
-        self.take_done(until);
         self.take_told();
         self.fire_timers();
         self.in_flight -= self.ready_ends;

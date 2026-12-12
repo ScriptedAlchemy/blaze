@@ -25,8 +25,19 @@
 //! Pure sans-IO, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit allocator only.
 
 use core::alloc::Allocator;
+use core::fmt::Write as _;
 
-use blaze_own::Vec;
+use blaze_cert::bv_lrat::{
+    BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, prove_bv,
+};
+use blaze_cert::cic_ir::CicFn;
+use blaze_cert::cic_solver::{
+    ParamFactKind, ProofCertificate, ProveOpts, ProveVerdict, prove_param_refinement,
+};
+use blaze_cert::pcc::{
+    EffectManifest, VerifiedArtifact, seal_bitvec_lrat, serialize_envelope, verify_pcc_envelope,
+};
+use blaze_own::{AString, AVec, Alloc, Vec, format_in};
 
 use super::{
     SimplifyError,
@@ -35,6 +46,7 @@ use super::{
 use crate::{
     Block, BlockKind, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    cfg::CfgAnalysis,
     func::{ParamKind, SigId},
     op::{Field, Layout},
     verify,
@@ -68,6 +80,358 @@ pub struct SemProofStats {
 pub struct SemProofOutput<A: Allocator> {
     pub func: Func<A>,
     pub stats: SemProofStats,
+}
+
+/// Kernel-minted parameter proof (Rule 74: `verify-once`).
+///
+/// The inner [`ParamProof`] is private and can **only** be minted when either:
+/// - `blaze_cert::cic_solver::prove_param_refinement` produces a `KernelEnv`-verified
+///   [`ProofCertificate`] with zero rogue axioms, or
+/// - `blaze_cert::bv_lrat::prove_bv` + `blaze_cert::pcc::verify_pcc_envelope` produces a
+///   `BLAZE-PCC-V1` [`VerifiedArtifact`].
+#[derive(Debug)]
+pub struct CertifiedParamProof<'a> {
+    proof: ParamProof,
+    cert: ProofCertificate<'a>,
+    pcc_envelope_blake3: Option<[u8; 32]>,
+}
+
+#[inline]
+const fn bv_width_mask(width: u8) -> u64 {
+    if width == 0 {
+        0
+    } else if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+#[inline]
+const fn bv_signed_bounds(width: u8) -> (i64, i64) {
+    if width == 0 {
+        (0, 0)
+    } else if width >= 64 {
+        (i64::MIN, i64::MAX)
+    } else {
+        let half = 1i64 << (width - 1);
+        (-half, half - 1)
+    }
+}
+
+fn format_bv_counterexample<'a>(
+    item_name: &str,
+    fact_desc: &str,
+    cex: &BvCounterexample<'_>,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    let mut msg =
+        format_in!(alloc, "bv-lrat refuted {fact_desc} for `{item_name}`: counterexample [");
+    let mut first = true;
+    for (name, width, val) in cex.bv_values.as_slice() {
+        if !first {
+            msg.push_str(", ");
+        }
+        first = false;
+        let _ = write!(&mut msg, "{}:bv{}={}", name.as_str(), width, val);
+    }
+    for (name, val) in cex.bool_values.as_slice() {
+        if !first {
+            msg.push_str(", ");
+        }
+        first = false;
+        let _ = write!(&mut msg, "{}:bool={}", name.as_str(), val);
+    }
+    msg.push(']');
+    msg
+}
+
+fn seal_and_mint_bv_proof<'a>(
+    item_name: &str,
+    fact_desc: &str,
+    spec_desc: &str,
+    proof: ParamProof,
+    builder: &BvBuilder<'a>,
+    opts: BvOpts,
+    alloc: Alloc<'a>,
+) -> Result<(CertifiedParamProof<'a>, VerifiedArtifact<'a>), AString<'a>> {
+    match prove_bv(builder, opts, alloc) {
+        BvVerdict::Proved(lrat) => {
+            let effects = EffectManifest::pure_total();
+            let envelope = seal_bitvec_lrat(
+                item_name,
+                effects,
+                spec_desc.as_bytes(),
+                lrat.cnf_text.as_bytes(),
+                lrat.cnf_text.as_str(),
+                lrat.lrat_text.as_str(),
+                alloc,
+            );
+            let verified = verify_pcc_envelope(&envelope, &effects, alloc)?;
+            let wire_text = serialize_envelope(&envelope, alloc);
+            let env_hash = verified.envelope_blake3();
+            let fingerprint = u64::from_le_bytes([
+                env_hash[0],
+                env_hash[1],
+                env_hash[2],
+                env_hash[3],
+                env_hash[4],
+                env_hash[5],
+                env_hash[6],
+                env_hash[7],
+            ]);
+            let cert = ProofCertificate {
+                theorem_name: AString::from_str_in(item_name, alloc),
+                export_text: wire_text,
+                axioms: AVec::new_in(alloc),
+                proof_steps: verified.checked_steps(),
+                fuel_used: lrat.conflicts,
+                round_trip_verified: true,
+                fingerprint,
+            };
+            let certified = CertifiedParamProof {
+                proof,
+                cert,
+                pcc_envelope_blake3: Some(env_hash),
+            };
+            Ok((certified, verified))
+        }
+        BvVerdict::Refuted(cex) => Err(format_bv_counterexample(item_name, fact_desc, &cex, alloc)),
+        BvVerdict::BudgetExceeded { conflicts } => Err(format_in!(
+            alloc,
+            "bv-lrat budget exceeded while proving {fact_desc} for `{item_name}` after {conflicts} conflicts"
+        )),
+        BvVerdict::Refused { reason } => Err(format_in!(
+            alloc,
+            "bv-lrat refused {fact_desc} for `{item_name}`: {}",
+            reason.as_str()
+        )),
+    }
+}
+
+impl<'a> CertifiedParamProof<'a> {
+    /// Certifies that entry parameter `param_idx` of `func` is always non-zero under `func`'s
+    /// preconditions inside `KernelEnv`.
+    pub fn certify_non_zero(
+        func: &CicFn<'a>,
+        param_idx: usize,
+        opts: ProveOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, ProveVerdict<'a>> {
+        let Ok(idx_u32) = u32::try_from(param_idx) else {
+            return Err(ProveVerdict::Refused {
+                reason: AString::from_str_in("param_idx overflows u32", alloc),
+            });
+        };
+        match prove_param_refinement(func, idx_u32, ParamFactKind::NonZero, opts, alloc) {
+            ProveVerdict::Proved(cert) => Ok(Self {
+                proof: ParamProof { param_idx, non_zero: true, range: None, no_alias: false },
+                cert,
+                pcc_envelope_blake3: None,
+            }),
+            other => Err(other),
+        }
+    }
+
+    /// Certifies that entry parameter `param_idx` of `func` always lies in inclusive unsigned
+    /// range `[lo, hi]` under `func`'s preconditions inside `KernelEnv`.
+    pub fn certify_range(
+        func: &CicFn<'a>,
+        param_idx: usize,
+        lo: u64,
+        hi: u64,
+        opts: ProveOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, ProveVerdict<'a>> {
+        if lo > hi {
+            return Err(ProveVerdict::Refused {
+                reason: AString::from_str_in("invalid empty range lo > hi", alloc),
+            });
+        }
+        let Ok(idx_u32) = u32::try_from(param_idx) else {
+            return Err(ProveVerdict::Refused {
+                reason: AString::from_str_in("param_idx overflows u32", alloc),
+            });
+        };
+        match prove_param_refinement(func, idx_u32, ParamFactKind::InRange { lo, hi }, opts, alloc)
+        {
+            ProveVerdict::Proved(cert) => Ok(Self {
+                proof: ParamProof {
+                    param_idx,
+                    non_zero: false,
+                    range: Some((lo, hi)),
+                    no_alias: false,
+                },
+                cert,
+                pcc_envelope_blake3: None,
+            }),
+            other => Err(other),
+        }
+    }
+
+    /// Certifies that `param_bv` is always non-zero under `builder`'s bitvector assumptions
+    /// via exact 2's-complement Bitvector CDCL+LRAT and `BLAZE-PCC-V1` envelope auditing
+    /// (Rule 74: minted ONLY after `prove_bv` and `verify_pcc_envelope` return `Ok`).
+    pub fn certify_non_zero_from_bv(
+        item_name: &str,
+        param_idx: u32,
+        param_bv: BvId,
+        builder: &mut BvBuilder<'a>,
+        opts: BvOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<(Self, VerifiedArtifact<'a>), AString<'a>> {
+        let Ok(param_idx_usize) = usize::try_from(param_idx) else {
+            return Err(format_in!(
+                alloc,
+                "param_idx {param_idx} overflows usize for `{item_name}`"
+            ));
+        };
+        let width = builder.term_width(param_bv);
+        if width == 0 || width > 64 {
+            return Err(format_in!(
+                alloc,
+                "invalid bitvector width {width} for param {param_idx} of `{item_name}` (must be 1..=64)"
+            ));
+        }
+        let zero = builder.bv_const(0, width);
+        let goal = builder.cmp(BvCmp::Ne, param_bv, zero);
+        builder.set_goal(goal);
+
+        let fact_desc = format_in!(alloc, "param[{param_idx}]:bv{width} != 0");
+        let spec_desc = format_in!(
+            alloc,
+            "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=NonZero"
+        );
+        let proof = ParamProof {
+            param_idx: param_idx_usize,
+            non_zero: true,
+            range: None,
+            no_alias: false,
+        };
+        seal_and_mint_bv_proof(
+            item_name,
+            fact_desc.as_str(),
+            spec_desc.as_str(),
+            proof,
+            builder,
+            opts,
+            alloc,
+        )
+    }
+
+    /// Certifies that `param_bv` always lies in inclusive range `[lo, hi]` (`Sge`/`Sle` when
+    /// `signed`, `Uge`/`Ule` when `!signed` with `lo >= 0 && hi >= lo`) under `builder`'s
+    /// bitvector assumptions via exact 2's-complement Bitvector CDCL+LRAT and `BLAZE-PCC-V1`
+    /// envelope auditing (Rule 74: minted ONLY after `prove_bv` and `verify_pcc_envelope`
+    /// return `Ok`).
+    pub fn certify_range_from_bv(
+        item_name: &str,
+        param_idx: u32,
+        param_bv: BvId,
+        lo: i64,
+        hi: i64,
+        signed: bool,
+        builder: &mut BvBuilder<'a>,
+        opts: BvOpts,
+        alloc: Alloc<'a>,
+    ) -> Result<(Self, VerifiedArtifact<'a>), AString<'a>> {
+        let Ok(param_idx_usize) = usize::try_from(param_idx) else {
+            return Err(format_in!(
+                alloc,
+                "param_idx {param_idx} overflows usize for `{item_name}`"
+            ));
+        };
+        if lo > hi {
+            return Err(format_in!(
+                alloc,
+                "invalid empty range {lo}..={hi} for param {param_idx} of `{item_name}`"
+            ));
+        }
+        let width = builder.term_width(param_bv);
+        if width == 0 || width > 64 {
+            return Err(format_in!(
+                alloc,
+                "invalid bitvector width {width} for param {param_idx} of `{item_name}` (must be 1..=64)"
+            ));
+        }
+
+        let mask = bv_width_mask(width);
+        let (lo_bits, hi_bits, cmp_ge, cmp_le, param_range) = if signed {
+            let (min_s, max_s) = bv_signed_bounds(width);
+            if lo < min_s || hi > max_s {
+                return Err(format_in!(
+                    alloc,
+                    "signed range {lo}..={hi} out of bv{width} bounds {min_s}..={max_s} for `{item_name}`"
+                ));
+            }
+            let lo_u = lo.cast_unsigned() & mask;
+            let hi_u = hi.cast_unsigned() & mask;
+            let unsigned_range = if lo >= 0 || hi < 0 { Some((lo_u, hi_u)) } else { None };
+            (lo_u, hi_u, BvCmp::Sge, BvCmp::Sle, unsigned_range)
+        } else {
+            let (Ok(lo_u), Ok(hi_u)) = (u64::try_from(lo), u64::try_from(hi)) else {
+                return Err(format_in!(
+                    alloc,
+                    "unsigned range {lo}..={hi} requires lo >= 0 and hi >= lo for `{item_name}`"
+                ));
+            };
+            if hi_u > mask {
+                return Err(format_in!(
+                    alloc,
+                    "unsigned range {lo_u}..={hi_u} exceeds bv{width} max {mask} for `{item_name}`"
+                ));
+            }
+            (lo_u, hi_u, BvCmp::Uge, BvCmp::Ule, Some((lo_u, hi_u)))
+        };
+
+        let lo_bv = builder.bv_const(lo_bits, width);
+        let hi_bv = builder.bv_const(hi_bits, width);
+        let ge = builder.cmp(cmp_ge, param_bv, lo_bv);
+        let le = builder.cmp(cmp_le, param_bv, hi_bv);
+        let goal = builder.pred_and(ge, le);
+        builder.set_goal(goal);
+
+        let sign_tag = if signed { "signed" } else { "unsigned" };
+        let fact_desc = format_in!(alloc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}");
+        let spec_desc = format_in!(
+            alloc,
+            "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=Range({sign_tag},{lo}..={hi})"
+        );
+        let proof = ParamProof {
+            param_idx: param_idx_usize,
+            non_zero: false,
+            range: param_range,
+            no_alias: false,
+        };
+        seal_and_mint_bv_proof(
+            item_name,
+            fact_desc.as_str(),
+            spec_desc.as_str(),
+            proof,
+            builder,
+            opts,
+            alloc,
+        )
+    }
+
+    /// Extracts the kernel-certified [`ParamProof`].
+    #[inline]
+    pub fn param_proof(&self) -> ParamProof {
+        self.proof
+    }
+
+    /// Returns the underlying `KernelEnv`-verified or `BLAZE-PCC-V1`-verified [`ProofCertificate`].
+    #[inline]
+    pub fn certificate(&self) -> &ProofCertificate<'a> {
+        &self.cert
+    }
+
+    /// Returns the `BLAZE-PCC-V1` cryptographic envelope BLAKE3 digest when this proof was minted
+    /// through the Bitvector LRAT + [`VerifiedArtifact`] gate.
+    #[inline]
+    pub fn pcc_envelope_blake3(&self) -> Option<[u8; 32]> {
+        self.pcc_envelope_blake3
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,11 +486,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = v;
     }
-}
-
-#[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL.iter().position(|&o| o == op).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -205,149 +564,32 @@ fn eval_semantic_icmp(
     None
 }
 
-/// Immediate dominators and CFG adjacency for deterministic dominance & loop queries.
-struct DomTree<A: Allocator> {
-    preds: Vec<Vec<u32, A>, A>,
-    succs: Vec<Vec<u32, A>, A>,
-    idom: Vec<u32, A>,
-}
-
-impl<A: Allocator + Copy> DomTree<A> {
-    fn build(view: &View<'_>, alloc: &A) -> Self {
-        let blocks = view.blocks();
-        let mut preds: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-        let mut succs: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, *alloc);
-        for _ in 0..blocks {
-            preds.push(Vec::new_in(*alloc));
-            succs.push(Vec::new_in(*alloc));
-        }
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            let term = view.terminator(Block(b32));
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let tb = to_idx(edge.block);
-                    if let Some(sb) = succs.get_mut(b) {
-                        if !sb.iter().any(|&s| s == edge.block) {
-                            sb.push(edge.block);
-                        }
-                    }
-                    if let Some(pt) = preds.get_mut(tb) {
-                        if !pt.iter().any(|&p| p == b32) {
-                            pt.push(b32);
-                        }
-                    }
-                }
-            });
-        }
-
-        // Iterative DFS postorder from entry block 0.
-        let mut seen = filled(blocks, false, alloc);
-        let mut post: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
-        let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, *alloc);
-        if blocks > 0 {
-            set_at(&mut seen, 0, true);
-            stack.push((0, 0));
-        }
-        while let Some(top) = stack.last_mut() {
-            let b_u32 = top.0;
-            let b = to_idx(b_u32);
-            let idx = top.1;
-            if let Some(&s) = succs.get(b).and_then(|v| v.get(idx)) {
-                top.1 += 1;
-                let si = to_idx(s);
-                if !at_bool(&seen, si) {
-                    set_at(&mut seen, si, true);
-                    stack.push((s, 0));
-                }
-            } else {
-                post.push(b_u32);
-                stack.pop();
-            }
-        }
-
-        let mut rpo: Vec<u32, A> = Vec::with_capacity_in(post.len(), *alloc);
-        for &b in post.iter().rev() {
-            rpo.push(b);
-        }
-        let mut order = filled(blocks, NONE, alloc);
-        for (i, &b) in rpo.iter().enumerate() {
-            set_at(&mut order, to_idx(b), to_u32(i));
-        }
-
-        let mut idom = filled(blocks, NONE, alloc);
-        if blocks > 0 {
-            set_at(&mut idom, 0, 0);
-        }
-        for _ in 0..2 * blocks + 2 {
-            let mut changed = false;
-            for &b in rpo.iter().skip(1) {
-                let bi = to_idx(b);
-                let mut new_idom = NONE;
-                if let Some(bp) = preds.get(bi) {
-                    for &p in bp {
-                        if at_u32(&idom, to_idx(p)) == NONE {
-                            continue;
-                        }
-                        new_idom = match new_idom {
-                            NONE => p,
-                            cur => intersect_dom(&idom, &order, p, cur),
-                        };
-                    }
-                }
-                if new_idom != at_u32(&idom, bi) {
-                    set_at(&mut idom, bi, new_idom);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        Self { preds, succs, idom }
-    }
-
-    #[inline]
-    fn reachable(&self, b: u32) -> bool {
-        at_u32(&self.idom, to_idx(b)) != NONE
-    }
-
-    #[inline]
-    fn dominates(&self, a: u32, mut b: u32) -> bool {
-        if !self.reachable(a) || !self.reachable(b) {
-            return false;
-        }
-        for _ in 0..self.idom.len() {
-            if a == b {
-                return true;
-            }
-            if b == 0 {
-                return false;
-            }
-            b = at_u32(&self.idom, to_idx(b));
-        }
-        false
-    }
-}
-
+/// Checks whether instruction `inst` is a verified `#[blaze::pure]` (`Flags::PURE`) non-void,
+/// non-sret direct `Op::Call` taking zero pointer/compound arguments (total, non-trapping, and
+/// completely independent of memory state — safe to CSE, hoist across arbitrary stores, and
+/// hoist out of any loop body block).
 #[inline]
-fn intersect_dom(idom: &[u32], order: &[u32], mut a: u32, mut b: u32) -> u32 {
-    for _ in 0..2 * idom.len() + 2 {
-        if a == b {
-            return a;
-        }
-        while at_u32(order, to_idx(a)) > at_u32(order, to_idx(b)) {
-            a = at_u32(idom, to_idx(a));
-        }
-        while at_u32(order, to_idx(b)) > at_u32(order, to_idx(a)) {
-            b = at_u32(idom, to_idx(b));
-        }
+fn is_verified_total_pure_call(view: &View<'_>, inst: usize) -> bool {
+    if view.op(inst) != Op::Call {
+        return false;
     }
-    a
+    if !crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::PURE) {
+        return false;
+    }
+    if Ty(at_u16(view.tys, inst)).is_none() {
+        return false;
+    }
+    let at = to_idx(at_u32(view.data, inst));
+    let sig_id = at_u32(view.extra, at + 1);
+    let sig = view.sig(SigId(sig_id));
+    if sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret)) {
+        return false;
+    }
+    !call_takes_ptr(view, inst)
 }
 
-/// Checks whether instruction `inst` is a pure, non-void, non-sret direct `Op::Call`.
+/// Checks whether instruction `inst` is a pure, non-void, non-sret direct `Op::Call` (either
+/// carrying `Flags::PURE` minted from `PureProof`/`FnAttrs::PURE` or approved by `is_pure_callee`).
 #[inline]
 fn is_eligible_pure_call(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) -> bool) -> bool {
     if view.op(inst) != Op::Call {
@@ -359,11 +601,120 @@ fn is_eligible_pure_call(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(
     let at = to_idx(at_u32(view.data, inst));
     let ref_id = at_u32(view.extra, at);
     let sig_id = at_u32(view.extra, at + 1);
-    if !is_pure_callee(ref_id) {
+    let has_pure_flag = crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::PURE);
+    if !has_pure_flag && !is_pure_callee(ref_id) {
         return false;
     }
     let sig = view.sig(SigId(sig_id));
     !sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret))
+}
+
+/// Returns `true` if `Op::Call` at `inst` passes any pointer or compound argument (so the pure
+/// callee may read memory through that pointer/compound and depends on memory state).
+#[inline]
+fn call_takes_ptr(view: &View<'_>, inst: usize) -> bool {
+    let at = to_idx(at_u32(view.data, inst));
+    let argc = to_idx(at_u32(view.extra, at + 2));
+    for k in 0..argc {
+        let arg = to_idx(at_u32(view.extra, at + 3 + k));
+        let ty = Ty(at_u16(view.tys, arg));
+        if ty.is_ptr() || (!ty.is_scalar() && !ty.is_vector()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Conservative check for any instruction that may modify memory or synchronize, invalidating
+/// cached results of memory-reading pure calls.
+#[inline]
+fn op_may_write_mem(view: &View<'_>, inst: usize, is_pure_callee: &impl Fn(u32) -> bool) -> bool {
+    let op = view.op(inst);
+    match op {
+        Op::Store
+        | Op::Memcpy
+        | Op::Memmove
+        | Op::Memset
+        | Op::MaskedStore
+        | Op::Scatter
+        | Op::CallIndirect
+        | Op::Invoke
+        | Op::InvokeIndirect
+        | Op::TailCall
+        | Op::TailCallIndirect
+        | Op::AtomicLoad
+        | Op::AtomicStore
+        | Op::AtomicRmw
+        | Op::Cmpxchg
+        | Op::Fence
+        | Op::Asm
+        | Op::AsmBr
+        | Op::TargetIntrinsic
+        | Op::Suspend
+        | Op::SlotLive
+        | Op::SlotDead
+        | Op::DynAlloca
+        | Op::StackSave
+        | Op::StackRestore => true,
+        Op::Load => crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::VOLATILE),
+        Op::Call => {
+            let at = to_idx(at_u32(view.data, inst));
+            let ref_id = at_u32(view.extra, at);
+            let sig_id = at_u32(view.extra, at + 1);
+            let sig = view.sig(SigId(sig_id));
+            let has_sret =
+                sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret));
+            let has_pure_flag =
+                crate::Flags(at_u8(view.flags, inst)).contains(crate::Flags::PURE) && !has_sret;
+            !has_pure_flag && !is_pure_callee(ref_id)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `op` may trap, panic, diverge, or perform UB before a later instruction in
+/// the same block (preventing non-speculative hoisting of calls past it).
+#[inline]
+fn op_may_trap_or_diverge(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Udiv
+            | Op::Sdiv
+            | Op::Urem
+            | Op::Srem
+            | Op::Call
+            | Op::CallIndirect
+            | Op::Invoke
+            | Op::InvokeIndirect
+            | Op::TailCall
+            | Op::TailCallIndirect
+            | Op::Load
+            | Op::Store
+            | Op::Memcpy
+            | Op::Memmove
+            | Op::Memset
+            | Op::Memcmp
+            | Op::MaskedLoad
+            | Op::MaskedStore
+            | Op::Gather
+            | Op::Scatter
+            | Op::AtomicLoad
+            | Op::AtomicStore
+            | Op::AtomicRmw
+            | Op::Cmpxchg
+            | Op::Asm
+            | Op::AsmBr
+            | Op::TargetIntrinsic
+            | Op::Suspend
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore
+            | Op::Assume
+            | Op::Trap
+            | Op::Unreachable
+            | Op::Resume
+            | Op::Cancelled
+    )
 }
 
 /// Returns whether two `Op::Call` instructions have identical `(ref_id, sig_id, resolved args...)`.
@@ -473,6 +824,63 @@ fn def_block_of(view: &View<'_>, block_of: &[u32], v: usize) -> u32 {
     }
 }
 
+/// Extracts entry [`ParamProof`]s directly from LIR's verified signature `param_facts` and
+/// `ranges` tables (`ParamFactsRec::NONNULL`, `ParamFactsRec::NOALIAS`, non-wrapping `RangeRec`).
+pub fn extract_param_proofs_from_view<A: Allocator + Copy>(
+    view: &View<'_>,
+    alloc: A,
+) -> Vec<ParamProof, A> {
+    let mut out: Vec<ParamProof, A> = Vec::new_in(alloc);
+    if view.blocks() == 0 {
+        return out;
+    }
+    let sig = view.sig(SigId(view.head.sig));
+    let entry_params = view.params(Block(0)).len();
+    for (param_idx, prec) in sig.params.iter().enumerate() {
+        if param_idx >= entry_params {
+            break;
+        }
+        let Some(fact_idx) = prec.facts.checked_sub(1) else {
+            continue;
+        };
+        let Some(&facts) = view.param_facts.get(to_idx(fact_idx)) else {
+            continue;
+        };
+        let mut non_zero = (facts.bits & crate::func::ParamFactsRec::NONNULL) != 0;
+        let no_alias = (facts.bits & crate::func::ParamFactsRec::NOALIAS) != 0;
+        let range = facts
+            .range
+            .checked_sub(1)
+            .and_then(|ri| view.ranges.get(to_idx(ri)))
+            .and_then(|r| {
+                if r.start <= r.end {
+                    let lo = u64::try_from(r.start).ok()?;
+                    let hi = u64::try_from(r.end).ok()?;
+                    if lo >= 1 {
+                        non_zero = true;
+                    }
+                    Some((lo, hi))
+                } else {
+                    None
+                }
+            });
+        if non_zero || no_alias || range.is_some() {
+            out.push(ParamProof { param_idx, non_zero, range, no_alias });
+        }
+    }
+    out
+}
+
+/// Applies Rust-semantic parameter proofs automatically extracted from LIR's `param_facts` table
+/// together with verified `Flags::PURE` (`#[blaze::pure]` `PureProof`) call GVN + LICM.
+pub fn apply_semantic_proofs_auto<A: Allocator + Copy>(
+    view: View<'_>,
+    alloc: A,
+) -> Result<SemProofOutput<A>, SimplifyError> {
+    let proofs = extract_param_proofs_from_view(&view, alloc);
+    apply_semantic_proofs(view, proofs.as_slice(), |_| false, alloc)
+}
+
 /// Applies Rust-semantic parameter proofs (`NonZero`, enum niche `[lo, hi]` ranges, `NoAlias`)
 /// and pure / `#![blaze::sans_io]` call GVN + LICM, then runs `dead` and `verify`.
 pub fn apply_semantic_proofs<A: Allocator + Copy>(
@@ -481,6 +889,8 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     is_pure_callee: impl Fn(u32) -> bool,
     alloc: A,
 ) -> Result<SemProofOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 || len == 0 {
@@ -502,7 +912,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // Build exact dominator tree + predecessor/successor lists.
-    let dom = DomTree::build(&view, &alloc);
+    let dom = CfgAnalysis::build(&view, alloc);
 
     // -------------------------------------------------------------------------
     // Phase 1: Seed entry parameter proofs & propagate through `Zext`/`Freeze`.
@@ -574,7 +984,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
 
     for b in 0..blocks {
         let b32 = to_u32(b);
-        if !dom.reachable(b32) {
+        if !dom.is_reachable(b32) {
             continue;
         }
         for inst in view.block(Block(b32)) {
@@ -645,37 +1055,56 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // Build dominator-tree preorder so every dominator is processed before its dominated blocks.
-    let mut dom_children: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
-    for _ in 0..blocks {
-        dom_children.push(Vec::new_in(alloc));
-    }
-    for b in 1..blocks {
-        let p = at_u32(&dom.idom, b);
-        if p != NONE {
-            if let Some(dc) = dom_children.get_mut(to_idx(p)) {
-                dc.push(to_u32(b));
-            }
-        }
-    }
-    let mut dom_order: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    let mut dstack: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-    dstack.push(0);
+    let mut dom_order = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    let mut dstack = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { dstack.push(0) };
     while let Some(b) = dstack.pop() {
-        dom_order.push(b);
-        if let Some(dc) = dom_children.get(to_idx(b)) {
-            for &child in dc.iter().rev() {
-                dstack.push(child);
-            }
+        with alloc = wave_alloc { dom_order.push(b) };
+        for &child in dom.dom_children(b).iter().rev() {
+            with alloc = wave_alloc { dstack.push(child) };
         }
     }
 
-    for &b in &dom_order {
+    let mut local_mem_pure_calls = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    for &b in dom_order.iter() {
+        local_mem_pure_calls.clear();
         for inst in view.block(Block(b)) {
+            if op_may_write_mem(&view, inst, &is_pure_callee) {
+                local_mem_pure_calls.clear();
+            }
             if !is_eligible_pure_call(&view, inst, &is_pure_callee) {
                 continue;
             }
-            // Walk up the dominator chain starting at `b` (covering same block, all dominators,
-            // and entry block `0`) to find an identical earlier pure call.
+            if call_takes_ptr(&view, inst) {
+                // Memory-reading pure calls may only GVN against an identical earlier call in the
+                // same block with NO intervening memory write!
+                let mut found = NONE;
+                for &prev in local_mem_pure_calls.iter() {
+                    if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
+                        found = prev;
+                        break;
+                    }
+                }
+                if found != NONE {
+                    set_at(&mut alias, inst, found);
+                    set_at(&mut removed, inst, true);
+                    stats.pure_calls_deduped += 1;
+                } else {
+                    with alloc = wave_alloc { local_mem_pure_calls.push(to_u32(inst)) };
+                }
+                continue;
+            }
+            // Value-only pure calls (zero pointer arguments) depend solely on their SSA operands:
+            // walk up the dominator chain starting at `b` to find an identical earlier pure call.
             let mut found = NONE;
             let mut cur = b;
             for _ in 0..blocks {
@@ -703,7 +1132,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 4: Pure-Call LICM (natural loop detection & preheader hoisting).
+    // Phase 4: Non-Speculative Pure-Call LICM (natural loop header -> Jump preheader).
     // -------------------------------------------------------------------------
     // Per block `pre`, list of original instruction indices to hoist right before `pre`'s terminator.
     let mut hoist_into: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(blocks, alloc);
@@ -711,34 +1140,38 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         hoist_into.push(Vec::new_in(alloc));
     }
     // Original block or hoisted target block of each instruction (updated as instructions hoist).
-    let mut effective_block = Vec::with_capacity_in(len, alloc);
+    let mut effective_block = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
+        move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+    );
     for v in 0..len {
-        effective_block.push(def_block_of(&view, &block_of, v));
+        with alloc = wave_alloc { effective_block.push(def_block_of(&view, &block_of, v)) };
     }
     let mut hoisted = filled(len, false, &alloc);
 
     for h in 1..blocks {
         let h_u32 = to_u32(h);
-        if !dom.reachable(h_u32) {
+        if !dom.is_reachable(h_u32) {
             continue;
         }
         // Identify back-edges (preds dominated by `h`) and outside entry edges.
-        let mut back_preds: Vec<u32, A> = Vec::new_in(alloc);
+        let mut back_preds = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         let mut outside_pre = NONE;
         let mut multiple_outside = false;
-        if let Some(hp) = dom.preds.get(h) {
-            for &p in hp {
-                if !dom.reachable(p) {
-                    continue;
-                }
-                if dom.dominates(h_u32, p) {
-                    back_preds.push(p);
-                } else if outside_pre == NONE {
-                    outside_pre = p;
-                } else {
-                    multiple_outside = true;
-                    break;
-                }
+        for &p in dom.preds(h_u32) {
+            if !dom.is_reachable(p) {
+                continue;
+            }
+            if dom.dominates(h_u32, p) {
+                with alloc = wave_alloc { back_preds.push(p) };
+            } else if outside_pre == NONE {
+                outside_pre = p;
+            } else {
+                multiple_outside = true;
+                break;
             }
         }
         if back_preds.is_empty() || outside_pre == NONE || multiple_outside {
@@ -749,16 +1182,24 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
         }
         let pre = to_idx(outside_pre);
         let pre_term = view.terminator(Block(outside_pre));
+        // Require unconditional `Jump` from `outside_pre` into `h_u32` so hoisting into
+        // `outside_pre` is NEVER speculative across a conditional branch!
+        if view.op(pre_term) != Op::Jump {
+            continue;
+        }
 
         // Compute the natural loop body by backward walk from `back_preds` stopping at `h`.
         let mut in_loop = filled(blocks, false, &alloc);
-        let mut lwork: Vec<u32, A> = Vec::new_in(alloc);
+        let mut lwork = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         set_at(&mut in_loop, h, true);
-        for &bp in &back_preds {
+        for &bp in back_preds.iter() {
             let bpi = to_idx(bp);
             if !at_bool(&in_loop, bpi) {
                 set_at(&mut in_loop, bpi, true);
-                lwork.push(bp);
+                with alloc = wave_alloc { lwork.push(bp) };
             }
         }
         let mut reducible = true;
@@ -767,16 +1208,14 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 reducible = false;
                 break;
             }
-            if let Some(cp) = dom.preds.get(to_idx(cur)) {
-                for &p in cp {
-                    if !dom.reachable(p) {
-                        continue;
-                    }
-                    let pi = to_idx(p);
-                    if !at_bool(&in_loop, pi) {
-                        set_at(&mut in_loop, pi, true);
-                        lwork.push(p);
-                    }
+            for &p in dom.preds(cur) {
+                if !dom.is_reachable(p) {
+                    continue;
+                }
+                let pi = to_idx(p);
+                if !at_bool(&in_loop, pi) {
+                    set_at(&mut in_loop, pi, true);
+                    with alloc = wave_alloc { lwork.push(p) };
                 }
             }
         }
@@ -784,31 +1223,109 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
             continue;
         }
 
-        // Collect blocks executing unconditionally on every loop iteration:
-        // header `h`, plus the unique in-loop successor `body` of `h` if `h` has exactly one.
-        let mut hoist_blocks: Vec<u32, A> = Vec::new_in(alloc);
-        hoist_blocks.push(h_u32);
-        let mut unique_body = NONE;
-        let mut body_count = 0u32;
-        if let Some(hs) = dom.succs.get(h) {
-            for &s in hs {
-                if at_bool(&in_loop, to_idx(s)) && s != h_u32 {
-                    unique_body = s;
-                    body_count += 1;
+        // Check whether ANY instruction in the loop body may write memory (blocking LICM for
+        // pointer-taking pure calls).
+        let mut loop_writes_mem = false;
+        'mem_scan: for b_idx in 0..blocks {
+            if !at_bool(&in_loop, b_idx) {
+                continue;
+            }
+            for inst in view.block(Block(to_u32(b_idx))) {
+                if op_may_write_mem(&view, inst, &is_pure_callee) {
+                    loop_writes_mem = true;
+                    break 'mem_scan;
                 }
             }
         }
-        if body_count == 1 && dom.dominates(h_u32, unique_body) {
-            hoist_blocks.push(unique_body);
+
+        // Only hoist calls from header `h_u32` (guaranteed to execute unconditionally on every
+        // entry from `outside_pre`), and stop scanning at the first instruction that may trap,
+        // diverge, or depend on an earlier check/side-effect. NEVER speculatively hoist a
+        // potentially-trapping or pointer-reading call out of a 0-trip loop body!
+        for inst in view.block(Block(h_u32)) {
+            if at_bool(&removed, inst) || at_bool(&hoisted, inst) {
+                continue;
+            }
+            if !is_eligible_pure_call(&view, inst, &is_pure_callee) {
+                if op_may_trap_or_diverge(view.op(inst)) {
+                    break;
+                }
+                continue;
+            }
+            let takes_ptr = call_takes_ptr(&view, inst);
+            if takes_ptr && loop_writes_mem {
+                // Can't hoist a memory-reading call out of a loop that writes memory, and because
+                // the call itself may trap, stop hoisting later calls past it.
+                break;
+            }
+            let at = to_idx(at_u32(view.data, inst));
+            let argc = to_idx(at_u32(view.extra, at + 2));
+            let mut all_invariant = true;
+            for k in 0..argc {
+                let arg = to_idx(resolve_alias(&alias, at_u32(view.extra, at + 3 + k)));
+                let arg_blk = at_u32(&effective_block, arg);
+                if at_bool(&in_loop, to_idx(arg_blk)) {
+                    all_invariant = false;
+                    break;
+                }
+                // Ensure `arg` is defined strictly before `pre`'s terminator so hoisting into
+                // `pre` preserves SSA dominance.
+                if arg_blk == outside_pre {
+                    if !at_bool(&hoisted, arg) && arg >= pre_term {
+                        all_invariant = false;
+                        break;
+                    }
+                } else if !dom.dominates(arg_blk, outside_pre) {
+                    all_invariant = false;
+                    break;
+                }
+            }
+            if !all_invariant {
+                // This pure call stays in `h_u32` and may trap; do not hoist later calls past it.
+                break;
+            }
+
+            // If an identical value-only pure call already exists in `pre` (or was already hoisted
+            // into `pre`), deduplicate against it instead of emitting a duplicate.
+            let mut dup_in_pre = NONE;
+            if !takes_ptr && let Some(pre_calls) = block_pure_calls.get(pre) {
+                for &prev in pre_calls {
+                    if same_call_signature_and_args(&view, to_idx(prev), inst, &alias) {
+                        dup_in_pre = prev;
+                        break;
+                    }
+                }
+            }
+            if dup_in_pre != NONE {
+                set_at(&mut alias, inst, dup_in_pre);
+                set_at(&mut removed, inst, true);
+                stats.pure_calls_deduped += 1;
+            } else {
+                set_at(&mut hoisted, inst, true);
+                set_at(&mut effective_block, inst, outside_pre);
+                if let Some(hi_vec) = hoist_into.get_mut(pre) {
+                    hi_vec.push(to_u32(inst));
+                }
+                if !takes_ptr && let Some(bpc) = block_pure_calls.get_mut(pre) {
+                    bpc.push(to_u32(inst));
+                }
+                stats.pure_calls_hoisted += 1;
+            }
         }
 
-        // Scan eligible pure calls in `hoist_blocks` in deterministic order.
-        for &hb in &hoist_blocks {
-            for inst in view.block(Block(hb)) {
+        // Phase 4b: Verified `#[blaze::pure]` (`Flags::PURE`) value-only calls are total
+        // (`EffectSet::PURE`: zero panic/trap, zero diverge, zero memory reads/writes), so they
+        // hoist safely out of ANY block in the natural loop body even across arbitrary memory
+        // stores!
+        for b_idx in 0..blocks {
+            if !at_bool(&in_loop, b_idx) {
+                continue;
+            }
+            for inst in view.block(Block(to_u32(b_idx))) {
                 if at_bool(&removed, inst) || at_bool(&hoisted, inst) {
                     continue;
                 }
-                if !is_eligible_pure_call(&view, inst, &is_pure_callee) {
+                if !is_verified_total_pure_call(&view, inst) {
                     continue;
                 }
                 let at = to_idx(at_u32(view.data, inst));
@@ -821,8 +1338,6 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                         all_invariant = false;
                         break;
                     }
-                    // Ensure `arg` is defined strictly before `pre`'s terminator so hoisting into
-                    // `pre` preserves SSA dominance.
                     if arg_blk == outside_pre {
                         if !at_bool(&hoisted, arg) && arg >= pre_term {
                             all_invariant = false;
@@ -836,9 +1351,6 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
                 if !all_invariant {
                     continue;
                 }
-
-                // If an identical pure call already exists in `pre` (or was already hoisted into
-                // `pre`), deduplicate against it instead of emitting a duplicate.
                 let mut dup_in_pre = NONE;
                 if let Some(pre_calls) = block_pure_calls.get(pre) {
                     for &prev in pre_calls {
@@ -934,7 +1446,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
 
             if let Some(res) = folded_icmp.get(inst).copied().flatten() {
                 let idx = to_u32(func.ops.len());
-                func.ops.push(op_byte(Op::Iconst));
+                func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(0);
                 func.tys.push(Ty::I1.0);
                 func.data.push(u32::from(res));
@@ -966,7 +1478,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
     if need_cold_unreach {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(block_kind_byte(BlockKind::Cold));
-        func.ops.push(op_byte(Op::Unreachable));
+        func.ops.push(Op::Unreachable.to_byte());
         func.flags.push(0);
         func.tys.push(Ty::NONE.0);
         func.data.push(0);
@@ -1218,7 +1730,7 @@ fn emit_switch_with_unreachable_default<A: Allocator>(
     }
 
     let idx = to_u32(func.ops.len());
-    func.ops.push(op_byte(Op::Switch));
+    func.ops.push(Op::Switch.to_byte());
     func.flags.push(at_u8(view.flags, inst));
     func.tys.push(at_u16(view.tys, inst));
     func.data.push(dst);
@@ -1388,12 +1900,16 @@ mod tests {
         fb.ret(&[res]);
         let pure_f = fb.finish_checked().unwrap();
 
-        // Caller `caller(x: i64, n: i64) -> i64`:
+        // Caller `caller(x: i64, n: i64) -> i64` (rotated loop with preheader guard `0 < n`):
         //   let mut acc = 0;
-        //   for i in 0..n {
-        //       let a = f(x);
-        //       let b = f(x);
-        //       acc += a + b;
+        //   if 0 < n {
+        //       // preheader -> do-while header:
+        //       do {
+        //           let a = f(x);
+        //           let b = f(x);
+        //           acc += a + b;
+        //           i += 1;
+        //       } while i < n;
         //   }
         //   acc
         let mut cb = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -1406,31 +1922,33 @@ mod tests {
         cb.set_signature(c_sig);
         let callee_sig = cb.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         let f_ref = cb.reference(RefKind::Func, 0);
-        let [entry, header, body, exit] = [(); 4].map(|_| cb.create_block(BlockKind::Normal));
+        let [entry, preheader, header, exit] = [(); 4].map(|_| cb.create_block(BlockKind::Normal));
 
         cb.begin(entry);
         let x = cb.param(Ty::I64);
         let n = cb.param(Ty::I64);
         let zero = cb.iconst(Ty::I64, 0);
+        let has_trips = cb.icmp(IntCond::Ult, zero, n);
+        cb.br(Flags::NONE, has_trips, (preheader, &[]), (exit, &[zero]));
+
+        cb.begin(preheader);
         cb.jump((header, &[zero, zero]));
 
         cb.begin(header);
         let i = cb.param(Ty::I64);
         let acc = cb.param(Ty::I64);
-        let keep = cb.icmp(IntCond::Ult, i, n);
-        cb.br(Flags::NONE, keep, (body, &[]), (exit, &[]));
-
-        cb.begin(body);
         let c1 = cb.call(Flags::NONE, f_ref, callee_sig, &[x]);
         let c2 = cb.call(Flags::NONE, f_ref, callee_sig, &[x]);
         let pair = cb.binary(Op::Add, Flags::NONE, c1, c2);
         let acc2 = cb.binary(Op::Add, Flags::NONE, acc, pair);
         let one = cb.iconst(Ty::I64, 1);
         let i2 = cb.binary(Op::Add, Flags::NONE, i, one);
-        cb.jump((header, &[i2, acc2]));
+        let keep = cb.icmp(IntCond::Ult, i2, n);
+        cb.br(Flags::NONE, keep, (header, &[i2, acc2]), (exit, &[acc2]));
 
         cb.begin(exit);
-        cb.ret(&[acc]);
+        let out_acc = cb.param(Ty::I64);
+        cb.ret(&[out_acc]);
 
         let caller = cb.finish_checked().unwrap();
 
@@ -1446,9 +1964,9 @@ mod tests {
             }
         }
         assert_eq!(calls.len(), 1, "exactly one pure call must remain");
-        assert!(ov.block(Block(0)).contains(&calls[0]), "surviving pure call must be hoisted into entry/preheader");
+        assert!(ov.block(Block(1)).contains(&calls[0]), "surviving pure call must be hoisted into preheader");
 
-        // Verify via `eval::run_calls_in` that values match AND `f(x)` runs ONCE instead of `2 * N` times!
+        // Verify via `eval::run_calls_in` that values match AND `f(x)` runs 0 times for n=0, ONCE for n>0!
         struct CountingBodies<'a> {
             pure_f: &'a Func<TestHeap>,
             calls: Cell<u32>,
@@ -1464,7 +1982,7 @@ mod tests {
             }
         }
 
-        for &(xv, nv) in &[(10u128, 5u128), (4, 8), (0, 3), (7, 1)] {
+        for &(xv, nv) in &[(10u128, 0u128), (10, 5), (4, 8), (0, 3), (7, 1)] {
             let orig_bodies = CountingBodies { pure_f: &pure_f, calls: Cell::new(0) };
             let Outcome::Returned(orig_ret) =
                 eval::run_calls_in(caller.view(), ROOT, &[Val::Int(xv), Val::Int(nv)], 100_000, &orig_bodies, TestHeap)
@@ -1482,7 +2000,469 @@ mod tests {
                 panic!("opt did not return");
             };
             assert_eq!(opt_ret, orig_ret, "hoisted result mismatch for x={xv}, n={nv}");
-            assert_eq!(opt_bodies.calls.get(), 1, "hoisted loop must execute f(x) exactly ONCE");
+            let want_calls = if nv == 0 { 0 } else { 1 };
+            assert_eq!(opt_bodies.calls.get(), want_calls, "hoisted loop must execute f(x) {want_calls} time(s)");
         }
+    }
+
+    #[test]
+    fn certified_non_zero_elides_zero_guard_only_after_kernel_proof() {
+        use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicFn, CicTy};
+        use blaze_cert::lean_kernel::DEFAULT_ALLOWED_AXIOMS;
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // 1. Negative control: without `requires x >= 1`, `KernelEnv` MUST refuse to mint `NonZero`.
+        let mut unconstrained = CicFn::new_in("unconstrained", CicTy::Uint(64), cert_alloc);
+        let up0 = unconstrained.add_param("x", CicTy::Uint(64));
+        let ux = unconstrained.push_expr(CicExpr::Param(up0));
+        unconstrained.set_body(ux);
+        let bad = CertifiedParamProof::certify_non_zero(
+            &unconstrained,
+            0,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(
+            matches!(bad, Err(ProveVerdict::Refuted(_))),
+            "unconstrained x must be refuted for NonZero, got {bad:?}"
+        );
+
+        // 2. Positive proof: `requires x >= 1 => NonZero(x)` verified by `KernelEnv`.
+        let mut constrained = CicFn::new_in("requires_ge_one", CicTy::Uint(64), cert_alloc);
+        let p0 = constrained.add_param("x", CicTy::Uint(64));
+        let x = constrained.push_expr(CicExpr::Param(p0));
+        let one = constrained.push_expr(CicExpr::UintLit(1));
+        let ge_one = constrained.push_expr(CicExpr::BinOp { op: CicBinOp::Ge, lhs: x, rhs: one });
+        constrained.add_requires(ge_one);
+        constrained.set_body(x);
+
+        let certified = CertifiedParamProof::certify_non_zero(
+            &constrained,
+            0,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("KernelEnv must prove requires x >= 1 => NonZero(x)");
+        assert!(certified.param_proof().non_zero);
+        assert!(certified.certificate().round_trip_verified);
+        for ax in certified.certificate().axioms.iter() {
+            assert!(
+                DEFAULT_ALLOWED_AXIOMS.contains(&ax.as_str()),
+                "rogue axiom `{ax}` in NonZero certificate"
+            );
+        }
+
+        // 3. Build LIR: `if nz == 0 { trap(1); } return 100 / nz;` and run certified `semproof`.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, trap_zero, body] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let nz = b.param(Ty::I64);
+        let z = b.iconst(Ty::I64, 0);
+        let is_zero = b.icmp(IntCond::Eq, nz, z);
+        b.br(Flags::NONE, is_zero, (trap_zero, &[]), (body, &[]));
+        b.begin(trap_zero);
+        b.trap(1);
+        b.begin(body);
+        let k100 = b.iconst(Ty::I64, 100);
+        let q = b.binary(Op::Udiv, Flags::NONE, k100, nz);
+        b.ret(&[q]);
+        let func = b.finish_checked().unwrap();
+
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
+            func.view(),
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
+            cert_alloc,
+        );
+
+        assert_eq!(out.stats.nonzero_guards_elided, 1, "certified NonZero guard must be elided");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Trap),
+            "explicit zero-guard Op::Trap must be eliminated"
+        );
+        match &cert {
+            super::super::cert_validate::LirCertOutcome::Certified(cert) => {
+                assert!(cert.round_trip_verified, "fresh-kernel .export round-trip must pass");
+                assert!(!cert.export_text.is_empty());
+            }
+            other => panic!("expected certified semproof equivalence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn certified_range_elides_bounds_check_and_rejects_tighter_range() {
+        use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicFn, CicTy};
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // Function with `requires tag <= 3`.
+        let mut cic = CicFn::new_in("tag_le_3", CicTy::Uint(64), cert_alloc);
+        let p0 = cic.add_param("tag", CicTy::Uint(64));
+        let tag = cic.push_expr(CicExpr::Param(p0));
+        let three = cic.push_expr(CicExpr::UintLit(3));
+        let le_three = cic.push_expr(CicExpr::BinOp { op: CicBinOp::Le, lhs: tag, rhs: three });
+        cic.add_requires(le_three);
+        cic.set_body(tag);
+
+        // Negative control: `InRange { lo: 0, hi: 2 }` fails on `tag = 3`.
+        let bad = CertifiedParamProof::certify_range(
+            &cic,
+            0,
+            0,
+            2,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(
+            matches!(bad, Err(ProveVerdict::Refuted(_))),
+            "tag <= 3 must refute InRange(0..=2), got {bad:?}"
+        );
+
+        // Positive proof: `InRange { lo: 0, hi: 3 }`.
+        let certified = CertifiedParamProof::certify_range(
+            &cic,
+            0,
+            0,
+            3,
+            ProveOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("KernelEnv must prove requires tag <= 3 => InRange(0..=3)");
+        assert_eq!(certified.param_proof().range, Some((0, 3)));
+
+        // Build LIR: `if tag > 3 { unreachable; } return tag + 1;`
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, oob_blk, ok_blk] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let t = b.param(Ty::I64);
+        let k3 = b.iconst(Ty::I64, 3);
+        let oob = b.icmp(IntCond::Ugt, t, k3);
+        b.br(Flags::NONE, oob, (oob_blk, &[]), (ok_blk, &[]));
+        b.begin(oob_blk);
+        b.unreachable();
+        b.begin(ok_blk);
+        let k1 = b.iconst(Ty::I64, 1);
+        let res = b.binary(Op::Add, Flags::NONE, t, k1);
+        b.ret(&[res]);
+        let func = b.finish_checked().unwrap();
+
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
+            func.view(),
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
+            cert_alloc,
+        );
+
+        assert_eq!(out.stats.range_checks_elided, 1, "certified range check must be elided");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Unreachable),
+            "dead OOB unreachable block must be eliminated"
+        );
+        assert!(
+            cert.is_certified(),
+            "certified range optimization must be symbolically verified, got {:?}",
+            cert
+        );
+    }
+
+    #[test]
+    fn bv_lrat_certifies_bitmask_non_zero_and_feeds_semproof() {
+        use blaze_cert::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvOpts};
+        use blaze_cert::pcc::{CertKind, EffectManifest};
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // Precondition: `(x & 1) == 1` on `u32` (odd number => guaranteed non-zero).
+        let mut bv = BvBuilder::new_in(cert_alloc);
+        let x = bv.add_bv_var("x", 32);
+        let one = bv.bv_const(1, 32);
+        let lsb = bv.bv_bin(BvBinOp::BitAnd, x, one);
+        let is_odd = bv.cmp(BvCmp::Eq, lsb, one);
+        bv.add_assume(is_odd);
+
+        let (certified, verified) = CertifiedParamProof::certify_non_zero_from_bv(
+            "odd_u32_nonzero",
+            0,
+            x,
+            &mut bv,
+            BvOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("BV-LRAT + BLAZE-PCC-V1 must certify `(x & 1) == 1 => x != 0`");
+
+        assert_eq!(verified.item(), "odd_u32_nonzero");
+        assert_eq!(verified.kind(), CertKind::BitVecLrat);
+        assert_eq!(verified.effects(), EffectManifest::pure_total());
+        assert!(verified.checked_steps() > 0, "LRAT TCB checker must check proof steps");
+        assert!(certified.param_proof().non_zero);
+        assert_eq!(certified.param_proof().param_idx, 0);
+        assert!(certified.certificate().round_trip_verified);
+        assert!(certified.certificate().axioms.is_empty());
+        assert_eq!(certified.pcc_envelope_blake3(), Some(verified.envelope_blake3()));
+
+        // Build LIR: `if x == 0 { trap(1); } return 100 / x;` on `i32` and feed LRAT proof token.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let [entry, trap_zero, body] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let px = b.param(Ty::I32);
+        let z = b.iconst(Ty::I32, 0);
+        let is_zero = b.icmp(IntCond::Eq, px, z);
+        b.br(Flags::NONE, is_zero, (trap_zero, &[]), (body, &[]));
+        b.begin(trap_zero);
+        b.trap(1);
+        b.begin(body);
+        let k100 = b.iconst(Ty::I32, 100);
+        let q = b.binary(Op::Udiv, Flags::NONE, k100, px);
+        b.ret(&[q]);
+        let func = b.finish_checked().unwrap();
+
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
+            func.view(),
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
+            cert_alloc,
+        );
+
+        assert_eq!(out.stats.nonzero_guards_elided, 1, "BV-LRAT NonZero guard must be elided");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Trap),
+            "div-by-zero Op::Trap must be deleted using BV-LRAT proof"
+        );
+        assert!(
+            cert.is_certified(),
+            "semproof rewrite consuming BV-LRAT NonZero proof must certify, got {:?}",
+            cert
+        );
+
+        for &odd_v in &[1u128, 3, 5, 7, 99, 101] {
+            let Outcome::Returned(orig) =
+                eval::run_in(func.view(), &[Val::Int(odd_v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("orig did not return for x={odd_v}");
+            };
+            let Outcome::Returned(opt) =
+                eval::run_in(ov, &[Val::Int(odd_v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("opt did not return for x={odd_v}");
+            };
+            assert_eq!(orig, opt, "mismatch for odd x={odd_v}");
+        }
+    }
+
+    #[test]
+    fn bv_lrat_rejects_false_non_zero_and_certifies_exact_range() {
+        use blaze_cert::bv_lrat::{BvBinOp, BvBuilder, BvCmp, BvOpts};
+        use blaze_cert::pcc::{CertKind, EffectManifest};
+        use blaze_own::Erased;
+
+        let erased = Erased::new(TestHeap);
+        let cert_alloc = erased.handle();
+
+        // 1. Negative control: `(x & 1) == 0` (even) allows `x == 0`, so NonZero MUST be rejected.
+        let mut bv_even = BvBuilder::new_in(cert_alloc);
+        let xe = bv_even.add_bv_var("x", 32);
+        let one_e = bv_even.bv_const(1, 32);
+        let zero_e = bv_even.bv_const(0, 32);
+        let lsb_e = bv_even.bv_bin(BvBinOp::BitAnd, xe, one_e);
+        let is_even = bv_even.cmp(BvCmp::Eq, lsb_e, zero_e);
+        bv_even.add_assume(is_even);
+
+        let false_nz = CertifiedParamProof::certify_non_zero_from_bv(
+            "even_u32_not_nonzero",
+            0,
+            xe,
+            &mut bv_even,
+            BvOpts::default_fast(),
+            cert_alloc,
+        );
+        let err = false_nz.expect_err("even precondition `(x & 1) == 0` must reject NonZero");
+        assert!(
+            err.as_str().contains("refuted") && err.as_str().contains("x:bv32=0"),
+            "expected counterexample x:bv32=0 in error, got `{}`",
+            err.as_str()
+        );
+
+        // 2. Range negative controls: tighter range `10..=199` and invalid negative unsigned bound.
+        let mut bv_tight = BvBuilder::new_in(cert_alloc);
+        let xt = bv_tight.add_bv_var("x", 32);
+        let t10 = bv_tight.bv_const(10, 32);
+        let t200 = bv_tight.bv_const(200, 32);
+        let t_ge = bv_tight.cmp(BvCmp::Uge, xt, t10);
+        let t_le = bv_tight.cmp(BvCmp::Ule, xt, t200);
+        let t_in = bv_tight.pred_and(t_ge, t_le);
+        bv_tight.add_assume(t_in);
+        let bad_tight = CertifiedParamProof::certify_range_from_bv(
+            "u32_range_too_tight",
+            0,
+            xt,
+            10,
+            199,
+            false,
+            &mut bv_tight,
+            BvOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(bad_tight.is_err(), "10..=200 must reject tighter range 10..=199");
+
+        let bad_neg = CertifiedParamProof::certify_range_from_bv(
+            "u32_range_neg_lo",
+            0,
+            xt,
+            -1,
+            200,
+            false,
+            &mut bv_tight,
+            BvOpts::default_fast(),
+            cert_alloc,
+        );
+        assert!(bad_neg.is_err(), "unsigned range must reject lo < 0");
+
+        // 3. Exact unsigned range proof: `x >= 10 && x <= 200` on `u32`.
+        let mut bv_range = BvBuilder::new_in(cert_alloc);
+        let xr = bv_range.add_bv_var("x", 32);
+        let k10 = bv_range.bv_const(10, 32);
+        let k200 = bv_range.bv_const(200, 32);
+        let ge10 = bv_range.cmp(BvCmp::Uge, xr, k10);
+        let le200 = bv_range.cmp(BvCmp::Ule, xr, k200);
+        let in_bounds = bv_range.pred_and(ge10, le200);
+        bv_range.add_assume(in_bounds);
+
+        let (certified, verified) = CertifiedParamProof::certify_range_from_bv(
+            "u32_range_10_200",
+            0,
+            xr,
+            10,
+            200,
+            false,
+            &mut bv_range,
+            BvOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("BV-LRAT + BLAZE-PCC-V1 must certify `10 <= x <= 200`");
+
+        assert_eq!(verified.item(), "u32_range_10_200");
+        assert_eq!(verified.kind(), CertKind::BitVecLrat);
+        assert_eq!(verified.effects(), EffectManifest::pure_total());
+        assert!(verified.checked_steps() > 0, "LRAT TCB checker must check proof steps");
+        assert_eq!(certified.param_proof().range, Some((10, 200)));
+        assert_eq!(certified.pcc_envelope_blake3(), Some(verified.envelope_blake3()));
+
+        // Feed the LRAT-minted range token into `apply_semantic_proofs` on `i32` LIR:
+        //   if x < 10 { unreachable; }
+        //   if x > 200 { unreachable; }
+        //   return x + 1;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let [entry, lo_oob, check_hi, hi_oob, ok_blk] =
+            [(); 5].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let px = b.param(Ty::I32);
+        let c10 = b.iconst(Ty::I32, 10);
+        let below = b.icmp(IntCond::Ult, px, c10);
+        b.br(Flags::NONE, below, (lo_oob, &[]), (check_hi, &[]));
+        b.begin(lo_oob);
+        b.unreachable();
+        b.begin(check_hi);
+        let c200 = b.iconst(Ty::I32, 200);
+        let above = b.icmp(IntCond::Ugt, px, c200);
+        b.br(Flags::NONE, above, (hi_oob, &[]), (ok_blk, &[]));
+        b.begin(hi_oob);
+        b.unreachable();
+        b.begin(ok_blk);
+        let c1 = b.iconst(Ty::I32, 1);
+        let res = b.binary(Op::Add, Flags::NONE, px, c1);
+        b.ret(&[res]);
+        let func = b.finish_checked().unwrap();
+
+        let raw_proofs = [certified.param_proof()];
+        let out = apply_semantic_proofs(func.view(), &raw_proofs, |_| false, TestHeap).unwrap();
+        let cert = super::super::cert_validate::certify_lir_equivalence_with_proofs(
+            "semproof",
+            func.view(),
+            out.func.view(),
+            &raw_proofs,
+            super::super::cert_validate::CertValidateOpts::default_fast(),
+            cert_alloc,
+        );
+
+        assert_eq!(out.stats.range_checks_elided, 2, "both lower and upper bounds checks must elide");
+        let ov = out.func.view();
+        assert!(
+            !(0..ov.len()).any(|i| ov.op(i) == Op::Unreachable),
+            "dead OOB unreachable blocks must be eliminated"
+        );
+        assert!(
+            cert.is_certified(),
+            "semproof rewrite consuming BV-LRAT range proof must certify, got {:?}",
+            cert
+        );
+
+        for &v in &[10u128, 42, 100, 200] {
+            let Outcome::Returned(orig) =
+                eval::run_in(func.view(), &[Val::Int(v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("orig did not return for x={v}");
+            };
+            let Outcome::Returned(opt) =
+                eval::run_in(ov, &[Val::Int(v)], 10_000, TestHeap).unwrap()
+            else {
+                panic!("opt did not return for x={v}");
+            };
+            assert_eq!(orig, opt, "mismatch for in-range x={v}");
+        }
+
+        // 4. Signed range proof: `x >= 1 && x <= 100` using signed 2's-complement predicates.
+        let mut bv_signed = BvBuilder::new_in(cert_alloc);
+        let xs = bv_signed.add_bv_var("x", 32);
+        let s1 = bv_signed.bv_const(1, 32);
+        let s100 = bv_signed.bv_const(100, 32);
+        let sge = bv_signed.cmp(BvCmp::Sge, xs, s1);
+        let sle = bv_signed.cmp(BvCmp::Sle, xs, s100);
+        let s_in = bv_signed.pred_and(sge, sle);
+        bv_signed.add_assume(s_in);
+
+        let (cert_s, ver_s) = CertifiedParamProof::certify_range_from_bv(
+            "i32_signed_range_1_100",
+            0,
+            xs,
+            1,
+            100,
+            true,
+            &mut bv_signed,
+            BvOpts::default_fast(),
+            cert_alloc,
+        )
+        .expect("BV-LRAT + BLAZE-PCC-V1 must certify signed `1 <= x <= 100`");
+        assert!(ver_s.checked_steps() > 0);
+        assert_eq!(cert_s.param_proof().range, Some((1, 100)));
     }
 }

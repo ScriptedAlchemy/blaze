@@ -60,7 +60,7 @@
 //! nothing) is for stamps, and no stamp is consulted here.
 //!
 //! **Settled classes** (the toolchain's shelf, the registry sources) have no row to stat: a
-//! source is a record under `<home>/.blaze/v2/sources/<key>` keyed from the lock's text and
+//! source is a record under `<home>/.blaze/sources/<key>` keyed from the lock's text and
 //! checked by its digest when fetched (fetch.rs), the lock is a [`LeafKind::Manifest`] row,
 //! and the toolchain is in the answer's root name (engine_answer.rs `root_name`). So no
 //! dependency or toolchain file is ever statted, and the classes checked are 0.
@@ -78,7 +78,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::time::Duration;
 
-use blaze_own::{Texts, Vec};
+use blaze_own::{FrameTexts, Vec};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Changes, Cursor, Dir, Fs, FsKind, JournalError, Lost, ReadWrite, ReplayTimes};
@@ -461,7 +461,7 @@ impl<'f> Heard<'f> {
 
 /// A request's replays, taken before any file of the checkout is read.
 pub(crate) struct Taken<'f> {
-    names: Texts<&'f Frame>,
+    names: FrameTexts<'f>,
     units: Vec<Unit<'f>, &'f Frame>,
     pub(crate) journal: JournalUse,
     pub(crate) events: u64,
@@ -492,6 +492,9 @@ pub(crate) struct Taken<'f> {
     /// verified, each failed look counted), so `ScriptGit` / `.git` script rows are followed
     /// even when checkout changes are empty.
     git: GitCheck,
+    /// True when this request deliberately skipped journal replay for a direct batched sweep
+    /// (`Taken::refused_without_replay`), so small checkouts do not force eager `Store::map_all`.
+    direct_sweep: bool,
 }
 
 /// The linked worktree's external git metadata check ([`worktree_git_needs_check`]), for the
@@ -838,7 +841,7 @@ impl<'t> Taken<'t> {
         let taken_wall_ns = clock.wall().as_ns();
         let git = worktree_git_needs_check(cx, fs, root, stored.taken_wall_ns(), taken_wall_ns, frame)?;
         Ok(Taken {
-            names: Texts::new_in(frame),
+            names: FrameTexts::new(),
             units: Vec::new_in(frame),
             journal: JournalUse::Used,
             events: 0,
@@ -851,6 +854,7 @@ impl<'t> Taken<'t> {
             helper_place: None,
             helper: None,
             git,
+            direct_sweep: false,
         })
     }
 
@@ -864,7 +868,8 @@ impl<'t> Taken<'t> {
     /// new place is one moment with the journal's `journal`. Judged as a replay's answer is
     /// ([`judge`]: the unit's stored place and `journal` must be one journal, in order).
     pub(crate) fn vouched(&mut self, stored: Stored<'_>, names: &'t [&'t str], journal: Cursor) {
-        let name_at = self.names.push("");
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, "");
         let since = stored.cursor_of(Where::Checkout, "");
         let heard = Heard { replayed: None, asked: names };
         self.heard(Where::Checkout, "", name_at, since, journal, None, heard);
@@ -887,7 +892,8 @@ impl<'t> Taken<'t> {
     /// when no prior checkout cursor was stored: equivalent to replaying from `Cursor::None` and
     /// then calling [`Taken::pair_with_helper`], without opening a redundant OS journal stream.
     pub(crate) fn refused_with_helper_place(&mut self, journal: Cursor, helper: [u8; HELPER_PLACE]) {
-        let name_at = self.names.push("");
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, "");
         self.refuse(Refused::NoCursor);
         self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: Some(journal), since: None, heard: None });
         self.helper_place = Some(helper);
@@ -898,9 +904,49 @@ impl<'t> Taken<'t> {
     /// faster than paying FSEvents stream setup). Leaves `cursor: None` so no stale cursor is
     /// written; every leaf of the checkout is statted.
     pub(crate) fn refused_without_replay(&mut self) {
-        let name_at = self.names.push("");
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, "");
         self.refuse(Refused::NoCursor);
+        self.direct_sweep = true;
         self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None });
+    }
+
+    /// Zero-I/O direct-sweep constructor for [`crate::journal_ask::ReplayPolicy::use_direct_sweep`]:
+    /// skips `.blaze/.gitignore`, `target/CACHEDIR.TAG`, and linked-worktree external `.git` probes
+    /// (`Taken::begin_for`) because a direct batched sweep stats every checkout leaf row
+    /// unconditionally (`direct_sweep = true`, `cursor = None`, `heard = None`, `marked_for_io = None`).
+    pub(crate) fn direct_sweep(clock: &Clock, frame: &'t Frame) -> Taken<'t> {
+        let mut taken = Taken {
+            names: FrameTexts::new(),
+            units: Vec::new_in(frame),
+            journal: JournalUse::Used,
+            events: 0,
+            since: None,
+            streams: 0,
+            replays: Replays::default(),
+            blazes_ignored: false,
+            target_tagged: false,
+            taken_wall_ns: clock.wall().as_ns(),
+            helper_place: None,
+            helper: None,
+            git: GitCheck::NONE,
+            direct_sweep: false,
+        };
+        taken.refused_without_replay();
+        taken
+    }
+
+    /// True when this request took the direct batched sweep fast path without opening a journal
+    /// stream ([`Taken::refused_without_replay`]).
+    pub(crate) fn is_direct_sweep(&self) -> bool {
+        self.direct_sweep
+    }
+
+    /// True when every row of the checkout is statted because the OS has no persistent journal
+    /// (`JournalUse::NoneOnThisOs`, e.g. Linux) or the journal replay was refused (`JournalUse::Refused`),
+    /// so `sweep.rs` should shard `Leaves` by parent directory and stat in parallel across workers.
+    pub(crate) fn needs_parallel_sweep(&self) -> bool {
+        matches!(self.journal, JournalUse::NoneOnThisOs | JournalUse::Refused(_))
     }
 
     /// `Both`: the helper's `names` added to what the checkout's replay heard, so the rows
@@ -929,7 +975,8 @@ impl<'t> Taken<'t> {
     /// One unit replayed; where the system keeps no journal, none and every row statted.
     fn replay(&mut self, cx: &Cx, clock: &Clock, dir: &Dir<ReadWrite>, at: Where, name: &str, stored: Stored<'_>) {
         let cx = cx.span("sweep: one folder's journal replayed");
-        let name_at = self.names.push(name);
+        let arena = (*self.units.allocator()).arena();
+        let name_at = self.names.push(&arena, name);
         let since = stored.cursor_of(at, name);
         let started = clock.now();
         let asked = dir.changes_since(&cx, since.unwrap_or(Cursor::None));
@@ -1153,13 +1200,17 @@ pub(crate) fn marks<'f>(last: &Leaves<'_>, units: &[UnitView<'_>], plant: Journa
 }
 
 /// The replayed unit a row of `kind` at `path` is in, and its path relative to it; `None` for a
-/// row in none. An absolute path (the fact mount) is in no unit of the checkout.
+/// row in none. An absolute path (the fact mount) or an above-checkout include (`../../far/..`)
+/// lies outside the watched checkout tree, so it is in no unit and is always checked by `sweep`.
 fn unit_of<'u, 'a, 'p>(units: &'u [UnitView<'a>], kind: LeafKind, path: &'p str) -> Option<(&'u UnitView<'a>, &'p str)> {
     let at = if kind == LeafKind::HomeListing { Where::Home } else { Where::Checkout };
-    units.iter().filter(|unit| unit.at == at && !(at == Where::Checkout && path.starts_with('/'))).find_map(|unit| match unit.name.is_empty() {
-        true => Some((unit, path)),
-        false => path.strip_prefix(unit.name).and_then(|rest| rest.strip_prefix('/')).map(|rel| (unit, rel)),
-    })
+    units
+        .iter()
+        .filter(|unit| unit.at == at && !(at == Where::Checkout && (path.starts_with('/') || crate::sweep::split_above(path).is_some())))
+        .find_map(|unit| match unit.name.is_empty() {
+            true => Some((unit, path)),
+            false => path.strip_prefix(unit.name).and_then(|rest| rest.strip_prefix('/')).map(|rel| (unit, rel)),
+        })
 }
 
 /// How the journal reaches the rows a build script read through its served tree
@@ -1334,11 +1385,9 @@ impl<'a> Index<'a> {
 
 /// Racy-stamp margin for comparing external linked-worktree gitdir timestamps against
 /// `stored.taken_wall_ns()` (matches `sweep::RACY_NS`).
-#[cfg(unix)]
 const GITDIR_RACY_NS: u64 = 2_000_000_000;
 
 /// Maximum bytes read from `.git`, `HEAD`, or `commondir` when inspecting a linked git worktree.
-#[cfg(unix)]
 const GIT_FILE_MAX_BYTES: usize = 4096;
 
 /// Parses a linked worktree/submodule `.git` file (`gitdir: <path>`) into its trimmed target path.
@@ -1350,7 +1399,6 @@ fn parse_gitdir(bytes: &[u8]) -> Option<&str> {
 }
 
 /// Parsed contents of a git `HEAD` file.
-#[cfg(any(unix, test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HeadRef<'a> {
     /// Symbolic ref (e.g. `ref: refs/heads/main`), validated to be a plain relative ref path.
@@ -1361,7 +1409,6 @@ enum HeadRef<'a> {
     Malformed,
 }
 
-#[cfg(any(unix, test))]
 fn parse_head_ref(bytes: &[u8]) -> HeadRef<'_> {
     let Ok(text) = core::str::from_utf8(bytes) else {
         return HeadRef::Malformed;
@@ -1410,7 +1457,6 @@ fn normalize_rel_inside_checkout<'f>(base: &str, rel: &str, frame: &'f Frame) ->
 }
 
 /// Resolves `target` (absolute or relative to `base_abs`) into a normalized absolute path.
-#[cfg(any(unix, test))]
 fn resolve_abs_path<'f>(base_abs: &str, target: &str, frame: &'f Frame) -> Option<blaze_own::String<&'f Frame>> {
     if !base_abs.starts_with('/') && !target.starts_with('/') {
         return None;

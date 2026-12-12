@@ -39,7 +39,9 @@ use super::spell::Spelling;
 use super::types::Why;
 use super::world_items::BodyWorld;
 use crate::front_words::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, string_bytes};
-use blaze_hash::HashMap;
+use blaze_hash::{HashMap, cap::Set};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Covariant, dedup_sorted, format_scratch};
 use blaze_lower::head;
 use std::boxed::Box;
 use std::format;
@@ -69,6 +71,12 @@ pub mod walk_report;
 pub enum Front2Refusal {
     /// The front end over the program's names could not start.
     Front(super::FrontError),
+    /// A `mod` declaration in the program's crate names a file that does not exist (E0583).
+    MissingModule {
+        name: blaze_own::String<Alloc<'static>>,
+        rs: blaze_own::String<Alloc<'static>>,
+        mod_rs: Option<blaze_own::String<Alloc<'static>>>,
+    },
     /// The crate root names no `main` in the value namespace.
     NoMain,
     /// The root's `fn main` is the input of an attribute call that wrote no `main` (Class P: a
@@ -174,6 +182,22 @@ impl core::fmt::Display for Front2Refusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Front2Refusal::Front(e) => write!(f, "front2 could not start: {e}"),
+            Front2Refusal::MissingModule { name, rs, mod_rs } => match mod_rs {
+                Some(mod_rs) => {
+                    f.write_str("front2: file not found for module `")?;
+                    f.write_str(name.as_str())?;
+                    f.write_str("` (looked for `")?;
+                    f.write_str(rs.as_str())?;
+                    f.write_str("` and `")?;
+                    f.write_str(mod_rs.as_str())?;
+                    f.write_str("`)")
+                }
+                None => {
+                    f.write_str("front2: file not found for `#[path = \"")?;
+                    f.write_str(rs.as_str())?;
+                    f.write_str("\"]` module")
+                }
+            },
             Front2Refusal::Lazy(e) => write!(f, "{e}"),
             Front2Refusal::NoRowPath(e) => write!(f, "{e}"),
             Front2Refusal::NoMain => write!(f, "front2: the crate root has no `main`"),
@@ -405,8 +429,10 @@ struct Made<'n> {
 /// each looked up once in [`Front2Program::make`], a refusal stopping the program by the item's
 /// name there, so those answers never meet a lookup that fails. `Clone`: its `clone`, the
 /// builtin clone's (blaze-ladder clone_shim.rs).
-const SEAM_LANGS: [LangItem; 11] = [
+const SEAM_LANGS: [LangItem; 13] = [
     LangItem::Drop,
+    LangItem::DropWith,
+    LangItem::Provide,
     LangItem::Deref,
     LangItem::DerefMut,
     LangItem::Fn,
@@ -421,9 +447,9 @@ const SEAM_LANGS: [LangItem; 11] = [
 
 fn lang_of(front: &Front2<'_>, item: LangItem) -> Result<Option<ItemKey>, crate::seam::LangRefusal> {
     match super::langs::find(&front.index, front.resolver, item) {
-        // A `#[lang]` member (`Future::poll`) is asked by its member key, as the lazy program asks
-        // it (keys.rs `asked_key`).
-        Ok(found) => Ok(found.map(|lib| super::keys::asked_key(front.names, lib))),
+        // A `#[lang]` member (`Future::poll`) is asked by its member key, filing its origin so
+        // `resolve_instance` / `assoc_parent` always sees its trait container.
+        Ok(found) => Ok(found.map(|lib| front.keys.file_asked_key(front.names, lib))),
         Err(why) => Err(crate::seam::LangRefusal { item, why }),
     }
 }
@@ -627,11 +653,12 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
     tables: &mut HashMap<ItemKey, ObjectTable, M>,
     mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
 ) -> Result<(), Front2Refusal> {
-    let mut refused: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(r.store.work_alloc());
+    let work_alloc = r.store.work_alloc();
+    let mut refused = Covariant::new(Set::new(), work_alloc);
     let mut steps = 0;
     while let Some(&k) = asked.last() {
         steps += 1;
-        if tables.contains_key(&k) || refused.contains_key(&k) {
+        if tables.contains_key(&k) || refused.contains(&k) {
             asked.pop();
             continue;
         }
@@ -641,14 +668,12 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
             }
             let lib = r.keys.library_in(r.names, k).ok_or_else(|| String::from("no library key"))?;
             if let Err(e) = ensure_want(r, super::heads::Want::Head(lib)) {
-                let mut s = blaze_own::String::new_in(r.store.work_alloc());
-                let _ = core::fmt::write(&mut s, format_args!("its head: {e}"));
-                return Err(s.as_str().into());
+                let s = format_scratch(r.store.work_alloc(), format_args!("its head: {e}"));
+                return Err(s.0.as_str().into());
             }
             if let Err(e) = ensure_want(r, super::heads::Want::Members(lib)) {
-                let mut s = blaze_own::String::new_in(r.store.work_alloc());
-                let _ = core::fmt::write(&mut s, format_args!("its members: {e}"));
-                return Err(s.as_str().into());
+                let s = format_scratch(r.store.work_alloc(), format_args!("its members: {e}"));
+                return Err(s.0.as_str().into());
             }
             let head = r.store.maps.traits.get(&lib).ok_or_else(|| String::from("made, but no head filed under its key"))?;
             let supers_written = r.store.maps.supers.get(&lib).ok_or_else(|| String::from("made, but no supertraits filed under its key"))?;
@@ -681,7 +706,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
                 } else {
                     List::EMPTY
                 };
-                if refused.contains_key(&sk) {
+                if refused.contains(&sk) {
                     return Err(err_super(sk, format_args!("has no table")));
                 }
                 if !tables.contains_key(&sk) {
@@ -735,7 +760,7 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
             }
             Err(why) => {
                 asked.retain(|a| *a != k);
-                refused.insert(k, ());
+                with alloc = work_alloc { refused.insert(k); }
                 let (trait_, why) = (fn_shown(r, k).into_boxed_str(), why.into_boxed_str());
                 match left_out.as_deref_mut() {
                     Some(out) => {
@@ -752,17 +777,16 @@ fn object_tables<'n, S: super::source::NamesSource<'n>, A: core::alloc::Allocato
 
 type RowPathEntry = (ItemKey, Result<super::row_path::RowPath, super::row_path::NoRowPath>);
 
-struct ClassifiedFns {
-    bodiless: Vec<RowPathEntry, Global>,
-    ctors: Vec<RowPathEntry, Global>,
-    declared: Vec<RowPathEntry, Global>,
-    left: HashMap<ItemKey, Box<str>, Global>,
+struct ProgramAssets {
+    values: Vec<(ItemKey, DataRecord<Global>), Global>,
+    statics: super::statics::Statics,
+    objects: HashMap<ItemKey, ObjectTable, Global>,
 }
 
 struct ReloweredBodies<'n> {
     tys: PortableTys<'static>,
-    main: Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Global>,
-    bodies: Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Global>,
+    main: blaze_own::Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Alloc<'static>>,
+    bodies: blaze_own::Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Alloc<'static>>,
     spec_lowered: blaze_own::Vec<
         (ItemKey, blaze_own::Vec<PTy, Alloc<'static>>, Body<'n>, Checked<'static>, super::row_path::RowPath),
         Alloc<'static>,
@@ -777,634 +801,618 @@ struct TabledProgram<'n> {
     langs: [(LangItem, Option<ItemKey>); SEAM_LANGS.len()],
 }
 
-#[inline(never)]
-fn resolve_start_roots<'n>(
-    names: &'n Names<'n>,
-    starts: Starts<'_>,
-    store: &mut Store<'n>,
-    keys: &mut super::keys::Keys,
-    alloc: Alloc<'static>,
-) -> Result<(Vec<LibKey, Global>, Option<super::start::Entry2>, bool), Front2Refusal> {
-    let mut roots: Vec<LibKey, Global> = Vec::new_in(Global);
-    let mut start2: Option<super::start::Entry2> = None;
-    let tests = match starts {
-        Starts::Main => {
-            let written = Written { kind: PathKind::Plain, segments: &["main"] };
-            // A miss behind a failed call (D104's implicit `::std::main` that took no arm)
-            // names that call and why (blaze-scope failed_call.rs), never "no `main`"; one
-            // behind an attribute call that wrote no `main` names that call (main_call.rs).
-            let found = names::path(names, names.root(0), Namespace::Values, written, alloc).map_err(|error| {
-                match blaze_scope::failed_call::FailedCall::of(names, &error, "main") {
-                    Some(failed) => Front2Refusal::MainNotWritten {
-                        call: failed.call,
-                        module: failed.module,
-                        path: failed.path.into(),
-                        implicit: failed.implicit,
-                        diagnostic: failed.failed.diagnostic,
-                        notes: failed.failed.notes().into(),
-                    },
-                    None => match blaze_scope::main_call::MainCall::of(names, 0) {
-                        Some(taken) => Front2Refusal::MainTakenBy { call: taken.call, path: taken.path.into(), implicit: taken.implicit, why: taken.why },
-                        None => Front2Refusal::NoMain,
-                    },
-                }
-            })?;
-            let rust_main: LibKey = found.whole(1).ok_or(Front2Refusal::NoMain)?.key;
-            // The process's entry: an exported one ([`exported_entry`]); else the root's
-            // start by THE rule the record walk takes too (run_entry.rs `RootStart`, decided
-            // once from crate 0's `Implicit::std` and root attributes): a blaze-edition root
-            // that exports nothing is refused by name, never started at its `main`
-            // directly; a Rust root starts through the `#[lang = "start"]` the program links
-            // (start.rs `linked_lang_start`, Rust's rule), else at its `fn main` directly (a
-            // program that links no std). The walk and `entry()` start at its root.
-            // The rule is [`start_of`], which `blaze run` asks too before anything is built
-            // (run.rs `entry_start`): one home.
-            let entry = match start_of(names, alloc)? {
-                StartOf::Exported(e) => e,
-                StartOf::LangStart(lang_start) => super::start::Entry2::Rust(super::start::rust_start(names, lang_start, rust_main, store, keys)?),
-                StartOf::Direct => super::start::Entry2::Direct(rust_main),
-            };
-            roots.push(entry.root());
-            start2 = Some(entry);
-            false
-        }
-        Starts::Tests(list) | Starts::Within { roots: list, .. } => {
-            roots.extend_from_slice(list);
-            true
-        }
-    };
-    Ok((roots, start2, tests))
-}
-
-#[inline(never)]
-fn lower_root_bodies<'n>(
-    records: &mut Records<'_, 'n>,
+struct MakeState<'a, 'n> {
     prepared: &'n Prepares<'n>,
-    roots: Vec<LibKey, Global>,
-    within_survey: bool,
-    mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
+    left_out: Option<&'a mut Vec<(Box<str>, LeftOut), Global>>,
     alloc: Alloc<'static>,
-) -> Result<(Vec<LibKey, Global>, Vec<Body<'n>, Global>), Front2Refusal> {
-    let mut mains: Vec<Body<'n>, Global> = Vec::with_capacity_in(roots.len(), Global);
-    let mut kept: Vec<LibKey, Global> = Vec::with_capacity_in(roots.len(), Global);
-    for &lib in roots.iter() {
-        // An entry declared in a block (super::nested_exports): the bodies around it are
-        // lowered first, outermost first, so each keeps its local items (locals.rs
-        // `Locals::keep`, which runs before the body's check) and the entry's head and text
-        // are known. An enclosing body's refusal stops the run, named (no quiet pass;
-        // coordinator's ruling 19:1x).
-        let mut lowered = Ok(());
-        for &outer in super::nested_exports::enclosing_bodies(records.names, alloc, lib)?.iter() {
-            if let Err(e) = lower_made(records, prepared, LowerTarget::Free(outer)) {
-                lowered = Err(e);
-                break;
-            }
-        }
-        let lowered = lowered.and_then(|()| lower_made(records, prepared, LowerTarget::Free(lib)));
-        match (lowered, left_out.as_deref_mut()) {
-            (Ok(m), _) => {
-                mains.push(m);
-                kept.push(lib);
-            }
-            // A survey limited by `Within` (its roots are every fn of some crates, no suite's
-            // rows): a root that does not lower is filed and left out, as a reached fn is.
-            (Err(e), Some(out)) if within_survey => {
-                // By its path, as every reached fn's row is (`fn_shown`), so a census files
-                // it by its crate; its key only when the names hold no path.
-                let item = super::item_shown::ItemShown::of_lib(records.names, lib);
-                let shown: Box<str> = item.path().map_or_else(|| item.boxed(), Box::from);
-                out.push((shown, LeftOut::named(Box::from("lower: root"), Front2Refusal::Lower(e))));
-            }
-            (Err(e), _) => return Err(Front2Refusal::Lower(e)),
-        }
-    }
-    Ok((kept, mains))
-}
-
-#[inline(never)]
-fn check_root_bodies<'n>(
-    records: &mut Records<'_, 'n>,
-    prepared: &'n Prepares<'n>,
-    mains: &mut [Body<'n>],
-    recipes: &mut Vec<super::coroutine_recipes::RecipeRow, Global>,
-    mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
-    alloc: Alloc<'static>,
-) -> Result<Vec<Option<Checked<'static>>, Global>, Front2Refusal> {
-    // In a survey a root that does not check is filed and left out, and the walk goes on
-    // from what it calls by name: what is reachable is surveyed whatever the root is.
-    let mut checked: Vec<Option<Checked<'static>>, Global> = Vec::with_capacity_in(mains.len(), Global);
-    for m in mains.iter_mut() {
-        let checked_res = if m.typeck.inline_fors.is_empty() {
-            let v = m.lowered.view();
-            let s = Spelling::of(&v).map_err(Front2Refusal::Spell)?;
-            let scope = m.scope(&s);
-            check_body(records, m, &scope)
-        } else {
-            super::inline_for::unroll_concrete_body(records, prepared, m)
-        };
-        let done = checked_res.and_then(|c| {
-            super::coroutine_recipes::recipes_of(records, m, &c, recipes, alloc)
-                .map_err(|error| CheckFail::Check { owner: m.owner, error })?;
-            Ok(c)
-        });
-        checked.push(match done {
-            Ok(c) => Some(c),
-            Err(e) => match left_out.as_deref_mut() {
-                Some(out) => {
-                    let d = format!("{e:?}");
-                    let class = format!("check: {}", &d[..d.find(['(', ' ', '{']).unwrap_or(d.len())]);
-                    let whole = format!("{e}").into_boxed_str();
-                    let row = LeftOut::reached(records, class.into_boxed_str(), whole, Front2Refusal::Check(e));
-                    out.push((fn_shown(records, m.owner).into_boxed_str(), row));
-                    None
-                }
-                None => return Err(Front2Refusal::Check(e)),
-            },
-        });
-    }
-    Ok(checked)
-}
-
-#[inline(never)]
-fn collect_extra_roots<'n>(
-    records: &mut Records<'_, 'n>,
-    linked: &super::linked::Linked,
-    mains: &[Body<'n>],
-    roots: &[LibKey],
-    tests: bool,
+    roots: blaze_own::Vec<LibKey, Alloc<'static>>,
     start2: Option<super::start::Entry2>,
-    alloc: Alloc<'static>,
-) -> Result<(Vec<Result<EntryShape, TestEntryRefusal>, Global>, Vec<ItemKey, Global>, Option<ItemKey>), Front2Refusal> {
-    // A test's entry, from its head alone (test_entry.rs): a refusal is that test's own (the
-    // runner fails it by name; the rest of the suite goes on). A `Report` entry's `report`
-    // fn is a root of the walk, so it is tabled and in the test's reach.
-    let mut shapes: Vec<Result<EntryShape, TestEntryRefusal>, Global> = Vec::new_in(Global);
-    let mut also: Vec<ItemKey, Global> = Vec::new_in(Global);
-    let mut termination_report_fn: Option<ItemKey> = None;
-    if tests {
-        let mut has_report = false;
-        for (m, &lib) in mains.iter().zip(roots.iter()) {
-            let shape = super::test_entry::entry_shape(records, lib, m.owner);
-            if let Ok(EntryShape::Report { report, .. }) = shape {
-                also.push(report);
-                has_report = true;
-            }
-            shapes.push(shape);
-        }
-        if has_report
-            && let Some(term_lib) = records.index.lang(super::test_entry::TERMINATION_LANG)
-            && records.store.ensure(records.names, records.keys, super::heads::Want::Members(term_lib)).is_ok()
-            && let Ok(term_key) = records.keys.item(term_lib)
-        {
-            termination_report_fn = records.keys.filed_member(term_key, MemberKind::Fn, "report");
-        }
-        also.sort_unstable();
-        also.dedup();
-    }
-    // A Rust program's start: `lang_start` is reached beside `main` like any fn it calls;
-    // its instance at `T` is the builder's (LADDER.md L1b).
-    if let Some(super::start::Entry2::Rust(s)) = start2 {
-        let k = records.keys.item(s.lang_start).map_err(|clash| Front2Refusal::Unchecked {
-            function: Box::from("lang_start"),
-            class: Box::from("key clash"),
-            first: format!("{clash}").into_boxed_str(),
-        })?;
-        also.push(k);
-    }
-    // The program's compiler_builtins soft-float routines (builtins_shim.rs): an `f128`
-    // operation is a call of one, made by the emitter's legalize, so no body names them;
-    // each found one is reached beside the roots, so its row and body are the build's
-    // (run.rs `build_from` binds them as the record walk does, run/make_one.rs).
-    let builtins = super::builtins_shim::find(records.names, linked.roots(), alloc);
-    for r in blaze_lir::legalize::SoftFloat::ALL {
-        let Some(lib) = builtins.lib(r) else { continue };
-        let k = records.keys.item(lib).map_err(|clash| Front2Refusal::Unchecked {
-            function: Box::from(r.symbol()),
-            class: Box::from("key clash"),
-            first: format!("{clash}").into_boxed_str(),
-        })?;
-        also.push(k);
-    }
-    Ok((shapes, also, termination_report_fn))
-}
-
-#[inline(never)]
-fn reach_and_specialize<'n>(
-    records: &mut Records<'_, 'n>,
-    prepared: &'n Prepares<'n>,
-    mains: &[Body<'n>],
-    checked: &mut [Option<Checked<'static>>],
-    also: &[ItemKey],
-    starts: Starts<'_>,
-) -> Result<(super::reach::Census<'n>, blaze_own::Vec<super::inline_for::SpecializedBody<'n>, Alloc<'static>>, Vec<(usize, usize), Global>), Front2Refusal> {
-    let mut lowered = Vec::with_capacity_in(mains.len(), Global);
-    for m in mains.iter() {
-        lowered.push(m.lowered.view());
-    }
-    let mut spells = Vec::with_capacity_in(mains.len(), Global);
-    for v in lowered.iter() {
-        spells.push(Spelling::of(v).map_err(Front2Refusal::Spell)?);
-    }
-    let mut scopes = Vec::with_capacity_in(mains.len(), Global);
-    for (m, s) in mains.iter().zip(spells.iter()) {
-        scopes.push(m.scope(s));
-    }
-    let mut walk_from = Vec::with_capacity_in(mains.len(), Global);
-    for ((m, c), scope) in mains.iter().zip(checked.iter_mut()).zip(scopes.iter()) {
-        let first = match c {
-            Some(c) => First::CheckedBody(m, c),
-            None => First::Unchecked(m),
-        };
-        walk_from.push(Start { owner: m.owner, first, scope });
-    }
-    let within = match starts {
-        Starts::Within { within, .. } => within,
-        Starts::Main | Starts::Tests(_) => super::reach::Within::ALL,
-    };
-    let mut census = reach_all(records, prepared, walk_from, also, within);
-    if census.capped {
-        let entry = mains.first().map_or_else(|| String::from("the suite's tests"), |m| fn_shown(records, m.owner));
-        let report = super::reach::capped_report(records, &census).into_boxed_str();
-        return Err(Front2Refusal::Capped { entry: entry.into_boxed_str(), queued: census.queued, cap: census.cap, items: census.items, forced: census.forced, report });
-    }
-    // Specialize any reached generic `inline for` functions at every concrete call site and
-    // merge newly discovered callees into `census`.
-    let inline_specs = super::inline_for::specialize_generic_inline_fors(records, prepared, mains, checked, &mut census)
-        .map_err(Front2Refusal::Check)?;
-    let reached_by_crate = super::reach::by_crate(records, &census.fns);
-    Ok((census, inline_specs, reached_by_crate))
-}
-
-#[inline(never)]
-fn classify_reached_fns<'n>(
-    records: &Records<'_, 'n>,
-    mains: &[Body<'n>],
-    checked: &[Option<Checked<'static>>],
-    census: &mut super::reach::Census<'n>,
-    inline_specs: &[super::inline_for::SpecializedBody<'n>],
+    tests: bool,
+    mains: blaze_own::Vec<Body<'n>, Alloc<'static>>,
+    checked: blaze_own::Vec<Option<Checked<'static>>, Alloc<'static>>,
+    recipes: Vec<super::coroutine_recipes::RecipeRow, Global>,
+    shapes: Vec<Result<EntryShape, TestEntryRefusal>, Global>,
+    also: blaze_own::Vec<ItemKey, Alloc<'static>>,
     termination_report_fn: Option<ItemKey>,
-    mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
-) -> Result<ClassifiedFns, Front2Refusal> {
-    // Every fn the walk met is checked clean, or the program is refused by its first one
-    // that is not: a fn with any diagnostic or gap is never built.
-    // Each row's path, or why none is built: decided per fn by `tabled::left_out_or_stop`
-    // in the table loop below (a survey files it and goes on), never returned from here.
-    let mut bodiless: Vec<RowPathEntry, Global> = Vec::new_in(Global);
-    let mut ctors: Vec<RowPathEntry, Global> = Vec::new_in(Global);
-    let mut declared: Vec<RowPathEntry, Global> = Vec::new_in(Global);
-    // Every key a survey leaves out, with its cause: the seam's `left_out`.
-    let mut left: HashMap<ItemKey, Box<str>, Global> = HashMap::new_in(Global);
-    for (k, outcome) in census.fns.iter_mut() {
-        match outcome {
-            Reached::Failed { class, detail, refusal } if let Some(out) = left_out.as_deref_mut() => {
-                // The cause a caller's build names ([`RunError::LeftOut`]'s `why`): the class
-                // and its WHOLE detail, on one line (rule 19: an error names the thing; a cut
-                // at 160 characters hid the failing goal of Class O, 2026-11-16).
-                let mut why = String::with_capacity(class.len() + 2 + detail.len());
-                why.push_str(class);
-                why.push_str(": ");
-                why.extend(detail.chars().map(|c| if c == '\n' { ' ' } else { c }));
-                left.insert(*k, why.into_boxed_str());
-                // The row keeps the walk's typed refusal (program/left_out.rs); a site that
-                // named its cause by text only keeps the refusal a run stops with.
-                let refusal = match refusal.take() {
-                    Some(r) => *r,
-                    None => Front2Refusal::Unchecked { function: super::item_shown::refused(records, *k), class: class.clone(), first: detail.clone() },
-                };
-                let row = LeftOut::reached(records, core::mem::take(class), core::mem::take(detail), refusal);
-                out.push((fn_shown(records, *k).into_boxed_str(), row));
-            }
-            Reached::Failed { class, detail, .. } => {
-                return Err(Front2Refusal::Unchecked {
-                    function: super::item_shown::refused(records, *k),
-                    class: core::mem::take(class),
-                    first: core::mem::take(detail),
-                });
-            }
-            Reached::NoBody => bodiless.push((*k, super::row_path::row_path_of(records, *k))),
-            // A ctor is the language's: tabled as one, the build makes its value.
-            Reached::Ctor => ctors.push((*k, super::row_path::row_path_of(records, *k))),
-            // A call on a parameter or `dyn` is resolved by the back half at the instance,
-            // to an impl fn the walk tabled (reach.rs `Instances`); the trait's fn itself is
-            // tabled as declared: the build reads its ABI at the call before resolving it.
-            Reached::AtInstance | Reached::AtObject => declared.push((*k, super::row_path::row_path_of(records, *k))),
-            Reached::Checked => {}
-        }
-    }
-    // A trait's fn called on a concrete type (`?`'s `Try::branch` on a `Result`, a path
-    // call `Tr::f(&x)`) is named by the call as the trait's: the back half reads its ABI at
-    // the call, then resolves it to the impl's fn the walk reached. Tabled as declared.
-    let mut met: HashMap<ItemKey, (), Global> = HashMap::new_in(Global);
-    met.extend(census.fns.iter().map(|(k, _)| (*k, ())));
-    for m in mains.iter() {
-        met.insert(m.owner, ());
-    }
-    for c in checked.iter().flatten().chain(census.bodies.iter().map(|(_, c)| c)).chain(inline_specs.iter().map(|s| &s.checked)) {
-        for &item in c.callees.column::<1>() {
-            let of_trait = matches!(records.keys.origin(item), Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) if !records.store.impls.contains_key(container));
-            if of_trait && met.insert(item, ()).is_none() {
-                declared.push((item, super::row_path::row_path_of(records, item)));
-            }
-        }
-    }
-    // If any test of a suite is entered through the report shim, table `Termination::report`
-    // as a declared trait fn so whole-program builds can read its signature and ABI.
-    if let Some(report_fn) = termination_report_fn
-        && met.insert(report_fn, ()).is_none()
-    {
-        declared.push((report_fn, super::row_path::row_path_of(records, report_fn)));
-    }
-    Ok(ClassifiedFns { bodiless, ctors, declared, left })
+    inline_specs: blaze_own::Vec<super::inline_for::SpecializedBody<'n>, Alloc<'static>>,
+    reached_by_crate: Vec<(usize, usize), Global>,
+    edges: Vec<(ItemKey, ItemKey), Global>,
+    bodiless: blaze_own::Vec<RowPathEntry, Alloc<'static>>,
+    ctors: blaze_own::Vec<RowPathEntry, Alloc<'static>>,
+    declared: blaze_own::Vec<RowPathEntry, Alloc<'static>>,
+    left: HashMap<ItemKey, Box<str>, Global>,
 }
 
-#[inline(never)]
-fn ensure_program_adts<'n>(
-    records: &mut Records<'_, 'n>,
-    checked: &[Option<Checked<'static>>],
-    census_bodies: &[(Body<'n>, Checked<'static>)],
-    inline_specs: &[super::inline_for::SpecializedBody<'n>],
-    mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
-    left: &mut HashMap<ItemKey, Box<str>, Global>,
-) -> Result<(), Front2Refusal> {
-    // Every ADT a type of the program names has its row before the build: the back half
-    // lays out each type it meets (an impl's signature's `ControlFlow<..>` too, which no
-    // body's check needed the row of). Rounds, as a row's fields name more ADTs.
-    // In a survey a row that cannot be made is filed in `left_out` and given up on: the
-    // builder then refuses each type naming it, by name.
-    let mut given_up: HashMap<ItemKey, (), Global> = HashMap::new_in(Global);
-    for round in 0.. {
-        let mut missing: Vec<ItemKey, Global> = Vec::new_in(Global);
-        let views = core::iter::once(records.store.tys.view())
-            .chain(checked.iter().flatten().map(|c| c.types.view()))
-            .chain(census_bodies.iter().map(|(_, c)| c.types.view()))
-            .chain(inline_specs.iter().map(|s| s.checked.types.view()));
-        for v in views {
-            for n in v.nodes() {
-                if let tc::PNode::Adt(k, _) = n
-                    && !records.store.adts.contains_key(k)
-                    && !given_up.contains_key(k)
-                {
-                    missing.push(*k);
+impl<'a, 'n> MakeState<'a, 'n> {
+    #[inline(never)]
+    fn resolve_start_roots(
+        &mut self,
+        names: &'n Names<'n>,
+        starts: Starts<'_>,
+        store: &mut Store<'n>,
+        keys: &mut super::keys::Keys,
+    ) -> Result<(), Front2Refusal> {
+        let alloc = self.alloc;
+        self.tests = match starts {
+            Starts::Main => {
+                let written = Written { kind: PathKind::Plain, segments: &["main"] };
+                // A miss behind a failed call (D104's implicit `::std::main` that took no arm)
+                // names that call and why (blaze-scope failed_call.rs), never "no `main`"; one
+                // behind an attribute call that wrote no `main` names that call (main_call.rs).
+                let found = names::path(names, names.root(0), Namespace::Values, written, alloc).map_err(|error| {
+                    match blaze_scope::failed_call::FailedCall::of(names, &error, "main") {
+                        Some(failed) => Front2Refusal::MainNotWritten {
+                            call: failed.call,
+                            module: failed.module,
+                            path: failed.path.into(),
+                            implicit: failed.implicit,
+                            diagnostic: failed.failed.diagnostic,
+                            notes: failed.failed.notes().into(),
+                        },
+                        None => match blaze_scope::main_call::MainCall::of(names, 0) {
+                            Some(taken) => Front2Refusal::MainTakenBy { call: taken.call, path: taken.path.into(), implicit: taken.implicit, why: taken.why },
+                            None => Front2Refusal::NoMain,
+                        },
+                    }
+                })?;
+                let rust_main: LibKey = found.whole(1).ok_or(Front2Refusal::NoMain)?.key;
+                // The process's entry: an exported one ([`exported_entry`]); else the root's
+                // start by THE rule the record walk takes too (run_entry.rs `RootStart`, decided
+                // once from crate 0's `Implicit::std` and root attributes): a blaze-edition root
+                // that exports nothing is refused by name, never started at its `main`
+                // directly; a Rust root starts through the `#[lang = "start"]` the program links
+                // (start.rs `linked_lang_start`, Rust's rule), else at its `fn main` directly (a
+                // program that links no std). The walk and `entry()` start at its root.
+                // The rule is [`start_of`], which `blaze run` asks too before anything is built
+                // (run.rs `entry_start`): one home.
+                let entry = match start_of(names, alloc)? {
+                    StartOf::Exported(e) => e,
+                    StartOf::LangStart(lang_start) => super::start::Entry2::Rust(super::start::rust_start(names, lang_start, rust_main, store, keys)?),
+                    StartOf::Direct => super::start::Entry2::Direct(rust_main),
+                };
+                self.roots.push(entry.root());
+                self.start2 = Some(entry);
+                false
+            }
+            Starts::Tests(list) | Starts::Within { roots: list, .. } => {
+                self.roots.extend_from_slice(list);
+                true
+            }
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn lower_root_bodies(&mut self, records: &mut Records<'_, 'n>, within_survey: bool) -> Result<(), Front2Refusal> {
+        let alloc = self.alloc;
+        let mut mains = blaze_own::Vec::with_capacity_in(self.roots.len(), alloc);
+        let mut kept = blaze_own::Vec::with_capacity_in(self.roots.len(), alloc);
+        for &lib in self.roots.iter() {
+            // An entry declared in a block (super::nested_exports): the bodies around it are
+            // lowered first, outermost first, so each keeps its local items (locals.rs
+            // `Locals::keep`, which runs before the body's check) and the entry's head and text
+            // are known. An enclosing body's refusal stops the run, named (no quiet pass;
+            // coordinator's ruling 19:1x).
+            let mut lowered = Ok(());
+            for &outer in super::nested_exports::enclosing_bodies(records.names, alloc, lib)?.iter() {
+                if let Err(e) = lower_made(records, self.prepared, LowerTarget::Free(outer)) {
+                    lowered = Err(e);
+                    break;
+                }
+            }
+            let lowered = lowered.and_then(|()| lower_made(records, self.prepared, LowerTarget::Free(lib)));
+            match (lowered, self.left_out.as_deref_mut()) {
+                (Ok(m), _) => {
+                    mains.push(m);
+                    kept.push(lib);
+                }
+                // A survey limited by `Within` (its roots are every fn of some crates, no suite's
+                // rows): a root that does not lower is filed and left out, as a reached fn is.
+                (Err(e), Some(out)) if within_survey => {
+                    // By its path, as every reached fn's row is (`fn_shown`), so a census files
+                    // it by its crate; its key only when the names hold no path.
+                    let item = super::item_shown::ItemShown::of_lib(records.names, lib);
+                    let shown: Box<str> = item.path().map_or_else(|| item.boxed(), Into::into);
+                    out.push((shown, LeftOut::named("lower: root".into(), Front2Refusal::Lower(e))));
+                }
+                (Err(e), _) => return Err(Front2Refusal::Lower(e)),
+            }
+        }
+        self.roots = kept;
+        self.mains = mains;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn check_root_bodies(&mut self, records: &mut Records<'_, 'n>) -> Result<(), Front2Refusal> {
+        // In a survey a root that does not check is filed and left out, and the walk goes on
+        // from what it calls by name: what is reachable is surveyed whatever the root is.
+        let mut checked = blaze_own::Vec::with_capacity_in(self.mains.len(), self.alloc);
+        for m in self.mains.iter_mut() {
+            let checked_res = if m.typeck.inline_fors.is_empty() {
+                let v = m.lowered.view();
+                let s = Spelling::of(&v).map_err(Front2Refusal::Spell)?;
+                let scope = m.scope(&s);
+                check_body(records, m, &scope)
+            } else {
+                super::inline_for::unroll_concrete_body(records, self.prepared, m)
+            };
+            let done = checked_res.and_then(|c| {
+                super::coroutine_recipes::recipes_of(records, m, &c, &mut self.recipes, self.alloc)
+                    .map_err(|error| CheckFail::Check { owner: m.owner, error })?;
+                Ok(c)
+            });
+            checked.push(match done {
+                Ok(c) => Some(c),
+                Err(e) => match self.left_out.as_deref_mut() {
+                    Some(out) => {
+                        let d = format!("{e:?}");
+                        let class = format!("check: {}", &d[..d.find(['(', ' ', '{']).unwrap_or(d.len())]);
+                        let whole = format!("{e}").into_boxed_str();
+                        let row = LeftOut::reached(records, class.into_boxed_str(), whole, Front2Refusal::Check(e));
+                        out.push((fn_shown(records, m.owner).into_boxed_str(), row));
+                        None
+                    }
+                    None => return Err(Front2Refusal::Check(e)),
+                },
+            });
+        }
+        self.checked = checked;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn collect_extra_roots(&mut self, records: &mut Records<'_, 'n>, linked: &super::linked::Linked) -> Result<(), Front2Refusal> {
+        // A test's entry, from its head alone (test_entry.rs): a refusal is that test's own (the
+        // runner fails it by name; the rest of the suite goes on). A `Report` entry's `report`
+        // fn is a root of the walk, so it is tabled and in the test's reach.
+        if self.tests {
+            let mut has_report = false;
+            for (m, &lib) in self.mains.iter().zip(self.roots.iter()) {
+                let shape = super::test_entry::entry_shape(records, lib, m.owner);
+                if let Ok(EntryShape::Report { report, .. }) = shape {
+                    self.also.push(report);
+                    has_report = true;
+                }
+                self.shapes.push(shape);
+            }
+            if has_report
+                && let Some(term_lib) = records.index.lang(super::test_entry::TERMINATION_LANG)
+                && records.store.ensure(records.names, records.keys, super::heads::Want::Members(term_lib)).is_ok()
+                && let Ok(term_key) = records.keys.item(term_lib)
+            {
+                self.termination_report_fn = records.keys.filed_member(term_key, MemberKind::Fn, "report");
+            }
+            self.also.sort_unstable();
+            self.also.dedup();
+        }
+        // A Rust program's start: `lang_start` is reached beside `main` like any fn it calls;
+        // its instance at `T` is the builder's (LADDER.md L1b).
+        if let Some(super::start::Entry2::Rust(s)) = self.start2 {
+            let k = records.keys.item(s.lang_start).map_err(|clash| Front2Refusal::Unchecked {
+                function: "lang_start".into(),
+                class: "key clash".into(),
+                first: format!("{clash}").into_boxed_str(),
+            })?;
+            self.also.push(k);
+        }
+        // The program's compiler_builtins soft-float routines (builtins_shim.rs): an `f128`
+        // operation is a call of one, made by the emitter's legalize, so no body names them;
+        // each found one is reached beside the roots, so its row and body are the build's
+        // (run.rs `build_from` binds them as the record walk does, run/make_one.rs).
+        let builtins = super::builtins_shim::find(records.names, linked.roots(), self.alloc);
+        for r in blaze_lir::legalize::SoftFloat::ALL {
+            let Some(lib) = builtins.lib(r) else { continue };
+            let k = records.keys.item(lib).map_err(|clash| Front2Refusal::Unchecked {
+                function: r.symbol().into(),
+                class: "key clash".into(),
+                first: format!("{clash}").into_boxed_str(),
+            })?;
+            self.also.push(k);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn reach_and_specialize(
+        &mut self,
+        records: &mut Records<'_, 'n>,
+        starts: Starts<'_>,
+    ) -> Result<super::reach::Census<'n>, Front2Refusal> {
+        let mut lowered = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
+        for m in self.mains.iter() {
+            with alloc = self.alloc { lowered.push(m.lowered.view()); }
+        }
+        let mut spells = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
+        for v in lowered.iter() {
+            with alloc = self.alloc { spells.push(Spelling::of(v).map_err(Front2Refusal::Spell)?); }
+        }
+        let mut scopes = with alloc = self.alloc { Covariant::new(CapVec::with_capacity(self.mains.len()), alloc) };
+        for (m, s) in self.mains.iter().zip(spells.iter()) {
+            with alloc = self.alloc { scopes.push(m.scope(s)); }
+        }
+        let mut walk_from = Vec::with_capacity_in(self.mains.len(), Global);
+        for ((m, c), scope) in self.mains.iter().zip(self.checked.iter_mut()).zip(scopes.iter()) {
+            let first = match c {
+                Some(c) => First::CheckedBody(m, c),
+                None => First::Unchecked(m),
+            };
+            walk_from.push(Start { owner: m.owner, first, scope });
+        }
+        let within = match starts {
+            Starts::Within { within, .. } => within,
+            Starts::Main | Starts::Tests(_) => super::reach::Within::ALL,
+        };
+        let mut census = reach_all(records, self.prepared, walk_from, &self.also, within);
+        if census.capped {
+            let entry = self.mains.first().map_or_else(|| "the suite's tests".into(), |m| fn_shown(records, m.owner).into_boxed_str());
+            let report = super::reach::capped_report(records, &census).into_boxed_str();
+            return Err(Front2Refusal::Capped { entry, queued: census.queued, cap: census.cap, items: census.items, forced: census.forced, report });
+        }
+        // Specialize any reached generic `inline for` functions at every concrete call site and
+        // merge newly discovered callees into `census`.
+        self.inline_specs = super::inline_for::specialize_generic_inline_fors(records, self.prepared, &self.mains, &mut self.checked, &mut census)
+            .map_err(Front2Refusal::Check)?;
+        self.reached_by_crate = super::reach::by_crate(records, &census.fns);
+        Ok(census)
+    }
+
+    #[inline(never)]
+    fn classify_reached_fns(&mut self, records: &Records<'_, 'n>, census: &mut super::reach::Census<'n>) -> Result<(), Front2Refusal> {
+        // Every fn the walk met is checked clean, or the program is refused by its first one
+        // that is not: a fn with any diagnostic or gap is never built.
+        // Each row's path, or why none is built: decided per fn by `tabled::left_out_or_stop`
+        // in the table loop below (a survey files it and goes on), never returned from here.
+        for (k, outcome) in census.fns.iter_mut() {
+            match outcome {
+                Reached::Failed { class, detail, refusal } if let Some(out) = self.left_out.as_deref_mut() => {
+                    // The cause a caller's build names ([`RunError::LeftOut`]'s `why`): the class
+                    // and its WHOLE detail, on one line (rule 19: an error names the thing; a cut
+                    // at 160 characters hid the failing goal of Class O, 2026-11-16).
+                    let mut why = blaze_own::String::with_capacity_in(class.len() + 2 + detail.len(), self.alloc);
+                    why.push_str(class);
+                    why.push_str(": ");
+                    for c in detail.chars() {
+                        why.push(if c == '\n' { ' ' } else { c });
+                    }
+                    self.left.insert(*k, why.as_str().into());
+                    // The row keeps the walk's typed refusal (program/left_out.rs); a site that
+                    // named its cause by text only keeps the refusal a run stops with.
+                    let refusal = match refusal.take() {
+                        Some(r) => *r,
+                        None => Front2Refusal::Unchecked { function: super::item_shown::refused(records, *k), class: (&**class).into(), first: (&**detail).into() },
+                    };
+                    let row = LeftOut::reached(records, core::mem::take(class), core::mem::take(detail), refusal);
+                    out.push((fn_shown(records, *k).into_boxed_str(), row));
+                }
+                Reached::Failed { class, detail, .. } => {
+                    return Err(Front2Refusal::Unchecked {
+                        function: super::item_shown::refused(records, *k),
+                        class: core::mem::take(class),
+                        first: core::mem::take(detail),
+                    });
+                }
+                Reached::NoBody => self.bodiless.push((*k, super::row_path::row_path_of(records, *k))),
+                // A ctor is the language's: tabled as one, the build makes its value.
+                Reached::Ctor => self.ctors.push((*k, super::row_path::row_path_of(records, *k))),
+                // A call on a parameter or `dyn` is resolved by the back half at the instance,
+                // to an impl fn the walk tabled (reach.rs `Instances`); the trait's fn itself is
+                // tabled as declared: the build reads its ABI at the call before resolving it.
+                Reached::AtInstance | Reached::AtObject => self.declared.push((*k, super::row_path::row_path_of(records, *k))),
+                Reached::Checked => {}
+            }
+        }
+        // A trait's fn called on a concrete type (`?`'s `Try::branch` on a `Result`, a path
+        // call `Tr::f(&x)`) is named by the call as the trait's: the back half reads its ABI at
+        // the call, then resolves it to the impl's fn the walk reached. Tabled as declared.
+        let mut met = Covariant::new(Set::new(), self.alloc);
+        for &(key, _) in census.fns.iter() {
+            with alloc = self.alloc { met.insert(key); }
+        }
+        for m in self.mains.iter() {
+            with alloc = self.alloc { met.insert(m.owner); }
+        }
+        for c in self.checked.iter().flatten().chain(census.bodies.iter().map(|(_, c)| c)).chain(self.inline_specs.iter().map(|s| &s.checked)) {
+            for &item in c.callees.column::<1>() {
+                let of_trait = matches!(records.keys.origin(item), Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) if !records.store.impls.contains_key(container));
+                if of_trait && (with alloc = self.alloc { met.insert(item) }) {
+                    self.declared.push((item, super::row_path::row_path_of(records, item)));
                 }
             }
         }
-        if let Some(lib) = records.index.lang("panic_location") {
-            let k = super::keys::asked_key(records.names, lib);
-            if !records.store.adts.contains_key(&k) && !given_up.contains_key(&k) {
-                missing.push(k);
-            }
+        // If any test of a suite is entered through the report shim, table `Termination::report`
+        // as a declared trait fn so whole-program builds can read its signature and ABI.
+        if let Some(report_fn) = self.termination_report_fn
+            && (with alloc = self.alloc { met.insert(report_fn) })
+        {
+            self.declared.push((report_fn, super::row_path::row_path_of(records, report_fn)));
         }
-        missing.sort_unstable();
-        missing.dedup();
-        let Some(&first) = missing.first() else { break };
-        let refuse = |r: &Records<'_, '_>, k: ItemKey, why: String| Front2Refusal::AdtRow { adt: super::item_shown::refused(r, k), why: why.into_boxed_str() };
-        if round == super::reach::MOST_FNS {
-            return Err(refuse(records, first, String::from("rows still missing after the most rounds")));
-        }
-        for k in missing {
-            let why = match records.keys.library_in(records.names, k) {
-                None => Some(String::from("no library key")),
-                // A constant a head names (a pattern type's range end, `UsizeNoHighBit`'s
-                // `HALF_USIZE`) is evaluated as met and the head made again, at most
-                // `MOST_ADT_LENS` times, as a body's lowering does.
-                Some(lib) => {
-                    let mut lens = 0;
-                    loop {
-                        match records.store.ensure(records.names, records.keys, super::heads::Want::Adt(lib)) {
-                            Err(super::heads::HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_ADT_LENS => {
-                                lens += 1;
-                                if let Err(e) = super::check::eval_len(records, c) {
-                                    break Some(format!("the constant {c:x} its head names: {e:?}"));
-                                }
-                            }
-                            Err(e) => break Some(format!("{e:?}")),
-                            Ok(()) if !records.store.adts.contains_key(&k) => break Some(String::from("made, but no row filed under its key")),
-                            Ok(()) => break None,
-                        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn ensure_program_adts(
+        &mut self,
+        records: &mut Records<'_, 'n>,
+        census_bodies: &[(Body<'n>, Checked<'static>)],
+    ) -> Result<(), Front2Refusal> {
+        // Every ADT a type of the program names has its row before the build: the back half
+        // lays out each type it meets (an impl's signature's `ControlFlow<..>` too, which no
+        // body's check needed the row of). Rounds, as a row's fields name more ADTs.
+        // In a survey a row that cannot be made is filed in `left_out` and given up on: the
+        // builder then refuses each type naming it, by name.
+        let mut given_up = Covariant::new(Set::new(), self.alloc);
+        for round in 0.. {
+            let mut missing = Covariant::new(CapVec::new(), self.alloc);
+            let views = core::iter::once(records.store.tys.view())
+                .chain(self.checked.iter().flatten().map(|c| c.types.view()))
+                .chain(census_bodies.iter().map(|(_, c)| c.types.view()))
+                .chain(self.inline_specs.iter().map(|s| s.checked.types.view()));
+            for v in views {
+                for n in v.nodes() {
+                    if let tc::PNode::Adt(k, _) = n
+                        && !records.store.adts.contains_key(k)
+                        && !given_up.contains(k)
+                    {
+                        with alloc = self.alloc { missing.push(*k); }
                     }
                 }
-            };
-            let Some(why) = why else { continue };
-            let (adt, why) = (fn_shown(records, k).into_boxed_str(), why.into_boxed_str());
-            match left_out.as_deref_mut() {
+            }
+            if let Some(lib) = records.index.lang("panic_location") {
+                let k = super::keys::asked_key(records.names, lib);
+                if !records.store.adts.contains_key(&k) && !given_up.contains(&k) {
+                    with alloc = self.alloc { missing.push(k); }
+                }
+            }
+            missing.sort_unstable();
+            dedup_sorted(&mut missing);
+            let Some(&first) = missing.first() else { break };
+            if round == super::reach::MOST_FNS {
+                return Err(Front2Refusal::AdtRow { adt: super::item_shown::refused(records, first), why: "rows still missing after the most rounds".into() });
+            }
+            for &k in missing.iter() {
+                let why: Option<Box<str>> = match records.keys.library_in(records.names, k) {
+                    None => Some("no library key".into()),
+                    // A constant a head names (a pattern type's range end, `UsizeNoHighBit`'s
+                    // `HALF_USIZE`) is evaluated as met and the head made again, at most
+                    // `MOST_ADT_LENS` times, as a body's lowering does.
+                    Some(lib) => {
+                        let mut lens = 0;
+                        loop {
+                            match records.store.ensure(records.names, records.keys, super::heads::Want::Adt(lib)) {
+                                Err(super::heads::HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_ADT_LENS => {
+                                    lens += 1;
+                                    if let Err(e) = super::check::eval_len(records, c) {
+                                        break Some(format!("the constant {c:x} its head names: {e:?}").into_boxed_str());
+                                    }
+                                }
+                                Err(e) => break Some(format!("{e:?}").into_boxed_str()),
+                                Ok(()) if !records.store.adts.contains_key(&k) => break Some("made, but no row filed under its key".into()),
+                                Ok(()) => break None,
+                            }
+                        }
+                    }
+                };
+                let Some(why) = why else { continue };
+                let adt = fn_shown(records, k).into_boxed_str();
+                match self.left_out.as_deref_mut() {
+                    Some(out) => {
+                        let cut = why.char_indices().nth(160).map_or(&*why, |(i, _)| &why[..i]);
+                        let class = format!("ADT row: {cut}").into_boxed_str();
+                        self.left.insert(k, (&*class).into());
+                        out.push((adt, LeftOut::named(class, Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why })));
+                        with alloc = self.alloc { given_up.insert(k); }
+                    }
+                    None => return Err(Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why }),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn populate_consts_statics_objects(
+        &mut self,
+        records: &mut Records<'_, 'n>,
+        census_bodies: &[(Body<'n>, Checked<'static>)],
+    ) -> Result<ProgramAssets, Front2Refusal> {
+        // Every constant a checked body reads by value, evaluated once now (the builder's
+        // `const_value` reads the record); one the evaluator refuses is named: in a survey filed
+        // and left out (each reader's build then names it), in a run the program's refusal.
+        let (values, refused) = const_values(
+            records,
+            self.checked.iter().flatten().chain(census_bodies.iter().map(|(_, c)| c)).chain(self.inline_specs.iter().map(|s| &s.checked)),
+        );
+        for (k, why) in refused {
+            let constant = fn_shown(records, k).into_boxed_str();
+            match self.left_out.as_deref_mut() {
                 Some(out) => {
-                    let cut = why.char_indices().nth(160).map_or(&*why, |(i, _)| &why[..i]);
-                    let class = format!("ADT row: {cut}").into_boxed_str();
-                    left.insert(k, class.clone());
-                    out.push((adt, LeftOut::named(class, Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why })));
-                    given_up.insert(k, ());
+                    let class = format!("constant: {why}").into_boxed_str();
+                    self.left.insert(k, (&*class).into());
+                    out.push((constant, LeftOut::named(class, Front2Refusal::Const { constant: super::item_shown::refused(records, k), why })));
                 }
-                None => return Err(Front2Refusal::AdtRow { adt: super::item_shown::refused(records, k), why }),
+                None => return Err(Front2Refusal::Const { constant: super::item_shown::refused(records, k), why }),
             }
         }
+        let statics = made_statics(
+            records,
+            self.checked.iter().flatten().chain(census_bodies.iter().map(|(_, c)| c)).chain(self.inline_specs.iter().map(|s| &s.checked)),
+            self.left_out.as_deref_mut(),
+            &mut self.left,
+        )?;
+        let views = core::iter::once(records.store.tys.view())
+            .chain(self.checked.iter().flatten().map(|c| c.types.view()))
+            .chain(census_bodies.iter().map(|(_, c)| c.types.view()))
+            .chain(self.inline_specs.iter().map(|s| s.checked.types.view()));
+        let asked = dyn_principals(views);
+        let mut objects: HashMap<ItemKey, ObjectTable, Global> = HashMap::new_in(Global);
+        object_tables(records, asked, &mut objects, self.left_out.as_deref_mut())?;
+        Ok(ProgramAssets { values, statics, objects })
     }
-    Ok(())
-}
 
-#[inline(never)]
-fn populate_consts_statics_objects<'n>(
-    records: &mut Records<'_, 'n>,
-    checked: &[Option<Checked<'static>>],
-    census_bodies: &[(Body<'n>, Checked<'static>)],
-    inline_specs: &[super::inline_for::SpecializedBody<'n>],
-    mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
-    left: &mut HashMap<ItemKey, Box<str>, Global>,
-) -> Result<(Vec<(ItemKey, DataRecord<Global>), Global>, super::statics::Statics, HashMap<ItemKey, ObjectTable, Global>), Front2Refusal> {
-    // Every constant a checked body reads by value, evaluated once now (the builder's
-    // `const_value` reads the record); one the evaluator refuses is named: in a survey filed
-    // and left out (each reader's build then names it), in a run the program's refusal.
-    let (values, refused) = const_values(
-        records,
-        checked.iter().flatten().chain(census_bodies.iter().map(|(_, c)| c)).chain(inline_specs.iter().map(|s| &s.checked)),
-    );
-    for (k, why) in refused {
-        let constant = fn_shown(records, k).into_boxed_str();
-        match left_out.as_deref_mut() {
-            Some(out) => {
-                let class = format!("constant: {why}").into_boxed_str();
-                left.insert(k, class.clone());
-                out.push((constant, LeftOut::named(class, Front2Refusal::Const { constant: super::item_shown::refused(records, k), why })));
+    #[inline(never)]
+    fn relower_program_bodies(
+        &mut self,
+        records: &mut Records<'_, 'n>,
+        census: super::reach::Census<'n>,
+    ) -> Result<ReloweredBodies<'n>, Front2Refusal> {
+        self.recipes.extend(census.recipes);
+        super::coroutine_recipes::sort(&mut self.recipes);
+        // The walk's steps, sorted and once each: what a test's reach is read from.
+        let mut edges = census.edges;
+        edges.sort_unstable();
+        edges.dedup();
+        self.edges = edges;
+
+        let alloc = self.alloc;
+        let checked = core::mem::replace(&mut self.checked, blaze_own::Vec::new_in(alloc));
+        let inline_specs = core::mem::replace(&mut self.inline_specs, blaze_own::Vec::new_in(alloc));
+        let census_bodies = census.bodies;
+        // Each checked root's and each reached body's row path, or why none is built, in the
+        // order they are lowered again below; `None`: a root that did not check.
+        let mut main_paths = blaze_own::Vec::with_capacity_in(self.mains.len(), alloc);
+        for (m, c) in self.mains.iter().zip(checked.iter()) {
+            main_paths.push(c.as_ref().map(|_| super::row_path::row_path_of(records, m.owner)));
+        }
+        let mut body_paths = blaze_own::Vec::with_capacity_in(census_bodies.len(), alloc);
+        for (b, _) in census_bodies.iter() {
+            body_paths.push(super::row_path::row_path_of(records, b.owner));
+        }
+        let mut spec_paths = blaze_own::Vec::with_capacity_in(inline_specs.len(), alloc);
+        for s in inline_specs.iter() {
+            spec_paths.push(super::row_path::row_path_of(records, s.orig));
+        }
+        // One table for the back half, which reads every body and record from one: the
+        // records' table, then each body lowered again into it in the order tabled. (A checked
+        // body's own table is a copy of the records' at its lowering, so two bodies' own types
+        // would share indices; the records' table never holds a body's type.)
+        // A table error names the first root (the crate's root module when a suite has none).
+        let table_item = self.roots.first().copied().unwrap_or_else(|| records.names.root(0));
+        let mut tys = records.store.tys.fork_in(alloc).map_err(|error| Front2Refusal::Lower(BodyError::Table { item: table_item, error }))?;
+        // A bodied fn is lowered again only when its row path is built; no path, or a body that
+        // does not lower again, is that ONE fn's refusal (tabled.rs `lowered_row`), decided
+        // where every fn's is (`left_out_or_stop`): a survey files it and goes on, a run stops.
+        let mut main = blaze_own::Vec::with_capacity_in(self.mains.len(), alloc);
+        for ((m, c), path) in self.mains.iter().zip(checked).zip(main_paths) {
+            let (Some(c), Some(path)) = (c, path) else { continue };
+            match tabled::lowered_row(records.names, self.prepared, records.keys, records.store, m, &mut tys, path) {
+                Ok((body, path)) => main.push((body, c, path)),
+                Err((shown, refusal)) => tabled::left_out_or_stop(m.owner, shown, refusal, &mut self.left, self.left_out.as_deref_mut())?,
             }
-            None => return Err(Front2Refusal::Const { constant: super::item_shown::refused(records, k), why }),
         }
+        let mut bodies = blaze_own::Vec::with_capacity_in(census_bodies.len(), alloc);
+        for ((b, c), path) in census_bodies.into_iter().zip(body_paths) {
+            match tabled::lowered_row(records.names, self.prepared, records.keys, records.store, &b, &mut tys, path) {
+                Ok((body, path)) => bodies.push((body, c, path)),
+                Err((shown, refusal)) => tabled::left_out_or_stop(b.owner, shown, refusal, &mut self.left, self.left_out.as_deref_mut())?,
+            }
+        }
+        let mut spec_lowered = blaze_own::Vec::with_capacity_in(inline_specs.len(), alloc);
+        for (s, path) in inline_specs.into_iter().zip(spec_paths) {
+            match tabled::lowered_row(records.names, self.prepared, records.keys, records.store, &s.body, &mut tys, path) {
+                Ok((body, path)) => spec_lowered.push((s.orig, s.args, body, s.checked, path)),
+                Err((shown, refusal)) => tabled::left_out_or_stop(s.spec_key, shown, refusal, &mut self.left, self.left_out.as_deref_mut())?,
+            }
+        }
+        Ok(ReloweredBodies { tys, main, bodies, spec_lowered })
     }
-    let statics = made_statics(
-        records,
-        checked.iter().flatten().chain(census_bodies.iter().map(|(_, c)| c)).chain(inline_specs.iter().map(|s| &s.checked)),
-        left_out.as_deref_mut(),
-        left,
-    )?;
-    let views = core::iter::once(records.store.tys.view())
-        .chain(checked.iter().flatten().map(|c| c.types.view()))
-        .chain(census_bodies.iter().map(|(_, c)| c.types.view()))
-        .chain(inline_specs.iter().map(|s| s.checked.types.view()));
-    let asked = dyn_principals(views);
-    let mut objects: HashMap<ItemKey, ObjectTable, Global> = HashMap::new_in(Global);
-    object_tables(records, asked, &mut objects, left_out.as_deref_mut())?;
-    Ok((values, statics, objects))
-}
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn relower_program_bodies<'n>(
-    records: &mut Records<'_, 'n>,
-    prepared: &'n Prepares<'n>,
-    roots: &[LibKey],
-    mains: &[Body<'n>],
-    checked: Vec<Option<Checked<'static>>, Global>,
-    census_bodies: Vec<(Body<'n>, Checked<'static>), Global>,
-    inline_specs: blaze_own::Vec<super::inline_for::SpecializedBody<'n>, Alloc<'static>>,
-    mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
-    left: &mut HashMap<ItemKey, Box<str>, Global>,
-    alloc: Alloc<'static>,
-) -> Result<ReloweredBodies<'n>, Front2Refusal> {
-    // Each checked root's and each reached body's row path, or why none is built, in the
-    // order they are lowered again below; `None`: a root that did not check.
-    let mut main_paths: Vec<Option<Result<super::row_path::RowPath, super::row_path::NoRowPath>>, Global> = Vec::with_capacity_in(mains.len(), Global);
-    for (m, c) in mains.iter().zip(checked.iter()) {
-        main_paths.push(c.as_ref().map(|_| super::row_path::row_path_of(records, m.owner)));
-    }
-    let mut body_paths: Vec<Result<super::row_path::RowPath, super::row_path::NoRowPath>, Global> = Vec::with_capacity_in(census_bodies.len(), Global);
-    for (b, _) in census_bodies.iter() {
-        body_paths.push(super::row_path::row_path_of(records, b.owner));
-    }
-    let mut spec_paths: blaze_own::Vec<Result<super::row_path::RowPath, super::row_path::NoRowPath>, Alloc<'static>> = blaze_own::Vec::with_capacity_in(inline_specs.len(), alloc);
-    for s in inline_specs.iter() {
-        spec_paths.push(super::row_path::row_path_of(records, s.orig));
-    }
-    // One table for the back half, which reads every body and record from one: the
-    // records' table, then each body lowered again into it in the order tabled. (A checked
-    // body's own table is a copy of the records' at its lowering, so two bodies' own types
-    // would share indices; the records' table never holds a body's type.)
-    // A table error names the first root (the crate's root module when a suite has none).
-    let table_item = roots.first().copied().unwrap_or_else(|| records.names.root(0));
-    let mut tys = records.store.tys.fork_in(alloc).map_err(|error| Front2Refusal::Lower(BodyError::Table { item: table_item, error }))?;
-    // A bodied fn is lowered again only when its row path is built; no path, or a body that
-    // does not lower again, is that ONE fn's refusal (tabled.rs `lowered_row`), decided
-    // where every fn's is (`left_out_or_stop`): a survey files it and goes on, a run stops.
-    let mut main = Vec::with_capacity_in(mains.len(), Global);
-    for ((m, c), path) in mains.iter().zip(checked).zip(main_paths) {
-        let (Some(c), Some(path)) = (c, path) else { continue };
-        match tabled::lowered_row(records.names, prepared, records.keys, records.store, m, &mut tys, path) {
-            Ok((body, path)) => main.push((body, c, path)),
-            Err((shown, refusal)) => tabled::left_out_or_stop(m.owner, shown, refusal, left, left_out.as_deref_mut())?,
-        }
-    }
-    let mut bodies = Vec::with_capacity_in(census_bodies.len(), Global);
-    for ((b, c), path) in census_bodies.into_iter().zip(body_paths) {
-        match tabled::lowered_row(records.names, prepared, records.keys, records.store, &b, &mut tys, path) {
-            Ok((body, path)) => bodies.push((body, c, path)),
-            Err((shown, refusal)) => tabled::left_out_or_stop(b.owner, shown, refusal, left, left_out.as_deref_mut())?,
-        }
-    }
-    let mut spec_lowered: blaze_own::Vec<(ItemKey, blaze_own::Vec<PTy, Alloc<'static>>, Body<'n>, Checked<'static>, super::row_path::RowPath), Alloc<'static>> = blaze_own::Vec::with_capacity_in(inline_specs.len(), alloc);
-    for (s, path) in inline_specs.into_iter().zip(spec_paths) {
-        match tabled::lowered_row(records.names, prepared, records.keys, records.store, &s.body, &mut tys, path) {
-            Ok((body, path)) => spec_lowered.push((s.orig, s.args, body, s.checked, path)),
-            Err((shown, refusal)) => tabled::left_out_or_stop(s.spec_key, shown, refusal, left, left_out.as_deref_mut())?,
-        }
-    }
-    Ok(ReloweredBodies { tys, main, bodies, spec_lowered })
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn table_program_fns<'n>(
-    names: &'n Names<'n>,
-    front: &Front2<'n>,
-    store: &Store<'n>,
-    main: Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Global>,
-    bodies: Vec<(Body<'n>, Checked<'static>, super::row_path::RowPath), Global>,
-    spec_lowered: blaze_own::Vec<(ItemKey, blaze_own::Vec<PTy, Alloc<'static>>, Body<'n>, Checked<'static>, super::row_path::RowPath), Alloc<'static>>,
-    bodiless: Vec<RowPathEntry, Global>,
-    ctors: Vec<RowPathEntry, Global>,
-    declared: Vec<RowPathEntry, Global>,
-    tests: bool,
-    left: &mut HashMap<ItemKey, Box<str>, Global>,
-    mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
-    alloc: Alloc<'static>,
-) -> Result<TabledProgram<'n>, Front2Refusal> {
-    // `main`'s program enters at row 0 (none when a survey left `main` out above); a
-    // suite's rows are entered by the launcher, each by its test's row (program/suite.rs),
-    // so it has no one entry.
-    let mut entry = if tests { None } else { main.first().map(|_| 0) };
-    let mut fns = Vec::with_capacity_in(main.len() + bodies.len() + bodiless.len(), Global);
-    let mut by_key = HashMap::new_in(Global);
-    let all = main.into_iter().chain(bodies);
-    let bodied = all.map(|(body, checked, path)| (body.owner, Some((body, checked)), Ok::<_, super::row_path::NoRowPath>(path), false));
-    let bodiless = bodiless.into_iter().map(|(k, path)| (k, None, path, false));
-    let declared = declared.into_iter().map(|(k, path)| (k, None, path, true));
-    // Each fn's row is made with a verdict (program/tabled.rs): nothing that goes wrong
-    // for ONE fn can return from here except through `left_out_or_stop`, the one place
-    // that says what a fn's refusal means: a survey files it and goes on (a call of the
-    // fn is then a refused callee), a run stops with it.
-    let mut first = true;
-    for (key, body, path, of_trait) in bodied.chain(bodiless).chain(declared) {
-        let of_main = core::mem::replace(&mut first, false) && entry.is_some();
-        let path = match path {
-            Ok(path) => path,
-            Err(no) => {
-                tabled::left_out_or_stop(key, no.item.boxed(), Front2Refusal::NoRowPath(no), left, left_out.as_deref_mut())?;
-                if of_main {
-                    entry = None;
+    #[inline(never)]
+    fn table_program_fns(
+        &mut self,
+        names: &'n Names<'n>,
+        front: &Front2<'n>,
+        store: &Store<'n>,
+        relowered: ReloweredBodies<'n>,
+    ) -> Result<(PortableTys<'static>, TabledProgram<'n>), Front2Refusal> {
+        let ReloweredBodies { tys, main, bodies, spec_lowered } = relowered;
+        let alloc = self.alloc;
+        let bodiless = core::mem::replace(&mut self.bodiless, blaze_own::Vec::new_in(alloc));
+        let ctors = core::mem::replace(&mut self.ctors, blaze_own::Vec::new_in(alloc));
+        let declared = core::mem::replace(&mut self.declared, blaze_own::Vec::new_in(alloc));
+        // `main`'s program enters at row 0 (none when a survey left `main` out above); a
+        // suite's rows are entered by the launcher, each by its test's row (program/suite.rs),
+        // so it has no one entry.
+        let mut entry = if self.tests { None } else { main.first().map(|_| 0) };
+        let g = Global;
+        let mut fns = Vec::with_capacity_in(main.len() + bodies.len() + bodiless.len(), g);
+        let mut by_key = HashMap::new_in(g);
+        let all = main.into_iter().chain(bodies);
+        let bodied = all.map(|(body, checked, path)| (body.owner, Some((body, checked)), Ok::<_, super::row_path::NoRowPath>(path), false));
+        let bodiless = bodiless.into_iter().map(|(k, path)| (k, None, path, false));
+        let declared = declared.into_iter().map(|(k, path)| (k, None, path, true));
+        // Each fn's row is made with a verdict (program/tabled.rs): nothing that goes wrong
+        // for ONE fn can return from here except through `left_out_or_stop`, the one place
+        // that says what a fn's refusal means: a survey files it and goes on (a call of the
+        // fn is then a refused callee), a run stops with it.
+        let mut first = true;
+        for (key, body, path, of_trait) in bodied.chain(bodiless).chain(declared) {
+            let of_main = core::mem::replace(&mut first, false) && entry.is_some();
+            let path = match path {
+                Ok(path) => path,
+                Err(no) => {
+                    tabled::left_out_or_stop(key, no.item.boxed(), Front2Refusal::NoRowPath(no), &mut self.left, self.left_out.as_deref_mut())?;
+                    if of_main {
+                        entry = None;
+                    }
+                    continue;
                 }
+            };
+            match tabled::table_one(names, &front.keys, store, front.index.scope(), key, body, path, of_trait) {
+                tabled::Verdict::Tabled(row) => {
+                    by_key.insert(key, fns.len());
+                    fns.push(row);
+                }
+                tabled::Verdict::LeftOut { path, refusal } => {
+                    tabled::left_out_or_stop(key, path, refusal, &mut self.left, self.left_out.as_deref_mut())?;
+                    // A survey whose `main` is left out has no entry (index 0 is another fn).
+                    if of_main {
+                        entry = None;
+                    }
+                }
+            }
+        }
+        let mut inline_for_specs = blaze_own::Vec::with_capacity_in(spec_lowered.len(), alloc);
+        for (orig, args, body, checked, path) in spec_lowered {
+            let key = body.owner;
+            match tabled::table_one(names, &front.keys, store, front.index.scope(), key, Some((body, checked)), path, false) {
+                tabled::Verdict::Tabled(row) => {
+                    let row_idx = fns.len();
+                    by_key.insert(key, row_idx);
+                    fns.push(row);
+                    inline_for_specs.push(super::inline_for::SpecRow { orig, args, row: row_idx });
+                }
+                tabled::Verdict::LeftOut { path, refusal } => {
+                    tabled::left_out_or_stop(key, path, refusal, &mut self.left, self.left_out.as_deref_mut())?;
+                }
+            }
+        }
+        for (key, path) in ctors {
+            let path = match path {
+                Ok(path) => path,
+                Err(no) => {
+                    tabled::left_out_or_stop(key, no.item.boxed(), Front2Refusal::NoRowPath(no), &mut self.left, self.left_out.as_deref_mut())?;
+                    continue;
+                }
+            };
+            // A ctor with no row in the store is that ONE ctor's refusal: a survey files it and
+            // goes on (a call of it is then a refused callee), a run stops, named.
+            if !store.ctors.contains_key(&key) {
+                let function = path.into_text();
+                tabled::left_out_or_stop(key, (&*function).into(), Front2Refusal::NoHead { function }, &mut self.left, self.left_out.as_deref_mut())?;
                 continue;
             }
-        };
-        match tabled::table_one(names, &front.keys, store, front.index.scope(), key, body, path, of_trait) {
-            tabled::Verdict::Tabled(row) => {
-                by_key.insert(key, fns.len());
-                fns.push(row);
-            }
-            tabled::Verdict::LeftOut { path, refusal } => {
-                tabled::left_out_or_stop(key, path, refusal, left, left_out.as_deref_mut())?;
-                // A survey whose `main` is left out has no entry (index 0 is another fn).
-                if of_main {
-                    entry = None;
-                }
-            }
+            by_key.insert(key, fns.len());
+            let at = head_abi::placed_ctor(names, front.keys.library_in(names, key));
+            let none = "".into();
+            fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), symbol: none, export: None, lits: Literals::new(alloc), intrinsic: None });
         }
-    }
-    let mut inline_for_specs: blaze_own::Vec<super::inline_for::SpecRow, Alloc<'static>> = blaze_own::Vec::with_capacity_in(spec_lowered.len(), alloc);
-    for (orig, args, body, checked, path) in spec_lowered {
-        let key = body.owner;
-        match tabled::table_one(names, &front.keys, store, front.index.scope(), key, Some((body, checked)), path, false) {
-            tabled::Verdict::Tabled(row) => {
-                let row_idx = fns.len();
-                by_key.insert(key, row_idx);
-                fns.push(row);
-                inline_for_specs.push(super::inline_for::SpecRow { orig, args, row: row_idx });
-            }
-            tabled::Verdict::LeftOut { path, refusal } => {
-                tabled::left_out_or_stop(key, path, refusal, left, left_out.as_deref_mut())?;
-            }
+        let mut langs = [(LangItem::Drop, None); SEAM_LANGS.len()];
+        for (slot, item) in langs.iter_mut().zip(SEAM_LANGS) {
+            *slot = (item, lang_of(front, item).map_err(|l| Front2Refusal::Lang { item: l.item, why: l.why })?);
         }
+        Ok((tys, TabledProgram { fns, by_key, entry, inline_for_specs, langs }))
     }
-    for (key, path) in ctors {
-        let path = match path {
-            Ok(path) => path,
-            Err(no) => {
-                tabled::left_out_or_stop(key, no.item.boxed(), Front2Refusal::NoRowPath(no), left, left_out.as_deref_mut())?;
-                continue;
-            }
-        };
-        // A ctor with no row in the store is that ONE ctor's refusal: a survey files it and
-        // goes on (a call of it is then a refused callee), a run stops, named.
-        if !store.ctors.contains_key(&key) {
-            let function = path.into_text();
-            tabled::left_out_or_stop(key, function.clone(), Front2Refusal::NoHead { function }, left, left_out.as_deref_mut())?;
-            continue;
-        }
-        by_key.insert(key, fns.len());
-        let at = head_abi::placed_ctor(names, front.keys.library_in(names, key));
-        let none = Box::<str>::from("");
-        fns.push(Tabled { key, body: None, checked: None, kind: FnKind::Ctor, path: path.into_text(), at, abi: Abi::Rust, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), symbol: none, export: None, lits: Literals::new(alloc), intrinsic: None });
-    }
-    let mut langs = [(LangItem::Drop, None); SEAM_LANGS.len()];
-    for (slot, item) in langs.iter_mut().zip(SEAM_LANGS) {
-        *slot = (item, lang_of(front, item).map_err(|l| Front2Refusal::Lang { item: l.item, why: l.why })?);
-    }
-    Ok(TabledProgram { fns, by_key, entry, inline_for_specs, langs })
 }
 
 /// The first `mod` of the root crates `roots` whose file the module walk did not find
@@ -1557,11 +1565,37 @@ impl<'n> Front2Program<'n> {
         names: &'n Names<'n>,
         frame: &'n blaze_mem::Frame,
         user: &[SourceFile<'_>],
-        mut left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
+        left_out: Option<&mut Vec<(Box<str>, LeftOut), Global>>,
         starts: Starts<'_>,
         body_sources: Option<&'n dyn super::body_host::BodySources>,
         alloc: Alloc<'static>,
     ) -> Result<Made<'n>, Front2Refusal> {
+        if matches!(starts, Starts::Main) {
+            let own_str = |s: &str| {
+                let mut out = blaze_own::String::new_in(alloc);
+                out.push_str(s);
+                out
+            };
+            for note in names.krate(0).tree.notes.iter() {
+                match note {
+                    blaze_scope::task::WalkNote::NeitherFile { name, rs, mod_rs, .. } => {
+                        return Err(Front2Refusal::MissingModule {
+                            name: own_str(name),
+                            rs: own_str(rs.as_str()),
+                            mod_rs: Some(own_str(mod_rs.as_str())),
+                        });
+                    }
+                    blaze_scope::task::WalkNote::PathFileNotFound { path, .. } => {
+                        return Err(Front2Refusal::MissingModule {
+                            name: blaze_own::String::new_in(alloc),
+                            rs: own_str(path.as_str()),
+                            mod_rs: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
         // The program's lang rows are its link closure's (linked.rs): `main`'s program is
         // crate 0's; given roots (a workspace's binary in `survey_from`, a test unit's tests,
         // a walk's roots) are the program of their crates.
@@ -1576,11 +1610,33 @@ impl<'n> Front2Program<'n> {
         let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
         store.pointers = super::receiver::Pointers::find(&front.index, front.resolver);
         store.sources = body_sources;
-        let (roots, start2, tests) = resolve_start_roots(names, starts, &mut store, &mut front.keys, alloc)?;
-        let mut buckets = None;
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
         let prepared = Prepares::new_in(bump);
         store.prepared = Some(prepared);
+        let g = Global;
+        let mut state = MakeState {
+            prepared,
+            left_out,
+            alloc,
+            roots: blaze_own::Vec::new_in(alloc),
+            start2: None,
+            tests: false,
+            mains: blaze_own::Vec::new_in(alloc),
+            checked: blaze_own::Vec::new_in(alloc),
+            recipes: Vec::new_in(g),
+            shapes: Vec::new_in(g),
+            also: blaze_own::Vec::new_in(alloc),
+            termination_report_fn: None,
+            inline_specs: blaze_own::Vec::new_in(alloc),
+            reached_by_crate: Vec::new_in(g),
+            edges: Vec::new_in(g),
+            bodiless: blaze_own::Vec::new_in(alloc),
+            ctors: blaze_own::Vec::new_in(alloc),
+            declared: blaze_own::Vec::new_in(alloc),
+            left: HashMap::new_in(g),
+        };
+        state.resolve_start_roots(names, starts, &mut store, &mut front.keys)?;
+        let mut buckets = None;
         // The records, with the program's one constant evaluator, are made BEFORE the roots
         // are lowered: a root's written type may name a constant (`size_of::<[u32;
         // BUFFER_SIZE]>()` in `main`: the Reference, "Array types": the length is a constant
@@ -1599,57 +1655,24 @@ impl<'n> Front2Program<'n> {
             consts: Some((&mut consts, prepared)),
         };
         let within_survey = matches!(starts, Starts::Within { .. });
-        let (roots, mut mains) = lower_root_bodies(&mut records, prepared, roots, within_survey, left_out.as_deref_mut(), alloc)?;
-        // Each checked body's async blocks' state recipes, made with its check (coroutine_recipes.rs).
-        let mut recipes: Vec<super::coroutine_recipes::RecipeRow, Global> = Vec::new_in(Global);
-        let mut checked = check_root_bodies(&mut records, prepared, &mut mains, &mut recipes, left_out.as_deref_mut(), alloc)?;
-        let (shapes, also, termination_report_fn) = collect_extra_roots(&mut records, &linked, &mains, &roots, tests, start2, alloc)?;
-        let (mut census, inline_specs, reached_by_crate) = reach_and_specialize(&mut records, prepared, &mains, &mut checked, &also, starts)?;
-        let ClassifiedFns { bodiless, ctors, declared, mut left } =
-            classify_reached_fns(&records, &mains, &checked, &mut census, &inline_specs, termination_report_fn, left_out.as_deref_mut())?;
-        ensure_program_adts(&mut records, &checked, &census.bodies, &inline_specs, left_out.as_deref_mut(), &mut left)?;
-        let (values, statics, objects) =
-            populate_consts_statics_objects(&mut records, &checked, &census.bodies, &inline_specs, left_out.as_deref_mut(), &mut left)?;
-        recipes.extend(census.recipes);
-        super::coroutine_recipes::sort(&mut recipes);
-        // The walk's steps, sorted and once each: what a test's reach is read from.
-        let mut edges = census.edges;
-        edges.sort_unstable();
-        edges.dedup();
-        let ReloweredBodies { tys, main, bodies, spec_lowered } = relower_program_bodies(
-            &mut records,
-            prepared,
-            &roots,
-            &mains,
-            checked,
-            census.bodies,
-            inline_specs,
-            left_out.as_deref_mut(),
-            &mut left,
-            alloc,
-        )?;
-        let TabledProgram { fns, by_key, entry, inline_for_specs, langs } = table_program_fns(
-            names,
-            &front,
-            &store,
-            main,
-            bodies,
-            spec_lowered,
-            bodiless,
-            ctors,
-            declared,
-            tests,
-            &mut left,
-            left_out.as_deref_mut(),
-            alloc,
-        )?;
+        state.lower_root_bodies(&mut records, within_survey)?;
+        state.check_root_bodies(&mut records)?;
+        state.collect_extra_roots(&mut records, &linked)?;
+        let mut census = state.reach_and_specialize(&mut records, starts)?;
+        state.classify_reached_fns(&records, &mut census)?;
+        state.ensure_program_adts(&mut records, &census.bodies)?;
+        let ProgramAssets { values, statics, objects } = state.populate_consts_statics_objects(&mut records, &census.bodies)?;
+        let relowered = state.relower_program_bodies(&mut records, census)?;
+        drop(records);
+        let (tys, TabledProgram { fns, by_key, entry, inline_for_specs, langs }) = state.table_program_fns(names, &front, &store, relowered)?;
+        let g = Global;
         // Each root's row: `None` for one left out (a survey) or that did not check.
-        let mut rows: Vec<(ItemKey, Option<usize>), Global> = Vec::with_capacity_in(mains.len(), Global);
-        rows.extend(mains.iter().map(|m| (m.owner, by_key.get(&m.owner).copied())));
+        let mut rows = Vec::with_capacity_in(state.mains.len(), g);
+        rows.extend(state.mains.iter().map(|m| (m.owner, by_key.get(&m.owner).copied())));
         // The evaluator is kept, not dropped: the build pulls constants at instances' ground
         // arguments from it (`FrontEnd::const_at`, const_at.rs).
-        let program = Front2Program { front, store, tys, buckets, fns, by_key, entry, objects, langs, left, const_values: values, statics, projection_why: core::cell::RefCell::new(None), asked: RefCell::new(Vec::new_in(Global)), asked_gaps: RefCell::new(Vec::new_in(Global)), definers: super::tait::Definers::new_in(alloc), edges, consts, prepared, start: start2, recipes, reached_by_crate, inline_for_specs };
-        Ok(Made { program, roots: rows, shapes })
+        let program = Front2Program { front, store, tys, buckets, fns, by_key, entry, objects, langs, left: state.left, const_values: values, statics, projection_why: core::cell::RefCell::new(None), asked: RefCell::new(Vec::new_in(g)), asked_gaps: RefCell::new(Vec::new_in(g)), definers: super::tait::Definers::new_in(alloc), edges: state.edges, consts, prepared, start: state.start2, recipes: state.recipes, reached_by_crate: state.reached_by_crate, inline_for_specs };
+        Ok(Made { program, roots: rows, shapes: state.shapes })
     }
 
     /// `f` over the checker's world of fn `i`: its body's, or for a ctor (a fn row with no body,
@@ -1874,7 +1897,7 @@ impl Linkage {
         }
     }
 
-    /// Whether blaze's code and link model carries this linkage on native targets, so an item
+    /// Whether blaze's code and link model carries this linkage, so an item
     /// that writes it is built as Rust builds it. blaze-code's records carry two bindings: a
     /// strong external definition (every fn and static blaze makes) and a weak UNDEFINED
     /// reference (`Space::WeakOutside`, null when nothing defines it). `external` is the first
@@ -1882,28 +1905,12 @@ impl Linkage {
     /// the second (a foreign static's only; the item forms refuse it elsewhere). The seven
     /// others bind a DEFINITION weakly, once per program, locally or not at all (`weak`,
     /// `weak_odr`, `linkonce`, `linkonce_odr`, `common`, `internal`, `available_externally`):
-    /// no native record carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`),
-    /// so building one on native would be a different program (a `weak` definition that must
+    /// no record carries that (blaze-export writes every definition `STB_GLOBAL`/`N_EXT`),
+    /// so building one would be a different program (a `weak` definition that must
     /// lose to a strong one would clash or win instead).
     pub const fn carried(self) -> bool {
         matches!(self, Linkage::External | Linkage::ExternWeak)
     }
-
-    /// Whether blaze carries this linkage on the given target: native and `wasm32` targets carry
-    /// [`Self::carried`]; only the closed-world `wasm64` (`memory64`) backend
-    /// (`target_arch = "wasm64"`, `run/wasm64.rs`) also carries `Linkage::Weak`, resolving any
-    /// strong definition over a weak one for both C-symbol and direct Rust calls (covering
-    /// `compiler_builtins`'s `#[linkage = "weak"]` math/soft-float wrappers and `std`'s
-    /// `cabi_realloc`) with no external ELF/Mach-O symbol table to clash against.
-    pub const fn carried_for(self, is_wasm64: bool) -> bool {
-        self.carried() || (is_wasm64 && matches!(self, Linkage::Weak))
-    }
-}
-
-/// Whether `atoms` targets the closed-world `wasm64` (`memory64`) backend (`target_arch = "wasm64"`),
-/// excluding `wasm32` targets whose weak linkage is not carried.
-pub(crate) fn is_wasm64_target(atoms: &[(&str, Option<&str>)]) -> bool {
-    atoms.iter().any(|&(name, value)| name == "target_arch" && value == Some("wasm64"))
 }
 
 /// Why a `#[linkage]` attribute is refused: never read as absent (rule 3).
@@ -1964,18 +1971,12 @@ pub fn parse_linkage(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage,
     match_name(decoded)
 }
 
-/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does on
-/// native targets, or refuses it: an unknown or malformed value, or one blaze's records cannot
-/// carry ([`Linkage::carried`]).
+/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does, or
+/// refuses it: an unknown or malformed value, or one blaze's records cannot carry
+/// ([`Linkage::carried`]).
 pub fn linkage_of(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
-    linkage_of_for(meta, args, false)
-}
-
-/// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does for
-/// the crate's target (`is_wasm64`: `target_arch = "wasm64"`), or refuses it by name.
-pub(crate) fn linkage_of_for(meta: blaze_lower::AttrMeta, args: &str, is_wasm64: bool) -> Result<Linkage, LinkageRefused> {
     let value = parse_linkage(meta, args)?;
-    if value.carried_for(is_wasm64) { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
+    if value.carried() { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
 }
 
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
@@ -2034,8 +2035,11 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
             "cold" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::COLD,
             "naked" => out.fn_attrs.0 |= blaze_lir::func::FnAttrs::NAKED,
             // Every value read, none taken as absent: `external` is what the fn already is,
-            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs), `weak`
-            // is checked after resolving the final export name below, and the rest are refused.
+            // `extern_weak` is refused on a fn by its callers (tabled.rs, lazy/fill.rs);
+            // `weak` is checked after resolving the final export name below. The merged export
+            // tier carries `compiler_builtins` weak runtime/builtin wrappers and the fork's
+            // Rust outline-atomics LSE owner, while other weak linkage remains refused except on
+            // the closed-world wasm64 path handled below.
             "linkage" => {
                 let t = v.text_at(a.args).map_err(|e| refuse(format!("{e:?}")))?;
                 match parse_linkage(a.meta, t).map_err(|refused| Front2Refusal::Linkage { item: path.into(), refused })? {
@@ -2301,6 +2305,21 @@ impl FrontEnd for Front2Program<'_> {
         self.entry
     }
 
+    fn impl_header_text(&self, i: usize) -> Option<&str> {
+        let owner = self.fns[i].key;
+        let container = self.store.fns.get(&owner)?.container?;
+        if !self.store.impls.contains_key(&container) {
+            return None;
+        }
+        let header = if let Some(local) = self.store.locals.head(container) {
+            super::type_name::local_impl_header(local.text)
+        } else {
+            let lib = self.front.keys.library_in(self.front.names, container)?;
+            super::source::NamesSource::signature_text_of(self.front.names, lib).and_then(|t| t.impl_header)
+        };
+        header.filter(|h| !h.is_empty())
+    }
+
     fn types(&self) -> PTys<'_> {
         self.tys.view()
     }
@@ -2387,7 +2406,7 @@ impl FrontEnd for Front2Program<'_> {
         if let Some(c) = self.store.ctors.get(&key) {
             let header = tc::FnPtrHeader::RUST;
             let (inputs, output, types) = (&c.inputs[..], c.output, self.tys.view());
-            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], inputs, output, types };
+            return FnSig { parent_count: 0, own_count: c.generics, declared_count: c.generics, self_param: false, header, c_variadic: false, legacy_const_generics: &[], param_views: &[], inputs, output, types, using_params: &[], explicit_empty_using: false, return_region: None, return_regions: &[], param_regions: &[] };
         }
         let f = &self.store.fns[&key];
         FnSig {
@@ -2398,9 +2417,15 @@ impl FrontEnd for Front2Program<'_> {
             header: f.header,
             c_variadic: false,
             legacy_const_generics: &[],
+            param_views: &f.param_views,
             inputs: &f.inputs,
             output: self.store.fn_output(key).unwrap_or(f.output),
             types: self.tys.view(),
+            using_params: &f.using_params,
+            explicit_empty_using: f.explicit_empty_using,
+            return_region: f.return_regions.first().copied(),
+            return_regions: &f.return_regions,
+            param_regions: &f.param_regions,
         }
     }
 
@@ -2468,6 +2493,69 @@ impl FrontEnd for Front2Program<'_> {
         Some((tr, self.lang_trait_fn(LangItem::Drop, "drop")))
     }
 
+    fn drop_with_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
+        let tr = self.made_lang(LangItem::DropWith)?;
+        Some((tr, self.lang_trait_fn(LangItem::DropWith, "drop_with")))
+    }
+
+    fn adt_is_linear(&self, adt: ItemKey) -> bool {
+        self.store.adts.get(&adt).is_some_and(|r| r.linear.linear())
+    }
+
+    fn adt_is_holds(&self, adt: ItemKey) -> bool {
+        self.store.adts.get(&adt).is_some_and(|r| r.linear.holds())
+    }
+
+    fn adt_is_bump_alloc(
+        &self,
+        i: usize,
+        adt: ItemKey,
+        alloc: Alloc<'_>,
+    ) -> Result<bool, ResolveError> {
+        if self.store.adts.get(&adt).is_some_and(|r| r.linear.bump_alloc()) {
+            return Ok(true);
+        }
+        if let Some(bump_tr) = self.lang_named("blaze_bump_alloc") {
+            let keys = self.in_world(i, |w| tc::drop_with_impls(w, bump_tr, tc::Shape::Adt(adt), alloc))??;
+            if !keys.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn drop_with_types(&self) -> PTys<'_> {
+        self.store.tys.view()
+    }
+
+    fn drop_with_impls<'a>(
+        &self,
+        i: usize,
+        drop_with_trait: ItemKey,
+        shape: tc::Shape,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_own::Vec<super::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+        let keys = self.in_world(i, |w| tc::drop_with_impls(w, drop_with_trait, shape, alloc))??;
+        let tys = self.store.tys.view();
+        let mut out = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
+        for &imp in keys.iter() {
+            if let Some(h) = self.store.impls.get(&imp) {
+                let clauses = self.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                if let Some(pat) = super::drop_with::extract_pattern(
+                    drop_with_trait,
+                    tys,
+                    h.generics,
+                    h.self_ty,
+                    h.trait_args,
+                    clauses,
+                ) {
+                    out.push(pat);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The library item for `item`, by the one home the checker's world asks too
     /// ([`super::langs::find`]: the `#[lang]` table, or the item's path in core for those the
     /// library marks otherwise, `Display`, `Debug`, `Send`). A core that holds no answer for a
@@ -2478,7 +2566,7 @@ impl FrontEnd for Front2Program<'_> {
 
     /// By the library's `#[lang]` table, as [`super::langs::find`] reads a marked item.
     fn lang_named(&self, name: &str) -> Option<ItemKey> {
-        self.front.index.lang(name).map(|lib| super::keys::asked_key(self.front.names, lib))
+        self.front.index.lang(name).map(|lib| self.front.keys.file_asked_key(self.front.names, lib))
     }
 
     /// The Rust start the program was made with (start.rs [`super::start::Entry2::Rust`]);
@@ -2523,6 +2611,17 @@ impl FrontEnd for Front2Program<'_> {
         Some(blaze_build::vtable::ObjectTrait { supers: &o.supers, tys, methods: &o.methods, shape: o.shape })
     }
 
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        let row = self.fn_index(method)?;
+        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+            return None;
+        }
+        match self.front.keys.origin(method) {
+            Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) => Some(*container),
+            _ => None,
+        }
+    }
+
     /// The fn `name` of the lang trait `trait_` (`Deref::deref`), filed with its trait's head,
     /// falling back to the library's member row when the trait's head has not been made yet
     /// (matching `LazyProgram::lang_trait_fn`).
@@ -2535,7 +2634,11 @@ impl FrontEnd for Front2Program<'_> {
         let lib = self.front.keys.library_in(names, tr)?;
         let mut declared = false;
         super::source::NamesSource::each_member(names, lib, &mut |m| declared |= m.kind == blaze_surface::ItemKind::Function && m.name == Some(name));
-        declared.then(|| super::keys::member_key_of(tr, MemberKind::Fn, name))
+        if !declared {
+            return None;
+        }
+        let tr = self.front.keys.item(lib).unwrap_or(tr);
+        Some(self.front.keys.member(tr, MemberKind::Fn, name).unwrap_or_else(|_| super::keys::member_key_of(tr, MemberKind::Fn, name)))
     }
 
     fn termination_report(&self) -> Option<ItemKey> {
@@ -2546,7 +2649,11 @@ impl FrontEnd for Front2Program<'_> {
         }
         let mut declared = false;
         super::source::NamesSource::each_member(self.front.names, lib, &mut |m| declared |= m.kind == blaze_surface::ItemKind::Function && m.name == Some("report"));
-        declared.then(|| super::keys::member_key_of(tr, MemberKind::Fn, "report"))
+        if !declared {
+            return None;
+        }
+        let tr = self.front.keys.item(lib).unwrap_or(tr);
+        Some(self.front.keys.member(tr, MemberKind::Fn, "report").unwrap_or_else(|_| super::keys::member_key_of(tr, MemberKind::Fn, "report")))
     }
 
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
@@ -2752,6 +2859,26 @@ impl FrontEnd for Front2Program<'_> {
         lazy::seam_rules::caller_site(self.front.names, &self.front.keys, &self.store, anchor_owner, body, expr, None)
     }
 
+    /// By seam_rules.rs `caller_site_at`, for `blaze-body-build` statement spans.
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
+        let (anchor_owner, offset) = match self.by_key.get(&owner).and_then(|&i| self.fns.get(i)).and_then(|r| r.body.as_ref()) {
+            Some(body) => {
+                let anchor_owner = body.param_subst.as_ref().map_or(owner, |(orig, _)| *orig);
+                let offset = if body.expanded_text.is_some() { 0 } else { offset };
+                (anchor_owner, offset)
+            }
+            None => {
+                let anchor = self
+                    .inline_for_specs
+                    .iter()
+                    .find(|s| self.fns.get(s.row).is_some_and(|r| r.key == owner))
+                    .map_or(owner, |s| s.orig);
+                (anchor, offset)
+            }
+        };
+        lazy::seam_rules::caller_site_at(self.front.names, &self.front.keys, &self.store, anchor_owner, offset, None)
+    }
+
     /// By seam_rules.rs `def_site`, from the item's head and the names source.
     fn def_site(&self, item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         let anchor = self
@@ -2820,6 +2947,10 @@ impl FrontEnd for Front2Program<'_> {
 impl blaze_build::type_name::TypeNames for Front2Program<'_> {
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
         super::type_name::item_path(self.front.names, &self.front.keys, &self.store, item, out)
+    }
+
+    fn assoc_type_name(&self, trait_: ItemKey, name: blaze_typeck::Name, out: &mut dyn FnMut(&str)) -> bool {
+        super::type_name::assoc_type_name(self.front.names, &self.front.keys, trait_, name, out)
     }
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
@@ -2892,5 +3023,205 @@ fn main() {
             "object_table must build and cache BlobLike"
         );
         assert!(lazy.object_trait(trait_key).is_some(), "BlobLike object trait must be available");
+    }
+
+    fn resolve_with_fills<F: FrontEnd>(
+        lazy: &mut F,
+        anchor_row: usize,
+        item: blaze_typeck::ItemKey,
+        args: blaze_typeck::List,
+        ground: &mut blaze_typeck::PortableTys<'_>,
+    ) -> blaze_typeck::ItemKey {
+        for _ in 0..16 {
+            match lazy.resolve(anchor_row, item, args, ground) {
+                Ok((resolved, _)) => return resolved,
+                Err(blaze_typeck::ResolveError::Missing(_)) => {
+                    assert!(lazy.make_asked(anchor_row).expect("make_asked"), "expected fills for {item:?}");
+                }
+                Err(other) => panic!("unexpected resolve error for {item:?}: {other:?}"),
+            }
+        }
+        panic!("resolve did not converge for {item:?}");
+    }
+
+    /// Causal regression test for Linux `stage Scripts` 0%-CPU deadlock (Wave 14A):
+    /// `LazyProgram::drop_trait` / `lang_trait_fn` must file `Origin::Member` for `Drop::drop`,
+    /// `can_share_resolve` must refuse identity caching for unfiled/unloaded trait methods, and
+    /// `LazyProgram::resolve` must locate & file any unfiled member key BEFORE calling
+    /// `resolve_instance` so defaulted trait methods (notably `core::ops::Drop::drop`'s default
+    /// `pin_drop` no-op body) never misresolve to themselves instead of `impl Drop for Guard`.
+    #[test]
+    fn lazy_resolve_files_unfiled_defaulted_trait_and_drop_member_origins() {
+        use crate::front2::keys::{MemberKind, Origin, member_key_of};
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::{CrateId, Sysroot};
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_surface::Edition;
+        use blaze_typeck::{PNode, PortableTys};
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        const CORE: &str = r#"#![no_core]
+#![feature(no_core, lang_items)]
+pub mod marker {
+    #[lang = "pointee_sized"]
+    pub trait PointeeSized {}
+    #[lang = "meta_sized"]
+    pub trait MetaSized: PointeeSized {}
+    #[lang = "sized"]
+    pub trait Sized: MetaSized {}
+}
+pub mod ops {
+    #[lang = "drop"]
+    pub trait Drop {
+        fn drop(&mut self) {}
+    }
+}
+pub mod prelude {
+    pub mod v1 {
+        pub use crate::marker::Sized;
+        pub use crate::ops::Drop;
+    }
+    pub mod rust_2021 {
+        pub use super::v1::*;
+    }
+    pub mod rust_2024 {
+        pub use super::v1::*;
+    }
+}
+"#;
+
+        const APP: &str = r#"#![no_std]
+pub struct Guard<'a>(pub &'a mut u32);
+
+impl<'a> Drop for Guard<'a> {
+    fn drop(&mut self) {
+        *self.0 = 1;
+    }
+}
+
+pub trait Defaulted {
+    fn run(&self) -> u32 {
+        0
+    }
+}
+
+impl<'a> Defaulted for Guard<'a> {
+    fn run(&self) -> u32 {
+        42
+    }
+}
+
+pub fn anchor() {}
+"#;
+
+        struct MiniTexts;
+        impl<'a> SourceTexts<'a> for MiniTexts {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                match (krate, path) {
+                    (0, "/app/lib.rs") => Some(APP),
+                    (1, "/core/lib.rs") => Some(CORE),
+                    _ => None,
+                }
+            }
+        }
+
+        let mk = |name: &'static str, root: &'static str, deps: &'static [(&'static str, usize)]| CrateInput {
+            name,
+            key: CrateItemKey(ContentId::of("blaze-ladder drop origin test", name.as_bytes())),
+            edition: Edition::E2021,
+            implicit: Implicit {
+                std: StdIs::Rust,
+                prelude: Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: false,
+                entry: false,
+            },
+            root,
+            shown_from: "/",
+            features: &[],
+            deps,
+            cfg: &[],
+            script: None,
+        };
+        let crates = [mk("app", "/app/lib.rs", &[("core", 1)]), mk("core", "/core/lib.rs", &[])];
+        let sysroot = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let names = resolve_crates(&crates, sysroot, &MiniTexts, &Serial, erased.bump()).expect("resolve mini crates");
+        let sources = [SourceFile { path: "lib.rs", text: APP }];
+
+        let find_item = |target: &str| {
+            names
+                .items(0)
+                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(target)).then_some(checker_of(item)))
+                .unwrap_or_else(|| panic!("fixture item `{target}`"))
+        };
+        let guard_key = find_item("Guard");
+        let defaulted_key = find_item("Defaulted");
+        let anchor_key = find_item("anchor");
+
+        let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(anchor_key), alloc).expect("lazy program");
+        let _checked = lazy.check_one(anchor_key).expect("check anchor");
+        let anchor_row = lazy.fn_index(anchor_key).expect("anchor row");
+
+        // 1. `drop_trait()` -> `lang_trait_fn(LangItem::Drop, "drop")` must file `Origin::Member`.
+        let (drop_tr, drop_fn) = lazy.drop_trait().expect("core Drop lang trait");
+        let drop_fn = drop_fn.expect("Drop::drop method key");
+        assert!(
+            matches!(
+                lazy.debug_origin(drop_fn),
+                Some(Origin::Member { container, kind: MemberKind::Fn, name })
+                    if *container == drop_tr && name.as_ref() == "drop"
+            ),
+            "lang_trait_fn must file Origin::Member for Drop::drop"
+        );
+
+        let mut ground = PortableTys::new_in(alloc);
+        let guard_ty = ground.intern(PNode::Adt(guard_key, blaze_typeck::List::EMPTY)).expect("Guard PTy");
+        let guard_args = ground.intern_list(&[guard_ty]).expect("Guard args");
+
+        // 2. Resolving `Drop::drop` for `Guard` must select `impl<'a> Drop for Guard<'a>::drop`,
+        //    NEVER `Drop::drop`'s default no-op body.
+        let resolved_drop = resolve_with_fills(&mut lazy, anchor_row, drop_fn, guard_args, &mut ground);
+        assert_ne!(
+            resolved_drop, drop_fn,
+            "Drop::drop for Guard must resolve to impl Drop::drop, not the trait default body"
+        );
+        assert!(
+            matches!(
+                lazy.debug_origin(resolved_drop),
+                Some(Origin::Member { container, kind: MemberKind::Fn, name })
+                    if *container != drop_tr && name.as_ref() == "drop"
+            ),
+            "resolved Drop::drop must be an impl member fn, got {:?}",
+            lazy.debug_origin(resolved_drop)
+        );
+
+        // 3. Unfiled non-lang defaulted trait method key: `can_share_resolve` refuses identity
+        //    poisoning and `resolve` locates + files its `Origin::Member` to select `impl Defaulted`.
+        let unfiled_run = member_key_of(defaulted_key, MemberKind::Fn, "run");
+        assert!(
+            lazy.debug_origin(unfiled_run).is_none(),
+            "precondition: Defaulted::run origin must not be filed yet"
+        );
+        assert!(
+            !lazy.can_share_resolve(unfiled_run, Some(unfiled_run)),
+            "unfiled member key must never poison SharedLazyFront with an identity resolution"
+        );
+        let resolved_run = resolve_with_fills(&mut lazy, anchor_row, unfiled_run, guard_args, &mut ground);
+        assert_ne!(
+            resolved_run, unfiled_run,
+            "unfiled Defaulted::run for Guard must resolve to impl Defaulted::run, not default body"
+        );
+        assert!(
+            matches!(
+                lazy.debug_origin(resolved_run),
+                Some(Origin::Member { container, kind: MemberKind::Fn, name })
+                    if *container != defaulted_key && name.as_ref() == "run"
+            ),
+            "resolved Defaulted::run must be an impl member fn, got {:?}",
+            lazy.debug_origin(resolved_run)
+        );
     }
 }

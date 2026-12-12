@@ -58,7 +58,7 @@ use blaze_expand::{
     Delim, Edition, LitKind, ProcCall, ProcKind, Produced, Raw, Reads, Spacing, TokenKind,
     TokenOrigin, TokenStream, Transparency, lex,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 /// Versioned digest domain used when caching pure comptime-patch expansions.
 pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v5";
@@ -316,16 +316,15 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
 
 fn lex_to_produced<'a>(code: &str, edition: Edition, alloc: Alloc<'a>) -> Option<Produced<'a>> {
     let tokens = lex(code, edition, alloc).ok()?;
-    let mut origins = AVec::with_capacity_in(tokens.len(), alloc);
-    for _ in 0..tokens.len() {
-        origins.push(TokenOrigin::Made(Transparency::Transparent));
-    }
+    // Populate the owning fields required by blaze_expand::Produced directly.
+    let mut origins = blaze_own::Vec::with_capacity_in(tokens.len(), alloc);
+    origins.resize(tokens.len(), TokenOrigin::Made(Transparency::Transparent));
     Some(Produced {
         tokens,
         origins,
         reads: Reads::new_in(alloc),
-        diagnostics: AVec::new_in(alloc),
-        text: AVec::new_in(alloc),
+        diagnostics: blaze_own::Vec::new_in(alloc),
+        text: blaze_own::Vec::new_in(alloc),
     })
 }
 
@@ -1097,6 +1096,14 @@ fn to_pascal_case(s: &str) -> String {
 }
 
 /// Split comma-separated attribute meta items at top-level (respecting quotes and parens).
+#[inline(never)]
+fn push_non_empty<'a>(items: &mut Vec<&'a str>, raw: &'a str) {
+    let item = raw.trim();
+    if !item.is_empty() {
+        items.push(item);
+    }
+}
+
 fn split_meta_items(s: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let bytes = s.as_bytes();
@@ -1109,10 +1116,11 @@ fn split_meta_items(s: &str) -> Vec<&str> {
         if in_str {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
+            } else {
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
             }
         } else {
             match b {
@@ -1120,21 +1128,15 @@ fn split_meta_items(s: &str) -> Vec<&str> {
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => depth = depth.saturating_sub(1),
                 b',' if depth == 0 => {
-                    let item = s[start..i].trim();
-                    if !item.is_empty() {
-                        items.push(item);
-                    }
+                    push_non_empty(&mut items, &s[start..i]);
                     start = i + 1;
                 }
                 _ => {}
             }
+            i += 1;
         }
-        i += 1;
     }
-    let tail = s[start..].trim();
-    if !tail.is_empty() {
-        items.push(tail);
-    }
+    push_non_empty(&mut items, &s[start..]);
     items
 }
 

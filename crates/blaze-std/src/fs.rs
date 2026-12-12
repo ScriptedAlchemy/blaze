@@ -1,4 +1,4 @@
-//! Files (docs/v2/plan/design/std.md, "Capabilities" and "Files: whether bytes reached the
+//! Files (docs/plan/design/std.md, "Capabilities" and "Files: whether bytes reached the
 //! disk is in the type"): [`Fs`] gives directories, a [`Dir<P>`] gives files beneath it by
 //! relative [`Path`] only, a [`File<P>`] gives positional reads and writes. `P` is
 //! [`ReadOnly`] or [`ReadWrite`]; the methods that change anything are on `Dir<ReadWrite>`
@@ -28,7 +28,9 @@
 //!
 //! **Say what a path should hold.** [`Dir::publish`] makes a path hold a [`Content`] (bytes,
 //! a clone of a flushed file, a copy of any file, a flushed file with ranges changed),
-//! replaced all at once by a rename, and says [`How`] it did it.
+//! replaced all at once by a rename, and says [`How`] it did it. [`Dir::publish_new`] makes a
+//! path that is its content's digest hold it once, never replacing it, so that several
+//! processes may publish one name at once: what is there already is the content ([`Put`]).
 //!
 //! **What a crash keeps**, on the simulated disk ([`crate::disk`]):
 //!
@@ -36,6 +38,8 @@
 //! |---|---|
 //! | `publish_synced` returned | exactly the content |
 //! | `publish_unsynced` returned | what it held durably before, or any prefix of the content |
+//! | `publish_new_synced` returned (made or held) | exactly the content |
+//! | `publish_new_unsynced` returned | nothing, or any prefix of the content (or the content, if it was durable before) |
 //! | `remove_synced` returned | nothing |
 //! | `remove_unsynced` returned | nothing, or what it held |
 //! | an append, a write at an offset or a cut, then `flush` returned | every byte of them |
@@ -125,8 +129,10 @@ pub(crate) use looks::SkipsLast;
 mod read_sized;
 pub use read_sized::SizedError;
 
-// A whole file mapped read-only (`Dir::map_read`): a large plain array read in place.
+// A whole file mapped read-only (`Dir::map_read`, `Dir::open_map_read`, `Dir::map_read_advised`):
+// a large plain array read in place.
 mod map_read;
+pub use map_read::MapRead;
 
 // Writing a large record once, in place (`Dir::reserve`): backed by `Effect::MapWrite`.
 mod reserve;
@@ -171,7 +177,19 @@ pub use req::{
     AtomicPublishError, AtomicPublishMachine, AtomicPublishOpts, DirectAtomicPublishError,
     DirectAtomicPublishOpts, publish_atomic_direct, publish_atomic_machine,
 };
-pub use blaze_core::{Cursor, Lost};
+// Filesystem-aware optimization capabilities, typed sans-IO planners, and thin runtime mount probe.
+pub mod opts;
+pub mod probe;
+pub use opts::{
+    AlignBytes, BlockSize, ByteRange, CaseSensitivity, CopyPlan, CopyPolicy, CowCommitSyncPlan,
+    DioRange, DirScanPlan, DirectIoPolicy, FileLen, FileOffset, FsCapFlags, FsCaps, FsCapsOpts,
+    FsOptError, PreallocPlan, PreallocPolicy, ReadAccess, ReadPlan, SyncMode, SyncPlan, TrimPlan,
+    TrimPolicy,
+};
+pub use probe::{FsProbeError, probe_dir_caps};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use probe::probe_fd_caps;
+pub use blaze_core::{Cursor, Lost, MapAdvice, Mapping};
 #[cfg(test)]
 pub(crate) use dirs::DirsPlant;
 #[cfg(test)]
@@ -622,7 +640,7 @@ impl Drop for FileLock {
 }
 
 /// How durable a change must be when its call returns. A required argument: no file call has
-/// a default (docs/v2/plan/design/std.md, "Files").
+/// a default (docs/plan/design/std.md, "Files").
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Durable {
     /// Nothing is asked of the device: derived data, lost or torn by a power failure and
@@ -632,6 +650,12 @@ pub enum Durable {
     /// change, its directory's `Effect::SyncDir`). It promises nothing a crash keeps; a
     /// later flush has less to wait for, and a file whose write-back has ended is clean.
     Started,
+    /// Ordering barrier without a full drive-cache flush (`Effect::Barrier`: `F_BARRIERFSYNC`
+    /// on macOS, `fdatasync` on Linux). Writes before the barrier are ordered before any later
+    /// write or rename (so a crash never exposes a torn replacement), without paying a full
+    /// `F_FULLFSYNC`. Does not guarantee survival of a sudden power loss until a later
+    /// `Durable::Yes` / `Effect::Sync` / `Effect::SyncDir`.
+    Barrier,
     /// Synced: the bytes, then the name. The one that waits for the device.
     Yes,
 }
@@ -647,8 +671,8 @@ pub enum Unsynced {
 }
 
 impl Durable {
-    /// The policy as the `_unsynced` forms take it; `None` for [`Durable::Yes`], which is the
-    /// `_synced` form's.
+    /// The policy as the `_unsynced` forms take it; `None` for [`Durable::Barrier`] and
+    /// [`Durable::Yes`], which wait for ordering or durability.
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
@@ -657,7 +681,7 @@ impl Durable {
         match self {
             Durable::No => Some(Unsynced::No),
             Durable::Started => Some(Unsynced::Started),
-            Durable::Yes => None,
+            Durable::Barrier | Durable::Yes => None,
         }
     }
 }
@@ -804,6 +828,22 @@ impl<'a> Content<'a> {
     }
 }
 
+/// What [`Dir::publish_new`] found at its path: it made the name, or the name held the content
+/// already (put by another process, or by this one before).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Put {
+    Made,
+    Held,
+}
+
+/// A [`Dir::publish_new`] cut in two: its content in this process's temporary file, the name
+/// not yet made ([`Dir::stage`], [`Dir::commit_new`]).
+pub(crate) struct Staged {
+    temp: FileName,
+    name: FileName,
+    how: How,
+}
+
 /// What a publish made: the file at its path, typed by whether its bytes reached the disk,
 /// and how it was made.
 #[derive(Clone, Debug)] // clone: authority held, copied: refcounts
@@ -870,6 +910,18 @@ pub enum FsOp {
     Private,
     /// A file's permission bits set ([`Dir::set_mode`]).
     SetMode,
+    /// Contiguous disk space preallocated for a file ([`File::preallocate`], [`Dir::preallocate`]).
+    Preallocate,
+    /// A hole punched in a file ([`File::punch_hole`], [`Dir::punch_hole`]).
+    PunchHole,
+    /// Asynchronous kernel read-ahead requested ([`File::read_advise`], [`Dir::read_advise`]).
+    ReadAdvise,
+    /// Page-cache prewarm from a sibling file ([`Dir::prewarm`]).
+    Prewarm,
+    /// Two names atomically exchanged ([`Dir::swap`]).
+    Swap,
+    /// Kernel memory access advice on a read-only mapping ([`MapRead::advise`]).
+    Advise,
 }
 
 impl FsOp {
@@ -898,6 +950,12 @@ impl FsOp {
             FsOp::Journal => "changes_since",
             FsOp::Private => "make_private",
             FsOp::SetMode => "set_mode",
+            FsOp::Preallocate => "preallocate",
+            FsOp::PunchHole => "punch_hole",
+            FsOp::ReadAdvise => "read_advise",
+            FsOp::Prewarm => "prewarm",
+            FsOp::Swap => "swap",
+            FsOp::Advise => "advise",
         }
     }
 }
@@ -940,6 +998,10 @@ pub enum FsKind {
     Confined(Confined),
     /// A native world has no open descriptor of its root to lock beneath.
     NoRootDescriptor,
+    /// [`Dir::publish_new`]'s name is there with another length than this publish wrote
+    /// (`wrote`, `None` when its own temporary file is gone): two contents under one name,
+    /// which a name that is its content's digest never has. Nothing was replaced.
+    TwoContents { there: u64, wrote: Option<u64> },
 }
 
 /// What a driver answered that a call cannot take ([`FsKind::Answered`]).
@@ -1054,6 +1116,18 @@ impl fmt::Display for FsError {
                 write!(f, "bstd::fs {op} of {path}: a symbolic link (or a file) where a confined call needs a directory")
             }
             FsKind::NoRootDescriptor => write!(f, "bstd::fs {op} of {path}: the native world has no open descriptor of its root"),
+            FsKind::TwoContents { there, wrote } => match wrote {
+                Some(len) => write!(
+                    f,
+                    "bstd::fs {op} of {path}: it holds {there} bytes and this publish's content is not that (it wrote {len}): \
+                     two contents under one name, which publish_new never replaces"
+                ),
+                None => write!(
+                    f,
+                    "bstd::fs {op} of {path}: it holds {there} bytes and this publish's content is not that (its temporary file is gone): \
+                     two contents under one name, which publish_new never replaces"
+                ),
+            },
         }
     }
 }
@@ -1078,6 +1152,9 @@ pub enum HomeWhy {
     Open(String),
     /// The folder in it could not be opened: a file is there, or the wait stopped.
     Fs(FsError),
+    /// The folder is not private to this user (wrong owner, group/other write bits, or a macOS
+    /// extended ACL; issue #1617).
+    NotPrivate { at: String, access: blaze_core::Access },
     /// This world has no second tree (a hosted guest).
     NoSecondTree,
 }
@@ -1090,6 +1167,16 @@ impl fmt::Display for HomeError {
             HomeWhy::Dotted => write!(f, "the home `{home}` has an empty, `.` or `..` part"),
             HomeWhy::Open(why) => write!(f, "no driver over the home `{home}`: {why}"),
             HomeWhy::Fs(error) => write!(f, "in the home `{home}`: {error}"),
+            HomeWhy::NotPrivate { at, access: blaze_core::Access::ExtendedAcl } => write!(
+                f,
+                "in the home `{home}`: `{at}` {} (remove the extended ACL with `chmod -N {at}` and run again)",
+                blaze_core::Access::ExtendedAcl
+            ),
+            HomeWhy::NotPrivate { at, access } => write!(
+                f,
+                "in the home `{home}`: `{at}` {access}, so BLAZE_HOME is not private to this user \
+                 (fix permissions with `chmod 0700 {at}` and run again)"
+            ),
             HomeWhy::NoSecondTree => write!(f, "the home `{home}`: this world has no tree beside its root"),
         }
     }
@@ -1109,7 +1196,7 @@ impl FsError {
     pub fn stopped(&self) -> Option<&Stopped> {
         match &self.kind {
             FsKind::Stopped(stopped) => Some(stopped),
-            FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory | FsKind::Exists | FsKind::OverQuota(..) | FsKind::Stale { .. } | FsKind::Moved { .. } | FsKind::Driver(..) | FsKind::Answered(..) | FsKind::Reserve(..) | FsKind::Reserving(..) | FsKind::TooLong { .. } | FsKind::Confined(..) | FsKind::NoRootDescriptor => None,
+            FsKind::NotFound | FsKind::IsADirectory | FsKind::NotADirectory | FsKind::Exists | FsKind::OverQuota(..) | FsKind::Stale { .. } | FsKind::Moved { .. } | FsKind::Driver(..) | FsKind::Answered(..) | FsKind::Reserve(..) | FsKind::Reserving(..) | FsKind::TooLong { .. } | FsKind::Confined(..) | FsKind::NoRootDescriptor | FsKind::TwoContents { .. } => None,
         }
     }
 }
@@ -1151,6 +1238,17 @@ fn flush_wait(io: &Io, cx: &Cx, op: FsOp, name: &FileName) -> Result<(), FsError
             io.waited_for_device();
             Ok(())
         }
+        done => Err(unexpected(op, name, done)),
+    }
+}
+
+/// Orders writes to `name` before any subsequent write or rename without a full drive-cache
+/// flush (`Effect::Barrier`: `F_BARRIERFSYNC` on macOS, `fdatasync` on Linux).
+fn barrier_wait(io: &Io, cx: &Cx, op: FsOp, name: &FileName) -> Result<(), FsError> {
+    // clone: the effect's name, a refcount.
+    let file = name.clone();
+    match call(io, cx, op, name, |tag| Effect::Barrier { file, tag })? {
+        Done::Ordered => Ok(()),
         done => Err(unexpected(op, name, done)),
     }
 }
@@ -1374,6 +1472,14 @@ fn beside(io: &Io, cx: &Cx, name: &FileName) -> Result<FileName, FsError> {
             done => Err(unexpected(FsOp::Publish, name, done)),
         }
     })?;
+}
+
+/// A name beside `name`, in its directory, unique within this world and (on native worlds)
+/// across concurrent OS processes sharing the same directory: `.<leaf>.<tag>.bstd-new`.
+/// Under [`Plant::SharedTemporary`] the per-world nonce is left out so two peer worlds collide.
+fn beside(io: &Io, name: &FileName) -> FileName {
+    let nonce = if io.plant() == Plant::SharedTemporary { None } else { io.fresh_nonce() };
+    let tag = TempTag(nonce, io.fresh());
     let joined = match name.as_str().rsplit_once('/') {
         // alloc: once per publish, its temporary file's name.
         Some((dir, leaf)) => format!("{dir}/.{leaf}.{tag}.bstd-new"),
@@ -1417,6 +1523,7 @@ fn within(
 }
 
 /// The driver's whole file tree, from [`Io::fs`].
+#[blaze::capability]
 #[derive(Clone)]
 pub struct Fs {
     io: Io,
@@ -1453,9 +1560,9 @@ impl Fs {
     pub fn home(&self, cx: &Cx, home: &str, folder: &Path) -> Result<Dir<ReadWrite>, HomeError> {
         // alloc: an error's path.
         let refused = |why| HomeError { home: String::from(home), why };
-        let Some(below) = home.strip_prefix('/') else { return Err(refused(HomeWhy::NotAbsolute)) };
-        let below = below.trim_end_matches('/');
-        if below.split('/').any(|part| part == "." || part == "..") {
+        let Some(below) = strip_absolute_home(home) else { return Err(refused(HomeWhy::NotAbsolute)) };
+        let below = below.trim_end_matches(['/', '\\']);
+        if below.split(['/', '\\']).any(|part| part == "." || part == "..") {
             return Err(refused(HomeWhy::Dotted));
         }
         let (tree, at) = match self.io.beside(crate::rt::RootPath::new(home)) {
@@ -1474,6 +1581,21 @@ impl Fs {
         tree.open_dir(cx, &at).map_err(|error| refused(HomeWhy::Fs(error)))
     }
 
+    /// Like [`Fs::home`], and additionally verifies on native worlds that `<home>/<folder>` (when
+    /// already present) is private to the current user (same owner, no group/other write bits, and
+    /// on macOS no extended ACL; issue #1617). Use for `BLAZE_HOME` and other user-private state
+    /// directories, never for shared/read-only system trees such as OS SDKs.
+    pub fn private_home(&self, cx: &Cx, home: &str, folder: &Path) -> Result<Dir<ReadWrite>, HomeError> {
+        let dir = self.home(cx, home, folder)?;
+        #[cfg(any(unix, windows))]
+        if !self.io.is_sim() {
+            if let Some((at, access)) = blaze_core::fs::check_home_dir_private(home, folder.as_str()) {
+                return Err(HomeError { home: String::from(home), why: HomeWhy::NotPrivate { at, access } });
+            }
+        }
+        Ok(dir)
+    }
+
     /// The driver's root itself, read and write: the folder the program was given (for a
     /// command, the one it started in), listed and synced as any other. It is always there,
     /// so nothing is asked of the driver to make it; and it is [`DirName::Root`], with nothing
@@ -1485,6 +1607,23 @@ impl Fs {
         // clone: authority held, a refcount.
         Dir { io: self.io.clone(), base: DirName::Root, quota: None, rights: PhantomData, scope: PhantomData }
     }
+}
+
+/// Strips a leading absolute root prefix from a home path: POSIX `/` everywhere, plus Windows
+/// drive-letter roots (`C:\...` or `C:/...`).
+fn strip_absolute_home(home: &str) -> Option<&str> {
+    if let Some(rest) = home.strip_prefix('/') {
+        return Some(rest);
+    }
+    let bytes = home.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Some(&home[3..]);
+    }
+    None
 }
 
 /// A directory capability: `P` is its [`Rights`] (`ReadOnly` or `ReadWrite`) and `S` is its
@@ -1530,8 +1669,8 @@ impl<S: Scope> Dir<ReadWrite, S> {
     /// this returns, through its subdirectories and through the files opened from them,
     /// counted by bstd. A write with no room left ends in [`FsKind::OverQuota`], and nothing
     /// of it is written. A quota set on a directory that has one is inside it: both count,
-    /// so it never raises what is left (docs/v2/plan/design/std.md, "Budgets ride the same
-    /// way").
+    /// so it never raises what is left (docs/plan/design/std.md, "Budgets ride the same
+        /// way").
     ///
     /// What it counts is bytes handed to the driver: an append's, a positional write's, a
     /// publish's bytes (a copy's as they are copied, a patch's ranges; a clone hands over
@@ -1654,7 +1793,7 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
         let base = match self.io.plant() {
             // clone: the planted bug keeps the parent's name, a refcount.
             Plant::SubdirKeepsParent => self.base.clone(),
-            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded => DirName::Named(self.beneath(path)),
+            Plant::None | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => DirName::Named(self.beneath(path)),
         };
         // clone: the quota shared, a refcount.
         Dir { io: self.io.clone(), base, quota: self.quota.clone(), rights: PhantomData, scope: PhantomData }
@@ -1814,8 +1953,8 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                     return Err(FsError::new(FsOp::Entries, &self.base, FsKind::Stopped(stopped)));
                 }
             };
-            tags.swap_remove(slot);
-            let (idx, dir_name, path_owned) = meta.swap_remove(slot);
+            tags.remove_swap(slot);
+            let (idx, dir_name, path_owned) = meta.remove_swap(slot);
             match done {
                 Done::Entries(listing) if listing.dir() == &dir_name => {
                     if let Some(slot) = out.get_mut(idx) {
@@ -2136,8 +2275,8 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
                     return Err(FsError::new(FsOp::Read, &self.base, FsKind::Stopped(stopped)));
                 }
             };
-            tags.swap_remove(slot);
-            let idx = indices.swap_remove(slot);
+            tags.remove_swap(slot);
+            let idx = indices.remove_swap(slot);
             match done {
                 Done::Read(bytes) => {
                     if let Err(stopped) = out[idx].try_extend(&bytes) {
@@ -2162,6 +2301,44 @@ impl<#[blaze::linear] P: Rights> Dir<P> {
             }
         }
         Ok(total)
+    }
+
+    /// Asks the kernel page cache to read ahead in `file` the ranges currently resident for
+    /// `like` (`Effect::Prewarm`: `mincore` + `F_RDADVISE` on macOS, `mincore` +
+    /// `posix_fadvise(WILLNEED)` on Linux). Returns the number of bytes advised (0 when `like`
+    /// is absent or on simulations); fails if `file` does not exist. Read-only: any rights may
+    /// ask it.
+    pub fn prewarm(&self, cx: &Cx, file: &Path, like: &Path) -> Result<u64, FsError> {
+        let file_name = self.beneath(file);
+        let like_name = self.beneath(like);
+        // clone: the effect's name, a refcount.
+        let target = file_name.clone();
+        match call(&self.io, cx, FsOp::Prewarm, &file_name, |tag| Effect::Prewarm {
+            like: like_name,
+            file: target,
+            tag,
+        })? {
+            Done::Prewarmed { bytes } => Ok(bytes),
+            done => Err(unexpected(FsOp::Prewarm, &file_name, done)),
+        }
+    }
+
+    /// Initiates non-blocking asynchronous kernel read-ahead for `len` bytes of `path` starting
+    /// at `at` (`Effect::ReadAdvise`: `F_RDADVISE` on macOS, `fadvise64(POSIX_FADV_WILLNEED)`
+    /// on Linux). Fails if `path` does not exist. Read-only: any rights may ask it.
+    pub fn read_advise(&self, cx: &Cx, path: &Path, at: u64, len: u64) -> Result<(), FsError> {
+        let name = self.beneath(path);
+        // clone: the effect's name, a refcount.
+        let file = name.clone();
+        match call(&self.io, cx, FsOp::ReadAdvise, &name, |tag| Effect::ReadAdvise {
+            file,
+            offset: at,
+            len,
+            tag,
+        })? {
+            Done::Advised => Ok(()),
+            done => Err(unexpected(FsOp::ReadAdvise, &name, done)),
+        }
     }
 }
 
@@ -2207,6 +2384,13 @@ impl Dir<ReadWrite> {
     /// it was made. A failure leaves the temporary file where it is; the error names it.
     fn place(&self, cx: &Cx, name: &FileName, content: Content<'_>) -> Result<(FileName, How), FsError> {
         let temp = beside(&self.io, cx, name)?;
+        let how = self.place_at(cx, &temp, content)?;
+        Ok((temp, how))
+    }
+
+    /// [`Dir::place`]'s writing, into the temporary file `temp`.
+    fn place_at(&self, cx: &Cx, temp: &FileName, content: Content<'_>) -> Result<How, FsError> {
+        let temp = temp.share();
         let quota = self.quota.as_deref();
         let how = match content.kind {
             Kind::Bytes(bytes) => {
@@ -2322,13 +2506,13 @@ impl Dir<ReadWrite> {
                 How::Derived
             }
         };
-        Ok((temp, how))
+        Ok(how)
     }
 
     /// `path` made to hold `content`, replaced all at once, as durable as `durable` says:
-    /// [`Dir::publish_unsynced`] or [`Dir::publish_synced`], chosen at run time. It waits for
-    /// the device exactly when `durable` is [`Durable::Yes`]; code that must never wait for
-    /// the device calls `publish_unsynced`.
+    /// [`Dir::publish_unsynced`], [`Dir::publish_barrier`], or [`Dir::publish_synced`], chosen
+    /// at run time. It waits for a full device flush only when `durable` is [`Durable::Yes`];
+    /// code that must never wait for the device calls `publish_unsynced`.
     pub fn publish(
         &self,
         cx: &Cx,
@@ -2336,12 +2520,20 @@ impl Dir<ReadWrite> {
         content: Content<'_>,
         durable: Durable,
     ) -> Result<Published<Placed>, FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => {
-                let Published { file, how } = self.publish_unsynced(cx, path, content, unsynced)?;
+        match durable {
+            Durable::No => {
+                let Published { file, how } = self.publish_unsynced(cx, path, content, Unsynced::No)?;
                 Ok(Published { file: Placed::Written(file), how })
             }
-            None => {
+            Durable::Started => {
+                let Published { file, how } = self.publish_unsynced(cx, path, content, Unsynced::Started)?;
+                Ok(Published { file: Placed::Written(file), how })
+            }
+            Durable::Barrier => {
+                let Published { file, how } = self.publish_barrier(cx, path, content)?;
+                Ok(Published { file: Placed::Written(file), how })
+            }
+            Durable::Yes => {
                 let Published { file, how } = self.publish_synced(cx, path, content)?;
                 Ok(Published { file: Placed::Flushed(file), how })
             }
@@ -2350,9 +2542,12 @@ impl Dir<ReadWrite> {
 
     /// `path` made to hold `content`, replaced all at once for a reader (the old contents or
     /// the new, never a part), with nothing synced: it never waits for the device. After a
-    /// crash the path holds what it held durably before, or any prefix of `content`: derived
-    /// data, checked by its reader or made again. The path it took is in what it returns and
-    /// recorded in `cx`'s span ([`How::says`]).
+    /// crash the path holds what it held durably before, or any prefix/sector tear of
+    /// `content`: derived data, checked by its reader or made again. The path it took is in
+    /// what it returns and recorded in `cx`'s span ([`How::says`]).
+    ///
+    /// For [`Content::bytes`], emits a single atomic [`Effect::WriteUnsynced`] (temp file +
+    /// rename inside one driver effect) rather than three separate effects.
     pub fn publish_unsynced(
         &self,
         cx: &Cx,
@@ -2361,11 +2556,57 @@ impl Dir<ReadWrite> {
         unsynced: Unsynced,
     ) -> Result<Published<Written>, FsError> {
         let name = self.beneath(path);
-        let (temp, how) = self.place(cx, &name, content)?;
-        // The moment a reader stops seeing the old contents and sees the new; nothing synced.
-        rename_unsynced(&self.io, cx, FsOp::Publish, &temp, &name, unsynced)?;
+        let how = match content.kind {
+            Kind::Bytes(bytes) => {
+                within(&self.io, self.quota.as_deref(), FsOp::Publish, &name, bytes.len() as u64, || {
+                    // clone: the effect's name, a refcount.
+                    let file = name.clone();
+                    // alloc: the effect's bytes, which blaze-core's `Effect` owns.
+                    let owned = bytes.to_vec();
+                    if self.io.plant() == Plant::PublishBeforeRename {
+                        let tag = self.io.submit(|tag| Effect::WriteUnsynced { file, bytes: owned, tag });
+                        self.io.forget(tag, Ends::Once);
+                        return Ok(());
+                    }
+                    match call(&self.io, cx, FsOp::Publish, &name, |tag| Effect::WriteUnsynced {
+                        file,
+                        bytes: owned,
+                        tag,
+                    })? {
+                        Done::Written => Ok(()),
+                        done => Err(unexpected(FsOp::Publish, &name, done)),
+                    }
+                })?;
+                How::Written
+            }
+            _ => {
+                let (temp, how) = self.place(cx, &name, content)?;
+                // The moment a reader stops seeing the old contents and sees the new; nothing synced.
+                rename_unsynced(&self.io, cx, FsOp::Publish, &temp, &name, unsynced)?;
+                how
+            }
+        };
         started(&self.io, &name, unsynced);
         names_started(&self.io, &name, unsynced);
+        cx.event(how.says());
+        Ok(Published { file: Written::of(&self.io, name), how })
+    }
+
+    /// `path` made to hold `content`, replaced all at once with an ordering barrier
+    /// ([`Effect::Barrier`]: `F_BARRIERFSYNC` on macOS, `fdatasync` on Linux) on the staged
+    /// temporary file before [`Effect::RenameUnsynced`]: a crash leaves either the previous
+    /// durable contents or the complete new `content` (never a torn file), without paying a
+    /// full drive-cache flush (`F_FULLFSYNC`).
+    pub fn publish_barrier(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        content: Content<'_>,
+    ) -> Result<Published<Written>, FsError> {
+        let name = self.beneath(path);
+        let (temp, how) = self.place(cx, &name, content)?;
+        barrier_wait(&self.io, cx, FsOp::Publish, &temp)?;
+        rename_unsynced(&self.io, cx, FsOp::Publish, &temp, &name, Unsynced::No)?;
         cx.event(how.says());
         Ok(Published { file: Written::of(&self.io, name), how })
     }
@@ -2385,6 +2626,143 @@ impl Dir<ReadWrite> {
         // and nothing changed them since.
         let seen = self.io.generation(&name);
         Ok(Published { file: Flushed::of(&self.io, name, seen), how })
+    }
+
+    /// `path`, a name that is a digest of its content (a store's pack), made to hold
+    /// `content` once and never replaced, as durably as `durable` says: one name, one content
+    /// (rule 21), so a path already there holds it ([`Put::Held`]) and that is done, whoever
+    /// put it. For files several processes write at once (commands on one home): the temporary
+    /// file is this process's alone ([`beside`]), and the name is made by [`Effect::Link`],
+    /// which never replaces (`link(2)` and `CreateHardLinkW` fail on a name that is there), then
+    /// the temporary removed. So a reader sees the name absent or whole, a name that was
+    /// whole stays the file it was (a replace would let an unsynced rename over a durable
+    /// file tear it in a crash), and a second writer is not failed by the first. A name that
+    /// is there with another length than this publish wrote is two contents under one name: an
+    /// error naming it, never taken. [`Dir::publish_new_unsynced`] or
+    /// [`Dir::publish_new_synced`], chosen at run time.
+    pub fn publish_new(&self, cx: &Cx, path: &Path, content: Content<'_>, durable: Durable) -> Result<Put, FsError> {
+        let staged = self.stage(cx, path, content)?;
+        self.commit_new(cx, staged, durable)
+    }
+
+    /// [`Dir::publish_new`] with nothing synced: after a crash the path is absent, or holds
+    /// any prefix of the content (derived data, checked by its reader or made again).
+    pub fn publish_new_unsynced(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        content: Content<'_>,
+        unsynced: Unsynced,
+    ) -> Result<Put, FsError> {
+        let durable = match unsynced {
+            Unsynced::No => Durable::No,
+            Unsynced::Started => Durable::Started,
+        };
+        self.publish_new(cx, path, content, durable)
+    }
+
+    /// [`Dir::publish_new`], durable once it returns: the bytes at the path flushed (this
+    /// publish's before its link, or the file found there) and the directory's names synced.
+    pub fn publish_new_synced(&self, cx: &Cx, path: &Path, content: Content<'_>) -> Result<Put, FsError> {
+        self.publish_new(cx, path, content, Durable::Yes)
+    }
+
+    /// The first half of [`Dir::publish_new`]: `content` written to this process's temporary
+    /// file beside `path`, nothing visible at `path` yet. A stage dropped uncommitted leaves the
+    /// temporary file, as a crash would: never read, under no name a reader takes.
+    ///
+    /// A stage that fails removes what it made of its temporary file, then says the failure
+    /// (a store's merge whose source pack another command removed meanwhile gives up this
+    /// way, and every such give-up would otherwise leave a file no one reads).
+    pub(crate) fn stage(&self, cx: &Cx, path: &Path, content: Content<'_>) -> Result<Staged, FsError> {
+        let name = self.beneath(path);
+        let temp = beside(&self.io, &name);
+        match self.place_at(cx, &temp, content) {
+            Ok(how) => Ok(Staged { temp, name, how }),
+            Err(failed) => {
+                // The failure is the one said; a remove that fails too leaves the file, as a
+                // crash would, under a name no reader takes.
+                let _ = remove(&self.io, cx, FsOp::Publish, &temp);
+                Err(failed)
+            }
+        }
+    }
+
+    /// The second half of [`Dir::publish_new`]: the staged file made the path's, never
+    /// replacing it, as durably as `durable` says.
+    pub(crate) fn commit_new(&self, cx: &Cx, staged: Staged, durable: Durable) -> Result<Put, FsError> {
+        let Staged { temp, name, how } = staged;
+        let io = &self.io;
+        match durable {
+            Durable::Yes => {
+                if let Err(failed) = flush_wait(io, cx, FsOp::Publish, &temp) {
+                    let _ = remove(io, cx, FsOp::Publish, &temp);
+                    return Err(failed);
+                }
+            }
+            Durable::Barrier => {
+                if let Err(failed) = barrier_wait(io, cx, FsOp::Publish, &temp) {
+                    let _ = remove(io, cx, FsOp::Publish, &temp);
+                    return Err(failed);
+                }
+            }
+            Durable::No | Durable::Started => {}
+        }
+        let put = match io.plant() {
+            Plant::ReplaceOnPublish => {
+                rename_by(io, cx, FsOp::Publish, &temp, &name, |from, to, tag| Effect::RenameUnsynced { from, to, tag })?;
+                Put::Made
+            }
+            _ => {
+                let (from, to) = (temp.share(), name.share());
+                match call(io, cx, FsOp::Publish, &name, |tag| Effect::Link { from, to, tag })? {
+                    Done::Linked => Put::Made,
+                    // `EEXIST` comes back as words (blaze-core's `IoError`): the name is looked
+                    // at to say which. There: another process put it; not there: the link's
+                    // own failure, said as the driver said it.
+                    Done::Failed(error) => match (stat(io, cx, FsOp::Publish, &name)?, stat(io, cx, FsOp::Publish, &temp)?) {
+                        (Some(there), Some(ours)) if there.len == ours.len => Put::Held,
+                        (Some(there), ours) => {
+                            let _ = remove(io, cx, FsOp::Publish, &temp);
+                            let kind = FsKind::TwoContents { there: there.len, wrote: ours.map(|it| it.len) };
+                            return Err(FsError::new(FsOp::Publish, &name, kind));
+                        }
+                        (None, _) => {
+                            let _ = remove(io, cx, FsOp::Publish, &temp);
+                            return Err(FsError::new(FsOp::Publish, &name, FsKind::Driver(error.0)));
+                        }
+                    },
+                    done => {
+                        let _ = remove(io, cx, FsOp::Publish, &temp);
+                        return Err(unexpected(FsOp::Publish, &name, done));
+                    }
+                }
+            }
+        };
+        // Linked: the file has its name, the temporary goes. Held: ours was not needed. Gone
+        // already (a planted rename took it) is done.
+        remove(io, cx, FsOp::Publish, &temp)?;
+        match durable {
+            Durable::No => {}
+            Durable::Started => {
+                started(io, &name, Unsynced::Started);
+                names_started(io, &name, Unsynced::Started);
+            }
+            Durable::Barrier => {
+                if put == Put::Held {
+                    barrier_wait(io, cx, FsOp::Publish, &name)?;
+                }
+            }
+            Durable::Yes => {
+                // Held: the bytes there are another process's, flushed or not: flushed here.
+                if put == Put::Held {
+                    flush_wait(io, cx, FsOp::Publish, &name)?;
+                }
+                sync_names(io, cx, FsOp::Publish, &name, None)?;
+            }
+        }
+        cx.event(how.says());
+        Ok(put)
     }
 
     /// A staged sibling temporary file ready to be linked into its target path by
@@ -2420,8 +2798,14 @@ impl Dir<ReadWrite> {
     ) -> Result<StagedPublish, FsError> {
         let name = self.beneath(path);
         let (temp, how) = self.place(cx, &name, content)?;
-        if durable == Durable::Yes {
-            let _ = Written::of(&self.io, temp.share()).flush(cx)?;
+        match durable {
+            Durable::Yes => {
+                let _ = Written::of(&self.io, temp.share()).flush(cx)?;
+            }
+            Durable::Barrier => {
+                barrier_wait(&self.io, cx, FsOp::Publish, &temp)?;
+            }
+            Durable::No | Durable::Started => {}
         }
         Ok(StagedPublish { name, temp, how })
     }
@@ -2451,12 +2835,13 @@ impl Dir<ReadWrite> {
             }
         };
         remove(&self.io, cx, FsOp::Publish, &temp)?;
-        match durable.unsynced() {
-            Some(unsynced) => {
-                started(&self.io, &name, unsynced);
-                names_started(&self.io, &name, unsynced);
+        match durable {
+            Durable::No | Durable::Barrier => {}
+            Durable::Started => {
+                started(&self.io, &name, Unsynced::Started);
+                names_started(&self.io, &name, Unsynced::Started);
             }
-            None => {
+            Durable::Yes => {
                 sync_names(&self.io, cx, FsOp::Publish, &name, None)?;
             }
         }
@@ -2533,9 +2918,11 @@ impl Dir<ReadWrite> {
     /// The file at `path` gone, as durably as `durable` says; gone already is done.
     /// [`Dir::remove_unsynced`] or [`Dir::remove_synced`], chosen at run time.
     pub fn remove(&self, cx: &Cx, path: &Path, durable: Durable) -> Result<(), FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.remove_unsynced(cx, path, unsynced),
-            None => self.remove_synced(cx, path),
+        match durable {
+            Durable::No => self.remove_unsynced(cx, path, Unsynced::No),
+            Durable::Started => self.remove_unsynced(cx, path, Unsynced::Started),
+            Durable::Barrier => self.remove_unsynced(cx, path, Unsynced::No),
+            Durable::Yes => self.remove_synced(cx, path),
         }
     }
 
@@ -2557,12 +2944,14 @@ impl Dir<ReadWrite> {
 
     /// `from` renamed over `to`, both beneath this directory, replacing what `to` held all
     /// at once for a reader, as durably as `durable` says:
-    /// [`Dir::rename_replacing_unsynced`] or [`Dir::rename_replacing_synced`], chosen at run
-    /// time.
+    /// [`Dir::rename_replacing_unsynced`], [`Dir::rename_replacing_barrier`], or
+    /// [`Dir::rename_replacing_synced`], chosen at run time.
     pub fn rename_replacing(&self, cx: &Cx, from: &Path, to: &Path, durable: Durable) -> Result<(), FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.rename_replacing_unsynced(cx, from, to, unsynced),
-            None => self.rename_replacing_synced(cx, from, to),
+        match durable {
+            Durable::No => self.rename_replacing_unsynced(cx, from, to, Unsynced::No),
+            Durable::Started => self.rename_replacing_unsynced(cx, from, to, Unsynced::Started),
+            Durable::Barrier => self.rename_replacing_barrier(cx, from, to),
+            Durable::Yes => self.rename_replacing_synced(cx, from, to),
         }
     }
 
@@ -2583,6 +2972,15 @@ impl Dir<ReadWrite> {
         Ok(())
     }
 
+    /// `from` ordered with an [`Effect::Barrier`] (`F_BARRIERFSYNC` on macOS, `fdatasync` on
+    /// Linux) and then renamed over `to` via [`Effect::RenameUnsynced`]: a crash never leaves
+    /// `to` with torn bytes from `from`, without paying a full drive-cache flush.
+    pub fn rename_replacing_barrier(&self, cx: &Cx, from: &Path, to: &Path) -> Result<(), FsError> {
+        let (from, to) = (self.beneath(from), self.beneath(to));
+        barrier_wait(&self.io, cx, FsOp::Rename, &from)?;
+        rename_unsynced(&self.io, cx, FsOp::Rename, &from, &to, Unsynced::No)
+    }
+
     /// `from` renamed over `to`, replacing it all at once for a reader, then the file's
     /// bytes flushed and the directory's names synced: once this returns a crash keeps the
     /// file at `to`, whole. A crash before it returns may keep the new name with bytes not
@@ -2593,6 +2991,99 @@ impl Dir<ReadWrite> {
         let renamed = rename_synced(&self.io, cx, FsOp::Rename, &from, &to)?;
         flush_wait(&self.io, cx, FsOp::Rename, &to)?;
         sync_names(&self.io, cx, FsOp::Rename, &to, Some(renamed))
+    }
+
+    /// Atomically exchanges the two paths `a` and `b` beneath this directory (`Effect::Swap`:
+    /// `renameatx_np(RENAME_SWAP)` on macOS, `renameat2(RENAME_EXCHANGE)` on Linux), as
+    /// durably as `durable` says. Both paths must exist.
+    pub fn swap(&self, cx: &Cx, a: &Path, b: &Path, durable: Durable) -> Result<(), FsError> {
+        match durable {
+            Durable::No => self.swap_unsynced(cx, a, b, Unsynced::No),
+            Durable::Started => self.swap_unsynced(cx, a, b, Unsynced::Started),
+            Durable::Barrier => self.swap_barrier(cx, a, b),
+            Durable::Yes => self.swap_synced(cx, a, b),
+        }
+    }
+
+    /// Atomically exchanges `a` and `b` without waiting for the device.
+    pub fn swap_unsynced(&self, cx: &Cx, a: &Path, b: &Path, unsynced: Unsynced) -> Result<(), FsError> {
+        let (a_name, b_name) = (self.beneath(a), self.beneath(b));
+        let (a_eff, b_eff) = (a_name.clone(), b_name.clone());
+        match call(&self.io, cx, FsOp::Swap, &a_name, |tag| Effect::Swap { a: a_eff, b: b_eff, tag })? {
+            Done::Swapped => {}
+            done => return Err(unexpected(FsOp::Swap, &a_name, done)),
+        }
+        names_started(&self.io, &a_name, unsynced);
+        if dir_of(&a_name) != dir_of(&b_name) {
+            names_started(&self.io, &b_name, unsynced);
+        }
+        Ok(())
+    }
+
+    /// Orders both files with [`Effect::Barrier`] and then atomically exchanges `a` and `b`
+    /// without a full drive-cache flush.
+    pub fn swap_barrier(&self, cx: &Cx, a: &Path, b: &Path) -> Result<(), FsError> {
+        let (a_name, b_name) = (self.beneath(a), self.beneath(b));
+        barrier_wait(&self.io, cx, FsOp::Swap, &a_name)?;
+        if a_name != b_name {
+            barrier_wait(&self.io, cx, FsOp::Swap, &b_name)?;
+        }
+        let (a_eff, b_eff) = (a_name.clone(), b_name.clone());
+        match call(&self.io, cx, FsOp::Swap, &a_name, |tag| Effect::Swap { a: a_eff, b: b_eff, tag })? {
+            Done::Swapped => Ok(()),
+            done => Err(unexpected(FsOp::Swap, &a_name, done)),
+        }
+    }
+
+    /// Atomically exchanges `a` and `b`, then syncs the parent directory (or both parent
+    /// directories if distinct) so the exchange survives a crash.
+    pub fn swap_synced(&self, cx: &Cx, a: &Path, b: &Path) -> Result<(), FsError> {
+        let (a_name, b_name) = (self.beneath(a), self.beneath(b));
+        let (a_eff, b_eff) = (a_name.clone(), b_name.clone());
+        match call(&self.io, cx, FsOp::Swap, &a_name, |tag| Effect::Swap { a: a_eff, b: b_eff, tag })? {
+            Done::Swapped => {}
+            done => return Err(unexpected(FsOp::Swap, &a_name, done)),
+        }
+        sync_names(&self.io, cx, FsOp::Swap, &a_name, None)?;
+        if dir_of(&a_name) != dir_of(&b_name) {
+            sync_names(&self.io, cx, FsOp::Swap, &b_name, None)?;
+        }
+        Ok(())
+    }
+
+    /// Preallocates disk space for `path` to at least `len` bytes without zero-filling through
+    /// user memory (`Effect::Allocate`: `F_PREALLOCATE` + `ftruncate` on macOS, `fallocate(0)`
+    /// on Linux). Creates `path` and missing parent directories (unsynced) if missing; never
+    /// shrinks an existing file.
+    pub fn preallocate(&self, cx: &Cx, path: &Path, len: u64) -> Result<(), FsError> {
+        let name = self.beneath(path);
+        within(&self.io, self.quota.as_deref(), FsOp::Preallocate, &name, len, || {
+            // clone: the effect's name, a refcount.
+            let file = name.clone();
+            match call(&self.io, cx, FsOp::Preallocate, &name, |tag| Effect::Allocate { file, len, tag })? {
+                Done::Allocated => Ok(()),
+                done => Err(unexpected(FsOp::Preallocate, &name, done)),
+            }
+        })
+    }
+
+    /// Punches a hole of `len` bytes starting at `at` in `path` (`Effect::Discard`:
+    /// `F_PUNCHHOLE` on macOS, `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on
+    /// Linux), freeing the backing blocks so the range reads back as zeros without changing
+    /// the file's length.
+    pub fn punch_hole(&self, cx: &Cx, path: &Path, at: u64, len: u64) -> Result<(), FsError> {
+        let name = self.beneath(path);
+        // clone: the effect's name, a refcount.
+        let file = name.clone();
+        match call(&self.io, cx, FsOp::PunchHole, &name, |tag| Effect::Discard {
+            file,
+            offset: at,
+            len,
+            tag,
+        })? {
+            Done::Discarded => Ok(()),
+            done => Err(unexpected(FsOp::PunchHole, &name, done)),
+        }
     }
 
     /// The names directly in this directory made durable: every file made in it, renamed
@@ -2671,6 +3162,13 @@ impl Written {
     #[blaze::nonblocking]
     pub fn name(&self) -> &FileName {
         &self.file.name
+    }
+
+    /// Issues an ordering barrier on this file (`Effect::Barrier`: `F_BARRIERFSYNC` on macOS,
+    /// `fdatasync` on Linux) without a full drive-cache flush. Does not promote `self` to
+    /// [`Flushed`].
+    pub fn barrier(&self, cx: &Cx) -> Result<(), FsError> {
+        barrier_wait(&self.file.io, cx, FsOp::Flush, &self.file.name)
     }
 
     /// The wait for the device: every byte written to the file before this was called has
@@ -2901,6 +3399,23 @@ impl<#[blaze::linear] P: Rights> File<P> {
             done => Err(unexpected(FsOp::Read, &self.name, done)),
         }
     }
+
+    /// Initiates non-blocking asynchronous kernel read-ahead for `len` bytes of this file
+    /// starting at `at` (`Effect::ReadAdvise`: `F_RDADVISE` on macOS,
+    /// `fadvise64(POSIX_FADV_WILLNEED)` on Linux). Read-only: any rights may ask it.
+    pub fn read_advise(&self, cx: &Cx, at: u64, len: u64) -> Result<(), FsError> {
+        // clone: the effect's name, a refcount.
+        let file = self.name.clone();
+        match call(&self.io, cx, FsOp::ReadAdvise, &self.name, |tag| Effect::ReadAdvise {
+            file,
+            offset: at,
+            len,
+            tag,
+        })? {
+            Done::Advised => Ok(()),
+            done => Err(unexpected(FsOp::ReadAdvise, &self.name, done)),
+        }
+    }
 }
 
 /// Completion state for [`File::read_into`], stored inline inside [`Pending`] (zero heap alloc).
@@ -2961,12 +3476,17 @@ impl File<ReadWrite> {
         })
     }
 
-    /// `bytes` added at the end, as durably as `durable` says: [`File::append_unsynced`] or
-    /// [`File::append_synced`], chosen at run time.
+    /// `bytes` added at the end, as durably as `durable` says: [`File::append_unsynced`],
+    /// ordering barrier ([`Durable::Barrier`]), or [`File::append_synced`], chosen at run time.
     pub fn append(&self, cx: &Cx, bytes: &[u8], durable: Durable) -> Result<(), FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.append_unsynced(cx, bytes, unsynced),
-            None => self.append_synced(cx, bytes),
+        match durable {
+            Durable::No => self.append_unsynced(cx, bytes, Unsynced::No),
+            Durable::Started => self.append_unsynced(cx, bytes, Unsynced::Started),
+            Durable::Barrier => {
+                self.append_bytes(cx, bytes)?;
+                self.barrier(cx)
+            }
+            Durable::Yes => self.append_synced(cx, bytes),
         }
     }
 
@@ -3045,11 +3565,17 @@ impl File<ReadWrite> {
     }
 
     /// `bytes` written at `at`, past the end making it longer, as durably as `durable`
-    /// says: [`File::write_at_unsynced`] or [`File::write_at_synced`], chosen at run time.
+    /// says: [`File::write_at_unsynced`], ordering barrier ([`Durable::Barrier`]), or
+    /// [`File::write_at_synced`], chosen at run time.
     pub fn write_at(&self, cx: &Cx, at: u64, bytes: &[u8], durable: Durable) -> Result<(), FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.write_at_unsynced(cx, at, bytes, unsynced),
-            None => self.write_at_synced(cx, at, bytes),
+        match durable {
+            Durable::No => self.write_at_unsynced(cx, at, bytes, Unsynced::No),
+            Durable::Started => self.write_at_unsynced(cx, at, bytes, Unsynced::Started),
+            Durable::Barrier => {
+                self.write_at_unsynced(cx, at, bytes, Unsynced::No)?;
+                self.barrier(cx)
+            }
+            Durable::Yes => self.write_at_synced(cx, at, bytes),
         }
     }
 
@@ -3111,12 +3637,75 @@ impl File<ReadWrite> {
         .map_err(|s| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(s)))?
     }
 
-    /// The file cut or grown to `len`, as durably as `durable` says: [`File::set_len_unsynced`]
-    /// or [`File::set_len_synced`], chosen at run time.
+    /// Gather-writes pre-owned `chunks` contiguously starting at `at` via [`Effect::WriteMany`]
+    /// (`pwritev` on Unix), as durably as `durable` says; returns total bytes written. For
+    /// small borrowed slices, prefer [`File::write_vectored_unsynced`], which coalesces in
+    /// `cx.scratch` with zero heap allocation.
+    pub fn write_many_at(&self, cx: &Cx, at: u64, chunks: Vec<Vec<u8>>, durable: Durable) -> Result<u64, FsError> {
+        match durable {
+            Durable::No => self.write_many_at_unsynced(cx, at, chunks, Unsynced::No),
+            Durable::Started => self.write_many_at_unsynced(cx, at, chunks, Unsynced::Started),
+            Durable::Barrier => {
+                let bytes = self.write_many_at_unsynced(cx, at, chunks, Unsynced::No)?;
+                self.barrier(cx)?;
+                Ok(bytes)
+            }
+            Durable::Yes => self.write_many_at_synced(cx, at, chunks),
+        }
+    }
+
+    /// Gather-writes pre-owned `chunks` contiguously starting at `at` via [`Effect::WriteMany`]
+    /// (`pwritev` on Unix), without waiting for the device; returns total bytes written.
+    pub fn write_many_at_unsynced(
+        &self,
+        cx: &Cx,
+        at: u64,
+        chunks: Vec<Vec<u8>>,
+        unsynced: Unsynced,
+    ) -> Result<u64, FsError> {
+        cx.stopped_by(self.io.now())
+            .map_err(|stopped| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(stopped)))?;
+        let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        let mut written = 0u64;
+        within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, total, || {
+            // clone: the effect's name, a refcount.
+            let file = self.name.clone();
+            match call(&self.io, cx, FsOp::WriteAt, &self.name, |tag| Effect::WriteMany {
+                file,
+                at,
+                chunks,
+                tag,
+            })? {
+                Done::WrittenMany { bytes } => {
+                    written = bytes;
+                    Ok(())
+                }
+                done => Err(unexpected(FsOp::WriteAt, &self.name, done)),
+            }
+        })?;
+        started(&self.io, &self.name, unsynced);
+        Ok(written)
+    }
+
+    /// Gather-writes pre-owned `chunks` contiguously starting at `at` via [`Effect::WriteMany`]
+    /// and flushes the file; returns total bytes written.
+    pub fn write_many_at_synced(&self, cx: &Cx, at: u64, chunks: Vec<Vec<u8>>) -> Result<u64, FsError> {
+        let bytes = self.write_many_at_unsynced(cx, at, chunks, Unsynced::No)?;
+        self.flush(cx)?;
+        Ok(bytes)
+    }
+
+    /// The file cut or grown to `len`, as durably as `durable` says: [`File::set_len_unsynced`],
+    /// ordering barrier ([`Durable::Barrier`]), or [`File::set_len_synced`], chosen at run time.
     pub fn set_len(&self, cx: &Cx, len: u64, durable: Durable) -> Result<(), FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.set_len_unsynced(cx, len, unsynced),
-            None => self.set_len_synced(cx, len),
+        match durable {
+            Durable::No => self.set_len_unsynced(cx, len, Unsynced::No),
+            Durable::Started => self.set_len_unsynced(cx, len, Unsynced::Started),
+            Durable::Barrier => {
+                self.set_len_unsynced(cx, len, Unsynced::No)?;
+                self.barrier(cx)
+            }
+            Durable::Yes => self.set_len_synced(cx, len),
         }
     }
 
@@ -3135,6 +3724,50 @@ impl File<ReadWrite> {
         self.flush(cx)
     }
 
+    /// Preallocates contiguous disk space for this file to at least `len` bytes without
+    /// zero-filling through user memory (`Effect::Allocate`: `F_PREALLOCATE` + `ftruncate` on
+    /// macOS, `fallocate(0)` on Linux). Never shrinks the file; not flushed until a later
+    /// [`File::flush`] or [`File::barrier`].
+    pub fn preallocate(&self, cx: &Cx, len: u64) -> Result<(), FsError> {
+        within(&self.io, self.quota.as_deref(), FsOp::Preallocate, &self.name, len, || {
+            // clone: the effect's name, a refcount.
+            let file = self.name.clone();
+            match call(&self.io, cx, FsOp::Preallocate, &self.name, |tag| Effect::Allocate {
+                file,
+                len,
+                tag,
+            })? {
+                Done::Allocated => Ok(()),
+                done => Err(unexpected(FsOp::Preallocate, &self.name, done)),
+            }
+        })
+    }
+
+    /// Punches a hole of `len` bytes starting at `at` in this file (`Effect::Discard`:
+    /// `F_PUNCHHOLE` on macOS, `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on
+    /// Linux), freeing the backing blocks so the range reads back as zeros without changing
+    /// the file's length.
+    pub fn punch_hole(&self, cx: &Cx, at: u64, len: u64) -> Result<(), FsError> {
+        // clone: the effect's name, a refcount.
+        let file = self.name.clone();
+        match call(&self.io, cx, FsOp::PunchHole, &self.name, |tag| Effect::Discard {
+            file,
+            offset: at,
+            len,
+            tag,
+        })? {
+            Done::Discarded => Ok(()),
+            done => Err(unexpected(FsOp::PunchHole, &self.name, done)),
+        }
+    }
+
+    /// Issues an ordering barrier on this file (`Effect::Barrier`: `F_BARRIERFSYNC` on macOS,
+    /// `fdatasync` on Linux): writes before this are ordered before subsequent writes or
+    /// renames, without a full drive-cache flush (`F_FULLFSYNC`).
+    pub fn barrier(&self, cx: &Cx) -> Result<(), FsError> {
+        barrier_wait(&self.io, cx, FsOp::Flush, &self.name)
+    }
+
     /// The wait for the device: every byte written to the file before this was called has
     /// reached the disk once it returns. Its bytes only: the name of a file this handle made
     /// is durable once its directory's names are synced ([`File::close_synced`],
@@ -3146,15 +3779,26 @@ impl File<ReadWrite> {
         flush_wait(&self.io, cx, FsOp::Flush, &self.name)
     }
 
-    /// The file finished, as durably as `durable` says: [`File::close_unsynced`] or
-    /// [`File::close_synced`], chosen at run time. One of the three is the one way a
-    /// `File<ReadWrite>` ends.
+    /// The file finished, as durably as `durable` says: [`File::close_unsynced`],
+    /// [`File::close_barrier`], or [`File::close_synced`], chosen at run time.
     #[blaze::consumes]
     pub fn close(self, cx: &Cx, durable: Durable) -> Result<Placed, FsError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.close_unsynced(unsynced).map(Placed::Written),
-            None => self.close_synced(cx).map(Placed::Flushed),
+        match durable {
+            Durable::No => self.close_unsynced(Unsynced::No).map(Placed::Written),
+            Durable::Started => self.close_unsynced(Unsynced::Started).map(Placed::Written),
+            Durable::Barrier => self.close_barrier(cx).map(Placed::Written),
+            Durable::Yes => self.close_synced(cx).map(Placed::Flushed),
         }
+    }
+
+    /// The file finished with an ordering barrier (`Effect::Barrier`: `F_BARRIERFSYNC` on
+    /// macOS, `fdatasync` on Linux) and no full drive-cache flush: returns a [`Written`].
+    #[blaze::consumes]
+    pub fn close_barrier(self, cx: &Cx) -> Result<Written, FsError> {
+        let File { io, name, quota: _, made: _, rights } = self;
+        rights.finished();
+        barrier_wait(&io, cx, FsOp::Close, &name)?;
+        Ok(Written::of(&io, name))
     }
 
     /// The file finished with nothing synced: a [`Written`], whose bytes a crash may lose or

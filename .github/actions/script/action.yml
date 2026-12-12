@@ -1,8 +1,8 @@
 name: script
-description: the repository scripts built with the pinned Cargo toolchain and a complete source key
+description: job-scoped native scripts from the fork's pinned Cargo bootstrap, not the candidate Blaze
 inputs:
   job:
-    description: the job requesting the source-keyed scripts
+    description: caller job whose selected package/bin rows are keyed and built
     required: true
 runs:
   using: composite
@@ -12,8 +12,11 @@ runs:
         bun-version: "1.4.5"
     - id: key
       shell: bash
+      env:
+        SCRIPT_JOB: ${{ inputs.job }}
       run: |
-        key=$("$GITHUB_ACTION_PATH/key.sh")
+        set -euo pipefail
+        key=$(timeout -k 10 120 "$GITHUB_ACTION_PATH/key.sh" "$SCRIPT_JOB")
         echo "key=$key" >> "$GITHUB_OUTPUT"
         echo "dir=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_OUTPUT"
     - id: restore
@@ -23,21 +26,34 @@ runs:
         key: ${{ steps.key.outputs.key }}
     - if: steps.restore.outputs.cache-hit == 'true'
       shell: bash
-      run: '"$GITHUB_ACTION_PATH/check.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}"'
+      env:
+        SCRIPT_DIR: ${{ steps.key.outputs.dir }}
+        SCRIPT_KEY: ${{ steps.key.outputs.key }}
+        SCRIPT_JOB: ${{ inputs.job }}
+      run: timeout -k 10 60 "$GITHUB_ACTION_PATH/check.sh" "$SCRIPT_DIR" "$SCRIPT_KEY" "$SCRIPT_JOB"
     # key.sh already required the full checkout: source closure is part of the cache identity.
-    # A miss installs the pinned Rust toolchain unless a step before installed it.
+    # A miss uses the same pinned Rust toolchain as the existing fork bootstrap;
+    # it does not use a rolling release or make a candidate build trusted.
     - id: need
       if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
       run: |
         tc=$(cat pins/toolchain)
-        echo "install=$(cargo +"$tc" --version >/dev/null 2>&1 && echo false || echo true)" >> "$GITHUB_OUTPUT"
+        if timeout -k 5 30 cargo +"$tc" --version >/dev/null 2>&1; then
+          echo 'install=false' >> "$GITHUB_OUTPUT"
+        else
+          echo 'install=true' >> "$GITHUB_OUTPUT"
+        fi
     - if: steps.need.outputs.install == 'true'
       uses: ./.github/actions/toolchain
     - name: build missing scripts
       if: steps.restore.outputs.cache-hit != 'true'
       shell: bash
-      run: '"$GITHUB_ACTION_PATH/build.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}"'
+      env:
+        SCRIPT_DIR: ${{ steps.key.outputs.dir }}
+        SCRIPT_KEY: ${{ steps.key.outputs.key }}
+        SCRIPT_JOB: ${{ inputs.job }}
+      run: '"$GITHUB_ACTION_PATH/build.sh" "$SCRIPT_DIR" "$SCRIPT_KEY" "$SCRIPT_JOB"'
     - if: steps.restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:

@@ -198,7 +198,7 @@ mod native {
     use blaze_code::image::ImageError;
     use blaze_code::place::{At, Words};
     use blaze_code::record::{Space, Symbol, Target};
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
     use blaze_tier::{Machine, Names, Named, Outside, RoutinePlaces, Tier};
 
     #[derive(Clone, Copy, Debug)]

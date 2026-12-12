@@ -24,7 +24,9 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use blaze_hash::{HashMap, HashSet};
+use blaze_hash::{HashMap, HashSet, cap::{Map, Set}};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::Covariant;
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::machine::sig;
 use blaze_lower::{View, form as lf, head};
@@ -49,7 +51,7 @@ mod records;
 
 pub use asked::{Ask, BucketRead, INCOHERENT_FACT, UNFILED_LIST};
 pub use records::{
-    BucketReadUnion,
+    BucketReadUnion, SharedAnyFilter,
     AdmitError, BucketSource, ImplChunk, ImplQuestionError, ImplShelf, ImplShelfOpts, ImplTables, ImplTablesDone, ImplTablesFailed, ItemsIndex, NoTables, ShelfError, ShelfSource, ShelvedTwice, TRAIT_HELD, TableSet, TablesError, TablesReadError, bucket_cell, cell_read, check_framed, cells_of, file_impl_rows_chunk, finish_impl_tables, framed,
     impl_tables_name, impl_tables_out, impl_tables_task, row_answers, row_digest, rows_key, trait_cell, write_impl_tables,
 };
@@ -157,7 +159,7 @@ struct SightRow {
     closure: Option<Linked<'static>>,
     /// The first 16 bytes of each seen crate's key, sorted: what a read-list row names a crate
     /// by (buckets/asked.rs [`BucketRead::krate`]). Empty when `closure` is `None`.
-    ids: blaze_own::AVec<'static, u128>,
+    ids: Covariant<'static, CapVec<u128>>,
 }
 
 /// The first 16 bytes of a crate's key, big-endian: [`BucketRead::krate`]'s form.
@@ -173,7 +175,7 @@ impl SightRow {
         if krate >= names.crate_count() {
             return Err(Unseen::NotAnswered { krate });
         }
-        let mut ids = blaze_own::AVec::new_in(alloc);
+        let mut ids = Covariant::new(CapVec::new(), alloc);
         if names.solved().is_none() && krate == 0 {
             return Ok(SightRow { closure: None, ids });
         }
@@ -185,7 +187,9 @@ impl SightRow {
         // The crate graph: no record is read (`NamesSource::crate_key`).
         for c in linked.crates() {
             let Some(key) = names.crate_key(c) else { return Err(Unseen::NotAnswered { krate: c }) };
-            ids.push(crate_id(key));
+            with alloc = alloc {
+                ids.push(crate_id(key));
+            }
         }
         ids.sort_unstable();
         Ok(SightRow { closure: Some(linked), ids })
@@ -242,6 +246,7 @@ pub(crate) fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Record(s, l) => Shape::Record(s.0, l.len),
         PNode::Union(l) => Shape::Union(l.len),
         PNode::Ref(m, _) => Shape::Ref(m),
+        PNode::OutRef(_) => Shape::OutRef,
         PNode::Ptr(m, _) => Shape::Ptr(m),
         PNode::Array(..) => Shape::Array,
         PNode::Slice(_) => Shape::Slice,
@@ -387,7 +392,7 @@ struct NoCheckerType;
 
 /// Cache of resolved type-alias shapes (`LibKey -> Shape`), shared across all crates and rows
 /// filed in one [`BucketIndex`] so shared aliases like `U256`/`B256` are lowered at most once.
-type AliasShapes = HashMap<LibKey, Result<Option<Shape>, NoCheckerType>, blaze_own::Alloc<'static>>;
+type AliasShapes = Covariant<'static, Map<LibKey, Result<Option<Shape>, NoCheckerType>>>;
 
 /// The most aliases one chain is followed through (`type A = B; type B = C;`); past it the
 /// impl is filed for every shape, which is never a wrong answer.
@@ -409,11 +414,13 @@ fn alias_shape<'n, S: NamesSource<'n>>(names: S, mut alias: LibKey, alloc: blaze
 
 /// [`alias_shape`] backed by a reusable cache across rows and crates.
 fn alias_shape_cached<'n, S: NamesSource<'n>>(names: S, alias: LibKey, cache: &mut AliasShapes, alloc: blaze_own::Alloc<'_>) -> Result<Option<Shape>, NoCheckerType> {
-    if let Some(&hit) = cache.get(&alias) {
+    if let Some(&hit) = cache.get().0.get(&alias) {
         return hit;
     }
     let got = alias_shape(names, alias, alloc);
-    cache.insert(alias, got);
+    with alloc = cache.get().1 {
+        cache.insert(alias, got);
+    }
     got
 }
 
@@ -439,9 +446,17 @@ enum Written {
     NoCheckerType,
 }
 
-fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, t: lf::TypeId) -> Option<Written> {
+fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, mut t: lf::TypeId) -> Option<Written> {
+    for _ in 0..16 {
+        if let Ok(lf::TypeRef::InRegion { ty: inner, .. } | lf::TypeRef::Refined { base: inner, .. }) = v.ty(t) {
+            t = inner;
+        } else {
+            break;
+        }
+    }
     let shape = match v.ty(t).ok()? {
         lf::TypeRef::Ref { mutbl, .. } => Some(Shape::Ref(mutbl)),
+        lf::TypeRef::OutRef { .. } => Some(Shape::OutRef),
         lf::TypeRef::Ptr { mutbl, .. } => Some(Shape::Ptr(mutbl)),
         lf::TypeRef::Slice(_) => Some(Shape::Slice),
         lf::TypeRef::Array { .. } => Some(Shape::Array),
@@ -628,14 +643,16 @@ fn file_by_text<'n, S: NamesSource<'n>>(names: S, module: LibKey, trait_text: &s
         Some(rest) => (true, rest),
         None => (false, head),
     };
-    let mut texts: blaze_own::Vec<&str, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+    let mut texts = Covariant::new(CapVec::new(), alloc);
     for s in rest.split("::") {
         let s = s.trim();
         let ident = s.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_');
         if !ident {
             return Filed::Unread(Unread::PathUnread, None);
         }
-        texts.push(s);
+        with alloc = alloc {
+            texts.push(s);
+        }
     }
     let bare = head.len() == whole.len();
     let path: Box<str> = Box::from(head);
@@ -650,7 +667,7 @@ fn file_by_text<'n, S: NamesSource<'n>>(names: S, module: LibKey, trait_text: &s
 /// with its segments and returns whether it is global. `None` for a segment that is no plain
 /// identifier (`r#a`, a macro's `$crate`): such an impl is filed from its header's text, where
 /// the lowering spells the segment.
-fn row_path_into<'p, A: core::alloc::Allocator>(path: &'p str, out: &mut blaze_own::Vec<&'p str, A>) -> Option<bool> {
+fn row_path_into<'p>(path: &'p str, out: &mut CapVec<&'p str>) -> Option<bool> using alloc: blaze_own::Alloc<'_> {
     out.clear();
     let (abs, rest) = match path.strip_prefix("::") {
         Some(rest) => (true, rest),
@@ -692,8 +709,8 @@ struct RowNames<'n, 'm, 'a> {
     /// which says why). `selves` is keyed by the self path's root the same way.
     /// The trait is kept with the crate it is defined in ([`PathSelf::Trait`]).
     run: Option<(&'n str, LibKey, Option<blaze_id::CrateItemKey>, Result<(ItemKey, Option<usize>), RowMiss>)>,
-    selves: HashMap<(LibKey, &'n str, Option<blaze_id::CrateItemKey>), SelfAt, blaze_own::Alloc<'a>>,
-    path_buf: blaze_own::Vec<&'n str, blaze_own::Alloc<'a>>,
+    selves: Covariant<'a, Map<(LibKey, &'n str, Option<blaze_id::CrateItemKey>), SelfAt>>,
+    path_buf: Covariant<'a, CapVec<&'n str>>,
     aliases: Option<&'m mut AliasShapes>,
     alloc: blaze_own::Alloc<'a>,
 }
@@ -736,7 +753,7 @@ fn file_row<'n, S: NamesSource<'n>>(names: S, row: &ImplRow<'n>, kept: &mut RowN
     let trait_ = match kept.run {
         Some((path, module, root, trait_)) if path == trait_path && module == row.module && root == row.trait_root => trait_,
         _ => {
-            let trait_ = match row_path_into(trait_path, &mut kept.path_buf) {
+            let trait_ = match (with alloc = kept.alloc { row_path_into(trait_path, &mut kept.path_buf) }) {
                 None => Err(RowMiss::TraitPath),
                 Some(abs) => match paths.path_with(row.module, row.trait_root, abs, &kept.path_buf, Ns::Type) {
                     Ok(f) if f.kind == Kind::Trait && usize::try_from(f.consumed).ok() == Some(kept.path_buf.len()) => Ok((checker_of(f.key), names.crate_of(f.key))),
@@ -786,11 +803,11 @@ fn row_self<'n, S: NamesSource<'n>>(names: S, row: &ImplRow<'n>, kept: &mut RowN
         SelfHead::Tuple(n) => Some(Shape::Tuple(u32::from(n))),
         SelfHead::Path => {
             let written = row.self_path.ok_or(RowMiss::SelfPath)?;
-            let at = match kept.selves.get(&(row.module, written, row.self_root)).copied() {
+            let at = match kept.selves.get().0.get(&(row.module, written, row.self_root)).copied() {
                 Some(at) => at,
                 None => {
                     // The arms of `shape_step`'s path case, over the row's path.
-                    let at = match row_path_into(written, &mut kept.path_buf) {
+                    let at = match (with alloc = kept.alloc { row_path_into(written, &mut kept.path_buf) }) {
                         None => SelfAt::Text,
                         Some(abs) => match paths.path_with(row.module, row.self_root, abs, &kept.path_buf, Ns::Type) {
                             Ok(f) if usize::try_from(f.consumed).ok() == Some(kept.path_buf.len()) => match f.kind {
@@ -813,7 +830,9 @@ fn row_self<'n, S: NamesSource<'n>>(names: S, row: &ImplRow<'n>, kept: &mut RowN
                             Ok(_) | Err(_) => SelfAt::Unread,
                         },
                     };
-                    kept.selves.insert((row.module, written, row.self_root), at);
+                    with alloc = kept.alloc {
+                        kept.selves.insert((row.module, written, row.self_root), at);
+                    }
                     at
                 }
             };
@@ -915,7 +934,7 @@ fn file_rows_with_aliases<'n, S: NamesSource<'n>>(
     alloc: blaze_own::Alloc<'static>,
     each: &mut dyn FnMut(Filing),
 ) -> FileCounts {
-    let alloc = aliases.as_ref().map_or(alloc, |cache| *cache.allocator());
+    let alloc = aliases.as_ref().map_or(alloc, |cache| cache.get().1);
     file_rows_in(names, krate, rows, aliases, alloc, each)
 }
 
@@ -930,12 +949,12 @@ fn file_rows_in<'n, S: NamesSource<'n>>(
     let mut counts = FileCounts::default();
     let mut kept = RowNames {
         run: None,
-        selves: HashMap::new_in(alloc),
-        path_buf: blaze_own::Vec::new_in(alloc),
+        selves: Covariant::new(Map::new(), alloc),
+        path_buf: Covariant::new(CapVec::new(), alloc),
         aliases,
         alloc,
     };
-    let mut impls: blaze_own::Vec<super::index::ImplAt<'n>, blaze_own::Alloc<'_>> = blaze_own::Vec::new_in(alloc);
+    let mut impls = Covariant::new(CapVec::new(), alloc);
     for row in rows.iter() {
         // A refused derive's gap (D193 point 5, blaze-scope `ImplRow::refused_call`): no impl
         // item, so no text to read; filed by what its row reads (`textless`: a trait impl of an
@@ -955,7 +974,7 @@ fn file_rows_in<'n, S: NamesSource<'n>>(
                     *slot += 1;
                 }
                 match names.impl_with_header(krate, row.key, row.module) {
-                    Some(at) => impls.push(at),
+                    Some(at) => with alloc = alloc { impls.push(at) },
                     // Its text did not read (the source filed why): unread, filed by what its
                     // row read.
                     None => each(textless(names, row, &mut kept)),
@@ -1092,7 +1111,7 @@ fn trait_local<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, keys
             }
         }
         Shape::Foreign(k) | Shape::Dynamic(Some(k)) => crate_of_checker(facts, keys, k).map_or(Local::Any, Local::In),
-        Shape::Ref(_) => Local::Any,
+        Shape::Ref(_) | Shape::OutRef => Local::Any,
         Shape::Bool
         | Shape::Char
         | Shape::Int(_)
@@ -1139,6 +1158,7 @@ fn inherent_local<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, k
         | Shape::Slice
         | Shape::Array
         | Shape::Ref(_)
+        | Shape::OutRef
         | Shape::Ptr(_)
         | Shape::FnPtr(_)
         | Shape::FnDef(_)
@@ -1158,10 +1178,9 @@ fn coherence_wants<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, 
         Ask::Inherent(shape) => (None, shape),
     };
     let nominal = match shape {
-        // An ADT's field length can itself name one of its inherent constants.
-        // The declaration already supplies its marks before those fields have types.
-        Shape::Adt(k) if matches!(ask, Ask::Inherent(_)) => facts.library(keys, k).map(Want::Head),
-        Shape::Adt(k) => facts.library(keys, k).map(Want::Adt),
+        // An ADT's field length can itself name one of its inherent or trait associated constants.
+        // The declaration (`Want::Head`) already supplies its marks before those fields have types.
+        Shape::Adt(k) => facts.library(keys, k).map(Want::Head),
         Shape::Dynamic(Some(k)) if matches!(ask, Ask::Inherent(_)) => facts.library(keys, k).map(Want::Head),
         _ => None,
     };
@@ -1261,7 +1280,7 @@ fn trait_crates(home: Option<usize>, shape: Shape, local_type: Local, parameters
         | Shape::Opaque(_)
         | Shape::Pat
         | Shape::Dynamic(None) => None,
-        Shape::Ref(_) => return wide,
+        Shape::Ref(_) | Shape::OutRef => return wide,
     };
     let by_self = Home::In(home, local);
     match parameters {
@@ -1318,9 +1337,11 @@ fn negative_fits(filed: Option<Shape>, asked: Shape) -> bool {
     }
 }
 
-fn push<K: core::hash::Hash + Eq, V>(m: &mut HashMap<K, blaze_own::Vec<V, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>, k: K, v: V) {
-    let alloc = *m.allocator();
-    m.entry(k).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(v);
+fn push<K: core::hash::Hash + Eq, V>(m: &mut Covariant<'static, Map<K, Covariant<'static, CapVec<V>>>>, k: K, v: V) {
+    let owner = m.get().1;
+    with alloc = owner {
+        m.entry(k).or_insert_with(|| Covariant::new(CapVec::new(), owner)).push(v);
+    }
 }
 
 /// The impls filed by their headers as written, and the answers made so far.
@@ -1353,6 +1374,10 @@ pub struct Buckets {
     /// Each trait question's answer, by the trait, the shape and whose impls it may hold
     /// ([`Seen`]).
     answers: Rows<(ItemKey, Shape, Seen), blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
+    /// Compact 16-byte SIMD prefilter fingerprints (`blaze_solve::prefilter::Fingerprint`),
+    /// aligned 1:1 with [`Buckets::answers`] so wide trait buckets carry precomputed
+    /// fingerprints without re-reading impl headers or predicates.
+    answer_fps: Rows<(ItemKey, Shape, Seen), blaze_own::Vec<blaze_solve::prefilter::Fingerprint, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
     /// Per answered trait question, the least-keyed candidate whose header failed: the
     /// question's gap. Only a question that HAS such a candidate is a gap of the body asking it,
     /// so a body's outcome never depends on which other bodies or rounds lowered what first.
@@ -1360,7 +1385,7 @@ pub struct Buckets {
     /// Trait questions whose answer read a provisional impl header during constant evaluation
     /// (`Store::provisional_impls`): cleared once the waited-on constant finishes so the final
     /// `ImplHead` is lowered and cached.
-    provisional_answers: OnceCell<RefCell<blaze_own::Vec<(ItemKey, Shape, Seen), blaze_own::Alloc<'static>>>>,
+    provisional_answers: OnceCell<RefCell<Covariant<'static, CapVec<(ItemKey, Shape, Seen)>>>>,
     /// Each crate's sight ([`SightRow`]), made once at its first checked body's first trait
     /// question ([`Buckets::sight`]) in the store's allocator, which that question names.
     sights: OnceCell<Rows<usize, SightRow, blaze_own::Alloc<'static>>>,
@@ -1384,25 +1409,73 @@ pub(super) struct CrateState {
     pub(super) linked: Option<bool>,
 }
 
+/// Per-body read-replay deduplication state attached to a stretch-reused [`BucketIndex`] for
+/// the duration of one body check (`alloc` = `BODY_SCRATCH`).
+///
+/// Tracks which crate-graph and `NoImplsOf` reads have already been emitted into THIS body's
+/// `Recorder` so cache hits in `admit_tables` replay the exact same reads as a fresh `Buckets`
+/// without leaking any per-body allocation into `HEADS_STRETCH_FRAME` (rules 11, 21).
+pub(super) struct BodyReplay {
+    pub(super) alloc: blaze_own::Alloc<'static>,
+    pub(super) incoherent_recorded: bool,
+    pub(super) all_roots_recorded: bool,
+    pub(super) unread_recorded: bool,
+    pub(super) roots_mask: u64,
+    pub(super) roots_extra: HashSet<usize, blaze_own::Alloc<'static>>,
+    pub(super) any_traits_recorded: HashSet<ItemKey, blaze_own::Alloc<'static>>,
+}
+
+impl BodyReplay {
+    fn new(alloc: blaze_own::Alloc<'static>) -> Self {
+        Self {
+            alloc,
+            incoherent_recorded: false,
+            all_roots_recorded: false,
+            unread_recorded: false,
+            roots_mask: 0,
+            roots_extra: HashSet::new_in(alloc),
+            any_traits_recorded: HashSet::new_in(alloc),
+        }
+    }
+
+    /// Marks crate `krate`'s `NameCell::Root` (`proc_macro(krate)`) as recorded for this body.
+    /// Returns `true` iff this is the first time this body has observed `krate`.
+    pub(super) fn mark_root(&mut self, krate: usize) -> bool {
+        if self.all_roots_recorded {
+            return false;
+        }
+        if krate < 64 {
+            let bit = 1u64 << krate;
+            if self.roots_mask & bit != 0 {
+                return false;
+            }
+            self.roots_mask |= bit;
+            true
+        } else {
+            self.roots_extra.insert(krate)
+        }
+    }
+}
+
 /// What [`Buckets`] files impls in and counts: every field but the answers, mutated through
 /// one `RefCell` ([`Buckets`]'s docs).
 pub struct BucketIndex {
     alloc: blaze_own::Alloc<'static>,
-    by_shape: HashMap<(ItemKey, Shape), blaze_own::Vec<LibKey, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
-    any: HashMap<ItemKey, blaze_own::Vec<LibKey, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
+    by_shape: Covariant<'static, Map<(ItemKey, Shape), Covariant<'static, CapVec<LibKey>>>>,
+    any: Covariant<'static, Map<ItemKey, Covariant<'static, CapVec<LibKey>>>>,
     /// Every unread impl ([`Buckets::is_unread`]).
-    unread: HashSet<LibKey, blaze_own::Alloc<'static>>,
+    unread: Covariant<'static, Set<LibKey>>,
     /// Trait impls whose trait path failed, by their self type's shape where it was read
     /// (then also under `AnyInt`/`AnyFloat`), else in `unread_any`: candidates of trait
     /// questions at that shape only, never of inherent ones.
-    unread_by_shape: HashMap<Shape, blaze_own::Vec<LibKey, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
-    unread_any: blaze_own::Vec<LibKey, blaze_own::Alloc<'static>>,
+    unread_by_shape: Covariant<'static, Map<Shape, Covariant<'static, CapVec<LibKey>>>>,
+    unread_any: Covariant<'static, CapVec<LibKey>>,
     /// Impls not read far enough to tell trait from inherent (no text, not lowered, generics
     /// refused): candidates of every question.
-    unread_blind: blaze_own::Vec<LibKey, blaze_own::Alloc<'static>>,
-    inherent_by_shape: HashMap<Shape, blaze_own::Vec<LibKey, blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
+    unread_blind: Covariant<'static, CapVec<LibKey>>,
+    inherent_by_shape: Covariant<'static, Map<Shape, Covariant<'static, CapVec<LibKey>>>>,
     /// Inherent impls whose self type's shape was not read ([`Buckets::is_unsure`]).
-    inherent_any: HashSet<LibKey, blaze_own::Alloc<'static>>,
+    inherent_any: Covariant<'static, Set<LibKey>>,
     /// How many impl headers the questions made the store lower.
     pub lowered: u32,
     /// Impls on a self type the checker has no type for (blaze's `i80`), filed nowhere.
@@ -1414,16 +1487,16 @@ pub struct BucketIndex {
     pub unread_why: blaze_own::Vec<(LibKey, Unread), blaze_own::Alloc<'static>>,
     /// The negative impls, by trait ([`Filed::Negative`]), each with its self type's shape
     /// (`None`: any), in filing order: no trait question's candidates.
-    negative: HashMap<ItemKey, blaze_own::Vec<(LibKey, Option<Shape>), blaze_own::Alloc<'static>>, blaze_own::Alloc<'static>>,
+    negative: Covariant<'static, Map<ItemKey, Covariant<'static, CapVec<(LibKey, Option<Shape>)>>>>,
     /// Each impl's crate, by key: known without reading its header.
-    krates: HashMap<LibKey, usize, blaze_own::Alloc<'static>>,
+    krates: Covariant<'static, Map<LibKey, usize>>,
     /// The home each answered trait question was narrowed to ([`trait_home`]).
-    homes: HashMap<(ItemKey, Shape), Homes, blaze_own::Alloc<'static>>,
+    homes: Covariant<'static, Map<(ItemKey, Shape), Homes>>,
     /// The trait impls whose trait path is written with no generic arguments.
-    bare: HashSet<LibKey, blaze_own::Alloc<'static>>,
+    bare: Covariant<'static, Set<LibKey>>,
     /// Per crate: whether its root turns on `rustc_attrs` ([`Home::Incoherent`]) and whether
     /// it is a linked (non-proc-macro or root) unit.
-    crate_state: blaze_own::Vec<CrateState, blaze_own::Alloc<'static>>,
+    crate_state: Covariant<'static, CapVec<CrateState>>,
     /// The trait impls filed by their header's text ([`file_by_text`]) because the lowered
     /// header did not name their trait: each is a defect of the lowering or of the block's
     /// module to remove at its home, counted here so it is seen. A set: [`Buckets::answer`]
@@ -1433,16 +1506,16 @@ pub struct BucketIndex {
     /// The blanket trait impls (`impl<T> Tr<..> for T`, by their header's tokens:
     /// [`written_trait`]), read or unread: each is judged by [`Homes::blanket`], so an
     /// unread one is a candidate only of questions about a trait of its own crate.
-    blanket: HashSet<LibKey, blaze_own::Alloc<'static>>,
+    blanket: Covariant<'static, Set<LibKey>>,
     /// The impls whose self path was read to no constructor that the coherence rules bound
     /// to their crate's local types ([`PathSelf`]), each with its crate: filed at every
     /// shape, but a candidate only of a question whose [`Homes::local`] may be that crate's,
     /// so a refused one is no gap of a question at a primitive, a parameter or a type of
     /// another crate.
-    bounded: HashMap<LibKey, usize, blaze_own::Alloc<'static>>,
+    bounded: Covariant<'static, Map<LibKey, usize>>,
     /// Over [`Buckets::lazy_in`]: per crate, whether its impls were filed ([`Buckets::admit`]).
     /// Empty over [`Buckets::new_in`], which files every crate's.
-    lazy_filed: blaze_own::Vec<bool, blaze_own::Alloc<'static>>,
+    lazy_filed: Covariant<'static, CapVec<bool>>,
     /// Over [`Buckets::lazy_in`]: how many impls [`Buckets::admit`] filed from their rows of the
     /// items record, no text opened ([`file_row`]).
     pub filed_from_rows: u32,
@@ -1458,10 +1531,14 @@ pub struct BucketIndex {
     /// Over a source with a bucket index: which buckets are filed and what each question read
     /// ([`Buckets::admit_asked`]).
     indexed: asked::Indexed,
-    /// The cells already offered to this body, allocated by its caller on the first lookup.
+    /// The cells already offered to this body, allocated in `work_alloc` on the first lookup
+    /// and cleared in `end_body_reuse`.
     table_reads: Option<BucketReadUnion<blaze_own::Alloc<'static>>>,
-    /// Cached `Home::Any` `NoImplsOf` precheck results per trait, allocated in the body's
-    /// scratch allocator on the first `Home::Any` trait lookup.
+    /// Per-body read-replay state when this index is reused across a `StretchStore` stretch,
+    /// bound to `work_alloc` in `begin_body_reuse` and cleared to `None` in `end_body_reuse`.
+    body_replay: Option<BodyReplay>,
+    /// Cached `Home::Any` `NoImplsOf` precheck results per trait, allocated in `self.alloc`
+    /// (`HEADS_STRETCH_FRAME` under stretch reuse) on the first `Home::Any` trait lookup.
     tables_cache: Option<records::TablesCache>,
     /// Resolved type-alias shapes reused across all crates filed in this index.
     alias_shapes: Option<AliasShapes>,
@@ -1471,22 +1548,31 @@ impl Buckets {
     /// No impl filed, no crate known, no question answered.
     fn of(index: BucketIndex) -> Buckets {
         let alloc = index.alloc;
+        Buckets::from_index_in(index, alloc)
+    }
+
+    /// Wraps an already-populated [`BucketIndex`] with fresh empty per-store answer tables
+    /// backed by `index.alloc`.
+    pub(crate) fn from_index(index: BucketIndex) -> Buckets {
+        Buckets::of(index)
+    }
+
+    /// Wraps a stretch-reused [`BucketIndex`] (whose persistent filing tables live in
+    /// `index.alloc` = `HEADS_STRETCH_FRAME`) with fresh per-body answer tables backed by
+    /// `body_alloc` (`BODY_SCRATCH`), leaving `index.alloc` untouched.
+    pub(crate) fn from_index_in(index: BucketIndex, body_alloc: blaze_own::Alloc<'static>) -> Buckets {
         Buckets {
-            alloc,
-            answers: Rows::new_in(alloc),
-            answer_failed: Rows::new_in(alloc),
+            alloc: body_alloc,
+            answers: Rows::new_in(body_alloc),
+            answer_fps: Rows::new_in(body_alloc),
+            answer_failed: Rows::new_in(body_alloc),
             provisional_answers: OnceCell::new(),
             sights: OnceCell::new(),
             whole_program_sight: false,
-            inherent: Rows::new_in(alloc),
-            inherent_done: Rows::new_in(alloc),
+            inherent: Rows::new_in(body_alloc),
+            inherent_done: Rows::new_in(body_alloc),
             index: RefCell::new(index),
         }
-    }
-
-    /// Wraps an already-populated [`BucketIndex`] with fresh empty per-store answer tables.
-    pub(crate) fn from_index(index: BucketIndex) -> Buckets {
-        Buckets::of(index)
     }
 
     /// Consumes these buckets and returns the underlying [`BucketIndex`] so its crate-level
@@ -1515,19 +1601,25 @@ impl Buckets {
     /// answers in `alloc`.
     pub fn new_in(names: &Names<'_>, index: &Index<'_>, alloc: blaze_own::Alloc<'static>) -> Buckets {
         let mut b = BucketIndex::empty_in(alloc);
-        b.krates.extend(index.impls.iter().map(|at| (at.key, at.krate)));
+        with alloc = alloc {
+            for at in index.impls.iter() {
+                b.krates.insert(at.key, at.krate);
+            }
+        }
         // `#![feature(rustc_attrs)]` is an inner attribute of the crate root, the first file
         // read; a mention anywhere in that text keeps the crate on the wide side.
-        b.crate_state.extend(names.crates().iter().map(|c| CrateState {
-            incoherent: blaze_scope::items_record::root_may_write_incoherent(c),
-            linked: None,
-        }));
+        with alloc = alloc {
+            b.crate_state.extend_from_iter(names.crates().iter().map(|c| CrateState {
+                incoherent: blaze_scope::items_record::root_may_write_incoherent(c),
+                linked: None,
+            }));
+        }
         b.file_all(names, &index.impls);
         // Each refused derive's gap (D193 point 5), as the items record writes it: the solve's
         // values give the same rows (blaze-scope `each_refused_impl_row`, the one home).
         for (krate, c) in names.crates().iter().enumerate() {
-            let mut gaps: blaze_own::Vec<ImplRow<'_>, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-            blaze_scope::items_record::each_refused_impl_row(c, &mut |row| gaps.push(row));
+            let mut gaps = Covariant::new(CapVec::new(), alloc);
+            blaze_scope::items_record::each_refused_impl_row(c, &mut |row| with alloc = alloc { gaps.push(row) });
             if gaps.is_empty() {
                 continue;
             }
@@ -1544,13 +1636,7 @@ impl Buckets {
     /// source's impl rows ([`NamesSource::each_impl`]); a crate is filed once. The bucket tables
     /// and answers are backed in `alloc`.
     pub fn lazy_in<'n, S: NamesSource<'n>>(names: S, alloc: blaze_own::Alloc<'static>) -> Buckets {
-        let mut b = BucketIndex::empty_in(alloc);
-        let crates = names.crate_count();
-        // Unknown until asked ([`Buckets::admit`]): the wide side, as `admits` reads a crate
-        // with no row.
-        b.crate_state.resize(crates, CrateState { incoherent: true, linked: None });
-        b.lazy_filed.resize(crates, false);
-        Buckets::of(b)
+        Buckets::of(BucketIndex::lazy_in(names, alloc))
     }
 
     /// The index, read: a shared borrow of the one cell, held by the caller only while it
@@ -1609,7 +1695,7 @@ impl Buckets {
         match names.impl_tables() {
             Some(tables) => ix.admit_tables(names, keys, home, ask, tables, alloc),
             None => {
-                ix.ensure_alias_cache(alloc);
+                ix.ensure_alias_cache();
                 let whole = ix.admit(names, home);
                 Ok(whole + ix.admit_asked(names, keys, home, ask)?)
             }
@@ -1737,41 +1823,87 @@ impl BucketIndex {
     fn empty_in(alloc: blaze_own::Alloc<'static>) -> BucketIndex {
         BucketIndex {
             alloc,
-            by_shape: HashMap::new_in(alloc),
-            any: HashMap::new_in(alloc),
-            unread: HashSet::new_in(alloc),
-            unread_by_shape: HashMap::new_in(alloc),
-            unread_any: blaze_own::Vec::new_in(alloc),
-            unread_blind: blaze_own::Vec::new_in(alloc),
-            inherent_by_shape: HashMap::new_in(alloc),
-            inherent_any: HashSet::new_in(alloc),
+            by_shape: Covariant::new(Map::new(), alloc),
+            any: Covariant::new(Map::new(), alloc),
+            unread: Covariant::new(Set::new(), alloc),
+            unread_by_shape: Covariant::new(Map::new(), alloc),
+            unread_any: Covariant::new(CapVec::new(), alloc),
+            unread_blind: Covariant::new(CapVec::new(), alloc),
+            inherent_by_shape: Covariant::new(Map::new(), alloc),
+            inherent_any: Covariant::new(Set::new(), alloc),
             lowered: 0,
             no_checker_type: 0,
             failed: blaze_own::Vec::new_in(alloc),
             unread_why: blaze_own::Vec::new_in(alloc),
-            negative: HashMap::new_in(alloc),
-            krates: HashMap::new_in(alloc),
-            homes: HashMap::new_in(alloc),
-            bare: HashSet::new_in(alloc),
-            crate_state: blaze_own::Vec::new_in(alloc),
+            negative: Covariant::new(Map::new(), alloc),
+            krates: Covariant::new(Map::new(), alloc),
+            homes: Covariant::new(Map::new(), alloc),
+            bare: Covariant::new(Set::new(), alloc),
+            crate_state: Covariant::new(CapVec::new(), alloc),
             by_text: HashSet::new_in(alloc),
-            blanket: HashSet::new_in(alloc),
-            bounded: HashMap::new_in(alloc),
-            lazy_filed: blaze_own::Vec::new_in(alloc),
+            blanket: Covariant::new(Set::new(), alloc),
+            bounded: Covariant::new(Map::new(), alloc),
+            lazy_filed: Covariant::new(CapVec::new(), alloc),
             filed_from_rows: 0,
             filed_from_text: 0,
             row_misses: [0; 6],
             no_rows: false,
             table_reads: None,
+            body_replay: None,
             tables_cache: None,
             indexed: asked::Indexed::new(alloc),
             alias_shapes: None,
         }
     }
 
-    fn ensure_alias_cache(&mut self, alloc: blaze_own::Alloc<'static>) {
+    /// Creates an empty lazy [`BucketIndex`] backed by `alloc` (`HEADS_STRETCH_FRAME` under
+    /// stretch reuse).
+    pub(crate) fn lazy_in<'n, S: NamesSource<'n>>(names: S, alloc: blaze_own::Alloc<'static>) -> BucketIndex {
+        let mut b = BucketIndex::empty_in(alloc);
+        let crates = names.crate_count();
+        // Unknown until asked ([`Buckets::admit`]): the wide side, as `admits` reads a crate
+        // with no row.
+        with alloc = alloc {
+            b.crate_state.resize(crates, CrateState { incoherent: true, linked: None });
+            b.lazy_filed.resize(crates, false);
+        }
+        b
+    }
+
+    /// Binds per-body fields (`table_reads`, `failed`, `unread_why`, `body_replay`) to `work`
+    /// (`BODY_SCRATCH`) before checking a body over a stretch-reused [`BucketIndex`], leaving
+    /// persistent filing tables and `tables_cache` in `self.alloc` (`HEADS_STRETCH_FRAME`).
+    /// Mirrors [`Store::begin_body_reuse`].
+    pub(crate) fn begin_body_reuse(&mut self, work: blaze_own::Alloc<'static>) {
+        self.lowered = 0;
+        self.failed = blaze_own::Vec::new_in(work);
+        self.unread_why = blaze_own::Vec::new_in(work);
+        self.table_reads = None;
+        self.body_replay = Some(BodyReplay::new(work));
+    }
+
+    /// Detaches every `work`-backed per-body field back to an empty zero-capacity shell in
+    /// `heads_alloc` (`None` for options) BEFORE `BODY_SCRATCH` resets, guaranteeing zero
+    /// dangling pointers into `work` and zero per-body bytes leaked into `HEADS_STRETCH_FRAME`.
+    /// Mirrors [`Store::end_body_reuse`].
+    pub(crate) fn end_body_reuse(&mut self, heads_alloc: blaze_own::Alloc<'static>) {
+        self.lowered = 0;
+        self.failed = blaze_own::Vec::new_in(heads_alloc);
+        self.unread_why = blaze_own::Vec::new_in(heads_alloc);
+        self.table_reads = None;
+        self.body_replay = None;
+    }
+
+    /// Per-body scratch allocator for transient candidate lists: `BODY_SCRATCH` when reusing
+    /// across a stretch, else `self.alloc`.
+    #[inline]
+    fn work_alloc(&self) -> blaze_own::Alloc<'static> {
+        self.body_replay.as_ref().map_or(self.alloc, |r| r.alloc)
+    }
+
+    fn ensure_alias_cache(&mut self) {
         if self.alias_shapes.is_none() {
-            self.alias_shapes = Some(HashMap::new_in(alloc));
+            self.alias_shapes = Some(Covariant::new(Map::new(), self.alloc));
         }
     }
 
@@ -1781,6 +1913,7 @@ impl BucketIndex {
         self.failed.clear();
         self.lowered = 0;
         self.table_reads = None;
+        self.body_replay = None;
     }
 
     /// Number of crates whose unfiled impl list has already been filed in this index.
@@ -1839,8 +1972,8 @@ impl BucketIndex {
             if !self.crate_linked(names, krate) {
                 continue;
             }
-            let mut rows: blaze_own::Vec<ImplRow<'n>, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(self.alloc);
-            if !self.no_rows && names.each_impl_row(krate, &mut |row| rows.push(row)) {
+            let mut rows = Covariant::new(CapVec::new(), self.alloc);
+            if !self.no_rows && names.each_impl_row(krate, &mut |row| with alloc = self.alloc { rows.push(row) }) {
                 let mut aliases = self.alias_shapes.take();
                 let alloc = self.alloc;
                 let counts = file_rows_in(names, krate, &rows, aliases.as_mut(), alloc, &mut |f| self.take(names, krate, f));
@@ -1848,8 +1981,8 @@ impl BucketIndex {
                 self.count(counts);
             } else {
                 // Every impl of a source with no impl rows is read from its header's text.
-                let mut impls: blaze_own::Vec<super::index::ImplAt<'n>, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(self.alloc);
-                names.each_impl(krate, &mut |at| impls.push(at));
+                let mut impls = Covariant::new(CapVec::new(), self.alloc);
+                names.each_impl(krate, &mut |at| with alloc = self.alloc { impls.push(at) });
                 // By key: the order impls are filed in is a function of the records.
                 impls.sort_by_key(|at| at.key);
                 self.filed_from_text += impls.len() as u32;
@@ -1871,9 +2004,9 @@ impl BucketIndex {
     /// Files one impl of crate `krate` as [`file_rows`] or [`file_text`] read it: the one
     /// place a [`Filing`] lands in this index.
     fn take<'n, S: NamesSource<'n>>(&mut self, names: S, krate: usize, f: Filing) {
-        self.krates.insert(f.key, krate);
+        with alloc = self.alloc { self.krates.insert(f.key, krate); }
         if f.blanket {
-            self.blanket.insert(f.key);
+            with alloc = self.alloc { self.blanket.insert(f.key); }
         }
         if f.by_text {
             self.by_text.insert(f.key);
@@ -1902,14 +2035,14 @@ impl BucketIndex {
             Some(PathSelf::Trait { of, bare }) => bare && of.is_some_and(|c| c != krate),
         };
         if bounded {
-            self.bounded.insert(key, krate);
+            with alloc = self.alloc { self.bounded.insert(key, krate); }
         }
     }
 
     /// Whether the impl `k` may answer a question whose self type can be local to `local`'s
     /// crates: always, unless `k` is bounded ([`Buckets::bounded`]) to a crate `local` excludes.
     fn may_be_local(&self, k: LibKey, local: Local) -> bool {
-        let Some(&krate) = self.bounded.get(&k) else { return true };
+        let Some(&krate) = self.bounded.get().0.get(&k) else { return true };
         match local {
             Local::Any => true,
             Local::In(c) => c == krate,
@@ -1923,57 +2056,59 @@ impl BucketIndex {
     /// const argument ([`bare_text`]).
     fn put(&mut self, key: LibKey, filed: Filed, unread_bare: bool) {
         let b = self;
-        if let Filed::Trait(_, _, true) = filed {
-            b.bare.insert(key);
-        }
-        match filed {
-            Filed::Trait(tr, Some(s), _) => {
-                push(&mut b.by_shape, (tr, s), key);
-                match s {
-                    Shape::Int(_) | Shape::Uint(_) => push(&mut b.by_shape, (tr, Shape::AnyInt), key),
-                    Shape::Float(_) => push(&mut b.by_shape, (tr, Shape::AnyFloat), key),
-                    _ => {}
-                }
+        with alloc = b.alloc {
+            if let Filed::Trait(_, _, true) = filed {
+                b.bare.insert(key);
             }
-            Filed::Trait(tr, None, _) => push(&mut b.any, tr, key),
-            Filed::Inherent(Some(s)) => push(&mut b.inherent_by_shape, s, key),
-            Filed::Inherent(None) => {
-                b.inherent_any.insert(key);
-            }
-            Filed::NoCheckerType => b.no_checker_type += 1,
-            Filed::Negative(tr, shape) => push(&mut b.negative, tr, (key, shape)),
-            Filed::Unread(why, shape) => {
-                b.unread.insert(key);
-                // An unread trait impl written with no type or const argument on its trait
-                // is judged by `Homes::bare` as a read one is: if it is of the asked trait
-                // at all, that trait's parameters are at their defaults, so where those
-                // are `Self` only its self type can be its crate's local type.
-                if why.is_trait_impl() && unread_bare {
-                    b.bare.insert(key);
-                }
-                match (why.is_trait_impl(), shape) {
-                    (false, _) => b.unread_blind.push(key),
-                    (true, None) => b.unread_any.push(key),
-                    (true, Some(s)) => {
-                        push(&mut b.unread_by_shape, s, key);
-                        match s {
-                            Shape::Int(_) | Shape::Uint(_) => push(&mut b.unread_by_shape, Shape::AnyInt, key),
-                            Shape::Float(_) => push(&mut b.unread_by_shape, Shape::AnyFloat, key),
-                            _ => {}
-                        }
+            match filed {
+                Filed::Trait(tr, Some(s), _) => {
+                    push(&mut b.by_shape, (tr, s), key);
+                    match s {
+                        Shape::Int(_) | Shape::Uint(_) => push(&mut b.by_shape, (tr, Shape::AnyInt), key),
+                        Shape::Float(_) => push(&mut b.by_shape, (tr, Shape::AnyFloat), key),
+                        _ => {}
                     }
                 }
-                b.unread_why.push((key, why));
+                Filed::Trait(tr, None, _) => push(&mut b.any, tr, key),
+                Filed::Inherent(Some(s)) => push(&mut b.inherent_by_shape, s, key),
+                Filed::Inherent(None) => {
+                    b.inherent_any.insert(key);
+                }
+                Filed::NoCheckerType => b.no_checker_type += 1,
+                Filed::Negative(tr, shape) => push(&mut b.negative, tr, (key, shape)),
+                Filed::Unread(why, shape) => {
+                    b.unread.insert(key);
+                    // An unread trait impl written with no type or const argument on its trait
+                    // is judged by `Homes::bare` as a read one is: if it is of the asked trait
+                    // at all, that trait's parameters are at their defaults, so where those
+                    // are `Self` only its self type can be its crate's local type.
+                    if why.is_trait_impl() && unread_bare {
+                        b.bare.insert(key);
+                    }
+                    match (why.is_trait_impl(), shape) {
+                        (false, _) => b.unread_blind.push(key),
+                        (true, None) => b.unread_any.push(key),
+                        (true, Some(s)) => {
+                            push(&mut b.unread_by_shape, s, key);
+                            match s {
+                                Shape::Int(_) | Shape::Uint(_) => push(&mut b.unread_by_shape, Shape::AnyInt, key),
+                                Shape::Float(_) => push(&mut b.unread_by_shape, Shape::AnyFloat, key),
+                                _ => {}
+                            }
+                        }
+                    }
+                    b.unread_why.push((key, why));
+                }
             }
         }
     }
 
     /// The candidates for `trait_` at `shape`, each once.
     pub fn trait_candidates(&self, trait_: ItemKey, shape: Shape, home: Homes) -> blaze_own::Vec<LibKey, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.alloc);
-        out.extend_from_slice(self.by_shape.get(&(trait_, shape)).map_or(&[], |v| v.as_slice()));
-        out.extend_from_slice(self.any.get(&trait_).map_or(&[], |v| v.as_slice()));
-        out.extend_from_slice(self.unread_by_shape.get(&shape).map_or(&[], |v| v.as_slice()));
+        let mut out = blaze_own::Vec::new_in(self.work_alloc());
+        out.extend_from_slice(self.by_shape.get().0.get(&(trait_, shape)).map_or(&[], |v| v.as_slice()));
+        out.extend_from_slice(self.any.get().0.get(&trait_).map_or(&[], |v| v.as_slice()));
+        out.extend_from_slice(self.unread_by_shape.get().0.get(&shape).map_or(&[], |v| v.as_slice()));
         out.extend_from_slice(&self.unread_any);
         out.extend_from_slice(&self.unread_blind);
         self.keep_home(&mut out, home);
@@ -2004,13 +2139,21 @@ impl BucketIndex {
 
     /// Whether `krate` is linked for impl lookup (root or non-proc-macro), memoized once per
     /// crate on this [`BucketIndex`] so repeated impl questions do not re-query `names.proc_macro`
-    /// and re-offer `NameCell::Root` on every crate.
+    /// and re-offer `NameCell::Root` on every crate. When stretch-reused (`body_replay` is
+    /// `Some`), replays `names.proc_macro(krate)` once per body/crate so every body records the
+    /// exact `NameCell::Root` reads of a fresh index (rule 21).
     pub(super) fn crate_linked<'n, S: NamesSource<'n>>(&mut self, names: S, krate: usize) -> bool {
-        if let Some(linked) = self.crate_state.get(krate).and_then(|s| s.linked) {
+        if let Some(linked) = self.crate_state.as_slice().get(krate).and_then(|s| s.linked) {
+            if self.body_replay.as_mut().is_some_and(|r| r.mark_root(krate)) {
+                let _ = names.proc_macro(krate);
+            }
             return linked;
         }
+        if let Some(r) = self.body_replay.as_mut() {
+            r.mark_root(krate);
+        }
         let linked = super::linked::links_unit(krate == 0, names.proc_macro(krate) == Some(true));
-        if let Some(slot) = self.crate_state.get_mut(krate) {
+        if let Some(slot) = self.crate_state.as_mut_slice().get_mut(krate) {
             slot.linked = Some(linked);
         }
         linked
@@ -2022,18 +2165,18 @@ impl BucketIndex {
             Home::Any => true,
             Home::In(a, b) => krate == a || b == Some(krate),
             // A crate the names library has no row for stays on the wide side.
-            Home::Incoherent => self.crate_state.get(krate).map_or(true, |s| s.incoherent),
+            Home::Incoherent => self.crate_state.as_slice().get(krate).map_or(true, |s| s.incoherent),
         }
     }
 
     /// The crate impl `k` is written in.
     pub fn krate(&self, k: LibKey) -> Option<usize> {
-        self.krates.get(&k).copied()
+        self.krates.get().0.get(&k).copied()
     }
 
     /// The home the answered trait question was narrowed to.
     pub fn home_of(&self, trait_: ItemKey, shape: Shape) -> Homes {
-        self.homes.get(&(trait_, shape)).copied().unwrap_or(Homes::ANY)
+        self.homes.get().0.get(&(trait_, shape)).copied().unwrap_or(Homes::ANY)
     }
 
     /// The negative impls of `trait_` (any self type) written where `home` admits (the orphan
@@ -2050,8 +2193,8 @@ impl BucketIndex {
     /// the trait's other negatives are filed only by other questions; read whole, the answer
     /// depended on what was asked before (rule 21; tests/front2_buckets_order.rs found it).
     pub fn negative_of(&self, trait_: ItemKey, shape: Shape, home: Homes) -> blaze_own::Vec<LibKey, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.alloc);
-        let filed = self.negative.get(&trait_).map_or(&[][..], |v| v.as_slice());
+        let mut out = blaze_own::Vec::new_in(self.work_alloc());
+        let filed = self.negative.get().0.get(&trait_).map_or(&[][..], |v| v.as_slice());
         out.extend(filed.iter().filter(|(_, at)| negative_fits(*at, shape)).map(|(k, _)| *k));
         self.keep_home(&mut out, home);
         out.sort_unstable();
@@ -2060,8 +2203,8 @@ impl BucketIndex {
 
     /// The candidates for an inherent fn of `shape`, each once.
     pub fn inherent_candidates(&self, shape: Shape, home: Homes) -> blaze_own::Vec<LibKey, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.alloc);
-        out.extend_from_slice(self.inherent_by_shape.get(&shape).map_or(&[], |v| v.as_slice()));
+        let mut out = blaze_own::Vec::new_in(self.work_alloc());
+        out.extend_from_slice(self.inherent_by_shape.get().0.get(&shape).map_or(&[], |v| v.as_slice()));
         out.extend(self.inherent_any.iter().copied());
         // A trait impl (its trait written in its header's text, though unread, refused or
         // lost by the lowering: `written_trait`) is never an inherent candidate; `unread_blind`
@@ -2088,7 +2231,7 @@ impl BucketIndex {
     /// Records an unread candidate whose header failed.
     pub fn fail(&mut self, k: LibKey, why: Box<str>) {
         if let Err(at) = self.failed.binary_search_by_key(&k, |f| f.0) {
-            self.failed.insert(at, (k, why));
+            self.failed.insert_shift(at, (k, why));
         }
     }
 
@@ -2150,7 +2293,7 @@ impl Buckets {
             return Ok(());
         }
         let view = store.tys.view();
-        let mut got = blaze_own::Vec::new_in(self.alloc);
+        let mut pairs = Covariant::new(CapVec::new(), self.alloc);
         // Candidates come sorted, so the first failed one is the least key.
         let mut first_failed = None;
         let mut used_provisional = false;
@@ -2158,7 +2301,7 @@ impl Buckets {
             // The index borrowed once (`Buckets::index_mut`): inside, only the index's own
             // methods and reads of `store`'s rows.
             let mut ix = self.index_mut();
-            ix.homes.insert((trait_, shape), home);
+            with alloc = ix.alloc { ix.homes.insert((trait_, shape), home); }
             for &k in candidates {
                 if ix.has_failed(k) {
                     first_failed = first_failed.or(Some(k));
@@ -2176,21 +2319,30 @@ impl Buckets {
                     continue;
                 }
                 if h.trait_ == Some(trait_) && fits(shape_of(view, h.self_ty), shape) {
-                    got.push(checker_of(k));
+                    let fp = blaze_typeck::infer::fingerprint_portable_impl(view, h.self_ty, h.trait_args.list());
+                    with alloc = self.alloc { pairs.push((checker_of(k), fp)); }
                 }
             }
         }
-        got.sort_unstable();
-        // The gap first: a reader asks `trait_gap` before `impls_of`.
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+        let mut got = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
+        let mut fps = blaze_own::Vec::with_capacity_in(pairs.len(), self.alloc);
+        for &(k, fp) in pairs.iter() {
+            got.push(k);
+            fps.push(fp);
+        }
+        // The gap and fingerprints first: a reader asks `trait_gap` / `impl_fingerprints`
+        // once `answers` is populated.
         if let Some(k) = first_failed {
             self.answer_failed.insert(asked, k);
         }
+        self.answer_fps.insert(asked, fps);
         self.answers.insert(asked, got);
         if used_provisional {
-            let list = self.provisional_answers.get_or_init(|| RefCell::new(blaze_own::Vec::new_in(store.tys.alloc())));
+            let list = self.provisional_answers.get_or_init(|| RefCell::new(Covariant::new(CapVec::new(), self.alloc)));
             let mut list = list.borrow_mut();
             if !list.iter().any(|&a| a == asked) {
-                list.push(asked);
+                with alloc = self.alloc { list.push(asked); }
             }
         }
         Ok(())
@@ -2203,6 +2355,7 @@ impl Buckets {
         let mut list = list.borrow_mut();
         for &asked in list.iter() {
             self.answers.remove(&asked);
+            self.answer_fps.remove(&asked);
             self.answer_failed.remove(&asked);
         }
         list.clear();
@@ -2318,6 +2471,16 @@ impl Buckets {
     /// The answer for `trait_` at `shape` from the impls `seen` names, once made.
     pub fn impls_seen(&self, trait_: ItemKey, shape: Shape, seen: Seen) -> Option<&[ItemKey]> {
         self.answers.get(&(trait_, shape, seen)).map(|v| v.as_slice())
+    }
+
+    /// Precomputed 16-byte SIMD fingerprints aligned 1:1 with [`Buckets::impls_of`].
+    pub fn impl_fingerprints(&self, trait_: ItemKey, shape: Shape) -> Option<&[blaze_solve::prefilter::Fingerprint]> {
+        self.impl_fingerprints_seen(trait_, shape, Seen::Program)
+    }
+
+    /// Precomputed 16-byte SIMD fingerprints aligned 1:1 with [`Buckets::impls_seen`].
+    pub fn impl_fingerprints_seen(&self, trait_: ItemKey, shape: Shape, seen: Seen) -> Option<&[blaze_solve::prefilter::Fingerprint]> {
+        self.answer_fps.get(&(trait_, shape, seen)).map(|v| v.as_slice())
     }
 
     /// The failed candidate (the least key, with why) of the answered trait question, if any:

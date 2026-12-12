@@ -1,4 +1,4 @@
-//! The baseline tier (docs/v2/plan/design/backend-next.md): one LIR function to AArch64
+//! The baseline tier (docs/plan/design/backend-next.md): one LIR function to AArch64
 //! machine code in one forward pass, with no optimization. It is the first backend that makes
 //! `blaze run` run a program (crates/blaze-cli/tests/ladder/README.md); it does not replace the
 //! copy-and-patch stencil backend (crates/blaze-stencil, parked), which is the fast tier this
@@ -15,7 +15,7 @@
 //!   lowered signatures (blaze-lir's `Conv`).
 //! - A call of reference `place` loads an 8-byte literal word placed after the code, then:
 //!   for [`Via::Slot`], loads the slot word that literal points at and branches to it (the
-//!   launcher's slot table, docs/v2/plan/design/run.md); for [`Via::Address`], branches to
+//!   launcher's slot table, docs/plan/design/run.md); for [`Via::Address`], branches to
 //!   the literal's value (an outside symbol). Placement fills each word ([`Fixup`]).
 //! - The function's own data (`data_addr` of a `RefKind::Data` reference) is copied after the
 //!   literal words and reached PC-relatively (`adr`): no fixup.
@@ -30,7 +30,7 @@
 //! # The record form
 //!
 //! [`emit_record`] is the same pass with no address word in its output
-//! (docs/v2/plan/design/run.md, "End state"): it makes a `blaze_code::record::CodeRecord`
+//! (docs/plan/design/run.md, "End state"): it makes a `blaze_code::record::CodeRecord`
 //! whose every outside reference is an import site (`adrp; ldr`, and `blr x16` for a call)
 //! naming its target by (space, symbol), and whose data holding an address is in the relro
 //! part. The table of both forms is in pass/sites.rs. [`emit`] (literal words) stays until the
@@ -178,7 +178,8 @@
 //! guess.
 
 #![cfg_attr(not(test), no_std)]
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool)]
+#![register_tool(blaze)]
 // quad_run_tests.rs calls emitted `f128` functions and names the routines' `f128` signatures.
 #![cfg_attr(test, feature(f128))]
 
@@ -190,9 +191,24 @@ use core::fmt;
 
 use blaze_lir::{Op, Verified};
 
+type ScratchVecGuard<'a, T> =
+    blaze_own::LinearGuard<(blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>), fn((blaze_own::cap::Vec<T>, blaze_own::Alloc<'a>))>;
+
+fn guard_scratch<'a, T>(
+    #[blaze::consumes] vec: blaze_own::cap::Vec<T>,
+    alloc: blaze_own::Alloc<'a>,
+) -> ScratchVecGuard<'a, T> {
+    use blaze_own::DropWith;
+    fn release<T>(#[blaze::consumes] (vec, alloc): (blaze_own::cap::Vec<T>, blaze_own::Alloc<'_>)) {
+        vec.drop_with(alloc);
+    }
+    blaze_own::LinearGuard::new((vec, alloc), release::<T> as fn(_))
+}
+
 /// The `asm!` template reader and its mnemonic table (pass/asm.rs lowers the block).
+/// Opt-in AArch64 Spectre mitigation encoders (`CSDB`, `SB`, `BTI c`, `MSR SSBS #0/#1`).
+pub mod aarch64_spectre;
 mod asm;
-mod compose;
 mod enc;
 mod enc_probe;
 mod enc_tls;
@@ -204,39 +220,35 @@ mod record_check;
 /// The soft-float routine table a record's caller hands in, and the routines it calls
 /// (INTRINSICS.md 3.5, P5b).
 mod routines;
-/// Scratch registers as taken and given-back tokens (D193 point 6), for both passes: the Fast
-/// tier's composer today; the Reference tier's cell emitter is ported onto it (T3).
-pub(crate) mod scratch;
-#[cfg(test)]
-mod scratch_tests;
-/// Experimental non-LLVM SOTA optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
+/// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
-mod sota;
-pub mod table_gen;
-mod tier;
-pub use blaze_tier::Machine;
-pub use sota::{
-    CallMode, CompiledModuleFn, Covers, EmitProfile, InternalFastRole, MidendPass, ModuleFn, NotCovered, RecordFault,
-    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, Sota, SotaModuleOpts, SotaModuleOut,
-    SotaRecordAbiOpts, SotaRecordMade,
+pub mod opt;
+pub mod tpde_a64;
+#[cfg(test)]
+pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
+pub use blaze_tier::{Arch, Machine};
+pub use opt::{
+    CallMode, Covers, EmitProfile, InternalFastRole, MidendPass, NotCovered,
+    RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, SfiEmitConfig, Optimizer,
+    OptRecordAbiOpts, OptRecordMade,
     choose_a64_route,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
-    can_use_internal_fast_a64, compile_module_a64, emit_sota_record_for_machine,
-    emit_sota_record_for_machine_with_abi, emit_sota_record_measured, emit_sota_record_measured_routed,
-    emit_sota_record_routed, emit_sota_record_with_profile,
+    can_use_internal_fast_a64, emit_opt_record_for_machine,
+    emit_opt_record_for_machine_with_abi, emit_opt_record_for_machine_with_profile_and_abi, emit_opt_record_measured,
+    emit_opt_record_measured_routed, emit_opt_record_routed, emit_opt_record_with_profile, emit_sota_sfi_a64,
 };
-pub use tier::Reference;
 pub use asm::AsmToken;
 
 pub use record::{Named, Names, Outside, RecordEmitError, emit_record};
 pub use routines::{Called, RoutinePlaces};
-pub use compose::Fast;
-pub use record_check::{AddressWord, emit_record_measured, no_address_word};
+pub use record_check::{AddressWord, no_address_word};
 
 #[cfg(test)]
 mod tests;
-
 #[cfg(test)]
+mod instruction_meter_tests;
+
+#[cfg(all(test, target_arch = "aarch64"))]
 mod record_tests;
 #[cfg(test)]
 mod unwind_tests;
@@ -291,7 +303,7 @@ mod num_tests;
 #[cfg(test)]
 mod target_tests;
 
-/// `f128` and `f16` in the Reference tier (pass/float_width.rs).
+/// `f128` and `f16` in the cell emitter (pass/float_width.rs).
 #[cfg(test)]
 mod quad_tests;
 
@@ -354,6 +366,7 @@ pub const MOVE_INLINE_MOST: u64 = 64;
 /// What the target core has, as far as the code this tier makes depends on it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Isa {
+    pub arch: Arch,
     /// FEAT_LSE (Armv8.1): the atomic memory operations and `cas`.
     pub lse: bool,
     pub os: Os,
@@ -583,19 +596,16 @@ pub enum EmitError {
     /// not assembled, for `why`, at `token` (a mnemonic, a directive, a label or an operand).
     Asm { inst: u32, line: u32, why: &'static str, token: AsmToken },
     /// The optimizing tier's mid-end pass `pass` failed on the function: a bug of the pass or a
-    /// form it does not take (sota/mod.rs `MidendError` says why no error means "does not
+    /// form it does not take (opt/mod.rs `MidendError` says why no error means "does not
     /// apply"). Never skipped: the function is not emitted without the pass.
     Pass { pass: MidendPass, error: blaze_lir::simplify::SimplifyError },
     /// The optimizing tier's mid-end pass `pass` made a function that is not LIR, breaking
     /// `why`: a miscompile of the pass, never replaced by the function before it.
     PassBrokeVerify { pass: MidendPass, why: blaze_lir::VerifyError },
-    /// The selector chosen for the function (sota/mod.rs `a64_covers`) refused it: `error` is
+    /// The selector chosen for the function (opt/mod.rs `a64_covers`) refused it: `error` is
     /// the selector's own, at instruction `inst` (`op`) where known. After its subset check
     /// covered the function, a bug of that check; no other selector, and no other tier, was run.
     Selector { selector: Selector, inst: Option<u32>, op: Option<Op>, error: blaze_tier::TierError },
-    /// The machine code `selector` made does not convert into a code record: `why` names the
-    /// part (a bug of the selector's output).
-    SelectorRecord { selector: Selector, why: RecordFault },
 }
 
 impl fmt::Display for EmitError {
@@ -614,13 +624,13 @@ impl fmt::Display for EmitError {
                 write!(f, "instruction {inst} (`asm`): line {line} of its template is not assembled: {why}: {token}")
             }
             EmitError::Pass { pass, error } => {
-                write!(f, "the sota tier's pass {:?} failed: {error}", pass.as_str())
+                write!(f, "the opt tier's pass `{}` failed: {error}", pass.as_str())
             }
             EmitError::PassBrokeVerify { pass, why } => {
-                write!(f, "the sota tier's pass {:?} made a function that is not LIR (a miscompile): {why}", pass.as_str())
+                write!(f, "the opt tier's pass `{}` made a function that is not LIR (a miscompile): {why}", pass.as_str())
             }
             EmitError::Selector { selector, inst, op, error } => {
-                write!(f, "the sota tier's selector {:?} refused the function", selector.as_str())?;
+                write!(f, "the opt tier's selector `{}` refused the function", selector.as_str())?;
                 match (inst, op) {
                     (Some(inst), Some(op)) => write!(f, " at instruction {inst} ({:?})", op.name())?,
                     (Some(inst), None) => write!(f, " at instruction {inst}")?,
@@ -628,9 +638,6 @@ impl fmt::Display for EmitError {
                     (None, None) => {}
                 }
                 write!(f, ": {error}")
-            }
-            EmitError::SelectorRecord { selector, why } => {
-                write!(f, "the sota tier's selector {:?} made code that is not a code record: {why}", selector.as_str())
             }
         }
     }

@@ -76,6 +76,7 @@ mod getopts;
 pub(crate) mod header;
 mod ignore_path;
 mod imports;
+mod iter;
 mod items;
 mod lists;
 mod macros;
@@ -209,21 +210,14 @@ const _: fn() = || {
     send_sync::<workspace::WorkspaceError>();
 };
 
-impl From<ModuleResolutionErrors> for ErrorKind {
-    fn from(e: ModuleResolutionErrors) -> ErrorKind {
-        ErrorKind::ModuleResolutionError(e)
-    }
-}
+blaze_own::enum_from!(ErrorKind {
+    ModuleResolutionError(ModuleResolutionErrors),
+    IoError(io::Error),
+});
 
 impl ErrorKind {
     fn is_comment(&self) -> bool {
         matches!(self, ErrorKind::LostComment)
-    }
-}
-
-impl From<io::Error> for ErrorKind {
-    fn from(e: io::Error) -> ErrorKind {
-        ErrorKind::IoError(e)
     }
 }
 

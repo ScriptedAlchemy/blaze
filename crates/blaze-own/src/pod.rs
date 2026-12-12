@@ -72,6 +72,10 @@ impl fmt::Display for CastError {
 
 impl core::error::Error for CastError {}
 
+/// Canonical error type returned by fallible `bstd::pod` casts (`from_bytes`, `from_bytes_mut`,
+/// `cast_slice`, `cast_slice_mut`).
+pub type PodCastError = CastError;
+
 // -------------------------------------------------------------------------------------------------
 // Core Marker Traits
 // -------------------------------------------------------------------------------------------------
@@ -134,6 +138,15 @@ pub unsafe trait CheckedBitPattern: Copy + 'static {
     fn is_valid_bit_pattern(bits: &Self::Bits) -> bool;
 }
 
+/// Alias for [`CheckedBitPattern`]: types with compiler- or runtime-checked bit validity.
+pub use CheckedBitPattern as BitValid;
+
+#[inline(always)]
+const fn assert_transparent_layout<A, B>() {
+    assert!(size_of::<A>() == size_of::<B>(), "TransparentWrapper size mismatch");
+    assert!(align_of::<A>() == align_of::<B>(), "TransparentWrapper align mismatch");
+}
+
 /// Marker for `#[repr(transparent)]` wrappers around `Inner`, enabling zero-cost safe wrapping
 /// and peeling of values, references, and slices without `transmute`.
 ///
@@ -148,10 +161,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
+        const { assert_transparent_layout::<Self, Inner>() };
         let s = MaybeUninit::new(s);
         // SAFETY: `Self` is `#[repr(transparent)]` over `Inner` with identical size & alignment,
         // and `MaybeUninit` prevents `s` from being dropped after moving ownership into `Self`.
@@ -164,10 +174,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
+        const { assert_transparent_layout::<Self, Inner>() };
         let me = MaybeUninit::new(self);
         // SAFETY: `Self` is `#[repr(transparent)]` over `Inner`; `MaybeUninit` prevents double-drop.
         unsafe { ptr::read(me.as_ptr().cast::<Inner>()) }
@@ -179,12 +186,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
-        // SAFETY: `Self` is `#[repr(transparent)]` over `Inner` with identical layout & lifetime.
-        unsafe { &*ptr::from_ref(s).cast::<Self>() }
+        &Self::wrap_slice(slice::from_ref(s))[0]
     }
 
     #[inline]
@@ -193,12 +195,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
-        // SAFETY: `Self` is `#[repr(transparent)]` over `Inner` with identical layout & lifetime.
-        unsafe { &*ptr::from_ref(self).cast::<Inner>() }
+        &Self::peel_slice(slice::from_ref(self))[0]
     }
 
     #[inline]
@@ -207,12 +204,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
-        // SAFETY: `Self` is `#[repr(transparent)]` over `Inner` with identical layout & exclusivity.
-        unsafe { &mut *ptr::from_mut(s).cast::<Self>() }
+        &mut Self::wrap_slice_mut(slice::from_mut(s))[0]
     }
 
     #[inline]
@@ -221,12 +213,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
-        // SAFETY: `Self` is `#[repr(transparent)]` over `Inner` with identical layout & exclusivity.
-        unsafe { &mut *ptr::from_mut(self).cast::<Inner>() }
+        &mut Self::peel_slice_mut(slice::from_mut(self))[0]
     }
 
     #[inline]
@@ -235,10 +222,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
+        const { assert_transparent_layout::<Self, Inner>() };
         // SAFETY: `Self` is `#[repr(transparent)]` over `Inner`, so `[Inner]` and `[Self]` have
         // identical stride, size, alignment, and validity for all `s.len()` elements.
         unsafe { slice::from_raw_parts(s.as_ptr().cast::<Self>(), s.len()) }
@@ -250,10 +234,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
+        const { assert_transparent_layout::<Self, Inner>() };
         // SAFETY: `Self` is `#[repr(transparent)]` over `Inner`.
         unsafe { slice::from_raw_parts(s.as_ptr().cast::<Inner>(), s.len()) }
     }
@@ -264,10 +245,7 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
+        const { assert_transparent_layout::<Self, Inner>() };
         // SAFETY: `Self` is `#[repr(transparent)]` over `Inner`.
         unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<Self>(), s.len()) }
     }
@@ -278,65 +256,191 @@ pub unsafe trait TransparentWrapper<Inner: ?Sized> {
         Self: Sized,
         Inner: Sized,
     {
-        const {
-            assert!(size_of::<Self>() == size_of::<Inner>(), "TransparentWrapper size mismatch");
-            assert!(align_of::<Self>() == align_of::<Inner>(), "TransparentWrapper align mismatch");
-        }
+        const { assert_transparent_layout::<Self, Inner>() };
         // SAFETY: `Self` is `#[repr(transparent)]` over `Inner`.
         unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<Inner>(), s.len()) }
     }
 }
 
 // -------------------------------------------------------------------------------------------------
-// Safe Operations
+// Audited Minimal Core Unsafe Helpers
+// -------------------------------------------------------------------------------------------------
+
+/// Audited core helper: produces an all-zero initialized value of `T: Zeroable`.
+#[inline]
+fn pod_zeroed<T: Zeroable>() -> T {
+    // SAFETY: `T: Zeroable` guarantees the all-zero bit pattern is a valid value of `T`.
+    unsafe { MaybeUninit::<T>::zeroed().assume_init() }
+}
+
+/// Audited core helper: views `&[T]` (`T: NoUninit`) as a contiguous byte slice `&[u8]`.
+#[inline]
+fn pod_as_bytes<T: NoUninit>(s: &[T]) -> &[u8] {
+    let byte_len = core::mem::size_of_val(s);
+    // SAFETY: `s` holds `s.len()` initialized `NoUninit` elements totaling `byte_len` bytes with
+    // no padding or interior mutability; `u8` has alignment 1.
+    unsafe { slice::from_raw_parts(s.as_ptr().cast::<u8>(), byte_len) }
+}
+
+/// Audited core helper: views `&mut [T]` (`T: Pod`) as a contiguous mutable byte slice `&mut [u8]`.
+#[inline]
+fn pod_as_bytes_mut<T: Pod>(s: &mut [T]) -> &mut [u8] {
+    let byte_len = core::mem::size_of_val(s);
+    // SAFETY: `s` holds `s.len()` initialized `Pod` elements totaling `byte_len` bytes; any byte
+    // writes leave valid initialized `Pod` elements.
+    unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), byte_len) }
+}
+
+/// Audited core helper: borrows `bytes` as `&T` (`T: AnyBitPattern`) after size & alignment checks.
+#[inline]
+fn pod_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, CastError> {
+    if bytes.len() != size_of::<T>() {
+        return Err(CastError::SizeMismatch);
+    }
+    let ptr = bytes.as_ptr().cast::<T>();
+    if !ptr.is_aligned() {
+        return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
+    }
+    // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: AnyBitPattern`.
+    Ok(unsafe { &*ptr })
+}
+
+/// Audited core helper: mutably borrows `bytes` as `&mut T` (`T: Pod`) after size & alignment checks.
+#[inline]
+fn pod_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, CastError> {
+    if bytes.len() != size_of::<T>() {
+        return Err(CastError::SizeMismatch);
+    }
+    let ptr = bytes.as_mut_ptr().cast::<T>();
+    if !ptr.is_aligned() {
+        return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
+    }
+    // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: Pod`.
+    Ok(unsafe { &mut *ptr })
+}
+
+/// Audited core helper: reads `T: AnyBitPattern` by value from unaligned `bytes`.
+#[inline]
+fn pod_read_unaligned_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<T, CastError> {
+    if bytes.len() != size_of::<T>() {
+        return Err(CastError::SizeMismatch);
+    }
+    // SAFETY: `bytes` holds `size_of::<T>()` initialized bytes and `T: AnyBitPattern`;
+    // `read_unaligned` handles arbitrary pointer alignment safely.
+    Ok(unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
+}
+
+/// Audited core helper: reinterprets `&[A]` as `&[B]` after ZST, divisibility, and alignment checks.
+#[inline]
+fn pod_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], CastError> {
+    let (ptr, new_len) = if size_of::<A>() == 0 || size_of::<B>() == 0 {
+        if size_of::<A>() != size_of::<B>() {
+            return Err(CastError::SizeMismatch);
+        }
+        (ptr::NonNull::<B>::dangling().as_ptr().cast_const(), a.len())
+    } else {
+        let byte_len = core::mem::size_of_val(a);
+        if !byte_len.is_multiple_of(size_of::<B>()) {
+            return Err(CastError::OutputSliceWouldHaveSlop);
+        }
+        let ptr = a.as_ptr().cast::<B>();
+        if !ptr.is_aligned() {
+            return Err(CastError::AlignmentMismatch);
+        }
+        (ptr, byte_len / size_of::<B>())
+    };
+    // SAFETY: Either both `A` and `B` are zero-sized `Copy` types (dangling aligned ptr of `a.len()`),
+    // or `ptr` is aligned for `B`, `new_len * size_of::<B>() == size_of_val(a)`, `A: NoUninit`,
+    // and `B: AnyBitPattern`.
+    Ok(unsafe { slice::from_raw_parts(ptr, new_len) })
+}
+
+/// Audited core helper: reinterprets `&mut [A]` as `&mut [B]` after ZST, divisibility, and alignment checks.
+#[inline]
+fn pod_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], CastError> {
+    let (ptr, new_len) = if size_of::<A>() == 0 || size_of::<B>() == 0 {
+        if size_of::<A>() != size_of::<B>() {
+            return Err(CastError::SizeMismatch);
+        }
+        (ptr::NonNull::<B>::dangling().as_ptr(), a.len())
+    } else {
+        let byte_len = core::mem::size_of_val(a);
+        if !byte_len.is_multiple_of(size_of::<B>()) {
+            return Err(CastError::OutputSliceWouldHaveSlop);
+        }
+        let ptr = a.as_mut_ptr().cast::<B>();
+        if !ptr.is_aligned() {
+            return Err(CastError::AlignmentMismatch);
+        }
+        (ptr, byte_len / size_of::<B>())
+    };
+    // SAFETY: Either both `A` and `B` are zero-sized `Pod` types, or `ptr` is aligned for `B`,
+    // `new_len * size_of::<B>() == size_of_val(a)`, and both `A` and `B` are `Pod`.
+    Ok(unsafe { slice::from_raw_parts_mut(ptr, new_len) })
+}
+
+/// Audited core helper: validates `&T::Bits` and reinterprets it as `&T` for `T: CheckedBitPattern`.
+#[inline]
+fn pod_checked_ref<T: CheckedBitPattern>(bits: &T::Bits) -> Result<&T, CastError> {
+    const {
+        assert!(size_of::<T>() == size_of::<T::Bits>(), "CheckedBitPattern size mismatch");
+        assert!(align_of::<T>() == align_of::<T::Bits>(), "CheckedBitPattern align mismatch");
+    }
+    if !T::is_valid_bit_pattern(bits) {
+        return Err(CastError::InvalidBitPattern);
+    }
+    // SAFETY: `bits` has identical size and alignment to `T` and `T::is_valid_bit_pattern(bits)`
+    // returned `true`.
+    Ok(unsafe { &*ptr::from_ref(bits).cast::<T>() })
+}
+
+// -------------------------------------------------------------------------------------------------
+// Safe Operations (Zero Direct `unsafe` — Delegated to Audited Core Helpers Above)
 // -------------------------------------------------------------------------------------------------
 
 /// Returns an all-zero value of `T`. Safe replacement for `unsafe { core::mem::zeroed() }`.
 #[inline]
 #[must_use]
 pub fn zeroed<T: Zeroable>() -> T {
-    // SAFETY: `T: Zeroable` guarantees the all-zero bit pattern is a valid value of `T`.
-    unsafe { MaybeUninit::<T>::zeroed().assume_init() }
+    pod_zeroed()
+}
+
+/// Initializes an uninitialized [`crate::out_ref::OutRef`] slot with all-zero bytes, consuming
+/// the linear output reference and returning `&mut T` with zero `unsafe`.
+#[inline]
+pub fn zeroed_out<'a, T: Zeroable>(dst: crate::out_ref::OutRef<'a, T>) -> &'a mut T {
+    dst.write(pod_zeroed())
 }
 
 /// Overwrites `dst` with all-zero bytes in place.
 #[inline]
 pub fn write_zeroes<T: Zeroable>(dst: &mut T) {
-    *dst = zeroed();
+    *dst = pod_zeroed();
 }
 
 /// Overwrites every element of `dst` with zeroes in place.
 #[inline]
-pub fn fill_zeroes<T: Zeroable>(dst: &mut [T]) {
+pub fn fill_zeroed<T: Zeroable>(dst: &mut [T]) {
     if size_of::<T>() == 0 || dst.is_empty() {
         return;
     }
-    if core::mem::needs_drop::<T>() {
-        for item in dst.iter_mut() {
-            *item = zeroed();
-        }
-    } else {
-        // SAFETY: `T: Zeroable` and `!needs_drop::<T>()`, so writing `0` bytes over `dst.len()`
-        // elements produces valid zero-initialized `T` values without leaking any drop glue.
-        unsafe { ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len()) };
+    for item in dst.iter_mut() {
+        *item = pod_zeroed();
     }
+}
+
+/// Alias for [`fill_zeroed`]: overwrites every element of `dst` with zeroes in place.
+#[inline]
+pub fn fill_zeroes<T: Zeroable>(dst: &mut [T]) {
+    fill_zeroed(dst);
 }
 
 /// Allocates a [`Vec<T, A>`] of `len` zeroed elements in `alloc`, returning [`AllocFailure`] on OOM.
 #[inline]
 pub fn try_zeroed_vec_in<T: Zeroable, A: Allocator>(len: usize, alloc: A) -> Result<Vec<T, A>, AllocFailure> {
     let mut v = Vec::try_with_capacity_in(len, alloc)?;
-    if size_of::<T>() > 0 && len > 0 {
-        let spare = v.spare_capacity_mut();
-        // SAFETY: `spare` points to at least `len` writable `MaybeUninit<T>` slots and
-        // `T: Zeroable` guarantees all-zero bytes are valid initialized `T` values.
-        unsafe {
-            ptr::write_bytes(spare.as_mut_ptr(), 0, len);
-            v.set_len(len);
-        }
-    } else if len > 0 {
-        // SAFETY: `T` is zero-sized and `Zeroable`, so `len` zero-sized elements are initialized.
-        unsafe { v.set_len(len) };
+    for _ in 0..len {
+        v.push(pod_zeroed());
     }
     Ok(v)
 }
@@ -357,10 +461,7 @@ pub fn cast<A: NoUninit, B: AnyBitPattern>(a: A) -> B {
     const {
         assert!(size_of::<A>() == size_of::<B>(), "pod::cast requires size_of::<A>() == size_of::<B>()");
     }
-    // SAFETY: `A: NoUninit` guarantees all `size_of::<A>()` bytes are initialized; `B: AnyBitPattern`
-    // guarantees any bit pattern of `size_of::<B>() == size_of::<A>()` bytes is a valid `B`;
-    // `read_unaligned` handles arbitrary alignment differences safely.
-    unsafe { ptr::read_unaligned(ptr::from_ref(&a).cast::<B>()) }
+    try_cast(a).unwrap_or_else(|_| zeroed())
 }
 
 /// Alias for [`cast`] emphasizing the compile-time size proof.
@@ -373,28 +474,13 @@ pub fn must_cast<A: NoUninit, B: AnyBitPattern>(a: A) -> B {
 /// Fallible value bit-cast from `A` to `B`, returning [`CastError::SizeMismatch`] if sizes differ.
 #[inline]
 pub fn try_cast<A: NoUninit, B: AnyBitPattern>(a: A) -> Result<B, CastError> {
-    if size_of::<A>() != size_of::<B>() {
-        return Err(CastError::SizeMismatch);
-    }
-    // SAFETY: `size_of::<A>() == size_of::<B>()`, `A: NoUninit`, `B: AnyBitPattern`, and
-    // `read_unaligned` does not require `align_of::<B>() <= align_of::<A>()`.
-    Ok(unsafe { ptr::read_unaligned(ptr::from_ref(&a).cast::<B>()) })
+    pod_read_unaligned_bytes(bytes_of(&a))
 }
 
 /// Fallible reference bit-cast `&A -> &B`, checking both size and pointer alignment.
 #[inline]
 pub fn try_cast_ref<A: NoUninit, B: AnyBitPattern>(a: &A) -> Result<&B, CastError> {
-    if size_of::<A>() != size_of::<B>() {
-        return Err(CastError::SizeMismatch);
-    }
-    let ptr = ptr::from_ref(a).cast::<B>();
-    if !ptr.is_aligned() {
-        return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
-    }
-    // SAFETY: `size_of::<A>() == size_of::<B>()`, `ptr` is properly aligned for `B`, `A: NoUninit`
-    // guarantees all bytes are initialized with no interior mutability, and `B: AnyBitPattern`
-    // guarantees the bytes form a valid `B` for the shared lifetime of `a`.
-    Ok(unsafe { &*ptr })
+    pod_from_bytes(bytes_of(a))
 }
 
 /// Panicking reference bit-cast `&A -> &B`.
@@ -410,16 +496,7 @@ pub fn cast_ref<A: NoUninit, B: AnyBitPattern>(a: &A) -> &B {
 /// Fallible mutable reference bit-cast `&mut A -> &mut B`, checking size and pointer alignment.
 #[inline]
 pub fn try_cast_mut<A: Pod, B: Pod>(a: &mut A) -> Result<&mut B, CastError> {
-    if size_of::<A>() != size_of::<B>() {
-        return Err(CastError::SizeMismatch);
-    }
-    let ptr = ptr::from_mut(a).cast::<B>();
-    if !ptr.is_aligned() {
-        return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
-    }
-    // SAFETY: `size_of::<A>() == size_of::<B>()`, `ptr` is aligned for `B`, and both `A` and `B`
-    // are `Pod` (so writes through `&mut B` leave valid initialized bytes for `A` too).
-    Ok(unsafe { &mut *ptr })
+    pod_from_bytes_mut(bytes_of_mut(a))
 }
 
 /// Panicking mutable reference bit-cast `&mut A -> &mut B`.
@@ -432,84 +509,101 @@ pub fn cast_mut<A: Pod, B: Pod>(a: &mut A) -> &mut B {
     }
 }
 
+/// Reinterprets `&T` as a byte slice `&[u8]` of length `size_of::<T>()` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes<T: NoUninit>(val: &T) -> &[u8] {
+    pod_as_bytes(slice::from_ref(val))
+}
+
+/// Reinterprets `&mut T` as a mutable byte slice `&mut [u8]` of length `size_of::<T>()` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes_mut<T: Pod>(val: &mut T) -> &mut [u8] {
+    pod_as_bytes_mut(slice::from_mut(val))
+}
+
+/// Reinterprets `&[T]` as a contiguous byte slice `&[u8]` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes_slice<T: NoUninit>(s: &[T]) -> &[u8] {
+    pod_as_bytes(s)
+}
+
+/// Reinterprets `&mut [T]` as a contiguous mutable byte slice `&mut [u8]` at 0 ns runtime cost.
+#[inline]
+#[must_use]
+pub fn as_bytes_slice_mut<T: Pod>(s: &mut [T]) -> &mut [u8] {
+    pod_as_bytes_mut(s)
+}
+
 /// Reinterprets `&T` as a byte slice `&[u8]` of length `size_of::<T>()`.
 #[inline]
 #[must_use]
 pub fn bytes_of<T: NoUninit>(t: &T) -> &[u8] {
-    // SAFETY: `T: NoUninit` guarantees all `size_of::<T>()` bytes are initialized and contain no
-    // `UnsafeCell`; `u8` has alignment 1.
-    unsafe { slice::from_raw_parts(ptr::from_ref(t).cast::<u8>(), size_of::<T>()) }
+    as_bytes(t)
 }
 
 /// Reinterprets `&mut T` as a mutable byte slice `&mut [u8]` of length `size_of::<T>()`.
 #[inline]
 #[must_use]
 pub fn bytes_of_mut<T: Pod>(t: &mut T) -> &mut [u8] {
-    // SAFETY: `T: Pod` guarantees all bytes are initialized and any byte mutation leaves a valid `T`.
-    unsafe { slice::from_raw_parts_mut(ptr::from_mut(t).cast::<u8>(), size_of::<T>()) }
+    as_bytes_mut(t)
 }
 
 /// Reinterprets `&[T]` as a contiguous byte slice `&[u8]`.
 #[inline]
 #[must_use]
 pub fn bytes_of_slice<T: NoUninit>(s: &[T]) -> &[u8] {
-    let byte_len = core::mem::size_of_val(s);
-    // SAFETY: `s` is a valid slice of `s.len()` initialized `NoUninit` elements totaling `byte_len` bytes.
-    unsafe { slice::from_raw_parts(s.as_ptr().cast::<u8>(), byte_len) }
+    as_bytes_slice(s)
 }
 
 /// Reinterprets `&mut [T]` as a contiguous mutable byte slice `&mut [u8]`.
 #[inline]
 #[must_use]
 pub fn bytes_of_slice_mut<T: Pod>(s: &mut [T]) -> &mut [u8] {
-    let byte_len = core::mem::size_of_val(s);
-    // SAFETY: `s` is a valid mutable slice of `Pod` elements totaling `byte_len` bytes.
-    unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), byte_len) }
+    as_bytes_slice_mut(s)
 }
 
-/// Fallible borrow of `bytes` as `&T` (requires exact length and target alignment).
+/// Borrows `bytes` as `&T`, verifying exact length (`size_of::<T>()`) and pointer alignment.
 #[inline]
-pub fn try_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, CastError> {
-    if bytes.len() != size_of::<T>() {
-        return Err(CastError::SizeMismatch);
-    }
-    let ptr = bytes.as_ptr().cast::<T>();
-    if !ptr.is_aligned() {
-        return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
-    }
-    // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: AnyBitPattern`.
-    Ok(unsafe { &*ptr })
+pub fn from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, PodCastError> {
+    pod_from_bytes(bytes)
 }
 
-/// Panicking borrow of `bytes` as `&T`.
+/// Alias for [`from_bytes`]: fallible borrow of `bytes` as `&T`.
+#[inline]
+pub fn try_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> Result<&T, PodCastError> {
+    pod_from_bytes(bytes)
+}
+
+/// Panicking borrow of `bytes` as `&T`. Prefer [`from_bytes`] for fallible decoding.
 #[inline]
 #[must_use]
-pub fn from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> &T {
-    match try_from_bytes(bytes) {
+pub fn must_from_bytes<T: AnyBitPattern>(bytes: &[u8]) -> &T {
+    match from_bytes(bytes) {
         Ok(v) => v,
         Err(e) => panic!("{e}"),
     }
 }
 
-/// Fallible mutable borrow of `bytes` as `&mut T` (requires exact length and target alignment).
+/// Mutably borrows `bytes` as `&mut T`, verifying exact length (`size_of::<T>()`) and alignment.
 #[inline]
-pub fn try_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, CastError> {
-    if bytes.len() != size_of::<T>() {
-        return Err(CastError::SizeMismatch);
-    }
-    let ptr = bytes.as_mut_ptr().cast::<T>();
-    if !ptr.is_aligned() {
-        return Err(CastError::TargetAlignmentGreaterAndInputNotAligned);
-    }
-    // SAFETY: `bytes.len() == size_of::<T>()`, `ptr` is aligned for `T`, and `T: Pod`.
-    Ok(unsafe { &mut *ptr })
+pub fn from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, PodCastError> {
+    pod_from_bytes_mut(bytes)
 }
 
-/// Panicking mutable borrow of `bytes` as `&mut T`.
+/// Alias for [`from_bytes_mut`]: fallible mutable borrow of `bytes` as `&mut T`.
+#[inline]
+pub fn try_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> Result<&mut T, PodCastError> {
+    pod_from_bytes_mut(bytes)
+}
+
+/// Panicking mutable borrow of `bytes` as `&mut T`. Prefer [`from_bytes_mut`].
 #[inline]
 #[must_use]
-pub fn from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> &mut T {
-    match try_from_bytes_mut(bytes) {
+pub fn must_from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> &mut T {
+    match from_bytes_mut(bytes) {
         Ok(v) => v,
         Err(e) => panic!("{e}"),
     }
@@ -517,12 +611,8 @@ pub fn from_bytes_mut<T: Pod>(bytes: &mut [u8]) -> &mut T {
 
 /// Reads a `T` by value from `bytes` regardless of alignment (requires `bytes.len() == size_of::<T>()`).
 #[inline]
-pub fn try_pod_read_unaligned<T: AnyBitPattern>(bytes: &[u8]) -> Result<T, CastError> {
-    if bytes.len() != size_of::<T>() {
-        return Err(CastError::SizeMismatch);
-    }
-    // SAFETY: `bytes` holds `size_of::<T>()` initialized bytes and `T: AnyBitPattern`.
-    Ok(unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
+pub fn try_pod_read_unaligned<T: AnyBitPattern>(bytes: &[u8]) -> Result<T, PodCastError> {
+    pod_read_unaligned_bytes(bytes)
 }
 
 /// Panicking unaligned read of `T` from `bytes`.
@@ -535,72 +625,45 @@ pub fn pod_read_unaligned<T: AnyBitPattern>(bytes: &[u8]) -> T {
     }
 }
 
-/// Fallible slice cast `&[A] -> &[B]`.
+/// Reinterprets `&[A]` as `&[B]`, checking element size divisibility and pointer alignment.
 #[inline]
-pub fn try_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], CastError> {
-    if size_of::<A>() == 0 || size_of::<B>() == 0 {
-        return if size_of::<A>() == size_of::<B>() {
-            // SAFETY: both `A` and `B` are zero-sized `Copy` types; a dangling aligned slice of
-            // `a.len()` elements is always valid.
-            Ok(unsafe { slice::from_raw_parts(ptr::NonNull::<B>::dangling().as_ptr(), a.len()) })
-        } else {
-            Err(CastError::SizeMismatch)
-        };
-    }
-    let byte_len = core::mem::size_of_val(a);
-    if !byte_len.is_multiple_of(size_of::<B>()) {
-        return Err(CastError::OutputSliceWouldHaveSlop);
-    }
-    let ptr = a.as_ptr().cast::<B>();
-    if !ptr.is_aligned() {
-        return Err(CastError::AlignmentMismatch);
-    }
-    let new_len = byte_len / size_of::<B>();
-    // SAFETY: `ptr` is aligned for `B`, `new_len * size_of::<B>() == byte_len`, `A: NoUninit`,
-    // and `B: AnyBitPattern`.
-    Ok(unsafe { slice::from_raw_parts(ptr, new_len) })
+pub fn cast_slice<A: NoUninit, B: AnyBitPattern>(s: &[A]) -> Result<&[B], PodCastError> {
+    pod_cast_slice(s)
 }
 
-/// Panicking slice cast `&[A] -> &[B]`.
+/// Alias for [`cast_slice`]: fallible slice cast `&[A] -> &[B]`.
+#[inline]
+pub fn try_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> Result<&[B], PodCastError> {
+    pod_cast_slice(a)
+}
+
+/// Panicking slice cast `&[A] -> &[B]`. Prefer [`cast_slice`].
 #[inline]
 #[must_use]
-pub fn cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> &[B] {
-    match try_cast_slice(a) {
+pub fn must_cast_slice<A: NoUninit, B: AnyBitPattern>(a: &[A]) -> &[B] {
+    match cast_slice(a) {
         Ok(s) => s,
         Err(e) => panic!("{e}"),
     }
 }
 
-/// Fallible mutable slice cast `&mut [A] -> &mut [B]`.
+/// Reinterprets `&mut [A]` as `&mut [B]`, checking element size divisibility and pointer alignment.
 #[inline]
-pub fn try_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], CastError> {
-    if size_of::<A>() == 0 || size_of::<B>() == 0 {
-        return if size_of::<A>() == size_of::<B>() {
-            // SAFETY: both `A` and `B` are zero-sized `Pod` types.
-            Ok(unsafe { slice::from_raw_parts_mut(ptr::NonNull::<B>::dangling().as_ptr(), a.len()) })
-        } else {
-            Err(CastError::SizeMismatch)
-        };
-    }
-    let byte_len = core::mem::size_of_val(a);
-    if !byte_len.is_multiple_of(size_of::<B>()) {
-        return Err(CastError::OutputSliceWouldHaveSlop);
-    }
-    let ptr = a.as_mut_ptr().cast::<B>();
-    if !ptr.is_aligned() {
-        return Err(CastError::AlignmentMismatch);
-    }
-    let new_len = byte_len / size_of::<B>();
-    // SAFETY: `ptr` is aligned for `B`, `new_len * size_of::<B>() == byte_len`, and both `A` and `B`
-    // are `Pod`.
-    Ok(unsafe { slice::from_raw_parts_mut(ptr, new_len) })
+pub fn cast_slice_mut<A: Pod, B: Pod>(s: &mut [A]) -> Result<&mut [B], PodCastError> {
+    pod_cast_slice_mut(s)
 }
 
-/// Panicking mutable slice cast `&mut [A] -> &mut [B]`.
+/// Alias for [`cast_slice_mut`]: fallible mutable slice cast `&mut [A] -> &mut [B]`.
+#[inline]
+pub fn try_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> Result<&mut [B], PodCastError> {
+    pod_cast_slice_mut(a)
+}
+
+/// Panicking mutable slice cast `&mut [A] -> &mut [B]`. Prefer [`cast_slice_mut`].
 #[inline]
 #[must_use]
-pub fn cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> &mut [B] {
-    match try_cast_slice_mut(a) {
+pub fn must_cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> &mut [B] {
+    match cast_slice_mut(a) {
         Ok(s) => s,
         Err(e) => panic!("{e}"),
     }
@@ -609,46 +672,21 @@ pub fn cast_slice_mut<A: Pod, B: Pod>(a: &mut [A]) -> &mut [B] {
 /// Validates and borrows `bytes` as `&T` for a [`CheckedBitPattern`] type `T`.
 #[inline]
 pub fn try_checked_from_bytes<T: CheckedBitPattern>(bytes: &[u8]) -> Result<&T, CastError> {
-    const {
-        assert!(size_of::<T>() == size_of::<T::Bits>(), "CheckedBitPattern size mismatch");
-        assert!(align_of::<T>() == align_of::<T::Bits>(), "CheckedBitPattern align mismatch");
-    }
     let bits: &T::Bits = try_from_bytes(bytes)?;
-    if !T::is_valid_bit_pattern(bits) {
-        return Err(CastError::InvalidBitPattern);
-    }
-    // SAFETY: `bits` is aligned and sized for `T` and `T::is_valid_bit_pattern(bits)` returned `true`.
-    Ok(unsafe { &*ptr::from_ref(bits).cast::<T>() })
+    pod_checked_ref(bits)
 }
 
 /// Validates and reads `T` by value from unaligned `bytes` for a [`CheckedBitPattern`] type `T`.
 #[inline]
 pub fn try_checked_read_unaligned<T: CheckedBitPattern>(bytes: &[u8]) -> Result<T, CastError> {
-    const {
-        assert!(size_of::<T>() == size_of::<T::Bits>(), "CheckedBitPattern size mismatch");
-        assert!(align_of::<T>() == align_of::<T::Bits>(), "CheckedBitPattern align mismatch");
-    }
     let bits: T::Bits = try_pod_read_unaligned(bytes)?;
-    if !T::is_valid_bit_pattern(&bits) {
-        return Err(CastError::InvalidBitPattern);
-    }
-    // SAFETY: `bits` has the exact size/alignment of `T` and passed `T::is_valid_bit_pattern`.
-    Ok(unsafe { ptr::read(ptr::from_ref(&bits).cast::<T>()) })
+    Ok(*pod_checked_ref(&bits)?)
 }
 
 /// Validates and bit-casts `a: A` to `B: CheckedBitPattern` (e.g. `u8 -> bool`, `u32 -> char`, `u32 -> NonZeroU32`).
 #[inline]
 pub fn try_checked_cast<A: NoUninit, B: CheckedBitPattern>(a: A) -> Result<B, CastError> {
-    const {
-        assert!(size_of::<B>() == size_of::<B::Bits>(), "CheckedBitPattern size mismatch");
-        assert!(align_of::<B>() == align_of::<B::Bits>(), "CheckedBitPattern align mismatch");
-    }
-    let bits: B::Bits = try_cast(a)?;
-    if !B::is_valid_bit_pattern(&bits) {
-        return Err(CastError::InvalidBitPattern);
-    }
-    // SAFETY: `bits` has identical layout to `B` and passed `B::is_valid_bit_pattern`.
-    Ok(unsafe { ptr::read(ptr::from_ref(&bits).cast::<B>()) })
+    try_checked_read_unaligned(bytes_of(&a))
 }
 
 /// Panicking checked bit-cast `A -> B: CheckedBitPattern`.
@@ -706,7 +744,9 @@ unsafe impl<T: ?Sized + 'static> Pod for PhantomData<T> {}
 unsafe impl<T> Zeroable for *const T {}
 unsafe impl<T> Zeroable for *mut T {}
 
-// SAFETY: `bool` is 1 byte with no padding; valid bit patterns are `0` and `1`.
+// SAFETY: `bool` is 1 byte with no padding; `0` is `false` (valid `Zeroable`), and valid bit
+// patterns are `0` and `1` (NOT `Pod` / `AnyBitPattern`).
+unsafe impl Zeroable for bool {}
 unsafe impl NoUninit for bool {}
 unsafe impl CheckedBitPattern for bool {
     type Bits = u8;
@@ -941,17 +981,34 @@ mod tests {
         assert_eq!(arr, 0x0102_0304_u32.to_ne_bytes());
 
         let mut hdr = Header { magic: 0x424C_5A31, version: 2, flags: 7 };
-        let b = bytes_of(&hdr);
+        let b = as_bytes(&hdr);
         assert_eq!(b.len(), 8);
+        assert_eq!(b, bytes_of(&hdr));
         let decoded: Header = pod_read_unaligned(b);
         assert_eq!(decoded, hdr);
-        assert_eq!(*from_bytes::<Header>(b), hdr);
+        assert_eq!(from_bytes::<Header>(b), Ok(&hdr));
+        assert_eq!(*must_from_bytes::<Header>(b), hdr);
 
-        bytes_of_mut(&mut hdr).fill(0);
+        as_bytes_mut(&mut hdr).fill(0);
         assert_eq!(hdr, zeroed::<Header>());
 
+        // Mutable borrow from aligned bytes round-trip.
+        let mut hdr_buf = [0u32; 2];
+        let hdr_bytes = cast_slice_mut::<u32, u8>(&mut hdr_buf).expect("aligned u32 -> u8");
+        let hdr_mut = from_bytes_mut::<Header>(hdr_bytes).expect("aligned bytes -> &mut Header");
+        hdr_mut.magic = 0xDEAD_BEEF;
+        hdr_mut.version = 3;
+        hdr_mut.flags = 9;
+        assert_eq!(from_bytes::<Header>(as_bytes(&hdr_buf)).expect("back").magic, 0xDEAD_BEEF);
+
+        // `bool` is `Zeroable` (`0` = `false`) and `zeroed_out` initializes `OutRef` safely.
+        assert!(!zeroed::<bool>());
+        let mut slot = MaybeUninit::<Header>::uninit();
+        let init_hdr = zeroed_out(crate::out_ref::OutRef::from_uninit(&mut slot));
+        assert_eq!(*init_hdr, zeroed::<Header>());
+
         let blocks = [AlignedBlock([0xAB; 16]), AlignedBlock([0xCD; 16])];
-        let flat = bytes_of_slice(&blocks);
+        let flat = as_bytes_slice(&blocks);
         assert_eq!(flat.len(), 32);
         assert_eq!(flat[0], 0xAB);
         assert_eq!(flat[16], 0xCD);
@@ -960,19 +1017,22 @@ mod tests {
     #[test]
     fn slice_casts_and_error_cases() {
         let words: [u32; 4] = [1, 2, 3, 4];
-        let raw: &[u8] = cast_slice(&words);
+        let raw: &[u8] = cast_slice(&words).expect("u32 -> u8 slice");
         assert_eq!(raw.len(), 16);
-        assert_eq!(cast_slice::<u8, u32>(raw), &words);
+        assert_eq!(cast_slice::<u8, u32>(raw), Ok(&words[..]));
+        assert_eq!(must_cast_slice::<u8, u32>(raw), &words[..]);
 
-        // Unaligned sub-slice fails alignment check on try_cast_slice, succeeds on pod_read_unaligned.
-        assert_eq!(try_cast_slice::<u8, u32>(&raw[1..5]), Err(CastError::AlignmentMismatch));
-        assert_eq!(try_cast_slice::<u8, u32>(&raw[0..6]), Err(CastError::OutputSliceWouldHaveSlop));
-        assert_eq!(try_from_bytes::<u32>(&raw[0..3]), Err(CastError::SizeMismatch));
-        assert_eq!(try_from_bytes::<u32>(&raw[1..5]), Err(CastError::TargetAlignmentGreaterAndInputNotAligned));
+        // Unaligned sub-slice fails alignment check on cast_slice, succeeds on pod_read_unaligned.
+        assert_eq!(cast_slice::<u8, u32>(&raw[1..5]), Err(PodCastError::AlignmentMismatch));
+        assert_eq!(cast_slice::<u8, u32>(&raw[0..6]), Err(PodCastError::OutputSliceWouldHaveSlop));
+        assert_eq!(from_bytes::<u32>(&raw[0..3]), Err(PodCastError::SizeMismatch));
+        assert_eq!(from_bytes::<u32>(&raw[1..5]), Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned));
 
         let mut buf = [0u32; 2];
-        let bytes = cast_slice_mut::<u32, u8>(&mut buf);
+        let bytes = cast_slice_mut::<u32, u8>(&mut buf).expect("u32 -> u8 mut");
         bytes[0] = 0xAA;
+        assert_eq!(from_bytes_mut::<u32>(&mut bytes[1..5]), Err(PodCastError::TargetAlignmentGreaterAndInputNotAligned));
+        assert_eq!(from_bytes_mut::<u32>(&mut bytes[0..3]), Err(PodCastError::SizeMismatch));
         assert_eq!(bytes_of_slice(&buf)[0], 0xAA);
     }
 
@@ -1009,10 +1069,32 @@ mod tests {
         assert_eq!(v.len(), 8);
         assert!(v.iter().all(|h| *h == zeroed()));
         v[3].magic = 123;
-        fill_zeroes(&mut v);
+        fill_zeroed(&mut v);
         assert_eq!(v[3], zeroed());
 
         let opt_nz: Option<NonZeroU32> = zeroed();
         assert_eq!(opt_nz, None);
+
+        // ZST zeroed vec, bytes_of, cast_slice, and TransparentWrapper ref/mut roundtrips.
+        let zst_vec: Vec<(), _> = zeroed_vec_in(5, alloc);
+        assert_eq!(zst_vec.len(), 5);
+        assert_eq!(bytes_of(&()), &[]);
+        assert_eq!(bytes_of_slice(&[(), ()]), &[]);
+        assert_eq!(try_from_bytes::<()>(&[]), Ok(&()));
+        assert_eq!(try_cast_slice::<(), ()>(&[(), (), ()]).map(|s| s.len()), Ok(3));
+        assert_eq!(try_cast_slice::<(), u8>(&[()]), Err(CastError::SizeMismatch));
+
+        let mut raw_word: u64 = 0x1122_3344_5566_7788;
+        assert_eq!(Word::wrap_ref(&raw_word).peel_ref(), &raw_word);
+        *Word::wrap_mut(&mut raw_word).peel_mut() = 0x99AA_BBCC_DDEE_FF00;
+        assert_eq!(raw_word, 0x99AA_BBCC_DDEE_FF00);
+        let mut pair = [1u64, 2u64];
+        Word::peel_slice_mut(Word::wrap_slice_mut(&mut pair))[1] = 42;
+        assert_eq!(pair, [1, 42]);
+
+        let mut val: u32 = 0x0102_0304;
+        assert_eq!(try_cast_ref::<u32, [u8; 4]>(&val), Ok(&val.to_ne_bytes()));
+        cast_mut::<u32, [u8; 4]>(&mut val).fill(0xFF);
+        assert_eq!(val, u32::MAX);
     }
 }
