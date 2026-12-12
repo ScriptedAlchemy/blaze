@@ -10,7 +10,7 @@ use blaze_meter::{Bytes, Call, Grouped, Ns};
 use blaze_own::{String, Vec, format_in};
 
 use super::{
-    Bracket, Report, SpanPath,
+    Bracket, Report, SpanKey, SpanPath,
     custom::{CustomSnapshot, JitStats, MetricKind},
 };
 
@@ -440,7 +440,10 @@ impl<A: Allocator> ProfileSummary<A> {
                 continue;
             }
             top_spans.push(SpanSummary {
-                path: format_span_path_in(&row.path, alloc),
+                path: match &row.key {
+                    SpanKey::Path(path) => format_span_path_in(path, alloc),
+                    SpanKey::Stage(site) => format_in!(alloc, "stage {}/{}", site.namespace, site.name),
+                },
                 count: row.count,
                 wall_ns: row.wall_ns,
                 wall_most_ns: row.wall_most,

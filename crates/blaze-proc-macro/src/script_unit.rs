@@ -13,7 +13,7 @@ use std::{
 };
 
 use blaze_build_script::{
-    Env, Outputs, OutputsRef,
+    Outputs, OutputsRef,
     env::{CallerEnv, DepMetadata, Given, PackageFacts},
     module_record::Selected,
     key::{CMode, RunLimits},
@@ -84,11 +84,17 @@ pub struct Setting<'s> {
     pub producer: Option<&'s str>,
 }
 
-/// A script ready to run: its loaded module, its sandboxed inputs, its environment.
-pub struct Prepared<'a> {
-    pub loaded: LoadedScript,
-    pub script: Arc<Script>,
-    pub env: Env<'a>,
+/// The run key is sealed before the sandbox receives the caller's private values.
+pub struct Prepared {
+    loaded: LoadedScript,
+    script: Arc<Script>,
+}
+
+impl Prepared {
+    pub fn run<'a>(self, runtime: &ScriptRuntime, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
+        let base = self.script.step;
+        runtime.fresh(&self.loaded, self.script, base, alloc)
+    }
 }
 
 /// Why a unit's script gave no outputs.
@@ -937,7 +943,7 @@ pub fn prepare<'a>(
     root: ScriptRoot,
     deps: &[DepMetadata<'_>],
     alloc: Alloc<'a>,
-) -> Result<Prepared<'a>, UnitScriptError> {
+) -> Result<Prepared, UnitScriptError> {
     prepare_viewing(runtime, setting, graph, script, tree, root, deps, DepViews::none(), alloc)
 }
 
@@ -955,7 +961,7 @@ pub fn prepare_viewing<'a>(
     deps: &[DepMetadata<'_>],
     views: DepViews,
     alloc: Alloc<'a>,
-) -> Result<Prepared<'a>, UnitScriptError> {
+) -> Result<Prepared, UnitScriptError> {
     prepare_viewing_on(runtime, setting, graph, script, None, tree, root, deps, views, alloc)
 }
 
@@ -973,7 +979,7 @@ pub fn prepare_viewing_on<'a>(
     deps: &[DepMetadata<'_>],
     views: DepViews,
     alloc: Alloc<'a>,
-) -> Result<Prepared<'a>, UnitScriptError> {
+) -> Result<Prepared, UnitScriptError> {
     let given = script_given(setting, graph, script, side_cfg, &root, deps)?;
     let package = package(&graph.units[script.index()]);
     let features: Vec<&str> = given.features.iter().map(|f| f.as_str()).collect();
@@ -995,11 +1001,13 @@ pub fn prepare_viewing_on<'a>(
     let path = module.join("script.bin");
     let loaded = runtime.load_path(&package, &path).map_err(UnitScriptError::Script)?;
     let env = blaze_build_script::env(&given, alloc);
-    let script = Arc::new(Script {
+    let caller = setting.caller_env.for_root(root.seen());
+    let mut script = Script {
         package,
         tree,
         root,
-        env: owned_env(&env, alloc),
+        env: Vec::new(),
+        private_env_names: caller.iter().map(|(name, _)| name.to_owned()).collect(),
         target: setting.target.to_owned(),
         host: setting.host.to_owned(),
         c_mode: setting.c_mode,
@@ -1011,8 +1019,10 @@ pub fn prepare_viewing_on<'a>(
         step: blaze_ids::ContentId::default(),
         spawn_setting: Arc::clone(&setting.spawn_setting),
         deps: Arc::new(views),
-    });
-    Ok(Prepared { loaded, script, env })
+    };
+    script.step = caller.with_source(runtime.base(&loaded, &script, &env, alloc));
+    script.env = owned_env(&caller.serve(env, alloc), alloc);
+    Ok(Prepared { loaded, script: Arc::new(script) })
 }
 
 /// `script`'s outputs from a confined native run.

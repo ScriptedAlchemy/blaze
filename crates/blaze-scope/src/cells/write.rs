@@ -18,12 +18,42 @@
 //! the expansion that wrote the `extern crate`, as `Ambiguous`.
 
 use blaze_id::ItemKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::btree::Entry;
+use blaze_own::{ABTreeMap, AVec, Alloc};
 use blaze_surface::{AnonImport, Binding, GlobEdge, Path, ScopeBuilder, ScopeEntry, ScopeError, Site, TextualDef, TextualMark, Unresolved, UseSite};
 
 use super::{CellPlant, Cells, FragId, ItemId, NAMESPACES, Outcome, Slot, ns_at};
-use crate::finish::BindingConflicts;
 use crate::{AmbiguityKind, BindingState, Def, DefKind, Namespace, Origin};
+
+/// The first binding of a name in each namespace, in the writer's tree order.
+struct BindingConflicts<'a, N> {
+    seen: ABTreeMap<'a, (Namespace, N), SeenBinding>,
+}
+
+struct SeenBinding {
+    def: Def,
+    first_import: Option<UseSite>,
+}
+
+impl<'a, N: crate::Name> BindingConflicts<'a, N> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { seen: ABTreeMap::new_in(alloc) }
+    }
+
+    /// Distinct named imports conflict in one namespace, even if their target is the same.
+    /// Other bindings conflict on different targets.
+    fn bind<P>(&mut self, ns: Namespace, name: N, def: Def, site: Option<UseSite>) -> Option<ScopeError<N, P>> {
+        let first = match self.seen.entry((ns, name)) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                entry.insert(SeenBinding { def, first_import: site });
+                return None;
+            }
+        };
+        let import = site.filter(|&site| *first.first_import.get_or_insert(site) != site);
+        (first.def != def || import.is_some()).then_some(ScopeError::Duplicate { ns, name, first: first.def, second: def, import })
+    }
+}
 
 /// One module's bindings and glob edges as the cell core decided them.
 pub(crate) struct Written<'a, N> {

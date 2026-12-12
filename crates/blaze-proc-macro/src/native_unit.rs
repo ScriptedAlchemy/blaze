@@ -1048,8 +1048,9 @@ fn native_outputs_in<'a>(
     let (name, version) = (given.package.name, given.package.version);
     let deps = given.deps;
     let pkg = || format!("{name} {version}");
+    let runner = placed(graph, script, setting.mode, alloc);
     let Some(native) = setting.native else {
-        let Runner::Native { because } = placed(graph, script, setting.mode, alloc);
+        let Runner::Native { because } = runner;
         let because = &graph.units[because.index()];
         return Err(NativeUnitError::NoNativeSetting { package: pkg(), because: format!("{} {}", because.name.as_str(), because.version.as_str()) });
     };
@@ -1133,9 +1134,7 @@ fn native_outputs_in<'a>(
         keyed.push(DepMetadata { links: dep.links, key: dep.key, value: value.as_str() });
     }
     let env = blaze_build_script::env(&Given { deps: &keyed, ..given }, alloc);
-    // The MAC is already folded into the Script task source; serve only the verified projection
-    // to a member/checkout script. Packaged/git roots receive no caller grants.
-    let env = setting.caller_env.for_root(root.seen()).serve(env, alloc);
+    let caller = setting.caller_env.for_root(root.seen());
 
     // D71: the host tools the table grants this package, each at its real path, by digest.
     let pin = |why: String| NativeUnitError::PinTable { package: pkg(), why };
@@ -1207,11 +1206,14 @@ fn native_outputs_in<'a>(
         answers,
         c_mode: CMode::Built,
         limits: RunLimits::STANDARD,
-        runner: runner_key(Runner::Native { because }, &parts),
+        runner: runner_key(runner, &parts),
     };
     let mut scratch = Vec::new_in(alloc);
     // What the producers serve is in the key, as for a wasm reader (rule 21).
-    let base: ContentId = viewed.views.key(key::base(&inputs, &mut scratch));
+    // Keep the private projection out of the public environment digest. The MAC covers
+    // every granted name, including absent ones, before any executor sees the values.
+    let base = caller.with_source(viewed.views.key(key::base(&inputs, &mut scratch)));
+    let env = caller.serve(env, alloc);
 
     // Create the private run `OUT_DIR` before routing so every executor stages verified bytes
     // beneath the same excluded `BLAZE_TMP_DIR`, including the in-process dylib route.
@@ -1404,7 +1406,7 @@ fn native_outputs_in<'a>(
     let run_env = blaze_build_script::env(&Given { deps: &run_deps, ..given }, alloc);
     // Apply the verified member-only caller grant projection to the hermetic route's
     // environment so the same (projected) values traced runs receive are what hermetic runs see.
-    let run_env = setting.caller_env.for_root(root.seen()).serve(run_env, alloc);
+    let run_env = caller.serve(run_env, alloc);
     // The Rule-74 proof above is already bound to the exact bytes passed to every executor.
     let mut laid_folders = Scratch::new();
     for folder in laid.folders.iter() {
@@ -2454,7 +2456,7 @@ mod tests {
 
         let err = super::verify_exec_artifact(bytes, &bad, "/fake/script.bin")
             .expect_err("wrong digest must refuse");
-        let NativeUnitError::Read { path, why } = err else {
+        let super::NativeUnitError::Read { path, why } = err else {
             panic!("expected Read error, got {:?}", err);
         };
         assert_eq!(path, "/fake/script.bin");

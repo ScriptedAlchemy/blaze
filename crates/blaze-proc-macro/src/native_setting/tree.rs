@@ -37,7 +37,7 @@ const NAME_BUFFER: usize = 1024;
 const READ_BUFFER: usize = 64 << 10;
 
 /// A named tree-verification failure. The operation and item are part of the proof; OS errors
-/// retain their [`blaze_sys::Errno`] and are converted to [`io::Error`] at the public boundary.
+/// retain their [`blaze_sys::Errno`] until the walk consumes the borrowed entry name.
 #[derive(Debug)]
 enum TreeError<'a> {
     /// A bounded resource or lexical policy refused the tree.
@@ -66,13 +66,14 @@ impl core::fmt::Display for TreeError<'_> {
 
 impl core::error::Error for TreeError<'_> {}
 
-impl TreeError<'_> {
-    fn io_error(&self) -> io::Error {
-        let kind = match self {
+// Own the diagnostic on failure before the walker drops the current entry's path.
+impl From<TreeError<'_>> for io::Error {
+    fn from(error: TreeError<'_>) -> Self {
+        let kind = match &error {
             TreeError::Os { error: sys, .. } => io::Error::from_raw_os_error(i32::from(sys.raw())).kind(),
             TreeError::Invalid { .. } | TreeError::Unsupported { .. } => io::ErrorKind::InvalidData,
         };
-        io::Error::new(kind, self.to_string())
+        io::Error::new(kind, error.to_string())
     }
 }
 
@@ -80,7 +81,7 @@ fn path_display(path: &[u8]) -> &str {
     core::str::from_utf8(path).unwrap_or("<non-UTF-8 native tool path>")
 }
 
-fn invalid(operation: &'static str, path: &[u8], detail: &'static str) -> TreeError<'_> {
+fn invalid<'p>(operation: &'static str, path: &'p [u8], detail: &'static str) -> TreeError<'p> {
     TreeError::Invalid { operation, path, detail }
 }
 
@@ -105,10 +106,10 @@ enum Kind {
 }
 
 #[cfg(unix)]
-fn text<'p>(digest: &mut Sha256, text: &'p str) -> Result<(), TreeError<'p>> {
+fn text<'p>(digest: &mut Sha256, text: &str, path: &'p [u8]) -> Result<(), TreeError<'p>> {
     let len = u64::try_from(text.len()).map_err(|_| TreeError::Invalid {
         operation: "encode native tool path length",
-        path: text.as_bytes(),
+        path,
         detail: "path is too long for u64",
     })?;
     digest.update(&len.to_le_bytes()).update(text.as_bytes());
@@ -116,7 +117,7 @@ fn text<'p>(digest: &mut Sha256, text: &'p str) -> Result<(), TreeError<'p>> {
 }
 
 #[cfg(unix)]
-fn c_path(bytes: &[u8], buffer: &mut [u8; NAME_BUFFER]) -> Result<SysPath<'_>, TreeError<'_>> {
+fn c_path<'p, 'buf>(bytes: &'p [u8], buffer: &'buf mut [u8; NAME_BUFFER]) -> Result<SysPath<'buf>, TreeError<'p>> {
     if bytes.is_empty() || bytes.len() >= buffer.len() || bytes.contains(&0) {
         return Err(invalid("encode native tool entry name", bytes, "name is empty, too long, or contains NUL"));
     }
@@ -187,21 +188,14 @@ fn kind_from_mode(mode: u32, path: &[u8]) -> Result<Kind, TreeError<'_>> {
 }
 
 #[cfg(unix)]
-fn read_link_name<'a>(dir: Fd, name: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, u8>, TreeError<'_>> {
+fn read_link_name<'p, 'buf>(dir: Fd, name: &'p [u8], target: &'buf mut [u8; LINK_BUFFER]) -> Result<&'buf [u8], TreeError<'p>> {
     let mut path_buffer = [0u8; NAME_BUFFER];
     let path = c_path(name, &mut path_buffer)?;
-    let mut target = [0u8; LINK_BUFFER];
-    let bytes = readlinkat(dir, path, &mut target).map_err(|error| TreeError::Os {
+    readlinkat(dir, path, target).map_err(|error| TreeError::Os {
         operation: "read native tool symlink target",
         path: name,
         error,
-    })?;
-    // `readlinkat` returns at most LINK_BUFFER bytes; copy into a temporary stack vector is
-    // unnecessary because the caller only validates and hashes the borrowed bytes immediately.
-    // Allocate in the tree's caller allocator via a small helper passed from `record_entry`.
-    let mut out = AVec::new_in(alloc);
-    out.extend_from_slice(bytes);
-    Ok(out)
+    })
 }
 
 /// Lexical confinement check for a recorded link target. `parent_depth` is the link parent's
@@ -253,23 +247,23 @@ struct Tree<'a> {
 
 #[cfg(unix)]
 impl<'a> Tree<'a> {
-    fn note_entry(&mut self) -> Result<(), TreeError<'static>> {
+    fn note_entry<'p>(&mut self, relative: &'p [u8]) -> Result<(), TreeError<'p>> {
         self.entries = self.entries.checked_add(1).ok_or(TreeError::Invalid {
             operation: "bound native tool entry count",
-            path: b"<entry-count>",
+            path: relative,
             detail: "entry count overflow",
         })?;
         if self.entries > MOST_ENTRIES {
             return Err(TreeError::Invalid {
                 operation: "bound native tool entry count",
-                path: b"<tree>",
+                path: relative,
                 detail: "native tool tree exceeds 200000 entries",
             });
         }
         Ok(())
     }
 
-    fn hash_regular(&mut self, fd: Fd, len: u64, relative: &[u8]) -> Result<(), TreeError<'_>> {
+    fn hash_regular<'p>(&mut self, fd: Fd, len: u64, relative: &'p [u8]) -> Result<(), TreeError<'p>> {
         self.bytes = self.bytes.checked_add(len).ok_or(invalid("bound native tool byte count", relative, "size overflow"))?;
         if self.bytes > MOST_BYTES {
             return Err(invalid("bound native tool byte count", relative, "native tool tree exceeds 16 GiB"));
@@ -307,17 +301,17 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    fn record_entry(
+    fn record_entry<'p>(
         &mut self,
-        relative: &[u8],
+        relative: &'p [u8],
         mode: u32,
         kind: Kind,
         parent: Fd,
-        name: &[u8],
+        name: &'p [u8],
         parent_depth: usize,
         file_fd: Option<Fd>,
         include_mode: bool,
-    ) -> Result<(), TreeError<'_>> {
+    ) -> Result<(), TreeError<'p>> {
         let tag = match kind {
             Kind::Directory => b'd',
             Kind::Regular => b'f',
@@ -345,19 +339,20 @@ impl<'a> Tree<'a> {
         let relative_text = core::str::from_utf8(relative)
             .map_err(|_| invalid("encode native tool relative path", relative, "path is not UTF-8"))?;
         self.digest.update(&[tag]);
-        text(&mut self.digest, relative_text)?;
+        text(&mut self.digest, relative_text, relative)?;
         if include_mode {
             self.digest.update(&mode_masked(effective_mode).to_le_bytes());
         }
         match kind {
             Kind::Link => {
-                let target = read_link_name(parent, name, self.alloc)?;
-                if !link_target_stays_inside_root(&target, parent_depth) {
+                let mut target_buffer = [0u8; LINK_BUFFER];
+                let target = read_link_name(parent, name, &mut target_buffer)?;
+                if !link_target_stays_inside_root(target, parent_depth) {
                     return Err(invalid("check native tool symlink target", relative, "symlink escapes its verified tree"));
                 }
-                let target_text = core::str::from_utf8(&target)
+                let target_text = core::str::from_utf8(target)
                     .map_err(|_| invalid("encode native tool symlink target", relative, "link target is not UTF-8"))?;
-                text(&mut self.digest, target_text)?;
+                text(&mut self.digest, target_text, relative)?;
             }
             Kind::Regular => {
                 let fd = file_fd.ok_or_else(|| invalid("hash native tool file", relative, "regular file has no descriptor"))?;
@@ -371,7 +366,7 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    fn list_names(&mut self, dir: Fd, relative: &[u8]) -> Result<AVec<'a, AVec<'a, u8>>, TreeError<'_>> {
+    fn list_names<'p>(&mut self, dir: Fd, relative: &'p [u8]) -> Result<AVec<'a, AVec<'a, u8>>, TreeError<'p>> {
         // Open `.` through the already-confined directory fd. The new descriptor is bound to
         // the same directory object and owned by the stream.
         let listing_fd = open_child(dir, b".", true)?;
@@ -386,7 +381,7 @@ impl<'a> Tree<'a> {
             path: relative,
             error,
         })? {
-            self.note_entry()?;
+            self.note_entry(relative)?;
             let mut name = AVec::new_in(self.alloc);
             name.extend_from_slice(entry.name);
             names.push(name);
@@ -398,9 +393,9 @@ impl<'a> Tree<'a> {
         Ok(names)
     }
 
-    fn walk_dir(&mut self, dir: Fd, relative: &[u8], depth: usize, include_mode: bool) -> Result<(), TreeError<'_>> {
+    fn walk_dir(&mut self, dir: Fd, relative: &[u8], depth: usize, include_mode: bool) -> io::Result<()> {
         if depth > MOST_DEPTH {
-            return Err(invalid("bound native tool depth", relative, "native tool tree exceeds 128 directories of depth"));
+            return Err(invalid("bound native tool depth", relative, "native tool tree exceeds 128 directories of depth").into());
         }
         // Ascending sorted entries recursively is the same byte preorder as the old sorted
         // stack: each directory's complete subtree is emitted before its next sibling.
@@ -432,21 +427,21 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    fn walk_root_v2(&mut self, root: &OwnedFd, root_text: &str) -> Result<(), TreeError<'_>> {
+    fn walk_root_v2(&mut self, root: &OwnedFd, root_text: &str) -> io::Result<()> {
         let stat = stat_fd(root.fd()).map_err(|error| TreeError::Os {
             operation: "fstat native tool root",
             path: root_text.as_bytes(),
             error,
         })?;
         self.digest.update(&[b'd']);
-        text(&mut self.digest, "")?;
+        text(&mut self.digest, "", root_text.as_bytes())?;
         self.digest.update(&mode_masked(stat.st_mode as u32).to_le_bytes());
         self.walk_dir(root.fd(), b"", 0, true)
     }
 }
 
 #[cfg(unix)]
-fn digest_v1(root: &str, alloc: Alloc<'_>) -> Result<[u8; 32], TreeError<'_>> {
+fn digest_v1(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
     let root_fd = open_root(root)?;
     let mut tree = Tree { digest: Sha256::new(), entries: 0, bytes: 0, alloc };
     tree.digest.update(b"blaze-native-tree-v1\0");
@@ -455,7 +450,7 @@ fn digest_v1(root: &str, alloc: Alloc<'_>) -> Result<[u8; 32], TreeError<'_>> {
 }
 
 #[cfg(unix)]
-fn digest_v2(root: &str, alloc: Alloc<'_>) -> Result<[u8; 32], TreeError<'_>> {
+fn digest_v2(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
     let root_fd = open_root(root)?;
     let mut tree = Tree { digest: Sha256::new(), entries: 0, bytes: 0, alloc };
     tree.digest.update(b"blaze-native-tree-v2\0");
@@ -464,23 +459,23 @@ fn digest_v2(root: &str, alloc: Alloc<'_>) -> Result<[u8; 32], TreeError<'_>> {
 }
 
 #[cfg(not(unix))]
-fn digest_v1(_root: &str, _alloc: Alloc<'_>) -> Result<[u8; 32], TreeError<'static>> {
-    Err(TreeError::Unsupported { operation: "fd-based v1 native tool tree digest", target: core::env::consts::OS })
+fn digest_v1(_root: &str, _alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
+    Err(TreeError::Unsupported { operation: "fd-based v1 native tool tree digest", target: std::env::consts::OS }.into())
 }
 
 #[cfg(not(unix))]
-fn digest_v2(_root: &str, _alloc: Alloc<'_>) -> Result<[u8; 32], TreeError<'static>> {
-    Err(TreeError::Unsupported { operation: "fd-based v2 native tool tree digest", target: core::env::consts::OS })
+fn digest_v2(_root: &str, _alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
+    Err(TreeError::Unsupported { operation: "fd-based v2 native tool tree digest", target: std::env::consts::OS }.into())
 }
 
 /// Public v1 digest (kept for backward compat and pin comparison).
 pub fn digest(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
-    digest_v1(root, alloc).map_err(|error| error.io_error())
+    digest_v1(root, alloc)
 }
 
 /// Public v2 digest. Consumed by pinned-clang keying arms.
 pub fn digest_v2_public(root: &str, alloc: Alloc<'_>) -> io::Result<[u8; 32]> {
-    digest_v2(root, alloc).map_err(|error| error.io_error())
+    digest_v2(root, alloc)
 }
 
 #[cfg(test)]

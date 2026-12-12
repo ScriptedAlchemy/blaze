@@ -55,11 +55,12 @@ fn run_native(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry::Status
     let sdk_version = blaze_proc_macro::native_unit::sdk_version(&settings).expect("SDKSettings.json's Version");
     let sysroot_key = format!("macos-sdk {sdk_version}");
     let (script_dir, script_name) = script.rsplit_once('/').expect("an absolute script path");
-    let module = {
-        let mut sha = blaze_sha256::Sha256::new();
-        sha.update(&read(&fs_root, script_dir, script_name));
-        sha.finish()
-    };
+    // Both passes execute the same bytes the example keyed, even if the path changes.
+    let bytes = read(&fs_root, script_dir, script_name);
+    let module = blaze_sha256::digest(&bytes);
+    let verified_executable = blaze_proc_macro::verified_exec::VerifiedExecutable::verify(
+        bytes, &blaze_hex::Hex(&module).to_string(), script.as_str(),
+    ).expect("the example's script matches its key");
     let compiler: [u8; 32] = {
         let digest = shelf.rsplit('/').next().expect("the shelf folder's name");
         blaze_hex::decode_array(digest.as_bytes()).expect("the shelf folder is named by its sha256")
@@ -159,7 +160,7 @@ fn run_native(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry::Status
         let area = format!("{}/files", out_dir.rsplit_once('/').map_or("", |(parent, _)| parent));
         std::fs::create_dir_all(&area).unwrap_or_else(|e| panic!("{area}: {e}"));
         // An example's run: no record is kept, so any key names its trees.
-        let script = NativeScript { key: blaze_ids::ContentId([7; 32]), program: script, c, env: &env, reads: &[], shown: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area, fs_root: &fs_root };
+        let script = NativeScript { key: blaze_ids::ContentId([7; 32]), program: script, verified_executable: &verified_executable, c, env: &env, reads: &[], shown: &[], host_tools: &tools, facts: None, jobs: None, confined: None, limits: RunLimits::STANDARD, deadline: Duration::from_secs(600), files: &area, fs_root: &fs_root };
         let ran = match run_script(&script, alloc) {
             Ok(ran) => ran,
             Err(error) => {

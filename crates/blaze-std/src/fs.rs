@@ -1461,25 +1461,22 @@ pub struct StagedPublish {
 
 /// A publish's temporary file in the same directory as `name`.
 fn beside(io: &Io, cx: &Cx, name: &FileName) -> Result<FileName, FsError> {
-    let tag = io.staging_id(|| {
-        let cx = cx.span("bstd.fs: seed staging names");
-        match call(io, &cx, FsOp::Publish, name, |tag| Effect::Random { len: 8, tag })? {
-            Done::Random(bytes) if bytes.len() == 8 => {
-                let mut seed = [0; 8];
-                seed.copy_from_slice(&bytes);
-                Ok(u64::from_le_bytes(seed))
+    let tag = if io.plant() == Plant::SharedTemporary {
+        // The peer worlds' counters start alike, so the planted writers collide.
+        io.fresh()
+    } else {
+        io.staging_id(|| {
+            let cx = cx.span("bstd.fs: seed staging names");
+            match call(io, &cx, FsOp::Publish, name, |tag| Effect::Random { len: 8, tag })? {
+                Done::Random(bytes) if bytes.len() == 8 => {
+                    let mut seed = [0; 8];
+                    seed.copy_from_slice(&bytes);
+                    Ok(u64::from_le_bytes(seed))
+                }
+                done => Err(unexpected(FsOp::Publish, name, done)),
             }
-            done => Err(unexpected(FsOp::Publish, name, done)),
-        }
-    })?;
-}
-
-/// A name beside `name`, in its directory, unique within this world and (on native worlds)
-/// across concurrent OS processes sharing the same directory: `.<leaf>.<tag>.bstd-new`.
-/// Under [`Plant::SharedTemporary`] the per-world nonce is left out so two peer worlds collide.
-fn beside(io: &Io, name: &FileName) -> FileName {
-    let nonce = if io.plant() == Plant::SharedTemporary { None } else { io.fresh_nonce() };
-    let tag = TempTag(nonce, io.fresh());
+        })?
+    };
     let joined = match name.as_str().rsplit_once('/') {
         // alloc: once per publish, its temporary file's name.
         Some((dir, leaf)) => format!("{dir}/.{leaf}.{tag}.bstd-new"),
@@ -2676,7 +2673,7 @@ impl Dir<ReadWrite> {
     /// way, and every such give-up would otherwise leave a file no one reads).
     pub(crate) fn stage(&self, cx: &Cx, path: &Path, content: Content<'_>) -> Result<Staged, FsError> {
         let name = self.beneath(path);
-        let temp = beside(&self.io, &name);
+        let temp = beside(&self.io, cx, &name)?;
         match self.place_at(cx, &temp, content) {
             Ok(how) => Ok(Staged { temp, name, how }),
             Err(failed) => {

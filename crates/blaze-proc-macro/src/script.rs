@@ -1557,6 +1557,7 @@ mod pinned_rustc_tests {
             },
             root: ScriptRoot::package(),
             env,
+            private_env_names: Vec::new(),
             target: "aarch64-apple-darwin".to_owned(),
             host: "aarch64-apple-darwin".to_owned(),
             c_mode: CMode::Deferred,
@@ -1784,7 +1785,7 @@ esac
             macos_min: "11.0",
         };
         let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(super::Path::new(&out)).expect("native fs root");
-        let verified_executable = crate::verified_exec::test_proof_for_file(&program);
+        let verified_executable = crate::verified_exec::test_proof_for_file(super::Path::new(&program));
         let native = NativeScript {
             key: ContentId([9; 32]),
             program: &program,

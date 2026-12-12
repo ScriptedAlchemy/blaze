@@ -1916,7 +1916,7 @@ fn spawn_confined_child(
             .map_err(|e| confine_err(format!("landlock_add_rule({path_str}) failed (errno {})", e.raw())))
     };
 
-    let exec_fd = verified_stage.as_ref().map(StagedExecutable::exec_fd);
+    let exec_fd = verified_stage.map(StagedExecutable::exec_fd);
     if exec_fd.is_none() {
         let file_exec = AccessFs::EXECUTE.with(AccessFs::READ_FILE).bits();
         add_path(program, file_exec, false)?;

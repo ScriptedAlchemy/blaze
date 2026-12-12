@@ -2916,6 +2916,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         files: _,
         tables,
         expansions,
+        opaque_outputs: _,
         made,
         notes,
         block_places: _,

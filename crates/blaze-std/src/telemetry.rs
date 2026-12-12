@@ -441,11 +441,17 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         self.seen(wall_ns);
         let free = self.free_slot()?;
         let path = parent.child(name);
-        let open = self.open_key(SpanKey::Path(path), wall_ns, at);
+        Some((self.hold_span(free, SpanKey::Path(path), wall_ns, at), path))
+    }
+
+    /// Physical spans and static stages share the opening order with tasks.
+    fn hold_span(&mut self, free: usize, key: SpanKey, wall_ns: u64, at: Brief) -> Slot {
+        let open = self.open_key(key, wall_ns, at);
         self.open_seq += 1;
         let seq = self.open_seq;
         self.opens[free] = Some(Opened::Span { seq, open, nested: Brief::ZERO });
-        Some((Slot(free as u32), path))
+        // `free` indexes the fixed OPENS (64) slots, so its value fits u32.
+        Slot(free.narrow_or_stop::<u32>())
     }
 
     /// A static stage opened through the same slots and snapshots as a physical span.
@@ -478,10 +484,7 @@ impl<A: core::alloc::Allocator + Copy> Cell<A> {
         } else {
             return None;
         };
-        let open = self.open_key(key, wall_ns, at);
-        self.opens[free] = Some(Opened::Span { open, nested: Brief::ZERO });
-        // `free` indexes the fixed OPENS (64) slots, so its value fits u32.
-        Some(Slot(free.narrow_or_stop::<u32>()))
+        Some(self.hold_span(free, key, wall_ns, at))
     }
 
     /// The span of `slot` closed at `wall_ns`, `now` its snapshot: its row takes one close,

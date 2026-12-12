@@ -610,7 +610,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let TyView::ExProj { trait_, name, args_term } = self.view(row) else { continue };
             let mut args = self.list(args_term);
             args.pop().ok_or(CheckError::Malformed(Malformed::ObjectPreds { node: row.0 }))?;
-            args.insert(0, source);
+            args.insert_shift(0, source);
             let args = self.mk_list(&args)?;
             self.projected.push((e, trait_, Some(name), args));
         }

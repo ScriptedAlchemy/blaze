@@ -690,7 +690,7 @@ impl ShelfClang<'_> {
             }
             Sysroot::LinuxHost => {
                 if !has_sysroot {
-                    push_linux_sysroot_flags(self.sdk.host, &mut held, alloc);
+                    push_linux_sysroot_flags(self.sdk.host, &mut held);
                 }
             }
         }

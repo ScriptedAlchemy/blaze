@@ -1248,6 +1248,7 @@ fn rustc_print_in_host_answers_without_shell() {
         tree: Tree::Mem { files: Arc::new(Vec::new()), submodules: Arc::from([]), git: None },
         root: ScriptRoot::package(),
         env: env_pairs.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        private_env_names: Vec::new(),
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
         c_mode: CMode::Built,

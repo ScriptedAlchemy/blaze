@@ -41,6 +41,7 @@ fn script(name: &str, tree: Tree, env: Vec<(String, String)>) -> Arc<Script> {
         tree,
         root: ScriptRoot::member("").expect("the root package"),
         env,
+        private_env_names: Vec::new(),
         target: "aarch64-apple-darwin".to_owned(),
         host: "aarch64-apple-darwin".to_owned(),
         c_mode: CMode::Deferred,
