@@ -189,38 +189,6 @@ fn embedded_config<'a>(exe: &Path, slot: &'a [u8]) -> Result<Option<&'a [u8]>, S
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Path, embedded_config, sidecar};
-    use blaze_launch::{STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE};
-
-    /// Patch a private copy. The process's real embedded slot remains immutable at runtime.
-    fn patch(slot: &mut [u8], magic: &[u8; 16], payload: &[u8]) {
-        slot[..16].copy_from_slice(magic);
-        slot[16..32].copy_from_slice(STUB_SLOT_PATCHED);
-        slot[32..STUB_SLOT_HEADER].copy_from_slice(&u32::try_from(payload.len()).expect("a small payload").to_le_bytes());
-        slot[STUB_SLOT_HEADER..STUB_SLOT_HEADER + payload.len()].copy_from_slice(payload);
-    }
-
-    /// Previous magic selects the adjacent sidecar. The same payload under current magic
-    /// is read from the executable and fails on its missing socket.
-    #[test]
-    fn previous_stub_slot_magic_is_ignored() {
-        let exe = Path::new("/nonexistent/blaze-stub");
-        let mut slot = [0u8; STUB_SLOT_SIZE];
-        patch(&mut slot, STUB_SLOT_MAGIC, b"mode=run\n");
-        let current = embedded_config(exe, &slot).expect("current header");
-        assert!(current.is_some(), "CONTROL: the current magic is a patched stub");
-        let said = sidecar(exe, current).err().expect("the payload has no socket");
-        assert!(said.contains("has no `socket`"), "CONTROL: the current magic's payload is read: {said}");
-        patch(&mut slot, b"BLAZE_STUB_SLOT1", b"mode=run\n");
-        let previous = embedded_config(exe, &slot).expect("previous header");
-        assert!(previous.is_none(), "the previous magic is no patched stub");
-        let said = sidecar(exe, previous).err().expect("no sidecar beside the exe");
-        assert!(said.contains("sidecar") && said.contains("does not read"), "the previous magic's slot is ignored for the sidecar: {said}");
-    }
-}
-
 fn parse_owner_field(label: &str, raw: &str) -> Result<(u32, u32), String> {
     let (s, r) = raw.split_once(':').ok_or_else(|| {
         format!("the sidecar {label} names owner `{raw}`, expected `<suite>:<row>`")
@@ -1501,5 +1469,37 @@ pub(crate) fn main() {
     #[cfg(not(target_os = "macos"))]
     {
         std::process::exit(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, embedded_config, sidecar};
+    use blaze_launch::{STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE};
+
+    /// Patch a private copy. The process's real embedded slot remains immutable at runtime.
+    fn patch(slot: &mut [u8], magic: &[u8; 16], payload: &[u8]) {
+        slot[..16].copy_from_slice(magic);
+        slot[16..32].copy_from_slice(STUB_SLOT_PATCHED);
+        slot[32..STUB_SLOT_HEADER].copy_from_slice(&u32::try_from(payload.len()).expect("a small payload").to_le_bytes());
+        slot[STUB_SLOT_HEADER..STUB_SLOT_HEADER + payload.len()].copy_from_slice(payload);
+    }
+
+    /// Previous magic selects the adjacent sidecar. The same payload under current magic
+    /// is read from the executable and fails on its missing socket.
+    #[test]
+    fn previous_stub_slot_magic_is_ignored() {
+        let exe = Path::new("/nonexistent/blaze-stub");
+        let mut slot = [0u8; STUB_SLOT_SIZE];
+        patch(&mut slot, STUB_SLOT_MAGIC, b"mode=run\n");
+        let current = embedded_config(exe, &slot).expect("current header");
+        assert!(current.is_some(), "CONTROL: the current magic is a patched stub");
+        let said = sidecar(exe, current).err().expect("the payload has no socket");
+        assert!(said.contains("has no `socket`"), "CONTROL: the current magic's payload is read: {said}");
+        patch(&mut slot, b"BLAZE_STUB_SLOT1", b"mode=run\n");
+        let previous = embedded_config(exe, &slot).expect("previous header");
+        assert!(previous.is_none(), "the previous magic is no patched stub");
+        let said = sidecar(exe, previous).err().expect("no sidecar beside the exe");
+        assert!(said.contains("sidecar") && said.contains("does not read"), "the previous magic's slot is ignored for the sidecar: {said}");
     }
 }

@@ -478,12 +478,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
 }
 
-/// Current proc-macro module identity header (`blaze proc-macro module native 1`): host-arch
-/// and OS-keyed native shared library (`module.dylib` on macOS, `module.so` on Linux) executed
-/// directly in-process via `dlopen` + `dlsym` over `BlazePmHostCallbacks`. Stale `.wasm`
-/// records from pre-native homes (`wasm64 12` and earlier) have distinct keys and are never
-/// loaded as native libraries (Rule 21).
-pub const MODULE_HEADER: &str = "blaze proc-macro module native 1";
+/// Header for the host-specific library identity. The shared record decoder
+/// also recognizes it when rejecting old entries without compiler receipts.
+pub use blaze_build_script::module_record::LEGACY_NATIVE_MACRO as MODULE_HEADER;
 
 /// Filename of the compiled native proc-macro shared library inside `<store>/proc-macro/modules/<key>/`.
 pub const NATIVE_MODULE_FILE: &str = if cfg!(target_os = "macos") {

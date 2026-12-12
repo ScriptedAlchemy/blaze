@@ -758,16 +758,11 @@ pub fn records_named(store: &Path, name: &str, version: &str) -> Result<Vec<(Pat
     Ok(found)
 }
 
-/// Current native host build-script module identity header (`blaze build-script module 3`): kept
-/// at v3 so existing Tier-2 native host records remain usable without re-bootstrapping while
-/// still selecting one version cleanly (no `Ambiguous` collisions).
-pub const NATIVE_MODULE_HEADER: &str = "blaze build-script module 3";
-
-/// Native host build-script module identity header written by the native module compiler
-/// (`blaze build-script module native 1`, D69). Accepted by native lookups alongside
-/// [`NATIVE_MODULE_HEADER`] so pre-built Tier-2 native host binaries (`reth-mdbx-sys`,
-/// `sha3-asm`, `libproc`, `librocksdb-sys`, etc.) resolve cleanly without re-bootstrapping.
-pub const NATIVE_BOOTSTRAP_HEADER: &str = "blaze build-script module native 1";
+/// Headers recognized by the legacy host lookup. The receipt-backed selector
+/// classifies both as old records before it attempts to replay compiler reads.
+pub use blaze_build_script::module_record::{
+    FORMAT as NATIVE_MODULE_HEADER, LEGACY_NATIVE_SCRIPT as NATIVE_BOOTSTRAP_HEADER,
+};
 
 /// Identity line written by Blaze's native self-compiler (`native_module_compile.rs`) to mark
 /// self-compiled host build-script binaries (`script.bin`).
