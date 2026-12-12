@@ -84,6 +84,8 @@ pub mod script_sandbox;
 #[cfg(feature = "runtime")]
 pub mod script_unit;
 #[cfg(feature = "runtime")]
+mod staging;
+#[cfg(feature = "runtime")]
 pub mod verified_exec;
 #[cfg(feature = "runtime")]
 pub mod server;

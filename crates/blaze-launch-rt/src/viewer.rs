@@ -1280,18 +1280,18 @@ fn read_source_snippet_json(query: &str) -> Option<String> {
 
 /// Probes `http://127.0.0.1:<port>/api/info` with a tight loopback timeout.
 /// Returns `Some(active_viewers)` when a live viewer responded.
-pub fn probe_active_viewers(port: u16) -> Option<u32> {
-    probe_with_timeout(port, Duration::from_millis(150))
+pub fn probe_active_viewers(port: u16, clock: &impl Clock) -> Option<u32> {
+    probe_with_timeout(port, Duration::from_millis(150), clock)
 }
 
-fn probe_with_timeout(port: u16, timeout: Duration) -> Option<u32> {
+fn probe_with_timeout(port: u16, timeout: Duration, clock: &impl Clock) -> Option<u32> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(120)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
     stream
         .write_all(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .ok()?;
-    read_response(&mut stream, &mut [0u8; 1024], timeout, viewer_count)
+    read_response(&mut stream, &mut [0u8; 1024], timeout, viewer_count, clock)
 }
 
 /// A TCP read can split a header or even the digits of a count. All fragments share
@@ -1301,8 +1301,8 @@ fn read_response<T>(
     buf: &mut [u8],
     timeout: Duration,
     complete: impl Fn(&[u8]) -> Option<T>,
+    clock: &impl Clock,
 ) -> Option<T> {
-    let clock = Monotonic::new();
     let deadline = Deadline::after(clock.now(), timeout);
     let mut used = 0;
     while used < buf.len() {
@@ -1430,14 +1430,15 @@ mod tests {
         crate::driver_tests::init();
         let dir = blaze_core::temp::TempDir::for_test("blaze-viewer-");
         let config = ViewerConfig { runs_dir: dir.path().to_path_buf(), port: 0, idle_expiry: DEFAULT_IDLE_EXPIRY };
-        let mut handle = start_in(config, blaze_own::testing::heap().shared(), Monotonic::new()).expect("start viewer");
+        let clock = Monotonic::new();
+        let mut handle = start_in(config, blaze_own::testing::heap().shared(), clock).expect("start viewer");
         let port = handle.addr().port();
 
         // The listener is bound before the thread starts. Require a full round trip through
         // the cold server, then exercise the ordinary short probe on the running viewer.
         let startup = Duration::from_secs(30);
-        assert_eq!(probe_with_timeout(port, startup), Some(0), "the viewer serves its first request");
-        assert_eq!(probe_active_viewers(port), Some(0));
+        assert_eq!(probe_with_timeout(port, startup, &clock), Some(0), "the viewer serves its first request");
+        assert_eq!(probe_active_viewers(port, &clock), Some(0));
 
         // 2. Connect a real RFC 6455 WebSocket client.
         let mut ws = TcpStream::connect(handle.addr()).expect("connect ws");
@@ -1448,14 +1449,24 @@ mod tests {
         .expect("send upgrade");
 
         let mut head = [0u8; 512];
-        let hdr_end = read_response(&mut ws, &mut head, startup, find_header_end).expect("complete http response header");
+        // Expire the injected budget before the first read. The same stream must
+        // still contain the whole handshake when the caller gives it time.
+        struct Expiring(core::cell::Cell<Duration>);
+        impl Clock for Expiring {
+            fn now(&self) -> Duration {
+                self.0.replace(Duration::from_secs(1))
+            }
+        }
+        let expired = Expiring(core::cell::Cell::new(Duration::ZERO));
+        assert_eq!(read_response(&mut ws, &mut head, Duration::from_secs(1), find_header_end, &expired), None);
+        let hdr_end = read_response(&mut ws, &mut head, startup, find_header_end, &clock).expect("complete http response header");
         ws.set_read_timeout(Some(Duration::from_secs(3))).expect("event timeout");
         let text = core::str::from_utf8(&head[..hdr_end]).expect("utf8 handshake");
         assert!(text.starts_with("HTTP/1.1 101 Switching Protocols"), "unexpected response: {text}");
         assert!(text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "bad accept: {text}");
 
         // 3. While the tab is connected: active_viewers == 1 -> blaze run skips opening duplicate tab!
-        assert_eq!(probe_active_viewers(port), Some(1));
+        assert_eq!(probe_active_viewers(port, &clock), Some(1));
 
         // 4. Create a shared-memory telemetry ring + build snapshot in `runs_dir` and push live Span + Alloc events.
         let telem_path = dir.join("run-live-test.telem");
@@ -1531,12 +1542,12 @@ mod tests {
         // 6. Close client -> active_viewers drops back to 0. Each probe is one round trip
         //    through the viewer's loop, which takes the close before or with it.
         drop(ws);
-        let mut active = probe_active_viewers(port);
+        let mut active = probe_active_viewers(port, &clock);
         for _ in 0..64 {
             if active == Some(0) {
                 break;
             }
-            active = probe_active_viewers(port);
+            active = probe_active_viewers(port, &clock);
         }
         assert_eq!(active, Some(0));
         assert_eq!(handle.active_viewers(), 0);

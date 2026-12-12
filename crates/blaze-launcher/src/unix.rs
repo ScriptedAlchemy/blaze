@@ -473,7 +473,7 @@ const HOSTED_FILE_THREADS: usize = 1;
 /// environment the program gets. A
 /// `comptime:` entry (D175) is a compile-time program: its host on descriptor 4 (comptime.rs).
 /// Never returns: the program, or for a compile-time one this launcher, ends the process.
-fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::SharedAlloc<'static>) -> ! {
+fn run_mode(fd: OsString, exe: &Path, os: &'static blaze_core::Os, shared: blaze_own::SharedAlloc<'static>) -> ! {
     use blaze_launch::{grants, telemetry};
     use blaze_launch_rt::run_mode::{self, Dlsym, End, EntryForm, Folder, Handed, LauncherOwn, ObservedBind, STOPPED, Start};
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -763,7 +763,7 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
                 );
             }
             if open_explore {
-                if let (Ok(exe), Some(runs_dir)) = (std::env::current_exe(), path_buf.parent()) {
+                if let Some(runs_dir) = path_buf.parent() {
                     let _ = std::process::Command::new(exe)
                         .arg("--open-explore")
                         .arg("--runs-dir")
@@ -960,12 +960,11 @@ fn make_host(
     bstd::hosting::Hosting::new(io, args, grants, EXCHANGE, shared)
 }
 
-fn viewer_config_from_args() -> blaze_launch_rt::viewer::ViewerConfig {
+fn viewer_config_from_args(mut args: std::env::Args) -> blaze_launch_rt::viewer::ViewerConfig {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let mut cfg = blaze_launch_rt::viewer::ViewerConfig::for_home(&home);
-    let mut args = std::env::args().skip(2);
     while let Some(arg) = args.next() {
         if arg == "--runs-dir" {
             if let Some(dir) = args.next() {
@@ -982,9 +981,12 @@ fn viewer_config_from_args() -> blaze_launch_rt::viewer::ViewerConfig {
 
 /// Runs the local loopback telemetry viewer daemon until idle expiry, its tables in `shared`
 /// (the heap `main` named).
-fn run_viewer_daemon(shared: blaze_own::SharedAlloc<'static>) -> ! {
-    let cfg = viewer_config_from_args();
-    match blaze_launch_rt::viewer::start_in(cfg, shared, blaze_core::wait::Monotonic::new()) {
+fn run_viewer_daemon(
+    cfg: blaze_launch_rt::viewer::ViewerConfig,
+    shared: blaze_own::SharedAlloc<'static>,
+    clock: blaze_core::wait::Monotonic,
+) -> ! {
+    match blaze_launch_rt::viewer::start_in(cfg, shared, clock) {
         Ok(handle) => {
             handle.wait();
             std::process::exit(0);
@@ -1000,32 +1002,36 @@ fn run_viewer_daemon(shared: blaze_own::SharedAlloc<'static>) -> ! {
 
 /// Ensures the local loopback viewer daemon is running and opens `https://ix.dev/blaze/explore`
 /// (or local `/explore` when `BLAZE_EXPLORE_LOCAL=1`) ONLY when `active_viewers == 0`.
-fn ensure_viewer_and_open_explore() -> ! {
-    let cfg = viewer_config_from_args();
-    let mut active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
+fn ensure_viewer_and_open_explore(
+    cfg: blaze_launch_rt::viewer::ViewerConfig,
+    exe: &Path,
+    clock: &impl blaze_core::wait::Clock,
+) -> ! {
+    let mut active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port, clock);
     if active.is_none() {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .arg("--viewer")
-                .arg("--runs-dir")
-                .arg(&cfg.runs_dir)
-                .arg("--port")
-                .arg(cfg.port.to_string())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-            // Bounded wait (20 * 25ms = 500ms) for the local viewer to bind.
-            for _ in 0..20 {
-                // A sleep a signal cut short only shortens this bounded wait.
-                match nanosleep(Timespec { sec: 0, nsec: 25_000_000 }) {
-                    Ok(()) | Err(Errno::Intr) => {}
-                    Err(why) => stop(CANNOT_RUN, &format!("the wait for the local viewer to bind could not sleep: {why}")),
-                }
-                active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
-                if active.is_some() {
-                    break;
-                }
+        if let Err(why) = std::process::Command::new(exe)
+            .arg("--viewer")
+            .arg("--runs-dir")
+            .arg(&cfg.runs_dir)
+            .arg("--port")
+            .arg(cfg.port.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            stop(CANNOT_RUN, &format!("could not start the local viewer {}: {why}", exe.display()));
+        }
+        // Bounded wait for the local viewer to bind, with a deadline on each probe.
+        for _ in 0..20 {
+            // A sleep a signal cut short only shortens this bounded wait.
+            match nanosleep(Timespec { sec: 0, nsec: 25_000_000 }) {
+                Ok(()) | Err(Errno::Intr) => {}
+                Err(why) => stop(CANNOT_RUN, &format!("the wait for the local viewer to bind could not sleep: {why}")),
+            }
+            active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port, clock);
+            if active.is_some() {
+                break;
             }
         }
     }
@@ -1266,20 +1272,24 @@ pub(crate) fn main() {
         }
     }
     if let Some(fd) = std::env::var_os("BLAZE_LAUNCH_FD") {
-        run_mode(fd, os, shared);
+        run_mode(fd, &exe, os, shared);
     }
     // A patched stub forwards user flags such as --viewer to the program.
     let embedded = match embedded_config(&exe, embedded_slot()) {
         Ok(config) => config,
         Err(why) => stop(CANNOT_RUN, &why),
     };
-    if embedded.is_none()
-        && let Some(first) = std::env::args().nth(1)
-    {
-        if first == "--viewer" {
-            run_viewer_daemon(shared);
-        } else if first == "--open-explore" {
-            ensure_viewer_and_open_explore();
+    if embedded.is_none() {
+        let mut args = std::env::args();
+        if let Some(first) = args.nth(1)
+            && (first == "--viewer" || first == "--open-explore")
+        {
+            let cfg = viewer_config_from_args(args);
+            let clock = blaze_core::wait::Monotonic::new();
+            if first == "--viewer" {
+                run_viewer_daemon(cfg, shared, clock);
+            }
+            ensure_viewer_and_open_explore(cfg, &exe, &clock);
         }
     }
     // Kept for a restart in place; set once, here.

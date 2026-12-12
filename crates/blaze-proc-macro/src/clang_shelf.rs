@@ -17,7 +17,6 @@
 #![blaze::host_glue]
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -34,10 +33,7 @@ use blaze_own::Heap;
 use blaze_pins::{CLANG_JSON, CLANG_PATH};
 
 use crate::native_setting::SHELF_DIR;
-
-/// Per-process monotonic sequence so concurrent downloads/unpacks in the same process never
-/// collide on temporary `.part` or `.stage-*` names.
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+use crate::staging::StageId;
 
 /// Default per-chunk read buffer when streaming archive or shelf member bytes for hashing.
 const HASH_BUF_BYTES: usize = 64 * 1024;
@@ -563,22 +559,25 @@ impl ArchiveFetcher for HttpArchiveFetcher<'_, '_> {
     }
 }
 
-/// Drop guard that removes a temporary `.part` file unless disarmed.
+/// Cleanup belongs only to the writer that created the partial archive.
 struct RemoveFileOnDrop {
-    path: Option<PathBuf>,
+    path: PathBuf,
 }
 
 impl RemoveFileOnDrop {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+    fn create(path: &Path) -> Result<(Self, File), ClangShelfError> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)
+            .map_err(|err| ClangShelfError::Io {
+                path: path.display().to_string(),
+                detail: std::format!("create partial archive: {err}"),
+            })?;
+        Ok((Self { path: path.to_path_buf() }, file))
     }
 }
 
 impl Drop for RemoveFileOnDrop {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -739,6 +738,7 @@ fn ensure_with_default_transport(
 /// returning the verified partial archive path and drop guard.
 #[expect(clippy::too_many_arguments, reason = "internal verified-archive download seam shared by clang shelf and cross-sysroots")]
 fn download_verified_archive(
+    stage: &StageId,
     incoming_dir: &Path,
     stem: &str,
     url: &str,
@@ -753,18 +753,8 @@ fn download_verified_archive(
         detail: std::format!("create incoming directory: {err}"),
     })?;
 
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let part_path = incoming_dir.join(std::format!("{stem}.{pid}.{seq}.tar.xz.part"));
-    let part_guard = RemoveFileOnDrop::new(part_path.clone());
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part_path)
-        .map_err(|err| ClangShelfError::Io {
-            path: part_path.display().to_string(),
-            detail: std::format!("create partial archive: {err}"),
-        })?;
+    let part_path = incoming_dir.join(std::format!("{stem}.{}.{}.tar.xz.part", stage.pid, stage.sequence));
+    let (part_guard, file) = RemoveFileOnDrop::create(&part_path)?;
     let mut writer = BufWriter::with_capacity(WRITE_BUF_BYTES, file);
     let mut sha = blaze_sha256::Sha256::new();
     let mut got_size: u64 = 0;
@@ -835,10 +825,8 @@ fn download_verified_archive(
     Ok((part_guard, part_path, got_size))
 }
 
-fn create_stage_dir(root: &Path, stem: &str) -> Result<(PathBuf, RemoveDirOnDrop), ClangShelfError> {
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let stage_path = root.join(std::format!(".stage-{stem}.{pid}.{seq}"));
+fn create_stage_dir(stage: &StageId, root: &Path, stem: &str) -> Result<(PathBuf, RemoveDirOnDrop), ClangShelfError> {
+    let stage_path = root.join(std::format!(".stage-{stem}.{}.{}", stage.pid, stage.sequence));
     fs::create_dir(&stage_path).map_err(|err| ClangShelfError::Io {
         path: stage_path.display().to_string(),
         detail: std::format!("create staging directory: {err}"),
@@ -926,6 +914,7 @@ pub fn ensure_shelf_with(
     // 3. Obtain a verified archive file (either pre-staged `<root>/<digest>.tar.xz` or fresh
     //    streamed download into a process-unique `.part` file).
     let incoming_dir = shelf_root.join("incoming");
+    let stage = StageId::next();
     let pre_staged = shelf_root.join(cat_str(&[&paths.digest, ".tar.xz"]));
     let (_part_guard, archive_path, archive_bytes) = if is_regular_file(&pre_staged) {
         let (got_size, got_sha) = hash_file(&pre_staged).map_err(|err| ClangShelfError::Io {
@@ -944,6 +933,7 @@ pub fn ensure_shelf_with(
         (None, pre_staged, got_size)
     } else {
         let (guard, path, bytes) = download_verified_archive(
+            &stage,
             &incoming_dir,
             &paths.digest,
             &paths.url,
@@ -958,7 +948,7 @@ pub fn ensure_shelf_with(
 
     // 5. Unpack into a process+sequence-unique staging directory (cleaned up automatically on any
     //    error or race loss).
-    let (stage_path, stage_guard) = create_stage_dir(shelf_root, &paths.digest)?;
+    let (stage_path, stage_guard) = create_stage_dir(&stage, shelf_root, &paths.digest)?;
 
     let required_members = toolchain::shelf_members_for(paths.sysroot);
     let mut archive_members: std::vec::Vec<OwnedStr> =
@@ -1440,9 +1430,11 @@ pub fn ensure_cross_sysroot_with(
 
     // 3. Stream download and verify exact SHA-256 (and size when pinned) BEFORE unpacking.
     let incoming_dir = sysroot_root.join("incoming");
+    let stage = StageId::next();
     let stem = cat_str(&[paths.target, ".", &paths.digest]);
     let max_size = paths.size.unwrap_or(MAX_SYSROOT_ARCHIVE_BYTES);
     let (_part_guard, part_path, got_size) = download_verified_archive(
+        &stage,
         &incoming_dir,
         &stem,
         paths.url,
@@ -1454,7 +1446,7 @@ pub fn ensure_cross_sysroot_with(
     )?;
 
     // 4. Unpack the verified archive into a unique staging directory (auto-removed on error/race).
-    let (stage_path, stage_guard) = create_stage_dir(sysroot_root, &stem)?;
+    let (stage_path, stage_guard) = create_stage_dir(&stage, sysroot_root, &stem)?;
     unpacker
         .unpack(&part_path, &stage_path, &[])
         .map_err(|detail| ClangShelfError::Unpack {
@@ -1478,10 +1470,7 @@ pub fn ensure_cross_sysroot_with(
 
     // 6. Atomically publish `<stage>` -> `<sysroot_root>/<target>`.
     let _old_guard = if replacing_stale {
-        let old_seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut seq_buf = [0u8; 20];
-        let seq_s = u64_decimal(old_seq, &mut seq_buf);
-        let old_path = sysroot_root.join(cat_str(&[".stale-", paths.target, ".", seq_s]));
+        let old_path = sysroot_root.join(std::format!(".stale-{}.{}.{}", paths.target, stage.pid, stage.sequence));
         match fs::rename(sysroot_dir, &old_path) {
             Ok(()) => Some(RemoveDirOnDrop::new(old_path)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -1501,21 +1490,6 @@ pub fn ensure_cross_sysroot_with(
     })
 }
 
-fn u64_decimal(mut n: u64, buf: &mut [u8; 20]) -> &str {
-    let mut i = buf.len();
-    loop {
-        i = i.saturating_sub(1);
-        if let Some(slot) = buf.get_mut(i) {
-            *slot = b'0' + u8::try_from(n % 10).unwrap_or(0);
-        }
-        n /= 10;
-        if n == 0 || i == 0 {
-            break;
-        }
-    }
-    buf.get(i..).and_then(|s| core::str::from_utf8(s).ok()).unwrap_or("0")
-}
-
 /// Streams a regular file and computes `(byte_len, sha256)`.
 fn hash_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
     let mut file = File::open(path)?;
@@ -1531,4 +1505,27 @@ fn hash_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
         total = total.saturating_add(n as u64);
     }
     Ok((total, sha.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RemoveFileOnDrop, StageId};
+    use std::io::Write as _;
+
+    #[test]
+    fn a_failed_exclusive_create_cannot_unlink_another_writers_partial_archive() {
+        let first = StageId::next();
+        let second = StageId::next();
+        assert_eq!(first.pid, second.pid);
+        assert_ne!(first.sequence, second.sequence);
+        let root = blaze_core::temp::TempDir::for_test("clang-part-");
+        let path = root.join("same.tar.xz.part");
+        let (owner, mut file) = RemoveFileOnDrop::create(&path).expect("first writer owns the file");
+        file.write_all(b"first").expect("archive prefix");
+        drop(file);
+        assert!(RemoveFileOnDrop::create(&path).is_err());
+        assert_eq!(std::fs::read(&path).expect("first writer still owns the file"), b"first");
+        drop(owner);
+        assert_eq!(std::fs::metadata(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
 }

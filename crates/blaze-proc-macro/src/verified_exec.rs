@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::staging::StageId;
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -29,8 +29,6 @@ pub fn test_proof_for_file(path: &Path) -> VerifiedExecutable {
     VerifiedExecutable::verify(bytes, &digest, path.display().to_string())
         .expect("test executable digest")
 }
-
-static NEXT_PRIVATE_EXEC_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The SHA-256 digest proving the exact executable bytes, as lowercase hex.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,11 +134,12 @@ pub struct StagedPrivateFile {
 impl StagedPrivateFile {
     /// Writes the verified file beneath `base` in a fresh `0700` leaf directory.
     pub fn stage_in_directory(verified: &VerifiedExecutable, base: &Path, file_name: &str) -> Result<Self, VerifiedExecError> {
-        let nonce = NEXT_PRIVATE_EXEC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage = StageId::next();
         let dir = base.join(format!(
-            "blaze-verified-{}-{}-{nonce}",
-            std::process::id(),
-            verified.digest().prefix16()
+            "blaze-verified-{}-{}-{}",
+            stage.pid,
+            verified.digest().prefix16(),
+            stage.sequence
         ));
         fs::create_dir_all(base).map_err(|error| VerifiedExecError::Io {
             op: "create private verified base directory",
@@ -419,12 +418,8 @@ mod tests {
 
     #[test]
     fn tampering_the_store_file_after_verification_does_not_change_staged_bytes() {
-        let directory = std::env::temp_dir().join(format!(
-            "blaze-verified-test-{}-{}",
-            std::process::id(),
-            NEXT_PRIVATE_EXEC_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&directory).expect("test dir");
+        let work = blaze_core::temp::TempDir::for_test("blaze-verified-test-");
+        let directory = work.path();
         let store = directory.join("script.bin");
         let original = b"#!/bin/sh\nprintf 'verified-original'\n";
         std::fs::write(&store, original).expect("write store");
@@ -438,7 +433,7 @@ mod tests {
         std::fs::write(&replacement, b"#!/bin/sh\nprintf 'replacement'\n").expect("replacement");
         std::fs::rename(&replacement, &store).expect("atomic replacement");
 
-        let staged = StagedPrivateFile::stage_in_directory(&verified, &directory, "verified-copy").expect("stage");
+        let staged = StagedPrivateFile::stage_in_directory(&verified, directory, "verified-copy").expect("stage");
         let staged_bytes = std::fs::read(staged.path()).expect("read staged copy");
         assert_eq!(staged_bytes, original);
         assert_ne!(std::fs::read(&store).expect("store changed"), original);
@@ -475,7 +470,6 @@ mod tests {
             assert_eq!(output.stdout, b"verified-original");
         }
 
-        let _ = std::fs::remove_dir_all(&directory);
     }
 }
 
