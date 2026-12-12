@@ -12,7 +12,7 @@ use std::process::Command;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::time::{Duration, Instant};
 
-use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::record::{LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, MOST_PART_ALIGN, Space, Symbol, Target};
 use blaze_export::incremental::{IncrementalSlot, read_slots};
 use blaze_export::{
     Entry, IncrementalLinkReason, IncrementalLinkStats, Panic, Platform, RecordFunction, RecordsProgramIn, Tier,
@@ -94,7 +94,13 @@ fn call(platform: Platform, target: Symbol, value: Option<u8>, nops: usize) -> A
 }
 
 fn leaf(platform: Platform) -> AVec<'static, u8> {
+    aligned_leaf(platform, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN)
+}
+
+fn aligned_leaf(platform: Platform, code_align: u8, relro_align: u8) -> AVec<'static, u8> {
     let mut record = Emitted::new_in(alloc());
+    record.code_align = code_align;
+    record.relro_align = relro_align;
     if platform.is_x86_64() {
         record.code.extend_from_slice(&[0x83, 0xC0, 0x01, 0xC3]); // add eax, 1; ret
     } else {
@@ -346,6 +352,35 @@ fn incremental_macho_arm64_e2e_patch_and_overflow() {
 fn incremental_elf_aarch64_and_x86_64_patch_and_overflow() {
     for platform in [Platform::LinuxArm64, Platform::LinuxX86_64] {
         patch_and_overflow(platform);
+    }
+}
+
+#[test]
+fn changing_only_part_alignment_invalidates_the_incremental_layout() {
+    for platform in [Platform::LinuxArm64, Platform::LinuxX86_64] {
+        let scratch = Scratch::new();
+        let output = scratch.output();
+        let symbols = ["main", "leaf"].map(Symbol::of_name);
+        let mut records = [call(platform, symbols[1], Some(20), 0), leaf(platform)];
+        link(&output, platform, &symbols, &records);
+        let original = read_slots(&output, alloc()).unwrap();
+        let before = slot_of(&original, symbols[1]);
+        let page = 1u64 << MOST_PART_ALIGN;
+        assert!(!before.file_offset.is_multiple_of(page));
+
+        records[1] = aligned_leaf(platform, MOST_PART_ALIGN, LEAST_RELRO_ALIGN);
+        assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::StructureChanged);
+        let moved = read_slots(&output, alloc()).unwrap();
+        let after = slot_of(&moved, symbols[1]);
+        assert_eq!(before.code_hash, after.code_hash);
+        assert!(after.file_offset.is_multiple_of(page));
+        assert!(after.vaddr.is_multiple_of(page));
+        assert_branch(platform, &fs::read(&output).unwrap(), slot_of(&moved, symbols[0]), after);
+        assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::Unchanged);
+
+        records[1] = aligned_leaf(platform, MOST_PART_ALIGN, MOST_PART_ALIGN);
+        assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::StructureChanged);
+        assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::Unchanged);
     }
 }
 

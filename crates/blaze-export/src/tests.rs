@@ -7,7 +7,7 @@
 use core::fmt::Write as _;
 
 use blaze_code::a64::{adrp_add_target, adrp_ldr_target, bl_target, read32};
-use blaze_code::record::{Space, Symbol, Target};
+use blaze_code::record::{MOST_PART_ALIGN, Space, Symbol, Target};
 use blaze_own::{AVec, Alloc, DropWith, FixedString, Vec, cap::{String as CapString, Vec as CapVec}, replace_linear};
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encode,
@@ -21,7 +21,7 @@ use crate::input::{
     Data, DataPlace, DataWord, Entry, InitStatic, Panic, Platform, Profile, RecordFunction,
     RecordsProgramIn, Tier, TlsRuntime,
 };
-use crate::layout::{FixTo, InitPlan, Member, TlsPlan, lay_out, lay_out_with_tls};
+use crate::layout::{DeltaPlan, FixTo, InitPlan, Member, PatchSkipReason, TlsPlan, lay_out, lay_out_with_tls};
 use crate::plant::{self, Plant};
 use crate::{elf, macho};
 use blaze_code::a64::{BR_X16, branch_target};
@@ -386,6 +386,94 @@ fn elf_synthesizes_dso_handle_as_relative_not_dynsym() {
     // `exit` and `__libc_start_main` as dynamic binds.
     assert_eq!((facts.binds, facts.relative), (2, 1));
     assert!(!bytes.windows(b"__dso_handle".len()).any(|w| w == b"__dso_handle"), "__dso_handle must not appear in .dynstr");
+}
+
+#[test]
+fn elf_synthesizes_dso_handle_and_auto_needed_libs() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for routine in ["_Unwind_RaiseException", "__udivti3"] {
+        let main = rec(
+            &[ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, RET],
+            &[],
+            &[(0, "__dso_handle"), (12, routine), (24, "sin")],
+        );
+        let functions = [RecordFunction { symbol: sym("main"), record: read_v2(&main), tier: Tier::Fast }];
+        let input = RecordsProgramIn { panic: Panic::Abort, ..program(&functions, &[], None) };
+        let mut out = AVec::new_in(alloc);
+        let summary = export_records(&input, Platform::LinuxArm64, &mut out, alloc).unwrap();
+        let facts = check::elf(&out).unwrap();
+        assert_eq!(facts.needed, 3, "{routine}: libc, libm and libgcc_s");
+        // Executables use the ELF header. Only shared objects need a private handle.
+        assert_eq!(facts.relative, 1, "the GOT word for the image base");
+        assert_eq!(facts.binds, 3, "__libc_start_main, {routine} and sin");
+        assert_eq!(summary.imports, 3, "the internal handle is excluded");
+        assert_eq!(elf_symbol_info(&out, "__dso_handle"), None);
+        assert_eq!(elf_symbol_info(&out, routine), Some(0x12));
+        assert_eq!(elf_symbol_info(&out, "sin"), Some(0x12));
+    }
+}
+
+#[test]
+fn elf_weak_program_import_emits_stb_weak() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut r = Emitted::new_in(alloc);
+    for inst in [ADRP_X16, LDR_X16, BLR_X16, RET] {
+        r.code.extend_from_slice(&inst.to_le_bytes());
+    }
+    let target = push_outside(&mut r, "gettid", true);
+    r.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
+    r.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+    declare(&mut r, &TestDeclares).unwrap();
+    let mut main = AVec::new_in(alloc);
+    encode(&seal(r).unwrap(), &mut main);
+    let functions = [RecordFunction { symbol: sym("main"), record: read_v2(&main), tier: Tier::Fast }];
+    let input = RecordsProgramIn { panic: Panic::Abort, ..program(&functions, &[], None) };
+    let out = exported(&input, Platform::LinuxArm64);
+    assert_eq!(check::elf(&out).unwrap().binds, 2, "__libc_start_main and weak gettid");
+    assert_eq!(elf_symbol_info(&out, "gettid"), Some(0x20), "STB_WEAK | STT_NOTYPE");
+}
+
+/// Read a dynamic symbol's binding and type from the finished ELF file.
+/// The final PT_LOAD holds the hash table, symbol table and string table.
+fn elf_symbol_info(image: &[u8], wanted: &str) -> Option<u8> {
+    let phoff = bytes::get64(image, 32) as usize;
+    let mut dynamic = None;
+    let mut bias = None;
+    for i in 0..usize::from(bytes::get16(image, 56)) {
+        let p = phoff + i * 56;
+        let off = bytes::get64(image, p + 8);
+        match bytes::get32(image, p) {
+            1 => bias = Some(bytes::get64(image, p + 16) - off),
+            2 => dynamic = Some((off as usize, bytes::get64(image, p + 32) as usize)),
+            _ => {}
+        }
+    }
+    let (off, len) = dynamic.expect("PT_DYNAMIC");
+    let bias = bias.expect("PT_LOAD");
+    let mut hash = None;
+    let mut strings = None;
+    let mut symbols = None;
+    for entry in image[off..off + len].chunks_exact(16) {
+        let address = || (bytes::get64(entry, 8) - bias) as usize;
+        match bytes::get64(entry, 0) {
+            0 => break,
+            4 => hash = Some(address()),
+            5 => strings = Some(address()),
+            6 => symbols = Some(address()),
+            _ => {}
+        }
+    }
+    let nchain = bytes::get32(image, hash.expect("DT_HASH") + 4) as usize;
+    let strings = strings.expect("DT_STRTAB");
+    let symbols = symbols.expect("DT_SYMTAB");
+    for i in 1..nchain {
+        let row = symbols + i * 24;
+        let start = strings + bytes::get32(image, row) as usize;
+        if image[start..].strip_prefix(wanted.as_bytes()).is_some_and(|tail| tail.first() == Some(&0)) {
+            return Some(image[row + 4]);
+        }
+    }
+    None
 }
 
 /// The control: the writer with its page hashes taken before the last fixup is written. Prints
@@ -1551,81 +1639,17 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
         let prog = program(&fs, &[], None);
         let elf_bytes = exported(&prog, Platform::LinuxArm64);
         assert!(check::elf(&elf_bytes).is_ok(), "exported ELF with weak imports must validate");
-        let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
-        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        let u64_at = |b: &[u8], o: usize| {
-            let mut buf = [0u8; 8];
-            buf.copy_from_slice(&b[o..o + 8]);
-            u64::from_le_bytes(buf)
-        };
-        let e_phoff = usize::try_from(u64_at(&elf_bytes, 32)).unwrap_or(0);
-        let e_phnum = usize::from(u16_at(&elf_bytes, 56));
-        let mut dyn_off = 0usize;
-        let mut dyn_sz = 0usize;
-        let mut meta_vaddr = 0u64;
-        let mut meta_off = 0u64;
-        for i in 0..e_phnum {
-            let p = e_phoff + i * 56;
-            let p_type = u32_at(&elf_bytes, p);
-            let p_off = u64_at(&elf_bytes, p + 8);
-            let p_vaddr = u64_at(&elf_bytes, p + 16);
-            let p_filesz = u64_at(&elf_bytes, p + 32);
-            if p_type == 2 {
-                // PT_DYNAMIC
-                dyn_off = usize::try_from(p_off).unwrap_or(0);
-                dyn_sz = usize::try_from(p_filesz).unwrap_or(0);
-            } else if p_type == 1 {
-                // Last PT_LOAD holds meta (dynsym/dynstr)
-                meta_off = p_off;
-                meta_vaddr = p_vaddr;
-            }
-        }
-        let mut symtab_va = 0u64;
-        let mut strtab_va = 0u64;
-        let mut hash_va = 0u64;
-        let mut cur = dyn_off;
-        while cur + 16 <= dyn_off + dyn_sz {
-            let tag = u64_at(&elf_bytes, cur);
-            let val = u64_at(&elf_bytes, cur + 8);
-            match tag {
-                4 => hash_va = val,   // DT_HASH
-                5 => strtab_va = val, // DT_STRTAB
-                6 => symtab_va = val, // DT_SYMTAB
-                0 => break,
-                _ => {}
-            }
-            cur += 16;
-        }
-        let va_to_off = |va: u64| usize::try_from(va - meta_vaddr + meta_off).unwrap_or(0);
-        let symtab_off = va_to_off(symtab_va);
-        let strtab_off = va_to_off(strtab_va);
-        let nchain = usize::try_from(u32_at(&elf_bytes, va_to_off(hash_va) + 4)).unwrap_or(0);
-        let mut elf_info_weak_only = None;
-        let mut elf_info_strong_only = None;
-        let mut elf_info_shared = None;
-        for i in 1..nchain {
-            let s = symtab_off + i * 24;
-            let st_name = usize::try_from(u32_at(&elf_bytes, s)).unwrap_or(0);
-            let st_info = elf_bytes[s + 4];
-            let start = strtab_off + st_name;
-            let mut end = start;
-            while end < elf_bytes.len() && elf_bytes[end] != 0 {
-                end += 1;
-            }
-            let name = core::str::from_utf8(&elf_bytes[start..end]).unwrap_or("");
-            match name {
-                "weak_only" => elf_info_weak_only = Some(st_info),
-                "strong_only" => elf_info_strong_only = Some(st_info),
-                "shared" => elf_info_shared = Some(st_info),
-                _ => {}
-            }
-        }
+        let elf_info_weak_only = elf_symbol_info(&elf_bytes, "weak_only");
+        let elf_info_strong_only = elf_symbol_info(&elf_bytes, "strong_only");
+        let elf_info_shared = elf_symbol_info(&elf_bytes, "shared");
         assert_eq!(elf_info_weak_only, Some(0x20), "weak_only must be (STB_WEAK << 4) | STT_NOTYPE");
         assert_eq!(elf_info_strong_only, Some(0x12), "strong_only must be GLOBAL_FUNC");
         assert_eq!(elf_info_shared, Some(0x12), "shared (strong+weak) must be GLOBAL_FUNC");
 
         // Export Mach-O and inspect BOTH `DYLD_CHAINED_IMPORT` `weak_import` bit AND `nlist_64::n_desc`!
         let macho_bytes = exported(&prog, Platform::MacosArm64);
+        let u16_at = bytes::get16;
+        let u32_at = bytes::get32;
         assert!(check::macho(&macho_bytes).is_ok(), "exported Mach-O with weak imports must validate");
         let ncmds = usize::try_from(u32_at(&macho_bytes, 16)).unwrap_or(0);
         let mut off = 32usize;
@@ -3582,6 +3606,34 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
             stale_res,
             DeltaResult::RequiresFullLink(DeltaRefusal::MachoPatchRefused(_))
         ));
+
+        // Both patch entry points must refuse an otherwise fitting body
+        // when the old code address cannot meet its new alignment.
+        let slot = decoded_slots.slots().iter()
+            .find(|slot| !slot.shared_slot && !slot.at.is_multiple_of(1u64 << MOST_PART_ALIGN))
+            .expect("an ordinary slot between page boundaries");
+        let mut body = Emitted::new_in(alloc);
+        for inst in [STP, MOV_FP, LDP, RET] {
+            body.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        body.unwind_frame = Some(Frame::PLAIN);
+        body.code_align = MOST_PART_ALIGN;
+        declare(&mut body, &TestDeclares).unwrap();
+        let mut bytes = AVec::new_in(alloc);
+        encode(&seal(body).unwrap(), &mut bytes);
+        let record = read_v2(&bytes);
+        assert!(record.code().len() as u64 <= slot.slot_cap);
+        let refusal = export_records_macho_delta(&base_bin, &decoded_slots, &[(slot.symbol, record)], alloc)
+            .expect("alignment check");
+        assert!(matches!(refusal, DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }) if symbol == slot.symbol));
+        let changed = [Member { symbol: slot.symbol, record, tier: Some(Tier::Fast) }];
+        match DeltaPlan::plan_changed_members(&decoded_slots, &changed, |_| None, |_| None, |_| None, alloc) {
+            Err(reason) => assert_eq!(reason, PatchSkipReason::RelocLayoutChanged),
+            Ok(plan) => {
+                plan.free();
+                panic!("misaligned fixed slot was accepted");
+            }
+        }
         edited_fns.free();
         edited_recs.drop_with_alloc_elems(alloc);
         base_fns.free();
@@ -4841,6 +4893,7 @@ fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers
         // 3. `far_callee`: `b caller` at +4 (backward `> 128 MiB` branch).
         let far_bytes = {
             let mut r = Emitted::new_in(alloc);
+            r.code_align = MOST_PART_ALIGN;
             for inst in [MOV_W0_42, B_BASE, RET] {
                 r.code.extend_from_slice(&inst.to_le_bytes());
             }
@@ -4865,6 +4918,7 @@ fn aarch64_branch26_over_128mib_synthesizes_deduplicated_range_extension_veneers
         let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
         let caller_at = home("caller");
         let far_at = home("far_callee");
+        assert!(far_at.is_multiple_of(1u64 << MOST_PART_ALIGN), "island insertion must preserve the callee's alignment");
         assert!(
             far_at.abs_diff(caller_at) > (1u64 << 27),
             "test setup must separate caller ({caller_at:#x}) and far_callee ({far_at:#x}) by > 128 MiB"

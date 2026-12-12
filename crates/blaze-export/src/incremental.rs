@@ -24,7 +24,7 @@ use blaze_tier::record::{RecordView, Reloc, RelocKind};
 
 use crate::export::{export_padded, records_delta_inputs_digest, space_tag};
 use crate::layout::{
-    DeltaPlan, PatchOutcome, PatchedSlot, RelocationSites, emit_function, fill_traps,
+    DeltaPlan, PatchOutcome, PatchedSlot, RelocationSites, code_alignment, emit_function, fill_traps,
     function_slot_capacity, hash_fn_code, hash_record_unwind, in_poll, named, reloc_kind_tag,
     x64_is_pc32_branch,
 };
@@ -397,7 +397,7 @@ fn structural_digest(
     functions: &[&RecordFunction<'_>],
     alloc: Alloc<'_>,
 ) -> [u8; 32] {
-    let mut h = Hasher::new("blaze incremental structure 1");
+    let mut h = Hasher::new("blaze incremental structure 2");
     h.update(&[platform_tag(platform)]);
     h.update(&records_delta_inputs_digest(program, alloc));
     if let Some(symbol) = program.bootstrap_init {
@@ -417,6 +417,7 @@ fn structural_digest(
     for f in functions {
         let r = f.record;
         h.update(&f.symbol.0);
+        h.update(&[r.code_align(), r.relro_align()]);
         h.update(&hash_record_unwind(r));
         if r.unwind_frame().is_some() {
             h.update(&(r.code().len() as u64).to_le_bytes());
@@ -631,6 +632,13 @@ fn plan_changes<'a, 'mem>(
         };
         let r = function.record;
         let slot = &baseline.rows[row].slot;
+        // Decode knows only the minimum alignment. Check the stored homes
+        // against the sealed record before even accepting unchanged bytes.
+        if !slot.file_offset.is_multiple_of(code_alignment(&r))
+            || !baseline.rows[row].relro.is_multiple_of(1u64 << r.relro_align())
+        {
+            return Err(IncrementalLinkReason::RelocationRequiresLayout);
+        }
         let need = r.code().len() as u64;
         if need > slot.capacity {
             return Err(IncrementalLinkReason::SlotOverflow { symbol: function.symbol, need, capacity: slot.capacity });

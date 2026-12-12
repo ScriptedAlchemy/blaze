@@ -32,7 +32,7 @@
 use blaze_code::a64::{self, ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, up, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
-use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
+use blaze_code::record::{LEAST_CODE_ALIGN, OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_ids::Hasher;
 use blaze_own::cap::Vec as CapVec;
@@ -402,7 +402,9 @@ pub(crate) fn in_poll(r: &RecordView<'_>, at: u32) -> bool {
 
 /// Whether two `bzcode10` records lay out and unwind identically wherever they are placed.
 fn same(a: &RecordView<'_>, b: &RecordView<'_>) -> bool {
-    a.code() == b.code()
+    a.code_align() == b.code_align()
+        && a.relro_align() == b.relro_align()
+        && a.code() == b.code()
         && a.relro() == b.relro()
         && a.targets() == b.targets()
         && (0..a.targets()).all(|k| a.target(k) == b.target(k))
@@ -1798,8 +1800,13 @@ pub(crate) const MAX_CDSORT_CHAIN_LEN: usize = 128;
 /// Per-node incident edge cap for CDSort neighbor evaluation, retaining the heaviest incident
 /// edges deterministically on extreme hub functions.
 const MAX_NODE_INCIDENT_EDGES: usize = 512;
-/// Code alignment between placed functions in `__text` (16-byte AArch64 fetch-group alignment).
-const CODE_ALIGN_BYTES: u64 = 16;
+/// All slots start on this boundary. A sealed record may require up to a page.
+const CODE_ALIGN_BYTES: u64 = 1 << LEAST_CODE_ALIGN;
+
+#[inline]
+pub(crate) fn code_alignment(record: &RecordView<'_>) -> u64 {
+    1u64 << record.code_align()
+}
 
 #[inline]
 fn to_idx(v: u32) -> usize {
@@ -3285,8 +3292,8 @@ pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
     }
 }
 
-/// Fast deterministic 128-bit ICF bucket hash over EVERY field compared by [`same`] (`code`,
-/// `relro`, `targets`, `relocs`, `words`, `polls`, `unwind_frame`, `unwind_rows`).
+/// Fast deterministic 128-bit ICF bucket hash over the parts, their alignments,
+/// references and unwind data compared by [`same`].
 ///
 /// Exact equality is always verified by [`same`] inside every non-trivial hash bucket, so this
 /// hash never affects soundness while eliminating false collisions between identical-code wrappers
@@ -3294,6 +3301,7 @@ pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
 fn fast_fold_hash(r: &RecordView<'_>) -> (u64, u64) {
     let mut h0 = 0x243F_6A88_85A3_08D3u64;
     let mut h1 = 0x1319_8A2E_0370_7344u64;
+    (h0, h1) = fold_mix_u64(h0, h1, u64::from(r.code_align()) | (u64::from(r.relro_align()) << 8));
     (h0, h1) = fold_mix_bytes(h0, h1, r.code());
     (h0, h1) = fold_mix_bytes(h0, h1, r.relro());
     if let Some(cfi) = r.cfi() {
@@ -4125,8 +4133,12 @@ fn plan_a64_veneers(
     let mut chunk_bytes = 0u64;
     for u_idx in 0..u_len {
         let member_idx = to_idx(unique_placed[u_idx].0);
-        let code_len = u64::try_from(members[member_idx].record.code().len()).unwrap_or(u64::MAX);
-        let aligned_len = if padded { function_slot_capacity(code_len) } else { up(code_len, CODE_ALIGN_BYTES) };
+        let record = &members[member_idx].record;
+        let code_len = usize_to_u64(record.code().len());
+        let slot_len = if padded { function_slot_capacity(code_len) } else { up(code_len, CODE_ALIGN_BYTES) };
+        // An island can change every following address. Bound the extra
+        // gap from the next minimum-aligned slot in every pass.
+        let aligned_len = slot_len.saturating_add(code_alignment(record) - CODE_ALIGN_BYTES);
         if chunk_bytes > 0 && chunk_bytes.saturating_add(aligned_len) > A64_VENEER_CHUNK_BYTES {
             chunk_ranges.push((chunk_start, u_idx));
             chunk_start = u_idx;
@@ -4164,8 +4176,9 @@ fn plan_a64_veneers(
         for (c, &(u_start, u_end)) in chunk_ranges.iter().enumerate() {
             for item in &mut unique_placed[u_start..u_end] {
                 let member_idx = item.0;
-                let code_len = u64::try_from(members[to_idx(member_idx)].record.code().len()).unwrap_or(u64::MAX);
-                let aligned = up(text_at + cursor, CODE_ALIGN_BYTES) - text_at;
+                let record = &members[to_idx(member_idx)].record;
+                let code_len = usize_to_u64(record.code().len());
+                let aligned = up(text_at + cursor, code_alignment(record)) - text_at;
                 let at = text_at + aligned;
                 let aligned_usize = usize::try_from(aligned)
                     .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
@@ -4399,12 +4412,12 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     );
     times.fold_ns = runner.now_ns().saturating_sub(t_fold);
 
-    // Parallel prefix-sum layout: `offsets[pos] = sum(aligned_size[0..pos])` in O(N/P + P).
+    // The parallel prefix sum includes minimum alignment. Extra gaps depend
+    // on the absolute cursor and are settled in the existing ordered pass.
     let t_reloc = runner.now_ns();
     let order_slice = order.as_slice();
     let rep_slice = rep.as_slice();
     let mut aligned_sizes = CapVec::from_elem(0u64, n);
-    let mut raw_lens = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     runner.for_each_chunk_mut(aligned_sizes.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
@@ -4412,39 +4425,15 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 && let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx)))
             {
                 let code_len = usize_to_u64(m.record.code().len());
-                *slot = if padded { function_slot_capacity(code_len) } else { up(code_len, 16) };
-            }
-        }
-    });
-    runner.for_each_chunk_mut(raw_lens.as_mut_slice(), 256, |start, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            let pos = start + k;
-            if let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx))) {
-                *slot = usize_to_u64(m.record.code().len());
+                *slot = if padded { function_slot_capacity(code_len) } else { up(code_len, CODE_ALIGN_BYTES) };
             }
         }
     });
     let mut aligned_offsets = CapVec::from_elem(0u64, n);
     let _total_aligned = parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner);
     aligned_sizes.free();
-    let first_pad = up(plan.text_at, 16) - plan.text_at;
-
-    // Parallel `pos_home` for every unique position, then parallel `Placed` for every position.
-    let mut pos_home = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
+    let first = up(plan.text_at, CODE_ALIGN_BYTES);
     let aligned_offsets_slice = aligned_offsets.as_slice();
-    runner.for_each_chunk_mut(pos_home.as_mut_slice(), 256, |start, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            let pos = start + k;
-            if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos)
-                && let Some(&off) = aligned_offsets_slice.get(pos)
-            {
-                *slot = plan.text_at + first_pad + off;
-            }
-        }
-    });
-    aligned_offsets.free();
-    let pos_home_slice = pos_home.as_slice();
-    let raw_lens_slice = raw_lens.as_slice();
     let mut placed = LinearGuard::new(
         CapVec::from_elem(Placed { symbol: Symbol([0; 32]), at: 0, len: 0, tier: None, folded: false }, n),
         move |v| v.drop_with(alloc),
@@ -4460,32 +4449,37 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             };
             let r = to_idx(r_u32);
             let folded = r != pos;
-            let at = pos_home_slice.get(r).copied().unwrap_or(0);
-            let len = raw_lens_slice.get(pos).copied().unwrap_or(0);
+            let at = first + aligned_offsets_slice[pos];
+            let len = usize_to_u64(m.record.code().len());
             *slot = Placed { symbol: m.symbol, at, len, tier: m.tier, folded };
         }
     });
+    aligned_offsets.free();
 
     let mut home = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     let mut unique_placed = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
     let mut text_cursor = 0u64;
+    let mut extra = 0u64;
     for (pos, (&i, &r_u32)) in order.iter().zip(rep.iter()).enumerate() {
         let r = to_idx(r_u32);
-        let at = pos_home.get(r).copied().unwrap_or(0);
-        if let Some(slot) = home.get_mut(to_idx(i)) {
-            *slot = at;
-        }
-        if r == pos {
+        let at = if r == pos {
+            let next = placed[pos].at + extra;
+            let at = up(next, code_alignment(&members[to_idx(i)].record));
+            extra += at - next;
             let aligned = at - plan.text_at;
             let aligned_usize = usize::try_from(aligned)
                 .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
             unique_placed.push((i, aligned_usize));
-            let len = raw_lens.get(pos).copied().unwrap_or(0);
+            let len = placed[pos].len;
             text_cursor = aligned + if padded { function_slot_capacity(len) } else { len };
-        }
+            at
+        } else {
+            // Folding chooses the earliest equal position, already aligned.
+            placed[r].at
+        };
+        placed[pos].at = at;
+        home[to_idx(i)] = at;
     }
-    LinearGuard::dismiss(raw_lens).free();
-    LinearGuard::dismiss(pos_home).free();
     let mut fns_text_len = usize::try_from(text_cursor)
         .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
 
@@ -6128,7 +6122,9 @@ impl<'a> DeltaPlan<'a> {
             let Some(prev_slot) = prev.slot_of(m.symbol) else {
                 return Err(PatchSkipReason::FunctionSetChanged);
             };
-            if prev_slot.shared_slot || !m.record.relro().is_empty() || m.record.words() != 0 {
+            if prev_slot.shared_slot || !prev_slot.at.is_multiple_of(code_alignment(&m.record))
+                || !m.record.relro().is_empty() || m.record.words() != 0
+            {
                 return Err(PatchSkipReason::RelocLayoutChanged);
             }
             let raw_code = m.record.code();

@@ -10,7 +10,7 @@ use blaze_native::Platform as NativePlatform;
 use blaze_native::descriptor::{self, Descriptor, MAGIC};
 use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
 use blaze_native::layout::Layout;
-use blaze_own::{AVec, Alloc, Vec, cap::Vec as CapVec};
+use blaze_own::{AVec, Vec, cap::Vec as CapVec};
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, Reloc, RelocKind, declare, encode,
     read, seal,
@@ -104,6 +104,62 @@ fn machine_cfi_participates_in_optimized_folding() {
     assert_eq!(home("main"), home("same"));
     assert_ne!(home("main"), home("with_lsda"));
     with alloc = alloc { laid.free() };
+}
+
+/// Change one alignment at a time. Read each function's actual relro
+/// address from its relocated instructions, independent of layout order.
+#[test]
+fn record_alignment_participates_in_optimized_folding_and_placement() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let record = |code_align: u8, relro_align: u8| {
+        let mut e = Emitted::new_in(alloc);
+        code_of(&mut e, &[ADRP_X0, ADD_X0, RET]);
+        e.code_align = code_align;
+        e.relro_align = relro_align;
+        e.relro.resize(16, 0x5A);
+        e.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: 0 });
+        e.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: OWN_RELRO, addend: 0 });
+        sealed(e)
+    };
+    let ordinary = record(6, 6);
+    let code_page = record(MOST_PART_ALIGN, 6);
+    let relro_page = record(6, MOST_PART_ALIGN);
+    let members = [
+        ("entry", &ordinary),
+        ("twin", &ordinary),
+        ("code", &code_page),
+        ("relro", &relro_page),
+    ]
+    .map(|(name, bytes)| Member {
+        symbol: sym(name),
+        record: read(bytes).unwrap(),
+        tier: Some(Tier::Optimized),
+    });
+
+    assert!(!elf::plan().text_at.is_multiple_of(64), "ELF needs an initial alignment gap");
+    for plan in [macho::plan(), elf::plan()] {
+        let laid = lay_out(&members, &[], sym("entry"), None, plan, 0, alloc).unwrap();
+        let homes = |name: &str| {
+            let at = laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
+            let off = at - laid.text_at;
+            let data = adrp_add_target(read32(&laid.text, off), read32(&laid.text, off + 4), at).unwrap();
+            assert!(at.is_multiple_of(64) && data.is_multiple_of(64));
+            assert_eq!(laid.konst[(data - laid.const_at) as usize], 0x5A);
+            (at, data)
+        };
+        let base = homes("entry");
+        assert_eq!(homes("twin"), base);
+        assert_eq!(laid.placed.iter().filter(|p| p.folded).count(), 1);
+        let code = homes("code");
+        let relro = homes("relro");
+        assert!(code.0.is_multiple_of(1u64 << MOST_PART_ALIGN));
+        assert!(relro.1.is_multiple_of(1u64 << MOST_PART_ALIGN));
+        for (a, b) in [(base, code), (base, relro), (code, relro)] {
+            assert_ne!(a.0, b.0, "different records must have distinct code");
+            assert_ne!(a.1, b.1, "different records must have distinct relro");
+        }
+        with alloc = alloc { laid.free() };
+    }
 }
 
 fn sym(name: &str) -> Symbol {

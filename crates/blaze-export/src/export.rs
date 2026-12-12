@@ -24,7 +24,7 @@ use crate::input::{
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, LayoutEntry, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
     SlotExportContext, SlotTable, TextEmitPlan, TlsPlan, count_shared_stencils as layout_count_shared_stencils, dedup_by,
-    hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
+    code_alignment, hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
     relocate_delta_slot_bytes,
 };
 use crate::native_merge::{self, MergeError};
@@ -1732,6 +1732,9 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
         };
         if prev_slot.shared_slot {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }));
+        }
+        if !prev_slot.at.is_multiple_of(code_alignment(&record)) {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol }));
         }
         if record.position_slots() != 0 {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::UnresolvedPosition { symbol }));
