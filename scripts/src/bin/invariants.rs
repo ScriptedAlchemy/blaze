@@ -82,6 +82,7 @@ use blaze_script::{
     input::{self, Fields, Input, InputError},
     json,
     pystr::{lstrip, splitlines, strip},
+    ratchet::Workspaces,
     read_text,
     regex::Regex,
 };
@@ -686,19 +687,23 @@ fn claims_json(found: &Found) -> String {
     json::to_string_pretty(&all)
 }
 
+/// A root exclusion can move a crate to the apps workspace. Only directories
+/// outside both workspaces lack a test owner.
+fn held_source(workspaces: &Workspaces, path: &str) -> bool {
+    let parts: Vec<String> = path.split('/').map(str::to_owned).collect();
+    workspaces.holds_file(&parts)
+}
+
 fn find(p: &Patterns, root: &Path) -> Found {
     let root_arg = root.to_string_lossy();
     let listed = match git(root, &["-C", root_arg.as_ref(), "ls-files", "crates/*.rs", "harness/*.rs"]) {
         Ok(out) => out,
         Err(e) => fail(SCRIPT, &e),
     };
-    // A directory the root manifest's `[workspace]` excludes is not built or tested here, so
-    // no control of its could run: its claims are not this workspace's.
-    let manifest = read_text(&root.join("Cargo.toml")).unwrap_or_else(|| fail(SCRIPT, "the root Cargo.toml does not read"));
-    let excluded = blaze_script::ratchet::Members::of(&manifest).exclude;
+    let workspaces = Workspaces::load(SCRIPT, root);
     let mut listed: Vec<&str> = splitlines(&listed)
         .into_iter()
-        .filter(|path| !excluded.iter().any(|dir| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/'))))
+        .filter(|path| held_source(&workspaces, path))
         .collect();
     listed.sort_unstable();
     let n = listed.len();
@@ -936,6 +941,16 @@ fn scanned(p: &Patterns, path: &str, text: &str) -> (Vec<Entry>, Vec<String>) {
 }
 
 fn selftest(p: &Patterns) {
+    let manifest = "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/fmt\", \"crates/harness\"]\n";
+    let apps = "[workspace]\nmembers = [\"../crates/fmt\", \"../crates/harness/ui\"]\n";
+    let root_only = Workspaces::of(manifest, None);
+    let both = Workspaces::of(manifest, Some(apps));
+    expect(held_source(&both, "crates/core/src/lib.rs"), "root workspace test");
+    for path in ["crates/fmt/tests/layout.rs", "crates/harness/ui/src/tests.rs"] {
+        expect(!held_source(&root_only, path), "excluded with no second owner");
+        expect(held_source(&both, path), "apps workspace supplies the test owner");
+    }
+    expect(!held_source(&both, "crates/harness/vendor/src/tests.rs"), "neither workspace owns a vendored test");
     let text = "use x;\n\n\
         /// The invariant: a read hands back the bytes put,\n\
         /// whatever the faults.\n\
