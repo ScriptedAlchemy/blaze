@@ -634,6 +634,12 @@ impl Outline<'_> {
         &self.items
     }
 
+    /// Top-level entries in source order with the sibling key counted by
+    /// [`Item::disambiguator`]. An impl's key uses its header without outer attributes.
+    pub fn keyed_roots(&self) -> impl Iterator<Item = (ContentId, &Item)> + '_ {
+        self.keys.iter().map(move |&(index, key)| (key, self.item(index)))
+    }
+
     /// The file's surface: what name resolution reads of it, never a body or a type. For each
     /// entry outside a function's body, in order, its kind, its parent's place and its names
     /// digest ([`Outline::names_digest`]: name, visibility, attributes, a struct's or variant's

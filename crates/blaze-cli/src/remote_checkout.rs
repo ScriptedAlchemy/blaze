@@ -435,7 +435,6 @@ fn fetch_github_pack_v2_into_codedb(
         Some(home),
         commit_oid,
         pack_bytes.as_slice(),
-        repo,
         heap,
     )
     .map_err(|why| RemoteCheckoutError::Unpack {

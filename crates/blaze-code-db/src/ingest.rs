@@ -46,12 +46,12 @@ use crate::store::{CodeDb, CodeDbTx, read_asset_bytes};
 
 const DOMAIN_CRATE_KEY: &str = "blaze-code-db v1 crate-key";
 const DOMAIN_ITEM_KEY: &str = "blaze-code-db v1 item-key";
-const DOMAIN_CHAIN_KEY: &str = "blaze-code-db v1 item-chain-key";
+const DOMAIN_SIBLING_KEY: &str = "blaze-code-db v1 sibling-key";
 const ITEM_META_MAGIC: [u8; 4] = *b"BZIM";
 
-/// Namespace for snapshots indexed by source revision. Earlier snapshots used the
-/// display name alone for impls and cannot supply keys for a live item comparison.
-pub const SOURCE_INDEX_VERSION: &str = "v2";
+/// Namespace for snapshots indexed by source revision. A live comparison needs
+/// the same sibling keys and crate names on both sides of the edit.
+pub const SOURCE_INDEX_VERSION: &str = "v3";
 
 /// Input file passed to [`import_workspace`].
 #[derive(Clone, Copy, Debug)]
@@ -178,7 +178,7 @@ fn read_len_str<'b>(bytes: &'b [u8], cur: &mut usize) -> Option<&'b str> {
 
 enum ItemIdentity<'a> {
     Named { name: &'a str, disambiguator: u32 },
-    Chain(ContentId),
+    Sibling { key: ContentId, disambiguator: u32 },
 }
 
 /// Derives the key of a named item whose Merkle kind preserves its source kind.
@@ -196,7 +196,7 @@ fn item_key(crate_name: &str, module_path: &str, kind: ItemKind, identity: ItemI
     let crate_hash = blaze_blake3::derive_key(DOMAIN_CRATE_KEY, crate_name.as_bytes());
     let mut h = Hasher::new_derive_key(match identity {
         ItemIdentity::Named { .. } => DOMAIN_ITEM_KEY,
-        ItemIdentity::Chain(_) => DOMAIN_CHAIN_KEY,
+        ItemIdentity::Sibling { .. } => DOMAIN_SIBLING_KEY,
     });
     h.update(&crate_hash);
     h.update(&(module_path.len() as u32).to_le_bytes());
@@ -208,8 +208,9 @@ fn item_key(crate_name: &str, module_path: &str, kind: ItemKind, identity: ItemI
             h.update(name.as_bytes());
             h.update(&disambiguator.to_le_bytes());
         }
-        ItemIdentity::Chain(chain) => {
-            h.update(&chain.0);
+        ItemIdentity::Sibling { key, disambiguator } => {
+            h.update(&key.0);
+            h.update(&disambiguator.to_le_bytes());
         }
     }
     let mut raw = h.finalize();
@@ -389,7 +390,7 @@ fn parse_rust_file_into<'id, A: Allocator>(
         move |v: CompactVec<usize>| v.drop_with(handle),
     );
 
-    for (_idx, item) in outline.children(None) {
+    for (sibling, item) in outline.keyed_roots() {
         let full_text = item.range.of(source);
         // Preserve order-sensitive declarations (`use`, `extern crate`, `macro_rules!`,
         // `#[macro_use] mod`, external `mod foo;`, top-level macro calls) in `ordered_prelude`.
@@ -487,13 +488,16 @@ fn parse_rust_file_into<'id, A: Allocator>(
             move |v: CompactVec<u8>| v.drop_with(handle),
         );
 
-        // The outline counts equal heads for unnamed siblings. Two different impls can
-        // both be numbered zero and have the same display name (e.g. IntoIterator for
-        // &T and &mut T). Keep the head and ordinal together in the parser's chain.
-        // A union and a trait alias also lose their source kind in the Merkle format.
+        // Pair each ordinal with exactly the key it counts. Different impl heads can
+        // share a display name and ordinal, while doc edits change the signature hash.
+        // The sibling key also preserves source kinds narrowed by the Merkle format.
         let key = if item.name.is_none() || matches!(item.detail, ItemDetail::Union | ItemDetail::TraitAlias) {
-            let chain = blaze_file_items::item_chain(&outline, item, source);
-            item_key(crate_name, rel_path, merkle_kind, ItemIdentity::Chain(chain))
+            item_key(
+                crate_name,
+                rel_path,
+                merkle_kind,
+                ItemIdentity::Sibling { key: sibling, disambiguator: item.disambiguator },
+            )
         } else {
             derive_item_key(
                 crate_name,
@@ -1826,7 +1830,9 @@ pub fn import_git_pack_into_tx<'id, A: Allocator>(
     Ok((snap, trailers))
 }
 
-fn infer_crate_name<'a>(rel_path: &'a str, fallback: &'a str) -> &'a str {
+/// The crate directory in `crates/<name>/…`, or the caller's workspace name
+/// for paths outside that convention. Pack ingest and live edits must agree.
+pub fn infer_crate_name<'a>(rel_path: &'a str, fallback: &'a str) -> &'a str {
     if let Some(rest) = rel_path.strip_prefix("crates/")
         && let Some(slash) = rest.find('/')
         && slash > 0

@@ -23,7 +23,7 @@ use std::sync::{Arc, RwLock};
 use blaze_code_db::{
     BaseTree as CodeDbBaseTree, CodeDb, CodeDbConfig, CodeDbError, FileDelta, IngestOpts, LtHash,
     OverlayStats, RustFile, SnapshotDigest, WorkspaceFile, WorkspaceOverlay,
-    import_git_pack_into_tx, import_workspace, ingest::SOURCE_INDEX_VERSION,
+    import_git_pack_into_tx, import_workspace, ingest::{SOURCE_INDEX_VERSION, infer_crate_name},
 };
 use blaze_core::DirName;
 use blaze_git::Oid;
@@ -41,6 +41,10 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
 use crate::sweep;
+
+/// Remote snapshots are shared by commit across forks. Use the same root name
+/// for the initial pack and every later edit, independent of the repository URL.
+const WORKSPACE_CRATE: &str = "workspace";
 
 /// Minimum preallocated 4 KiB pages for a local `blaze-code-db` block container (4 MiB).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -336,7 +340,6 @@ impl SourceTree {
         home_dir: Option<&str>,
         commit_oid: Oid,
         pack_bytes: &[u8],
-        default_crate_name: &str,
         heap: &'static Heap,
     ) -> Result<Self, String> {
         let hex_bytes = commit_oid.hex();
@@ -347,16 +350,9 @@ impl SourceTree {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some(home) => {
                 let db_path = remote_codedb_file_path(home, sha_hex);
-                import_pack_into_mapped_file(
-                    &db_path,
-                    &ref_name,
-                    commit_oid,
-                    pack_bytes,
-                    default_crate_name,
-                    heap,
-                )?
+                import_pack_into_mapped_file(&db_path, &ref_name, commit_oid, pack_bytes, heap)?
             }
-            _ => import_pack_into_sim_db(&ref_name, commit_oid, pack_bytes, default_crate_name, heap)?,
+            _ => import_pack_into_sim_db(&ref_name, commit_oid, pack_bytes, heap)?,
         };
         let snapshot = base.snapshot;
         Ok(Self::from_base(TreeSource::RemotePack { commit_oid, snapshot }, base, false, true))
@@ -1128,7 +1124,6 @@ fn import_pack_into_mapped_file(
     ref_name: &str,
     commit_oid: Oid,
     pack_bytes: &[u8],
-    default_crate_name: &str,
     heap: &'static Heap,
 ) -> Result<BaseTree, String> {
     if let Some(parent) = std::path::Path::new(db_path).parent() {
@@ -1144,21 +1139,20 @@ fn import_pack_into_mapped_file(
     let sys_path = blaze_sys::Path::new(&cpath);
     let io = bstd::block::MappedFileIo::open_or_create(sys_path, min_pages)
         .map_err(|e| format!("open codedb `{db_path}`: {e}"))?;
-    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, default_crate_name, heap)
+    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, heap)
 }
 
 fn import_pack_into_sim_db(
     ref_name: &str,
     commit_oid: Oid,
     pack_bytes: &[u8],
-    default_crate_name: &str,
     heap: &'static Heap,
 ) -> Result<BaseTree, String> {
     let pages = (((pack_bytes.len() as u64).saturating_mul(4) / 4096).saturating_add(128))
         .clamp(256, SIM_CODEDB_BLOCKS);
     let io = SimBlockIo::new_4k(Blocks(pages), 0, heap.alloc())
         .map_err(|e| format!("SimBlockIo::new_4k: {e}"))?;
-    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, default_crate_name, heap)
+    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, heap)
 }
 
 fn import_pack_over_io<B: bstd::block::BlockIoExt>(
@@ -1166,7 +1160,6 @@ fn import_pack_over_io<B: bstd::block::BlockIoExt>(
     ref_name: &str,
     commit_oid: Oid,
     pack_bytes: &[u8],
-    default_crate_name: &str,
     heap: &'static Heap,
 ) -> Result<BaseTree, String> {
     with_brand(|brand| {
@@ -1180,7 +1173,7 @@ fn import_pack_over_io<B: bstd::block::BlockIoExt>(
             let imported = import_git_pack_into_tx(
                 &mut tx,
                 pack_bytes,
-                default_crate_name,
+                WORKSPACE_CRATE,
                 IngestOpts { preserve_origin_map: true, ..IngestOpts::DEFAULT },
                 &alloc,
             );
@@ -1305,10 +1298,7 @@ fn inferred_rust_file(path: &str) -> Option<RustFile<'_>> {
     if !path.ends_with(".rs") {
         return None;
     }
-    let crate_name = path
-        .strip_prefix("crates/")
-        .and_then(|path| path.split_once('/'))
-        .map_or("workspace", |(name, _)| name);
+    let crate_name = infer_crate_name(path, WORKSPACE_CRATE);
     Some(RustFile { crate_name, edition: Edition::E2024 })
 }
 
@@ -1422,7 +1412,7 @@ mod tests {
         }), 1);
         // Move the distinct heads past one another. The two equal Lock heads
         // keep their relative order and the first one's method alone changes.
-        let edited = b"
+        let edited = "
             impl<T> Visit for &mut Bag<T> {}
             impl<T> Visit for &Bag<T> {}
             impl<T> Compare<[T]> for Bag<T> {}
@@ -1431,12 +1421,24 @@ mod tests {
             impl<T> Lock<T> { fn read() -> u8 { 2 } }
             impl<T> Lock<T> { fn write() {} }
         ";
-        tree.apply_workspace_edit(path, edited, None).expect("index the edited impl");
-        assert_eq!(tree.drain_deltas(|row| {
-            assert_eq!(row.items.len(), 1);
-            let change = row.items[0];
-            assert_ne!(change.before.expect("existing impl"), change.after.expect("same key after edit"));
-        }), 1);
+        let read = "impl<T> Lock<T> { fn read()";
+        let documented = edited.replace(read, &format!("/// Read the lock.\n            {read}"));
+        let attributed = documented.replace(read, &format!("#[allow(dead_code)]\n            {read}"));
+        let mut previous = None;
+        for source in [edited, documented.as_str(), attributed.as_str()] {
+            tree.apply_workspace_edit(path, source.as_bytes(), None).expect("index the edited impl");
+            assert_eq!(tree.drain_deltas(|row| {
+                assert_eq!(row.items.len(), 1);
+                let change = row.items[0];
+                let before = change.before.expect("existing impl");
+                let after = change.after.expect("same key after edit");
+                assert_ne!(before, after);
+                if let Some(prior) = previous {
+                    assert_eq!((change.key, before), prior);
+                }
+                previous = Some((change.key, after));
+            }), 1);
+        }
     }
 
     #[test]
@@ -1771,7 +1773,7 @@ mod tests {
 
         let commit_oid = Oid([0xab; 20]);
         let tree = Arc::new(
-            SourceTree::open_or_import_remote_pack(None, commit_oid, &pack_bytes, "demo", heap)
+            SourceTree::open_or_import_remote_pack(None, commit_oid, &pack_bytes, heap)
                 .expect("stream PACK v2 into blaze-code-db BaseTree"),
         );
         assert!(
@@ -1818,6 +1820,18 @@ mod tests {
             "remote BaseTree src/lib.rs must preserve semantic items: {remote_text:?}"
         );
 
+        // src/helper.rs is outside crates/. Its first edit must retain the pack's key.
+        tree.apply_workspace_edit("src/helper.rs", b"pub fn value() -> u32 { 43 }\n", None)
+            .expect("edit a packed workspace file");
+        assert_eq!(tree.drain_deltas(|row| {
+            assert_eq!(row.path, "src/helper.rs");
+            assert_eq!(row.items.len(), 1);
+            let change = row.items[0];
+            let before = change.before.expect("packed function");
+            let after = change.after.expect("same function after the edit");
+            assert_eq!(before.surface, after.surface);
+            assert_ne!(before.body, after.body);
+        }), 1);
         let stats = tree.stats_snapshot();
         assert!(stats.base_hits > 0, "Remote PACK v2 BaseTree hits MUST be > 0: {stats:?}");
         assert_eq!(stats.disk_fallbacks, 0, "Remote PACK v2 MUST do 0 disk fallbacks: {stats:?}");
