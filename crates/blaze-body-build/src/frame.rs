@@ -8,7 +8,7 @@ use blaze_body::{Block as BodyBlock, BlockKind as BodyKind, Local, LocalKind, Op
 use blaze_build::cabi::{self, CAbiError, Class};
 use blaze_build::drop_facts::needs_drop;
 use blaze_build::intrinsics::{lir, resize_in};
-use blaze_build::layout::{LayoutCx, LayoutError, LayoutId, Prim, Variants};
+use blaze_build::layout::{LayoutCx, LayoutError, LayoutId, Layouts, Prim, Variants};
 use blaze_build::{Abi, Instance, Panic, abi};
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, Ext, SlotKind};
@@ -468,49 +468,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         if matches!(abi, Abi::Rust | Abi::RustCall) {
             return self.pass_of(g).map(AbiPass::Plain);
         }
-        let stmt = self.stmt;
-        let refuse = |why| BuildError::CAbi { stmt, why };
-        let id = self.layout(g)?;
-        let class = {
-            let mut cx = LayoutCx { ground: &mut *self.subst.ground, facts: self.adts.facts(), scratch: self.subst.scratch };
-            cabi::class_of(&mut self.layouts, g, &mut cx, self.alloc)
-        };
-        let class = class.map_err(|error| match error {
-            CAbiError::Layout(error) => BuildError::Layout { stmt, error },
-            CAbiError::Refused { why, .. } => refuse(why),
-            CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
-        })?;
-        let l = *self.layouts.get(id);
-        Ok(match class {
-            Class::Ignore => AbiPass::Plain(Pass::Ignore),
-            Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
-            Class::Int { size, signed } => {
-                let ext = match (size < 4, signed) {
-                    (true, true) => Ext::Sext,
-                    (true, false) => Ext::Zext,
-                    (false, _) => Ext::None,
-                };
-                let s = l.scalar.ok_or(self.malformed("a C integer class of a type with no scalar"))?;
-                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext, agg: false })
-            }
-            Class::Float { .. } => {
-                let s = l.scalar.ok_or(self.malformed("a C float class of a type with no scalar"))?;
-                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false })
-            }
-            Class::Hfa { count, size } => classify_hfa(count, size, l.size, l.align, refuse)?,
-            Class::Composite { size, align } if size > 16 => {
-                let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                AbiPass::Plain(Pass::Memory { size, align })
-            }
-            Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
-            Class::Composite { size, .. } => match self.pass_of(g)? {
-                wide @ Pass::Wide { .. } => AbiPass::Plain(wide),
-                _ => {
-                    let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                    AbiPass::Plain(Pass::Words { size })
-                }
-            },
-        })
+        let mut cx = LayoutCx { ground: self.subst.ground, facts: self.adts.facts(), scratch: self.subst.scratch };
+        AbiPass::for_c(&mut self.layouts, g, &mut cx, self.alloc, self.stmt)
     }
 
     /// How ground type `g` crosses a call of `abi` (`Rust`, `RustCall`, or `C`), matching
@@ -521,7 +480,64 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             AbiPass::Hfa { ty, count } => Ok(Pass::Hfa { ty, count }),
         }
     }
+}
 
+impl AbiPass {
+    /// A C signature must agree at the function entry, each call and any intervening shim.
+    pub(crate) fn for_c<A: Allocator + Copy>(
+        layouts: &mut Layouts<A>,
+        ty: PTy,
+        cx: &mut LayoutCx<'_, '_>,
+        alloc: A,
+        stmt: Option<blaze_body::Stmt>,
+    ) -> Result<Self, BuildError> {
+        let refuse = |why| BuildError::CAbi { stmt, why };
+        let id = layouts.of(ty, cx).map_err(|error| BuildError::Layout { stmt, error })?;
+        let class = cabi::class_of(layouts, ty, cx, alloc).map_err(|error| match error {
+            CAbiError::Layout(error) => BuildError::Layout { stmt, error },
+            CAbiError::Refused { why, .. } => refuse(why),
+            CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
+        })?;
+        let l = layouts.get(id);
+        Ok(match class {
+            Class::Ignore => AbiPass::Plain(Pass::Ignore),
+            // Keep i128 and u128 as one I128. The emitter places the entire pair in
+            // registers or on the stack according to the target's alignment rules.
+            Class::Int { size, signed } => {
+                let ext = match (size < 4, signed) {
+                    (true, true) => Ext::Sext,
+                    (true, false) => Ext::Zext,
+                    (false, _) => Ext::None,
+                };
+                let s = l.scalar.ok_or(BuildError::Malformed { stmt, what: "a C integer class of a type with no scalar" })?;
+                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext, agg: false })
+            }
+            Class::Float { .. } => {
+                let s = l.scalar.ok_or(BuildError::Malformed { stmt, what: "a C float class of a type with no scalar" })?;
+                AbiPass::Plain(Pass::Scalar { ty: lir(s.prim).0, ext: Ext::None, agg: false })
+            }
+            Class::Hfa { count, size } => classify_hfa(count, size, l.size, l.align, refuse)?,
+            Class::Composite { size, align } if size > 16 => {
+                let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
+                AbiPass::Plain(Pass::Memory { size, align })
+            }
+            Class::Composite { align: 4.., .. } => return Err(refuse("a 16-byte-aligned composite (an even register pair)")),
+            Class::Composite { size, .. } => {
+                let pass = l.rust_pass(cx.ground.view())
+                    .map_err(|why| BuildError::Layout { stmt, error: LayoutError { ty, why } })?;
+                match pass {
+                    wide @ Pass::Wide { .. } => AbiPass::Plain(wide),
+                    _ => {
+                        let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
+                        AbiPass::Plain(Pass::Words { size })
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
     /// Reads `size` (1..=8) bytes at `ptr + off + start` (aligned to `align`) into a zero-extended
     /// `i64` using power-of-two loads that never read past the value.
     pub(crate) fn read_word(&mut self, ptr: Value, off: i32, start: u32, size: u32, align: u8) -> Result<Value, BuildError> {

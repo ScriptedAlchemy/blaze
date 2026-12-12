@@ -496,6 +496,74 @@ fn overflow_checks_off_elides_add_overflow_assert() {
     assert_eq!(returned(out), [Val::Int(u128::from(i64::MIN.cast_unsigned()))]);
 }
 
+#[test]
+fn c_abi_wide_integers_stay_one_scalar_in_bodies_calls_and_shims() {
+    use blaze_lir::func::{Ext, ParamKind, Sig, SigId};
+    use blaze_lir::{Op, Ty};
+    use blaze_typeck::{FnPtrHeader, UintTy};
+
+    fn check_sig(sig: Sig<'_>) {
+        assert_eq!(sig.conv, Conv::C as u8);
+        assert_eq!(sig.params.len(), 1);
+        assert_eq!(sig.rets.len(), 1);
+        for p in [sig.params[0], sig.rets[0]] {
+            assert_eq!(Ty(p.ty), Ty::I128);
+            assert_eq!(p.kind, ParamKind::Value as u8);
+            assert_eq!(p.ext, Ext::None as u8);
+        }
+    }
+
+    let mut world = RichWorld::base();
+    world.abi = Abi::C;
+    world.callee_abi = Abi::C;
+    for node in [PNode::Int(IntTy::I128), PNode::Uint(UintTy::U128)] {
+        let mut types = PortableTys::new_in(heap());
+        let wide = types.intern(node).unwrap(); // t0
+        let lower = |text: &str, item: ItemKey| {
+            let body = blaze_body::text::parse(text, heap()).unwrap();
+            let mut ground = PortableTys::new_in(heap());
+            let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap() };
+            build(blaze_body::verify(&body).unwrap(), types.view(), item, &mut subst, &world, heap()).unwrap()
+        };
+        let callee = lower("\
+local _0: t0 return
+local _1: t0 arg 0
+bb0:
+  _0 = copy _1
+  return
+", CALLEE);
+        let caller = lower("\
+local _0: t0 return
+local _1: t0 arg 0
+bb0:
+  call fn k7<0,0>(copy _1) -> _0 then bb1 unwind continue
+bb1:
+  return
+", ITEM);
+        let view = callee.func.view();
+        check_sig(view.sig(SigId(view.head.sig)));
+        let bodies = One { callee: view };
+        for bits in [0, 1u128 << 127, 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef, u128::MAX] {
+            let args = [Val::Int(bits)];
+            let out = run_calls_in(caller.func.view(), BodyId([0; 32]), &args, 1000, &bodies, heap()).unwrap();
+            assert_eq!(returned(out), args);
+        }
+
+        let header = FnPtrHeader { abi: blaze_typeck::Abi::C, ..FnPtrHeader::RUST };
+        let signature = types.intern_list(&[wide, wide]).unwrap();
+        let pointer = types.intern(PNode::FnPtr(signature, header)).unwrap();
+        let fields = types.intern_list(&[wide]).unwrap();
+        let tuple = types.intern(PNode::Tuple(fields)).unwrap();
+        let mut subst = Subst { args: &[], ground: &mut types, scratch: heap() };
+        let shim = crate::build_fn_shim(pointer, tuple, blaze_build::FnTrait::FnOnce, None, &mut subst, &world, heap()).unwrap();
+        let view = shim.func.view();
+        let call = (0..view.len()).find(|&i| view.op(i) == Op::CallIndirect).expect("FnOnce calls the C pointer");
+        let mut operands = view.operands(call);
+        let _callee = operands.value();
+        check_sig(view.sig(operands.sig()));
+    }
+}
+
 /// `extern "C"` functions and calls handle both small composites (`Pass::Words` in 1-2 `i64`
 /// registers) and >16-byte composites (`Pass::Memory` `byval`/`sret`).
 #[test]
