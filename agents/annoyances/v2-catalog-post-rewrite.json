@@ -2,7 +2,7 @@
   "id": "v2-catalog-post-rewrite",
   "date": "2026-11-21",
   "who": "GPT-6 Astra Pro, repair_catalogs lane",
-  "where": "docs/v2/plan/design/caches.md; scripts/layouts.txt; crates/hir-ty-codegen/fncache.rs; CI job 137071597006",
+  "where": "docs/plan/design/caches.md; scripts/layouts.txt; crates/hir-ty-codegen/fncache.rs; CI job 137071597006",
   "what": "The native domain check reported 343 findings and the layout check 122 after the upstream item-layer rewrite. The inventories still named deleted daemon/query producers while omitting replacement libraries. The only reported changed persisted constant, fncache FORMAT 1 to 2 against the PR base, had no previous-format control.",
   "cost": "Both strict native gates failed after the validation tools were successfully restored; documentation describing deleted cache producers also remained misleading.",
   "cause": "Source declarations and their handwritten inventories evolved separately. The function-cache key constructor was embedded in a compiler module whose front-end dependencies are now parked, preventing a focused active-library test of its namespace boundary.",

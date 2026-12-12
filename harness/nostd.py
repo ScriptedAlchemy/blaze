@@ -1,5 +1,5 @@
 """nostd.py: the check of ledger row S4 ("bstd is `#![no_std]` with its own sys and runtime; no
-blaze crate links Rust's std"), and its progress meter (docs/v2/plan/design/sys.md, "Migration").
+blaze crate links Rust's std"), and its progress meter (docs/plan/design/sys.md, "Migration").
 
     uv run --frozen python harness/nostd.py '{"command": "check"}'
     uv run --frozen python harness/nostd.py '{"command": "progress"}'
