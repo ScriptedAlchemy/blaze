@@ -1,5 +1,5 @@
-//! The toolchain's shelf as this binary reads it (docs/v2/plan/design/toolchain.md, section 2):
-//! `<home>/.blaze/v2/toolchain/`, one file per record named by its 64-hex digest. The home and
+//! The toolchain's shelf as this binary reads it (docs/plan/design/toolchain.md, section 2):
+//! `<home>/.blaze/toolchain/`, one file per record named by its 64-hex digest. The home and
 //! the start folder are driver facts `main` passes in; neither enters a key or a record. The
 //! shelf is reached read-only: under the start folder through its `Dir`, else through the one
 //! [`Ancestor`] that holds it (the nearest folder above the start that is above the shelf too),
@@ -17,6 +17,15 @@ use bstd::path::Path;
 
 /// The shelf's folder beneath the home (blaze-toolchain's, which its errors name).
 pub const SHELF: &str = blaze_toolchain::shelf::HOME_SHELF;
+
+/// Windows display spelling of [`SHELF`] for human-facing [`ShelfError::place`] diagnostics.
+const WINDOWS_SHELF: &str = ".blaze\\toolchain";
+
+fn shelf_place_parts(home: &str) -> (&str, char, &'static str) {
+    let trimmed = home.trim_end_matches(['/', '\\']);
+    let use_backslash = cfg!(windows) || trimmed.contains('\\');
+    if use_backslash { (trimmed, '\\', WINDOWS_SHELF) } else { (trimmed, '/', SHELF) }
+}
 
 /// Why the shelf's folder could not be reached: the folder, as a person would look for it,
 /// and what was said.
@@ -87,7 +96,10 @@ impl<'c, 'f> HomeShelf<'c, 'f> {
     /// The shelf under `home` (absolute, as the driver gave it), through the effect layer's
     /// home capability (`Fs::home`): the one way a command reaches a folder outside its root.
     pub fn open(cx: &'c Cx, fs: &Fs, home: &str, frame: &'f Frame) -> Result<HomeShelf<'c, 'f>, ShelfError> {
-        let place = format!("{}/{SHELF}", home.trim_end_matches('/'));
+        let (trimmed, sep, shelf) = shelf_place_parts(home);
+        let mut place = trimmed.to_owned();
+        place.push(sep);
+        place.push_str(shelf);
         let failed = |said: String| ShelfError { place: place.clone(), said };
         let folder = Path::new(SHELF).map_err(|e| failed(format!("{e}")))?;
         let dir = fs.home(cx, home, &folder).map_err(|e| failed(format!("{e}")))?.read_only();
@@ -189,5 +201,15 @@ mod tests {
         let held = home.read(&small_name, small.len() as u64).expect("the small file");
         assert!(!held.mapped(), "a file of 100 bytes is read into the frame");
         assert_eq!(held.as_ref(), &small[..]);
+    }
+
+    #[test]
+    fn format_shelf_place_handles_posix_and_windows_homes() {
+        assert_eq!(shelf_place_parts(r"C:\Users\runneradmin"), (r"C:\Users\runneradmin", '\\', WINDOWS_SHELF));
+        assert_eq!(shelf_place_parts(r"C:\Users\runneradmin\"), (r"C:\Users\runneradmin", '\\', WINDOWS_SHELF));
+        if !cfg!(windows) {
+            assert_eq!(shelf_place_parts("/u/me"), ("/u/me", '/', SHELF));
+            assert_eq!(shelf_place_parts("/u/me/"), ("/u/me", '/', SHELF));
+        }
     }
 }

@@ -35,7 +35,7 @@ use bstd::fs::{Dir, EntryKind, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
-use blaze_own::{AString, AVec, Alloc, Texts, Vec};
+use blaze_own::{AString, AVec, Alloc, FrameTexts, Vec};
 
 use crate::CliError;
 use crate::sweep::{ABSENT, Leaf, LeafKind, Listing, Plant, Rows, Stamp, Stamps, dir_stamp, listing_id, look};
@@ -103,8 +103,15 @@ pub(crate) fn walked<'f>(cx: &Cx, root: &Dir<ReadWrite>, at: &str, place: InPack
     package_listing(&listed, at, place, frame, |_| {}).map(Some)
 }
 
-fn package_listing<'f>(listed: &bstd::fs::Entries, at: &str, place: InPackage, frame: &'f Frame, mut skipped: impl FnMut(&str)) -> Result<Listing<'f>, CliError> {
-    let mut names: Texts<&'f Frame> = Texts::new_in(frame);
+fn package_listing<'f>(
+    listed: &bstd::fs::Entries,
+    at: &str,
+    place: InPackage,
+    frame: &'f Frame,
+    mut skipped: impl FnMut(&str),
+) -> Result<Listing<'f>, CliError> {
+    let arena = frame.arena();
+    let mut names: FrameTexts<'f> = FrameTexts::new();
     let mut dirs: Vec<bool, &'f Frame> = Vec::new_in(frame);
     for i in 0..listed.len() {
         let name = listed.name(i);
@@ -121,7 +128,7 @@ fn package_listing<'f>(listed: &bstd::fs::Entries, at: &str, place: InPackage, f
             skipped(name);
             continue;
         }
-        names.push(name);
+        names.push(&arena, name);
         dirs.push(is_dir);
     }
     Ok(Listing { names, dirs })
@@ -333,7 +340,9 @@ pub(crate) fn read_row(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, dir
 
 /// Like [`read_row`], tagging every emitted `MacroFolder`, `MacroFile`, and `MacroFiles` row
 /// with `extra_flags` (e.g. [`crate::sweep::POST_GRAPH_MACRO`] for post-graph registry/git
-/// proc-macro path closures kept out of `units_source` and `layout_moved`).
+/// proc-macro path closures kept out of `units_source` and `layout_moved`). Streams files in
+/// sorted path order through a single reused frame buffer into [`blaze_proc_macro::module::FilesHasher`]
+/// with zero global-heap copies of file contents.
 pub(crate) fn read_row_with_flags(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -344,15 +353,14 @@ pub(crate) fn read_row_with_flags(
     frame: &Frame,
 ) -> Result<(), CliError> {
     let cx = cx.span("macro files: read a member proc-macro crate's files whole, each with its stamp");
-    let mut files: std::vec::Vec<(String, std::vec::Vec<u8, Global>), Global> = std::vec::Vec::new_in(Global);
-    let mut folders: std::vec::Vec<String, Global> = std::vec::Vec::new_in(Global);
-    let mut bytes = Bytes::new_in(frame, "a member proc-macro crate's file");
-    folders.push(String::new());
+    let mut folders: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(frame);
+    let mut rel_paths: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(frame);
+    folders.push(blaze_own::String::new_in(frame));
     while let Some(rel) = folders.pop() {
-        let at = under(dir, &rel);
-        let stamp = dir_stamp(&cx, root, stamps, Plant::None, &at)?;
+        let at = under_in(dir, rel.as_str(), frame);
+        let stamp = dir_stamp(&cx, root, stamps, Plant::None, at.as_str())?;
         let listed = match stamp {
-            Some(_) => walked(&cx, root, &at, if rel.is_empty() { InPackage::Root } else { InPackage::Beneath }, frame)?,
+            Some(_) => walked(&cx, root, at.as_str(), if rel.is_empty() { InPackage::Root } else { InPackage::Beneath }, frame)?,
             None => None,
         };
         let Some(listed) = listed else {
@@ -361,28 +369,41 @@ pub(crate) fn read_row_with_flags(
                 rows.push(LeafKind::MacroFiles, ABSENT | extra_flags, dir, None, ContentId([0; 32]));
                 return Ok(());
             }
-            return Err(CliError::MacroFiles(MacroFilesError::Gone { at }));
+            return Err(CliError::MacroFiles(MacroFilesError::Gone { at: String::from(at.as_str()) }));
         };
         let (flags, id) = listing_id(Some(listed.entries()));
-        rows.push(LeafKind::MacroFolder, flags | extra_flags, &at, stamp.flatten(), id);
+        rows.push(LeafKind::MacroFolder, flags | extra_flags, at.as_str(), stamp.flatten(), id);
         for (name, is_dir) in listed.entries() {
-            let entry = if rel.is_empty() { String::from(name) } else { std::format!("{rel}/{name}") };
+            let entry = if rel.is_empty() {
+                blaze_own::String::from_str_in(name, frame)
+            } else {
+                let mut s = blaze_own::String::with_capacity_in(rel.len() + 1 + name.len(), frame);
+                s.push_str(rel.as_str());
+                s.push('/');
+                s.push_str(name);
+                s
+            };
             if is_dir {
                 folders.push(entry);
-                continue;
+            } else {
+                rel_paths.push(entry);
             }
-            let path = under(dir, &entry);
-            let Some((stamp, id)) = look(&cx, root, stamps, Plant::None, &path, None, &mut bytes)? else {
-                return Err(CliError::MacroFiles(MacroFilesError::Kind { at: path }));
-            };
-            rows.push(LeafKind::MacroFile, extra_flags, &path, stamp, id);
-            let mut held = std::vec::Vec::new_in(Global);
-            held.extend_from_slice(bytes.as_slice());
-            files.push((entry, held));
         }
     }
-    let hex = blaze_proc_macro::module::files_digest(&mut files);
-    let Some(digest) = digest_bytes(&hex) else {
+    rel_paths.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut hasher = blaze_proc_macro::module::FilesHasher::new();
+    let mut bytes = Bytes::new_in(frame, "a member proc-macro crate's file");
+    for entry in rel_paths.iter() {
+        let path = under_in(dir, entry.as_str(), frame);
+        bytes.clear();
+        let Some((stamp, id)) = look(&cx, root, stamps, Plant::None, path.as_str(), None, &mut bytes)? else {
+            return Err(CliError::MacroFiles(MacroFilesError::Kind { at: String::from(path.as_str()) }));
+        };
+        rows.push(LeafKind::MacroFile, extra_flags, path.as_str(), stamp, id);
+        hasher.update_file(entry.as_str(), bytes.as_slice());
+    }
+    let hex = hasher.finish_hex_in(frame);
+    let Some(digest) = digest_bytes(hex.as_str()) else {
         return Err(CliError::MacroFiles(MacroFilesError::Digest { dir: String::from(dir) }));
     };
     rows.push(LeafKind::MacroFiles, extra_flags, dir, None, ContentId(digest));
@@ -813,17 +834,18 @@ mod tests {
         write("pkg/src/lib.rs", b"pub fn lib() {}\n");
         write("pkg/target/out.bin", b"excluded by in_package");
 
+        let h = blaze_own::testing::heap();
         let wire_oracle = |entries: &[(&str, &[u8])]| -> String {
             let mut sorted = entries.to_vec();
             sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            let mut wire = std::vec::Vec::new_in(Global);
+            let mut wire = blaze_own::Vec::new_in(h.alloc());
             for (p, b) in sorted {
                 wire.extend_from_slice(p.as_bytes());
                 wire.push(0);
                 wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
                 wire.extend_from_slice(b);
             }
-            blaze_proc_macro::module::sha256_hex(&wire)
+            blaze_proc_macro::module::sha256_hex(wire.as_slice())
         };
 
         let out_frame = Frame::new(bstd::mem::Tag::Other).expect("out_frame");
@@ -866,7 +888,8 @@ mod tests {
         let out_frame = Frame::new(bstd::mem::Tag::Other).expect("out_frame");
         let mut io_scratch = Frame::new(bstd::mem::Tag::Other).expect("io_scratch");
         let root_ro = root_rw.read_only();
-        let mut digests = std::vec::Vec::new_in(Global);
+        let h = blaze_own::testing::heap();
+        let mut digests = blaze_own::Vec::new_in(h.alloc());
         for i in 0..8usize {
             let dir = std::format!("pkg{i}");
             let hex = package_files_digest_in_dir(&cx, &root_ro, &dir, &out_frame, &io_scratch).expect("digest");
@@ -890,5 +913,40 @@ mod tests {
             shared_frame.used()
         );
         assert!(digests.iter().all(|h| h.len() == 64 && *h == digests[0]));
+    }
+
+    #[test]
+    fn streaming_read_row_matches_files_digest_across_nested_dirs() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(44, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let root = fs.open_dir(&cx, &Path::new("ws").expect("ws")).expect("open ws");
+        let entries: &[(&str, &[u8])] = &[
+            ("Cargo.toml", b"[package]\nname = \"mac\"\nversion = \"0.1.0\"\n"),
+            ("src/a-b/x.rs", b"pub const DASH: u8 = 1;\n"),
+            ("src/a/x.rs", b"pub const SLASH: u8 = 2;\n"),
+            ("src/lib.rs", b"pub mod a;\n"),
+        ];
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
+        for &(rel, body) in entries {
+            let p = bstd::mem::format_in!(&frame, "mac/{rel}");
+            root.publish(&cx, &Path::new(p.as_str()).expect("path"), bstd::fs::Content::bytes(body), bstd::fs::Durable::No)
+                .expect("write");
+        }
+        root.publish(&cx, &Path::new("mac/target/ignored.rs").expect("path"), bstd::fs::Content::bytes(b"ignored"), bstd::fs::Durable::No)
+            .expect("write ignored");
+
+        let mut rows = Rows::new_in(&frame);
+        read_row(&cx, &root, &crate::sweep::FromMeta { swept_at_ns: 0 }, "mac", &mut rows, &frame).expect("read_row");
+        let got = member_hex(&rows, "mac").expect("mac MacroFiles row");
+
+        let mut hasher = blaze_proc_macro::module::FilesHasher::new();
+        for &(rel, body) in entries {
+            hasher.update_file(rel, body);
+        }
+        let digest = hasher.finish();
+        let mut hex_buf = [0u8; 64];
+        let want = blaze_hex::encode_into(&digest, &mut hex_buf).expect("hex");
+        bstd::test::assert_eq!(got, want, "streaming read_row must produce the exact files_digest wire hash");
     }
 }

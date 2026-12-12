@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/v2/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/v2/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix store bugs immediately as P0), defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration and bug diagnosis (escalating to `medium`/`high` only when stuck on a hard bug; zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English (giving probabilities or ranges only when asked for an estimate or forecast). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -10,60 +10,176 @@ description: "How to find out why a blaze run did what it did from what it recor
 ## ask-the-profile-first (rule 17)
 
 Every check already records each phase's tasks planned and entered, its wasted entries and why tasks
-were entered, in `.blaze/v2/profile.txt` in the checkout; `blaze run` writes its start to
-`.blaze/v2/start.txt`, and `--stats` prints one line at exit (a path that records nothing is
+were entered, in `.blaze/profile.txt` in the checkout; `blaze run` writes its start to
+`.blaze/start.txt`, and `--stats` prints one line at exit (a path that records nothing is
 unfinished: `slow-is-p0-traced`). A why question (slow, rerunning, memory-hungry, idle workers,
 hung) starts with those lines, `blaze why <file[::item]>`, `blaze explain <status>` or a stack
 sample of the hang, and quotes them. A guess or a fresh experiment comes only after the lines can't
 answer, and then the gap gets a counter or a line in the profile.
+
+## guard-the-cause (rule 54)
+
+**Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI, or
+runtime failure, stop and explain in plain prose: (1) *why did it fail?* and (2) *what cleaner code,
+type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure class by
+construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
+`Map::contains_key`, or turning implicit call-order/state assumptions into proof, linear, or
+typestate types) — **and implement that structural prevention** instead of stopping at a
+point-patch. Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code
+that shouldn't need to change — is a symptom. **Never distort codebase structure to appease a slow
+tool, compiler limitation, or surface symptom** (e.g. splitting crates solely to work around
+`rustc`'s crate-grained rebuilds, or rewriting clean code to dodge a compiler/harness bug): whenever
+anything fails to work as expected, feels slow, demands a large refactor, duplicates code/literals,
+or drifts from the architecture — STOP, diagnose **why** it was written that way via 5-Whys, find at
+least 3 similar cases across the codebase or system, name the problem class, pick the
+highest-leverage fix along the ladder (**language/`#[comptime]` or `bstd` primitive -> closed/proof
+type -> compiler lint / ambient ratchet -> instruction/skill**; `type-then-lint-then-rule`,
+`own-the-language`), sweep every remaining instance of the class, and land it agentically (PR +
+smoke + admin-merge) instead of working around it or stopping at a write-up. Ask why it was written
+that way and why nothing caught it: a missing language/`#[comptime]` primitive, a missing `bstd`
+abstraction, a missing closed/proof type, a missing compiler lint or ambient ratchet, a harness that
+was broken or bypassed, a rule that did not say, a skill that told nobody how, an interface that
+made the wrong thing the easy thing, or a measurement nobody ran. The fix is not done until the
+guard exists, has been run over the whole tree, and has landed. Do it proactively: you do not wait
+to be asked, and you say in your report what the cause was and what now guards it. A guard that only
+describes the one instance you found is not one; state the general rule it enforces. Do it for small
+things as much as large: a command that needed a flag you forgot, a test that passed while running
+nothing, a number that had to be retracted, a file that two lanes both edited. The method is five
+whys, written down: why did it happen; why was that possible; why did nothing catch it; why was the
+easy path the wrong one; why does the system have that shape. Stop when the answer is a property of
+the design rather than an event (`the test filter matched nothing` is an event; `a run that executes
+zero checks reports success` is a property). Then name the class (every instance that property
+allows, not the one you met), choose the highest rung on the ladder, build it, sweep the tree, and
+land it. The size of the right fix is not a reason to prefer the wrong one: if it is large, say so
+(`flag-jank-or-monumentous-in-all-caps`) and start it. Record the root cause and class in
+`agents/kb/` via `scripts/src/bin/kb.rs` (`facts.jsonl` for code-anchored gotchas/facts or
+`dead_ends.jsonl` for tried-and-reverted approaches), so the next agent sees the class, not the
+anecdote. When several entries share a class, that class is the work: one architectural change, not
+one patch per entry.
+
+See [docs/contributing.md#what-a-change-needs](../../../docs/contributing.md#what-a-change-needs).
 
 ## claims-from-evidence (rule 61)
 
 A statement of fact to a person (why something is slow, what dominates a build, what a function
 does, that something works, passes, is merged or is running) rests on evidence from this session:
 the rows of a query, a command's output, a test's result, the lines of code read. Quote or name that
-evidence beside the claim. What you have not looked at is said as such: "not measured", "I have not
-checked", or "my guess, unverified:", and a guess is followed by the check that would settle it, run
-before the next claim builds on it. Never turn a prior about how such systems usually behave (Rust
-release builds are LLVM-bound, a daemon restart loses state, this error usually means that) or a
-label on a status line (a task kind named `codegen` is not LLVM) into a sentence in the indicative.
-A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
-(`ask-the-profile-first`); a works has its command and exit status, of the program itself being run:
-that it compiled or passed a check says only that it compiled (`proof-before-merge`). A pass counts
-only with proof that the check ran: the count of tests that ran (not `test result: ok`, which a
-filter that matched nothing prints with `0 passed`), the exit status and the output the measured
-program itself prints, a generator's last line saying what it wrote; the absence of a failure is
-evidence of nothing, and a check, a row or a gate step that can succeed having run nothing is a bug
-to fix where it is found (`blaze test` refuses a run of no test; a harness row goes through
-harness/v2/ran.py). When the evidence is lost or the tool could not run, say that, not the
-conclusion you expected. Read raw output before a filtered copy: save what a command printed to a
-file, filter only with patterns anchored to the lines they drop, and say that something is missing
-(a row, a step, a line) only after reading the raw file; an unanchored `grep -v` once deleted the
-rows it was then reported a tool had not printed. A date is a claim too: say when something will
-work only with the measured run that date rests on, and otherwise name the run that will give the
-number. The same holds for proposed optimizations and roadmap estimates: never eyeball a projected
-speedup, memory drop, or size win without stating the measured total and the target component's
-measured share (Amdahl bound).
+evidence beside the claim (in normal chat keep responses clean and scannable in plain English with
+rounded human numbers like `~10 minutes` or `~700 files` — omit raw run IDs, commit SHAs, worker
+IDs, PR lists, or overly exact big numbers like `594.8s`/`294,676` unless the user asks for exact
+IDs or metrics). What you have not looked at is said as such: "not measured", "I have not checked",
+or "my guess, unverified:", and a guess is followed by the check that would settle it, run before
+the next claim builds on it. **Separate verified facts from guesses naturally (truth-seeking over
+optimism):** state clearly what you directly observed or measured in this session versus what is a
+guess, hypothesis, or untested gate — in normal English, without emoji tags or forced percentage
+tags on casual prose. Only give probabilities or ranges when the user actually asks for an estimate
+or forecast, and condition any forecast or ETA on your actual hit/miss rate in the current task (if
+the last few attempts each uncovered an unexpected failure, say so plainly and widen your range).
+Never call an unverified fix "the last bug" or give a tight single-point ETA over unverified steps;
+name what is verified and what could still fail. **Adversarial pre-flight falsification:** before
+committing to a slow build, long run, or broad claim, spend seconds actively trying to *disprove* it
+with the cheapest probe available — enumerate *all* failure instances, stubs, or callers (not just
+the first crash) and verify prerequisites hold before paying the full cost. Never turn a prior about
+how such systems usually behave (Rust release builds are LLVM-bound, a daemon restart loses state,
+this error usually means that) or a label on a status line (a task kind named `codegen` is not LLVM)
+into a sentence in the indicative. A number has its source and its tree (`measure-the-exact-tree`);
+a why has its rows (`ask-the-profile-first`); a works has its command and exit status, of the
+program itself being run: that it compiled or passed a check says only that it compiled
+(`proof-before-merge`). A pass counts only with proof that the check ran: the count of tests that
+ran (not `test result: ok`, which a filter that matched nothing prints with `0 passed`), the exit
+status and the output the measured program itself prints, a generator's last line saying what it
+wrote; the absence of a failure is evidence of nothing, and a check, a row or a gate step that can
+succeed having run nothing is a bug to fix where it is found (`blaze test` refuses a run of no test;
+a harness row goes through harness/v2/ran.py). When the evidence is lost or the tool could not run,
+say that, not the conclusion you expected. Read raw output before a filtered copy: save what a
+command printed to a file, filter only with patterns anchored to the lines they drop, and say that
+something is missing (a row, a step, a line) only after reading the raw file; an unanchored `grep
+-v` once deleted the rows it was then reported a tool had not printed. A date is a claim too: say
+when something will work only with the measured run that date rests on, and otherwise name the run
+that will give the number. The same holds for proposed optimizations and roadmap estimates: never
+eyeball a projected speedup, memory drop, or size win without stating the measured total and the
+target component's measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
-Whenever you are iterating on performance, codegen, debugging, or a multi-wave fix and feel blind or
-slow — stripped binaries without function symbols, raw hex instead of readable IR (`mfmt`), missing
-diff/regression harnesses, or slow rebuild-measure loops — stop and build the fast tool first. Emit
-local Mach-O/ELF `N_SECT` function symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the
-box, write clean textual IR dumpers and side-by-side instruction/stall diff scripts, and wire fast
-single-function harnesses before grinding through blind iterations. Sharpening the tool pays for
-itself on iteration two and compounds across every agent that touches the tree.
+**Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
+In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
+and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
+graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
+`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
+full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
+cheap check behind an expensive stage** (e.g. never wait for a full `std` compile, workspace build,
+or multi-minute release job to discover a broken dependency graph, mismatched pin/hash/schema, bad
+CLI flag, unwired caller, or obvious bug/missing edge case/compile error that a µs/ms check or fast
+pre-test diff review catches up front). Never pay for a huge loop (compiling all of `std`, checking
+the full workspace, or building a standalone AOT/release binary) when a smaller loop (`#![no_std]`
+fixture, single-crate test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or
+seconds; escalate to the large loop only *after* cheaper falsifiers and the tight loop are green.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target: if
+verifying a single change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or
+an end-to-end suite that fails only at the very end), STOP immediately and build a faster loop first
+— an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution
+(seconds), fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck —
+**even when doing so requires a substantial rearchitecture up front**. Never accept multi-minute
+blind loops when a smaller interval or rearchitecture can make verification fast. Reach for `blaze
+query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`,
+and `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function
+symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+(`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
+pays for itself on iteration two and compounds across every agent that touches the tree.
 
 ## alarm-on-any-compile-failure (rule 90)
 
-Whenever ANY target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
-a single item unchecked (including partial checks, missing `MacroModule`/`CrateScope` records,
-failing build scripts or proc macros, or incomplete typeck/borrowck), PLASTER 🚨🚨🚨 PROMINENTLY ACROSS
-THE TOP AND BODY OF YOUR RESPONSE. Never bury partial compilation failures in footnotes, never treat
-a subset passing as the whole repo working, and never report benchmark timings from an incomplete
-check without 🚨🚨🚨 explicitly naming the repo, exit status, unchecked item count, and exact root
-cause.
+Whenever any target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
+a single item unchecked (including partial checks, missing Tier-1 SFI / Tier-2 Sentry macro/script
+or `CrateScope` records, failing build scripts or proc macros, or incomplete typeck/borrowck), flag
+it prominently at the top of your reply in clear plain English (no siren emojis or ALL CAPS). Never
+bury partial compilation failures in footnotes, never treat a subset passing as the whole repo
+working, and never report benchmark timings from an incomplete check without explicitly naming the
+repo, exit status, unchecked item count, and root cause upfront.
+
+## codex-for-big-refactors (rule 104)
+
+**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis, big edits & pre-test diff review
+(`blaze codemod` -> code-only `codex` `gpt-6.2-sol` -> fast pre-test diff review -> our `inherit`
+workers):** Default to `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
+model_reasoning_effort=low` (code-only, fast mode; `low` is the lowest valid reasoning level for
+`gpt-6.2-sol` — escalate to `medium`/`high` only when stuck on a hard bug) for **heavy codebase
+exploration, bug diagnosis, big/mechanical code edits** (paired with `blaze codemod` where
+syntax-driven), and **fast pre-test/pre-build diff review**, while our own workers (using the
+default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep first (where
+syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern,
+path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.2-sol` worker
+for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
+model_reasoning_effort=low` by default for heavy codebase exploration, root-cause bug diagnosis,
+simple well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated
+isolated git worktree; bump to `-c model_reasoning_effort=medium` or `high` only if stuck on a hard
+bug). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers MUST NOT run
+any git remote, release, or ops actions — zero `git push`, zero `git merge`, zero PR
+creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
+actions. (3) **Fast pre-test / pre-build diff review before burning build/test time:** before
+running builds or tests on a change, run a fast read-only `bunx @openai/codex@latest --yolo -m
+gpt-6.2-sol -c model_reasoning_effort=low` review of the diff (`git diff`) to catch obvious bugs,
+missing edge cases, unwired seams, or compile errors up front (`sharpen-your-tools`), and fix any
+findings before spending build/test time. (4) **Our `inherit`-model workers own orchestration,
+verification & landing:** our own subagents/workers (using the default `inherit` model) scope briefs
+and orchestrate lanes, inspect the diagnosis or worktree diff, run `blaze check` / `blaze test` (and
+exact-tree Rule-68 smoke), open and merge the PR, and clean up the worktree.
+
+## no-scratch-store-bypass (rule 105)
+
+**Never silently bypass a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME`:** Do
+NOT work around a failing, corrupt, incompatible, or wedged shared local `~/.blaze/store` by
+pointing `BLAZE_HOME` (or `HOME`) at a scratch `/tmp/...` directory during builds, checks, tests,
+scripts, or smokes. Routing around a broken shared store is a silent fallback (`no-fallback`,
+`guard-the-cause`) with two severe costs: (1) it hides real `blaze-store` corruption, rollover,
+lock, GC, or upgrade bugs instead of fixing them before users hit them, and (2) it destroys shared
+warm-cache speed across lanes and builds by forcing repeated cold recompiles. **When the shared
+local store fails, STOP immediately:** preserve the failing store state and exact error/repro,
+escalate, and fix the store bug as **P0** (paired with a deterministic simulation test under
+`dst-not-review` covering the failure class). **Narrow allowed exceptions:** isolated unit or DST
+tests that explicitly exercise fresh/empty/corrupt stores, or a deliberate cold-build measurement
+where an empty store is the explicit experiment (never a workaround for a broken shared store).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
@@ -74,13 +190,13 @@ fix); this skill is the method behind it, for reruns, memory and hangs too.
 
 ## What a run records
 
-- **`.blaze/v2/profile.txt`** in the checkout: the check's profile, rewritten by each check,
+- **`.blaze/profile.txt`** in the checkout: the check's profile, rewritten by each check,
   never synced, removed by `blaze clean`. Each phase's tasks planned and entered; each stage's
   entries and how many came out with the same bytes again (a wasted entry); the finish's settle
   counts; the index's bytes an edge against its floor; the top groups of why tasks were entered
   (stage, cause, the moved cell's task) with the tasks each entered; the command's phases
   (`profile_text` in `crates/blaze-cli/src/engine_check.rs`).
-- **`.blaze/v2/start.txt`**: `blaze run`'s start, its phases with the run's lines, written
+- **`.blaze/start.txt`**: `blaze run`'s start, its phases with the run's lines, written
   whether the start ended well or not (`crates/blaze-cli/src/engine_start.rs`).
 - **`--stats`** (check, build, run, test): one line on stderr at exit with the tasks entered of
   those planned, the records put, the pages written, whether the certificate stood, the ms in
@@ -108,15 +224,21 @@ the binary is the one you built; the tree is named (`measure-the-exact-tree`); a
 1. **Reproduce.** Find the smallest run that shows it: one edit, one command, one checkout.
    Write down the tree it ran on (commit and dirty diff) so the claim names an exact tree.
 2. **Capture.** Run the cold run, then the edit, then the warm run, each with `--stats` and its
-   exit status. Copy `.blaze/v2/profile.txt` aside after each: the next check rewrites it. The
-   store is the home's (`$HOME/.blaze/v2/store`): a fresh `HOME`, or `blaze clean --store`, for
-   a cold run.
+   exit status. Copy `.blaze/profile.txt` aside after each: the next check rewrites it. The
+   store is the home's (`$HOME/.blaze/store`): use a fresh `HOME` or `blaze clean --store` only for
+   a deliberate cold-run measurement (never to bypass a broken `~/.blaze/store`, see
+   `no-scratch-store-bypass`).
 3. **Claim.** State one cause and one effect in numbers taken from those lines: "the warm check
    entered 4 120 tasks, 3 900 of them because the cell of `src/lib.rs` moved", with `blaze why`
    on one of them.
 4. **Remove the cause and watch the effect go** (rule `test-the-cause`). Revert the edit, pin the
    input, or drop the untracked read; rerun the same steps on the same tree and quote the same
    lines before and after. If the effect stays, the claim was wrong. Say so and go back to 2.
+5. **Prevent the failure class by construction** (rule `guard-the-cause`). On any build, test,
+   CI, or runtime failure, explain in plain prose why it failed and what cleaner code,
+   type/invariant, PL/`bstd` feature, or lint makes the entire failure class unrepresentable (e.g.,
+   hiding partial caches behind a `CacheHit`/total query instead of raw `Map::contains_key`), and
+   implement that structural prevention instead of stopping at a point-patch.
 
 Never report a cause you have not removed. Never report a speedup that has no before and after
 from the same lines of the same files. Where the profile cannot answer, give the gap a counter

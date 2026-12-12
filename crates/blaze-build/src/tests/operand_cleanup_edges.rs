@@ -191,12 +191,12 @@ fn edges(built: &Built<Global>) -> Edges {
                     if item == DROP_IN_PLACE {
                         let p = o.values().get(0);
                         let slot = slot_of(&view, p, &text);
-                        // A landing block's drops are read below, from its invoke.
-                        if !kind.is_landing() {
+                        // A landing block's (or shared cold suffix pad's) drops are read below, from its invoke.
+                        if !kind.is_landing() && kind != BlockKind::Cold {
                             normal_drops.push(slot);
                         }
                     } else {
-                        assert!(!kind.is_landing(), "landing block {block} calls {item:?}, not drop glue:\n{text}");
+                        assert!(!kind.is_landing() && kind != BlockKind::Cold, "landing/cold block {block} calls {item:?}, not drop glue:\n{text}");
                         callees.push(item);
                     }
                 }
@@ -207,22 +207,41 @@ fn edges(built: &Built<Global>) -> Edges {
     }
     for l in landings.iter_mut() {
         assert_eq!(view.block_kind(l.pad), BlockKind::Cleanup, "the invoke of {:?} lands in {}, not a cleanup block:\n{text}", l.callee, l.pad);
-        let range = view.block(l.pad);
-        assert!(
-            range.end > range.start && view.op(range.end - 1) == Op::Resume,
-            "cleanup {} does not end in `resume` (a branching cleanup is not what these statically live values need):\n{text}",
-            l.pad
-        );
-        for at in range {
-            if view.op(at) == Op::Call {
-                let mut o = view.operands(at);
-                let Instance { item, args } = instance(built, &view, o.reference(), &text);
-                let _sig = o.sig();
-                assert_eq!(item, DROP_IN_PLACE, "cleanup {} calls {item:?}, not drop glue:\n{text}", l.pad);
-                let p = o.values().get(0);
-                let (slot, off) = place_of(&view, p, &text);
-                l.drops.push(slot);
-                l.parts.push(PartDrop { slot, off, ty: args });
+        let mut cur = l.pad;
+        let mut hops = 0usize;
+        loop {
+            assert!(hops <= view.blocks(), "cleanup chain from {} cycled:\n{text}", l.pad);
+            hops += 1;
+            let range = view.block(cur);
+            assert!(range.end > range.start, "cleanup block {cur} in chain from {} is empty:\n{text}", l.pad);
+            for at in range.clone() {
+                if view.op(at) == Op::Call {
+                    let mut o = view.operands(at);
+                    let Instance { item, args } = instance(built, &view, o.reference(), &text);
+                    let _sig = o.sig();
+                    assert_eq!(item, DROP_IN_PLACE, "cleanup {cur} (from {}) calls {item:?}, not drop glue:\n{text}", l.pad);
+                    let p = o.values().get(0);
+                    let (slot, off) = place_of(&view, p, &text);
+                    l.drops.push(slot);
+                    l.parts.push(PartDrop { slot, off, ty: args });
+                }
+            }
+            match view.op(range.end - 1) {
+                Op::Resume => break,
+                Op::Jump => {
+                    let next = view.operands(range.end - 1).target().block;
+                    assert_eq!(
+                        view.block_kind(next),
+                        BlockKind::Cold,
+                        "cleanup {cur} (from {}) jumps to {next}, which is not a shared `cold` suffix pad:\n{text}",
+                        l.pad
+                    );
+                    cur = next;
+                }
+                _ => panic!(
+                    "cleanup {cur} (from {}) does not end in `resume` or unconditional `jump` to shared `cold` pad:\n{text}",
+                    l.pad
+                ),
             }
         }
     }
@@ -355,7 +374,9 @@ fn operand_cleanup_a_waiting_borrow_is_not_dropped() {
     w.func(37, "poke", &[r, I32], UNIT);
     let mut b = BodyBuf::new();
     let v = b.bind("v");
-    b.params.push(v);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(v);
+    }
     let ve = b.local(v);
     let fc = b.call("f", &[]);
     let call = b.call("poke", &[ve, fc]);
@@ -399,7 +420,9 @@ fn literal_world(panic: crate::Panic) -> (TestWorld, PNode, PNode) {
     w.func(1, "main", &[], UNIT);
     let g = g_world(&mut w);
     w.strukt(K_KEY, "K", &[("x", I32)]);
-    w.drops.push((ItemKey(K_KEY), H_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((ItemKey(K_KEY), H_DROP));
+    }
     let k = PNode::Adt(ItemKey(K_KEY), List::EMPTY);
     w.strukt(S_KEY, "S", &[("g", g), ("k", k), ("n", I32)]);
     w.enum_(E3_KEY, &[("V", CtorKind::Tuple, &[("0", g), ("1", k), ("2", I32)])]);
@@ -416,9 +439,11 @@ fn k_lit(b: &mut BodyBuf, v: u128) -> ExprId {
 /// `name { fields.. }`, with `..base` when given.
 fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
     let path = b.path(name);
-    let start = b.field_inits.len() as u32;
+    let start = b.field_inits.0.len() as u32;
     for &(n, expr) in fields {
-        b.field_inits.push(FieldInit { name: Name::of(n), expr });
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of(n), expr });
+        }
     }
     let base = match base {
         Some(x) => blaze_typeck::StructBase::Expr(x),

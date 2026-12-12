@@ -50,15 +50,12 @@ pub(crate) trait EnumNames<N> {
     fn variant(&self, of: ItemKey, ns: Namespace, name: N) -> DepAnswer;
 }
 
-/// The seam's reader: the names library's built crates (each a `CrateNames` finished in this
-/// process or a `CrateScope` record read in place), through the one lookup the old core's
-/// answers use (`Built::lookup`: the module's own bindings, then its glob edges); `alloc` holds
-/// a glob walk's frontier.
+/// Reads dependency scopes from finished `CrateNames` or from a `CrateScope` record.
+/// `alloc` holds the glob walk's frontier.
 pub(crate) struct BuiltDeps<'q, 'r, 'a> {
     pub(crate) built: &'q crate::resolve::Built<'r, 'a>,
     pub(crate) alloc: Alloc<'q>,
-    /// The cell core writes the crate (the switch): its reads are the crate's read list. The
-    /// seam's shadow run asks nothing, so the old core's read list stays its own.
+    /// Whether to record dependency reads for the crate's read list.
     pub(crate) asks: bool,
     /// The glob walk's scratch, kept across every name read here (taken out for one
     /// [`crate::resolve::Built::lookup_in`] and put back): made once in `alloc`.
@@ -85,16 +82,22 @@ impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
     }
     fn name_in(&self, module: ItemKey, ns: Namespace, name: &'a str) -> DepAnswer {
         let mut scratch = self.through.take().unwrap_or_else(|| blaze_surface::ThroughScratch::new_in(self.alloc));
-        let found = self.built.lookup_in(module, ns, name, &mut scratch);
+        let tracked = self.built.lookup_tracked_in(module, ns, name, &mut scratch);
         self.through.set(Some(scratch));
+        let found = tracked.binding();
         // Every read of another crate is a question of this crate's read list (crate::asked):
-        // the name's whole answer there (its own binding or its globs'), as `Kind::Lookup`.
+        // direct binding hits record per-symbol `Kind::Name` (leaving `Kind::Lookup` strictly for
+        // glob-walked or absent lookups so unrelated `pub use` edits in a dependency never widen
+        // explicit imports to structural module reads).
         #[cfg(test)]
         let noted = !forgets(found);
         #[cfg(not(test))]
         let noted = true;
         if noted && self.asks {
-            self.built.ask(|| crate::asked::Question::lookup(module, ns, name, found, self.alloc));
+            match tracked {
+                crate::resolve::DepLookup::Direct(b) => self.built.ask(|| crate::asked::Question::direct_name(module, ns, name, b)),
+                crate::resolve::DepLookup::Walked(found) => self.built.ask(|| crate::asked::Question::lookup(module, ns, name, found, self.alloc)),
+            }
         }
         match found {
             None => DepAnswer::NotFound,

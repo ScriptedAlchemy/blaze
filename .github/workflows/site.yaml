@@ -8,22 +8,24 @@ on:
     branches: [main]
     paths:
       - "site/**"
-      # The renderer's crates are root workspace members (decisions.json D223): its lock and patches are the root's.
-      - "Cargo.toml"
-      - "Cargo.lock"
+      - "crates/**"
+      - "pins/toolchain"
       - "README.md"
       - "site/install.sh"
+      - "site/install.ps1"
       - "docs/demo*"
+      - "docs/paper/blaze.pdf"
       - ".github/workflows/site.yaml"
   pull_request:
     paths:
       - "site/**"
-      # The renderer's crates are root workspace members (decisions.json D223): its lock and patches are the root's.
-      - "Cargo.toml"
-      - "Cargo.lock"
+      - "crates/**"
+      - "pins/toolchain"
       - "README.md"
       - "site/install.sh"
+      - "site/install.ps1"
       - "docs/demo*"
+      - "docs/paper/blaze.pdf"
       - ".github/workflows/site.yaml"
   workflow_dispatch:
 
@@ -52,16 +54,10 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           targets: wasm32-unknown-unknown wasm32-wasip2
-      # The renderer builds with cargo, and no cache, until blaze builds the renderer: what ships
-      # is the pinned nightly's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
-      # still many times rustc's size (docs/platforms.md, "wasm32").
-      # STILL CARGO, a known gap (rule no-rustc): build.py selects pins/toolchain explicitly for
-      # `cargo +<pin> build --locked --profile wasm -p site-wasm`
-      # (and -p site-snapshot) in site/renderer, whose crates are members of the root workspace since D223, so
-      # that cargo loads the root manifest and its Cargo.lock and takes the root's `[profile.wasm]`. Unverified.
+      # The renderer and explorer have independent manifests and locks under site/.
+      # The existing Cargo builds below are gaps until Blaze builds those WASM targets.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      # The release build for the runner's architecture (the ix runners are AArch64; an x86-64
-      # wasm-opt there fails with "Exec format error"), checked by its sha256 (the release's own
+      # The release build for the runner's architecture, checked by its sha256 (the release's own
       # .sha256 files).
       - name: wasm-opt (binaryen version_133)
         env:
@@ -77,25 +73,30 @@ jobs:
           echo "$sum  $tgz" | sha256sum -c -
           tar -xzf "$tgz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
+      - name: Validate installer syntax
+        run: sh -n install.sh
       - name: Renderer
         run: |
           # The image has clang-18; llvm-ar-18 is in llvm-18 (a no-op when both are there).
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang-18 llvm-18
           uv run --script renderer/build.py
-          # The retained explorer is a separate workspace member. Its page generator reads
-          # this exact root target path; never depend on a pre-populated runner target directory.
-          timeout -k 30 1800 cargo +"$(cat ../pins/toolchain)" build --locked --profile wasm -p blaze-explore-wasm \
-            --target wasm32-unknown-unknown --target-dir "$GITHUB_WORKSPACE/target"
+          # The explorer generator reads this workspace's own release target path.
+          timeout -k 30 1800 cargo +"$(cat ../pins/toolchain)" build --manifest-path explore/wasm/Cargo.toml \
+            --locked --release -p blaze-explore-wasm --target wasm32-unknown-unknown \
+            --target-dir "$GITHUB_WORKSPACE/site/explore/wasm/target"
         env:
           # Flecs's C for wasm32 (flecs-c's build.rs): the runner's clang has the wasm32 backend.
           CC_wasm32_unknown_unknown: clang-18
           AR_wasm32_unknown_unknown: llvm-ar-18
+          # Stock rustc compiles site-wasm/site-snapshot/blaze-explore-wasm; gate out Blaze-only syntax.
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg no_async_drops --cfg blaze_stage0_rustc
       - uses: actions/upload-artifact@v7
         with:
           name: site-renderer
           path: |
             site/renderer/target/site/site.wasm
             site/renderer/target/site/site-snapshot.wasm
+            site/renderer/target/site/explore_core.wasm
           if-no-files-found: error
       - uses: oven-sh/setup-bun@v2
       # The .flecs content mapper runs under node (type stripping, node:wasi).
@@ -114,7 +115,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           if [ -n "$CLOUDFLARE_API_TOKEN" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          echo "::warning::site not deployed: the secret CLOUDFLARE_API_TOKEN is not set in indexable-inc/blaze's Actions secrets"
+          echo "::warning::site not deployed: the secret CLOUDFLARE_API_TOKEN is not set for this repository"
       - name: Deploy
         if: steps.credentials.outputs.present == 'true'
         uses: cloudflare/wrangler-action@v4

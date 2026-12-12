@@ -656,13 +656,11 @@ os._exit(0)
         case = next(case for case in runner.CASES if case["name"] == "caller-environment-changes-and-becomes-unset")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            given = runner.Input(**self.fixture_input(root), module_builder="/fixture/module-builder")
+            given = runner.Input(**self.fixture_input(root))
             observed = []
             def command(argv, cwd, env, timeout, evidence, label):
-                if argv[0] == given.module_builder:
-                    self.assertNotIn("FORKFIXES_CALLER_VALUE", env)
-                    self.make_modules(json.loads(argv[1]))
-                    return {"returncode": 0, "timed_out": False}
+                # With native proc macros there is no separate module-builder subprocess;
+                # every invocation goes directly to blaze.
                 value = env.get("FORKFIXES_CALLER_VALUE", "unset")
                 self.assertEqual(argv, [given.blaze, "run", "-p", "caller_environment_changes_and_becomes_unset",
                                         "--bin", "caller_environment_changes_and_becomes_unset", "--build-env",
@@ -675,55 +673,32 @@ os._exit(0)
                 result = runner.run_case(case, given, root)
             self.assertTrue(result["ok"], result)
             self.assertEqual(observed, ["unset", "first", "second", "unset", "first"])
-            self.assertEqual(len(result["modules"]), 1)
 
-    def make_modules(self, payload, plant=None):
-        request = payload.get("build_scripts", payload)
-        self.assertIs(request["unsandboxed_build_scripts"], False)
-        kind = "build-script" if "build_scripts" in payload else "proc-macro"
-        for krate in request["crates"]:
-            name = krate["name"]
-            self.assertEqual(krate, {"name": name, "version": "0.1.0", "features": []})
-            changed = Path(request["checkout"]) / "dep/build.rs"
-            source = runner.digest(changed) if changed.exists() else ""
-            identity = f"name {name}\nrevision {source}\n"
-            key = hashlib.sha256(identity.encode()).hexdigest()
-            if plant == "missing":
-                continue
-            record = Path(request["store"]) / kind / "modules" / key
-            record.mkdir(parents=True)
-            (record / "identity").write_text(identity)
-            (record / "module.wasm").write_bytes(b"test record")
-            (record / "wasm-sha256").write_text("bad" if plant == "corrupt" else runner.digest(record / "module.wasm"))
-
-    def test_d52_reprovisions_changed_local_build_dependency_and_reuses_restored_records(self):
+    def test_case_with_build_script_steps_runs_each_via_blaze(self):
+        """Previously exercised D52 prepare_modules; now blaze compiles build scripts natively."""
         case = next(c for c in runner.CASES if c["name"] == "a-script-searches-where-its-build-dependencys-script-said")
-        for plant in (None, "missing", "corrupt"):
-            with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
-                base = Path(directory)
-                root = base / "project"
-                runner.write_files(root, runner.initial_files(case))
-                state = {"physical_home": base / "home"}
-                given = runner.Input(**self.fixture_input(base), module_builder="/fixture/module-builder")
-                def command(argv, *args):
-                    payload = json.loads(argv[1])
-                    self.assertEqual([k["name"] for k in payload["build_scripts"]["crates"]], ["dep", "app"])
-                    self.make_modules(payload, plant)
-                    return {"returncode": 0}
-                log = Mock(side_effect=command)
-                if plant:
-                    with self.assertRaises(runner.CaseFailed):
-                        runner.prepare_modules(root, case, given, log, state)
-                    self.assertEqual(state["modules"], {})
-                    continue
-                for step in runner.steps_for(case):
-                    runner.write_files(root, step.get("files", {}))
-                    runner.prepare_modules(root, case, given, log, state)
-                self.assertEqual(log.call_count, 2)
-                records = state["physical_home"] / ".blaze/v2/build-script/modules"
-                self.assertEqual({p.name for p in records.iterdir()},
-                                 {key for event in state["modules"].values() for key in event.values()})
-                self.assertEqual(len(list(records.iterdir())), 4)
+        expected_per_step = [s.get("prints", [])[0] for s in case["steps"] if s.get("prints")]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / "project"
+            runner.write_files(root, runner.initial_files(case))
+            given = runner.Input(**self.fixture_input(base))
+            blaze_calls = []
+            run_idx = [0]
+            def command(argv, *args):
+                blaze_calls.append(argv[0] == given.blaze)
+                if "run" in argv:
+                    i = min(run_idx[0], len(expected_per_step) - 1)
+                    run_idx[0] += 1
+                    return {"returncode": 0, "stdout": expected_per_step[i] + "\n", "stderr": "", "timed_out": False}
+                if "check" in argv:
+                    return {"returncode": 0, "stdout": json.dumps({"errors":0,"not_checked":[]}) + "\n", "stderr": "", "timed_out": False}
+                return {"returncode": 0, "stdout": "", "stderr": "", "timed_out": False}
+            with patch.object(runner, "run_command", side_effect=command):
+                result = runner.run_case(case, given, root)
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(blaze_calls)
+            self.assertTrue(all(blaze_calls))
 
     def test_archive_fixture_locks_real_cc_and_its_registry_dependencies(self):
         case = next(c for c in runner.CASES if c.get("clang"))

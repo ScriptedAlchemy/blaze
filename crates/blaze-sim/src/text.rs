@@ -35,16 +35,100 @@ pub fn print(values: &[u64]) -> String {
 
 /// A tape as text ([`print`]'s form, the one home of it), written into `out`: allocates nothing
 /// of its own, so a caller writes it into a buffer in its own allocator or straight to a report.
-#[blaze::pure]
-#[blaze::nonblocking]
 pub fn write_tape(out: &mut impl fmt::Write, values: &[u64]) -> fmt::Result {
     write_runs(out, values, LEAST_RUN)
 }
 
+/// Infallible [`write_tape`] into a [`blaze_own::String`].
+pub(crate) fn write_tape_in<A: Allocator>(out: &mut blaze_own::String<A>, mut values: &[u64]) {
+    while let Some((&0, rest)) = values.split_last() {
+        values = rest;
+    }
+    let mut first = true;
+    while let Some((&head, rest)) = values.split_first() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        let zeros = values.iter().take_while(|&&v| v == 0).count();
+        if zeros >= LEAST_RUN {
+            out.push_str(RUN_OF);
+            out.push('*');
+            push_decimal_usize(out, zeros);
+            values = values.get(zeros..).unwrap_or(&[]);
+        } else {
+            push_decimal_u64(out, head);
+            values = rest;
+        }
+    }
+}
+
+fn push_decimal_usize<A: Allocator>(out: &mut blaze_own::String<A>, mut n: usize) {
+    let mut buf = ['0'; 20];
+    let mut len = 0usize;
+    for slot in buf.iter_mut().rev() {
+        *slot = digit_char_usize(n % 10);
+        n /= 10;
+        len += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    for &ch in buf.iter().skip(buf.len().saturating_sub(len)) {
+        out.push(ch);
+    }
+}
+
+fn push_decimal_u64<A: Allocator>(out: &mut blaze_own::String<A>, mut n: u64) {
+    let mut buf = ['0'; 20];
+    let mut len = 0usize;
+    for slot in buf.iter_mut().rev() {
+        *slot = digit_char_u64(n % 10);
+        n /= 10;
+        len += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    for &ch in buf.iter().skip(buf.len().saturating_sub(len)) {
+        out.push(ch);
+    }
+}
+
+const fn digit_char_usize(d: usize) -> char {
+    match d {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        _ => '9',
+    }
+}
+
+const fn digit_char_u64(d: u64) -> char {
+    match d {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        _ => '9',
+    }
+}
+
 /// `print`, writing a run of zeros as `0*n` from `least_run` zeros on. `print` is 2; a control
 /// passes 1, the planted bug its test catches.
-#[blaze::pure]
-#[blaze::nonblocking]
+#[blaze::pure(trusted = "fmt::write of u64/usize into &mut String never blocks, suspends, or mutates ambient state")]
+#[blaze::nonblocking(trusted = "fmt::write of u64/usize into &mut String never blocks")]
 pub(crate) fn print_runs(values: &[u64], least_run: usize) -> String {
     let mut out = String::new();
     #[expect(clippy::let_underscore_must_use, reason = "writing to a `String` cannot fail")]
@@ -54,7 +138,10 @@ pub(crate) fn print_runs(values: &[u64], least_run: usize) -> String {
 
 /// `write_tape`, writing a run of zeros as `0*n` from `least_run` zeros on.
 fn write_runs(out: &mut impl fmt::Write, values: &[u64], least_run: usize) -> fmt::Result {
-    let kept = values.iter().rposition(|&value| value != 0).map_or(0, |last| last + 1);
+    let mut kept = values.len();
+    while kept > 0 && values[kept - 1] == 0 {
+        kept -= 1;
+    }
     let values = &values[..kept];
     let mut at = 0;
     // Each turn writes one token and moves past at least one value.
@@ -62,7 +149,10 @@ fn write_runs(out: &mut impl fmt::Write, values: &[u64], least_run: usize) -> fm
         if at > 0 {
             out.write_char(' ')?;
         }
-        let zeros = values[at..].iter().take_while(|&&value| value == 0).count();
+        let mut zeros = 0;
+        while at + zeros < values.len() && values[at + zeros] == 0 {
+            zeros += 1;
+        }
         if zeros >= least_run {
             write!(out, "{RUN_OF}*{zeros}")?;
             at += zeros;
@@ -91,8 +181,14 @@ pub fn parse_in<A: Allocator>(text: &str, alloc: A) -> Result<blaze_own::Vec<u64
     if text.is_empty() {
         return Ok(values);
     }
+    let bytes = text.as_bytes();
     let mut at = 0;
-    for token in text.split(' ') {
+    loop {
+        let mut end = at;
+        while end < bytes.len() && bytes[end] != b' ' {
+            end += 1;
+        }
+        let token = &text[at..end];
         if token.is_empty() {
             // The space that should not be there: the one at `at`, or for a trailing space, the
             // last byte.
@@ -100,16 +196,52 @@ pub fn parse_in<A: Allocator>(text: &str, alloc: A) -> Result<blaze_own::Vec<u64
             return Err(TextError { at: space, problem: Problem::ExtraSpace });
         }
         take_token(token, &mut values).map_err(|problem| TextError { at, problem })?;
-        at += token.len() + 1;
+        if end == bytes.len() {
+            break;
+        }
+        at = end + 1;
     }
     Ok(values)
+}
+
+fn all_ascii_digits(text: &str) -> bool {
+    for &b in text.as_bytes() {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_u64_digits(text: &str) -> Option<u64> {
+    let mut out = 0u64;
+    for &b in text.as_bytes() {
+        out = out.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(out)
+}
+
+fn parse_usize_digits(text: &str) -> Option<usize> {
+    let mut out = 0usize;
+    for &b in text.as_bytes() {
+        out = out.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    Some(out)
 }
 
 /// Appends what one token (not empty) stands for to `values`: a run's zeros or one value; or
 /// why the token is refused.
 fn take_token<A: Allocator>(token: &str, values: &mut blaze_own::Vec<u64, A>) -> Result<(), Problem> {
-    match token.split_once('*') {
-        Some((zero, count)) => take_run(zero, count, values),
+    let bytes = token.as_bytes();
+    let mut star = None;
+    for i in 0..bytes.len() {
+        if bytes[i] == b'*' {
+            star = Some(i);
+            break;
+        }
+    }
+    match star {
+        Some(i) => take_run(&token[..i], &token[i + 1..], values),
         None => take_value(token, values),
     }
 }
@@ -117,10 +249,10 @@ fn take_token<A: Allocator>(token: &str, values: &mut blaze_own::Vec<u64, A>) ->
 /// Appends the zeros of the run `{zero}*{count}`: `zero` is `0`, `count` decimal digits of at
 /// least `LEAST_RUN`, and the tape stays within `MOST` values.
 fn take_run<A: Allocator>(zero: &str, count: &str, values: &mut blaze_own::Vec<u64, A>) -> Result<(), Problem> {
-    if zero != RUN_OF || count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+    if zero != RUN_OF || count.is_empty() || !all_ascii_digits(count) {
         return Err(Problem::BadRun);
     }
-    let Ok(count) = count.parse::<usize>() else {
+    let Some(count) = parse_usize_digits(count) else {
         return Err(Problem::TooLong);
     };
     if count < LEAST_RUN {
@@ -136,10 +268,10 @@ fn take_run<A: Allocator>(zero: &str, count: &str, values: &mut blaze_own::Vec<u
 
 /// Appends the value `token` spells in decimal, while the tape holds fewer than `MOST` values.
 fn take_value<A: Allocator>(token: &str, values: &mut blaze_own::Vec<u64, A>) -> Result<(), Problem> {
-    if !token.bytes().all(|b| b.is_ascii_digit()) {
+    if !all_ascii_digits(token) {
         return Err(Problem::NotANumber);
     }
-    let Ok(value) = token.parse::<u64>() else {
+    let Some(value) = parse_u64_digits(token) else {
         return Err(Problem::TooLarge);
     };
     if values.len() == MOST {

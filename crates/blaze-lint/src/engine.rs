@@ -4,21 +4,33 @@
 //!
 //! Every rule here is a port of its script under `scripts/src/bin/` with the same matches and
 //! exemptions, read over tokens instead of bytes; where the two read differently, the comment at
-//! the rule says how (docs/v2/plan/design/lints-stage.md lists them all).
+//! the rule says how (docs/plan/design/lints-stage.md lists them all).
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 use blaze_memchr::{memchr, memrchr};
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
-use crate::matcher::{DEAD, Live, NO_SEQ};
 use crate::sequences::{
-    ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, MAX_WORD_LEN, MIN_WORD_LEN, NE, NO_WORD, OPEN, OTHER,
-    SEP, SEQS, TRIE, W_ALLOC, W_ALLOC_TYPE, W_ARC, W_AS, W_BLOCK_ON, W_CLONE, W_CRATE, W_EXPECT, W_EXTERN, W_FALSE,
-    W_FILE, W_FIND, W_FN, W_FOR, W_GET, W_GLOBAL, W_GLOBAL_FN, W_IMPL, W_IN, W_INSTANT, W_IS_SOME_AND, W_JOIN, W_LEN,
-    W_LET, W_LIBC, W_LOCK, W_MOD, W_MUT, W_ORDERING, W_RECV, W_REF, W_RUSTIX, W_SELF, W_SEQCST, W_SOME, W_STARTS_WITH, W_STD,
-    W_STRING, W_SYSTEM_TIME, W_THREAD_LOCAL, W_TRAIT, W_TRUE, W_TRY_INTO, W_TYPE, W_UNIQ, W_UNSAFE, W_UNWRAP, W_USE, W_VEC,
-    W_WAIT, WC_COLLECTION, WC_DEFINING, WC_DISPATCHED, WC_IO_MODULE, WC_IO_TYPE, WC_LOCK_TYPE, WC_PRINT_MACRO,
-    WC_RENAME, WC_SANS_IO, WC_STATIC, WORD, WORD_CLASS, WORD_FIRST_BY_LEN,
+    ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, NE, NO_WORD, OPEN, OTHER,
+    SAW_AMP, SAW_ATTR_SPECIAL, SAW_BUCKET_VEC, SAW_CAPABILITY, SAW_CELL, SAW_COLLECT,
+    SAW_COMPILE_PAT, SAW_FMT_MAGIC, SAW_HASH, SAW_IO, SAW_LEN, SAW_LINEAR_OP, SAW_LIT,
+    SAW_MAP_SET, SAW_MATCH, SAW_MUT, SAW_QUERY, SAW_SEQ, SAW_TOO_MANY_ARGS, SAW_USE, SAW_VEC,
+    SAW_ZIP, SEP, SEQ_DFA, SEQ_TOK_LEN, SEQ_WORD_COUNT, SEQS, W_ALLOC, W_ALLOC_TYPE, W_ALLOW,
+    W_ARC, W_AS, W_ASM, W_AVEC, W_BLAZE_SYS, W_BLOCK_ON, W_BOX, W_BREAK, W_CLONE, W_COLLECT,
+    W_CONST, W_CRATE, W_EXPECT, W_EXPORT_NAME, W_EXTERN, W_FALSE, W_FILE, W_FIND, W_FN, W_FOR,
+    W_GET, W_GLOBAL, W_GLOBAL_ASM, W_GLOBAL_FN, W_IMPL, W_IN, W_INSTANT, W_IS_SOME_AND, W_JOIN,
+    W_LEAK, W_LEN, W_LET, W_LIBC, W_LINKED_LIST, W_LINK_SECTION, W_LOCK, W_LOOP, W_MATCH, W_MOD,
+    W_MUT, W_MUTEX, W_NAKED_ASM, W_NO_MANGLE, W_ORDERING, W_PROC_MACRO, W_PROC_MACRO_ATTRIBUTE,
+    W_PROC_MACRO_DERIVE, W_RECV, W_REF, W_RETURN, W_RUSTIX, W_RWLOCK, W_SELF, W_SEQCST, W_SOME,
+    W_STARTS_WITH, W_STD, W_STRING, W_STRUCT, W_SYSTEM_TIME, W_THREAD_LOCAL, W_TRAIT, W_TRUE,
+    W_TRY_INTO, W_TYPE, W_UNIQ, W_UNSAFE, W_UNWRAP, W_USE, W_VEC, W_WAIT, W_WHILE, W_ZIP,
+    WC_COLLECTION, WC_DECL_INTRO, WC_DEFINING, WC_DISPATCHED, WC_IO_MODULE, WC_IO_TYPE,
+    WC_LOCK_TYPE, WC_MOD_ALLOC_LOOP, WC_MOD_ANY, WC_MOD_COLLECT, WC_MOD_COMPILE_PAT,
+    WC_MOD_CORE_ASSERT, WC_MOD_DISCARDED, WC_MOD_FREESTANDING, WC_MOD_HOST_TARGET,
+    WC_MOD_PTR_CHASE, WC_MOD_SHARED_LOCK, WC_MOD_SPELLING_KW, WC_MOD_SPELLING_METHOD, WC_MOD_ZIP,
+    WC_PRINT_MACRO, WC_RENAME, WC_SANS_IO, WC_STATIC, WORD_CLASS, WORD_MASK, WORD_TRIGGERS,
+    lookup_word_in,
 };
 use crate::{
     Arg, Block, Cost, Finding, Findings, Fix, LintError, Mark, ONLY_OWN, Owner, Rule, RuleSet, Run, Scope, Span,
@@ -41,6 +53,28 @@ const SEQUENCE_RULES: [Rule; 11] = [
     Rule::Transmute,
 ];
 
+/// Precomputed bitmask of [`SEQUENCE_RULES`] for O(1) check in [`Pass::walk`].
+const SEQUENCE_RULES_MASK: u128 = {
+    let mut mask = 0u128;
+    let mut i = 0;
+    while i < SEQUENCE_RULES.len() {
+        mask |= 1u128 << (SEQUENCE_RULES[i] as u16);
+        i += 1;
+    }
+    mask
+};
+
+/// Sentinel in `Scratch::match_pos` for non-delimiter or unmatched delimiter tokens.
+pub(crate) const NO_MATCH_POS: u32 = u32::MAX;
+
+/// Lex-time context flag bits packed into the top 6 bits of `Tok::wf` (zero memory growth!).
+pub(crate) const TF_IN_LOOP: u16 = 1 << 10;
+pub(crate) const TF_AFTER_DOT: u16 = 1 << 11;
+pub(crate) const TF_AFTER_COLONS: u16 = 1 << 12;
+pub(crate) const TF_DECL_NAME: u16 = 1 << 13;
+pub(crate) const TF_IN_ATTR: u16 = 1 << 14;
+pub(crate) const TF_IN_IMPL_HDR: u16 = 1 << 15;
+
 /// A token's kind, as the rules tell kinds apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum K {
@@ -59,24 +93,58 @@ pub(crate) enum K {
     Other,
 }
 
-/// Bitmask of trigger tokens observed during `Pass::lex_run`, allowing optional post-passes
-/// (`sequences`, `io_ref_pass`, `unused_import_pass`, `unused_mut_pass`, `heap_leak_pass`,
-/// `parallel_vecs_pass`) to skip completely in O(1) when no trigger token exists in the unit.
-const SAW_IO: u8 = 1 << 0;
-const SAW_USE: u8 = 1 << 1;
-const SAW_MUT: u8 = 1 << 2;
-const SAW_LEAK: u8 = 1 << 3;
-const SAW_VEC: u8 = 1 << 4;
-const SAW_SEQ: u8 = 1 << 5;
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tok {
     pub(crate) start: u32,
     pub(crate) end: u32,
     pub(crate) k: K,
-    /// An identifier's number in the rules' word table (`sequences::WORDS`), found once while
-    /// lexing; `NO_WORD` for every other token and for a word no rule reads.
-    pub(crate) word: u8,
+    /// Low 10 bits: identifier number in `sequences::WORDS` (`NO_WORD = 0x03FF`, up to 1,023
+    /// words). High 6 bits: lex-time context flags (`TF_*`), keeping `size_of::<Tok>() == 12`.
+    pub(crate) wf: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<Tok>() == 12, "Tok stays 12 bytes with packed flags");
+
+impl Tok {
+    #[inline(always)]
+    pub(crate) const fn new(start: u32, end: u32, k: K, word: u16, flags: u16) -> Tok {
+        Tok { start, end, k, wf: (word & WORD_MASK) | flags }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn word(self) -> u16 {
+        self.wf & WORD_MASK
+    }
+
+    #[inline(always)]
+    pub(crate) const fn in_loop(self) -> bool {
+        (self.wf & TF_IN_LOOP) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn after_dot(self) -> bool {
+        (self.wf & TF_AFTER_DOT) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn after_colons(self) -> bool {
+        (self.wf & TF_AFTER_COLONS) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_decl_name(self) -> bool {
+        (self.wf & TF_DECL_NAME) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn in_attr(self) -> bool {
+        (self.wf & TF_IN_ATTR) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn in_impl_hdr(self) -> bool {
+        (self.wf & TF_IN_IMPL_HDR) != 0
+    }
 }
 
 /// A `{` open, and what opened it.
@@ -86,9 +154,18 @@ struct Frame {
     /// A trait's braces whose attributes say `#[blaze::query]`: the fns directly in it are
     /// facts `query-option` reads ([`crate::Scope::query`]).
     query: bool,
+    /// Token index of the `{` that opened this frame, for O(1) enclosing-scope bounds via
+    /// `match_pos[open_tok]`.
+    open_tok: u32,
+    /// Enclosing scope's locally-bound battery names (`mod <name>` / non-battery `use ...::<name>`),
+    /// restored on leaving a module/function/impl/trait block.
+    saved_battery_bound: u128,
+    /// True when this `{` opened a `where const { ... }` block inside a `fn` signature (so its
+    /// matching `}` decrements `Sig::depth` rather than ending a function body).
+    in_sig: bool,
 }
 
-/// A function seen by the recursion rule.
+/// A function seen by the recursion and unproven-unsafe rules.
 #[derive(Clone, Copy)]
 struct FnRec {
     /// Its `fn` token's index: where its bindings are looked for from.
@@ -99,6 +176,8 @@ struct FnRec {
     recursive: bool,
     /// `// recursion: calls another impl` within three lines above its `fn`.
     marked: bool,
+    /// Carries a `requires`/`ensures` or `where` refinement contract on its signature.
+    has_contract: bool,
 }
 
 /// A signature being read (recursion.rs's): its function and its `(`/`[` depth.
@@ -106,6 +185,24 @@ struct FnRec {
 struct Sig {
     item: u32,
     depth: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MutBinding {
+    range: Span,
+    name: Tok,
+    mut_start: u32,
+    depth: u32,
+    borrowed: bool,
+    rebound: bool,
+    shadowed: bool,
+}
+
+struct MutBorrows {
+    delimiter_depth: u32,
+    brace_depth: u32,
+    pending: Vec<MutBinding>,
+    active: Vec<MutBinding>,
 }
 
 /// A fix a candidate carries, written out with it.
@@ -195,9 +292,11 @@ pub(crate) const FORMAT_MACROS: [&str; 8] =
     ["format", "format_args", "write", "writeln", "print", "println", "eprint", "eprintln"];
 /// Every word [`Pass::on_word`] matches on by name: each must be in `sequences::WORDS`, which a
 /// compile-time check there holds, since a word not in the table is never dispatched.
-pub(crate) const DISPATCHED: [&str; 25] = [
-    "use", "as", "clone", "Global", "fn", "type", "impl", "trait", "mod", "for", "self", "unwrap", "expect", "std",
-    "alloc", "unsafe", "Ordering", "ref", "let", "get", "starts_with", "len", "find", "Alloc", "extern",
+pub(crate) const DISPATCHED: [&str; 39] = [
+    "use", "as", "clone", "Global", "fn", "type", "impl", "trait", "mod", "for", "while", "self", "unwrap", "expect", "std",
+    "alloc", "unsafe", "struct", "Ordering", "ref", "let", "get", "starts_with", "len", "find", "Alloc", "extern",
+    "leak", "match", "proc_macro", "proc_macro_derive", "proc_macro_attribute", "blaze_sys", "no_mangle",
+    "export_name", "link_section", "asm", "global_asm", "naked_asm",
 ];
 /// The words `process-static` starts at ([`Pass::process_static`]).
 pub(crate) const STATIC_WORDS: [&str; 2] = ["static", "thread_local"];
@@ -230,55 +329,114 @@ pub(crate) struct TestRegion {
     max_end: u32,
 }
 
+/// Block-frame entry tracked during the single lex pass to compute `TF_IN_LOOP` on every token
+/// with `whole == split` parity (nested `fn`/`impl`/`trait`/`mod` reset loop depth).
+#[derive(Clone, Copy)]
+enum LexBlock {
+    Normal,
+    LoopBody,
+    ItemBoundary(u16),
+}
+
 /// Reusable per-pass work buffers, kept across units by [`crate::Units::lint_all`] and
 /// [`crate::lint_in_with`] / [`crate::lint_own_with`] to eliminate per-unit heap allocations.
 pub struct Scratch<'a> {
     pub(crate) alloc: Alloc<'a>,
-    toks: AVec<'a, Tok>,
-    cands: AVec<'a, Cand>,
-    fix_buf: AVec<'a, u8>,
-    regions: AVec<'a, TestRegion>,
-    reasons: AVec<'a, Span>,
-    frames: AVec<'a, Frame>,
-    bodies: AVec<'a, u32>,
-    fns: AVec<'a, FnRec>,
-    pub(crate) children: AVec<'a, Scope>,
+    buffers: LinearGuard<(ScratchBuffers, Alloc<'a>), fn((ScratchBuffers, Alloc<'a>))>,
+}
+
+struct ScratchBuffers {
+    toks: Vec<Tok>,
+    match_pos: Vec<u32>,
+    delim_stack: Vec<u32>,
+    lex_blocks: Vec<LexBlock>,
+    cands: Vec<Cand>,
+    fix_buf: Vec<u8>,
+    regions: Vec<TestRegion>,
+    reasons: Vec<Span>,
+    ct_regions: Vec<Span>,
+    ct_expects: Vec<Span>,
+    proof_regions: Vec<Span>,
+    frames: Vec<Frame>,
+    bodies: Vec<u32>,
+    fns: Vec<FnRec>,
+    children: Vec<Scope>,
 }
 
 impl<'a> Scratch<'a> {
     /// Allocates an empty scratch workspace backed by `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Scratch<'a> {
-        Scratch {
-            alloc,
-            toks: AVec::new_in(alloc),
-            cands: AVec::new_in(alloc),
-            fix_buf: AVec::new_in(alloc),
-            regions: AVec::new_in(alloc),
-            reasons: AVec::new_in(alloc),
-            frames: AVec::new_in(alloc),
-            bodies: AVec::new_in(alloc),
-            fns: AVec::new_in(alloc),
-            children: AVec::new_in(alloc),
-        }
+        let buffers = ScratchBuffers {
+            toks: Vec::new(),
+            match_pos: Vec::new(),
+            delim_stack: Vec::new(),
+            lex_blocks: Vec::new(),
+            cands: Vec::new(),
+            fix_buf: Vec::new(),
+            regions: Vec::new(),
+            reasons: Vec::new(),
+            ct_regions: Vec::new(),
+            ct_expects: Vec::new(),
+            proof_regions: Vec::new(),
+            frames: Vec::new(),
+            bodies: Vec::new(),
+            fns: Vec::new(),
+            children: Vec::new(),
+        };
+        Scratch { alloc, buffers: LinearGuard::new((buffers, alloc), ScratchBuffers::release as fn(_)) }
     }
 
     /// Empties every work buffer while retaining allocated capacities for the next unit.
     pub fn clear(&mut self) {
+        self.buffers.0.clear();
+    }
+
+    /// The child scopes produced by the most recent pass run with this scratch.
+    #[inline]
+    pub fn children(&self) -> &[Scope] {
+        &self.buffers.0.children
+    }
+}
+
+impl ScratchBuffers {
+    fn clear(&mut self) {
         self.toks.clear();
+        self.match_pos.clear();
+        self.delim_stack.clear();
+        self.lex_blocks.clear();
         self.cands.clear();
         self.fix_buf.clear();
         self.regions.clear();
         self.reasons.clear();
+        self.ct_regions.clear();
+        self.ct_expects.clear();
+        self.proof_regions.clear();
         self.frames.clear();
         self.bodies.clear();
         self.fns.clear();
         self.children.clear();
     }
 
-    /// The child scopes produced by the most recent pass run with this scratch.
-    #[inline]
-    pub fn children(&self) -> &[Scope] {
-        &self.children
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+        let Self {
+            toks, match_pos, delim_stack, lex_blocks, cands, fix_buf, regions, reasons,
+            ct_regions, ct_expects, proof_regions, frames, bodies, fns, children,
+        } = buffers;
+        toks.drop_with(alloc);
+        match_pos.drop_with(alloc);
+        delim_stack.drop_with(alloc);
+        lex_blocks.drop_with(alloc);
+        cands.drop_with(alloc);
+        fix_buf.drop_with(alloc);
+        regions.drop_with(alloc);
+        reasons.drop_with(alloc);
+        ct_regions.drop_with(alloc);
+        ct_expects.drop_with(alloc);
+        proof_regions.drop_with(alloc);
+        frames.drop_with(alloc);
+        bodies.drop_with(alloc);
+        fns.drop_with(alloc);
+        children.drop_with(alloc);
     }
 }
 
@@ -289,6 +447,8 @@ pub(crate) struct PassDone {
     pub(crate) test_at_end: TestBits,
     pub(crate) cost: Cost,
     pub(crate) tokens: u32,
+    #[cfg(test)]
+    pub(crate) walk_visits: usize,
 }
 
 pub(crate) fn run_with<'a>(
@@ -296,10 +456,22 @@ pub(crate) fn run_with<'a>(
     unit: &Unit<'_>,
     scratch: &mut Scratch<'a>,
     out: &mut Findings<'a>,
-) -> Result<PassDone, LintError> {
+) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
+    run_with_wave1(rules, unit, scratch, out, &mut crate::wave1::Stream::disabled())
+}
+
+pub(crate) fn run_with_wave1<'a>(
+    rules: &RuleSet,
+    unit: &Unit<'_>,
+    scratch: &mut Scratch<'a>,
+    out: &mut Findings<'a>,
+    wave1: &mut crate::wave1::Stream<'_, '_>,
+) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
     if u32::try_from(unit.text.len()).is_err() {
         return Err(LintError::TooLong { len: unit.text.len() });
     }
+    let pass_alloc = scratch.alloc;
+    let scratch = &mut scratch.buffers.0;
     scratch.clear();
     // Sized by the unit's own bytes (about one token per five), not its children's; only grows
     // when a unit exceeds the high-water mark already held by `scratch`.
@@ -307,19 +479,29 @@ pub(crate) fn run_with<'a>(
     if scratch.toks.capacity() < need_toks {
         scratch.toks.reserve(need_toks);
     }
+    if scratch.match_pos.capacity() < need_toks {
+        scratch.match_pos.reserve(need_toks);
+    }
     if scratch.children.capacity() < unit.holes.len() {
         scratch.children.reserve(unit.holes.len());
     }
     let mut pass = Pass {
         rules,
+        alloc: pass_alloc,
         text: unit.text,
         bytes: unit.text.as_bytes(),
         scope: unit.scope,
         toks: &mut scratch.toks,
+        match_pos: &mut scratch.match_pos,
+        delim_stack: &mut scratch.delim_stack,
+        lex_blocks: &mut scratch.lex_blocks,
         cands: &mut scratch.cands,
         fix_buf: &mut scratch.fix_buf,
         regions: &mut scratch.regions,
         reasons: &mut scratch.reasons,
+        ct_regions: &mut scratch.ct_regions,
+        ct_expects: &mut scratch.ct_expects,
+        proof_regions: &mut scratch.proof_regions,
         frames: &mut scratch.frames,
         bodies: &mut scratch.bodies,
         fns: &mut scratch.fns,
@@ -331,38 +513,43 @@ pub(crate) fn run_with<'a>(
         defining: false,
         last_fn: None,
         cost: Cost::NONE,
+        #[cfg(test)]
+        walk_visits: 0,
         saw: 0,
+        saw_in_loop: 0,
+        saw_allow_attr: false,
+        saw_let_mut: false,
+        vec_count: 0,
+        cap_skip_until: 0,
+        tbc_skip_until: 0,
+        fmt_skip_until: 0,
+        sd_skip_until: 0,
+        pm_skip_until: 0,
+        pb_skip_until: 0,
+        nema_skip_until: 0,
+        has_holes: !unit.holes.is_empty(),
+        battery_reported: 0,
+        battery_bound: unit.scope.battery_bound,
     };
     pass.lex(unit.holes)?;
-    pass.walk();
-    if (pass.saw & SAW_SEQ) != 0 && SEQUENCE_RULES.iter().any(|rule| rules.runs(*rule)) {
-        pass.sequences();
+    match wave1.active.waves() {
+        (false, false) => pass.walk::<false, false>(false, wave1),
+        (true, false) => pass.walk::<true, false>(false, wave1),
+        (false, true) => pass.walk::<false, true>(false, wave1),
+        (true, true) => pass.walk::<true, true>(false, wave1),
     }
-    if (pass.saw & SAW_IO) != 0 && rules.runs(Rule::IoRef) {
-        pass.io_ref_pass();
-    }
-    if (pass.saw & SAW_USE) != 0 && rules.runs(Rule::UnusedImport) {
-        pass.unused_import_pass(false);
-    }
-    if (pass.saw & SAW_MUT) != 0 && rules.runs(Rule::UnusedMut) {
-        pass.unused_mut_pass();
-    }
-    if (pass.saw & SAW_LEAK) != 0 && rules.runs(Rule::HeapLeak) {
-        pass.heap_leak_pass();
-    }
-    if (pass.saw & SAW_VEC) != 0 && rules.runs(Rule::ParallelVecs) {
-        pass.parallel_vecs_pass();
-    }
-    // The module rules (rules.rs), each over the same tokens.
-    let view = crate::rules::View { text: pass.text, toks: &pass.toks[..], scope: pass.scope };
-    crate::rules::run(rules, &view, pass.cands, &mut pass.cost);
+    crate::rules::record_cost(rules, &mut pass.cost);
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
     let from = count(out.list.len())?;
     pass.emit(out)?;
     let to = count(out.list.len())?;
     // Holes are tokens of the walk too, but not of the lex: the item's own tokens alone.
     let tokens = count(pass.toks.len().saturating_sub(unit.holes.len()))?;
-    Ok(PassDone { findings: Run { from, to }, test_at_end, cost: pass.cost, tokens })
+    Ok(PassDone {
+        findings: Run { from, to }, test_at_end, cost: pass.cost, tokens,
+        #[cfg(test)]
+        walk_visits: pass.walk_visits,
+    })
 }
 
 /// Whole-file top-level `use` pass for [`Rule::UnusedImport`], separate from [`run_with`] so
@@ -372,22 +559,31 @@ pub(crate) fn run_file_imports<'a>(
     scope: Scope,
     scratch: &mut Scratch<'a>,
     out: &mut Findings<'a>,
-) -> Result<PassDone, LintError> {
+) -> Result<PassDone, LintError> using alloc: Alloc<'_> {
     if u32::try_from(text.len()).is_err() {
         return Err(LintError::TooLong { len: text.len() });
     }
     let only = RuleSet::only(&[Rule::UnusedImport]);
+    let pass_alloc = scratch.alloc;
+    let scratch = &mut scratch.buffers.0;
     scratch.clear();
     let mut pass = Pass {
         rules: &only,
+        alloc: pass_alloc,
         text,
         bytes: text.as_bytes(),
         scope,
         toks: &mut scratch.toks,
+        match_pos: &mut scratch.match_pos,
+        delim_stack: &mut scratch.delim_stack,
+        lex_blocks: &mut scratch.lex_blocks,
         cands: &mut scratch.cands,
         fix_buf: &mut scratch.fix_buf,
         regions: &mut scratch.regions,
         reasons: &mut scratch.reasons,
+        ct_regions: &mut scratch.ct_regions,
+        ct_expects: &mut scratch.ct_expects,
+        proof_regions: &mut scratch.proof_regions,
         frames: &mut scratch.frames,
         bodies: &mut scratch.bodies,
         fns: &mut scratch.fns,
@@ -399,17 +595,35 @@ pub(crate) fn run_file_imports<'a>(
         defining: false,
         last_fn: None,
         cost: Cost::NONE,
+        #[cfg(test)]
+        walk_visits: 0,
         saw: 0,
+        saw_in_loop: 0,
+        saw_allow_attr: false,
+        saw_let_mut: false,
+        vec_count: 0,
+        cap_skip_until: 0,
+        tbc_skip_until: 0,
+        fmt_skip_until: 0,
+        sd_skip_until: 0,
+        pm_skip_until: 0,
+        pb_skip_until: 0,
+        nema_skip_until: 0,
+        has_holes: false,
+        battery_reported: 0,
+        battery_bound: scope.battery_bound,
     };
     pass.lex(&[])?;
-    if (pass.saw & SAW_USE) != 0 {
-        pass.unused_import_pass(true);
-    }
+    pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled());
     let from = count(out.list.len())?;
     pass.emit(out)?;
     let to = count(out.list.len())?;
     let tokens = count(pass.toks.len())?;
-    Ok(PassDone { findings: Run { from, to }, test_at_end: TestBits::NONE, cost: pass.cost, tokens })
+    Ok(PassDone {
+        findings: Run { from, to }, test_at_end: TestBits::NONE, cost: pass.cost, tokens,
+        #[cfg(test)]
+        walk_visits: pass.walk_visits,
+    })
 }
 
 /// The bytes of `unit` outside its holes (holes not yet checked: a bad one only mis-sizes).
@@ -420,22 +634,32 @@ fn own_bytes(unit: &Unit<'_>) -> usize {
 
 pub(crate) struct Pass<'u, 's, 'a> {
     rules: &'u RuleSet,
+    pub(crate) alloc: Alloc<'a>,
     pub(crate) text: &'u str,
     pub(crate) bytes: &'u [u8],
-    scope: Scope,
-    pub(crate) toks: &'s mut AVec<'a, Tok>,
-    pub(crate) cands: &'s mut AVec<'a, Cand>,
-    pub(crate) fix_buf: &'s mut AVec<'a, u8>,
+    pub(crate) scope: Scope,
+    pub(crate) toks: &'s mut Vec<Tok>,
+    pub(crate) match_pos: &'s mut Vec<u32>,
+    delim_stack: &'s mut Vec<u32>,
+    lex_blocks: &'s mut Vec<LexBlock>,
+    pub(crate) cands: &'s mut Vec<Cand>,
+    pub(crate) fix_buf: &'s mut Vec<u8>,
     /// Test code: each region's range, flavor, and prefix-max end.
-    regions: &'s mut AVec<'a, TestRegion>,
+    regions: &'s mut Vec<TestRegion>,
     /// What each `#[blaze::lock_exception(..)]` covers (D179): the statement, field, `static`,
     /// `const` or item after it ([`Pass::reason_end`]).
-    reasons: &'s mut AVec<'a, Span>,
-    frames: &'s mut AVec<'a, Frame>,
+    reasons: &'s mut Vec<Span>,
+    /// What each `#[blaze::constant_time]` / `#![blaze::constant_time]` covers.
+    ct_regions: &'s mut Vec<Span>,
+    /// What each `#[expect(blaze::constant_time, reason = "..")]` covers.
+    ct_expects: &'s mut Vec<Span>,
+    /// What each local `#[blaze::proof(..)]` or `#[blaze::trust(unsafe, reason = "..")]` covers.
+    proof_regions: &'s mut Vec<Span>,
+    frames: &'s mut Vec<Frame>,
     /// The functions whose bodies are open, innermost last (indices of `fns`).
-    bodies: &'s mut AVec<'a, u32>,
-    fns: &'s mut AVec<'a, FnRec>,
-    children: &'s mut AVec<'a, Scope>,
+    bodies: &'s mut Vec<u32>,
+    fns: &'s mut Vec<FnRec>,
+    children: &'s mut Vec<Scope>,
     /// From `impl`, `trait` or `mod` to the `{` or `;` after it: the block it opens.
     header: Option<Block>,
     /// The `header` is a trait's whose attributes say `#[blaze::query]` (read only while
@@ -450,15 +674,80 @@ pub(crate) struct Pass<'u, 's, 'a> {
     last_fn: Option<usize>,
     /// The sites each rule tried ([`Cost`]): one count at each dispatch into a rule.
     pub(crate) cost: Cost,
-    saw: u8,
+    #[cfg(test)]
+    walk_visits: usize,
+    saw: u64,
+    saw_in_loop: u64,
+    pub(crate) saw_allow_attr: bool,
+    saw_let_mut: bool,
+    vec_count: u8,
+    cap_skip_until: usize,
+    tbc_skip_until: usize,
+    fmt_skip_until: usize,
+    sd_skip_until: usize,
+    pm_skip_until: usize,
+    pb_skip_until: usize,
+    nema_skip_until: usize,
+    has_holes: bool,
+    battery_reported: u128,
+    battery_bound: u128,
+}
+
+/// Lightweight streaming state kept across `lex_run` gaps between holes to populate `Tok::wf`
+/// context flags (`TF_*`) and `saw_in_loop` / `saw_allow_attr` / `saw_let_mut` in the single lex.
+struct LexState {
+    prev_end: u32,
+    prev_dot: u8,
+    prev_colon: u8,
+    prev_decl_intro: bool,
+    prev_let: bool,
+    attr_pending: u8,
+    attr_bracket_depth: u32,
+    loop_depth: u16,
+    pending_item: bool,
+    after_fn: bool,
+    item_group_depth: u32,
+    in_impl_header: bool,
+    impl_group_depth: u32,
+    pending_loop_brace: bool,
+    after_for: bool,
+    after_loop: bool,
+    in_while_cond: bool,
+    loop_group_depth: u32,
+}
+
+impl LexState {
+    const fn new() -> LexState {
+        LexState {
+            prev_end: 0,
+            prev_dot: 0,
+            prev_colon: 0,
+            prev_decl_intro: false,
+            prev_let: false,
+            attr_pending: 0,
+            attr_bracket_depth: 0,
+            loop_depth: 0,
+            pending_item: false,
+            after_fn: false,
+            item_group_depth: 0,
+            in_impl_header: false,
+            impl_group_depth: 0,
+            pending_loop_brace: false,
+            after_for: false,
+            after_loop: false,
+            in_while_cond: false,
+            loop_group_depth: 0,
+        }
+    }
 }
 
 impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     // ---- the lex ------------------------------------------------------------------------
 
-    fn lex(&mut self, holes: &[Span]) -> Result<(), LintError> {
+    fn lex(&mut self, holes: &[Span]) -> Result<(), LintError> using alloc: Alloc<'_> {
         let len = self.text.len();
         let mut at = 0usize;
+        let mut st = LexState::new();
         for (index, hole) in holes.iter().enumerate() {
             let (start, end) = (hole.start as usize, hole.end as usize);
             let fits = start >= at
@@ -469,15 +758,24 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if !fits {
                 return Err(LintError::BadHole { index, hole: *hole });
             }
-            self.lex_run(at, start);
-            self.toks.push(Tok { start: hole.start, end: hole.end, k: K::Hole, word: NO_WORD });
+            self.lex_run(at, start, &mut st);
+            self.toks.push(Tok::new(hole.start, hole.end, K::Hole, NO_WORD, 0));
+            self.match_pos.push(NO_MATCH_POS);
+            st.prev_dot = 0;
+            st.prev_colon = 0;
+            st.prev_decl_intro = false;
+            st.prev_let = false;
+            st.after_fn = false;
+            st.after_for = false;
+            st.after_loop = false;
+            st.prev_end = hole.end;
             at = end;
         }
-        self.lex_run(at, len);
+        self.lex_run(at, len, &mut st);
         Ok(())
     }
 
-    fn lex_run(&mut self, from: usize, to: usize) {
+    fn lex_run(&mut self, from: usize, to: usize, st: &mut LexState) using alloc: Alloc<'_> {
         if from >= to {
             return;
         }
@@ -539,51 +837,280 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 _ => K::Other,
             };
             // The one probe per identifier: its number in the rules' word table, or none.
+            let mut trig = 0u64;
             let word = match k {
                 K::Ident => {
-                    let s = &self.bytes[start as usize..end as usize];
-                    let len = s.len();
-                    match len {
-                        2 if s == b"Io" => self.saw |= SAW_IO,
-                        4 if s == b"leak" => self.saw |= SAW_LEAK,
-                        4 if s == b"AVec" => self.saw |= SAW_VEC,
-                        6 if s == b"StdVec" => self.saw |= SAW_VEC,
-                        _ => {}
-                    }
-                    let w = if len >= MIN_WORD_LEN && len <= MAX_WORD_LEN {
-                        let first = s[0].wrapping_sub(b'A');
-                        if first < 64 && (WORD_FIRST_BY_LEN[len] & (1u64 << first)) != 0 {
-                            match WORD.index(s) {
-                                Some(at) => at as u8,
-                                None => NO_WORD,
-                            }
-                        } else {
-                            NO_WORD
-                        }
-                    } else {
-                        NO_WORD
-                    };
+                    let at = start as usize;
+                    let len = (end - start) as usize;
+                    let w = lookup_word_in(self.bytes, at, len);
                     if w != NO_WORD {
-                        if w == W_USE {
-                            self.saw |= SAW_USE;
-                        } else if w == W_MUT {
-                            self.saw |= SAW_MUT;
-                        } else if w == W_VEC {
-                            self.saw |= SAW_VEC;
-                        }
-                        if TRIE.root(w) != DEAD {
-                            self.saw |= SAW_SEQ;
+                        trig = WORD_TRIGGERS[w as usize];
+                        self.saw |= trig;
+                        if (trig & SAW_VEC) != 0 {
+                            self.vec_count = self.vec_count.saturating_add(1);
                         }
                     }
                     w
+                }
+                K::Int | K::Float => {
+                    if (self.saw & SAW_FMT_MAGIC) == 0 {
+                        let raw = &self.text[start as usize..end as usize];
+                        if crate::rules::fmt_idiom::is_magic_number_token(k, raw) {
+                            self.saw |= SAW_FMT_MAGIC;
+                        }
+                    }
+                    NO_WORD
                 }
                 K::P(b'.') => {
                     self.saw |= SAW_SEQ;
                     NO_WORD
                 }
+                K::P(b'#') => {
+                    self.saw |= SAW_HASH;
+                    NO_WORD
+                }
+                K::P(b'&') => {
+                    self.saw |= SAW_AMP;
+                    NO_WORD
+                }
+                K::Lit => {
+                    self.saw |= SAW_LIT;
+                    NO_WORD
+                }
                 _ => NO_WORD,
             };
-            self.toks.push(Tok { start, end, k, word });
+
+            // Compute O(1) context flags (`TF_*`) packed directly into `Tok::wf`.
+            let mut flags = 0u16;
+            if st.prev_dot == 1 && k != K::P(b'.') {
+                flags |= TF_AFTER_DOT;
+            }
+            if st.prev_colon == 2 && k != K::P(b':') {
+                flags |= TF_AFTER_COLONS;
+            }
+            if st.prev_decl_intro {
+                flags |= TF_DECL_NAME;
+            }
+            if st.prev_let && word == W_MUT {
+                self.saw_let_mut = true;
+            }
+
+            // Track attribute bracket nesting `#[...]` / `#![...]`.
+            let in_attr = if st.attr_bracket_depth > 0 {
+                flags |= TF_IN_ATTR;
+                if k == K::P(b'[') {
+                    st.attr_bracket_depth += 1;
+                } else if k == K::P(b']') {
+                    st.attr_bracket_depth -= 1;
+                } else if word == W_ALLOW || word == W_EXPECT {
+                    self.saw_allow_attr = true;
+                }
+                true
+            } else {
+                match k {
+                    K::P(b'#') => {
+                        st.attr_pending = 1;
+                        false
+                    }
+                    K::P(b'!') if st.attr_pending == 1 => {
+                        st.attr_pending = 2;
+                        false
+                    }
+                    K::P(b'[') if st.attr_pending != 0 => {
+                        st.attr_pending = 0;
+                        st.attr_bracket_depth = 1;
+                        flags |= TF_IN_ATTR;
+                        true
+                    }
+                    _ => {
+                        st.attr_pending = 0;
+                        false
+                    }
+                }
+            };
+
+            // Resolve 1-token lookahead for `fn name` vs `fn(...)` and `for<'a>` / `for const`.
+            if !in_attr {
+                if st.after_fn {
+                    st.after_fn = false;
+                    if matches!(k, K::Ident | K::Raw) {
+                        st.pending_item = true;
+                        st.item_group_depth = 0;
+                    }
+                }
+                if st.after_for {
+                    st.after_for = false;
+                    if k != K::P(b'<') && word != W_CONST {
+                        st.pending_loop_brace = true;
+                        st.in_while_cond = false;
+                        st.loop_group_depth = 0;
+                    }
+                }
+                if st.after_loop {
+                    st.after_loop = false;
+                    if k == K::P(b'{') {
+                        st.pending_loop_brace = true;
+                        st.in_while_cond = false;
+                        st.loop_group_depth = 0;
+                    }
+                }
+
+                if st.in_impl_header && st.impl_group_depth == 0 {
+                    flags |= TF_IN_IMPL_HDR;
+                }
+
+                match k {
+                    K::P(b'(' | b'[') => {
+                        if st.pending_item {
+                            st.item_group_depth = st.item_group_depth.saturating_add(1);
+                        }
+                        if st.in_impl_header {
+                            st.impl_group_depth = st.impl_group_depth.saturating_add(1);
+                        }
+                        if st.pending_loop_brace {
+                            st.loop_group_depth = st.loop_group_depth.saturating_add(1);
+                        }
+                    }
+                    K::P(b')' | b']') => {
+                        if st.pending_item {
+                            st.item_group_depth = st.item_group_depth.saturating_sub(1);
+                        }
+                        if st.in_impl_header {
+                            st.impl_group_depth = st.impl_group_depth.saturating_sub(1);
+                        }
+                        if st.pending_loop_brace {
+                            st.loop_group_depth = st.loop_group_depth.saturating_sub(1);
+                        }
+                    }
+                    K::P(b';') => {
+                        if st.pending_item && st.item_group_depth == 0 {
+                            st.pending_item = false;
+                        }
+                        if st.in_impl_header && st.impl_group_depth == 0 {
+                            st.in_impl_header = false;
+                        }
+                        if st.pending_loop_brace && st.loop_group_depth == 0 {
+                            st.pending_loop_brace = false;
+                            st.in_while_cond = false;
+                        }
+                    }
+                    K::P(b'{') => {
+                        let blk = if st.pending_item && st.item_group_depth == 0 {
+                            let saved = st.loop_depth;
+                            st.loop_depth = 0;
+                            st.pending_item = false;
+                            st.in_impl_header = false;
+                            st.pending_loop_brace = false;
+                            st.in_while_cond = false;
+                            LexBlock::ItemBoundary(saved)
+                        } else if st.pending_loop_brace && st.loop_group_depth == 0 {
+                            st.pending_loop_brace = false;
+                            st.in_while_cond = false;
+                            st.loop_depth = st.loop_depth.saturating_add(1);
+                            LexBlock::LoopBody
+                        } else {
+                            if st.in_impl_header && st.impl_group_depth == 0 {
+                                st.in_impl_header = false;
+                            }
+                            LexBlock::Normal
+                        };
+                        self.lex_blocks.push(blk);
+                    }
+                    K::P(b'}') => {
+                        if let Some(blk) = self.lex_blocks.pop() {
+                            match blk {
+                                LexBlock::LoopBody => {
+                                    st.loop_depth = st.loop_depth.saturating_sub(1);
+                                }
+                                LexBlock::ItemBoundary(saved) => {
+                                    st.loop_depth = saved;
+                                }
+                                LexBlock::Normal => {}
+                            }
+                        }
+                    }
+                    K::Ident if (flags & TF_AFTER_DOT) == 0 => match word {
+                        W_FN => {
+                            st.after_fn = true;
+                        }
+                        W_IMPL => {
+                            st.pending_item = true;
+                            st.item_group_depth = 0;
+                            st.in_impl_header = true;
+                            st.impl_group_depth = 0;
+                        }
+                        W_TRAIT | W_MOD => {
+                            st.pending_item = true;
+                            st.item_group_depth = 0;
+                        }
+                        W_FOR => {
+                            if st.in_impl_header && st.impl_group_depth == 0 {
+                                st.in_impl_header = false;
+                            } else {
+                                st.after_for = true;
+                            }
+                        }
+                        W_WHILE => {
+                            st.pending_loop_brace = true;
+                            st.in_while_cond = true;
+                            st.loop_group_depth = 0;
+                        }
+                        W_LOOP => {
+                            st.after_loop = true;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+
+                if st.loop_depth > 0 || st.in_while_cond {
+                    flags |= TF_IN_LOOP;
+                    if trig != 0 {
+                        self.saw_in_loop |= trig;
+                    }
+                }
+            }
+
+            // Record O(1) delimiter match positions (`(` `[` `{` <-> `)` `]` `}`).
+            let tok_idx = self.toks.len();
+            self.toks.push(Tok::new(start, end, k, word, flags));
+            self.match_pos.push(NO_MATCH_POS);
+            match k {
+                K::P(b'(' | b'[' | b'{') => {
+                    self.delim_stack.push(tok_idx as u32);
+                }
+                K::P(close_ch @ (b')' | b']' | b'}')) => {
+                    let want_open = match close_ch {
+                        b')' => b'(',
+                        b']' => b'[',
+                        _ => b'{',
+                    };
+                    if let Some(&open) = self.delim_stack.last()
+                        && self.toks[open as usize].k == K::P(want_open)
+                    {
+                        self.delim_stack.pop();
+                        self.match_pos[open as usize] = tok_idx as u32;
+                        self.match_pos[tok_idx] = open;
+                    }
+                }
+                _ => {}
+            }
+
+            // Update 1-token lookbehind state for the next token.
+            st.prev_dot = if k == K::P(b'.') {
+                if st.prev_dot >= 1 && st.prev_end == start { 2 } else { 1 }
+            } else {
+                0
+            };
+            st.prev_colon = if k == K::P(b':') {
+                if st.prev_colon == 1 && st.prev_end == start { 2 } else { 1 }
+            } else {
+                0
+            };
+            st.prev_decl_intro =
+                word != NO_WORD && (WORD_CLASS[word as usize] & WC_DECL_INTRO) != 0;
+            st.prev_let = word == W_LET;
+            st.prev_end = end;
         }
     }
 
@@ -651,34 +1178,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         i >= 2 && self.colons_at(i - 2)
     }
 
-    /// The word at `i` follows a `.` that is not a range's `..`.
+    /// The word at `i` follows a `.` that is not a range's `..` (O(1) via `Tok::flags`).
     #[inline]
     fn method(&self, i: usize) -> bool {
-        match self.back(i, 1) {
-            Some(dot) if dot.k == K::P(b'.') => !matches!(self.back(i, 2), Some(t) if t.k == K::P(b'.') && t.end == dot.start),
-            _ => false,
-        }
+        self.tok(i).is_some_and(|t| t.after_dot())
     }
 
-    /// The `)`, `]` or `}` that closes the bracket at `open`, holes skipped.
-    fn closing(&self, open: usize) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut j = open;
-        // Bounded: each turn moves `j` forward, to the last token at most.
-        while let Some(t) = self.tok(j) {
-            match t.k {
-                K::P(b'(' | b'[' | b'{') => depth += 1,
-                K::P(b')' | b']' | b'}') => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(j);
-                    }
-                }
-                _ => {}
-            }
-            j += 1;
+    /// The `)`, `]` or `}` that closes the bracket at `open`, resolved in O(1) via `match_pos`.
+    #[inline]
+    pub(crate) fn closing(&self, open: usize) -> Option<usize> {
+        let t = self.tok(open)?;
+        if !matches!(t.k, K::P(b'(' | b'[' | b'{')) {
+            return None;
         }
-        None
+        let m = *self.match_pos.get(open)?;
+        if m != NO_MATCH_POS { Some(m as usize) } else { None }
+    }
+
+    /// The closing `}` token index of the innermost open `{` frame in O(1) via `match_pos`, or
+    /// `None` if unclosed / outside any brace frame.
+    #[inline]
+    pub(crate) fn enclosing_brace_end(&self) -> Option<usize> {
+        let open = self.frames.last()?.open_tok as usize;
+        let m = *self.match_pos.get(open)?;
+        if m != NO_MATCH_POS { Some(m as usize) } else { None }
     }
 
     // ---- lines --------------------------------------------------------------------------
@@ -796,7 +1319,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     #[inline]
-    fn push_region(&mut self, span: Span, flavor: TestBits) {
+    fn push_region(&mut self, span: Span, flavor: TestBits) using alloc: Alloc<'_> {
         let max_end = self.regions.last().map_or(0, |r| r.max_end).max(span.end);
         self.regions.push(TestRegion { span, flavor, max_end });
     }
@@ -827,23 +1350,165 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- the walk -----------------------------------------------------------------------
 
-    fn walk(&mut self) {
+    fn walk<const WAVE1: bool, const WAVE2: bool>(
+        &mut self,
+        top_level_imports: bool,
+        wave1: &mut crate::wave1::Stream<'_, '_>,
+    ) using alloc: Alloc<'_> {
         let n = self.toks.len();
+        let run_seqs = (self.saw & SAW_SEQ) != 0
+            && (self.rules.runs_any(SEQUENCE_RULES_MASK) || (WAVE1 && wave1.runs_sequences()));
+        let run_attr = (self.saw & SAW_ATTR_SPECIAL) != 0;
+        let run_nema = (self.saw & (SAW_HASH | SAW_TOO_MANY_ARGS)) == (SAW_HASH | SAW_TOO_MANY_ARGS)
+            && self.rules.runs(Rule::NoExpectTooManyArgs);
+        let run_spelling = (self.saw & SAW_LIT) != 0
+            && self.rules.runs(Rule::PathBySpelling)
+            && !self.scope.marks.has(crate::rules::SPELLING_TABLE);
+        let run_fmt_idiom = !self.scope.in_fmt_impl && self.rules.runs(Rule::FmtIdiom);
+        let run_battery = self.rules.runs(Rule::PreferBstdBattery);
+        let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
+        let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream);
+        let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
+            && self.rules.runs(Rule::MutForUniqBorrow);
+        let run_io_refs = (self.saw & SAW_IO) != 0 && self.rules.runs(Rule::IoRef);
+        let run_imports = (self.saw & SAW_USE) != 0 && self.rules.runs(Rule::UnusedImport);
+        let run_vec_runs = self.vec_count >= 3 && self.rules.runs(Rule::ParallelVecs);
+        let run_linear = (self.saw_in_loop & SAW_LINEAR_OP) != 0 && self.rules.runs(Rule::LinearInLoop);
+        let mut mut_borrows = MutBorrows {
+            delimiter_depth: 0, brace_depth: 0, active: Vec::new(), pending: Vec::new(),
+        };
+        let mut io_refs = crate::autofix::IoRefs::new();
+        let mut imports = crate::autofix::Imports::new(top_level_imports);
+        let mut vec_runs = crate::autofix::ParallelVecs::default();
+        let mut linear_methods = crate::linear_in_loop::LinearMethods::new();
+        let mut deferred: Vec<Cand> = Vec::new();
+        let mut seq_state: u16 = 0;
+        let mut seq_skip_until: usize = 0;
+        let mut std_table_at: usize = usize::MAX;
         let mut i = 0;
-        // Bounded: one turn per token.
+        // Bounded: one turn per token (fuses walk, L1-resident `SEQ_DFA`, `heap_leak`,
+        // `unused_mut`, and 20+ module rules into one linear streaming scan).
         while i < n {
+            #[cfg(test)]
+            {
+                assert_eq!(i, self.walk_visits, "walk skipped or revisited token {i}");
+                self.walk_visits += 1;
+            }
             let t = self.toks[i];
+            if WAVE1 || WAVE2 {
+                let function_end = self.frames.last().and_then(|frame| {
+                    if frame.block == Block::Fn {
+                        self.match_pos.get(frame.open_tok as usize).map(|&end| end as usize)
+                    } else {
+                        None
+                    }
+                });
+                wave1.token::<WAVE1, WAVE2>(
+                    self.text, self.toks, self.match_pos, i, self.in_use, function_end,
+                    self.frames.last().map_or(usize::MAX, |frame| frame.open_tok as usize),
+                );
+            }
+            let before = self.cands.len();
+            if run_imports {
+                let scope_open = self.frames.last().map(|frame| frame.open_tok as usize);
+                self.import_event(i, t, scope_open, &mut imports);
+            }
+            if top_level_imports {
+                match t.k {
+                    K::P(b'{') if run_imports => self.open_brace(i),
+                    K::P(b'}') if run_imports => { self.frames.pop(); }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            if run_mut_borrows {
+                self.mut_borrow_event(i, t, &mut mut_borrows);
+            }
+            if run_io_refs {
+                self.io_ref_event(i, t, &mut io_refs);
+            }
+            if run_vec_runs {
+                self.parallel_vecs_event(i, t, &mut vec_runs);
+            }
+            if run_linear {
+                self.linear_method_event(i, t, &mut linear_methods);
+            }
+            while self.cands.len() > before {
+                if let Some(cand) = self.cands.pop() {
+                    deferred.push(cand);
+                }
+            }
+            if run_module_stream {
+                let view = crate::rules::View {
+                    text: self.text,
+                    toks: &self.toks[..],
+                    match_pos: &self.match_pos[..],
+                    saw_allow_attr: self.saw_allow_attr,
+                    scope: self.scope,
+                };
+                module_stream.token(self.rules, &view, self.cands, i);
+            }
+            if run_seqs && i >= seq_skip_until {
+                if seq_state == 0 {
+                    match t.k {
+                        K::Ident => {
+                            let w = t.word();
+                            if (w as usize) < SEQ_WORD_COUNT {
+                                let to = SEQ_DFA.root_of_sym(w as u8);
+                                if to != 0 {
+                                    seq_state = to;
+                                    if SEQ_DFA.has_match(to) {
+                                        self.fire_seq_matches::<WAVE1>(to, i, &mut std_table_at, wave1);
+                                    }
+                                }
+                            }
+                        }
+                        K::P(b'.') => {
+                            let (sym, width) = self.symbol(i, t);
+                            seq_skip_until = i + width;
+                            let to = SEQ_DFA.root_of_sym(sym);
+                            if to != 0 {
+                                seq_state = to;
+                                if SEQ_DFA.has_match(to) {
+                                    self.fire_seq_matches::<WAVE1>(to, i + width - 1, &mut std_table_at, wave1);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let (sym, width) = self.symbol(i, t);
+                    seq_skip_until = i + width;
+                    seq_state = if sym == OTHER { 0 } else { SEQ_DFA.step(seq_state, sym) };
+                    if seq_state != 0 && SEQ_DFA.has_match(seq_state) {
+                        self.fire_seq_matches::<WAVE1>(seq_state, i + width - 1, &mut std_table_at, wave1);
+                    }
+                }
+            }
             match t.k {
                 K::Hole => {
                     self.hole(t);
                     self.defining = false;
                 }
-                K::P(b'{') => self.open_brace(),
+                K::P(b'{') => self.open_brace(i),
                 K::P(b'}') => {
-                    if let Some(frame) = self.frames.pop()
-                        && frame.block == Block::Fn
-                    {
-                        self.bodies.pop();
+                    if let Some(frame) = self.frames.pop() {
+                        if frame.in_sig {
+                            if let Some(sig) = &mut self.sig {
+                                sig.depth = sig.depth.saturating_sub(1);
+                            }
+                        } else {
+                            if frame.block == Block::Fn {
+                                self.bodies.pop();
+                            }
+                            if matches!(
+                                frame.block,
+                                Block::Module | Block::Fn | Block::Impl | Block::TraitImpl | Block::Trait
+                            ) {
+                                self.battery_bound = frame.saved_battery_bound;
+                            }
+                        }
                     }
                 }
                 K::P(b';') => {
@@ -866,15 +1531,91 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         sig.depth = sig.depth.saturating_sub(1);
                     }
                 }
-                K::P(b'#') => self.attribute(i, t),
+                K::P(b'#') => {
+                    if run_attr {
+                        self.attribute(i, t);
+                    } else if self.rules.runs(Rule::UnprovenUnsafe) {
+                        self.unsafe_proven_attr(i, t);
+                    }
+                    if run_nema && i >= self.nema_skip_until {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::NoExpectTooManyArgs, alloc };
+                        if let Some(next) = crate::rules::no_expect_many_args::check_attr_at(&view, &mut sink, i) {
+                            self.nema_skip_until = next;
+                        }
+                    }
+                }
+                K::P(b'/' | b'%') => {
+                    if self.rules.runs(Rule::ConstantTime)
+                        && (self.scope.constant_time || self.in_ct_region(t.start))
+                    {
+                        self.cost.add(Rule::ConstantTime);
+                        self.constant_time_div(i, t);
+                    }
+                }
                 K::P(b'&') => {
-                    if self.rules.runs(Rule::MutRef) {
+                    if (self.saw & SAW_MUT) != 0 && self.rules.runs(Rule::MutRef) {
                         self.cost.add(Rule::MutRef);
                         self.mut_ref_amp(i, t);
                     }
                     if self.rules.runs(Rule::MagicSliceLen) {
                         self.cost.add(Rule::MagicSliceLen);
                         self.magic_slice_amp_index(i, t);
+                    }
+                }
+                K::P(b'=' | b'!') if run_spelling => {
+                    if i + 1 < n {
+                        let next_tok = self.toks[i + 1];
+                        if next_tok.k == K::P(b'=') && t.end == next_tok.start {
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling, alloc };
+                            crate::rules::path_by_spelling::check_eq(&view, &mut sink, i);
+                        }
+                    }
+                }
+                K::P(b':') if run_battery && !self.in_use => {
+                    if i >= 1 && i + 2 < n {
+                        let next_tok = self.toks[i + 1];
+                        if next_tok.k == K::P(b':') && t.end == next_tok.start {
+                            let prev = self.toks[i - 1];
+                            let rhs = self.toks[i + 2];
+                            if prev.k == K::Ident
+                                && rhs.k == K::Ident
+                                && !prev.after_colons()
+                                && !prev.after_dot()
+                                && !prev.in_attr()
+                            {
+                                let in_test = self.test_at(prev.start) != TestBits::NONE;
+                                let view = crate::rules::View {
+                                    text: self.text,
+                                    toks: &self.toks[..],
+                                    match_pos: &self.match_pos[..],
+                                    saw_allow_attr: self.saw_allow_attr,
+                                    scope: self.scope,
+                                };
+                                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
+                                crate::rules::prefer_bstd_battery::check_qualified_at(
+                                    &view,
+                                    &mut sink,
+                                    i - 1,
+                                    in_test,
+                                    &mut self.battery_reported,
+                                    self.battery_bound,
+                                );
+                            }
+                        }
                     }
                 }
                 K::Ident => self.on_word(i, t),
@@ -884,11 +1625,51 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.cost.add(Rule::RawSandboxExec);
                         self.raw_sandbox_exec(t);
                     }
+                    if run_fmt_idiom {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
+                        crate::rules::fmt_idiom::check_hex_lit(&view, &mut sink, i);
+                    }
                 }
                 _ => {}
             }
             i += 1;
         }
+        let before = if top_level_imports { 0 } else { self.cands.len() };
+        for &binding in mut_borrows.active.iter() {
+            self.finish_mut_borrow(binding);
+        }
+        mut_borrows.active.free();
+        mut_borrows.pending.free();
+        self.finish_io_refs(io_refs);
+        self.finish_imports(imports);
+        self.finish_parallel_vecs(vec_runs);
+        linear_methods.finish();
+        while self.cands.len() > before {
+            if let Some(cand) = self.cands.pop() {
+                deferred.push(cand);
+            }
+        }
+        deferred.sort_unstable_by_key(|cand| {
+            let rank = match cand.template.rule() {
+                Rule::MutForUniqBorrow => 0,
+                Rule::IoRef => 1,
+                Rule::UnusedImport => 2,
+                Rule::ParallelVecs => 3,
+                Rule::LinearInLoop => 4,
+                _ => 5,
+            };
+            (rank, cand.range.start, cand.range.end)
+        });
+        self.cands.extend_from_slice(&deferred);
+        deferred.free();
+        module_stream.finish(self.cands);
     }
 
     #[inline]
@@ -898,11 +1679,27 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    fn open_brace(&mut self) {
+    fn open_brace(&mut self, open_tok: usize) using alloc: Alloc<'_> {
         let block = match self.sig {
             Some(sig) if sig.depth == 0 => {
+                // `where const { COND }` in a function signature opens a const block, not the body.
+                if self.is_word(self.back(open_tok, 1), "const") {
+                    if let Some(s) = &mut self.sig {
+                        s.depth += 1;
+                    }
+                    self.frames.push(Frame {
+                        block: Block::Other,
+                        query: false,
+                        open_tok: open_tok as u32,
+                        saved_battery_bound: self.battery_bound,
+                        in_sig: true,
+                    });
+                    return;
+                }
                 self.sig = None;
-                self.bodies.push(sig.item);
+                if sig.item != u32::MAX {
+                    self.bodies.push(sig.item);
+                }
                 Block::Fn
             }
             // A brace inside a signature's brackets (a const generic's block): not its body.
@@ -912,24 +1709,126 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let query = block == Block::Trait && self.header_query;
         self.header = None;
         self.header_query = false;
-        self.frames.push(Frame { block, query });
+        self.frames.push(Frame {
+            block,
+            query,
+            open_tok: open_tok as u32,
+            saved_battery_bound: self.battery_bound,
+            in_sig: false,
+        });
     }
 
     /// A child item: its scope, from where it is in this item's text.
-    fn hole(&mut self, t: Tok) {
+    /// Computes all four upward comment walks (`clone`, `safety`, `seqcst`, `recursion`) in a
+    /// single backward pass of at most `LOOK_UP` lines (instead of four separate line scans).
+    fn hole(&mut self, t: Tok) using alloc: Alloc<'_> {
         let parent = self.scope.context;
         let line = self.line_start(t.start as usize);
         let after_end = self.line_end(t.end as usize);
         let rest = &self.text[t.end as usize..after_end];
         let at_end = after_end == self.text.len();
+
+        let mut clone_above: Option<Walk> = None;
+        let mut safety_above: Option<Walk> = None;
+        let mut seqcst_above: Option<Walk> = None;
+        let mut recursion_above: Option<u8> = None;
+        let mut ls = line;
+        let mut k = 1u8;
+        // Bounded: `LOOK_UP` (8) lines at most; exits early once all four marks are resolved.
+        while k <= LOOK_UP {
+            if ls == 0 {
+                let consumed = k - 1;
+                if clone_above.is_none() {
+                    let ab = parent.clone_above;
+                    clone_above = Some(if ab.dist != 0 && ab.dist + consumed <= LOOK_UP {
+                        Walk { dist: ab.dist + consumed, mark: ab.mark }
+                    } else {
+                        Walk::NONE
+                    });
+                }
+                if safety_above.is_none() {
+                    let ab = parent.safety_above;
+                    safety_above = Some(if ab.dist != 0 && ab.dist + consumed <= LOOK_UP {
+                        Walk { dist: ab.dist + consumed, mark: ab.mark }
+                    } else {
+                        Walk::NONE
+                    });
+                }
+                if seqcst_above.is_none() {
+                    let ab = parent.seqcst_above;
+                    seqcst_above = Some(if ab.dist != 0 && ab.dist + consumed <= LOOK_UP {
+                        Walk { dist: ab.dist + consumed, mark: ab.mark }
+                    } else {
+                        Walk::NONE
+                    });
+                }
+                if recursion_above.is_none() {
+                    let ab = parent.recursion_above;
+                    recursion_above = Some(if ab != 0 && ab + consumed <= RECURSION_LOOK_UP {
+                        ab + consumed
+                    } else {
+                        0
+                    });
+                }
+                break;
+            }
+            let end = ls - 1;
+            let from = self.line_start(end);
+            ls = from;
+            let trimmed = self.text[from..end].trim();
+            if trimmed.starts_with("//") {
+                if clone_above.is_none()
+                    && let Some(found) = clone_mark(trimmed)
+                {
+                    clone_above = Some(Walk { dist: k, mark: found });
+                }
+                if safety_above.is_none()
+                    && let Some(found) = safety_mark(trimmed)
+                {
+                    safety_above = Some(Walk { dist: k, mark: found });
+                }
+                if seqcst_above.is_none()
+                    && let Some(found) = seqcst_mark(trimmed)
+                {
+                    seqcst_above = Some(Walk { dist: k, mark: found });
+                }
+                if recursion_above.is_none() && k <= RECURSION_LOOK_UP && trimmed.starts_with(RECURSION_MARK) {
+                    recursion_above = Some(k);
+                }
+            } else {
+                let code = trimmed.split("//").next().unwrap_or("").trim_end();
+                if code.len() < trimmed.len() || code.is_empty() || code.ends_with([';', '{', '}']) {
+                    let stop = Walk { dist: k, mark: Mark::Stop };
+                    clone_above.get_or_insert(stop);
+                    safety_above.get_or_insert(stop);
+                    seqcst_above.get_or_insert(stop);
+                }
+            }
+            if k >= RECURSION_LOOK_UP && recursion_above.is_none() {
+                recursion_above = Some(0);
+            }
+            if clone_above.is_some()
+                && safety_above.is_some()
+                && seqcst_above.is_some()
+                && recursion_above.is_some()
+            {
+                break;
+            }
+            k += 1;
+        }
+
+        let has_rest_comment = memchr(b'/', rest.as_bytes()).is_some();
         let context = crate::Context {
-            clone_above: self.walk_up(line, LOOK_UP, clone_mark, parent.clone_above),
-            clone_after: clone_mark(rest).or(if at_end { parent.clone_after } else { None }),
-            safety_above: self.walk_up(line, LOOK_UP, safety_mark, parent.safety_above),
-            safety_after: safety_mark(rest).is_some() || (at_end && parent.safety_after),
-            seqcst_above: self.walk_up(line, LOOK_UP, seqcst_mark, parent.seqcst_above),
-            seqcst_after: seqcst_mark(rest).is_some() || (at_end && parent.seqcst_after),
-            recursion_above: self.recursion_mark_above(line, parent.recursion_above),
+            clone_above: clone_above.unwrap_or(Walk::NONE),
+            clone_after: (if has_rest_comment { clone_mark(rest) } else { None })
+                .or(if at_end { parent.clone_after } else { None }),
+            safety_above: safety_above.unwrap_or(Walk::NONE),
+            safety_after: (has_rest_comment && safety_mark(rest).is_some())
+                || (at_end && parent.safety_after),
+            seqcst_above: seqcst_above.unwrap_or(Walk::NONE),
+            seqcst_after: (has_rest_comment && seqcst_mark(rest).is_some())
+                || (at_end && parent.seqcst_after),
+            recursion_above: recursion_above.unwrap_or(0),
         };
         let scope = Scope {
             test: self.test_at(t.start),
@@ -946,41 +1845,36 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             query: self.frames.last().is_some_and(|f| f.query),
             trust_unsafe: self.scope.trust_unsafe,
             in_hermetic: self.scope.in_hermetic,
+            in_fmt_impl: self.scope.in_fmt_impl,
             marks: self.scope.marks,
+            constant_time: self.scope.constant_time || self.in_ct_region(t.start),
+            unsafe_proven: self.scope.unsafe_proven || self.in_proof_region(t.start),
+            battery_bound: self.battery_bound,
             context,
         };
         self.children.push(scope);
     }
 
-    fn on_word(&mut self, i: usize, t: Tok) {
-        let word_id = t.word;
+    fn on_word(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
+        let word_id = t.word();
         if word_id == NO_WORD {
-            // No rule reads this word (every word below is in the table, a compile-time check
-            // in sequences.rs): only a recursive call, `match` discriminant table,
-            // `#[proc_macro*]` attribute, or direct `blaze_sys` syscall path in a sans-IO core
-            // can be its use.
+            // No sequence/dispatch rule reads this word; check custom lock identifiers (`*Mutex`,
+            // `*Lock`, `SpinLock`, `*Guard`, etc.) via 2-byte fast-reject when `shared-lock` runs,
+            // plus recursive calls when `recursion` runs.
             self.defining = false;
-            let len = t.end - t.start;
-            if len == 5 && self.rules.runs(Rule::HandWrittenDerivable) && self.str_of(t) == "match" {
-                self.check_hand_written_discriminant(i, t);
-            } else if matches!(len, 10 | 17 | 20)
-                && self.rules.runs(Rule::ProcMacroDef)
-                && matches!(self.str_of(t), "proc_macro" | "proc_macro_derive" | "proc_macro_attribute")
-                && self.back(i, 1).is_some_and(|b| b.k == K::P(b'['))
-                && self.back(i, 2).is_some_and(|b| b.k == K::P(b'#'))
+            if self.rules.runs(Rule::SharedLock)
+                && !t.in_attr()
+                && crate::rules::shared_lock::is_custom_lock_ident(self.str_of(t))
             {
-                self.push(Template::ProcMacroDef, self.toks[i - 2].start, t.end, None);
-            } else if len == 9
-                && self.scope.sans_io
-                && self.rules.runs(Rule::SansIoCore)
-                && self.str_of(t) == "blaze_sys"
-                && !self.method(i)
-                && (self.colons_at(i + 1)
-                    || (self.in_use && self.is_word(self.back(i, 1), "use"))
-                    || (self.is_word(self.back(i, 1), "crate") && self.is_word(self.back(i, 2), "extern")))
-            {
-                self.cost.add(Rule::SansIoCore);
-                self.push(Template::SansIoPath, t.start, t.end, None);
+                let view = crate::rules::View {
+                    text: self.text,
+                    toks: &self.toks[..],
+                    match_pos: &self.match_pos[..],
+                    saw_allow_attr: self.saw_allow_attr,
+                    scope: self.scope,
+                };
+                let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock, alloc };
+                crate::rules::shared_lock::check_at(&view, &mut sink, i);
             }
             if self.rules.runs(Rule::Recursion) {
                 self.cost.add(Rule::Recursion);
@@ -995,7 +1889,45 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let rules = self.rules;
         if class & WC_DISPATCHED != 0 {
             match word_id {
-                W_USE => self.in_use = true,
+                W_USE => {
+                    self.in_use = true;
+                    if !t.in_attr() && !t.after_dot() && !t.after_colons() {
+                        if rules.runs(Rule::PreferBstdBattery) {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
+                            crate::rules::prefer_bstd_battery::check_use_at(
+                                &view,
+                                &mut sink,
+                                i,
+                                in_test,
+                                &mut self.battery_reported,
+                                &mut self.battery_bound,
+                            );
+                        } else if self.has_holes {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            crate::rules::prefer_bstd_battery::record_use_bound_at(
+                                &view,
+                                i,
+                                in_test,
+                                &mut self.battery_bound,
+                            );
+                        }
+                    }
+                }
                 W_AS => {
                     if rules.runs(Rule::Casts) {
                         self.cost.add(Rule::Casts);
@@ -1006,9 +1938,22 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.bool_as_int(i, t);
                     }
                 }
-                W_CLONE if rules.runs(Rule::Clones) => {
-                    self.cost.add(Rule::Clones);
-                    self.clone_call(i, t);
+                W_CLONE => {
+                    if rules.runs(Rule::Clones) {
+                        self.cost.add(Rule::Clones);
+                        self.clone_call(i, t);
+                    }
+                    if t.in_loop() && !t.in_attr() && rules.runs(Rule::CloneInLoop) {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CloneInLoop, alloc };
+                        crate::rules::clone_in_loop::check_at(&view, &mut sink, i);
+                    }
                 }
                 W_GLOBAL if rules.runs(Rule::Allocs) && !self.in_use => {
                     self.cost.add(Rule::Allocs);
@@ -1022,6 +1967,75 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             self.cost.add(rule);
                         }
                     }
+                    if (self.saw & SAW_MUT) != 0 && rules.runs(Rule::UnusedMut) {
+                        self.check_unused_mut_fn_at(i);
+                    }
+                    if (self.saw & SAW_CAPABILITY) != 0
+                        && rules.runs(Rule::CapabilityShadowed)
+                        && i >= self.cap_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CapabilityShadowed, alloc };
+                        if let Some(next) = crate::rules::capability_shadowed::check_fn_at(&view, &mut sink, i) {
+                            self.cap_skip_until = next;
+                        }
+                    }
+                    if !self.scope.in_fmt_impl
+                        && (self.saw & (SAW_LIT | SAW_FMT_MAGIC)) == (SAW_LIT | SAW_FMT_MAGIC)
+                        && rules.runs(Rule::FmtIdiom)
+                        && i >= self.fmt_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FmtIdiom, alloc };
+                        if let Some(next) = crate::rules::fmt_idiom::check_fn_at(&view, &mut sink, i) {
+                            self.fmt_skip_until = next;
+                        }
+                    }
+                    if (self.saw & (SAW_MATCH | SAW_LIT)) == (SAW_MATCH | SAW_LIT)
+                        && rules.runs(Rule::StringDispatch)
+                        && !self.scope.marks.has(crate::rules::SPELLING_TABLE)
+                        && i >= self.sd_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
+                        if let Some(next) = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_FN) {
+                            self.sd_skip_until = next;
+                        }
+                    }
+                    if (self.saw & SAW_MAP_SET) != 0
+                        && rules.runs(Rule::ParallelSameKeyMaps)
+                        && i >= self.pm_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
+                        if let Some(next) = crate::rules::parallel_maps::check_fn_at(&view, &mut sink, i) {
+                            self.pm_skip_until = next;
+                        }
+                    }
                 }
                 W_TYPE => {
                     self.type_word(i, t);
@@ -1029,32 +2043,158 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.cost.add(Rule::Untyped);
                     }
                 }
-                W_IMPL | W_TRAIT | W_MOD if self.sig.is_none() => {
-                    // A `#[blaze::query]` trait's fns are `query-option`'s ([`Scope::query`]):
-                    // read only when it runs, as `lock_exception`'s reasons are.
-                    self.header_query = word_id == W_TRAIT && rules.runs(Rule::QueryOption) && {
-                        let view = crate::rules::View { text: self.text, toks: &self.toks[..], scope: self.scope };
-                        crate::rules::query_option::marks_query(&view, i)
-                    };
-                    self.header = Some(match word_id {
-                        W_IMPL => Block::Impl,
-                        W_TRAIT => Block::Trait,
-                        _ => Block::Module,
-                    });
+                W_IMPL => {
+                    if self.sig.is_none() {
+                        self.header_query = false;
+                        self.header = Some(Block::Impl);
+                    }
+                    if (self.saw & (SAW_MATCH | SAW_LIT)) == (SAW_MATCH | SAW_LIT)
+                        && rules.runs(Rule::StringDispatch)
+                        && !self.scope.marks.has(crate::rules::SPELLING_TABLE)
+                        && i >= self.sd_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
+                        if let Some(next) = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_IMPL) {
+                            self.sd_skip_until = next;
+                        }
+                    }
+                }
+                W_TRAIT => {
+                    if self.sig.is_none() {
+                        // A `#[blaze::query]` trait's fns are `query-option`'s ([`Scope::query`]):
+                        // read only when it runs, as `lock_exception`'s reasons are.
+                        self.header_query = (self.saw & SAW_QUERY) != 0 && rules.runs(Rule::QueryOption) && {
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            crate::rules::query_option::marks_query(&view, i)
+                        };
+                        self.header = Some(Block::Trait);
+                    }
+                }
+                W_MOD => {
+                    if self.sig.is_none() {
+                        self.header_query = false;
+                        self.header = Some(Block::Module);
+                    }
+                    if (rules.runs(Rule::PreferBstdBattery) || self.has_holes) && !t.in_attr() {
+                        let in_test = self.test_at(t.start) != TestBits::NONE;
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        crate::rules::prefer_bstd_battery::record_mod_at(
+                            &view,
+                            i,
+                            in_test,
+                            &mut self.battery_bound,
+                        );
+                    }
+                }
+                W_STRUCT => {
+                    if (self.saw & SAW_CELL) != 0
+                        && rules.runs(Rule::ThreadBoundCache)
+                        && i >= self.tbc_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ThreadBoundCache, alloc };
+                        if let Some(next) = crate::rules::thread_bound_cache::check_struct_at(&view, &mut sink, i) {
+                            self.tbc_skip_until = next;
+                        }
+                    }
+                    if (self.saw & SAW_MAP_SET) != 0
+                        && rules.runs(Rule::ParallelSameKeyMaps)
+                        && i >= self.pm_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelSameKeyMaps, alloc };
+                        if let Some(next) = crate::rules::parallel_maps::check_struct_at(&view, &mut sink, i) {
+                            self.pm_skip_until = next;
+                        }
+                    }
+                    if (self.saw & SAW_BUCKET_VEC) != 0
+                        && rules.runs(Rule::ParallelBuckets)
+                        && i >= self.pb_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ParallelBuckets, alloc };
+                        if let Some(next) = crate::rules::parallel_buckets::check_struct_at(&view, &mut sink, i) {
+                            self.pb_skip_until = next;
+                        }
+                    }
                 }
                 W_FOR => {
                     if self.header == Some(Block::Impl) && !matches!(self.tok(i + 1), Some(n) if n.k == K::P(b'<')) {
                         self.header = Some(Block::TraitImpl);
-                    } else if rules.runs(Rule::ManualSliceIdioms) {
-                        self.cost.add(Rule::ManualSliceIdioms);
-                        self.manual_index_loop(i, t);
+                    } else {
+                        if rules.runs(Rule::ManualSliceIdioms) {
+                            self.cost.add(Rule::ManualSliceIdioms);
+                            self.manual_index_loop(i, t);
+                        }
+                        if (self.saw & SAW_LEN) != 0 && !t.in_attr() && rules.runs(Rule::IndexedSliceLoop) {
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
+                            crate::rules::indexed_slice_loop::check_at(&view, &mut sink, i, W_FOR);
+                        }
+                    }
+                }
+                W_WHILE => {
+                    if (self.saw & SAW_LEN) != 0 && !t.in_attr() && rules.runs(Rule::IndexedSliceLoop) {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::IndexedSliceLoop, alloc };
+                        crate::rules::indexed_slice_loop::check_at(&view, &mut sink, i, W_WHILE);
                     }
                 }
                 W_SELF => {
                     if let Some(sig) = self.sig
                         && sig.depth == 1
+                        && let Some(fn_rec) = self.fns.get_mut(sig.item as usize)
                     {
-                        self.fns[sig.item as usize].has_self = true;
+                        fn_rec.has_self = true;
                     }
                 }
                 W_UNWRAP | W_EXPECT if rules.runs(Rule::Stops) => {
@@ -1074,18 +2214,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         self.cost.add(Rule::WorkspaceUnsafe);
                         self.workspace_unsafe_word(i, t);
                     }
+                    if rules.runs(Rule::UnsafeDisallowed) {
+                        self.cost.add(Rule::UnsafeDisallowed);
+                        self.unsafe_disallowed_word(i, t);
+                    }
+                    if rules.runs(Rule::UnprovenUnsafe) {
+                        self.cost.add(Rule::UnprovenUnsafe);
+                        self.unproven_unsafe_word(i, t);
+                    }
                 }
                 W_ORDERING if rules.runs(Rule::SeqCstUnexplained) => {
                     self.cost.add(Rule::SeqCstUnexplained);
                     self.seqcst_word(i, t);
                 }
-                W_REF if rules.runs(Rule::MutRef) => {
+                W_REF if (self.saw & SAW_MUT) != 0 && rules.runs(Rule::MutRef) => {
                     self.cost.add(Rule::MutRef);
                     self.ref_mut_word(i, t);
                 }
-                W_LET if rules.runs(Rule::MutForUniqBorrow) => {
-                    self.cost.add(Rule::MutForUniqBorrow);
-                    self.let_mut_word(i, t);
+                W_LET => {
+                    if rules.runs(Rule::MutForUniqBorrow) {
+                        self.cost.add(Rule::MutForUniqBorrow);
+                    }
+                    if !self.frames.is_empty() && self.saw_let_mut && rules.runs(Rule::UnusedMut) {
+                        self.check_unused_mut_let_at(i);
+                    }
                 }
                 W_GET if rules.runs(Rule::MagicSliceLen) => {
                     self.cost.add(Rule::MagicSliceLen);
@@ -1107,14 +2259,122 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     self.cost.add(Rule::TestAmbientLeak);
                     self.test_global_alloc(i, t);
                 }
-                W_EXTERN if rules.runs(Rule::TestAmbientLeak) => {
-                    self.cost.add(Rule::TestAmbientLeak);
-                    self.test_extern_std(i, t);
+                W_EXTERN => {
+                    if rules.runs(Rule::TestAmbientLeak) {
+                        self.cost.add(Rule::TestAmbientLeak);
+                        self.test_extern_std(i, t);
+                    }
+                    if rules.runs(Rule::UnsafeDisallowed) {
+                        self.cost.add(Rule::UnsafeDisallowed);
+                        self.unsafe_disallowed_extern(i, t);
+                    }
+                    if !t.in_attr() {
+                        if rules.runs(Rule::PreferBstdBattery) {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PreferBstdBattery, alloc };
+                            crate::rules::prefer_bstd_battery::check_extern_crate_at(
+                                &view,
+                                &mut sink,
+                                i,
+                                in_test,
+                                &mut self.battery_reported,
+                                &mut self.battery_bound,
+                            );
+                        } else if self.has_holes {
+                            let in_test = self.test_at(t.start) != TestBits::NONE;
+                            let view = crate::rules::View {
+                                text: self.text,
+                                toks: &self.toks[..],
+                                match_pos: &self.match_pos[..],
+                                saw_allow_attr: self.saw_allow_attr,
+                                scope: self.scope,
+                            };
+                            crate::rules::prefer_bstd_battery::record_extern_crate_bound_at(
+                                &view,
+                                i,
+                                in_test,
+                                &mut self.battery_bound,
+                            );
+                        }
+                    }
+                }
+                W_LEAK if rules.runs(Rule::HeapLeak) => {
+                    self.check_heap_leak_at(i, t);
+                }
+                W_MATCH => {
+                    if rules.runs(Rule::HandWrittenDerivable) {
+                        self.check_hand_written_discriminant(i, t);
+                    }
+                    if (self.saw & SAW_LIT) != 0
+                        && rules.runs(Rule::StringDispatch)
+                        && !self.scope.marks.has(crate::rules::SPELLING_TABLE)
+                        && i >= self.sd_skip_until
+                    {
+                        let view = crate::rules::View {
+                            text: self.text,
+                            toks: &self.toks[..],
+                            match_pos: &self.match_pos[..],
+                            saw_allow_attr: self.saw_allow_attr,
+                            scope: self.scope,
+                        };
+                        let mut sink = crate::rules::Sink { cands: self.cands, template: Template::StringDispatch, alloc };
+                        let _ = crate::rules::string_dispatch::check_word(&view, &mut sink, i, W_MATCH);
+                    }
+                }
+                W_PROC_MACRO | W_PROC_MACRO_DERIVE | W_PROC_MACRO_ATTRIBUTE
+                    if rules.runs(Rule::ProcMacroDef)
+                        && self.back(i, 1).is_some_and(|b| b.k == K::P(b'['))
+                        && self.back(i, 2).is_some_and(|b| b.k == K::P(b'#')) =>
+                {
+                    self.push(Template::ProcMacroDef, self.toks[i - 2].start, t.end, None);
+                }
+                W_BLAZE_SYS
+                    if self.scope.sans_io
+                        && rules.runs(Rule::SansIoCore)
+                        && !self.method(i)
+                        && (self.colons_at(i + 1)
+                            || (self.in_use && self.back(i, 1).is_some_and(|b| b.word() == W_USE))
+                            || (self.back(i, 1).is_some_and(|b| b.word() == W_CRATE)
+                                && self.back(i, 2).is_some_and(|b| b.word() == W_EXTERN))) =>
+                {
+                    self.cost.add(Rule::SansIoCore);
+                    self.push(Template::SansIoPath, t.start, t.end, None);
+                }
+                W_NO_MANGLE | W_EXPORT_NAME | W_LINK_SECTION
+                    if rules.runs(Rule::UnsafeDisallowed)
+                        && self.back(i, 1).is_some_and(|b| b.k == K::P(b'['))
+                        && (self.back(i, 2).is_some_and(|b| b.k == K::P(b'#'))
+                            || (self.back(i, 2).is_some_and(|b| b.k == K::P(b'!'))
+                                && self.back(i, 3).is_some_and(|b| b.k == K::P(b'#')))) =>
+                {
+                    self.cost.add(Rule::UnsafeDisallowed);
+                    let start = if self.back(i, 2).is_some_and(|b| b.k == K::P(b'#')) {
+                        self.toks[i - 2].start
+                    } else {
+                        self.toks[i - 3].start
+                    };
+                    self.push(Template::UnsafeDisallowed, start, t.end, None);
+                }
+                W_ASM | W_GLOBAL_ASM | W_NAKED_ASM
+                    if rules.runs(Rule::UnsafeDisallowed)
+                        && !self.method(i)
+                        && let Some(bang) = self.tok(i + 1)
+                        && bang.k == K::P(b'!') =>
+                {
+                    self.cost.add(Rule::UnsafeDisallowed);
+                    self.push(Template::UnsafeDisallowed, t.start, bang.end, None);
                 }
                 _ => {}
             }
         }
-        const EXTRA: u16 = WC_COLLECTION | WC_RENAME | WC_STATIC | WC_SANS_IO | WC_LOCK_TYPE;
+        const EXTRA: u64 = WC_COLLECTION | WC_RENAME | WC_STATIC | WC_SANS_IO | WC_LOCK_TYPE | WC_MOD_ANY;
         if class & EXTRA != 0 {
             if class & WC_COLLECTION != 0 && !self.in_use && !was_defining {
                 if rules.runs(Rule::Ambient) {
@@ -1130,9 +2390,19 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.cost.add(Rule::Renamed);
                 self.renamed(i, t, self.str_of(t));
             }
-            if class & WC_STATIC != 0 && rules.runs(Rule::ProcessStatic) {
-                self.cost.add(Rule::ProcessStatic);
-                self.process_static(i, t, word_id);
+            if class & WC_STATIC != 0 {
+                if rules.runs(Rule::ProcessStatic) {
+                    self.cost.add(Rule::ProcessStatic);
+                    self.process_static(i, t, word_id);
+                }
+                if word_id != W_THREAD_LOCAL
+                    && rules.runs(Rule::UnsafeDisallowed)
+                    && let Some(m) = self.tok(i + 1)
+                    && m.word() == W_MUT
+                {
+                    self.cost.add(Rule::UnsafeDisallowed);
+                    self.push(Template::UnsafeDisallowed, t.start, m.end, None);
+                }
             }
             if class & WC_SANS_IO != 0 && self.scope.sans_io && rules.runs(Rule::SansIoCore) {
                 self.cost.add(Rule::SansIoCore);
@@ -1141,6 +2411,89 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if class & WC_LOCK_TYPE != 0 && rules.runs(Rule::LockWithoutReason) {
                 self.cost.add(Rule::LockWithoutReason);
                 self.lock_ctor(i, t, self.str_of(t));
+            }
+            if class & WC_MOD_ANY != 0 {
+                let view = crate::rules::View {
+                    text: self.text,
+                    toks: &self.toks[..],
+                    match_pos: &self.match_pos[..],
+                    saw_allow_attr: self.saw_allow_attr,
+                    scope: self.scope,
+                };
+                if (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
+                    crate::rules::discarded_error::check_word(&view, i, word_id, &mut sink);
+                }
+                if (class & WC_MOD_HOST_TARGET) != 0
+                    && rules.runs(Rule::HostTargetFact)
+                    && !self.scope.marks.has(crate::rules::HOST_GLUE)
+                {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::HostTargetFact, alloc };
+                    crate::rules::host_target_fact::check_word(&view, &mut sink, i, word_id);
+                }
+                if (class & WC_MOD_CORE_ASSERT) != 0 && rules.runs(Rule::CoreAssertEq) {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CoreAssertEq, alloc };
+                    crate::rules::core_assert_eq::check_at(&view, &mut sink, i);
+                }
+                if (class & (WC_MOD_SPELLING_KW | WC_MOD_SPELLING_METHOD)) != 0
+                    && (self.saw & SAW_LIT) != 0
+                    && rules.runs(Rule::PathBySpelling)
+                    && !self.scope.marks.has(crate::rules::SPELLING_TABLE)
+                {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PathBySpelling, alloc };
+                    crate::rules::path_by_spelling::check_word(&view, &mut sink, i, word_id, class);
+                }
+                if (class & WC_MOD_FREESTANDING) != 0 && rules.runs(Rule::FreestandingBound) {
+                    let root_allowed = self.scope.bin_root || self.scope.marks.has(crate::rules::BOUND_ROOT);
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::FreestandingBound, alloc };
+                    crate::rules::freestanding_bound::check_word(&view, &mut sink, i, word_id, root_allowed);
+                }
+                if (class & WC_MOD_SHARED_LOCK) != 0 && !t.in_attr() && rules.runs(Rule::SharedLock) {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SharedLock, alloc };
+                    crate::rules::shared_lock::check_at(&view, &mut sink, i);
+                }
+                if (class & WC_MOD_ALLOC_LOOP) != 0
+                    && t.in_loop()
+                    && !t.in_attr()
+                    && rules.runs(Rule::AllocInLoop)
+                {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::AllocInLoop, alloc };
+                    crate::rules::alloc_in_loop::check_at(&view, &mut sink, i, word_id);
+                }
+                if (class & WC_MOD_PTR_CHASE) != 0
+                    && !t.in_attr()
+                    && rules.runs(Rule::PointerChasingCollection)
+                {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::PointerChasingCollection, alloc };
+                    crate::rules::pointer_chasing_collection::check_at(&view, &mut sink, i, word_id);
+                }
+                if (class & WC_MOD_COMPILE_PAT) != 0
+                    && t.in_loop()
+                    && !t.in_attr()
+                    && (self.saw_in_loop & SAW_COMPILE_PAT) != 0
+                    && rules.runs(Rule::CompileInLoop)
+                {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CompileInLoop, alloc };
+                    crate::rules::compile_in_loop::check_at(&view, &mut sink, i);
+                }
+                if (class & WC_MOD_ZIP) != 0
+                    && t.after_dot()
+                    && !t.in_attr()
+                    && (self.saw & SAW_ZIP) != 0
+                    && rules.runs(Rule::ZipTruncating)
+                {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::ZipTruncating, alloc };
+                    crate::rules::zip_truncating::check_at(&view, &mut sink, i);
+                }
+                if (class & WC_MOD_COLLECT) != 0
+                    && t.after_dot()
+                    && !t.in_attr()
+                    && (self.saw & SAW_COLLECT) != 0
+                    && rules.runs(Rule::CollectThenIter)
+                {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::CollectThenIter, alloc };
+                    crate::rules::collect_then_iter::check_at(&view, &mut sink, i);
+                }
             }
         }
         if rules.runs(Rule::Recursion) {
@@ -1152,16 +2505,29 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     }
 
     #[inline]
+    pub(crate) fn push_cand(&mut self, cand: Cand) {
+        with alloc = self.alloc {
+            self.cands.push(cand);
+        }
+    }
+
+    #[inline]
     fn push(&mut self, template: Template, start: u32, end: u32, arg: Option<Arg>) {
-        self.cands.push(Cand { template, range: Span::new(start, end), arg, plan: Plan::None });
+        self.push_cand(Cand { template, range: Span::new(start, end), arg, plan: Plan::None });
     }
 
     // ---- test code ----------------------------------------------------------------------
 
     /// A `#` that starts its line: a test attribute opens test code (the ratchet's patterns);
     /// an `allow` or `expect` of `blaze::implicit_allocator` is allocs.rs's `expect`.
-    fn attribute(&mut self, i: usize, t: Tok) {
+    fn attribute(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
         let pos = t.start as usize;
+        if self.constant_time_attr(i, t) {
+            return;
+        }
+        if self.rules.runs(Rule::UnprovenUnsafe) && self.unsafe_proven_attr(i, t) {
+            return;
+        }
         if self.rules.runs(Rule::LockWithoutReason) && self.lock_exception(i, t) {
             return;
         }
@@ -1297,7 +2663,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             Plan::None
         };
-        self.cands.push(Cand { template, range: Span::new(t.start, end), arg: None, plan });
+        self.push_cand(Cand { template, range: Span::new(t.start, end), arg: None, plan });
     }
 
     /// clones.rs's `receiver_of`: the last name of the run of names and dots before the `.`
@@ -1395,7 +2761,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- fn and type: allocs, untyped, recursion ----------------------------------------
 
-    fn fn_word(&mut self, i: usize, t: Tok) {
+    fn fn_word(&mut self, i: usize, t: Tok) using alloc: Alloc<'_> {
         self.last_fn = Some(i);
         let name = self.tok(i + 1);
         let named = match name {
@@ -1408,7 +2774,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && !in_trait_impl
         {
             let rules = self.rules;
-            let close = self.signature_end(i + 1);
+            let needs_sig = rules.runs(Rule::Allocs)
+                || rules.runs(Rule::Untyped)
+                || rules.runs(Rule::BoolParam)
+                || rules.runs(Rule::SwappableParameters)
+                || rules.runs(Rule::PrimitiveMeaning)
+                || rules.runs(Rule::AnonTupleReturn);
+            let close = if needs_sig { self.signature_end(i + 1) } else { None };
             if rules.runs(Rule::Allocs)
                 && name != "main"
                 && let Some(close) = close
@@ -1449,10 +2821,32 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && let Some(n) = name
             && n.k == K::Ident
         {
-            let marked = self.rules.runs(Rule::Recursion)
-                && self.recursion_mark_above(self.line_start(t.start as usize), self.scope.context.recursion_above) != 0;
-            let item = self.fns.len() as u32;
-            self.fns.push(FnRec { at: i as u32, name: Span::new(n.start, n.end), assoc: self.assoc_now(), has_self: false, recursive: false, marked });
+            let run_rec = self.rules.runs(Rule::Recursion);
+            let run_unproven = self.rules.runs(Rule::UnprovenUnsafe);
+            let item = if run_rec || self.rules.runs(Rule::Renamed) || run_unproven {
+                let marked = if run_rec {
+                    self.recursion_mark_above(
+                        self.line_start(t.start as usize),
+                        self.scope.context.recursion_above,
+                    ) != 0
+                } else {
+                    false
+                };
+                let has_contract = run_unproven && self.fn_has_contract(i);
+                let idx = self.fns.len() as u32;
+                self.fns.push(FnRec {
+                    at: i as u32,
+                    name: Span::new(n.start, n.end),
+                    assoc: self.assoc_now(),
+                    has_self: false,
+                    recursive: false,
+                    marked,
+                    has_contract,
+                });
+                idx
+            } else {
+                u32::MAX
+            };
             self.sig = Some(Sig { item, depth: 0 });
         }
     }
@@ -1854,7 +3248,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Detects `match expr { Variant => <int>, ... }` with `>= 8` arms mapping directly to
     /// integer literals (a hand-written discriminant table where `#[repr(u8)]`,
-    /// `core::mem::discriminant`, or `bstd::comptime` derive belongs).
+    /// `core::mem::discriminant`, `bstd::reflect::EnumMeta`, or `bstd::comptime` derive belongs).
     fn check_hand_written_discriminant(&mut self, match_at: usize, match_tok: Tok) {
         // Find opening `{` of the `match` body at paren/bracket depth 0.
         let mut depth = 0usize;
@@ -1930,7 +3324,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let Some(last) = self.path_end(k) else { return };
         let inner_tok = self.toks[last];
         let limit = (i + 128).min(self.toks.len());
-        let after_inner = match inner_tok.word {
+        let after_inner = match inner_tok.word() {
             W_VEC => {
                 if !matches!(self.tok(last + 1), Some(t) if t.k == K::P(b'<')) {
                     return;
@@ -2292,7 +3686,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// stops.rs: `.unwrap()` and `.expect(`. Its macros (`panic!`, `unreachable!`, `todo!`,
     /// `unimplemented!`, not after `.`, not `!=`) are sequences (`sequences::SEQS`).
-    fn stop(&mut self, i: usize, t: Tok, word_id: u8) {
+    fn stop(&mut self, i: usize, t: Tok, word_id: u16) {
         let next = self.tok(i + 1);
         let method = self.method(i);
         match word_id {
@@ -2399,7 +3793,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             // Bounded: each turn steps one segment forward, and the prefix ends before `entry`.
             while seg < entry {
                 let t = self.toks[seg];
-                if t.word == W_STD || self.str_of(t) == "bstd" {
+                if t.word() == W_STD || self.str_of(t) == "bstd" {
                     return true;
                 }
                 if !self.colons_at(seg + 1) {
@@ -2426,7 +3820,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Bounded: each turn steps `j` back by one token toward 0.
         while j > 0 {
             j -= 1;
-            let tok = self.toks[j];
+            let Some(&tok) = self.toks.get(j) else {
+                break;
+            };
             match tok.k {
                 K::P(b'}') => depth += 1,
                 K::P(b'{') => {
@@ -2456,7 +3852,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// ambient.rs: `std` or `alloc` as a path's first segment, followed by `::` or after the
     /// word `use` or `crate`.
-    fn ambient_head(&mut self, i: usize, t: Tok, word_id: u8) {
+    fn ambient_head(&mut self, i: usize, t: Tok, word_id: u16) {
         let field = self.method(i);
         let segment_before = self.prefixed_by_segment(i) || self.use_group_root(i).is_some();
         if field || segment_before {
@@ -2478,7 +3874,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// ambient.rs's `vec_box` for a collection named through `std::` or `alloc::` (the bare
     /// names wait for the file's imports: a rule of the second kind, not built).
-    fn collection(&mut self, i: usize, t: Tok, word_id: u8) {
+    fn collection(&mut self, i: usize, t: Tok, word_id: u16) {
         let shaped =
             word_id == W_STRING || matches!(self.tok(i + 1), Some(n) if n.k == K::P(b'<')) || self.colons_at(i + 1);
         if !shaped || self.method(i) {
@@ -2493,7 +3889,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             return;
         }
         let first = self.toks[head];
-        if first.word == W_STD || first.word == W_ALLOC {
+        if first.word() == W_STD || first.word() == W_ALLOC {
             self.push(Template::AmbientCollection, first.start, t.end, Some(Arg::Span(Span::new(first.start, first.end))));
         }
     }
@@ -2506,7 +3902,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// C3's three and not reported; a `thread_local!` is not when every `static` it declares is
     /// such a row. Text cannot see a stateful type behind a name of the crate's own
     /// (`static X: Table`), so the rule says less, never more.
-    fn process_static(&mut self, i: usize, t: Tok, word_id: u8) {
+    fn process_static(&mut self, i: usize, t: Tok, word_id: u16) {
         let next = self.tok(i + 1);
         if word_id == W_THREAD_LOCAL {
             if let Some(bang) = next
@@ -2579,7 +3975,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// declares or imports `io` as its own module ([`crate::OwnHeads`], in the scope): there the
     /// name cannot be std's. Pure non-IO FFI representation paths (`os::raw::*`,
     /// `os::unix::ffi::*`, `os::wasi::ffi::*`, `os::windows::ffi::*`) are exempt.
-    fn sans_io_word(&mut self, i: usize, t: Tok, word_id: u8, class: u16) {
+    fn sans_io_word(&mut self, i: usize, t: Tok, word_id: u16, class: u64) {
         let next = self.tok(i + 1);
         let open_next = matches!(next, Some(n) if n.k == K::P(b'('));
         let (template, end) = if class & WC_IO_MODULE != 0 {
@@ -2588,7 +3984,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             let w = self.str_of(t);
             let after_std_or_bstd = self.colons_before(i)
-                && matches!(self.back(i, 3), Some(p) if p.word == W_STD || self.str_of(p) == "bstd");
+                && matches!(self.back(i, 3), Some(p) if p.word() == W_STD || self.str_of(p) == "bstd");
             // An entry of a `use` group takes the whole tree's head (`use core::{fmt, net::IpAddr}`
             // is `core::net`; `use std::{fs, net::TcpStream}` is `std::fs` and `std::net`;
             // `use crate::foo::{os::Target}` is the crate's own; `use super::std::{os::..}` is std's).
@@ -2634,7 +4030,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
             (Template::SansIoBlocking, t.end)
         } else if word_id == W_BLOCK_ON {
-            if !open_next || matches!(self.back(i, 1), Some(p) if p.word == W_FN) {
+            if !open_next || matches!(self.back(i, 1), Some(p) if p.word() == W_FN) {
                 return;
             }
             (Template::SansIoBlocking, t.end)
@@ -2677,7 +4073,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// [`Pass::reason_end`], has its reason. One whose arguments are not `tried` with one of
     /// D179's three shapes and a `why` that says something, each once and nothing else, is
     /// refused naming the attribute; it still covers what follows, so one mistake is one finding.
-    fn lock_exception(&mut self, i: usize, t: Tok) -> bool {
+    fn lock_exception(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
         let named = matches!(self.tok(i + 1), Some(b) if b.k == K::P(b'['))
             && self.is_word(self.tok(i + 2), "blaze")
             && self.colons_at(i + 3)
@@ -2774,6 +4170,159 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.reasons.iter().any(|span| span.start <= pos && pos < span.end)
     }
 
+    // ---- constant-time ------------------------------------------------------------------
+
+    /// Byte `pos` is inside a `#[blaze::constant_time]` / `#![blaze::constant_time]` region.
+    fn in_ct_region(&self, pos: u32) -> bool {
+        self.ct_regions.iter().any(|span| span.start <= pos && pos < span.end)
+    }
+
+    /// Byte `pos` is covered by a valid `#[expect(blaze::constant_time, reason = "..")]`.
+    fn in_ct_expect(&self, pos: u32) -> bool {
+        self.ct_expects.iter().any(|span| span.start <= pos && pos < span.end)
+    }
+
+    /// Skips stacked outer attributes `#[...]` starting at token `from`, returning the first
+    /// token after them.
+    fn skip_outer_attrs(&self, mut from: usize) -> usize {
+        // Bounded: each turn consumes at least one `[..]` attribute group.
+        while matches!(self.tok(from), Some(h) if h.k == K::P(b'#'))
+            && matches!(self.tok(from + 1), Some(b) if b.k == K::P(b'['))
+        {
+            let Some(close) = self.closing(from + 1) else { break };
+            from = close + 1;
+        }
+        from
+    }
+
+    /// The end byte of the innermost `{ ... }` block enclosing token `from`, or the end of the
+    /// unit's text when at top level.
+    fn enclosing_block_end(&self, from: usize) -> u32 {
+        let mut depth = 0usize;
+        let mut j = from;
+        // Bounded: one turn per token to the end of `self.toks`.
+        while let Some(tok) = self.tok(j) {
+            match tok.k {
+                K::P(b'{') => depth += 1,
+                K::P(b'}') => {
+                    if depth == 0 {
+                        return tok.end;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        u32::try_from(self.text.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Recognizes `#[blaze::constant_time]`, `#![blaze::constant_time]`, and
+    /// `#[expect(blaze::constant_time, reason = "..")]` / `#![expect(..)]`.
+    fn constant_time_attr(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
+        let (inner, open_bracket) = match (self.tok(i + 1), self.tok(i + 2)) {
+            (Some(b), _) if b.k == K::P(b'[') => (false, i + 1),
+            (Some(bang), Some(b)) if bang.k == K::P(b'!') && b.k == K::P(b'[') => (true, i + 2),
+            _ => return false,
+        };
+        let head = open_bracket + 1;
+        // `#[blaze::constant_time]` / `#![blaze::constant_time]`.
+        if self.is_word(self.tok(head), "blaze")
+            && self.colons_at(head + 1)
+            && self.is_word(self.tok(head + 3), "constant_time")
+            && matches!(self.tok(head + 4), Some(c) if c.k == K::P(b']'))
+        {
+            let after = head + 5;
+            let end = if inner {
+                self.enclosing_block_end(after)
+            } else {
+                let target = self.skip_outer_attrs(after);
+                self.reason_end(target)
+            };
+            self.ct_regions.push(Span::new(t.start, end));
+            return true;
+        }
+        // `#[expect(blaze::constant_time, reason = "..")]` / `#![expect(..)]`.
+        if self.rules.runs(Rule::ConstantTime)
+            && self.is_word(self.tok(head), "expect")
+            && matches!(self.tok(head + 1), Some(p) if p.k == K::P(b'('))
+        {
+            let Some(close_paren) = self.closing(head + 1) else { return false };
+            if !matches!(self.tok(close_paren + 1), Some(c) if c.k == K::P(b']')) {
+                return false;
+            }
+            if !self.ct_expect_well_formed(head + 1, close_paren) {
+                return false;
+            }
+            let after = close_paren + 2;
+            let end = if inner {
+                self.enclosing_block_end(after)
+            } else {
+                let target = self.skip_outer_attrs(after);
+                self.reason_end(target)
+            };
+            self.ct_expects.push(Span::new(t.start, end));
+            return true;
+        }
+        false
+    }
+
+    /// True iff tokens strictly between `open` (`(`) and `close` (`)`) name `blaze::constant_time`
+    /// and include a non-empty `reason = "<text>"` at depth 1.
+    fn ct_expect_well_formed(&self, open: usize, close: usize) -> bool {
+        let mut has_lint = false;
+        let mut has_reason = false;
+        let mut depth = 0usize;
+        let mut j = open + 1;
+        // Bounded: each turn advances `j` by at least one token up to `close`.
+        while j < close {
+            let Some(tok) = self.tok(j) else { break };
+            match tok.k {
+                K::P(b'(' | b'[' | b'{') => {
+                    depth += 1;
+                    j += 1;
+                }
+                K::P(b')' | b']' | b'}') => {
+                    depth = depth.saturating_sub(1);
+                    j += 1;
+                }
+                K::Ident if depth == 0 => {
+                    let w = self.str_of(tok);
+                    if w == "blaze"
+                        && self.colons_at(j + 1)
+                        && self.is_word(self.tok(j + 3), "constant_time")
+                    {
+                        has_lint = true;
+                        j += 4;
+                    } else if w == "reason"
+                        && matches!(self.tok(j + 1), Some(eq) if eq.k == K::P(b'='))
+                        && matches!(self.tok(j + 2), Some(lit) if lit.k == K::Lit && says_something(self.str_of(lit)))
+                    {
+                        has_reason = true;
+                        j += 3;
+                    } else {
+                        j += 1;
+                    }
+                }
+                _ => j += 1,
+            }
+        }
+        has_lint && has_reason
+    }
+
+    /// In a constant-time scope, flags `/` (`/=`) and `%` (`%=`) as variable-latency timing
+    /// hazards unless suppressed by `#[expect(blaze::constant_time, reason = "..")]`.
+    fn constant_time_div(&mut self, i: usize, t: Tok) {
+        if self.in_use || self.in_ct_expect(t.start) {
+            return;
+        }
+        let end = match self.tok(i + 1) {
+            Some(next) if next.k == K::P(b'=') && next.start == t.end => next.end,
+            _ => t.end,
+        };
+        self.push(Template::ConstantTimeDiv, t.start, end, None);
+    }
+
     /// A word of [`LOCK_TYPES`]: `Type::ctor` (a turbofish between allowed, `Lock::<T>::new`)
     /// naming one of D179's constructors, called or named as a function, outside a `use`. With
     /// no reason over it, here or on an ancestor item ([`crate::Scope::lock_reason`]), it is
@@ -2833,7 +4382,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// clones walk: comment lines and a statement's unended lines are passed over).
     fn unsafe_word(&mut self, i: usize, t: Tok) {
         let next = self.tok(i + 1);
-        let opens = matches!(next, Some(n) if n.k == K::P(b'{') || n.word == W_IMPL);
+        let opens = matches!(next, Some(n) if n.k == K::P(b'{') || n.word() == W_IMPL);
         if !opens {
             return;
         }
@@ -2851,7 +4400,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let next = self.tok(i + 1);
         let is_item_or_block = match next {
             Some(n) if n.k == K::P(b'{') => true,
-            Some(n) if n.k == K::Ident => matches!(n.word, W_FN | W_IMPL | W_TRAIT | W_EXTERN),
+            Some(n) if n.k == K::Ident => matches!(n.word(), W_FN | W_IMPL | W_TRAIT | W_EXTERN),
             _ => false,
         };
         let is_attr = matches!(next, Some(n) if n.k == K::P(b'('))
@@ -2864,13 +4413,398 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
+    /// Stage-3 compiler-enforced `unsafe-disallowed` rule (`UnsafePolicy::ForbidNonBlessed`):
+    /// flags `unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait`, `unsafe extern`, and
+    /// `#[unsafe(...)]` / `#![unsafe(...)]` regardless of `scope.trust_unsafe`.
+    fn unsafe_disallowed_word(&mut self, i: usize, t: Tok) {
+        let next = self.tok(i + 1);
+        let is_item_or_block = match next {
+            Some(n) if n.k == K::P(b'{') => true,
+            Some(n) if n.k == K::Ident => matches!(n.word(), W_FN | W_IMPL | W_TRAIT | W_EXTERN),
+            _ => false,
+        };
+        let is_attr = matches!(next, Some(n) if n.k == K::P(b'('))
+            && matches!(self.back(i, 1), Some(b) if b.k == K::P(b'['))
+            && (matches!(self.back(i, 2), Some(p) if p.k == K::P(b'#'))
+                || (matches!(self.back(i, 2), Some(b) if b.k == K::P(b'!'))
+                    && matches!(self.back(i, 3), Some(p) if p.k == K::P(b'#'))));
+        if is_item_or_block || is_attr {
+            self.push(Template::UnsafeDisallowed, t.start, t.end, None);
+        }
+    }
+
+    /// Stage-3 compiler-enforced `unsafe-disallowed` rule on bare `extern {` or `extern "<abi>" {`
+    /// blocks (skipping `unsafe extern`, which [`Self::unsafe_disallowed_word`] already flagged).
+    fn unsafe_disallowed_extern(&mut self, i: usize, t: Tok) {
+        if matches!(self.back(i, 1), Some(b) if b.k == K::Ident && b.word() == W_UNSAFE) {
+            return;
+        }
+        let next = self.tok(i + 1);
+        let is_block = match next {
+            Some(n) if n.k == K::P(b'{') => true,
+            Some(n) if n.k == K::Lit => matches!(self.tok(i + 2), Some(b) if b.k == K::P(b'{')),
+            _ => false,
+        };
+        if is_block {
+            self.push(Template::UnsafeDisallowed, t.start, t.end, None);
+        }
+    }
+
+    // ---- unproven-unsafe ----------------------------------------------------------------
+
+    /// Byte `pos` is covered by a local `#[blaze::proof(..)]` or `#[blaze::trust(unsafe, reason = "..")]`.
+    fn in_proof_region(&self, pos: u32) -> bool {
+        self.proof_regions.iter().any(|span| span.start <= pos && pos < span.end)
+    }
+
+    /// True iff the innermost enclosing function carries a `requires`/`ensures` or `where`
+    /// refinement contract on its signature.
+    fn enclosing_fn_has_contract(&self) -> bool {
+        self.bodies.last().is_some_and(|&idx| self.fns[idx as usize].has_contract)
+    }
+
+    /// Recognizes local outer `#[blaze::proof(<non-empty>)]` and
+    /// `#[blaze::trust(unsafe, reason = "<non-empty>")]` attributes that satisfy
+    /// [`Rule::UnprovenUnsafe`] for the block, statement, or item they annotate.
+    ///
+    /// Crate-wide `#![blaze::trust(unsafe, reason = "..")]` (inner attribute with `!`) is
+    /// intentionally ignored here: it grants crate-level `WorkspaceUnsafe` permission only,
+    /// while each `unsafe` block must still be machine-proved or locally marked as a trust
+    /// boundary.
+    fn unsafe_proven_attr(&mut self, i: usize, t: Tok) -> bool using alloc: Alloc<'_> {
+        if !matches!(self.tok(i + 1), Some(b) if b.k == K::P(b'['))
+            || !self.is_word(self.tok(i + 2), "blaze")
+            || !self.colons_at(i + 3)
+        {
+            return false;
+        }
+        let Some(name_tok) = self.tok(i + 5) else { return false };
+        if name_tok.k != K::Ident {
+            return false;
+        }
+        let open = i + 6;
+        if !matches!(self.tok(open), Some(p) if p.k == K::P(b'(')) {
+            return false;
+        }
+        let Some(close_paren) = self.closing(open) else { return false };
+        if !matches!(self.tok(close_paren + 1), Some(b) if b.k == K::P(b']')) {
+            return false;
+        }
+        let valid = match self.str_of(name_tok) {
+            "proof" => close_paren > open + 1,
+            "trust" => self.trust_unsafe_well_formed(open, close_paren),
+            _ => return false,
+        };
+        if valid {
+            let end = self.attr_target_end(close_paren + 2);
+            self.proof_regions.push(Span::new(t.start, end));
+        }
+        true
+    }
+
+    /// True iff tokens strictly between `open` (`(`) and `close` (`)`) are `unsafe` and
+    /// `reason = "<non-empty>"` in either order (optional trailing comma, nothing else).
+    fn trust_unsafe_well_formed(&self, open: usize, close: usize) -> bool {
+        let mut has_unsafe = false;
+        let mut has_reason = false;
+        let mut j = open + 1;
+        // Bounded: each turn advances `j` by at least one token up to `close`.
+        while j < close {
+            let Some(tok) = self.tok(j) else { return false };
+            if tok.k != K::Ident {
+                return false;
+            }
+            match self.str_of(tok) {
+                "unsafe" if !has_unsafe => {
+                    has_unsafe = true;
+                    j += 1;
+                }
+                "reason" if !has_reason => {
+                    let (Some(eq), Some(val)) = (self.tok(j + 1), self.tok(j + 2)) else {
+                        return false;
+                    };
+                    if j + 2 >= close || eq.k != K::P(b'=') || val.k != K::Lit || !says_something(self.str_of(val)) {
+                        return false;
+                    }
+                    has_reason = true;
+                    j += 3;
+                }
+                _ => return false,
+            }
+            match self.tok(j) {
+                Some(c) if j < close && c.k == K::P(b',') => j += 1,
+                _ if j == close => {}
+                _ => return false,
+            }
+        }
+        has_unsafe && has_reason
+    }
+
+    /// The end byte of the block, statement, or item covered by an outer attribute whose `]` ends
+    /// just before token `after_attr`.
+    fn attr_target_end(&self, after_attr: usize) -> u32 {
+        let target = self.skip_outer_attrs(after_attr);
+        let eof = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
+        if let Some(first) = self.tok(target)
+            && first.k == K::Ident
+            && matches!(self.str_of(first), "let" | "return")
+        {
+            let mut depth = 0usize;
+            let mut j = target + 1;
+            // Bounded: each turn advances `j` by one token to the end of `self.toks`.
+            while let Some(tok) = self.tok(j) {
+                match tok.k {
+                    K::P(b'{' | b'(' | b'[') => depth += 1,
+                    K::P(b'}' | b')' | b']') => {
+                        if depth == 0 {
+                            return tok.start;
+                        }
+                        depth -= 1;
+                    }
+                    K::P(b';') if depth == 0 => return tok.end,
+                    _ => {}
+                }
+                j += 1;
+            }
+            return eof;
+        }
+        if let Some(fn_at) = self.fn_after_qualifiers(target)
+            && let Some(end_tok) = self.fn_body_or_semi(fn_at)
+        {
+            return match self.tok(end_tok) {
+                Some(tok) if tok.k == K::P(b';') => tok.end,
+                Some(_) => self.closing(end_tok).and_then(|c| self.tok(c)).map_or(eof, |c| c.end),
+                None => eof,
+            };
+        }
+        self.reason_end(target)
+    }
+
+    /// If token `from` starts a `fn` item (possibly preceded by `pub`, `pub(...)`, `default`,
+    /// `const`, `async`, `unsafe`, `extern "..."`), returns the token index of `fn`.
+    fn fn_after_qualifiers(&self, from: usize) -> Option<usize> {
+        let mut j = from;
+        let mut steps = 0usize;
+        // Bounded: at most 12 qualifier tokens before `fn`.
+        while steps < 12 {
+            steps += 1;
+            let tok = self.tok(j)?;
+            if tok.k != K::Ident {
+                return None;
+            }
+            match self.str_of(tok) {
+                "fn" => return Some(j),
+                "pub" => {
+                    j += 1;
+                    if matches!(self.tok(j), Some(p) if p.k == K::P(b'(')) {
+                        j = self.closing(j)? + 1;
+                    }
+                }
+                "default" | "const" | "async" | "unsafe" => j += 1,
+                "extern" => {
+                    j += 1;
+                    if matches!(self.tok(j), Some(lit) if lit.k == K::Lit) {
+                        j += 1;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The token index immediately after the parameter list `(...)` of the `fn` at `fn_at`.
+    fn fn_after_params(&self, fn_at: usize) -> Option<usize> {
+        let mut j = fn_at + 1;
+        if matches!(self.tok(j), Some(tok) if matches!(tok.k, K::Ident | K::Raw)) {
+            j += 1;
+        }
+        if matches!(self.tok(j), Some(tok) if tok.k == K::P(b'<')) {
+            let mut gdepth = 1usize;
+            j += 1;
+            // Bounded: each turn advances `j` by one token.
+            while let Some(tok) = self.tok(j) {
+                match tok.k {
+                    K::P(b'<' | b'(' | b'[' | b'{') => gdepth += 1,
+                    K::P(b'>') if self.arrow(j) => {}
+                    K::P(b'>' | b')' | b']' | b'}') => {
+                        gdepth = gdepth.checked_sub(1)?;
+                        if gdepth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        if !matches!(self.tok(j), Some(tok) if tok.k == K::P(b'(')) {
+            return None;
+        }
+        Some(self.closing(j)? + 1)
+    }
+
+    /// The `{` opening the body (or `;` ending a declaration) of the `fn` at token `fn_at`,
+    /// passing over `where const { ... }` and `requires`/`ensures` comparisons (`<`, `>`).
+    fn fn_body_or_semi(&self, fn_at: usize) -> Option<usize> {
+        let mut j = self.fn_after_params(fn_at)?;
+        let mut depth = 0usize;
+        // Bounded: each turn advances `j` by one token.
+        while let Some(tok) = self.tok(j) {
+            match tok.k {
+                K::P(b';') if depth == 0 => return Some(j),
+                K::P(b'{') if depth == 0 => {
+                    if self.is_word(self.back(j, 1), "const") {
+                        depth += 1;
+                    } else {
+                        return Some(j);
+                    }
+                }
+                K::P(b'(' | b'[' | b'{') => depth += 1,
+                K::P(b')' | b']' | b'}') => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+            j += 1;
+        }
+        None
+    }
+
+    /// True iff the `fn` at token `fn_at` carries a `requires`/`ensures` clause or a `where`
+    /// refinement contract (`where const { .. }`, `where i < len`, etc.) — never plain Rust trait
+    /// or lifetime bounds (`where T: Copy`, `where 'a: 'b`).
+    fn fn_has_contract(&self, fn_at: usize) -> bool {
+        let Some(mut j) = self.fn_after_params(fn_at) else { return false };
+        let mut depth = 0usize;
+        let mut where_start = None;
+        let mut body_open = None;
+        // Bounded: each turn advances `j` by one token to the function body `{` or `;`.
+        while let Some(tok) = self.tok(j) {
+            match tok.k {
+                K::P(b';') if depth == 0 => return false,
+                K::P(b'{') if depth == 0 => {
+                    if self.is_word(self.back(j, 1), "const") {
+                        return true;
+                    }
+                    body_open = Some(j);
+                    break;
+                }
+                K::P(b'(' | b'[' | b'{') => depth += 1,
+                K::P(b')' | b']' | b'}') => {
+                    let Some(next_depth) = depth.checked_sub(1) else { return false };
+                    depth = next_depth;
+                }
+                K::Ident if depth == 0 => match self.str_of(tok) {
+                    "requires" | "ensures" => return true,
+                    "where" => where_start = Some(j + 1),
+                    _ => {}
+                },
+                _ => {}
+            }
+            j += 1;
+        }
+        match (where_start, body_open) {
+            (Some(ws), Some(end)) => self.where_has_refinement(ws, end),
+            _ => false,
+        }
+    }
+
+    /// True iff any comma-separated predicate in `where` tokens `from..to` is a refinement
+    /// contract (no top-level single `:` distinguishing a standard `Ty: Bound` / `'a: 'b` item).
+    fn where_has_refinement(&self, from: usize, to: usize) -> bool {
+        let mut j = from;
+        // Bounded: each turn advances `j` past one top-level comma-separated predicate.
+        while j < to {
+            let seg_start = j;
+            let mut paren_depth = 0usize;
+            let mut angle_depth = 0usize;
+            let mut seen_colon = false;
+            while j < to {
+                let Some(tok) = self.tok(j) else { break };
+                match tok.k {
+                    K::P(b'(' | b'[' | b'{') => paren_depth += 1,
+                    K::P(b')' | b']' | b'}') => paren_depth = paren_depth.saturating_sub(1),
+                    K::P(b':') if paren_depth == 0 && angle_depth == 0 => {
+                        if self.colons_at(j) {
+                            j += 2;
+                            continue;
+                        }
+                        seen_colon = true;
+                    }
+                    K::P(b'<') if paren_depth == 0 => {
+                        if seen_colon || self.is_generic_angle_in_where(j, to) {
+                            angle_depth += 1;
+                        }
+                    }
+                    K::P(b'>') if paren_depth == 0 && angle_depth > 0 && !self.arrow(j) => {
+                        angle_depth -= 1;
+                    }
+                    K::P(b',') if paren_depth == 0 && angle_depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if seg_start < j && !seen_colon {
+                return true;
+            }
+            if j < to {
+                j += 1;
+            }
+        }
+        false
+    }
+
+    /// True iff `<` at `open` (before `:` in a `where` predicate) opens generic type/lifetime
+    /// arguments (`for<'a>`, `Vec<A, B>:`, `<T as Tr>::Item:`) rather than a `<` comparison.
+    fn is_generic_angle_in_where(&self, open: usize, to: usize) -> bool {
+        if self.is_word(self.back(open, 1), "for") {
+            return true;
+        }
+        let mut depth = 1usize;
+        let mut j = open + 1;
+        // Bounded: each turn advances `j` by one token up to `to`.
+        while j < to {
+            let Some(tok) = self.tok(j) else { return false };
+            match tok.k {
+                K::P(b'<' | b'(' | b'[' | b'{') => depth += 1,
+                K::P(b'>') if self.arrow(j) => {}
+                K::P(b'>' | b')' | b']' | b'}') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return tok.k == K::P(b'>')
+                            && matches!(self.tok(j + 1), Some(next) if next.k == K::P(b':'));
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// An `unsafe { ... }` block with no machine-checked proof obligation (`#[blaze::proof(..)]`
+    /// on the block/statement/item, an enclosing function carrying a `requires`/`ensures` or
+    /// `where` refinement contract, or a local `#[blaze::trust(unsafe, reason = "..")]`).
+    fn unproven_unsafe_word(&mut self, i: usize, t: Tok) {
+        if !matches!(self.tok(i + 1), Some(n) if n.k == K::P(b'{')) {
+            return;
+        }
+        if self.scope.unsafe_proven
+            || self.in_proof_region(t.start)
+            || self.enclosing_fn_has_contract()
+        {
+            return;
+        }
+        self.push(Template::UnprovenUnsafe, t.start, t.end, None);
+    }
+
     /// `Ordering::SeqCst` without a `// seqcst: <why>` comment on its line or above it.
     fn seqcst_word(&mut self, i: usize, t: Tok) {
         if self.in_use || self.method(i) || !self.colons_at(i + 1) {
             return;
         }
         let Some(variant) = self.tok(i + 3) else { return };
-        if variant.k != K::Ident || variant.word != W_SEQCST {
+        if variant.k != K::Ident || variant.word() != W_SEQCST {
             return;
         }
         let context = self.scope.context;
@@ -2889,8 +4823,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let joined = |c: u8| matches!(self.tok(i + 1), Some(n) if n.k == K::P(c) && n.start == t.end);
         match t.k {
             K::Ident => {
-                if t.word != NO_WORD {
-                    (t.word, 1)
+                let w = t.word();
+                if (w as usize) < SEQ_WORD_COUNT {
+                    (w as u8, 1)
                 } else {
                     (OTHER, 1)
                 }
@@ -2910,97 +4845,30 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    /// Every sequence of `sequences::SEQS` found in one walk over the tokens: the live trie
-    /// states advanced by each token's symbol, each sequence that ends handed to
-    /// [`Pass::on_sequence`] with its first and last token.
-    ///
-    /// One finding per site where two rules' sequences overlap on one table: a std or hashbrown
-    /// path (`collections::HashMap`, `hash_map::RandomState`, `ambient-hasher`'s `std-table`)
-    /// is the more specific finding, so a constructor sequence that starts at its last token
-    /// (`HashMap::new(`, `RandomState::default(` of `ambient-read`; `HashMap::new_in(` of
-    /// `ambient-hasher`) is not pushed after it. Where `ambient-hasher` does not run, the path
-    /// is no finding and the constructor's is.
-    fn sequences(&mut self) {
-        let n = self.toks.len();
-        let mut live = Live::new();
-        // The last token of the latest `std-table` finding pushed; none yet.
-        let mut std_table_at = usize::MAX;
-        let mut i = 0;
-        // Bounded: each turn moves `i` forward by one or two tokens.
-        while i < n {
-            let t = self.toks[i];
-            // Fast path when no sequence match is live: skip tokens that can never start one
-            // without running `symbol()` or touching `TRIE`.
-            if live.is_empty() {
-                match t.k {
-                    K::Ident => {
-                        if t.word == NO_WORD {
-                            i += 1;
-                            continue;
-                        }
-                        let to = TRIE.root(t.word);
-                        if to == DEAD {
-                            i += 1;
-                            continue;
-                        }
-                        live.start_root(to, i as u32);
-                        let last = i;
-                        i += 1;
-                        let mut seq = TRIE.first_end(to);
-                        while seq != NO_SEQ {
-                            let template = SEQS[seq as usize].template;
-                            let covered = last == std_table_at
-                                && matches!(template, Template::ReadHashSeed | Template::HasherDefault);
-                            if !covered && self.on_sequence(seq as usize, last, last) && template == Template::HasherStd {
-                                std_table_at = last;
-                            }
-                            seq = TRIE.next_end(seq);
-                        }
-                        continue;
-                    }
-                    // Compile-time checked in `sequences.rs`: only `.` can start a punctuation
-                    // sequence; every other punctuation token skips immediately when no match is live.
-                    K::P(b'.') => {}
-                    _ => {
-                        i += 1;
-                        continue;
-                    }
-                }
+    /// Emits every sequence ending at `state` (at last token index `last`) from the L1-resident
+    /// `bstd::automaton::TokenDfa` (`SEQ_DFA`), preserving `std-table` overlap suppression
+    /// (`collections::HashMap` suppresses a following `HashMap::new(` starting at `last`).
+    #[inline]
+    fn fire_seq_matches<const WAVE1: bool>(
+        &mut self,
+        state: u16,
+        last: usize,
+        std_table_at: &mut usize,
+        wave1: &mut crate::wave1::Stream<'_, '_>,
+    ) {
+        SEQ_DFA.for_each_match(state, |seq| {
+            let row = seq as usize;
+            if WAVE1 {
+                wave1.sequence(crate::sequences::WAVE1_SEQUENCE_MASK[row], last);
             }
-            let (sym, width) = self.symbol(i, t);
-            let tok_start = i as u32;
-            let last = i + width - 1;
-            i += width;
-            // `OTHER` has no transition from any node: clear live states without touching `TRIE`.
-            if sym == OTHER {
-                live.clear();
-                continue;
+            let first = last + 1 - SEQ_TOK_LEN[row] as usize;
+            let template = SEQS[row].template;
+            let covered = first == *std_table_at
+                && matches!(template, Template::ReadHashSeed | Template::HasherDefault);
+            if !covered && self.on_sequence(row, first, last) && template == Template::HasherStd {
+                *std_table_at = last;
             }
-            if live.is_empty() {
-                let to = TRIE.root(sym);
-                if to == DEAD {
-                    continue;
-                }
-                live.start_root(to, tok_start);
-            } else {
-                live.step(&TRIE, sym, tok_start);
-            }
-            // Bounded: one turn per live state (the longest sequence's length at most), and
-            // within it one per sequence that ends at its node.
-            for at in 0..live.len() {
-                let (node, start) = live.state(at);
-                let mut seq = TRIE.first_end(node);
-                while seq != NO_SEQ {
-                    let template = SEQS[seq as usize].template;
-                    let covered = start as usize == std_table_at
-                        && matches!(template, Template::ReadHashSeed | Template::HasherDefault);
-                    if !covered && self.on_sequence(seq as usize, start as usize, last) && template == Template::HasherStd {
-                        std_table_at = last;
-                    }
-                    seq = TRIE.next_end(seq);
-                }
-            }
-        }
+        });
     }
 
     /// Sequence `row` matched from token `first` to token `last`: its guard read, its finding
@@ -3039,7 +4907,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             Template::UndoneDbg => self.dbg_fix(first),
             _ => Plan::None,
         };
-        self.cands.push(Cand { template: seq.template, range: Span::new(a.start, b.end), arg, plan });
+        self.push_cand(Cand { template: seq.template, range: Span::new(a.start, b.end), arg, plan });
         true
     }
 
@@ -3052,7 +4920,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         // Bounded: one turn per token of the loop's body.
         !(brace + 1..close).any(|k| {
             let t = self.toks[k];
-            t.k == K::P(b'?') || (t.k == K::Ident && matches!(self.str_of(t), "break" | "return"))
+            t.k == K::P(b'?') || (t.k == K::Ident && matches!(t.word(), W_BREAK | W_RETURN))
         })
     }
 
@@ -3168,7 +5036,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         None => return,
                     }
                 };
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::RenamedFixed,
                     range: Span::new(t.start, t.end),
                     arg: Some(Arg::Int(row as u32)),
@@ -3259,13 +5127,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         self.colons_at(last + 1).then_some(owner)
     }
 
-    /// A blaze-own collection type named at `k` (`AVec`, `ADeque`, `ASoa`, `FixedVec`, or
-    /// `blaze_own::Vec` and the like), and its last token.
+    /// A blaze-own collection type named at `k` (`AVec`, `ADeque`, `UnmanagedSoa`, `FrameSoa`,
+    /// `FixedVec`, or `blaze_own::Vec` and the like), and its last token.
     fn owner_of_path(&self, k: usize) -> Option<(Owner, usize)> {
         let alias = |w: &str| match w {
             "AVec" => Some(Owner::Vec),
             "ADeque" => Some(Owner::Deque),
-            "ASoa" => Some(Owner::Soa),
+            "UnmanagedSoa" | "FrameSoa" => Some(Owner::Soa),
             "FixedVec" => Some(Owner::Fixed),
             _ => None,
         };
@@ -3300,18 +5168,18 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// `let mut`, and raw identifiers (`r#mut`).
     fn mut_ref_amp(&mut self, i: usize, amp: Tok) {
         let Some(next) = self.tok(i + 1) else { return };
-        let mut_tok = if next.k == K::Ident && next.word == W_MUT {
+        let mut_tok = if next.k == K::Ident && next.word() == W_MUT {
             next
         } else if next.k == K::Life
             && let Some(after_life) = self.tok(i + 2)
             && after_life.k == K::Ident
-            && after_life.word == W_MUT
+            && after_life.word() == W_MUT
         {
             after_life
         } else {
             return;
         };
-        self.cands.push(Cand {
+        self.push_cand(Cand {
             template: Template::MutRef,
             range: Span::new(amp.start, mut_tok.end),
             arg: None,
@@ -3322,8 +5190,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
     /// Flags `ref mut` bindings and attaches a mechanical fix replacing `mut` with `uniq`.
     fn ref_mut_word(&mut self, i: usize, ref_tok: Tok) {
         let Some(next) = self.tok(i + 1) else { return };
-        if next.k == K::Ident && next.word == W_MUT {
-            self.cands.push(Cand {
+        if next.k == K::Ident && next.word() == W_MUT {
+            self.push_cand(Cand {
                 template: Template::RefMut,
                 range: Span::new(ref_tok.start, next.end),
                 arg: None,
@@ -3332,139 +5200,124 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
     }
 
-    /// Flags `let mut x = ..;` when `x` is never rebound (`x = ..`, `x += ..`, ...) in its
-    /// enclosing block and is only borrowed uniquely (`&uniq x` / `&mut x`), attaching a
-    /// mechanical fix that removes the redundant `mut ` keyword.
-    fn let_mut_word(&mut self, i: usize, let_tok: Tok) {
-        let Some(mut_tok) = self.tok(i + 1) else { return };
-        if mut_tok.k != K::Ident || mut_tok.word != W_MUT {
-            return;
-        }
-        let Some(name_tok) = self.tok(i + 2) else { return };
-        if name_tok.k != K::Ident {
-            return;
-        }
-        // Only simple `let mut x = ...;` or `let mut x: T = ...;` bindings (not destructuring).
-        let Some(after_name) = self.tok(i + 3) else { return };
-        if !matches!(after_name.k, K::P(b'=') | K::P(b':')) {
-            return;
-        }
-        let name = self.str_of(name_tok);
-        if name.is_empty() || name.starts_with('_') {
-            return;
-        }
-
-        // Advance past the initializer statement's `;` at delimiter depth 0.
-        let mut depth = 0i32;
-        let mut j = i + 3;
-        while let Some(tok) = self.tok(j) {
-            match tok.k {
-                K::P(b'{' | b'(' | b'[') => depth += 1,
-                K::P(b'}' | b')' | b']') => {
-                    if depth == 0 {
-                        return;
-                    }
-                    depth -= 1;
+    fn mut_borrow_event(&mut self, i: usize, tok: Tok, state: &mut MutBorrows) using alloc: Alloc<'_> {
+        match tok.k {
+            K::P(b'{' | b'(' | b'[') => {
+                state.delimiter_depth += 1;
+                if tok.k == K::P(b'{') {
+                    state.brace_depth += 1;
                 }
-                K::P(b';') if depth == 0 => {
-                    j += 1;
-                    break;
-                }
-                _ => {}
             }
-            j += 1;
-        }
-
-        // Scan the rest of the enclosing block (`block_depth >= 0`) until it closes or `name` is shadowed.
-        let mut uniq_borrowed = false;
-        let mut rebound = false;
-        let mut block_depth = 0i32;
-        while let Some(tok) = self.tok(j) {
-            match tok.k {
-                K::P(b'{') => block_depth += 1,
-                K::P(b'}') => {
-                    if block_depth == 0 {
-                        break;
-                    }
-                    block_depth -= 1;
+            K::P(b'}' | b')' | b']') => {
+                while state.pending.last().is_some_and(|b| b.depth >= state.delimiter_depth) {
+                    state.pending.pop();
                 }
-                K::Ident if tok.word == W_LET && block_depth == 0 => {
-                    let next1 = self.tok(j + 1);
-                    let shadow = if next1.is_some_and(|t| t.k == K::Ident && t.word == W_MUT) {
-                        self.tok(j + 2)
-                    } else {
-                        next1
-                    };
-                    if shadow.is_some_and(|t| t.k == K::Ident && self.str_of(t) == name) {
-                        break;
+                state.delimiter_depth = state.delimiter_depth.saturating_sub(1);
+                if tok.k == K::P(b'}') {
+                    while state.active.last().is_some_and(|b| b.depth >= state.brace_depth) {
+                        if let Some(binding) = state.active.pop() {
+                            self.finish_mut_borrow(binding);
+                        }
+                    }
+                    state.brace_depth = state.brace_depth.saturating_sub(1);
+                }
+            }
+            K::P(b';') => {
+                while state.pending.last().is_some_and(|b| b.depth == state.delimiter_depth) {
+                    if let Some(mut binding) = state.pending.pop() {
+                        binding.depth = state.brace_depth;
+                        state.active.push(binding);
                     }
                 }
-                K::Ident if self.str_of(tok) == name => {
-                    let prev = if j > 0 { self.tok(j - 1) } else { None };
-                    let prev2 = if j > 1 { self.tok(j - 2) } else { None };
-                    // Check `&uniq name` or `&mut name`.
-                    let is_uniq_borrow = prev.is_some_and(|p| {
-                        p.k == K::Ident && (p.word == W_UNIQ || p.word == W_MUT)
-                    }) && prev2.is_some_and(|p2| p2.k == K::P(b'&'));
-                    if is_uniq_borrow {
-                        uniq_borrowed = true;
-                    } else {
-                        // Skip field/path access `.name` / `::name`.
-                        let is_member = prev.is_some_and(|p| matches!(p.k, K::P(b'.' | b':')));
-                        if !is_member {
-                            if let Some(next) = self.tok(j + 1) {
-                                let next2 = self.tok(j + 2);
-                                // Bare rebinding: `name = expr` (not `==` / `=>`) or compound assign.
-                                let is_eq = next.k == K::P(b'=')
-                                    && !next2.is_some_and(|n2| matches!(n2.k, K::P(b'=' | b'>')));
-                                let is_compound = matches!(
-                                    next.k,
-                                    K::P(b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^')
-                                ) && next2.is_some_and(|n2| n2.k == K::P(b'='));
-                                let is_shift_assign = matches!(next.k, K::P(b'<' | b'>'))
-                                    && next2.is_some_and(|n2| n2.k == next.k)
-                                    && self.tok(j + 3).is_some_and(|n3| n3.k == K::P(b'='));
-                                if is_eq || is_compound || is_shift_assign {
-                                    rebound = true;
-                                    break;
-                                }
-                            }
+            }
+            K::Ident if tok.word() == W_LET => {
+                let Some(next) = self.tok(i + 1) else { return };
+                let is_mut = next.k == K::Ident && next.word() == W_MUT;
+                let name = if is_mut { self.tok(i + 2) } else { Some(next) };
+                let Some(name) = name.filter(|t| t.k == K::Ident) else { return };
+                let spelling = self.str_of(name);
+                for binding in state.active.iter_mut().rev() {
+                    if binding.depth < state.brace_depth {
+                        break;
+                    }
+                    if !binding.shadowed && self.str_of(binding.name) == spelling {
+                        binding.shadowed = true;
+                    }
+                }
+                if is_mut && !spelling.starts_with('_')
+                    && self.tok(i + 3).is_some_and(|t| matches!(t.k, K::P(b'=' | b':')))
+                {
+                    state.pending.push(MutBinding {
+                        range: Span::new(tok.start, name.end),
+                        name,
+                        mut_start: next.start,
+                        depth: state.delimiter_depth,
+                        borrowed: false,
+                        rebound: false,
+                        shadowed: false,
+                    });
+                }
+            }
+            K::Ident if !state.active.is_empty() => {
+                let prev = self.back(i, 1);
+                let borrowed = prev.is_some_and(|p| p.k == K::Ident && matches!(p.word(), W_UNIQ | W_MUT))
+                    && self.back(i, 2).is_some_and(|p| p.k == K::P(b'&'));
+                let rebound = !borrowed && !prev.is_some_and(|p| matches!(p.k, K::P(b'.' | b':')))
+                    && self.mut_borrow_assign(i);
+                if borrowed || rebound {
+                    let spelling = self.str_of(tok);
+                    for binding in state.active.iter_mut() {
+                        if !binding.shadowed && !binding.rebound && self.str_of(binding.name) == spelling {
+                            binding.borrowed |= borrowed;
+                            binding.rebound |= rebound;
                         }
                     }
                 }
-                _ => {}
             }
-            j += 1;
+            _ => {}
         }
+    }
 
-        if uniq_borrowed && !rebound {
-            self.cands.push(Cand {
+    fn mut_borrow_assign(&self, i: usize) -> bool {
+        let next = self.tok(i + 1);
+        let after = self.tok(i + 2);
+        match next.map(|t| t.k) {
+            Some(K::P(b'=')) => !after.is_some_and(|t| matches!(t.k, K::P(b'=' | b'>'))),
+            Some(K::P(b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^')) => {
+                after.is_some_and(|t| t.k == K::P(b'='))
+            }
+            Some(K::P(b'<' | b'>')) => {
+                after.map(|t| t.k) == next.map(|t| t.k)
+                    && self.tok(i + 3).is_some_and(|t| t.k == K::P(b'='))
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_mut_borrow(&mut self, binding: MutBinding) {
+        if binding.borrowed && !binding.rebound {
+            self.push_cand(Cand {
                 template: Template::MutForUniqBorrow,
-                range: Span::new(let_tok.start, name_tok.end),
+                range: binding.range,
                 arg: None,
-                plan: Plan::Replace { range: Span::new(mut_tok.start, name_tok.start), text: "" },
+                plan: Plan::Replace {
+                    range: Span::new(binding.mut_start, binding.name.start),
+                    text: "",
+                },
             });
         }
     }
 
     // ---- magic-slice-len (`bytes.get(0..3) == Some(..)`, `.get(at..at + 2)`, etc.) ------
 
-    /// Finds the matching closing delimiter (`open_b` / `close_b`) starting at `open_idx`.
-    fn find_matching_delim(&self, open_idx: usize, open_b: u8, close_b: u8) -> Option<usize> {
-        let mut depth = 0u32;
-        let mut j = open_idx;
-        while let Some(tok) = self.tok(j) {
-            if tok.k == K::P(open_b) {
-                depth += 1;
-            } else if tok.k == K::P(close_b) {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            j += 1;
+    /// O(1) matching closing delimiter (`open_b` / `close_b`) starting at `open_idx`.
+    #[inline]
+    fn find_matching_delim(&self, open_idx: usize, open_b: u8, _close_b: u8) -> Option<usize> {
+        if self.tok(open_idx)?.k != K::P(open_b) {
+            return None;
         }
-        None
+        let m = *self.match_pos.get(open_idx)?;
+        (m != NO_MATCH_POS).then_some(m as usize)
     }
 
     /// Parses a magic slice range inside tokens `[from..to)`:
@@ -3683,7 +5536,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if let Some((is_eq, after_op)) = self.eq_op_at(close_idx + 1)
             && let (Some(some_tok), Some(some_open)) = (self.tok(after_op), self.tok(after_op + 1))
             && some_tok.k == K::Ident
-            && some_tok.word == W_SOME
+            && some_tok.word() == W_SOME
             && some_open.k == K::P(b'(')
             && let Some(some_close) = self.find_matching_delim(after_op + 1, b'(', b')')
             && some_close > after_op + 2
@@ -3696,7 +5549,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if let Some(expected) = lit_len
                 && expected != range_len
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::MagicSlicePrefixMismatch,
                     range: full_span,
                     arg: Some(Arg::Span(rhs_span)),
@@ -3709,7 +5562,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             } else {
                 Plan::None
             };
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::MagicSlicePrefix,
                 range: full_span,
                 arg: Some(Arg::Span(rhs_span)),
@@ -3723,7 +5576,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             (self.tok(close_idx + 1), self.tok(close_idx + 2), self.tok(close_idx + 3))
             && dot.k == K::P(b'.')
             && isa.k == K::Ident
-            && isa.word == W_IS_SOME_AND
+            && isa.word() == W_IS_SOME_AND
             && isa_open.k == K::P(b'(')
             && let Some(isa_close) = self.find_matching_delim(close_idx + 3, b'(', b')')
             && let Some(isa_close_tok) = self.tok(isa_close)
@@ -3754,7 +5607,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 } else {
                     Plan::None
                 };
-                self.cands.push(Cand { template, range: full_span, arg: Some(Arg::Span(rhs_span)), plan });
+                self.push_cand(Cand { template, range: full_span, arg: Some(Arg::Span(rhs_span)), plan });
                 return;
             }
         }
@@ -3765,13 +5618,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             after += 1;
         }
         let feeds_try_into = self.tok(after).is_some_and(|t| t.k == K::P(b'.'))
-            && self.tok(after + 1).is_some_and(|t| t.k == K::Ident && t.word == W_TRY_INTO);
+            && self.tok(after + 1).is_some_and(|t| t.k == K::Ident && t.word() == W_TRY_INTO);
         let template = if feeds_try_into || matches!(range_len, 2 | 4 | 8 | 16) {
             Template::MagicSliceBytes
         } else {
             Template::MagicSliceRange
         };
-        self.cands.push(Cand { template, range: Span::new(start, close_tok.end), arg: None, plan: Plan::None });
+        self.push_cand(Cand { template, range: Span::new(start, close_tok.end), arg: None, plan: Plan::None });
     }
 
     /// Checks `&x[0..N] == RHS`, `&x[..N] == RHS`, `&x[pos..pos + N] == RHS` (and `!=`).
@@ -3829,7 +5682,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             Plan::None
         };
-        self.cands.push(Cand {
+        self.push_cand(Cand {
             template,
             range: Span::new(amp.start, rhs_span.end),
             arg: Some(Arg::Span(rhs_span)),
@@ -3887,7 +5740,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && d1.end == d2.start
                 && rb.k == K::P(b']')
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::MagicSliceAdvance,
                     range: Span::new(tok.start, rb.end),
                     arg: Some(Arg::Span(prefix_span)),
@@ -3904,7 +5757,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && n_tok.k == K::Int
                 && parse_small_uint(self.str_of(n_tok)) == Some(lit_len)
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::MagicSliceAdvance,
                     range: Span::new(tok.start, n_tok.end),
                     arg: Some(Arg::Span(prefix_span)),
@@ -3918,25 +5771,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- bool-as-int (`(a == b) as u32`, `x.is_some() as usize` -> `T::from(..)`) -------
 
-    /// Finds the matching opening delimiter walking backwards from `close_idx`.
-    fn find_matching_open(&self, close_idx: usize, open_b: u8, close_b: u8) -> Option<usize> {
-        let mut depth = 0u32;
-        let mut j = close_idx;
-        loop {
-            let tok = self.tok(j)?;
-            if tok.k == K::P(close_b) {
-                depth += 1;
-            } else if tok.k == K::P(open_b) {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            if j == 0 {
-                return None;
-            }
-            j -= 1;
+    /// O(1) matching opening delimiter for `close_idx`.
+    #[inline]
+    fn find_matching_open(&self, close_idx: usize, _open_b: u8, close_b: u8) -> Option<usize> {
+        if self.tok(close_idx)?.k != K::P(close_b) {
+            return None;
         }
+        let m = *self.match_pos.get(close_idx)?;
+        (m != NO_MATCH_POS).then_some(m as usize)
     }
 
     /// True if tokens inside `[from..to)` contain a top-level boolean comparison/logical operator
@@ -4025,17 +5867,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             k -= 1;
                             if let Some(t) = self.tok(k)
                                 && t.k == K::Ident
-                                && t.word == W_FN
+                                && t.word() == W_FN
                             {
                                 return k > 0
-                                    && self.tok(k - 1).is_some_and(|p| p.k == K::Ident && self.str_of(p) == "const");
+                                    && self.tok(k - 1).is_some_and(|p| p.k == K::Ident && p.word() == W_CONST);
                             }
                         }
                         return false;
                     }
                 }
                 K::P(b';') if depth == 0 => return false,
-                K::Ident if depth == 0 && self.str_of(tok) == "const" => return true,
+                K::Ident if depth == 0 && tok.word() == W_CONST => return true,
                 _ => {}
             }
         }
@@ -4061,7 +5903,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                             k -= 1;
                             if let Some(t) = self.tok(k)
                                 && t.k == K::Ident
-                                && t.word == W_FN
+                                && t.word() == W_FN
                             {
                                 return self
                                     .tok(k + 1)
@@ -4105,7 +5947,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && is_bool_method(self.str_of(method))
             {
                 let expr_start = self.simple_chain_start(open_idx - 2);
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::BoolAsInt,
                     range: Span::new(expr_start, ty_tok.end),
                     arg: Some(Arg::Span(Span::new(ty_tok.start, ty_tok.end))),
@@ -4123,7 +5965,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let preceded_by_ident = open_idx > 0
                 && self.tok(open_idx - 1).is_some_and(|t| t.k == K::Ident);
             if !preceded_by_ident && self.is_bool_expr_tokens(open_idx + 1, i - 1) {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::BoolAsInt,
                     range: Span::new(open_tok.start, ty_tok.end),
                     arg: Some(Arg::Span(Span::new(ty_tok.start, ty_tok.end))),
@@ -4139,8 +5981,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             }
         }
         // Case 2: `true as T` / `false as T`.
-        if prev.k == K::Ident && (prev.word == W_TRUE || prev.word == W_FALSE) {
-            self.cands.push(Cand {
+        if prev.k == K::Ident && (prev.word() == W_TRUE || prev.word() == W_FALSE) {
+            self.push_cand(Cand {
                 template: Template::BoolAsInt,
                 range: Span::new(prev.start, ty_tok.end),
                 arg: Some(Arg::Span(Span::new(ty_tok.start, ty_tok.end))),
@@ -4183,7 +6025,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         // Never rewrite `self.len() == 0` inside `fn is_empty(&self)` (would cause infinite recursion!).
         if i >= 2
-            && self.tok(i - 2).is_some_and(|t| t.k == K::Ident && t.word == W_SELF)
+            && self.tok(i - 2).is_some_and(|t| t.k == K::Ident && t.word() == W_SELF)
             && self.inside_fn_named(i, "is_empty")
         {
             return;
@@ -4251,7 +6093,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             Plan::None
         };
-        self.cands.push(Cand {
+        self.push_cand(Cand {
             template: Template::LenZeroCheck,
             range: Span::new(recv_start, rhs_tok.end),
             arg: None,
@@ -4269,7 +6111,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         };
         if idx_tok.k != K::Ident
             || in_tok.k != K::Ident
-            || in_tok.word != W_IN
+            || in_tok.word() != W_IN
             || zero_tok.k != K::Int
             || parse_small_uint(self.str_of(zero_tok)) != Some(0)
             || d1.k != K::P(b'.')
@@ -4292,7 +6134,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if xs_tok.k != K::Ident
             || dot.k != K::P(b'.')
             || len_tok.k != K::Ident
-            || len_tok.word != W_LEN
+            || len_tok.word() != W_LEN
             || lp.k != K::P(b'(')
             || rp.k != K::P(b')')
             || lb.k != K::P(b'{')
@@ -4317,7 +6159,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && self.str_of(a) == xs_name
                 && self.str_of(b) == idx_name
             {
-                self.cands.push(Cand {
+                self.push_cand(Cand {
                     template: Template::IndexLoop,
                     range: Span::new(for_tok.start, rp.end),
                     arg: Some(Arg::Span(Span::new(xs_tok.start, xs_tok.end))),
@@ -4364,7 +6206,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             if let (Some(some_t), Some(lp), Some(id), Some(rp)) =
                 (self.tok(b), self.tok(b + 1), self.tok(b + 2), self.tok(b + 3))
                 && some_t.k == K::Ident
-                && some_t.word == W_SOME
+                && some_t.word() == W_SOME
                 && lp.k == K::P(b'(')
                 && id.k == K::Ident
                 && rp.k == K::P(b')')
@@ -4393,7 +6235,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && rb.k == K::P(b']')
                 {
                     let start = self.receiver_start_before_dot(i - 1, find_tok.start);
-                    self.cands.push(Cand {
+                    self.push_cand(Cand {
                         template: Template::ManualFindSplit,
                         range: Span::new(start, close_tok.end),
                         arg: Some(Arg::Span(pat_span)),
@@ -4419,7 +6261,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     && rb.k == K::P(b']')
                 {
                     let start = self.receiver_start_before_dot(i - 1, find_tok.start);
-                    self.cands.push(Cand {
+                    self.push_cand(Cand {
                         template: Template::ManualFindSplit,
                         range: Span::new(start, close_tok.end),
                         arg: Some(Arg::Span(pat_span)),
@@ -4445,11 +6287,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && c2.k == K::P(b':')
             && c1.end == c2.start
             && glob.k == K::Ident
-            && glob.word == W_GLOBAL_FN
+            && glob.word() == W_GLOBAL_FN
             && lp.k == K::P(b'(')
             && rp.k == K::P(b')')
         {
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::TestGlobalAlloc,
                 range: Span::new(alloc_tok.start, rp.end),
                 arg: None,
@@ -4465,11 +6307,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         if let (Some(krate), Some(std_tok)) = (self.tok(i + 1), self.tok(i + 2))
             && krate.k == K::Ident
-            && krate.word == W_CRATE
+            && krate.word() == W_CRATE
             && std_tok.k == K::Ident
-            && std_tok.word == W_STD
+            && std_tok.word() == W_STD
         {
-            self.cands.push(Cand {
+            self.push_cand(Cand {
                 template: Template::TestExternStd,
                 range: Span::new(extern_tok.start, std_tok.end),
                 arg: None,
@@ -4722,14 +6564,57 @@ fn stateful(word: &str) -> bool {
         || matches!(word, "Mutex" | "Condvar" | "Lazy" | "Once" | "Barrier")
 }
 
+/// SWAR lane-equal test: sets bit 7 (`0x80`) of every lane in `w` equal to `byte`.
+#[inline(always)]
+const fn swar_eq_byte(w: u64, byte: u8) -> u64 {
+    let x = w ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
 /// True when `bytes` (an inter-hole run) contains only ASCII whitespace — and, when
 /// `skip_line_comments` is true (`!rules.runs(Rule::Allocs)`), `//` line comments — so
 /// `blaze_lex::tokenize` would emit zero kept tokens and zero `AllocComment` callbacks.
+///
+/// Uses an 8-byte SWAR fast path to skip runs of ASCII whitespace (` `, `\n`, `\r`, `\t`)
+/// branchlessly before falling back to comment skipping or scalar tail bytes.
 #[inline]
 fn is_ignorable_gap(bytes: &[u8], skip_line_comments: bool) -> bool {
-    let mut i = 0;
-    // Bounded: each turn advances `i` by at least one byte.
-    while i < bytes.len() {
+    const ALL_HIGH: u64 = 0x8080_8080_8080_8080;
+    let len = bytes.len();
+    let mut i = 0usize;
+    // Bounded: each turn advances `i` by 1..=8 bytes (or past a full `//` line comment).
+    while i < len {
+        while i + 8 <= len {
+            let chunk: [u8; 8] = [
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ];
+            let w = u64::from_le_bytes(chunk);
+            if w == 0x2020_2020_2020_2020 {
+                i += 8;
+                continue;
+            }
+            let ws = swar_eq_byte(w, b' ')
+                | swar_eq_byte(w, b'\n')
+                | swar_eq_byte(w, b'\r')
+                | swar_eq_byte(w, b'\t');
+            if ws == ALL_HIGH {
+                i += 8;
+                continue;
+            }
+            let non_ws = !ws & ALL_HIGH;
+            i += (non_ws.trailing_zeros() >> 3) as usize;
+            break;
+        }
+        if i >= len {
+            break;
+        }
         match bytes[i] {
             b' ' | b'\n' | b'\r' | b'\t' => i += 1,
             b'/' if skip_line_comments && bytes.get(i + 1) == Some(&b'/') => {
@@ -4825,7 +6710,7 @@ fn is_word_byte(b: u8) -> bool {
 
 /// The ratchet's `cfg_test` (`inner`: `inner_cfg_test`) at the start of `rest`: the attribute's
 /// length.
-fn cfg_test_end(rest: &str, inner: bool) -> Option<usize> {
+pub(crate) fn cfg_test_end(rest: &str, inner: bool) -> Option<usize> {
     let open = if inner { "#![cfg(" } else { "#[cfg(" };
     let r = rest.strip_prefix(open)?;
     if r.starts_with("test)]") {
@@ -5054,17 +6939,18 @@ fn is_sandbox_exec_program(inner: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec as StdVec;
-
     use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
 
-    fn ambient_kinds(text: &str) -> StdVec<&'static str> {
+    fn assert_ambient_kinds(text: &str, expected: &[&str]) {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope: Scope::file(TestBits::NONE, false, false) };
         let rules = RuleSet::only(&[Rule::Ambient]);
         lint(&rules, &unit, alloc, &mut out).expect("lint");
-        out.list.iter().map(|f| f.template.kind()).collect()
+        assert_eq!(out.list.len(), expected.len(), "finding count for {text:?}");
+        for (finding, &kind) in out.list.iter().zip(expected) {
+            assert_eq!(finding.template.kind(), kind, "finding kind for {text:?}");
+        }
     }
 
     #[test]
@@ -5078,17 +6964,17 @@ mod tests {
             "use ::core::{alloc::Allocator, fmt};",
             "use crate::{std::foo, alloc::bar};",
         ] {
-            assert_eq!(ambient_kinds(clean), StdVec::<&str>::new(), "false positive on {clean:?}");
+            assert_ambient_kinds(clean, &[]);
         }
 
         // Unprefixed grouped use trees and direct root imports: MUST still be flagged.
-        assert_eq!(ambient_kinds("use {alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use {core::fmt, alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use ::{alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use alloc::vec::Vec;"), ["alloc"]);
-        assert_eq!(ambient_kinds("use ::alloc::vec::Vec;"), ["alloc"]);
-        assert_eq!(ambient_kinds("use {core::{alloc::Allocator}, alloc::vec::Vec};"), ["alloc"]);
-        assert_eq!(ambient_kinds("use std::{alloc::Allocator, fmt};"), ["std"]);
-        assert_eq!(ambient_kinds("fn f() { std::mem::take(x); }"), ["std"]);
+        assert_ambient_kinds("use {alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use {core::fmt, alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use ::{alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use alloc::vec::Vec;", &["alloc"]);
+        assert_ambient_kinds("use ::alloc::vec::Vec;", &["alloc"]);
+        assert_ambient_kinds("use {core::{alloc::Allocator}, alloc::vec::Vec};", &["alloc"]);
+        assert_ambient_kinds("use std::{alloc::Allocator, fmt};", &["std"]);
+        assert_ambient_kinds("fn f() { std::mem::take(x); }", &["std"]);
     }
 }

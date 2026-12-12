@@ -252,6 +252,36 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
+    fn drop_with_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
+        self.inner.drop_with_trait()
+    }
+
+    fn adt_is_linear(&self, adt: ItemKey) -> bool {
+        self.inner.adt_is_linear(adt)
+    }
+    fn adt_is_bump_alloc(
+        &self,
+        i: usize,
+        adt: ItemKey,
+        alloc: Alloc<'_>,
+    ) -> Result<bool, ResolveError> {
+        self.inner.adt_is_bump_alloc(i, adt, alloc)
+    }
+
+    fn drop_with_types(&self) -> PTys<'_> {
+        self.inner.drop_with_types()
+    }
+
+    fn drop_with_impls<'b>(
+        &self,
+        i: usize,
+        drop_with_trait: ItemKey,
+        shape: blaze_typeck::Shape,
+        alloc: Alloc<'b>,
+    ) -> Result<blaze_own::Vec<blaze_ladder::front2::drop_with::ImplPattern, Alloc<'b>>, ResolveError> {
+        self.inner.drop_with_impls(i, drop_with_trait, shape, alloc)
+    }
+
     fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal> {
         let r = self.inner.lang_item(item);
         self.note(format_args!("lang_item {item:?}"), |o| write!(o, "{r:?}"));
@@ -274,6 +304,10 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         let r = self.inner.object_trait(t);
         self.note(format_args!("object_trait {t:?}"), |o| write!(o, "{r:?}"));
         r
+    }
+
+    fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
+        self.inner.trait_of_method(method)
     }
 
     fn object_table(&mut self, t: ItemKey) -> Result<bool, RunError> {
@@ -331,6 +365,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
     fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<CallerSite<'_>, blaze_build::SiteGap> {
         let r = self.inner.caller_site(owner, expr);
         self.note(format_args!("caller_site {owner:?} {expr:?}"), |o| write!(o, "{:?}", r.as_ref().ok()));
+        r
+    }
+
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<CallerSite<'_>, blaze_build::SiteGap> {
+        let r = self.inner.caller_site_at(owner, offset);
+        self.note(format_args!("caller_site_at {owner:?} {offset}"), |o| write!(o, "{:?}", r.as_ref().ok()));
         r
     }
 

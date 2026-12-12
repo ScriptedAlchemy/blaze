@@ -1,18 +1,18 @@
 //! lean_gate: blaze's Lean proofs, held by the gate. The port of the deleted `lean_gate.py`, line
 //! for line: the same one JSON argument, `selftest`, text printed, exit status and bytes written
-//! (docs/v2/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
+//! (docs/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
 //! `DOC` below is the Python's docstring, which its usage error prints.
 //!
 //!     blaze run -q -p scripts --bin lean_gate -- '{"command": "sources"}'
 //!     blaze run -q -p scripts --bin lean_gate -- '{"command": "check"}'
 //!     blaze run -q -p scripts --bin lean_gate -- selftest
 //!
-//! The Python is deleted; `docs/v2/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
+//! The Python is deleted; `docs/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
 //! the Python's `lake_of` (imported from mir_semantics.py) printed it.
 
 /// The deleted lean_gate.py's docstring, as its usage error prints it.
 const DOC: &str = r#"lean_gate.py: blaze's Lean proofs, held by the gate (rule verified-compiler;
-docs/v2/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
+docs/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
 Lake packages with the pinned Lean, asks Lean which axioms each named theorem rests on, and holds
 the sources and the list people read to what is checked in.
 
@@ -30,7 +30,7 @@ The input is one JSON object:
                        `debug.skipKernelTC` outside comments unless lean/theorems.json's `allow`
                        lists that file and word, the two packages pin one toolchain,
                        lean/analysis/lake-manifest.json is checked in and pins Mathlib at
-                       lakefile.toml's `rev`, and docs/v2/plan/proofs.md is what `write` writes
+                       lakefile.toml's `rev`, and docs/plan/proofs.md is what `write` writes
               check    `sources`, then with the pinned `lake`: `lake build` in lean/; in
                        lean/analysis `lake exe cache get` (Mathlib's prebuilt files: Mathlib is
                        never compiled) and `lake build`; neither log may say `declaration uses
@@ -38,7 +38,7 @@ The input is one JSON object:
                        each theorem of lean/theorems.json, and each must exist and rest on nothing
                        but the axioms the file allows (`propext`, `Classical.choice`,
                        `Quot.sound`). Prints the table
-              write    regenerate docs/v2/plan/proofs.md
+              write    regenerate docs/plan/proofs.md
     root      the checkout (".")
     lake      the pinned toolchain's `lake`, an absolute path; empty for the one elan keeps for
               lean/lean-toolchain's pin (`~/.elan/toolchains/<pin>/bin/lake`). Never PATH
@@ -51,7 +51,7 @@ lean/theorems.json is the one list of what blaze claims is proved:
     allow     `{path, word, why}`: a source that may say a refused word
     theorems  `{name, package, module, says, row}`: the theorem's full name, its package, the
               module that states it, what it says in words (one line), and the heading
-              docs/v2/plan/proofs.md lists it under
+              docs/plan/proofs.md lists it under
 
 `lean/analysis/lake-manifest.json` is checked in, so Mathlib's own dependencies are pinned too
 (lakefile.toml pins Mathlib alone). It is written by `lake update` in lean/analysis with the pinned
@@ -78,11 +78,11 @@ use blaze_script::{
 
 const SCRIPT: &str = "lean_gate.py";
 const LIST: &str = "lean/theorems.json";
-const PAGE: &str = "docs/v2/plan/proofs.md";
+const PAGE: &str = "docs/plan/proofs.md";
 const MANIFEST: &str = "lean/analysis/lake-manifest.json";
 /// A package's name, its directory, and the directories its modules are found under, in order.
 const PACKAGES: [(&str, &str, &[&str]); 2] =
-    [("core", "lean", &["lean", "crates/blaze-graph/lean", "crates/blaze-core/lean", "crates/blaze-std/lean"]), ("analysis", "lean/analysis", &["lean/analysis"])];
+    [("core", "lean", &["lean", "crates/blaze-core/lean", "crates/blaze-std/lean"]), ("analysis", "lean/analysis", &["lean/analysis"])];
 const SORRY: &str = "declaration uses 'sorry'";
 
 fn package_dir(package: &str) -> &'static str {
@@ -659,13 +659,47 @@ fn lake_run(argv: &[String], cwd: &Path) -> (i32, String) {
     (done.status, universal_newlines(done.out()) + &universal_newlines(done.err()))
 }
 
+/// Whether Mathlib's prebuilt `.olean` cache is already populated under
+/// `<analysis>/.lake/packages/mathlib/.lake/build` (e.g. restored from `actions/cache`).
+fn mathlib_cache_present(analysis_dir: &Path) -> bool {
+    const MAX_DEPTH: usize = 5;
+    const MAX_DIRS: usize = 256;
+    let root = analysis_dir.join(".lake/packages/mathlib/.lake/build");
+    let mut stack = vec![(root, 0usize)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH || visited >= MAX_DIRS {
+            continue;
+        }
+        visited += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|e| e == "olean") {
+                return true;
+            }
+            if path.is_dir() && depth < MAX_DEPTH {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
 fn build(root: &Path, lake: &Path, package: &str) -> Vec<String> {
     let dir = package_dir(package);
     let cwd = root.join(dir);
     let lake = lake.display().to_string();
     let mut steps = vec![vec![lake.clone(), "build".to_owned()]];
     if package == "analysis" {
-        steps.insert(0, vec![lake.clone(), "exe".to_owned(), "cache".to_owned(), "get".to_owned()]);
+        if mathlib_cache_present(&cwd) {
+            println!("{SCRIPT}: Mathlib .olean cache already populated in {dir}; skipping `lake exe cache get`");
+        } else {
+            steps.insert(0, vec![lake.clone(), "exe".to_owned(), "cache".to_owned(), "get".to_owned()]);
+        }
     }
     for argv in steps {
         let (code, log) = lake_run(&argv, &cwd);
@@ -981,13 +1015,18 @@ fn selftest(p: &Patterns) {
         written == "{\"outcomes\": [{\"name\": \"lean-gate\", \"verdict\": \"fail\", \"detail\": \"lean/A.lean:2: `sorry` \\\"\\u00e9\\\"\"}]}\n",
         &format!("the out file is json.dumps's bytes: {}", repr_str(&written)),
     );
+    let cache_tmp = TempDir::new("lean-gate-cache-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    expect(!mathlib_cache_present(cache_tmp.path()), "empty analysis dir has no Mathlib .olean cache");
+    let olean_dir = cache_tmp.path().join(".lake/packages/mathlib/.lake/build/lib/Mathlib");
+    std::fs::create_dir_all(&olean_dir).unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    std::fs::write(olean_dir.join("Init.olean"), b"olean").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
+    expect(mathlib_cache_present(cache_tmp.path()), "populated Mathlib .olean dir skips lake exe cache get");
     println!("{SCRIPT} selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn run_cli(args: &[String]) {
     let p = Patterns::new();
-    match args.as_slice() {
+    match args {
         [one] if one == "selftest" => selftest(&p),
         [one] => main_with(&p, &input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -995,6 +1034,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

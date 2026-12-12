@@ -12,6 +12,8 @@
 use blaze_drive::{Input, Name};
 use blaze_fetch::PackView;
 use blaze_ids::ContentId;
+use blaze_keyed::proof::{Snapshot, scope};
+use blaze_keyed::tracked::{BodyGrain, KeyProof, Tracked};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_scope::crate_env::EnvLent;
 use blaze_world::PackOrigin;
@@ -69,14 +71,30 @@ const SOURCE_DOMAIN: &str = "blaze-cli body check source 6";
 /// The body checker's identity is not typed in here (decision D105): it is the table's
 /// `Row::BodyChecker` (blaze_ids::producer), and it moves with the checker's code, never by hand.
 
-/// A body part's source: its item's text digest `item` alone. What else its check reads is in
-/// its read list: its file's `Surface` and the `Signature` of each head it used (D114 (d);
-/// `around_bodies`, the file's text around its bodies, is gone). The checker's own identity is
-/// in the tool (`Row::BodyChecker`, D105).
+/// Tracked read tag for a body item's text digest under [`BodyGrain`].
+const BODY_TEXT_FACT_TAG: u16 = 1;
+
+/// Seals a body part's item-grained key proof under [`BodyGrain`] in snapshot `'s`, recording the
+/// body item's text digest as its sole tracked read (D114 (d); rule 21).
+pub(crate) fn seal_body_source<'s>(snap: Snapshot<'s>, item: ContentId) -> KeyProof<'s, BodyGrain> {
+    let domain_subject = ContentId::of(SOURCE_DOMAIN, &item.0);
+    let mut tracked = Tracked::<'s, '_, BodyGrain, ContentId>::new(snap, &item, domain_subject);
+    let _ = tracked.read(BODY_TEXT_FACT_TAG, item, |&digest| ((), digest));
+    tracked.seal(domain_subject)
+}
+
+/// A body part's source: its item's text digest `item` alone, sealed through [`Tracked`] under
+/// [`BodyGrain`] (zero coarse graph inputs). What else its check reads is in its read list: its
+/// file's `Surface` and the `Signature` of each head it used (D114 (d); `around_bodies`, the
+/// file's text around its bodies, is gone). The checker's own identity is in the tool
+/// (`Row::BodyChecker`, D105).
 pub(crate) fn body_source(item: ContentId) -> ContentId {
-    let mut h = blaze_ids::Hasher::new(SOURCE_DOMAIN);
-    h.update(&item.0);
-    h.finish()
+    scope(|snap| {
+        let proof = seal_body_source(snap, item);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
 }
 
 /// The crate list of the command's `UnitGraph` and its trees, each opened once a command
@@ -90,7 +108,13 @@ pub struct Kept {
     /// Lazy on-demand packs of that list's trees and its corrected files ([`Kept::lazy_trees`]),
     /// for the `UnitGraph` out they were prepared under; or why the table could not be made.
     lazy_trees: Option<(ContentId, Result<LazyTreesHeld, &'static str>)>,
+    /// Path and member-file indices used by all Heads waves over the same graph.
+    pub(crate) head_outlines: Option<crate::engine_heads::WorkspaceOutlines>,
+    /// Lazily computed once for the crate list shared by the Bodies waves.
+    scopes: Option<(ContentId, WorkspaceScopeCell)>,
 }
+
+pub(crate) type WorkspaceScopeCell = core::cell::OnceCell<Result<blaze_world::check_scope::WorkspaceScopes<'static, 'static>, blaze_own::AllocFailure>>;
 
 /// On-demand pack opener and corrected files for a command's crate list, held on `env.heap`.
 pub(crate) type LazyTreesHeld = (&'static SyncLazyTrees<'static>, &'static [(u32, &'static str, &'static str)]);
@@ -99,6 +123,14 @@ pub(crate) type LazyTreesHeld = (&'static SyncLazyTrees<'static>, &'static [(u32
 const TREES_REFUSED: &str = "the heap refused the room for the crate list's trees (body_types.rs `open_trees`)";
 
 impl Kept {
+    pub(crate) fn scopes(&mut self, graph: ContentId) -> &WorkspaceScopeCell {
+        let slot = &mut self.scopes;
+        if slot.as_ref().is_none_or(|(out, _)| *out != graph) {
+            *slot = Some((graph, WorkspaceScopeCell::new()));
+        }
+        &slot.as_ref().expect("scope cache for this graph").1
+    }
+
     /// The crate list of the `UnitGraph` input `graph`, read and opened once a command (its
     /// bytes copied out of `scratch` into `Global`, named: the command's own lifetime). `None`:
     /// the graph's world could not be made (its record says why).
@@ -113,7 +145,7 @@ impl Kept {
         let mut held = std::vec::Vec::with_capacity_in(sections.list.len(), Global);
         held.extend_from_slice(sections.list);
         let bytes: &'static [u8] = held.leak();
-        let list = crate::graph_payload::Sections { graph: &[], list: bytes, wasm_graph: &[] }.crates().map_err(|error| CliError::Input { name: graph.name, why: crate::work::InputWhy::Graph(error) })?;
+        let list = crate::graph_payload::Sections { graph: &[], list: bytes }.crates().map_err(|error| CliError::Input { name: graph.name, why: crate::work::InputWhy::Graph(error) })?;
         self.list = Some((graph.out, list));
         Ok(list)
     }
@@ -191,17 +223,17 @@ pub(crate) enum CachedCheckout {
 
 impl CachedCheckout {
     fn load(cx: &Cx, root: &Dir<ReadWrite>, inner: &str, alloc: blaze_own::SharedAlloc<'static>) -> CachedCheckout {
-        if inner.split('/').any(|part| part == ".." || part == ".") {
+        if crate::sweep::split_above(inner).is_none() && inner.split('/').any(|part| part == ".." || part == ".") {
             return CachedCheckout::Absent;
         }
-        let Ok(at) = Path::new(inner) else {
-            return CachedCheckout::Absent;
-        };
         let mut raw = bstd::mem::Bytes::new_in(cx.frame(), "checkout file cache");
-        if let Err(error) = root.read_all(cx, &at, &mut raw) {
-            return match error.kind {
-                bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory => CachedCheckout::Absent,
-                _ => CachedCheckout::FsError(error),
+        if let Err(error) = crate::sweep::read_checkout_file(cx, root, inner, &mut raw) {
+            return match error {
+                crate::work::Unread::Path(_) | crate::work::Unread::Text(_) | crate::work::Unread::Changed => CachedCheckout::Absent,
+                crate::work::Unread::Fs(error) => match error.kind {
+                    bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory => CachedCheckout::Absent,
+                    _ => CachedCheckout::FsError(error),
+                },
             };
         }
         let slice = raw.as_slice();
@@ -923,10 +955,9 @@ impl TreesSeen {
 impl<'n> LazyTrees<'n> {
     /// `trees` slots, none opened, in `frame`; counted in `seen`.
     pub(crate) fn new(opener: &'n dyn OpenTree, trees: usize, seen: &'n TreesSeen, frame: &'n Frame) -> LazyTrees<'n> {
-        let mut slots: Vec<TreeSlot, &'n Frame> = Vec::with_capacity_in(trees, frame);
-        slots.extend((0..trees).map(|_| TreeSlot::new()));
+        let slots = frame.alloc_slice_fill_with(trees, |_| TreeSlot::new());
         seen.trees.set(u32::try_from(trees).unwrap_or(u32::MAX));
-        LazyTrees { opener, slots: slots.into_bump_slice(), seen }
+        LazyTrees { opener, slots, seen }
     }
 
     /// Tree `k`'s pack (1-based), opened at its first ask; `None` for no such tree, or one that
@@ -1054,7 +1085,7 @@ pub(crate) fn names_world<'f>(
     let made = {
         let span_cx = cx.span("names: make the world");
         let sections = read.unit_graph(graph.name)?;
-        crate::names::world(&span_cx, root, sections.graph, sections.wasm_graph, lock, members, &facts.fetch_env)
+        crate::names::world(&span_cx, root, sections.graph, lock, members, &facts.fetch_env)
     };
     match made {
         Ok(made) => {
@@ -1234,5 +1265,19 @@ mod shared_pack_tests {
         assert_eq!(fresh_entry.as_str(), Some("pub fn one() -> u32 { 2 }\n"));
         assert_eq!(fresh_entry.digest(), Some(expected_second));
         assert_eq!(fresh.get_digest("src/lib.rs"), Some(expected_second));
+    }
+
+    #[test]
+    fn body_source_seals_item_grain_proof_deterministically() {
+        let a = ContentId::of("body test", b"fn a() {}");
+        let b = ContentId::of("body test", b"fn b() {}");
+        assert_eq!(body_source(a), body_source(a));
+        assert_ne!(body_source(a), body_source(b));
+        scope(|snap| {
+            let proof = seal_body_source(snap, a);
+            assert_eq!(proof.read_count(), 1);
+            assert_eq!(proof.key(), body_source(a));
+            proof.discard();
+        });
     }
 }

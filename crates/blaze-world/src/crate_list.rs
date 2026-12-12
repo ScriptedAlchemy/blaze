@@ -325,6 +325,10 @@ pub enum ListError {
     Origins { packs: usize, origins: usize },
     /// The world holds no environment for its crate `at` (`Texts::crate_env`).
     NoEnv { at: usize },
+    /// A module's or run's placement byte is neither 2 (Native / RanAs::Native).
+    /// Named separately so the retired wasm (byte 1) does not slip past admission and panic a
+    /// reader that calls RanAs::from_byte (rule 3: typed error names the row and the byte).
+    PlacementByte { row: usize, byte: u8, what: &'static str },
 }
 
 impl core::fmt::Display for ListError {
@@ -338,6 +342,9 @@ impl core::fmt::Display for ListError {
             ListError::TooLarge { what } => write!(f, "the crate list's {what} is past what its form holds"),
             ListError::Form { what, at } => write!(f, "not a crate list of this form: {what} (at byte {at})"),
             ListError::NoEnv { at } => write!(f, "crate {at} of the world has no environment (blaze-world `Texts::crate_env`)"),
+            ListError::PlacementByte { row, byte, what } => {
+                write!(f, "{what} of row {row} is placement byte {byte}; byte 1 is the retired wasm form (use 2 for Native)")
+            }
         }
     }
 }
@@ -772,8 +779,13 @@ impl<'b> CrateList<'b> {
         }
         for e in 0..m {
             let module = &list.modules[e * MODULE..(e + 1) * MODULE];
-            if le32(module, 0) as usize >= n || module[4] == 0 || module[5..8] != [0, 0, 0] || !text_ok(module, 40) {
-                return Err(form("a module names no row, no placement or no string", by_key_end + e * MODULE));
+            if le32(module, 0) as usize >= n || module[5..8] != [0, 0, 0] || !text_ok(module, 40) {
+                return Err(form("a module names no row or no string", by_key_end + e * MODULE));
+            }
+            // Placement byte 2 is Native (RanAs). Byte 1 is the retired wasm form; reject at
+            // admission so no accessor sees a row RanAs::from_byte would refuse.
+            if module[4] != 2 {
+                return Err(ListError::PlacementByte { row: e, byte: module[4], what: "a module" });
             }
             if e > 0 {
                 let before = &list.modules[(e - 1) * MODULE..e * MODULE];
@@ -785,10 +797,15 @@ impl<'b> CrateList<'b> {
         for e in 0..u {
             let run = &list.runs[e * RUN..(e + 1) * RUN];
             let (start, count) = (le32(run, 56) as usize, le32(run, 60) as usize);
-            if run[36] > 1 || run[37] > 1 || run[38] > 1 || !matches!(run[39], 1 | 2)
+            if run[36] > 1 || run[37] > 1 || run[38] > 1
                 || !text_ok(run, 40) || !text_ok(run, 48) || start.checked_add(count).is_none_or(|end| end > q)
             {
-                return Err(form("a run's side, flags, placement, text or producer range is invalid", modules_end + e * RUN));
+                return Err(form("a run's side, flags, text or producer range is invalid", modules_end + e * RUN));
+            }
+            // Placement byte 2 is Native (RanAs). Byte 1 is retired wasm; byte 0 means never ran.
+            // Reject at admission so no accessor ever calls RanAs::from_byte on a stale row.
+            if run[39] != 2 {
+                return Err(ListError::PlacementByte { row: e, byte: run[39], what: "a run" });
             }
             if e > 0 && list.runs[(e - 1) * RUN..(e - 1) * RUN + 32] >= run[..32] {
                 return Err(form("the runs are not strictly by subject", modules_end + e * RUN));

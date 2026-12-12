@@ -1,4 +1,4 @@
-//! `blaze::core_assert_eq` (docs/v2/plan/design/identity-not-spelling.md, "Asserts"): core's
+//! `blaze::core_assert_eq` (docs/plan/design/identity-not-spelling.md, "Asserts"): core's
 //! `assert_eq!` / `assert_ne!` (and the `debug_` forms) where bstd's are wanted. core's need
 //! `Debug` on both sides, so a type gets a `#[derive(Debug)]` only for its tests, and print by
 //! it; `bstd::test::assert_eq!` / `assert_ne!` (blaze-std `test_asserts.rs`) print both sides
@@ -27,7 +27,6 @@ pub(crate) const RULE: Module = Module {
         Kind { name: "bare", message: "core's assert needs `Debug` on both sides: write `bstd::test::assert_eq!` / `assert_ne!` (both sides printed by reflection, no bound)" },
         Kind { name: "qualified", message: "core's assert needs `Debug` on both sides: write `bstd::test::assert_eq!` / `assert_ne!` (both sides printed by reflection, no bound)" },
     ],
-    check,
 };
 
 const BARE: u8 = 0;
@@ -35,20 +34,19 @@ const QUALIFIED: u8 = 1;
 
 const MACROS: [&str; 4] = ["assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne"];
 
-fn check(view: &View<'_>, sink: &mut Sink<'_, '_>) {
-    for i in 0..view.len() {
-        let Some(word) = view.ident(i) else { continue };
-        if !MACROS.contains(&word) || !view.punct(i + 1, b'!') {
-            continue;
-        }
-        if i >= 2 && view.colons(i - 2) {
-            if i >= 3 && matches!(view.ident(i - 3), Some("core" | "std")) {
-                sink.report(view.span(i - 3, i + 1), QUALIFIED);
-            }
-            continue;
-        }
-        sink.report(view.span(i, i + 1), BARE);
+/// Fused single-pass entry point called from `Pass::on_word` for `WC_MOD_CORE_ASSERT`.
+#[inline]
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+    if !view.punct(i + 1, b'!') {
+        return;
     }
+    if i >= 2 && view.colons(i - 2) {
+        if i >= 3 && matches!(view.ident(i - 3), Some("core" | "std")) {
+            sink.report(view.span(i - 3, i + 1), QUALIFIED);
+        }
+        return;
+    }
+    sink.report(view.span(i, i + 1), BARE);
 }
 
 #[cfg(test)]

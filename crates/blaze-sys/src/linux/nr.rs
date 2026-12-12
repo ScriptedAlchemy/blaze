@@ -48,6 +48,7 @@
 //! replaces libc::SYS_pread64: nr::PREAD64; replaces libc::syscall(libc::SYS_pread64) by linux::pread
 //! replaces libc::SYS_pwrite64: nr::PWRITE64; replaces libc::syscall(libc::SYS_pwrite64) by linux::pwrite
 //! replaces libc::SYS_preadv: nr::PREADV; replaces libc::syscall(libc::SYS_preadv) by linux::fdctl::preadv
+//! replaces libc::SYS_pwritev: nr::PWRITEV; replaces libc::syscall(libc::SYS_pwritev) by linux::fdctl::pwritev
 //! replaces libc::SYS_fsync: nr::FSYNC; replaces libc::syscall(libc::SYS_fsync) by linux::fsync
 //! replaces libc::SYS_fdatasync: nr::FDATASYNC; replaces libc::syscall(libc::SYS_fdatasync) by linux::fdatasync
 //! replaces libc::SYS_sync_file_range: nr::SYNC_FILE_RANGE; replaces libc::syscall(libc::SYS_sync_file_range) by linux::sync_file_range
@@ -133,8 +134,10 @@
 //! replaces libc::SYS_geteuid: nr::GETEUID; replaces libc::syscall(libc::SYS_geteuid) by linux::host::geteuid
 //! replaces libc::SYS_getppid: nr::GETPPID; replaces libc::syscall(libc::SYS_getppid) by linux::host::getppid
 //! replaces libc::SYS_getpgid: nr::GETPGID; replaces libc::syscall(libc::SYS_getpgid) by linux::host::getpgid
+//! replaces libc::SYS_getsid: nr::GETSID; replaces libc::syscall(libc::SYS_getsid) by linux::host::getsid
 //! replaces libc::SYS_setpgid: nr::SETPGID; replaces libc::syscall(libc::SYS_setpgid) by linux::host::setpgid
 //! replaces libc::SYS_setsid: nr::SETSID; replaces libc::syscall(libc::SYS_setsid) by linux::host::setsid
+//! replaces libc::SYS_getcpu: nr::GETCPU; replaces libc::syscall(libc::SYS_getcpu) by linux::host::getcpu
 //! replaces libc::SYS_prlimit64: nr::PRLIMIT64; replaces libc::syscall(libc::SYS_prlimit64) by linux::host::prlimit64 (a confined child's step: linux::confine::prlimit)
 //! replaces libc::SYS_sched_setaffinity: nr::SCHED_SETAFFINITY; replaces libc::syscall(libc::SYS_sched_setaffinity) by linux::host::sched_setaffinity
 //! replaces libc::SYS_sched_getaffinity: nr::SCHED_GETAFFINITY; replaces libc::syscall(libc::SYS_sched_getaffinity) by linux::host::sched_getaffinity
@@ -259,6 +262,7 @@ numbers! {
     DUP                 = 32,     23;
     DUP3                = 292,    24;
     PREADV              = 295,    69;
+    PWRITEV             = 296,    70;
     FALLOCATE           = 285,    47;
     MEMFD_CREATE        = 319,    279;
     MINCORE             = 27,     232;
@@ -303,6 +307,8 @@ numbers! {
     MOVE_MOUNT          = 429,    429;
     MOUNT_SETATTR       = 442,    442;
     PIVOT_ROOT          = 155,    41;
+    GETSID              = 124,    156;
+    GETCPU              = 309,    168;
 }
 
 /// The x86-64 calls on a path from the current directory, which aarch64 never had (it has

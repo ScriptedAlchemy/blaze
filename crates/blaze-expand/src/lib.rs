@@ -17,7 +17,7 @@
 //! - Body-position calls (expression, statements, pattern, type) are being wired into
 //!   blaze-lower; see that crate's doc for where that stands.
 //!
-//! Macro expansion for the item layer (docs/v2/plan/design/bottom.md, the `Expansion` and
+//! Macro expansion for the item layer (docs/plan/design/bottom.md, the `Expansion` and
 //! `MacroDef` rows): one pure function per macro call, from the macro's definition and the
 //! call's tokens to an [`Expansion`], a value that is written as a record and read in any
 //! process.
@@ -33,7 +33,7 @@
 //!   expansions of the calls in its input ([`Eager`]).
 //! - [`ExpandCx`]: every outside fact, each one asked for through it and recorded as a
 //!   [`Read`]: env vars, included files, cfg outcomes, positions inside eager input, and the
-//!   proc-macro runner, which lives elsewhere (no Wasmtime here).
+//!   proc-macro runner, which lives elsewhere.
 //! - [`expand`]: the function. It gives an [`Expanded`]: the [`Expansion`], or the nested calls
 //!   an eager macro needs expanded first ([`Expanded::NeedsExpanded`]).
 //! - [`call_key`] and [`expansion_key`]: a call's key before the work, and the record's key
@@ -91,6 +91,7 @@ mod extent;
 #[cfg(test)]
 mod extent_tests;
 mod failed;
+mod guarded;
 mod global_allocator;
 mod item;
 pub mod kept;

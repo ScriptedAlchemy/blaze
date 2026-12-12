@@ -125,9 +125,10 @@ fn cause_words(words: &mut bstd::mem::String<impl core::alloc::Allocator>, cause
         // A build script's module lookup (script_modules.rs): named by the script it is for.
         (Kind::MacroModule, Some(names)) => {
             if let Some(module) = names.script_module(cause.subject)
-                && let Some(file) = names.script_root(module.crate_at)
+                && let Some(at) = module.crate_at
+                && let Some(file) = names.script_root(at)
             {
-                let (name, macro_side) = names.crate_label(module.crate_at);
+                let (name, macro_side) = names.crate_label(at);
                 let side = if macro_side { " (macro side)" } else { "" };
                 return core::fmt::write(words, format_args!("the module of the build script `{file}` of crate `{name}`{side}")).map_err(text);
             }

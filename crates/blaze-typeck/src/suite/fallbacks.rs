@@ -109,7 +109,8 @@ fn defaults_case(at: DefaultsAt) -> (Result<std::vec::Vec<(DiagCode, u32)>, Chec
         DefaultsAt::Stmt => b.semi(lit),
         DefaultsAt::Let | DefaultsAt::LetU8 => {
             let r = b.bind("r");
-            b.let_(r, matches!(at, DefaultsAt::LetU8).then_some(u8_), lit)
+            let ann = matches!(at, DefaultsAt::LetU8).then(|| b.ty(PNode::Uint(UintTy::U8)));
+            b.let_(r, ann, lit)
         }
     };
     let root = b.block(&[s], None);

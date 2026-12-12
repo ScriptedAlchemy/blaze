@@ -38,7 +38,9 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Kind, Name};
 use blaze_engine::{CellId, Done, Made, SVec, Task};
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AString, AVec, Alloc, SharedAlloc};
+use blaze_own::{AString, AVec, Alloc, SharedAlloc, cap::Vec as CapVec};
+use blaze_hash::cap::{Map as CapMap, Set as CapSet};
+use crate::guarded::Covariant;
 use blaze_scope::names_cells::NameCell;
 use blaze_surface::ItemKind;
 
@@ -104,9 +106,9 @@ pub struct BodyFrame<'n> {
     /// (project.rs `set_body_sources`). `None`: each body `env!`, include and proc macro is
     /// refused by name.
     pub sources: Option<&'n dyn super::super::body_host::BodySources>,
-    /// The request's table of shared trait goals (goals.rs [`GoalTable`](super::goals::GoalTable),
-    /// one for the request's workers): each root goal the body asks is looked up there first.
-    /// `None`: every goal is solved in the body.
+    /// The group's shared canonical goal answers, including ground projection bindings.
+    /// The same table serves every body in a stretch and survives stretch store rollover.
+    /// When absent, the body's solver keeps its own answers.
     pub goals: Option<&'n dyn blaze_solve::share::GoalShare>,
     /// Stretch-scoped declarative macro preparation table shared across bodies in a stretch so
     /// each body allocates 0 bytes in `frame` for `Prepares`. `None`: `ProjectWorld::over`
@@ -116,6 +118,10 @@ pub struct BodyFrame<'n> {
     /// reads, shared across stretches and bodies of a member group so each body replays ~10 reads
     /// instead of rebuilding two `Global` hash maps and scanning all lang items from scratch.
     pub front: Option<&'n StretchFront>,
+    /// Pre-parsed D189 per-body scope records (`RecordBodyScopes`): when present, `Locals` reads
+    /// block-local items directly from the held `BodiesRecord` instead of re-parsing the body's
+    /// source text. `None`: falls back to parsing the body text on demand.
+    pub body_scopes: Option<&'n (dyn super::super::locals::BodyScopes + 'n)>,
 }
 
 /// Magic header for persisted `BSF1` [`StretchFront`] CAS records (format v1).
@@ -754,6 +760,7 @@ struct StretchStoreInner<'n> {
     keys: Keys,
     facts: blaze_typeck::infer::FactCache<'static>,
     facts_crate: Option<usize>,
+    bucket_index: Option<super::super::buckets::BucketIndex>,
     heads_alloc: Alloc<'static>,
 }
 
@@ -852,7 +859,7 @@ impl<'n> StretchStore<'n> {
         store.pointers = pointers;
         let keys = Keys::new_in(heads_alloc);
         let facts = blaze_typeck::infer::FactCache::new_in(heads_alloc);
-        StretchStoreInner { store, keys, facts, facts_crate: None, heads_alloc }
+        StretchStoreInner { store, keys, facts, facts_crate: None, bucket_index: None, heads_alloc }
     }
 
     #[inline(never)]
@@ -939,10 +946,29 @@ struct ObservedReads<'r, 'a, 't, 'n, 'k> {
     keyer: Option<&'k dyn ReadKeyer>,
     item_keyer: Option<&'k dyn ReadKeyer>,
     error: RefCell<Option<TaskError>>,
+    alloc: Alloc<'a>,
 }
 
-impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
-    fn read(&self, read: TableRead) {
+impl<'r, 'a, 't, 'n, 'k> ObservedReads<'r, 'a, 't, 'n, 'k> {
+    fn new(
+        recorder: &'r Recorder<'a>,
+        tables: Tables<'t, 'n>,
+        keyer: Option<&'k dyn ReadKeyer>,
+        item_keyer: Option<&'k dyn ReadKeyer>,
+        alloc: Alloc<'a>,
+    ) -> Self {
+        Self {
+            recorder,
+            tables,
+            keyer,
+            item_keyer,
+            error: RefCell::new(None),
+            alloc,
+        }
+    }
+
+    #[inline]
+    fn record_unfiltered(&self, read: TableRead) {
         let keyer = match read {
             TableRead::Head { .. } | TableRead::Signature { .. } | TableRead::Text { .. } | TableRead::File { .. } => self.item_keyer,
             TableRead::Names(_) | TableRead::Impls { .. } => self.keyer,
@@ -956,11 +982,8 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
         }
     }
 
-    fn asking(&self, ask: Option<blaze_typeck::Asking>) {
-        ReadSink::asking(self.recorder, ask);
-    }
-
-    fn binding(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
+    #[inline]
+    fn record_binding_unfiltered(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
         let Some(keyer) = self.keyer else {
             ReadSink::binding(self.recorder, module, ns, name);
             return;
@@ -968,6 +991,231 @@ impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
         if let Err(error) = self.recorder.binding_mapped(module, ns, name, |read| keyer.key(self.tables, read)) {
             self.error.borrow_mut().get_or_insert(error);
         }
+    }
+
+    #[inline]
+    fn key_slot(key: ItemKey) -> usize {
+        usize::from(key.0.0[31]) ^ (usize::from(key.0.0[30]) << 4)
+    }
+
+    #[inline]
+    fn record_item(&self, key: ItemKey) {
+        let read = TableRead::Names(NameCell::Item { key });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(key);
+            if filters.item.contains(key, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.item.insert(key, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_impls(&self, krate: [u8; 16], bucket: [u8; 16]) {
+        let read = TableRead::Impls { krate, bucket };
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let pair = (krate, bucket);
+            let slot = usize::from(krate[15] ^ bucket[0]);
+            if filters.impls.contains(pair, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.impls.insert(pair, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_root(&self, krate: [u8; 8]) {
+        let read = TableRead::Names(NameCell::Root { krate });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = usize::from(krate[7]);
+            if filters.root.contains(krate, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.root.insert(krate, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_head0(&self, item: [u8; 16]) {
+        let read = TableRead::Head { item, part: 0 };
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let key = u128::from_be_bytes(item);
+            let slot = key as usize;
+            if filters.head.contains(key, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.head.insert(key, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_module(&self, module: ItemKey) {
+        let read = TableRead::Names(NameCell::Module { module });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(module);
+            if filters.module.contains(module, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.module.insert(module, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_textual(&self, module: ItemKey) {
+        let read = TableRead::Names(NameCell::Textual { module });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(module);
+            if filters.textual.contains(module, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.textual.insert(module, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_members(&self, owner: ItemKey) {
+        let read = TableRead::Names(NameCell::Members { owner });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(owner);
+            if filters.members.contains(owner, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.members.insert(owner, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_member_of(&self, member: ItemKey) {
+        let read = TableRead::Names(NameCell::MemberOf { member });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(member);
+            if filters.member_of.contains(member, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.member_of.insert(member, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+
+    #[inline]
+    fn record_variants(&self, owner: ItemKey) {
+        let read = TableRead::Names(NameCell::Variants { owner });
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            let slot = Self::key_slot(owner);
+            if filters.variants.contains(owner, slot) {
+                return;
+            }
+            self.record_unfiltered(read);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.variants.insert(owner, slot, self.alloc);
+            }
+            return;
+        }
+        self.record_unfiltered(read);
+    }
+}
+
+impl ReadSink for ObservedReads<'_, '_, '_, '_, '_> {
+    fn read(&self, read: TableRead) {
+        if let Some(prefix) = read.semantic_dep_prefix() {
+            self.recorder.note_semantic_dep(prefix);
+        }
+        match read {
+            TableRead::Names(NameCell::Item { key }) => self.record_item(key),
+            TableRead::Impls { krate, bucket } => self.record_impls(krate, bucket),
+            TableRead::Names(NameCell::Root { krate }) => self.record_root(krate),
+            TableRead::Names(NameCell::Module { module }) => self.record_module(module),
+            TableRead::Names(NameCell::Textual { module }) => self.record_textual(module),
+            TableRead::Names(NameCell::Members { owner }) => self.record_members(owner),
+            TableRead::Names(NameCell::MemberOf { member }) => self.record_member_of(member),
+            TableRead::Names(NameCell::Variants { owner }) => self.record_variants(owner),
+            TableRead::Head { item, part: 0 } => self.record_head0(item),
+            _ => self.record_unfiltered(read),
+        }
+    }
+
+    fn read_once_hint(&self, read: TableRead) {
+        self.read(read);
+    }
+
+    fn root(&self, krate: [u8; 8]) {
+        self.record_root(krate);
+    }
+
+    fn asking(&self, ask: Option<blaze_typeck::Asking>) {
+        ReadSink::asking(self.recorder, ask);
+    }
+
+    fn binding(&self, module: ItemKey, ns: blaze_surface::Namespace, name: &str) {
+        self.recorder.note_semantic_dep(module.crate_prefix());
+        if !self.recorder.has_plant_drop() {
+            let filters = self.recorder.filters();
+            if filters.binding_contains(module, ns, name) {
+                return;
+            }
+            self.record_binding_unfiltered(module, ns, name);
+            if !self.recorder.in_repeat_ask() && self.error.borrow().is_none() {
+                filters.binding_insert(module, ns, name);
+            }
+            return;
+        }
+        self.record_binding_unfiltered(module, ns, name);
+    }
+
+    fn is_muted(&self) -> bool {
+        self.recorder.is_muted()
+    }
+
+    fn front_seeded(&self) -> bool {
+        self.recorder.front_seeded()
     }
 }
 
@@ -1264,7 +1512,18 @@ fn record_body_observed<'n, 'w>(
     if let Err(differ) = compare_repeats(tables, task, frame, work, RepeatsPlant::Clean) {
         panic!("{differ}");
     }
-    record_body_as(tables, task, frame, work, recorder, keyer, coverage, report, super::super::asks::AsksMet::Again, stretch_store)
+    record_body_as(
+        tables,
+        task,
+        frame,
+        work,
+        recorder,
+        keyer,
+        coverage,
+        report,
+        super::super::asks::AsksMet::Once(super::super::asks::AsksPlant::Clean),
+        stretch_store,
+    )
 }
 
 /// Two answers of one body, one per side of D161 step 3's seam (front2 asks.rs `AsksMet`), that
@@ -1355,7 +1614,7 @@ fn asks_agree(a: &BodyReads<'_>, o: &BodyReads<'_>) -> bool {
 pub fn compare_asks<'n, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &BodyFrame<'n>, work: Alloc<'w>, plant: super::super::asks::AsksPlant) -> Result<(), AsksDiffer<'w>> {
     use super::super::asks::AsksMet;
     let run = |met: AsksMet, heads: Option<&'n dyn HeadSeed<'n>>| {
-        let shadow = BodyFrame { frame: frame.frame, alloc: frame.alloc, plant_drop: frame.plant_drop, cost: None, needs: frame.needs, heads, sources: frame.sources, goals: None, prepared: frame.prepared, front: frame.front };
+        let shadow = BodyFrame { frame: frame.frame, alloc: frame.alloc, plant_drop: frame.plant_drop, cost: None, needs: frame.needs, heads, sources: frame.sources, goals: None, prepared: frame.prepared, front: frame.front, body_scopes: frame.body_scopes };
         let mut recorder = Recorder::new(RecorderOpts { alloc: work });
         record_body_as(tables, task, &shadow, work, &mut recorder, None, Coverage::WithLocals, ReadReport::Sorted, met, None)
     };
@@ -1580,7 +1839,7 @@ impl core::fmt::Debug for RepeatsDiffer<'_> {
 /// two sides' tallies, `Offer`'s then `Quiet`'s (zero for two equal refusals).
 pub fn compare_repeats<'n, 'w>(tables: Tables<'_, 'n>, task: &Task, frame: &BodyFrame<'n>, work: Alloc<'w>, plant: RepeatsPlant) -> Result<(super::recorder::ReadTally, super::recorder::ReadTally), RepeatsDiffer<'w>> {
     use super::recorder::Repeats;
-    let shadow = BodyFrame { frame: frame.frame, alloc: frame.alloc, plant_drop: frame.plant_drop, cost: None, needs: frame.needs, heads: frame.heads, sources: frame.sources, goals: None, prepared: frame.prepared, front: frame.front };
+    let shadow = BodyFrame { frame: frame.frame, alloc: frame.alloc, plant_drop: frame.plant_drop, cost: None, needs: frame.needs, heads: frame.heads, sources: frame.sources, goals: None, prepared: frame.prepared, front: frame.front, body_scopes: frame.body_scopes };
     let run = |repeats: Repeats, drop: Option<NameCell>| {
         let mut recorder = Recorder::new(RecorderOpts { alloc: work });
         recorder.set_repeats(repeats);
@@ -1647,6 +1906,7 @@ struct ReuseHold<'n, 's> {
     heads_alloc: Alloc<'static>,
     snapshot: super::super::heads::ReuseSnapshot,
     facts_crate: Option<usize>,
+    reuse_buckets: bool,
 }
 
 struct BodyWorldGuard<'v, 'n, 'w, 's> {
@@ -1656,23 +1916,46 @@ struct BodyWorldGuard<'v, 'n, 'w, 's> {
 
 impl<'v, 'n, 'w, 's> BodyWorldGuard<'v, 'n, 'w, 's> {
     #[inline(never)]
-    fn finish(mut self) {
-        let Some(world) = self.world.take() else { return };
+    fn finish(mut self, tables: Tables<'_, 'n>, recorder: &Recorder<'_>, keyer: Option<&dyn ReadKeyer>) -> Result<(), TaskError> {
+        let Some(world) = self.world.take() else { return Ok(()) };
         if let Some(hold) = self.reuse.take() {
-            let (mut store, mut keys) = blaze_own::Box::into_inner(world).into_store_and_keys();
+            let (mut store, mut keys, bucket_index) = blaze_own::Box::into_inner(world).into_store_and_keys();
+            let mut flush_err = None;
+            let bucket_index = if hold.reuse_buckets {
+                bucket_index.map(|mut ix| {
+                    if let Err(err) = ix.flush_bulk_tables_cache_reads(tables, recorder, keyer) {
+                        flush_err = Some(err);
+                    }
+                    ix.end_body_reuse(hold.heads_alloc);
+                    ix
+                })
+            } else {
+                drop(bucket_index);
+                None
+            };
             let facts = store.stretch_facts.take().unwrap_or_else(|| blaze_typeck::infer::FactCache::new_in(hold.heads_alloc));
+            store.stretch_facts_crate = None;
             let status = store.end_body_reuse(hold.snapshot, &mut keys);
+            let rollovers_before = hold.ss.rollovers();
             hold.ss.put_back(
                 StretchStoreInner {
                     store,
                     keys,
                     facts,
                     facts_crate: hold.facts_crate,
+                    bucket_index,
                     heads_alloc: hold.heads_alloc,
                 },
                 status,
             );
+            if hold.ss.rollovers() != rollovers_before {
+                recorder.clear_seeded_batches();
+            }
+            if let Some(err) = flush_err {
+                return Err(err);
+            }
         }
+        Ok(())
     }
 }
 
@@ -1681,9 +1964,16 @@ fn detach_and_reset_reuse<'v, 'n, 'w>(
     world: blaze_own::Box<ProjectWorld<'n, Tables<'v, 'n>>, Alloc<'w>>,
     hold: ReuseHold<'n, '_>,
 ) {
-    let ReuseHold { ss, heads_alloc: _, snapshot, facts_crate: _ } = hold;
-    let (mut store, mut keys) = blaze_own::Box::into_inner(world).into_store_and_keys();
+    let ReuseHold { ss, heads_alloc, snapshot, facts_crate: _, reuse_buckets } = hold;
+    let (mut store, mut keys, mut bucket_index) = blaze_own::Box::into_inner(world).into_store_and_keys();
+    if reuse_buckets
+        && let Some(ix) = bucket_index.as_mut()
+    {
+        ix.end_body_reuse(heads_alloc);
+    }
+    drop(bucket_index);
     let _ = store.stretch_facts.take();
+    store.stretch_facts_crate = None;
     let _ = store.end_body_reuse(snapshot, &mut keys);
     drop(store);
     drop(keys);
@@ -1716,6 +2006,7 @@ impl Drop for BodyWorldGuard<'_, '_, '_, '_> {
 fn body_world<'v, 'n, 'w, 's>(
     view: Tables<'v, 'n>,
     sink: &dyn ReadSink,
+    bulk_tables_cache: bool,
     name: Name,
     own: ItemKey,
     frame: &BodyFrame<'n>,
@@ -1731,8 +2022,10 @@ fn body_world<'v, 'n, 'w, 's>(
     let world_alloc = unsafe { body_world_alloc(alloc) };
     let (index, pointers) = match frame.front {
         Some(sf) => {
-            for &read in sf.reads.iter() {
-                sink.read(read);
+            if !sink.front_seeded() {
+                for &read in sf.reads.iter() {
+                    sink.read(read);
+                }
             }
             // Per-stretch incoherent-crate registration is idempotent (early-returns after first
             // body in the stretch) and must still run when `StretchFront` is shared across stretches.
@@ -1753,7 +2046,7 @@ fn body_world<'v, 'n, 'w, 's>(
             // Always resolve receiver pointers when `front` is `None` so read lists match a fresh
             // world even without a precomputed `StretchFront` (rule 21).
             let resolved_pointers = pointers.unwrap_or_else(|| super::super::receiver::Pointers::find(&index, crate::resolve::Paths { names: view }));
-            let StretchStoreInner { mut store, mut keys, mut facts, mut facts_crate, heads_alloc } =
+            let StretchStoreInner { mut store, mut keys, mut facts, mut facts_crate, bucket_index, heads_alloc } =
                 ss.take_or_init(index.lang("sized"), resolved_pointers, frame.frame);
             // Impl visibility (`Seen::of_checked_body`) is a function of the body's crate:
             // never share cached `ImplsOf` answers across bodies from different crates.
@@ -1762,13 +2055,30 @@ fn body_world<'v, 'n, 'w, 's>(
                 facts = blaze_typeck::infer::FactCache::new_in(heads_alloc);
                 facts_crate = body_crate;
             }
+            // Persist `BucketIndex` + `TablesCache` in `heads_alloc` across bodies when impl
+            // tables (`TableSet`) are present, while keeping per-body answer tables and replay
+            // deduplication state strictly in `world_alloc` (`BODY_SCRATCH`).
+            let (buckets, reuse_buckets) = if view.impl_tables().is_some() {
+                let mut ix = bucket_index.unwrap_or_else(|| super::super::buckets::BucketIndex::lazy_in(view, heads_alloc));
+                ix.begin_body_reuse(world_alloc);
+                if bulk_tables_cache {
+                    ix.enable_bulk_tables_cache_reads();
+                } else {
+                    ix.disable_bulk_tables_cache_reads();
+                }
+                (Some(super::super::buckets::Buckets::from_index_in(ix, world_alloc)), true)
+            } else {
+                drop(bucket_index);
+                (None, false)
+            };
             store.stretch_facts = Some(facts);
+            store.stretch_facts_crate = facts_crate;
             let snapshot = store.begin_body_reuse(world_alloc, &mut keys);
             let front = Front2 { names: view, resolver: crate::resolve::Paths { names: view }, texts: Texts::empty(), keys, index, frame: frame.frame };
-            let world = blaze_own::Box::new_in(ProjectWorld::over_with_store(front, store, frame.prepared, world_alloc), alloc);
+            let world = blaze_own::Box::new_in(ProjectWorld::over_with_store(front, store, buckets, frame.prepared, world_alloc), alloc);
             BodyWorldGuard {
                 world: Some(world),
-                reuse: Some(ReuseHold { ss, heads_alloc, snapshot, facts_crate }),
+                reuse: Some(ReuseHold { ss, heads_alloc, snapshot, facts_crate, reuse_buckets }),
             }
         }
         _ => {
@@ -1783,9 +2093,14 @@ fn body_world<'v, 'n, 'w, 's>(
         world.set_needs(frame.needs);
         world.set_asks(asks).map_err(|why| TaskError::Asks { body: name, why })?;
         world.set_seeds(frame.heads);
+        // GoalShare carries portable responses and read digests between bodies. Only
+        // FactCache is moved into the next InferCtx, whose terms and bindings are local.
         world.set_goal_share(frame.goals);
         if let Some(sources) = frame.sources {
             world.set_body_sources(sources);
+        }
+        if let Some(body_scopes) = frame.body_scopes {
+            world.set_body_scopes(body_scopes);
         }
     }
     Ok(guard)
@@ -1814,7 +2129,7 @@ fn record_body_as<'n, 'w>(
         recorder.plant_drop(cell);
     }
     let item_keyer = keyer.filter(|keyer| !keyer.keeps_item_keys());
-    let observed = ObservedReads { recorder, tables, keyer, item_keyer, error: RefCell::new(None) };
+    let observed = ObservedReads::new(recorder, tables, keyer, item_keyer, alloc);
     recorder.checking(Some("the body's lookup and lowering tables"));
     let view = tables.reading_into(&observed);
     let body = body_of(view, name)?;
@@ -1825,7 +2140,8 @@ fn record_body_as<'n, 'w>(
     };
     // In its own frame and behind a box: this frame rides under the whole check (the guard:
     // tests/front2_alias_opaques.rs `a_seeded_body_checks_on_a_small_stack`).
-    let mut guard = body_world(view, &observed, name, own, frame, asks, alloc, stretch_store)?;
+    let bulk_tables_cache = keyer.is_some() && !recorder.has_plant_drop();
+    let mut guard = body_world(view, &observed, bulk_tables_cache, name, own, frame, asks, alloc, stretch_store)?;
     drop(setup);
     let root = Listed { body, at: None, entry: None };
     let mut goal_hits = AVec::new_in(alloc);
@@ -1969,6 +2285,10 @@ fn collect_body_reads<'v, 'n, 'w>(
     let mut said = AVec::new_in(alloc);
     let mut failed = false;
     let mut findings = 0u32;
+    // Deduplicate `facts.rows` by `(row.fact.key, is_impl_or_opaque)` before `fact_read` /
+    // `observed.read_once_hint`: `Head`, `Predicates`, `Adt`, `TraitDef`, `Attrs`, `BorrowAdt`,
+    // and `BorrowHead` for one item all map to the same `TableRead::Head { item, part: 0 }`.
+    let mut seen_fact_keys = Covariant::new(CapSet::new(), alloc);
     for (i, one) in reached.iter().enumerate() {
         recorder.checking(Some("the verdict's dependency facts"));
         let (verdict, borrows) = &one.got;
@@ -1981,13 +2301,17 @@ fn collect_body_reads<'v, 'n, 'w>(
             if !fact_kind_has_read(row.fact.kind) || row.fact.key == 0 {
                 continue;
             }
+            let is_impl_or_opaque = matches!(row.fact.kind, FactKind::ImplHeader | FactKind::Opaque);
+            if !(with alloc = alloc { seen_fact_keys.insert((row.fact.key, is_impl_or_opaque)) }) {
+                continue;
+            }
             // By the records, unrecorded: which cell holds a fact is the plan's, not the body's.
             // An opaque type's facts are its fn's head's (the fn's head files it); the default
             // of a provided trait fn's `impl Trait` is that fn's (front2 rpitit.rs `filed_as`).
             let asked = blaze_typeck::ItemKey(row.fact.key);
             let owner = world.store.opaques.get(&super::super::rpitit::filed_as(&world.store, asked)).copied();
             if let Some(read) = fact_read(view.records(), &world.front.keys, row.fact.kind, row.fact.key, owner, alloc)? {
-                observed.read(read);
+                observed.read_once_hint(read);
             }
         }
         recorder.checking(Some("the body's diagnostic lines and their words"));
@@ -2005,14 +2329,14 @@ fn collect_body_reads<'v, 'n, 'w>(
     recorder.checking(Some("the body's own head fact"));
     let own = super::super::keys::checker_of(own);
     if let Some(read) = fact_read(view.records(), &world.front.keys, FactKind::Head, own.0, None, alloc)? {
-        observed.read(read);
+        observed.read_once_hint(read);
     }
     // THE CONTROL'S INSTRUMENT: the cell of each head the body's own store holds, beside the
     // read list (tests: every one must be in it; the store makes a head only when asked).
     recorder.checking(Some("the body's held head list"));
-    let mut held_keys: AVec<'_, u128> = AVec::new_in(alloc);
+    let mut held_keys = Covariant::new(CapVec::new(), alloc);
     if sorted_report {
-        world.each_held_head(&mut |k| held_keys.push(k));
+        world.each_held_head(&mut |k| with alloc = alloc { held_keys.push(k) });
     }
     let mut held: AVec<'w, (TableRead, u128)> = AVec::with_capacity_in(held_keys.len(), alloc);
     for &k in held_keys.iter() {
@@ -2033,7 +2357,7 @@ fn collect_body_reads<'v, 'n, 'w>(
     if let Some(error) = observed.error.borrow_mut().take() {
         return Err(error);
     }
-    guard.finish();
+    guard.finish(observed.tables, recorder, observed.keyer)?;
     let _ = view;
     // The root's verdict bytes, then each local fn's (a root with no local fn keeps its bytes).
     let digest = ContentId::of(OUT_DOMAIN, bytes.as_bytes());
@@ -2263,6 +2587,7 @@ fn fact_kind_has_read(kind: FactKind) -> bool {
             | K::FieldDefaults
             | K::MemberVisible
             | K::MemberUnstable
+            | K::AdtHeader
     )
 }
 
@@ -2363,13 +2688,13 @@ fn impls_name(view: Tables<'_, '_>, krate: [u8; 16]) -> Result<Name, TaskError> 
 /// Clearing changes only the amount of work: every miss uses the same canonical `cell_id`.
 pub struct ReadIds<'t, 'n, 'a> {
     tables: Tables<'t, 'n>,
-    ids: blaze_hash::HashMap<TableRead, Option<CellId>, Alloc<'a>>,
+    ids: Covariant<'a, CapMap<TableRead, Option<CellId>>>,
     /// Per crate (its key's first sixteen bytes), its impl-tables task's name ([`impls_name`]):
     /// one hash per crate, answered directly without populating or evicting `ids`.
-    impl_names: blaze_hash::HashMap<[u8; 16], Name, Alloc<'a>>,
+    impl_names: Covariant<'a, CapMap<[u8; 16], Name>>,
     /// Per crate (its key's first eight bytes), its `CrateScope` task's name for `NameCell::Root`,
     /// answered directly without populating or evicting `ids`.
-    scope_names: blaze_hash::HashMap<[u8; 8], Name, Alloc<'a>>,
+    scope_names: Covariant<'a, CapMap<[u8; 8], Name>>,
     made: u64,
     hits: u64,
 }
@@ -2380,9 +2705,9 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
     pub fn new(tables: Tables<'t, 'n>, alloc: Alloc<'a>) -> Self {
         Self {
             tables,
-            ids: blaze_hash::HashMap::new_in(alloc),
-            impl_names: blaze_hash::HashMap::new_in(alloc),
-            scope_names: blaze_hash::HashMap::new_in(alloc),
+            ids: Covariant::new(CapMap::new(), alloc),
+            impl_names: Covariant::new(CapMap::new(), alloc),
+            scope_names: Covariant::new(CapMap::new(), alloc),
             made: 0,
             hits: 0,
         }
@@ -2395,7 +2720,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                     self.hits += 1;
                     return Ok(Some(CellId { of: Name::new(Kind::ImplBucket, ABSENT), cell: Cell(bucket) }));
                 }
-                let of = match self.impl_names.get(&krate) {
+                let of = match self.impl_names.get().0.get(&krate) {
                     Some(&of) => {
                         self.hits += 1;
                         of
@@ -2405,7 +2730,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                         if self.impl_names.len() == Self::LIMIT {
                             self.impl_names.clear();
                         }
-                        self.impl_names.insert(krate, of);
+                        with alloc = self.impl_names.get().1 { self.impl_names.insert(krate, of); }
                         self.made += 1;
                         of
                     }
@@ -2417,7 +2742,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                     self.hits += 1;
                     return Ok(None);
                 }
-                let of = match self.scope_names.get(&krate) {
+                let of = match self.scope_names.get().0.get(&krate) {
                     Some(&of) => {
                         self.hits += 1;
                         of
@@ -2435,7 +2760,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                         if self.scope_names.len() == Self::LIMIT {
                             self.scope_names.clear();
                         }
-                        self.scope_names.insert(krate, of);
+                        with alloc = self.scope_names.get().1 { self.scope_names.insert(krate, of); }
                         self.made += 1;
                         of
                     }
@@ -2444,7 +2769,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
             }
             _ => {}
         }
-        if let Some(id) = self.ids.get(&read) {
+        if let Some(id) = self.ids.get().0.get(&read) {
             self.hits += 1;
             return Ok(*id);
         }
@@ -2452,7 +2777,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
         if self.ids.len() == Self::LIMIT {
             self.ids.clear();
         }
-        self.ids.insert(read, id);
+        with alloc = self.ids.get().1 { self.ids.insert(read, id); }
         self.made += u64::from(id.is_some());
         Ok(id)
     }
@@ -2511,6 +2836,9 @@ impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
     }
     fn callee(&self, item: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CalleeFacts> {
         self.flow.callee(item)
+    }
+    fn callee_param_view(&self, callee: blaze_typeck::ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
+        self.flow.callee_param_view(callee, param)
     }
     fn field(&self, adt: blaze_typeck::ItemKey, variant: u32, name: blaze_typeck::Name) -> Option<u32> {
         self.flow.field(adt, variant, name)
@@ -2583,6 +2911,9 @@ impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
     }
     fn copy_args(&self, adt: blaze_typeck::ItemKey) -> Option<&[bool]> {
         self.flow.copy_args(adt)
+    }
+    fn inst_is_copy(&self, ty: blaze_typeck::PTy) -> Option<blaze_flow_lower::InstCopy<'_>> {
+        self.flow.inst_is_copy(ty)
     }
 }
 
@@ -2820,6 +3151,9 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
 }
 
 impl<P: crate::seam::FrontEnd> blaze_body_lower::BodyFacts for FrontEndKeepFacts<'_, P> {
+    fn adt_is_linear(&self, adt: blaze_typeck::ItemKey) -> bool {
+        self.program.adt_is_linear(adt)
+    }
     fn int_lit(&self, e: blaze_typeck::ExprId) -> Option<u128> {
         self.program.int_lit(self.owner, e)
     }
@@ -3138,7 +3472,7 @@ mod kept_body_tests {
         /// True if the rung calls extern C functions (e.g. `write`, `puts`) that LIR eval does not execute.
         has_extern_call: bool,
         /// True if LIR eval does not support an op in this rung (e.g. Vtable `DataAddr` or stack-slot `Expose`),
-        /// in which case we still verify both builders + AArch64 emit succeed.
+        /// in which case we still verify that both builders and AArch64 record emission succeed.
         eval_skip: bool,
     }
 
@@ -3468,12 +3802,13 @@ mod kept_body_tests {
     }
 
     /// DropFacts over `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + `FrontEnd`,
-    /// supporting full structural (struct/tuple) and enum-variant partial drops.
+    /// supporting full structural (struct/tuple), enum-variant partial drops, and `DropWith<C>`.
     struct FlowDropFacts<'a, P> {
         program: &'a P,
         body: blaze_body::Verified<'a>,
         tys: blaze_typeck::PTys<'a>,
         plans: AVec<'a, (blaze_body::Stmt, PreDrop<'a>)>,
+        drop_with_plans: crate::front2::drop_with::BodyDropWithPlans<'a>,
         bool_ty: blaze_typeck::PTy,
         alloc: Alloc<'a>,
     }
@@ -3481,13 +3816,27 @@ mod kept_body_tests {
     impl<'a, P: crate::seam::FrontEnd> FlowDropFacts<'a, P> {
         fn build(
             program: &'a P,
+            fn_index: usize,
             body: blaze_body::Verified<'a>,
             tys: blaze_typeck::PTys<'a>,
             proj: &blaze_body_flow::Projected<Alloc<'a>>,
+            body_params: &[blaze_typeck::PatId],
+            local_region_owners: &[(blaze_typeck::PatId, blaze_typeck::PatId)],
             alloc: Alloc<'a>,
             arena: &'a blaze_mem::Frame,
         ) -> Result<Self, DropFactsError> {
             let st = blaze_flow::moves::inits(&proj.flow, blaze_flow::record::Plant::None, alloc)?;
+            let drop_with_plans = crate::front2::drop_with::compute_body_drop_with_plans(
+                program,
+                fn_index,
+                body,
+                tys,
+                proj,
+                body_params,
+                local_region_owners,
+                alloc,
+            )
+            .unwrap_or_else(|_| crate::front2::drop_with::BodyDropWithPlans::empty_in(alloc));
             let find_node = |want: blaze_typeck::PNode| -> Option<blaze_typeck::PTy> {
                 for (idx, n) in tys.nodes().enumerate() {
                     if *n == want {
@@ -3636,7 +3985,8 @@ mod kept_body_tests {
                 let stmt = blaze_body::Stmt(s);
                 let blaze_body::StmtKind::Drop { place, .. } = body.stmt(stmt).kind else { continue };
                 let (Some(fs), Some(fp)) = (proj.flow_stmt(stmt), proj.flow_place(place)) else {
-                    plans.push((stmt, PreDrop::Init));
+                    let is_dw = drop_with_plans.plans.binary_search_by_key(&stmt.0, |&(s, _)| s.0).is_ok();
+                    plans.push((stmt, if is_dw { PreDrop::Maybe } else { PreDrop::Init }));
                     continue;
                 };
                 let dk = blaze_flow::moves::drop_kind(&proj.flow, &st, fs, fp);
@@ -3751,7 +4101,7 @@ mod kept_body_tests {
                 };
                 plans.push((stmt, plan));
             }
-            Ok(Self { program, body, tys, plans, bool_ty, alloc })
+            Ok(Self { program, body, tys, plans, drop_with_plans, bool_ty, alloc })
         }
 
         fn ty_node(&self, t: blaze_typeck::PTy) -> Option<blaze_typeck::PNode> {
@@ -3851,6 +4201,10 @@ mod kept_body_tests {
             self.bool_ty
         }
 
+        fn type_table(&self) -> Option<blaze_typeck::PTys<'_>> {
+            Some(self.tys)
+        }
+
         fn project_ty(&self, ty: blaze_typeck::PTy, proj: blaze_body::Proj) -> Option<blaze_typeck::PTy> {
             use blaze_body::Proj;
             use blaze_typeck::PNode;
@@ -3863,6 +4217,14 @@ mod kept_body_tests {
                 (Proj::Downcast(_), _) => Some(ty),
                 _ => None,
             }
+        }
+
+        fn drop_with(&self, drop: blaze_body::Stmt) -> blaze_body_drops::DropWithPlan {
+            self.drop_with_plans.plan_for(drop)
+        }
+
+        fn structural_drops(&self) -> blaze_body_drops::StructuralDropTree<'_> {
+            self.drop_with_plans.tree()
         }
     }
 
@@ -4259,7 +4621,17 @@ mod kept_body_tests {
                                         (false, s)
                                     })?;
                                     let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                                    let df = FlowDropFacts::build(&*program, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
+                                    let df = FlowDropFacts::build(
+                                        &*program,
+                                        i,
+                                        kept.verified(),
+                                        kept.tys(),
+                                        &proj,
+                                        function.body.map_or(&[], |(b, _)| b.params.as_slice()),
+                                        done.local_region_owners.as_slice(),
+                                        out_alloc,
+                                        &drop_frame,
+                                    ).map_err(|e| {
                                         let mut s = AString::new_in(out_alloc);
                                         let _ = write!(s, "drop_facts closure `{}`#{}: {e:?}", function.path, of.ordinal);
                                         (false, s)
@@ -4383,7 +4755,17 @@ mod kept_body_tests {
                                     (false, s)
                                 })?;
                                 let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                                let df = FlowDropFacts::build(&*program, kept.verified(), kept.tys(), &proj, out_alloc, &drop_frame).map_err(|e| {
+                                let df = FlowDropFacts::build(
+                                    &*program,
+                                    i,
+                                    kept.verified(),
+                                    kept.tys(),
+                                    &proj,
+                                    function.body.map_or(&[], |(b, _)| b.params.as_slice()),
+                                    done.local_region_owners.as_slice(),
+                                    out_alloc,
+                                    &drop_frame,
+                                ).map_err(|e| {
                                     let mut s = AString::new_in(out_alloc);
                                     let _ = write!(s, "drop_facts `{}`: {e:?}", function.path);
                                     (false, s)
@@ -4418,16 +4800,35 @@ mod kept_body_tests {
                     Err((_, msg)) => return Err(msg),
                 }
             };
-            // Verify AArch64 baseline code emission succeeds for every built LIR function.
-            let mut via = AVec::with_capacity_in(built.refs.len(), out_alloc);
-            for _ in 0..built.refs.len() {
-                via.push(blaze_emit::Via::Slot);
+            // This oracle only emits the record. The evaluator resolves the actual callees below.
+            struct RecordNames;
+            impl blaze_emit::Names for RecordNames {
+                fn name(&self, outside: blaze_emit::Outside) -> Option<blaze_emit::Named<'_>> {
+                    use blaze_emit::Outside::*;
+                    let (kind, place) = match outside {
+                        Func(place) => (0, place),
+                        Static(place) => (1, place),
+                        Vtable(place) => (2, place),
+                        Tls(place) => (3, place),
+                        TlsDesc => (4, 0),
+                        TlsGetter => (5, 0),
+                    };
+                    let mut symbol = [0; 32];
+                    symbol[..4].copy_from_slice(&place.to_le_bytes());
+                    symbol[4] = kind;
+                    Some(blaze_emit::Named::Symbol(blaze_code::record::Symbol(symbol)))
+                }
+
+                fn routines(&self) -> blaze_emit::RoutinePlaces {
+                    blaze_emit::RoutinePlaces::NONE
+                }
             }
-            let mut code = blaze_emit::Code::new_in(out_alloc);
-            let isa = blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs };
-            blaze_emit::emit(built.func.verified(), &via, isa, &mut code).map_err(|e| {
+            let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
+            blaze_emit::emit_opt_record_measured(
+                built.func.verified(), &RecordNames, &blaze_emit::RoutinePlaces::NONE, isa, &built.traps, out_alloc,
+            ).map_err(|e| {
                 let mut s = AString::new_in(out_alloc);
-                let _ = write!(s, "emit `{}`: {e:?}", program.function(i).path);
+                let _ = write!(s, "emit `{}`: {e}", program.function(i).path);
                 s
             })?;
 
@@ -4653,7 +5054,17 @@ mod kept_body_tests {
                     proj_ok += 1;
 
                     let drop_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("drop frame");
-                    let df = match FlowDropFacts::build(program, kept.verified(), kept.tys(), &proj, alloc, &drop_frame) {
+                    let df = match FlowDropFacts::build(
+                        program,
+                        i,
+                        kept.verified(),
+                        kept.tys(),
+                        &proj,
+                        function.body.map_or(&[], |(b, _)| b.params.as_slice()),
+                        done.local_region_owners.as_slice(),
+                        alloc,
+                        &drop_frame,
+                    ) {
                         Ok(df) => df,
                         Err(e) => {
                             let _ = writeln!(report, "  MOVES_ERR {}::{}: {:?}", rung.name, function.path, e);
@@ -4684,7 +5095,7 @@ mod kept_body_tests {
     }
 
     /// Oracle 3: side-by-side execution oracle comparing legacy `blaze_build::build` vs
-    /// `blaze_body_build::build` (from kept + drop-elaborated bodies) + AArch64 emit +
+    /// `blaze_body_build::build` (from kept + drop-elaborated bodies), checked by AArch64 record emission and run through
     /// `blaze_lir::eval::run_calls_in` across the pure `#![no_core]` ladder rungs.
     #[test]
     fn d119_ladder_body_build_vs_legacy_build_oracle() {
@@ -5098,7 +5509,7 @@ mod read_id_tests {
         let (records, _, frame) = world_of("#![no_std]\npub fn base() -> u8 { 1u8 }\npub fn left() -> u8 { base() }\npub fn right() -> u16 { base() }");
         let unused = Recorder::new(RecorderOpts { alloc: a() });
         let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
-        let frame = BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None };
+        let frame = BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let heads = cells(records);
         let mut entry = Recorder::new(RecorderOpts { alloc: a() });
         let mut encoding = AString::new_in(a());
@@ -5111,7 +5522,20 @@ mod read_id_tests {
             let fresh: std::collections::BTreeSet<_> = alone.reads.iter().copied().filter(|key| union.insert(*key)).collect();
             assert_eq!(together.reads.iter().copied().collect::<std::collections::BTreeSet<_>>(), fresh);
             assert_eq!(together.reads.len(), fresh.len());
-            assert_eq!(together.read_tally.offered, alone.read_tally.offered);
+            if label == "left" {
+                assert_eq!(together.read_tally.offered, alone.read_tally.offered);
+            } else {
+                // Recorder-persistent `SeenFilter`s suppress re-offering cells already recorded
+                // by earlier siblings in the same entry while keeping every fresh cell.
+                assert!(
+                    together.read_tally.offered < alone.read_tally.offered
+                        && together.read_tally.offered >= fresh.len() as u64,
+                    "recorder-persistent filters should cut redundant offers on sibling {label}: offered={}, alone={}, fresh={}",
+                    together.read_tally.offered,
+                    alone.read_tally.offered,
+                    fresh.len()
+                );
+            }
             assert_eq!(together.read_tally.kept, fresh.len() as u64);
             assert_eq!(together.out, alone.out);
             assert_eq!(together.said.iter().filter(|line| matches!(line.what, SaidWhat::Type { code: "E0308" })).count(), usize::from(label == "right"));
@@ -5217,7 +5641,7 @@ pub fn gamma_err() -> u16 {
         let (records, _, body_frame) = world_of(src);
         let unused = Recorder::new(RecorderOpts { alloc: a() });
         let base_tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
-        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None };
+        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let seed: &'static _ = body_frame.alloc(super::super::seeds::Freezing::new(records, oracle_heads(base_tables, &base_frame)));
         let heads = cells(records);
         let names = ["base", "alpha", "beta_with_local", "gamma_err"];
@@ -5262,7 +5686,7 @@ pub fn gamma_err() -> u16 {
             });
             (got.out, got.failed, got.findings, reads, locals, typed)
         }
-        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None };
+        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None, body_scopes: None };
 
         let Ok(mut scratch) = blaze_mem::Frame::with_reserve(32 << 20, blaze_mem::Tag::Diagnostics) else {
             panic!("test scratch frame reservation failed");
@@ -5345,7 +5769,7 @@ pub fn gamma_err() -> u16 {
         let (records, _, body_frame) = world_of(src);
         let unused = Recorder::new(RecorderOpts { alloc: a() });
         let base_tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
-        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None };
+        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let seed: &'static _ = body_frame.alloc(super::super::seeds::Freezing::new(records, oracle_heads(base_tables, &base_frame)));
         let heads = cells(records);
         fn run_item<'n>(
@@ -5371,7 +5795,7 @@ pub fn gamma_err() -> u16 {
             reads.sort_unstable();
             (got.out, reads)
         }
-        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None };
+        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let Ok(mut scratch) = blaze_mem::Frame::with_reserve(32 << 20, blaze_mem::Tag::Diagnostics) else {
             panic!("test scratch frame reservation failed");
         };
@@ -5476,13 +5900,15 @@ pub fn body_diag() -> u16 {
         let (records, _, body_frame) = world_of(src);
         let unused = Recorder::new(RecorderOpts { alloc: a() });
         let base_tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
-        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None };
+        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let seed: &'static _ = body_frame.alloc(super::super::seeds::Freezing::new(records, oracle_heads(base_tables, &base_frame)));
         let mut table_set = crate::front2::buckets::TableSet::new(a());
         for krate in 0..records.crate_count() {
             let mut rows = blaze_own::Vec::new_in(a());
             if NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)) {
-                let written = crate::front2::buckets::write_impl_tables(records, krate, &rows, a()).expect("fixture impl tables");
+                let Ok(written) = crate::front2::buckets::write_impl_tables(records, krate, &rows, a()) else {
+                    panic!("fixture impl tables failed for crate {krate}");
+                };
                 table_set.put(written);
             }
         }
@@ -5537,7 +5963,7 @@ pub fn body_diag() -> u16 {
             (got.out, got.failed, got.findings, reads, locals, typed)
         }
 
-        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None };
+        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let Ok(mut scratch) = blaze_mem::Frame::with_reserve(32 << 20, blaze_mem::Tag::Diagnostics) else {
             panic!("test scratch frame reservation failed");
         };
@@ -5547,6 +5973,36 @@ pub fn body_diag() -> u16 {
             expected: &[TableRead],
             context: &str,
         ) {
+            use blaze_scope::names_cells::NameCell;
+
+            // Exact set equality for impl-table cells, crate-root probes, and incoherent-crate
+            // reads (never covered by `Head` reads; rule 21).
+            let mut got_impls: blaze_own::Vec<TableRead, Alloc<'static>> = blaze_own::Vec::new_in(a());
+            let mut exp_impls: blaze_own::Vec<TableRead, Alloc<'static>> = blaze_own::Vec::new_in(a());
+            let mut got_roots: blaze_own::Vec<TableRead, Alloc<'static>> = blaze_own::Vec::new_in(a());
+            let mut exp_roots: blaze_own::Vec<TableRead, Alloc<'static>> = blaze_own::Vec::new_in(a());
+            let mut got_incoherent: blaze_own::Vec<TableRead, Alloc<'static>> = blaze_own::Vec::new_in(a());
+            let mut exp_incoherent: blaze_own::Vec<TableRead, Alloc<'static>> = blaze_own::Vec::new_in(a());
+            for &r in got {
+                match r {
+                    TableRead::Impls { .. } => got_impls.push(r),
+                    TableRead::Names(NameCell::Root { .. }) => got_roots.push(r),
+                    TableRead::Names(NameCell::Incoherent { .. }) => got_incoherent.push(r),
+                    _ => {}
+                }
+            }
+            for &r in expected {
+                match r {
+                    TableRead::Impls { .. } => exp_impls.push(r),
+                    TableRead::Names(NameCell::Root { .. }) => exp_roots.push(r),
+                    TableRead::Names(NameCell::Incoherent { .. }) => exp_incoherent.push(r),
+                    _ => {}
+                }
+            }
+            assert_eq!(got_impls, exp_impls, "{context}: TableRead::Impls set mismatch under StretchStore reuse");
+            assert_eq!(got_roots, exp_roots, "{context}: NameCell::Root set mismatch under StretchStore reuse");
+            assert_eq!(got_incoherent, exp_incoherent, "{context}: NameCell::Incoherent set mismatch under StretchStore reuse");
+
             // Every read recorded under reuse must also be in the fresh oracle (no cross-body
             // read leakage).
             for r in got {
@@ -5564,8 +6020,8 @@ pub fn body_diag() -> u16 {
                     continue;
                 }
                 let covered_by_head = match r {
-                    TableRead::Names(blaze_scope::names_cells::NameCell::Item { key })
-                    | TableRead::Names(blaze_scope::names_cells::NameCell::Members { owner: key })
+                    TableRead::Names(NameCell::Item { key })
+                    | TableRead::Names(NameCell::Members { owner: key })
                     | TableRead::Text { key } => {
                         let bytes = crate::front2::keys::checker_of(*key).0.to_be_bytes();
                         got.iter().any(|g| matches!(g, TableRead::Head { item, .. } if *item == bytes))
@@ -5614,6 +6070,292 @@ pub fn body_diag() -> u16 {
             }
             assert_eq!(rev_store.rollovers(), 0, "{mode} reversed reuse must not rollover");
         }
+    }
+
+    /// Differential & rollover oracle for stretch-reused [`crate::front2::buckets::BucketIndex`]
+    /// and [`TablesCache`] inside [`StretchStore`] (rules 11, 21, 25): exercises narrow `Home::In`
+    /// traits, wide `Home::Any` traits (`TablesCache` + `TraitAnyFilter`), `Home::Incoherent`
+    /// primitive inherent lookups (`u8::wrapping_add`), nominal inherent lookups, and multi-width
+    /// numeric `{integer}` surveys across bodies in both forward and reversed execution orders,
+    /// asserting exact set equality of `TableRead::Impls`, `NameCell::Root`,
+    /// `NameCell::Incoherent`, and `FactKind::CrateBucket`, plus clean `BucketIndex` drop before
+    /// `heads_frame.reset()` on cap rollover.
+    #[test]
+    fn stretch_store_bucket_index_reuse_parity_and_rollover() {
+        use blaze_drive::key::Key;
+        use blaze_engine::{Phase, Planned, Stage};
+        use blaze_scope::names_cells::NameCell;
+        use super::super::head_tests::cells;
+
+        let src = "\
+#![no_std]
+pub trait Narrow {
+    fn narrow(&self) -> u8;
+}
+pub trait Combine<Rhs> {
+    fn combine(&self, rhs: Rhs) -> u8;
+}
+pub struct Boxed {
+    pub v: u8,
+}
+impl Boxed {
+    pub fn own_val(&self) -> u8 {
+        self.v
+    }
+}
+impl Narrow for Boxed {
+    fn narrow(&self) -> u8 {
+        self.v
+    }
+}
+impl Combine<u8> for Boxed {
+    fn combine(&self, rhs: u8) -> u8 {
+        self.v.wrapping_add(rhs)
+    }
+}
+impl<T: Narrow> Combine<u16> for &T {
+    fn combine(&self, rhs: u16) -> u8 {
+        self.narrow().wrapping_add(rhs as u8)
+    }
+}
+pub fn body_wide_any(b: Boxed) -> u8 {
+    let r = &b;
+    r.combine(2u16)
+}
+pub fn body_narrow_only(b: Boxed) -> u8 {
+    b.narrow()
+}
+pub fn body_incoherent_prim(x: u8) -> u8 {
+    let y = 1 + 2;
+    x.wrapping_add(y)
+}
+pub fn body_inherent_and_all(b: Boxed) -> u8 {
+    let a = b.own_val();
+    let c = b.combine(a);
+    let r = &b;
+    r.combine(4u16).wrapping_add(c)
+}";
+        let (records, _, body_frame) = world_of(src);
+        let unused = Recorder::new(RecorderOpts { alloc: a() });
+        let base_tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
+        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
+        let seed: &'static _ = body_frame.alloc(super::super::seeds::Freezing::new(records, oracle_heads(base_tables, &base_frame)));
+        let mut table_set = crate::front2::buckets::TableSet::new(a());
+        for krate in 0..records.crate_count() {
+            let mut rows = blaze_own::Vec::new_in(a());
+            if NamesSource::each_impl_row(records, krate, &mut |r| rows.push(r)) {
+                let Ok(written) = crate::front2::buckets::write_impl_tables(records, krate, &rows, a()) else {
+                    panic!("fixture impl tables failed for crate {krate}");
+                };
+                table_set.put(written);
+            }
+        }
+        let table_set: &'static crate::front2::buckets::TableSet<'static> = body_frame.alloc(table_set);
+        let heads = cells(records);
+        let names = ["body_wide_any", "body_narrow_only", "body_incoherent_prim", "body_inherent_and_all"];
+        let mut tasks: blaze_own::Vec<(&str, ItemKey, Task), Alloc<'static>> = blaze_own::Vec::new_in(a());
+        for label in names {
+            let Some(key) = heads.iter().map(|want| want.key()).find(|&key| records.name_of(key) == Some(label)) else {
+                panic!("missing fixture function {label}");
+            };
+            tasks.push((
+                label,
+                key,
+                Task { planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) }, key: Key(ABSENT) },
+            ));
+        }
+
+        fn split_bucket_reads(reads: &[TableRead]) -> (
+            blaze_own::Vec<TableRead, Alloc<'static>>,
+            blaze_own::Vec<TableRead, Alloc<'static>>,
+            blaze_own::Vec<TableRead, Alloc<'static>>,
+        ) {
+            let mut impls = blaze_own::Vec::new_in(a());
+            let mut roots = blaze_own::Vec::new_in(a());
+            let mut incoherent = blaze_own::Vec::new_in(a());
+            for &r in reads {
+                match r {
+                    TableRead::Impls { .. } => impls.push(r),
+                    TableRead::Names(NameCell::Root { .. }) => roots.push(r),
+                    TableRead::Names(NameCell::Incoherent { .. }) => incoherent.push(r),
+                    _ => {}
+                }
+            }
+            (impls, roots, incoherent)
+        }
+
+        #[allow(clippy::type_complexity)]
+        fn run_item<'n>(
+            records: &'n super::super::super::source::Records<'n>,
+            table_set: &'n crate::front2::buckets::TableSet<'n>,
+            unused: &Recorder<'_>,
+            frame: &BodyFrame<'n>,
+            task: &Task,
+            scratch: &mut blaze_mem::Frame,
+            reuse: Option<&mut StretchStore<'n>>,
+        ) -> (ContentId, bool, u32, blaze_own::Vec<TableRead, Alloc<'static>>) {
+            let tables = Tables::new(TablesOpts { records, impls: Some(table_set), lang_crates: &[CORE_AT], reads: unused });
+            scratch.reset();
+            let erased = blaze_own::Erased::new(&*scratch);
+            let w = erased.handle();
+            let mut rec = Recorder::new(RecorderOpts { alloc: w });
+            let mut enc = AString::new_in(w);
+            let got = match check_body_item(tables, task, frame, w, &mut rec, None, &mut enc, reuse) {
+                Ok(got) => got,
+                Err(error) => panic!("fixture body check failed: {error}"),
+            };
+            let mut reads: blaze_own::Vec<TableRead, Alloc<'static>> = blaze_own::Vec::with_capacity_in(got.reads.len(), a());
+            reads.extend_from_slice(got.reads.as_slice());
+            reads.sort_unstable();
+            (got.out, got.failed, got.findings, reads)
+        }
+
+        // Direct `FactKind::CrateBucket` collector comparing fresh `Buckets` vs stretch-reused
+        // `BucketIndex` (with `begin_body_reuse` / `end_body_reuse` on a separate `heads_frame`).
+        fn crate_bucket_facts<'n>(
+            records: &'n super::super::super::source::Records<'n>,
+            table_set: &'n crate::front2::buckets::TableSet<'n>,
+            body_frame: &'n blaze_mem::Frame,
+            seed: &'n dyn HeadSeed<'n>,
+            key: ItemKey,
+            scratch: &mut blaze_mem::Frame,
+            reused_ix: Option<(&mut Option<crate::front2::buckets::BucketIndex>, Alloc<'static>)>,
+        ) -> blaze_own::Vec<(u128, u64, Option<u64>), Alloc<'static>> {
+            scratch.reset();
+            let erased = blaze_own::Erased::new(&*scratch);
+            let w = erased.handle();
+            // SAFETY: every allocation using `world_alloc` is dropped before `scratch.reset()`
+            // and before this function returns.
+            let world_alloc = unsafe { body_world_alloc(w) };
+            let rec = Recorder::new(RecorderOpts { alloc: w });
+            let view = Tables::new(TablesOpts { records, impls: Some(table_set), lang_crates: &[CORE_AT], reads: &rec });
+            let index = match Index::from_source(view, &[CORE_AT]) {
+                Ok(index) => index,
+                Err(error) => panic!("lang index failed: {error:?}"),
+            };
+            records.name_lang_crates(&[CORE_AT]);
+            let pointers = crate::front2::receiver::Pointers::find(&index, crate::resolve::Paths { names: view });
+            let mut store = crate::front2::heads::Store::new(index.lang("sized"), body_frame, world_alloc);
+            store.pointers = pointers;
+            let front = Front2 { names: view, resolver: crate::resolve::Paths { names: view }, texts: Texts::empty(), keys: Keys::new_in(world_alloc), index, frame: body_frame };
+            let buckets = match reused_ix {
+                Some((slot, heads_alloc)) => {
+                    let mut ix = slot.take().unwrap_or_else(|| crate::front2::buckets::BucketIndex::lazy_in(view, heads_alloc));
+                    ix.begin_body_reuse(world_alloc);
+                    Some((slot, heads_alloc, crate::front2::buckets::Buckets::from_index_in(ix, world_alloc)))
+                }
+                None => None,
+            };
+            let (slot_out, buckets_arg) = match buckets {
+                Some((slot, heads_alloc, b)) => (Some((slot, heads_alloc)), Some(b)),
+                None => (None, None),
+            };
+            let mut world = ProjectWorld::over_with_store(front, store, buckets_arg, None, world_alloc);
+            world.set_seeds(Some(seed));
+            world.set_needs(NeedsMet::First);
+            let verdict = world.check(BodyRef::Free(key), w);
+            let facts = match verdict.facts {
+                Ok(facts) => facts,
+                Err(error) => panic!("body facts failed: {error:?}"),
+            };
+            let mut out: blaze_own::Vec<(u128, u64, Option<u64>), Alloc<'static>> = blaze_own::Vec::new_in(a());
+            for row in facts.rows.iter() {
+                if row.fact.kind == FactKind::CrateBucket {
+                    out.push((row.fact.key, row.fact.detail, row.answer));
+                }
+            }
+            out.sort_unstable();
+            let (_, _, returned_ix) = world.into_store_and_keys();
+            if let Some((slot, heads_alloc)) = slot_out {
+                if let Some(mut ix) = returned_ix {
+                    ix.end_body_reuse(heads_alloc);
+                    *slot = Some(ix);
+                }
+            }
+            out
+        }
+
+        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None, body_scopes: None };
+        let Ok(mut scratch) = blaze_mem::Frame::with_reserve(32 << 20, blaze_mem::Tag::Diagnostics) else {
+            panic!("test scratch frame reservation failed");
+        };
+
+        let mut fresh_items = blaze_own::Vec::new_in(a());
+        let mut fresh_bucket_facts = blaze_own::Vec::new_in(a());
+        for &(label, key, ref task) in tasks.iter() {
+            let item = run_item(records, table_set, &unused, &frame, task, &mut scratch, None);
+            let (impls, roots, incoherent) = split_bucket_reads(&item.3);
+            assert!(!impls.is_empty(), "{label}: fixture must emit TableRead::Impls");
+            assert!(!roots.is_empty(), "{label}: fixture must emit NameCell::Root");
+            if label == "body_incoherent_prim" {
+                assert!(!incoherent.is_empty(), "{label}: primitive inherent must emit NameCell::Incoherent");
+            }
+            let bf = crate_bucket_facts(records, table_set, body_frame, seed, key, &mut scratch, None);
+            assert!(!bf.is_empty(), "{label}: fixture must emit FactKind::CrateBucket rows");
+            fresh_items.push((label, item));
+            fresh_bucket_facts.push((label, bf));
+        }
+
+        // Forward and reversed StretchStore runs: assert exact equality of verdict out,
+        // `TableRead::Impls`, `NameCell::Root`, and `NameCell::Incoherent`.
+        for reversed in [false, true] {
+            let dir = if reversed { "reversed" } else { "forward" };
+            let Ok(mut ss) = StretchStore::new(StretchStoreOpts { reserve: 64 << 20, cap: 16 << 20, keep: 1 << 20, alloc: a() }) else {
+                panic!("{dir} StretchStore reservation failed");
+            };
+            let order: [usize; 4] = if reversed { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
+            for idx in order {
+                let (label, _, ref task) = tasks[idx];
+                let (_, ref expected) = fresh_items[idx];
+                let got = run_item(records, table_set, &unused, &frame, task, &mut scratch, Some(&mut ss));
+                assert_eq!(got.0, expected.0, "{dir} out mismatch on {label}");
+                assert_eq!(got.1, expected.1, "{dir} failed mismatch on {label}");
+                assert_eq!(got.2, expected.2, "{dir} findings mismatch on {label}");
+                let (gi, gr, ginc) = split_bucket_reads(&got.3);
+                let (ei, er, einc) = split_bucket_reads(&expected.3);
+                assert_eq!(gi, ei, "{dir} TableRead::Impls mismatch on {label}");
+                assert_eq!(gr, er, "{dir} NameCell::Root mismatch on {label}");
+                assert_eq!(ginc, einc, "{dir} NameCell::Incoherent mismatch on {label}");
+            }
+            assert_eq!(ss.rollovers(), 0, "{dir} StretchStore BucketIndex reuse must not rollover");
+            assert!(ss.used() > 0, "{dir} StretchStore must retain persistent BucketIndex + heads");
+
+            // Direct `FactKind::CrateBucket` parity over a persistent `BucketIndex` in a
+            // separate heads frame (dropped before reset) in forward and reversed order.
+            let Ok(mut heads_frame) = blaze_mem::Frame::with_reserve(16 << 20, blaze_mem::Tag::Infer) else {
+                panic!("{dir} heads_frame reservation failed");
+            };
+            {
+                let erased = blaze_own::Erased::new(&heads_frame);
+                // SAFETY: `slot` is dropped strictly before `heads_frame.reset()` below.
+                let heads_alloc = unsafe { body_world_alloc(erased.handle()) };
+                let mut slot: Option<crate::front2::buckets::BucketIndex> = None;
+                for idx in order {
+                    let (label, key, _) = tasks[idx];
+                    let got_bf = crate_bucket_facts(records, table_set, body_frame, seed, key, &mut scratch, Some((&mut slot, heads_alloc)));
+                    assert_eq!(got_bf, fresh_bucket_facts[idx].1, "{dir} FactKind::CrateBucket mismatch on {label}");
+                }
+                drop(slot);
+            }
+            heads_frame.reset();
+        }
+
+        // Cap-exhaustion rollover with `TableSet` (`BucketIndex` + `TablesCache` allocated in
+        // `heads_frame`): verify clean drop before `heads_frame.reset()` and exact read parity.
+        let Ok(mut capped) = StretchStore::new(StretchStoreOpts { reserve: 16 << 20, cap: 1, keep: 4 << 10, alloc: a() }) else {
+            panic!("capped TableSet StretchStore reservation failed");
+        };
+        for ((label, _, task), (_, expected)) in tasks.iter().zip(fresh_items.iter()) {
+            let got = run_item(records, table_set, &unused, &frame, task, &mut scratch, Some(&mut capped));
+            assert_eq!(got.0, expected.0, "rollover out mismatch on {label}");
+            let (gi, gr, ginc) = split_bucket_reads(&got.3);
+            let (ei, er, einc) = split_bucket_reads(&expected.3);
+            assert_eq!(gi, ei, "rollover TableRead::Impls mismatch on {label}");
+            assert_eq!(gr, er, "rollover NameCell::Root mismatch on {label}");
+            assert_eq!(ginc, einc, "rollover NameCell::Incoherent mismatch on {label}");
+            assert_eq!(capped.used(), 0, "heads_frame must be reset cleanly after BucketIndex rollover on {label}");
+        }
+        assert_eq!(capped.rollovers(), u64::try_from(tasks.len()).unwrap_or(u64::MAX), "each body past 1-byte cap must trigger rollover");
     }
 
     /// Rule 25 & Rule 26: `BSF1` round-trip of a real [`StretchFront`] equals fresh in `IndexIn`,
@@ -5671,7 +6413,7 @@ pub fn entry(x: u8) -> u8 {
         let decoded_ref: &'static StretchFront = body_frame.alloc(decoded);
         let mut results = blaze_own::Vec::with_capacity_in(3, a());
         for front in [None, Some(fresh_ref), Some(decoded_ref)] {
-            let bf = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front };
+            let bf = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front, body_scopes: None };
             let mut rec = Recorder::new(RecorderOpts { alloc: a() });
             let mut enc = AString::new_in(a());
             let got = check_body_item(tables, &task, &bf, a(), &mut rec, None, &mut enc, None).expect("check entry");
@@ -5854,7 +6596,7 @@ pub fn entry(x: u8) -> u8 {
             planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) },
             key: Key(ABSENT),
         };
-        let body_frame = BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None };
+        let body_frame = BodyFrame { frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::All, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
         let checked = check_body_split(tables, &task, &body_frame, &StubMake, a(), blaze_own::testing::heap().shared()).expect("check_body_split");
         assert!(
             checked.reads.iter().any(|r| matches!(r, TableRead::File { krate, file: 0 } if *krate == user_prefix)),
@@ -5865,6 +6607,593 @@ pub fn entry(x: u8) -> u8 {
             checked.cells.iter().any(|&(id, _)| id == placed),
             "check_body_split must place TableRead::File on {placed:?}, got {:?}",
             checked.cells
+        );
+    }
+
+    /// Rule 21 & Rule 23: `NameCell::Members` (`blaze-scope/src/names_cells.rs` `members_digest`)
+    /// intentionally skips hashing `member.text` for `ItemKind::Function` (hashing only `span.at`)
+    /// so body edits do not invalidate `Members`. Every head lowerer that parses a function
+    /// member's text (`impl_`, `trait_head`, `trait_members`) MUST record
+    /// `names.read_member_signature(m.lib, m.written_by)` -> `TableRead::Signature { key }` (or
+    /// `NameCell::Expansion { call }` for macro-written methods) plus `NameCell::MemberOf`.
+    ///
+    /// Planted-bug control: proves `members_digest`'s hashed fields for `ItemKind::Function` are
+    /// identical before and after editing `fn helper` -> `pub(super) fn helper` (same `span.at`),
+    /// while `ImplHead.fn_vis` and frozen `Want::Impl` bytes change — so without
+    /// `TableRead::Signature { key: helper }` the edit would leave `Want::Impl` stale.
+    #[test]
+    fn member_fn_signature_reads_recorded_for_impl_trait_head_and_trait_members() {
+        use super::super::head::{Plant, export};
+        use super::super::head_tests::cells;
+        use super::super::super::heads::{Store, Want};
+        use super::super::super::keys::checker_of;
+
+        const SRC_PRIV: &str = "\
+#![no_std]
+macro_rules! gen_method {
+    () => {
+        fn from_macro(&self) -> u8 { 1u8 }
+    };
+}
+pub mod inner {
+    pub struct S(pub u8);
+    impl S {
+        gen_method!();
+        /*          */ fn helper(&self) -> u8 { self.0 }
+    }
+    pub trait T {
+        fn live_m(&self) -> u8;
+        fn default_m(&self) -> u8 { 1u8 }
+        #[cfg(any())]
+        fn cfg_out_m(&self) -> u8;
+    }
+}";
+        const SRC_PUB: &str = "\
+#![no_std]
+macro_rules! gen_method {
+    () => {
+        fn from_macro(&self) -> u8 { 1u8 }
+    };
+}
+pub mod inner {
+    pub struct S(pub u8);
+    impl S {
+        gen_method!();
+        pub(super)     fn helper(&self) -> u8 { self.0 }
+    }
+    pub trait T {
+        fn live_m(&self) -> u8;
+        fn default_m(&self) -> u8 { 1u8 }
+        #[cfg(any())]
+        fn cfg_out_m(&self) -> u8;
+    }
+}";
+
+        let (rec_priv, sized_priv, frame_priv) = world_of(SRC_PRIV);
+        let (rec_pub, sized_pub, frame_pub) = world_of(SRC_PUB);
+
+        let find_impl = |records: &'static Records<'static>| -> ItemKey {
+            cells(records)
+                .iter()
+                .find_map(|w| if let Want::Impl(k) = *w { Some(k) } else { None })
+                .expect("fixture impl")
+        };
+        let find_trait = |records: &'static Records<'static>| -> ItemKey {
+            cells(records)
+                .iter()
+                .find_map(|w| match *w {
+                    Want::Members(k) | Want::Head(k) if records.name_of(k) == Some("T") => Some(k),
+                    _ => None,
+                })
+                .expect("fixture trait T")
+        };
+
+        let impl_priv = find_impl(rec_priv);
+        let impl_pub = find_impl(rec_pub);
+        assert_eq!(impl_priv, impl_pub, "visibility edit must keep impl key stable");
+        let trait_key = find_trait(rec_priv);
+
+        let mut helper_priv = None;
+        let mut macro_fn_priv = None;
+        NamesSource::each_member(rec_priv, impl_priv, &mut |m| {
+            if m.kind == ItemKind::Function && m.name == Some("helper") {
+                helper_priv = Some((m.key, m.text, m.written_by));
+            }
+            if m.kind == ItemKind::Function && m.name == Some("from_macro") {
+                macro_fn_priv = Some((m.key, m.written_by));
+            }
+        });
+        let (helper_key_priv, helper_text_priv, helper_written_priv) = helper_priv.expect("helper member");
+        assert!(helper_written_priv.is_none(), "hand-written helper has no written_by");
+        let (macro_fn_key, macro_call_key) = match macro_fn_priv.expect("from_macro member") {
+            (k, Some(call)) => (k, call),
+            other => panic!("expected macro-written method with written_by = Some(call), got {other:?}"),
+        };
+
+        let mut helper_pub = None;
+        NamesSource::each_member(rec_pub, impl_pub, &mut |m| {
+            if m.kind == ItemKind::Function && m.name == Some("helper") {
+                helper_pub = Some((m.key, m.text));
+            }
+        });
+        let (helper_key_pub, helper_text_pub) = helper_pub.expect("pub helper member");
+        assert_eq!(helper_key_priv, helper_key_pub, "visibility edit keeps member key stable");
+        assert_ne!(helper_text_priv, helper_text_pub, "member signature text changed");
+
+        // Rule-23 planted-bug control: verify EVERY field hashed by `members_digest`
+        // (`blaze-scope/src/names_cells.rs:409-423`) for `ItemKind::Function` is identical
+        // between `SRC_PRIV` and `SRC_PUB` — proving `NameCell::Members` alone CANNOT catch the
+        // `fn` -> `pub(super) fn` visibility edit.
+        let fn_member_digest_inputs = |records: &'static Records<'static>, owner: ItemKey| {
+            let items = records.items_record(0).expect("app items record");
+            let members = items.members(owner).expect("members ok").expect("impl has members");
+            let mut out = blaze_own::Vec::new_in(a());
+            for row in members.iter() {
+                let row = row.expect("member row");
+                if row.kind == ItemKind::Function {
+                    out.push((row.key, row.name, row.kind, row.body_holds_items, row.written_by, row.text.map(|s| s.at)));
+                }
+            }
+            out
+        };
+        assert_eq!(
+            fn_member_digest_inputs(rec_priv, impl_priv),
+            fn_member_digest_inputs(rec_pub, impl_pub),
+            "control: NameCell::Members hashed fields for fn members are unchanged by fn -> pub(super) fn"
+        );
+
+        let mut live_m_key = None;
+        let mut default_m_key = None;
+        let mut cfg_out_m_key = None;
+        NamesSource::each_member(rec_priv, trait_key, &mut |m| {
+            if m.kind == ItemKind::Function && m.name == Some("live_m") {
+                live_m_key = Some(m.key);
+            }
+            if m.kind == ItemKind::Function && m.name == Some("default_m") {
+                default_m_key = Some(m.key);
+            }
+            if m.kind == ItemKind::Function && m.name == Some("cfg_out_m") {
+                cfg_out_m_key = Some(m.key);
+            }
+        });
+        let live_m_key = live_m_key.expect("trait live_m");
+        let default_m_key = default_m_key.expect("trait default_m");
+        // `blaze-scope` strips `#[cfg(any())]` associated items during lowering, so `cfg_out_m`
+        // is already omitted from `each_member` (and flipping its cfg invalidates `NameCell::Members`).
+        assert!(cfg_out_m_key.is_none(), "cfg(any()) trait member is stripped by blaze-scope");
+
+        let ensure_impl = |records: &'static Records<'static>, sized: Option<ItemKey>, frame: &'static blaze_mem::Frame, want: Want| {
+            let rec = Recorder::new(RecorderOpts { alloc: a() });
+            let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &rec });
+            let mut store = Store::new(sized, frame, a());
+            let mut keys = Keys::new_in(a());
+            store.ensure(tables, &mut keys, want).unwrap_or_else(|e| panic!("ensure {want:?}: {e}"));
+            let bytes = export(records, &keys, &mut store, want, Plant::None, a()).unwrap_or_else(|e| panic!("export {want:?}: {e}"));
+            let mut frozen = blaze_own::Vec::with_capacity_in(bytes.len(), a());
+            frozen.extend_from_slice(bytes.as_slice());
+            let impl_vis = store.impls.get(&checker_of(want.key())).map(|h| {
+                let mut vis = blaze_own::Vec::with_capacity_in(h.fn_vis.len(), a());
+                vis.extend_from_slice(&h.fn_vis);
+                vis
+            });
+            let reads = rec.finish().expect("within cap");
+            (reads, frozen, impl_vis)
+        };
+
+        let (impl_reads_priv, impl_bytes_priv, vis_priv) = ensure_impl(rec_priv, sized_priv, frame_priv, Want::Impl(impl_priv));
+        let (impl_reads_pub, impl_bytes_pub, vis_pub) = ensure_impl(rec_pub, sized_pub, frame_pub, Want::Impl(impl_pub));
+
+        assert_ne!(vis_priv, vis_pub, "ImplHead.fn_vis must change when fn becomes pub(super) fn");
+        assert_ne!(impl_bytes_priv, impl_bytes_pub, "frozen Want::Impl bytes must change on visibility edit");
+        assert!(
+            impl_reads_priv.binary_search(&TableRead::Signature { key: helper_key_priv }).is_ok(),
+            "impl_head must record TableRead::Signature for hand-written fn member: {:?}",
+            impl_reads_priv
+        );
+        assert!(
+            impl_reads_priv.binary_search(&TableRead::Names(NameCell::MemberOf { member: helper_key_priv })).is_ok(),
+            "impl_head must record NameCell::MemberOf for hand-written fn member"
+        );
+        assert!(
+            impl_reads_priv.binary_search(&TableRead::Names(NameCell::Expansion { call: macro_call_key })).is_ok(),
+            "impl_head must record NameCell::Expansion for macro-written fn member: {:?}",
+            impl_reads_priv
+        );
+        assert!(
+            impl_reads_priv.binary_search(&TableRead::Names(NameCell::MemberOf { member: macro_fn_key })).is_ok(),
+            "impl_head must record NameCell::MemberOf for macro-written fn member"
+        );
+        assert!(
+            impl_reads_pub.binary_search(&TableRead::Signature { key: helper_key_pub }).is_ok(),
+            "pub impl_head must also record TableRead::Signature"
+        );
+
+        // Verify `trait_head` (`Want::Head`) independently records `TableRead::Signature` for both
+        // required and defaulted fn members.
+        let trait_head_reads = {
+            let rec = Recorder::new(RecorderOpts { alloc: a() });
+            let tables = Tables::new(TablesOpts { records: rec_priv, impls: None, lang_crates: &[CORE_AT], reads: &rec });
+            let mut store = Store::new(sized_priv, frame_priv, a());
+            let mut keys = Keys::new_in(a());
+            store.ensure(tables, &mut keys, Want::Head(trait_key)).expect("ensure trait_head");
+            rec.finish().expect("within cap")
+        };
+        assert!(
+            trait_head_reads.binary_search(&TableRead::Signature { key: live_m_key }).is_ok(),
+            "trait_head must record TableRead::Signature for required fn member"
+        );
+        assert!(
+            trait_head_reads.binary_search(&TableRead::Signature { key: default_m_key }).is_ok(),
+            "trait_head must record TableRead::Signature for defaulted fn member"
+        );
+
+        // Verify `trait_members` (`Want::Members`) independently records `TableRead::Signature`
+        // for both required and defaulted fn members by pre-making `Want::Head` unrecorded first.
+        let trait_members_reads = {
+            let mut store = Store::new(sized_priv, frame_priv, a());
+            let mut keys = Keys::new_in(a());
+            store.ensure(rec_priv, &mut keys, Want::Head(trait_key)).expect("pre-make trait_head");
+            let rec = Recorder::new(RecorderOpts { alloc: a() });
+            let tables = Tables::new(TablesOpts { records: rec_priv, impls: None, lang_crates: &[CORE_AT], reads: &rec });
+            store.ensure(tables, &mut keys, Want::Members(trait_key)).expect("ensure trait_members");
+            rec.finish().expect("within cap")
+        };
+        assert!(
+            trait_members_reads.binary_search(&TableRead::Signature { key: live_m_key }).is_ok(),
+            "trait_members must record TableRead::Signature for required fn member"
+        );
+        assert!(
+            trait_members_reads.binary_search(&TableRead::Signature { key: default_m_key }).is_ok(),
+            "trait_members must record TableRead::Signature for defaulted fn member"
+        );
+    }
+
+    /// Rule 11 & Rule 16: `Locals::keep` allocates per-body tables, slices, and copied strings in
+    /// `BODY_SCRATCH` (detached back to zero-capacity shells in `heads_alloc` on `end_body_reuse`),
+    /// so checking bodies with local items (`use`, `fn`, `const`, `static`, macro-written local
+    /// `fn`) grows the stretch `body_frame` by 0 bytes past body #1 and matches fresh uncached
+    /// checks byte for byte.
+    #[test]
+    fn locals_keep_does_not_grow_stretch_frame_past_first_body() {
+        use blaze_drive::key::Key;
+        use blaze_engine::{Phase, Planned, Stage};
+        use super::super::head_tests::cells;
+
+        let src = "\
+#![no_std]
+macro_rules! local_helper {
+    ($name:ident, $v:expr) => {
+        fn $name(_x: u8) -> u8 { $v }
+    };
+}
+pub mod helpers {
+    pub fn shared_pick(a: u8, _b: u8) -> u8 { a }
+}
+pub fn body_1(x: u8) -> u8 {
+    use crate::helpers::shared_pick;
+    const K: u8 = 1;
+    static S: u8 = 2;
+    fn inner(v: u8) -> u8 { shared_pick(v, K) }
+    local_helper!(mac_fn, 3u8);
+    shared_pick(inner(x), mac_fn(S))
+}
+pub fn body_2(x: u8) -> u8 {
+    use crate::helpers::shared_pick;
+    const K: u8 = 4;
+    static S: u8 = 5;
+    fn inner(v: u8) -> u8 { shared_pick(v, K) }
+    local_helper!(mac_fn, 6u8);
+    shared_pick(inner(x), mac_fn(S))
+}
+pub fn body_3(x: u8) -> u8 {
+    use crate::helpers::shared_pick;
+    const K: u8 = 7;
+    static S: u8 = 8;
+    fn inner(v: u8) -> u8 { shared_pick(v, K) }
+    local_helper!(mac_fn, 9u8);
+    shared_pick(inner(x), mac_fn(S))
+}
+pub fn body_4(x: u8) -> u8 {
+    use crate::helpers::shared_pick;
+    const K: u8 = 10;
+    static S: u8 = 11;
+    fn inner(v: u8) -> u8 { shared_pick(v, K) }
+    local_helper!(mac_fn, 12u8);
+    shared_pick(inner(x), mac_fn(S))
+}";
+        let (records, _, body_frame) = world_of(src);
+        let unused = Recorder::new(RecorderOpts { alloc: a() });
+        let base_tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
+        let base_frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: None, sources: None, goals: None, prepared: None, front: None, body_scopes: None };
+        let seed: &'static _ = body_frame.alloc(super::super::seeds::Freezing::new(records, oracle_heads(base_tables, &base_frame)));
+        let heads = cells(records);
+        let labels = ["body_1", "body_2", "body_3", "body_4"];
+        let mut tasks: blaze_own::Vec<(&str, Task), Alloc<'static>> = blaze_own::Vec::new_in(a());
+        for label in labels {
+            let key = heads.iter().map(|w| w.key()).find(|&k| records.name_of(k) == Some(label)).expect("fixture body");
+            tasks.push((
+                label,
+                Task { planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) }, key: Key(ABSENT) },
+            ));
+        }
+        let frame = BodyFrame { frame: body_frame, alloc: a(), plant_drop: None, cost: None, needs: NeedsMet::First, heads: Some(seed), sources: None, goals: None, prepared: None, front: None, body_scopes: None };
+        let Ok(mut scratch) = blaze_mem::Frame::with_reserve(32 << 20, blaze_mem::Tag::Diagnostics) else {
+            panic!("test scratch frame reservation failed");
+        };
+
+        let run_one = |task: &Task, scratch: &mut blaze_mem::Frame, reuse: Option<&mut StretchStore<'static>>| {
+            let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
+            scratch.reset();
+            let erased = blaze_own::Erased::new(&*scratch);
+            let w = erased.handle();
+            let mut rec = Recorder::new(RecorderOpts { alloc: w });
+            let mut enc = AString::new_in(w);
+            let got = check_body_item(tables, task, &frame, w, &mut rec, None, &mut enc, reuse).expect("body check");
+            let mut reads = blaze_own::Vec::with_capacity_in(got.reads.len(), a());
+            reads.extend_from_slice(got.reads.as_slice());
+            reads.sort_unstable();
+            let mut locals = blaze_own::Vec::with_capacity_in(got.locals.len(), a());
+            locals.extend_from_slice(got.locals.as_slice());
+            (got.out, got.failed, got.findings, reads, locals)
+        };
+
+        // Pre-warm fresh uncached results (also warms `seed` for every body head).
+        let mut fresh = blaze_own::Vec::new_in(a());
+        for &(label, ref task) in tasks.iter() {
+            let res = run_one(task, &mut scratch, None);
+            assert!(!res.1, "{label} must check cleanly");
+            assert!(!res.4.is_empty(), "{label} must exercise local items in Locals::keep");
+            fresh.push((label, res));
+        }
+
+        // Reuse across all 4 bodies with local items: verify 0-byte growth of `body_frame`
+        // past body #1, 0 rollovers, and exact parity against fresh.
+        let Ok(mut ss) = StretchStore::new(StretchStoreOpts { reserve: 64 << 20, cap: 16 << 20, keep: 1 << 20, alloc: a() }) else {
+            panic!("StretchStore reservation failed");
+        };
+        let mut after_first = 0usize;
+        for (idx, ((label, task), (_, expected))) in tasks.iter().zip(fresh.iter()).enumerate() {
+            let got = run_one(task, &mut scratch, Some(&mut ss));
+            assert_eq!(got, *expected, "reuse mismatch on {label}");
+            if idx == 0 {
+                after_first = body_frame.used();
+            } else {
+                assert_eq!(
+                    body_frame.used(),
+                    after_first,
+                    "stretch body_frame must grow by 0 bytes past body #1 on {label} (Locals::keep must allocate in BODY_SCRATCH)"
+                );
+            }
+        }
+        assert_eq!(ss.rollovers(), 0, "bodies with local items must not taint or rollover StretchStore");
+
+        // Also exercise `BodyArena` deallocation on a real `Heap` allocator (non-bump).
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
+        let mut rec = Recorder::new(RecorderOpts { alloc: a() });
+        let mut enc = AString::new_in(a());
+        let heap_got = check_body_item(tables, &tasks[0].1, &frame, a(), &mut rec, None, &mut enc, None).expect("heap body check");
+        assert_eq!(heap_got.out, fresh[0].1.0);
+    }
+
+    /// Rule 16 & Rule 21: `ObservedReads` per-body `SeenFilter` caches for `NameCell::Item`,
+    /// `TableRead::Impls`, `NameCell::Root`, and `TableRead::Head { part: 0 }` preserve the exact
+    /// sorted read set (including inline -> L0 direct-mapped + overflow transitions, all-zero keys,
+    /// `in_repeat_ask`, `plant_drop`, and uncached placement errors) while cutting duplicate offers
+    /// and `ReadKeyer::key` placements to 1 per distinct key.
+    #[test]
+    fn observed_reads_fast_cache_preserves_exact_read_set_and_cuts_offers() {
+        use core::cell::Cell;
+        use super::super::recorder::Repeats;
+
+        let (records, _, _) = world_of("#![no_std]\npub fn f() {}");
+        let unused = Recorder::new(RecorderOpts { alloc: a() });
+        let tables = Tables::new(TablesOpts { records, impls: None, lang_crates: &[CORE_AT], reads: &unused });
+
+        let err_key = ItemKey(ContentId([0xee; 32]));
+        struct CountingKeyer {
+            err_key: ItemKey,
+            placements: Cell<u64>,
+        }
+        impl ReadKeyer for CountingKeyer {
+            fn key(&self, _tables: Tables<'_, '_>, read: TableRead) -> Result<Option<PlacedCell>, TaskError> {
+                self.placements.set(self.placements.get().saturating_add(1));
+                if let TableRead::Names(NameCell::Item { key }) = read
+                    && key == self.err_key
+                {
+                    return Err(TaskError::Write);
+                }
+                let (kind, subject, cell) = match read {
+                    TableRead::Names(NameCell::Item { key }) => (1, key.0.0, [1; 16]),
+                    TableRead::Names(NameCell::Root { krate }) => {
+                        let mut s = [0u8; 32];
+                        s[..8].copy_from_slice(&krate);
+                        (2, s, [2; 16])
+                    }
+                    TableRead::Impls { krate, bucket } => {
+                        let mut s = [0u8; 32];
+                        s[..16].copy_from_slice(&krate);
+                        (3, s, bucket)
+                    }
+                    TableRead::Head { item, part } => {
+                        let mut s = [0u8; 32];
+                        s[..16].copy_from_slice(&item);
+                        (4, s, [part; 16])
+                    }
+                    TableRead::Names(NameCell::Module { module }) => (5, module.0.0, [5; 16]),
+                    TableRead::Names(NameCell::Textual { module }) => (6, module.0.0, [6; 16]),
+                    TableRead::Names(NameCell::Members { owner }) => (7, owner.0.0, [7; 16]),
+                    TableRead::Names(NameCell::MemberOf { member }) => (8, member.0.0, [8; 16]),
+                    TableRead::Names(NameCell::Variants { owner }) => (10, owner.0.0, [10; 16]),
+                    TableRead::Names(NameCell::Binding { module, name }) => (11, module.0.0, name.0),
+                    _ => (9, [9; 32], [9; 16]),
+                };
+                Ok(Some(PlacedCell { kind, subject, cell }))
+            }
+        }
+
+        // 1. Exact read-set parity across inline (<= 4 / <= 8) AND overflow + L0 direct-mapped
+        //    modes, including all-zero ItemKey and all-zero Impls keys.
+        let keyer = CountingKeyer { err_key, placements: Cell::new(0) };
+        let rec_cached = Recorder::new(RecorderOpts { alloc: a() });
+        let rec_plain = Recorder::new(RecorderOpts { alloc: a() });
+        let obs = ObservedReads::new(&rec_cached, tables, Some(&keyer), None, a());
+
+        let mut item_keys = blaze_own::Vec::new_in(a());
+        item_keys.push(ItemKey(ContentId([0; 32])));
+        for i in 1..10u8 {
+            item_keys.push(ItemKey(ContentId([i; 32])));
+        }
+        let mut impl_pairs = blaze_own::Vec::new_in(a());
+        impl_pairs.push(([0u8; 16], [0u8; 16]));
+        for i in 1..10u8 {
+            impl_pairs.push(([i; 16], [i.wrapping_mul(3); 16]));
+        }
+        for round in 0..5u8 {
+            for &k in item_keys.iter() {
+                let r = TableRead::Names(NameCell::Item { key: k });
+                if round % 2 == 0 {
+                    obs.read(r);
+                } else {
+                    obs.read_once_hint(r);
+                }
+                rec_plain.read(r);
+            }
+            for &(krate, bucket) in impl_pairs.iter() {
+                let r = TableRead::Impls { krate, bucket };
+                if round % 2 == 0 {
+                    obs.read_once_hint(r);
+                } else {
+                    obs.read(r);
+                }
+                rec_plain.read(r);
+            }
+            for i in 0..10u8 {
+                let krate = [i; 8];
+                obs.root(krate);
+                rec_plain.read(TableRead::Names(NameCell::Root { krate }));
+                let head = TableRead::Head { item: [i; 16], part: 0 };
+                obs.read_once_hint(head);
+                rec_plain.read(head);
+            }
+        }
+        assert!(obs.error.borrow().is_none(), "no placement error expected");
+        let (cached_reads, cached_tally) = rec_cached.finish_tallied().expect("cached finish");
+        let (plain_reads, plain_tally) = rec_plain.finish_tallied().expect("plain finish");
+        assert_eq!(cached_reads.as_slice(), plain_reads.as_slice(), "exact sorted read-set parity");
+        assert_eq!(cached_reads.len(), 40);
+        assert_eq!(keyer.placements.get(), 30, "1 placement per distinct Item/Impls/Root (30), not 150");
+        assert_eq!(cached_tally.offered, 40, "1 recorder offer per distinct read (40)");
+        assert_eq!(plain_tally.offered, 200, "unfiltered baseline offered all 200");
+
+        // 2. `in_repeat_ask()` guard: a key first seen during a repeat ask MUST NOT be cached,
+        //    so `Repeats::Offer` and `Repeats::Quiet` keep identical read sets and `quiet.offered
+        //    + quiet.memo == offer.offered`.
+        let run_repeat = |mode: Repeats| {
+            let rec = Recorder::new(RecorderOpts { alloc: a() });
+            rec.set_repeats(mode);
+            let k = CountingKeyer { err_key, placements: Cell::new(0) };
+            let o = ObservedReads::new(&rec, tables, Some(&k), None, a());
+            let r_item = TableRead::Names(NameCell::Item { key: ItemKey(ContentId([0x42; 32])) });
+            let r_impl = TableRead::Impls { krate: [0x11; 16], bucket: [0x22; 16] };
+            o.asking(Some(blaze_typeck::Asking { kind: 0, repeat: true }));
+            o.read(r_item);
+            o.read_once_hint(r_impl);
+            o.asking(None);
+            // Outside the repeat ask: must record both even under `Repeats::Quiet`!
+            o.read(r_item);
+            o.read_once_hint(r_impl);
+            // Second offer outside repeat ask: now cached on both sides!
+            o.read(r_item);
+            o.read_once_hint(r_impl);
+            rec.finish_tallied().expect("repeat finish")
+        };
+        let (offer_reads, offer_tally) = run_repeat(Repeats::Offer);
+        let (quiet_reads, quiet_tally) = run_repeat(Repeats::Quiet);
+        assert_eq!(offer_reads.as_slice(), quiet_reads.as_slice(), "Offer and Quiet must keep identical reads");
+        assert_eq!(quiet_reads.len(), 2, "neither repeat-ask read may be lost under Quiet");
+        assert_eq!(quiet_tally.offered + quiet_tally.memo, offer_tally.offered, "quiet.offered + quiet.memo == offer.offered");
+
+        // 3. `plant_drop` bypasses the Item cache so the planted cell is dropped as expected.
+        let rec_drop = Recorder::new(RecorderOpts { alloc: a() });
+        let k_drop = ItemKey(ContentId([0x77; 32]));
+        let k_keep = ItemKey(ContentId([0x88; 32]));
+        rec_drop.plant_drop(NameCell::Item { key: k_drop });
+        let obs_drop = ObservedReads::new(&rec_drop, tables, None, None, a());
+        obs_drop.read(TableRead::Names(NameCell::Item { key: k_drop }));
+        obs_drop.read(TableRead::Names(NameCell::Item { key: k_keep }));
+        obs_drop.read(TableRead::Names(NameCell::Item { key: k_keep }));
+        let dropped_reads = rec_drop.finish().expect("drop finish");
+        assert_eq!(dropped_reads.as_slice(), &[TableRead::Names(NameCell::Item { key: k_keep })]);
+
+        // 4. Placement errors are never cached in `ObservedReads`.
+        let err_keyer = CountingKeyer { err_key, placements: Cell::new(0) };
+        let rec_err = Recorder::new(RecorderOpts { alloc: a() });
+        let obs_err = ObservedReads::new(&rec_err, tables, Some(&err_keyer), None, a());
+        obs_err.read(TableRead::Names(NameCell::Item { key: err_key }));
+        obs_err.read(TableRead::Names(NameCell::Item { key: err_key }));
+        assert!(obs_err.error.borrow().is_some(), "placement error must be recorded");
+        assert_eq!(err_keyer.placements.get(), 2, "failed placement must not be cached");
+
+        // 5. Extended recorder-persistent filters (`Module`, `Textual`, `Members`, `MemberOf`,
+        //    `Variants`, and `(module, ns, name)` bindings) persist across consecutive
+        //    `ObservedReads` sharing one `Recorder`, keep bit-identical reads & `ModBloom` masks,
+        //    and re-populate `ModBloom` after `clear_mod_blooms`.
+        let shared = super::super::recorder::SharedBindingKeys::new(a());
+        let mut rec_ext = Recorder::with_shared_bindings(RecorderOpts { alloc: a() }, &shared);
+        let rec_ref = Recorder::new(RecorderOpts { alloc: a() });
+        let keyer_ext = CountingKeyer { err_key, placements: Cell::new(0) };
+        let k1 = ItemKey(ContentId([0x31; 32]));
+        let k2 = ItemKey(ContentId([0x32; 32]));
+        let extra_cells = [
+            TableRead::Names(NameCell::Module { module: k1 }),
+            TableRead::Names(NameCell::Textual { module: k1 }),
+            TableRead::Names(NameCell::Members { owner: k1 }),
+            TableRead::Names(NameCell::MemberOf { member: k2 }),
+            TableRead::Names(NameCell::Variants { owner: k2 }),
+        ];
+        // Two consecutive `ObservedReads` (simulating 2 items in one outline entry) on one Recorder.
+        let mut total_ext_offers = 0u64;
+        let mut all_ext_reads = blaze_own::AVec::new_in(a());
+        for item_idx in 0..2 {
+            let obs_ext = ObservedReads::new(&rec_ext, tables, Some(&keyer_ext), None, a());
+            for _ in 0..4 {
+                for &rd in &extra_cells {
+                    obs_ext.read(rd);
+                    rec_ref.read(rd);
+                }
+                obs_ext.binding(k1, blaze_surface::Namespace::Types, "Vec");
+                obs_ext.binding(k1, blaze_surface::Namespace::Values, "push");
+                rec_ref.binding(k1, blaze_surface::Namespace::Types, "Vec");
+                rec_ref.binding(k1, blaze_surface::Namespace::Values, "push");
+            }
+            assert!(obs_ext.error.borrow().is_none());
+            let (batch, tally) = rec_ext.take_item().expect("take_item");
+            total_ext_offers += tally.offered;
+            all_ext_reads.extend_from_slice(&batch);
+            if item_idx == 0 {
+                assert_eq!(tally.offered, 7, "item 0 offers each of 5 cells + 2 bindings once");
+            } else {
+                assert_eq!(tally.offered, 0, "item 1 reuses recorder-persistent filters with 0 offers");
+            }
+        }
+        assert_eq!(total_ext_offers, 7);
+        assert_eq!(keyer_ext.placements.get(), 7, "each distinct cell/binding placed once across both items");
+        all_ext_reads.sort_unstable();
+        let ref_reads = rec_ref.finish().expect("ref finish");
+        assert_eq!(all_ext_reads.as_slice(), ref_reads.as_slice(), "bit-identical TableRead set");
+        let want_bloom = blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Types, "Vec")
+            | blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Values, "push");
+        assert_eq!(rec_ext.mod_blooms_slice(), &[(k1, want_bloom)]);
+        // `clear_mod_blooms` clears the binding filter so repeat lookups re-populate `mod_blooms`.
+        rec_ext.clear_mod_blooms();
+        assert!(rec_ext.mod_blooms_slice().is_empty());
+        {
+            let obs_after = ObservedReads::new(&rec_ext, tables, Some(&keyer_ext), None, a());
+            obs_after.binding(k1, blaze_surface::Namespace::Types, "Vec");
+        }
+        assert_eq!(
+            rec_ext.mod_blooms_slice(),
+            &[(k1, blaze_scope::names_cells::name_bloom_bits(blaze_surface::Namespace::Types, "Vec"))]
         );
     }
 }
@@ -5917,7 +7246,7 @@ fn main() {}
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let home = std::env::var("HOME").expect("HOME is set");
-        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/.blaze/v2/toolchain"))).expect("installed toolchain");
+        let tc = Toolchain::open(&mut DirShelf::new(std::format!("{home}/{}", blaze_paths::home::TOOLCHAIN))).expect("installed toolchain");
         let files = [("/kt/src/main.rs".to_string(), SOURCE.to_string())];
         let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
         let user = UserCrate { name: "kt", dir: "/kt/", root: "/kt/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };

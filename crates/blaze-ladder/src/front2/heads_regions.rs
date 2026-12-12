@@ -1,5 +1,5 @@
 //! The region columns of a head's clauses, an ADT's fields, an impl's header and an opaque
-//! type's captures (D148, docs/v2/plan/design/flow.md "Lifetimes are produced once and carried
+//! type's captures (D148, docs/plan/design/flow.md "Lifetimes are produced once and carried
 //! beside the types"; piece L1b). The fn signature's own column is types.rs's and heads.rs's
 //! (piece L1a); this file fills the rest of a [`HeadRegions`]: `clauses`, `outlives`,
 //! `fields`, `impl_header`, `impl_assoc` (each `type X = U;` value of an impl) and
@@ -1219,11 +1219,11 @@ pub fn fill_clauses(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &Preds, c
                 head.outlives.push(Outlives::Region { long, short });
                 head.params.add_outlives(long, short)?;
             }
-            PClause::Trait { .. } | PClause::Projection { .. } | PClause::Const { .. } | PClause::ForFields { .. } => {}
+            PClause::Trait { .. } | PClause::Projection { .. } | PClause::Const { .. } | PClause::ForFields { .. } | PClause::RowLacks { .. } => {}
         }
         let mut part = None;
         let laid = match (c, src) {
-            (PClause::Const { .. } | PClause::RegionOutlives { .. } | PClause::ForFields { .. }, _) => None,
+            (PClause::Const { .. } | PClause::RegionOutlives { .. } | PClause::ForFields { .. } | PClause::RowLacks { .. }, _) => None,
             (_, Src::Inherited { nth: k }) => {
                 // The container's columns were filled by this same function (or
                 // `trait_inherited`): a trait, projection or type-outlives clause there with no
@@ -1674,7 +1674,8 @@ fn named_in_bounds((v, scope, alloc): (&View<'_>, &Scope, Mem), bounds: lf::List
                 }
             }
             Work::Ty(t, in_fn) => match read(v.ty(t), "a type")? {
-                lf::TypeRef::Ref { lifetime, inner, .. } => {
+                lf::TypeRef::Ref { lifetime, inner, .. }
+                | lf::TypeRef::OutRef { lifetime, inner } => {
                     match lifetime {
                         Some(n) => note(n, &bound_here, out)?,
                         // An elided lifetime of a fn pointer's input or output is the fn
@@ -1684,9 +1685,9 @@ fn named_in_bounds((v, scope, alloc): (&View<'_>, &Scope, Mem), bounds: lf::List
                     }
                     todo.push(Work::Ty(inner, in_fn));
                 }
-                lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) => todo.push(Work::Ty(inner, in_fn)),
+                lf::TypeRef::Ptr { inner, .. } | lf::TypeRef::Slice(inner) | lf::TypeRef::InRegion { ty: inner, .. } => todo.push(Work::Ty(inner, in_fn)),
                 lf::TypeRef::Array { elem, .. } => todo.push(Work::Ty(elem, in_fn)),
-                lf::TypeRef::Pat { base, .. } => todo.push(Work::Ty(base, in_fn)),
+                lf::TypeRef::Pat { base, .. } | lf::TypeRef::Refined { base, .. } => todo.push(Work::Ty(base, in_fn)),
                 lf::TypeRef::Record(fields) => {
                     for &n in read(v.rows(fields), "a record's fields")? {
                         todo.push(Work::Ty(read(lf::Field::decode(n), "a record's field")?.ty, in_fn));
@@ -1827,7 +1828,8 @@ mod tests {
             todo.push(t);
             while let Some(t) = todo.pop() {
                 match v.ty(t).unwrap() {
-                    lf::TypeRef::Ref { lifetime, inner, .. } => {
+                    lf::TypeRef::Ref { lifetime, inner, .. }
+                | lf::TypeRef::OutRef { lifetime, inner } => {
                         out.push(match lifetime {
                             Some(n) => named_slot(v, n),
                             None => Slot::Elided(type_site(v, t)?),

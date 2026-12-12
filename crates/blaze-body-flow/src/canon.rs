@@ -303,6 +303,7 @@ impl<A: Allocator> Printer<'_, A> {
         while let Some((proj, of_drop_type)) = self.projs.pop() {
             match proj {
                 Proj::Field(i) => write!(out, ".{i}")?,
+                Proj::Fields(m) => write!(out, ".{{{m:#x}}}")?,
                 Proj::Deref => out.write_str(".*")?,
                 Proj::DerefBox => out.write_str(".box")?,
                 Proj::Index => out.write_str("[]")?,
@@ -357,6 +358,7 @@ impl<A: Allocator> Printer<'_, A> {
                             BorrowKind::Mut => "&mut ",
                             BorrowKind::TwoPhase => "&2ph ",
                             BorrowKind::Shallow => "&shallow ",
+                            BorrowKind::Out => "&out ",
                         })?;
                         self.place(place, out)?;
                         out.write_str(" [")?;

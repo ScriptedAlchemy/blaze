@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "release_base": "https://blaze-releases.ix.dev",
+  "version": "0.20261208.0",
+  "targets": {
+    "aarch64-unknown-linux-gnu": {
+      "asset": "blaze-v0.20261208.0-aarch64-unknown-linux-gnu.tar.xz",
+      "sha256": "7c04290a85b3dbc4fe3a9cffba6cf33e13042976e828eda8cbb73eca14fbb9c6"
+    }
+  }
+}

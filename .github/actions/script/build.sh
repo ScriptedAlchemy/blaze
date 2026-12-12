@@ -1,44 +1,70 @@
 #!/usr/bin/env bash
-# build.sh DIR KEY builds every scripts/src/bin/<name>.rs with pins/toolchain.
-# key.sh binds the complete source dependency closure; the compiler-artifact records
-# name exactly the executables copied into the atomically replaced cache directory.
+# build.sh DIR KEY JOB builds selected repository scripts with the pinned bootstrap blaze.
+# It uses --compile-all (eager code records, no AOT link) and places runnable launchers in DIR.
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd -P)
 die() { echo "::error::$*" >&2; echo "build.sh: $*" >&2; exit 1; }
-[ $# = 2 ] || die "takes DIR and KEY, not: $*"
-dir=$1 key=$2
+[ "$#" -eq 3 ] || die "takes DIR, KEY and JOB, not: $*"
+dir=$1 key=$2 job=$3
 
-tc=$(cat pins/toolchain)
-cargo +"$tc" --version >/dev/null 2>&1 || die "no cargo +$tc on PATH (pins/toolchain names $tc)"
+command -v blaze >/dev/null 2>&1 || die "no blaze on PATH; run ./.github/actions/blaze-bootstrap first"
+mapfile -t rows < <("$here/bins.sh" "$job")
+[ "${#rows[@]}" -gt 0 ] || die "bins.sh $job returned no binaries"
+packages=$(printf '%s\n' "${rows[@]}" | awk '{print $1}' | sort -u)
+pkg=$(printf '%s\n' "$packages" | head -n 1)
+mapfile -t bins < <(printf '%s\n' "${rows[@]}" | awk '{print $3}')
 
-# What Cargo reads from the caller's environment, so
-# the key, which names none of it, covers the build.
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTDOCFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
   CARGO_BUILD_TARGET CARGO_BUILD_JOBS CARGO_INCREMENTAL BLAZE_BACKEND BLAZE_OPT BLAZE_EMIT
 for name in $(env | sed -nE 's/^(CARGO_PROFILE_[A-Z0-9_]*|CARGO_TARGET_[A-Z0-9_]*)=.*/\1/p'); do unset "$name"; done
 
-unset CARGO_TARGET_DIR
-said="$dir.build.json"
-mkdir -p "$(dirname "$dir")"
-# Finish independent binaries so one failed run reports every reachable script error.
-if ! timeout -k 30 1200 cargo +"$tc" build --locked --keep-going -p scripts --bins --message-format=json > "$said"; then
-  grep '"level":"error"' "$said" | sed -n 's/.*"rendered":"\([^"]*\)".*/\1/p' | sed 's/\\n/\n/g' >&2 || true
-  die "cargo +$tc build --locked --keep-going -p scripts --bins --message-format=json failed (its JSON lines: $said)"
-fi
-
 fresh="$dir.new"
 rm -rf "$fresh"
 mkdir -p "$fresh"
-for src in scripts/src/bin/*.rs; do
-  name=$(basename "$src" .rs)
-  # The executables the build names whose file is `<name>`: exactly one.
-  found=$(grep '"reason":"compiler-artifact"' "$said" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | awk -v n="$name" -F/ '$NF == n' | sort -u)
-  [ -n "$found" ] || die "cargo build -p scripts --bins named no executable \`$name\` in a compiler-artifact line ($said)"
-  [ "$(echo "$found" | wc -l)" = 1 ] || die "cargo build -p scripts --bins named more than one executable \`$name\`: $(echo "$found" | tr '\n' ' ')"
-  [ -x "$found" ] || die "the build named $found for \`$name\`, which is no executable file"
-  cp "$found" "$fresh/$name"
-done
+
+run_bounded() {
+  local seconds=$1
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 30 "$seconds" "$@"
+  else
+    "$@"
+  fi
+}
+
+build_one() {
+  local pkg_name=$1 bin_name=$2 out=$3
+  run_bounded 1800 blaze build --compile-all -p "$pkg_name" --bin "$bin_name" -o "$out" \
+    --remote-cache https://pkg.ix.dev --stats \
+    || die "blaze build --compile-all -p $pkg_name --bin $bin_name failed"
+  [ -x "$out" ] || die "blaze build produced no executable at $out"
+}
+
+if [ "$pkg" = scripts ] && [ "${#bins[@]}" -gt 1 ]; then
+  build_one scripts blaze-scripts "$fresh/blaze-scripts"
+  multicall=$(
+    printf '%s\n' blaze_scripts
+    sed -nE 's/^[[:space:]]*\("([a-z0-9_]+)",[[:space:]]+[a-z0-9_]+::run_cli\),$/\1/p' scripts/src/bin/blaze_scripts.rs
+  )
+  newline=$'\n'
+  for name in "${bins[@]}"; do
+    if [[ "$newline$multicall$newline" == *"$newline$name$newline"* ]]; then
+      ln -sf blaze-scripts "$fresh/$name"
+    else
+      row=$(printf '%s\n' "${rows[@]}" | awk -v n="$name" '$3 == n {print; exit}')
+      pkg_name=${row%% *}
+      build_one "$pkg_name" "$name" "$fresh/$name"
+    fi
+  done
+else
+  for row in "${rows[@]}"; do
+    pkg_name=${row%% *}
+    name=$(printf '%s\n' "$row" | awk '{print $3}')
+    build_one "$pkg_name" "$name" "$fresh/$name"
+  done
+fi
+
 echo "$key" > "$fresh/KEY"
 rm -rf "$dir"
 mv "$fresh" "$dir"
-rm -f "$said"
-echo "build.sh: $(ls "$dir" | grep -vx KEY | wc -l | tr -d ' ') scripts in $dir under $key"
+echo "build.sh: ${#bins[@]} script(s) for job '$job' in $dir under $key"

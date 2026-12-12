@@ -1,5 +1,5 @@
 //! The compiler line a build script's probe hands `rustc`, read, keyed and, where blaze can
-//! decide it from the snippet alone, answered (docs/v2/plan/design/build-scripts.md, "A,
+//! decide it from the snippet alone, answered (docs/plan/design/build-scripts.md, "A,
 //! probing the compiler"; rule 1: never the real rustc). Sans-IO: words and bytes in, a typed
 //! ask and a verdict out.
 //!
@@ -40,7 +40,10 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+
+use crate::guarded::{Scratch, dedup_sorted, guard};
 use blaze_surface::lang_features::Lang;
 
 use blaze_pins::{COMMIT_HASH, RUSTC_V};
@@ -197,9 +200,9 @@ pub struct Refused {
     pub why: Why,
 }
 
-impl core::fmt::Display for Why {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
+impl Why {
+    pub const fn words(self) -> &'static str {
+        match self {
             Why::UnknownFlag => "a flag blaze's reader of a probe's compiler line does not know",
             Why::NoValue => "a flag whose value is missing",
             Why::Repeated => "a flag rustc takes once, given twice",
@@ -207,7 +210,13 @@ impl core::fmt::Display for Why {
             Why::TwoInputs => "a second input",
             Why::NoInput => "a compile with no input",
             Why::Emit => "an --emit kind rustc does not have",
-        })
+        }
+    }
+}
+
+impl core::fmt::Display for Why {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.words())
     }
 }
 
@@ -251,6 +260,8 @@ pub struct Compile<'a, 's> {
     /// `-o`'s value: where the output goes (`-` is the child's standard output), never in the
     /// key; `probe_check` refuses a line whose output the script reads.
     pub out: Option<&'s str>,
+    /// `--out-dir`'s value: directory where outputs would be written, never in the key.
+    pub out_dir: Option<&'s str>,
 }
 
 /// One argument, read.
@@ -310,27 +321,32 @@ fn read<'s>(args: &[&'s str], at: usize) -> Result<(Arg<'s>, usize), Refused> {
     Ok((Arg::Flag(*flag, ""), 1))
 }
 
-/// `values` sorted, each once.
-fn set<'a, 's>(mut values: AVec<'a, &'s str>) -> AVec<'a, &'s str> {
+/// Sort `values` and keep each distinct value once.
+fn sort_set(values: &mut CapVec<&str>) {
     values.sort_unstable();
-    values.dedup();
-    values
+    dedup_sorted(values);
 }
 
 /// Reads the arguments of a spawn of `rustc` as one ask.
 pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's>, Refused> {
+    with alloc = alloc {
+        classify_args(args)
+    }
+}
+
+fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using alloc: Alloc<'a> {
     let mut print: Option<&'s str> = None;
     let (mut version, mut verbose) = (false, false);
     let mut input: Option<(usize, Snippet<'s>)> = None;
     let (mut target, mut edition, mut cap_lints) = (None, None, None);
     let mut once: [bool; 3] = [false; 3];
-    let mut crate_types: AVec<'a, &'s str> = Vec::new_in(alloc.clone());
-    let mut cfgs: AVec<'a, &'s str> = Vec::new_in(alloc.clone());
-    let mut check_cfgs: AVec<'a, &'s str> = Vec::new_in(alloc.clone());
-    let mut flags: AVec<'a, (u8, &'s str)> = Vec::new_in(alloc);
+    let mut crate_types = Scratch::new();
+    let mut cfgs = Scratch::new();
+    let mut check_cfgs = Scratch::new();
+    let mut flags = Scratch::new();
     let (mut emitted, mut codegen, mut test) = (false, false, false);
     let mut emits = Emits(0);
-    let (mut crate_name, mut out): (Option<&'s str>, Option<&'s str>) = (None, None);
+    let (mut crate_name, mut out, mut out_dir): (Option<&'s str>, Option<&'s str>, Option<&'s str>) = (None, None, None);
     let mut at = 0;
     while at < args.len() {
         let (arg, took) = read(args, at)?;
@@ -375,6 +391,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
                     match flag {
                         Flag::CrateName => crate_name = Some(value),
                         Flag::Out => out = Some(value),
+                        Flag::OutDir => out_dir = Some(value),
                         _ => {}
                     }
                 }
@@ -390,7 +407,7 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
                     Some(_) => return Err(Refused { at, why: Why::Differs }),
                     None => cap_lints = Some(value),
                 },
-                Flag::CrateType => crate_types.extend(value.split(',').filter(|kind| !kind.is_empty())),
+                Flag::CrateType => crate_types.extend_from_iter(value.split(',').filter(|kind| !kind.is_empty())),
                 Flag::Cfg => cfgs.push(value),
                 Flag::CheckCfg => check_cfgs.push(value),
                 Flag::Emit => {
@@ -428,21 +445,25 @@ pub fn classify<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Ask<'a, 's
     let Some((input_at, input)) = input else {
         return Err(Refused { at: args.len(), why: Why::NoInput });
     };
+    sort_set(&mut crate_types);
+    sort_set(&mut cfgs);
+    sort_set(&mut check_cfgs);
     Ok(Ask::Compile(Compile {
         input,
         input_at,
         target,
         edition,
         cap_lints,
-        crate_types: set(crate_types),
-        cfgs: set(cfgs),
-        check_cfgs: set(check_cfgs),
-        flags,
+        crate_types: Vec::from_slice_in(crate_types.as_slice(), alloc),
+        cfgs: Vec::from_slice_in(cfgs.as_slice(), alloc),
+        check_cfgs: Vec::from_slice_in(check_cfgs.as_slice(), alloc),
+        flags: Vec::from_slice_in(flags.as_slice(), alloc),
         codegen: codegen || !emitted,
         test,
         emits: if emitted { emits } else { Emits::LINK_ONLY },
         crate_name,
         out,
+        out_dir,
     }))
 }
 
@@ -494,11 +515,7 @@ pub fn ships_key(target: &str, krate: &str) -> ContentId {
 /// The [`ships_key`] rows of `target` for each crate of `crates` (unsorted: the caller sorts
 /// the whole table).
 pub fn ships_rows<'a, 'c>(target: &str, crates: impl IntoIterator<Item = &'c str>, alloc: Alloc<'a>) -> AVec<'a, Row> {
-    let mut rows = Vec::new_in(alloc);
-    for krate in crates {
-        rows.push(Row { key: ships_key(target, krate), accepted: true });
-    }
-    rows
+    Vec::from_iter_in(crates.into_iter().map(|krate| Row { key: ships_key(target, krate), accepted: true }), alloc)
 }
 
 /// The key of the fact "the crates a probe of `needs` loads for `target` declare the library
@@ -523,15 +540,10 @@ pub fn features_listed_key(target: &str, needs: Needs) -> ContentId {
 /// The rows of one listing (unsorted: the caller sorts the whole table): the listed fact, each
 /// `declared` name accepted, each `mentioned` one (never declared) rejected.
 pub fn feature_rows<'a, 'n>(target: &str, needs: Needs, declared: &[&'n str], mentioned: &[&'n str], alloc: Alloc<'a>) -> AVec<'a, Row> {
-    let mut rows = Vec::with_capacity_in(1 + declared.len() + mentioned.len(), alloc);
-    rows.push(Row { key: features_listed_key(target, needs), accepted: true });
-    for name in declared {
-        rows.push(Row { key: feature_key(target, needs, name), accepted: true });
-    }
-    for name in mentioned {
-        rows.push(Row { key: feature_key(target, needs, name), accepted: false });
-    }
-    rows
+    let listed = Row { key: features_listed_key(target, needs), accepted: true };
+    let declared = declared.iter().map(|name| Row { key: feature_key(target, needs, name), accepted: true });
+    let mentioned = mentioned.iter().map(|name| Row { key: feature_key(target, needs, name), accepted: false });
+    Vec::from_iter_in(core::iter::once(listed).chain(declared).chain(mentioned), alloc)
 }
 
 /// The crate a snippet with no items needs from the toolchain.
@@ -573,7 +585,14 @@ impl Rejection {
     /// A short stderr naming the first error, as rustc's first line says it. `snippet` is the
     /// probe's, which a feature's range is in.
     pub fn stderr<'a>(self, compile: &Compile<'_, '_>, snippet: &[u8], alloc: Alloc<'a>) -> AString<'a> {
-        let mut out = String::new_in(alloc);
+        with alloc = alloc {
+            let mut out = guard(CapString::new(), alloc);
+            self.write_stderr(compile, snippet, &mut out.0);
+            String::from_str_in(out.0.as_str(), alloc)
+        }
+    }
+
+    fn write_stderr(self, compile: &Compile<'_, '_>, snippet: &[u8], out: &mut CapString) using alloc: Alloc<'_> {
         match self {
             Rejection::Edition => {
                 out.push_str("error: argument for `--edition` must be one of: 2015|2018|2021|2024. (instead was `");
@@ -590,7 +609,6 @@ impl Rejection {
                 out.push_str("`\n");
             }
         }
-        out
     }
 }
 
@@ -620,6 +638,22 @@ pub enum Open {
     /// Decided accepted if the toolchain ships this crate for the target, and the table holds
     /// no [`ships_key`] row saying it does (no sysroot of that target was handed).
     Sysroot(Needs),
+}
+
+impl Open {
+    pub const fn words(self) -> &'static str {
+        match self {
+            Open::Items { .. } => "snippet contains items",
+            Open::Attribute { .. } => "unmodeled inner attribute",
+            Open::Feature { .. } => "indirect library feature",
+            Open::Features(_) => "missing library feature listing",
+            Open::Flag => "unmodeled compiler flag",
+            Open::CrateType => "unmodeled crate type",
+            Open::Edition => "future edition",
+            Open::Text => "non-UTF-8 or unterminated comment",
+            Open::Sysroot(_) => "missing sysroot ships row",
+        }
+    }
 }
 
 /// What [`decide`] makes of a probe.

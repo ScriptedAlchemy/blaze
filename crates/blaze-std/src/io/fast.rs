@@ -1,4 +1,4 @@
-//! What a world reads and does without its lock (docs/v2/plan/design/std.md, "End state:
+//! What a world reads and does without its lock (docs/plan/design/std.md, "End state:
 //! efficiency", pieces 6, 7 and 11): the native driver's clock, and the file calls the native
 //! driver lets its asker make on the asker's own thread ([`blaze_core::threads::inline`]).
 //!
@@ -19,7 +19,7 @@
 //! span opened by `blaze_core::lock::io_wait`.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 
 use blaze_core::{
@@ -60,15 +60,17 @@ pub(super) enum Time {
 }
 
 /// Lock-free gate beside the world's lock for [`crate::trace::Trace`]: once `most` is reached
-/// (or 0), `Cx::span` and `Cx::event` never contend on the world's lock.
+/// (or 0), `Cx::span` and `Cx::event` never contend on the world's lock. Also co-locates the
+/// native cross-thread [`PollWake`] handoff state in the same single per-world allocation.
 pub(super) struct TraceGate {
     open: AtomicBool,
     dropped: AtomicU64,
+    pub(super) poll_wake: Option<PollWake>,
 }
 
 impl TraceGate {
-    fn new(most: usize) -> TraceGate {
-        TraceGate { open: AtomicBool::new(most > 0), dropped: AtomicU64::new(0) }
+    fn new(most: usize, poll_wake: Option<PollWake>) -> TraceGate {
+        TraceGate { open: AtomicBool::new(most > 0), dropped: AtomicU64::new(0), poll_wake }
     }
 
     #[inline]
@@ -92,6 +94,74 @@ impl TraceGate {
     }
 }
 
+/// Refcounted Linux root directory descriptor wrapper implementing `Clone` via `Share::share`
+/// so [`Beside`] can keep `#[derive(Clone)]` with zero extra `.clone()` calls.
+#[cfg(target_os = "linux")]
+struct SharedLinuxRoot(blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>);
+
+#[cfg(target_os = "linux")]
+impl Clone for SharedLinuxRoot {
+    fn clone(&self) -> Self {
+        Self(self.0.share())
+    }
+}
+
+/// Cross-thread handoff state beside a native world's `Lock<World>`: when one thread holds the
+/// world lock inside a blocking `driver.poll(..., until)`, another thread that needs the lock
+/// to `submit` / `take` / `forget` (or to poll with an earlier deadline) signals the driver's
+/// waker instead of waiting behind the poller's timeout, preventing multi-thread futex-barging
+/// convoys on shared native `Io` handles.
+pub(super) struct PollWake {
+    waker: Option<blaze_core::Waker>,
+    /// Non-polling threads (`submit`, `take`, `forget`, `fresh`) waiting on `world`.
+    pub(super) urgent_waiters: AtomicU32,
+    /// Polling threads waiting on `world`.
+    pub(super) poll_waiters: AtomicU32,
+    /// Whether a thread is currently inside `driver.poll`.
+    pub(super) polling: AtomicBool,
+    /// Current poller's deadline in nanoseconds (`u64::MAX` for `Deadline::NEVER`).
+    pub(super) poll_until_ns: AtomicU64,
+    /// Earliest deadline (nanos) of any waiting poller, reset when a poller enters `driver.poll`.
+    pub(super) min_waiter_ns: AtomicU64,
+    /// Monotonic counter bumped on every world-lock acquisition so a poller yielding to waiting
+    /// threads does not immediately barge back into `try_lock()` before a woken waiter runs.
+    pub(super) acquires: AtomicU64,
+    /// Pollers currently parked in `handoff_to_waiters` waiting for a woken waiter to acquire
+    /// `world` (`0` on the uncontended fast path so `note_acquire` makes zero syscalls).
+    pub(super) handoff_waiters: AtomicU32,
+}
+
+impl PollWake {
+    fn new(waker: Option<blaze_core::Waker>) -> PollWake {
+        PollWake {
+            waker,
+            urgent_waiters: AtomicU32::new(0),
+            poll_waiters: AtomicU32::new(0),
+            polling: AtomicBool::new(false),
+            poll_until_ns: AtomicU64::new(u64::MAX),
+            min_waiter_ns: AtomicU64::new(u64::MAX),
+            acquires: AtomicU64::new(0),
+            handoff_waiters: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_acquire(&self) {
+        self.acquires.fetch_add(1, Ordering::Release);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.handoff_waiters.load(Ordering::Acquire) > 0 {
+            blaze_core::wait::wake_shared(&self.acquires);
+        }
+    }
+
+    #[inline]
+    pub(super) fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
+}
+
 /// What a shared world keeps beside its lock: what is read or done with none.
 #[derive(Clone)]
 pub(super) struct Beside {
@@ -100,10 +170,16 @@ pub(super) struct Beside {
     files: Option<Inline>,
     /// The native driver's strictly descriptor-relative file operations.
     confined: Option<ConfinedFiles>,
+    /// On Linux native worlds, the already-pinned root directory descriptor kept beside the
+    /// world lock so read-only `Stat`, `Lstat`, and `Stamp` execute lock-free via direct
+    /// `openat(O_PATH)` + `statx` on the calling worker thread.
+    #[cfg(target_os = "linux")]
+    linux_root: Option<SharedLinuxRoot>,
     /// Whether this world has a simulated disk ledger (`false` on native worlds so
     /// `waited_for_device` / `names_synced` take no lock).
     pub(super) has_disk: bool,
-    /// Lock-free gate for trace recording so full or disabled traces never lock the world.
+    /// Lock-free gate for trace recording (and native `PollWake`) so full/disabled traces and
+    /// cross-thread poll handoffs share one per-world allocation and never lock the world.
     pub(super) trace: Arc<TraceGate>,
     /// Whether a test called `Io::record()` (always `false` outside tests, letting read-only
     /// inline file calls bypass the global `world` lock completely).
@@ -133,20 +209,37 @@ pub(crate) struct Seen {
 
 impl Beside {
     /// What `driver` lets a world read and do without its lock.
-    pub(super) fn of(driver: &Backend, trace_most: usize) -> Beside {
-        let (time, files, confined, has_disk) = match driver {
+    pub(super) fn of(
+        driver: &Backend,
+        trace_most: usize,
+        #[cfg(target_os = "linux")] linux_root: Option<blaze_own::Arc<crate::rt::NativeRootDir, blaze_own::SharedAlloc<'static>>>,
+    ) -> Beside {
+        let (time, files, confined, poll_wake, has_disk) = match driver {
             #[cfg(any(target_os = "linux", target_os = "macos", windows, target_os = "wasi"))]
-            Backend::Native(native) => (Time::Native(native.clock()), native.inline_files(), native.confined_files(), false),
-            Backend::Sim(_) => (Time::Locked, None, None, true),
-            Backend::Guest(_) => (Time::Locked, None, None, false),
+            Backend::Native(native) => (
+                Time::Native(native.clock()),
+                native.inline_files(),
+                native.confined_files(),
+                Some(PollWake::new(native.waker())),
+                false,
+            ),
+            Backend::Sim(_) => (Time::Locked, None, None, None, true),
+            Backend::Guest(_) => (Time::Locked, None, None, None, false),
+        };
+        #[cfg(target_os = "linux")]
+        let linux_root = match driver {
+            Backend::Native(_) => linux_root.map(SharedLinuxRoot),
+            Backend::Sim(_) | Backend::Guest(_) => None,
         };
         Beside {
             time,
             files,
             confined,
+            #[cfg(target_os = "linux")]
+            linux_root,
             has_disk,
-            // alloc: once per world, the lock-free trace gate.
-            trace: Arc::new(TraceGate::new(trace_most)),
+            // alloc: once per world, the lock-free trace gate and native poll-wake state.
+            trace: Arc::new(TraceGate::new(trace_most, poll_wake)),
             #[cfg(test)]
             // alloc: once per world, test recording flag.
             recording: Arc::new(AtomicBool::new(false)),
@@ -196,6 +289,7 @@ fn is_readonly_inline(effect: &Effect) -> bool {
             | Effect::ReadLink { .. }
             | Effect::Read { .. }
             | Effect::ReadAll { .. }
+            | Effect::ReadAdvise { .. }
     )
 }
 
@@ -238,6 +332,115 @@ impl Io {
         beside.files.as_ref()
     }
 
+    /// On Linux native worlds (when not recording and not forced through the queue), returns the
+    /// already-opened root directory descriptor for lock-free inline `Stat` / `Lstat` / `Stamp`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_root_fd(&self) -> Option<blaze_sys::Fd> {
+        if self.is_recording() {
+            return None;
+        }
+        let beside = self.kept_beside()?;
+        #[cfg(test)]
+        if beside.seen.queued_only.load(Ordering::Relaxed) {
+            return None;
+        }
+        beside.linux_root.as_ref()?.0.opened_fd()
+    }
+
+    /// Lock-free Linux batched `statx` directly into a caller-provided sink (zero `Arc<Names>`,
+    /// zero intermediate heap `Vec`, zero `bstd.io.world` lock). Returns `None` on non-Linux,
+    /// simulated/guest/recording worlds, or batches over `STAMP_MOST`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_stamp_each(
+        &self,
+        cx: &Cx,
+        names: &blaze_core::Names,
+        put: impl FnMut(usize, blaze_core::Stamp),
+    ) -> Option<Result<(), Stopped>> {
+        if names.len() > blaze_core::STAMP_MOST {
+            return None;
+        }
+        let root_fd = self.linux_root_fd()?;
+        if let Err(stopped) = cx.stopped_by(self.now()) {
+            return Some(Err(stopped));
+        }
+        blaze_meter::call(blaze_meter::Call::Stat);
+        linux_stamp_into(root_fd, names, put);
+        #[cfg(test)]
+        self.counted(|seen| &seen.inline);
+        Some(Ok(()))
+    }
+
+    /// Non-Linux stub returning `None` so callers use platform-native `Inline` or queued paths.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn linux_stamp_each(
+        &self,
+        _cx: &Cx,
+        _names: &blaze_core::Names,
+        _put: impl FnMut(usize, blaze_core::Stamp),
+    ) -> Option<Result<(), Stopped>> {
+        None
+    }
+
+    /// Whether read-only `Effect::Stamp` (and inline `Effect::Entries` where the platform uses
+    /// bulk listings) can run directly on the calling worker thread without taking `bstd.io.world`.
+    pub(crate) fn has_inline_stamp(&self) -> bool {
+        if self.is_recording() {
+            return false;
+        }
+        if self.inline_files().is_some() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_root_fd().is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Lock-free Linux inline execution of `Effect::Stat` and `Effect::Lstat` directly against
+    /// the pinned root directory descriptor using `statx`, avoiding `bstd.io.world` lock
+    /// contention across parallel workers.
+    #[cfg(target_os = "linux")]
+    pub(super) fn call_linux_inline(
+        &self,
+        cx: &Cx,
+        root_fd: blaze_sys::Fd,
+        effect: impl FnOnce(Tag) -> Effect,
+    ) -> Result<Done, Stopped> {
+        let built = effect(Tag(0));
+        match built {
+            Effect::Stat { ref file, .. } => {
+                blaze_meter::call(blaze_meter::Call::Stat);
+                let done = linux_stat(root_fd, file, true);
+                #[cfg(test)]
+                self.counted(|seen| &seen.inline);
+                Ok(done)
+            }
+            Effect::Lstat { ref file, .. } => {
+                blaze_meter::call(blaze_meter::Call::Stat);
+                let done = linux_stat(root_fd, file, false);
+                #[cfg(test)]
+                self.counted(|seen| &seen.inline);
+                Ok(done)
+            }
+            other => {
+                let mut world = self.lock_urgent();
+                let stamped = stamp(&mut world, |tag| {
+                    let mut e = other;
+                    *e.tag_mut() = tag;
+                    e
+                });
+                let tag = stamped.tag();
+                self.hand_over(world, stamped);
+                cx.wait(self, tag, Ends::Once)
+            }
+        }
+    }
+
     /// The tests' view of this world; `None` for a hosted run.
     #[cfg(test)]
     pub(crate) fn seen(&self) -> Option<&Seen> {
@@ -259,7 +462,7 @@ impl Io {
                         Ok(done)
                     }
                     Now::Queue(mut queued) => {
-                        let mut world = self.world().lock();
+                        let mut world = self.lock_urgent();
                         let tag = Tag(world.next);
                         world.next += 1;
                         *queued.tag_mut() = tag;
@@ -268,7 +471,7 @@ impl Io {
                     }
                 };
             }
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             let stamped = stamp(&mut world, |tag| {
                 let mut e = built;
                 *e.tag_mut() = tag;
@@ -288,12 +491,12 @@ impl Io {
                 }
                 Now::Queue(queued) => {
                     let tag = queued.tag();
-                    self.hand_over(self.world().lock(), queued);
+                    self.hand_over(self.lock_urgent(), queued);
                     cx.wait(self, tag, Ends::Once)
                 }
             };
         }
-        let mut world = self.world().lock();
+        let mut world = self.lock_urgent();
         let effect = stamp(&mut world, effect);
         if inline_op(&effect).is_none() {
             let tag = effect.tag();
@@ -309,7 +512,7 @@ impl Io {
             }
             Now::Queue(effect) => {
                 let tag = effect.tag();
-                self.hand_over(self.world().lock(), effect);
+                self.hand_over(self.lock_urgent(), effect);
                 cx.wait(self, tag, Ends::Once)
             }
         }
@@ -369,7 +572,7 @@ impl Io {
             return cx.wait(self, tag, Ends::Once);
         };
         {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             // The effect this write stands for, for the generation and a test's record: its
             // bytes are copied only while a test records what was asked.
             // alloc: none unless a test records (an empty `Vec`, the `Default`, allocates nothing).
@@ -413,7 +616,7 @@ impl Io {
             return Some(Err(stopped));
         }
         let kind = if self.is_recording() {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             let named = file.share();
             stamp(&mut world, |tag| Effect::Read { file: named, at, len, tag }).metered()
         } else {
@@ -452,7 +655,7 @@ impl Io {
             return Some(Err(stopped));
         }
         let kind = if self.is_recording() {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             let asked = name.share();
             stamp(&mut world, |tag| Effect::Entries { dir: asked, tag }).metered()
         } else {
@@ -499,7 +702,7 @@ impl Io {
             return Some(Err(stopped));
         }
         let kind = if self.is_recording() {
-            let mut world = self.world().lock();
+            let mut world = self.lock_urgent();
             // clone: the effect's name, a refcount.
             let named = file.clone();
             stamp(&mut world, |tag| Effect::ReadAll { file: named, tag }).metered()
@@ -542,4 +745,205 @@ impl Io {
             seen.queued_only.store(on, Ordering::Relaxed);
         }
     }
+}
+
+/// Mask of `statx` fields needed by `Stamp` and `Meta` (`TYPE | MODE | MTIME | CTIME | INO | SIZE`),
+/// matching `crates/blaze-core/src/uring.rs::STATX_STAMP`.
+#[cfg(target_os = "linux")]
+const LINUX_STATX_MTIME: u32 = 0x0040;
+#[cfg(target_os = "linux")]
+const LINUX_STATX_CTIME: u32 = 0x0080;
+#[cfg(target_os = "linux")]
+const LINUX_STATX_INO: u32 = 0x0100;
+#[cfg(target_os = "linux")]
+const LINUX_STATX_STAMP: u32 = 0x0001 | 0x0002 | LINUX_STATX_MTIME | LINUX_STATX_CTIME | LINUX_STATX_INO | 0x0200;
+/// `AT_STATX_DONT_SYNC`: read cached kernel inode attributes without triggering a network sync.
+#[cfg(target_os = "linux")]
+const LINUX_AT_STATX_DONT_SYNC: u32 = 0x4000;
+
+#[cfg(target_os = "linux")]
+fn linux_stamp_of_errno(errno: blaze_sys::Errno) -> blaze_core::Stamp {
+    if errno == blaze_sys::Errno::NoEnt || errno == blaze_sys::Errno::NotDir {
+        blaze_core::Stamp::GONE
+    } else {
+        blaze_core::Stamp::UNKNOWN
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_statx_at(dir: blaze_sys::Fd, leaf_with_nul: &[u8]) -> blaze_core::Stamp {
+    use blaze_sys::linux;
+    let Ok(leaf) = core::ffi::CStr::from_bytes_until_nul(leaf_with_nul) else {
+        return blaze_core::Stamp::UNKNOWN;
+    };
+    let flags = linux::AtFlags::NO_FOLLOW | linux::AtFlags::from_bits(LINUX_AT_STATX_DONT_SYNC);
+    let stat = match linux::statx(
+        dir,
+        blaze_sys::Path::new(leaf),
+        flags,
+        linux::StatxMask::from_bits(LINUX_STATX_STAMP),
+    ) {
+        Ok(stat) => stat,
+        Err(errno) => return linux_stamp_of_errno(errno),
+    };
+    if stat.mask & LINUX_STATX_STAMP != LINUX_STATX_STAMP {
+        return blaze_core::Stamp::UNKNOWN;
+    }
+    let ns = |t: &linux::StatxTime| {
+        u64::from_ne_bytes(t.sec.to_ne_bytes())
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(u64::from(t.nsec))
+    };
+    blaze_core::Stamp {
+        ino: stat.ino,
+        size: stat.size,
+        mtime_ns: ns(&stat.mtime),
+        ctime_ns: ns(&stat.ctime),
+        dev: blaze_sys::posix::proc::makedev(stat.dev_major, stat.dev_minor),
+        mode: u32::from(stat.mode),
+    }
+}
+
+/// Lock-free Linux batched `statx` over `names` relative to the pinned root descriptor `root`,
+/// opening each parent directory once per contiguous directory run via `openat(O_PATH)` and
+/// delivering each stamp directly to `put` (zero heap allocation, zero global lock).
+#[cfg(target_os = "linux")]
+fn linux_stamp_into(root: blaze_sys::Fd, names: &blaze_core::Names, mut put: impl FnMut(usize, blaze_core::Stamp)) {
+    use blaze_sys::linux;
+    let count = names.len();
+    let mut parent_buf = [0u8; 4096];
+    let mut parent_len: usize = 0;
+    let mut has_parent = false;
+    let mut dir: Result<Option<blaze_sys::posix::io::OwnedFd>, blaze_core::Stamp> = Ok(None);
+    for at in 0..count {
+        let name = names.with_nul(at);
+        let (up, leaf) = match name.iter().rposition(|&b| b == b'/') {
+            Some(slash) => match name.split_at_checked(slash) {
+                Some((head, tail)) => match tail.get(1..) {
+                    Some(rest) => (head, rest),
+                    None => (head, tail),
+                },
+                None => (&[][..], name),
+            },
+            None => (&[][..], name),
+        };
+        let same_parent = has_parent && parent_buf.get(..parent_len) == Some(up);
+        if !same_parent {
+            has_parent = true;
+            if up.is_empty() {
+                parent_len = 0;
+                dir = Ok(None);
+            } else if let Some((head, tail)) = parent_buf.split_at_mut_checked(up.len())
+                && let Some((nul, _)) = tail.split_first_mut()
+            {
+                head.copy_from_slice(up);
+                *nul = 0;
+                parent_len = up.len();
+                let opened = match parent_buf.get(..=up.len()) {
+                    Some(slice) => match core::ffi::CStr::from_bytes_with_nul(slice) {
+                        Ok(cstr) => linux::openat(
+                            root,
+                            blaze_sys::Path::new(cstr),
+                            linux::OpenFlags::PATH | linux::OpenFlags::DIRECTORY | linux::OpenFlags::CLOSE_ON_EXEC,
+                            0,
+                        )
+                        .map(Some)
+                        .map_err(linux_stamp_of_errno),
+                        Err(_) => Err(blaze_core::Stamp::UNKNOWN),
+                    },
+                    None => Err(blaze_core::Stamp::UNKNOWN),
+                };
+                dir = opened;
+            } else {
+                parent_len = 0;
+                has_parent = false;
+                dir = Err(blaze_core::Stamp::UNKNOWN);
+            }
+        }
+        let stamp = match &dir {
+            Ok(None) => linux_statx_at(root, leaf),
+            Ok(Some(fd)) => linux_statx_at(fd.fd(), leaf),
+            Err(stamp) => *stamp,
+        };
+        put(at, stamp);
+    }
+}
+
+/// Lock-free Linux single-path `statx` (`Effect::Stat` when `follow`, `Effect::Lstat` otherwise),
+/// matching `crates/blaze-core/src/uring/files.rs::statted`.
+#[cfg(target_os = "linux")]
+fn linux_stat(root: blaze_sys::Fd, file: &FileName, follow: bool) -> Done {
+    use blaze_sys::linux;
+    let op = if follow { blaze_core::EffectKind::Stat } else { blaze_core::EffectKind::Lstat };
+    let raw = file.as_str().as_bytes();
+    let mut stack = [0u8; 4096];
+    let Some((head, tail)) = stack.split_at_mut_checked(raw.len()) else {
+        return Done::Failed(blaze_core::IoError::from(blaze_core::IoFault {
+            op,
+            code: Some(blaze_core::OsCode(i32::from(blaze_sys::Errno::NameTooLong.raw()))),
+            path: Some(file.share()),
+        }));
+    };
+    let Some((nul, _)) = tail.split_first_mut() else {
+        return Done::Failed(blaze_core::IoError::from(blaze_core::IoFault {
+            op,
+            code: Some(blaze_core::OsCode(i32::from(blaze_sys::Errno::NameTooLong.raw()))),
+            path: Some(file.share()),
+        }));
+    };
+    head.copy_from_slice(raw);
+    *nul = 0;
+    let Some(slice) = stack.get(..=raw.len()) else {
+        return Done::Failed(blaze_core::IoError::from(blaze_core::IoFault {
+            op,
+            code: Some(blaze_core::OsCode(i32::from(blaze_sys::Errno::NameTooLong.raw()))),
+            path: Some(file.share()),
+        }));
+    };
+    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(slice) else {
+        return Done::Failed(blaze_core::IoError::from(blaze_core::IoFault {
+            op,
+            code: Some(blaze_core::OsCode(i32::from(blaze_sys::Errno::Inval.raw()))),
+            path: Some(file.share()),
+        }));
+    };
+    let flags = if follow {
+        linux::AtFlags::from_bits(LINUX_AT_STATX_DONT_SYNC)
+    } else {
+        linux::AtFlags::NO_FOLLOW | linux::AtFlags::from_bits(LINUX_AT_STATX_DONT_SYNC)
+    };
+    let stat = match linux::statx(
+        root,
+        blaze_sys::Path::new(cstr),
+        flags,
+        linux::StatxMask::from_bits(LINUX_STATX_STAMP),
+    ) {
+        Ok(stat) => stat,
+        Err(blaze_sys::Errno::NoEnt) => return Done::Stat(None),
+        Err(errno) => {
+            return Done::Failed(blaze_core::IoError::from(blaze_core::IoFault {
+                op,
+                code: Some(blaze_core::OsCode(i32::from(errno.raw()))),
+                path: Some(file.share()),
+            }));
+        }
+    };
+    let time = |t: &linux::StatxTime, bit: u32| -> u64 {
+        match (stat.mask & bit != 0, u64::try_from(t.sec)) {
+            (true, Ok(seconds)) => seconds.saturating_mul(1_000_000_000).saturating_add(u64::from(t.nsec)),
+            _ => 0,
+        }
+    };
+    let modified_ns = time(&stat.mtime, LINUX_STATX_MTIME);
+    let changed_ns = time(&stat.ctime, LINUX_STATX_CTIME);
+    let ino = if stat.mask & LINUX_STATX_INO != 0 { stat.ino } else { 0 };
+    let dev = blaze_sys::posix::proc::makedev(stat.dev_major, stat.dev_minor);
+    Done::Stat(Some(blaze_core::Meta {
+        len: stat.size,
+        dir: stat.is_dir(),
+        modified_ns,
+        changed_ns,
+        ino,
+        dev,
+    }))
 }

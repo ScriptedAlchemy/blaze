@@ -2,8 +2,8 @@
 //!
 //! Connects the source compiler's whole-program code-record walk (`engine_export.rs`) to the
 //! retained coordinator (`blaze-dist-local`) and content-addressed cache server (`blaze-serve`)
-//! when `BLAZE_DIST_SOCKET` is set in the command's environment. Release export needs an
-//! LLVM and fold pipeline in the worker before it can publish distributed release records.
+//! when `BLAZE_DIST_SOCKET` is set in the command's environment. Distributed release export
+//! is refused at the CLI boundary while the distributed dev path is the supported contract.
 //!
 //! Each workspace crate is scheduled as its own content-addressed `Unit` in topological order:
 //! - Concrete non-generic runnable functions of that crate form the canonical sorted `Unit::names`
@@ -60,9 +60,6 @@ use crate::run_ids::RunIds;
 pub(crate) mod reach;
 pub(crate) mod reach_inputs;
 
-#[cfg(feature = "llvm")]
-pub(crate) mod prepared;
-
 /// Coordinator Unix socket environment variable.
 const SOCKET_VAR: &str = "BLAZE_DIST_SOCKET";
 /// Cache server `host:port` environment variable.
@@ -92,8 +89,6 @@ pub(crate) const KIND_POINTER: u8 = 1;
 /// Typed refusal from parsing distributed settings or running distributed units.
 #[derive(Debug)]
 pub(crate) enum DistError {
-    /// The worker has no LLVM or fold emitter for distributed release export.
-    ReleaseBackendUnavailable,
     /// A test result selector has an invalid scope, is missing its directory, or names no planned unit.
     BadResultGate { shown: AString<'static> },
     /// A distributed option was supplied without `BLAZE_DIST_SOCKET`.
@@ -130,9 +125,6 @@ pub(crate) enum DistError {
 impl fmt::Display for DistError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DistError::ReleaseBackendUnavailable => {
-                write!(f, "the distributed build failed: `blaze export --release` requires LLVM emission and folding in the distributed worker (engine_dist.rs)")
-            }
             DistError::BadResultGate { shown } => {
                 write!(f, "the distributed build failed: {}", shown.as_str())
             }
@@ -1009,7 +1001,7 @@ struct UnitExecutor<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgram<'b>>> {
     plan: &'a CratePlan<'a>,
     ids: &'a RunIds<'b>,
     builder: &'a Builder,
-    maker: &'a mut Maker<'b, crate::run_ids::Runnable, T>,
+    maker: &'a mut Maker<'b, crate::code_pool::PoolGrant<crate::run_ids::Runnable>, T>,
     store: &'a mut DistStore<'s, 'm, D>,
     roots: &'a ProductRoots<'a>,
     scratch_alloc: Alloc<'a>,
@@ -1059,6 +1051,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                 let _ = write!(s, "item not runnable: {why}");
                 DistError::Compile { shown: s }
             })?;
+            let proof = crate::code_pool::PoolGrant::wrap(proof);
             self.store.clear_tracking();
             let mut walk = Walk::new_in(self.scratch_alloc);
             walk.root::<RunError>((item.tabled, item.name.as_slice()), MOST_WALKED).map_err(|why| {
@@ -1159,6 +1152,7 @@ impl<'b, D: Driver, T: Typing<RecordsProgram<'b>>> Granted for UnitExecutor<'_, 
                     DistError::Compile { shown: s }
                 })?
             };
+        let proof = crate::code_pool::PoolGrant::wrap(proof);
             match walk.one_observed(
                 row,
                 self.ids,
@@ -1245,7 +1239,7 @@ pub(crate) fn run_distributed<'a, 'b, 's, 'm, D: Driver, T: Typing<RecordsProgra
     program_crate_name: &str,
     ids: &'a RunIds<'b>,
     builder: &'a Builder,
-    maker: &'a mut Maker<'b, crate::run_ids::Runnable, T>,
+    maker: &'a mut Maker<'b, crate::code_pool::PoolGrant<crate::run_ids::Runnable>, T>,
     store: &'a mut DistStore<'s, 'm, D>,
     roots: &'a ProductRoots<'a>,
     native_image: blaze_drive::Key,

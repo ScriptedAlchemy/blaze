@@ -7,11 +7,13 @@
 //! checker identity comes from its container, kind and name ([`Keys::member`]).
 //! Its source identity is its member-row key ([`Keys::source_member`]).
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
+
+use crate::guarded::Covariant;
 
 /// What a member of a trait or impl is: what its key is made from beside its name. Ordered (in
 /// the order written) so a body that names one sorts (`project::BodyRef`).
@@ -66,7 +68,7 @@ pub struct Keys {
     /// The kind of each item declared in a body ([`Keys::local`]): the names library keys no
     /// such item and holds no outline entry for it, so what it is is told here, beside its
     /// origin, and never guessed from a missing entry.
-    locals: HashMap<ItemKey, super::locals::LocalKind, Alloc<'static>>,
+    locals: Covariant<'static, Map<ItemKey, super::locals::LocalKind>>,
 }
 
 /// The checker key of a library key: its first 16 bytes.
@@ -89,7 +91,7 @@ impl Keys {
 
     /// Creates a key map whose backing tables live in `alloc` (e.g. a body's resettable scratch).
     pub fn new_in(alloc: Alloc<'static>) -> Keys {
-        Keys { origins: super::rows::Rows::new_in(alloc), locals: HashMap::new_in(alloc) }
+        Keys { origins: super::rows::Rows::new_in(alloc), locals: Covariant::new(Map::new(), alloc) }
     }
 
     /// Resets all filed keys to empty while retaining bounded backing allocations for reuse.
@@ -97,14 +99,16 @@ impl Keys {
         self.origins.clear();
         self.locals.clear();
         if self.locals.capacity() > 256 {
-            self.locals.shrink_to(64);
+            with alloc = self.locals.get().1 {
+                self.locals.shrink_to(64);
+            }
         }
     }
 
     /// Rebinds the per-body `locals` map to `work` (the body's resettable scratch frame) before
     /// checking a body over a stretch-reused [`Keys`].
     pub(super) fn begin_body_reuse(&mut self, work: Alloc<'static>) {
-        self.locals = HashMap::new_in(work);
+        self.locals = Covariant::new(Map::new(), work);
     }
 
     /// Removes every body-local key filed during the body check from `origins` and swaps `locals`
@@ -114,7 +118,7 @@ impl Keys {
         for &ck in self.locals.keys() {
             self.origins.remove(&ck);
         }
-        self.locals = HashMap::new_in(heads_alloc);
+        self.locals = Covariant::new(Map::new(), heads_alloc);
     }
 
     /// Every body-local checker key filed by [`Keys::local`] during the current body check.
@@ -148,6 +152,35 @@ impl Keys {
         self.origins.contains_key(&k).then_some(k)
     }
 
+    /// Files and returns the checker key library item `lib` is asked by ([`asked_key`]): for a
+    /// library-keyed member of a trait or impl (`Future::poll`, `IntoFuture::into_future`,
+    /// `Coroutine::resume`), files both its container's `Origin::Item` and the member's
+    /// `Origin::Member` so subsequent `resolve_instance` / `assoc_parent` queries never observe
+    /// an unfiled member key and misresolve a trait method to itself.
+    pub fn file_asked_key<'n, S: super::source::NamesSource<'n>>(&self, names: S, lib: LibKey) -> ItemKey {
+        let Some((owner, name)) = names.member_owner(lib) else {
+            return self.item(lib).unwrap_or_else(|_| checker_of(lib));
+        };
+        let mut kind = None;
+        names.each_member(owner, &mut |m| {
+            if m.key == lib {
+                kind = match m.kind {
+                    blaze_surface::ItemKind::Function => Some(MemberKind::Fn),
+                    blaze_surface::ItemKind::Const => Some(MemberKind::Const),
+                    blaze_surface::ItemKind::TypeAlias => Some(MemberKind::Type),
+                    _ => None,
+                };
+            }
+        });
+        match kind {
+            Some(kind) => {
+                let container = self.item(owner).unwrap_or_else(|_| checker_of(owner));
+                self.member(container, kind, name).unwrap_or_else(|_| member_key(container, kind, name))
+            }
+            None => self.item(lib).unwrap_or_else(|_| checker_of(lib)),
+        }
+    }
+
     /// Files the item `key` declared in a body (front2 locals.rs `Locals::keep`; its key is
     /// derived by nested_exports.rs `local_key`) with what kind of item it is, and returns its
     /// checker key. Its origin is [`Origin::Item`] like a module item's; its kind is read by
@@ -156,14 +189,16 @@ impl Keys {
     /// key is never filed with two kinds.
     pub fn local(&mut self, key: LibKey, kind: super::locals::LocalKind) -> Result<ItemKey, KeyClash> {
         let k = self.item(key)?;
-        self.locals.insert(k, kind);
+        with alloc = self.locals.get().1 {
+            self.locals.insert(k, kind);
+        }
         Ok(k)
     }
 
     /// The kind of the body-local item `key` if [`Keys::local`] filed it; `None` for every
     /// other key.
     pub fn local_kind(&self, key: ItemKey) -> Option<super::locals::LocalKind> {
-        self.locals.get(&key).copied()
+        (*self.locals).get(&key).copied()
     }
 }
 

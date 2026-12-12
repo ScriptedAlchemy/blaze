@@ -20,7 +20,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{ParseIn, String, Vec};
+use blaze_own::{ParseIn, Vec};
 
 use crate::float::parse::{EXP_CLAMP, Number};
 use crate::float::Float;
@@ -512,24 +512,10 @@ impl<'a> Parse<'a> for f32 {
     }
 }
 
-/// A quoted string's text: borrowed from the input when it had no escape, else owned.
-pub enum Unquoted<'a, A: Allocator> {
-    Borrowed(&'a str),
-    Owned(String<A>),
-}
-
-impl<A: Allocator> Unquoted<'_, A> {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Unquoted::Borrowed(text) => text,
-            Unquoted::Owned(text) => text.as_str(),
-        }
-    }
-
-    pub fn is_borrowed(&self) -> bool {
-        matches!(self, Unquoted::Borrowed(_))
-    }
-}
+#[cfg(not(blaze_stage0_rustc))]
+mod quoted;
+#[cfg(not(blaze_stage0_rustc))]
+pub use quoted::{Unquoted, parse_quoted};
 
 /// The body of a `"`-quoted string at the front of `text`, up to the closing quote, and the
 /// offset of its first `\` if any.
@@ -554,87 +540,24 @@ fn quoted_span(text: &str) -> Result<(usize, Option<usize>), ParseError> {
 }
 
 /// A `"`-quoted string with no escape, borrowed from the text. One with an escape is refused
-/// at its `\`: read it with [`parse_quoted_in`].
+/// at its `\`: read it with [`parse_quoted`].
 impl<'a> Parse<'a> for &'a str {
     fn parse(text: &'a str) -> Result<(&'a str, &'a str), ParseError> {
         let (close, escape) = quoted_span(text)?;
         if let Some(at) = escape {
-            return Err(ParseError { at, expected: "a string without escapes (read it with `parse_quoted_in`)" });
+            return Err(ParseError { at, expected: "a string without escapes (read it with `parse_quoted`)" });
         }
         Ok((&text[1..close], &text[close + 1..]))
     }
 }
 
-/// A `"`-quoted string with Rust's escapes (`\n \r \t \\ \0 \" \' \xNN \u{N..}`, the forms
-/// [`Writes::escaped`](crate::Writes::escaped) writes): borrowed when it has none, else
-/// unescaped into a [`String`] in `alloc`.
-pub fn parse_quoted_in<A: Allocator>(text: &str, alloc: A) -> Result<(Unquoted<'_, A>, &str), ParseIn<ParseError>> {
-    let (close, escape) = quoted_span(text).map_err(ParseIn::Invalid)?;
-    let rest = &text[close + 1..];
-    let Some(first) = escape else {
-        return Ok((Unquoted::Borrowed(&text[1..close]), rest));
-    };
-    let body = &text[..close];
-    let mut out = String::try_with_capacity_in(close - 1, alloc).map_err(ParseIn::Refused)?;
-    let push = |out: &mut String<A>, piece: &str| out.try_push_str(piece).map_err(ParseIn::Refused);
-    push(&mut out, &body[1..first])?;
-    let mut i = first;
-    let bytes = body.as_bytes();
-    while i < body.len() {
-        if bytes[i] != b'\\' {
-            let next = body[i..].find('\\').map_or(body.len(), |at| i + at);
-            push(&mut out, &body[i..next])?;
-            i = next;
-            continue;
-        }
-        let bad = |at: usize| ParseIn::Invalid(ParseError { at, expected: "an escape (`\\n \\r \\t \\\\ \\0 \\\" \\' \\xNN \\u{N}`)" });
-        let simple = match bytes.get(i + 1) {
-            Some(b'n') => Some('\n'),
-            Some(b'r') => Some('\r'),
-            Some(b't') => Some('\t'),
-            Some(b'\\') => Some('\\'),
-            Some(b'0') => Some('\0'),
-            Some(b'"') => Some('"'),
-            Some(b'\'') => Some('\''),
-            _ => None,
-        };
-        if let Some(c) = simple {
-            out.try_push(c).map_err(ParseIn::Refused)?;
-            i += 2;
-            continue;
-        }
-        match bytes.get(i + 1) {
-            Some(b'x') => {
-                let hex = body.get(i + 2..i + 4).ok_or_else(|| bad(i))?;
-                let value = u8::from_str_radix_ascii(hex).filter(|&v| v < 0x80).ok_or_else(|| bad(i))?;
-                out.try_push(char::from(value)).map_err(ParseIn::Refused)?;
-                i += 4;
-            }
-            Some(b'u') if bytes.get(i + 2) == Some(&b'{') => {
-                let close = body[i + 3..].find('}').ok_or_else(|| bad(i))?;
-                let hex = &body[i + 3..i + 3 + close];
-                if hex.is_empty() || hex.len() > 6 {
-                    return Err(bad(i));
-                }
-                let (code, rest) = parse_int::<u32>(hex, IntSyntax::HEX).map_err(|_| bad(i))?;
-                let c = match rest.is_empty() {
-                    true => char::from_u32(code).ok_or_else(|| bad(i))?,
-                    false => return Err(bad(i)),
-                };
-                out.try_push(c).map_err(ParseIn::Refused)?;
-                i += 4 + close;
-            }
-            _ => return Err(bad(i)),
-        }
-    }
-    Ok((Unquoted::Owned(out), rest))
-}
-
 /// Two hex digits.
+#[cfg(not(blaze_stage0_rustc))]
 trait FromHexAscii: Sized {
     fn from_str_radix_ascii(text: &str) -> Option<Self>;
 }
 
+#[cfg(not(blaze_stage0_rustc))]
 impl FromHexAscii for u8 {
     fn from_str_radix_ascii(text: &str) -> Option<u8> {
         match parse_int::<u8>(text, IntSyntax::HEX) {

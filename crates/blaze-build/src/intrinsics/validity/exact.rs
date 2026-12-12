@@ -26,7 +26,8 @@
 //!   non-empty array by its element (an array of length 0 always passes); a union always; an
 //!   enum by THE variant the fill selects through its layout's tag encoding
 //!   (`Layouts::variant_of_tag` at the fill's value of the tag's width: a direct tag must equal
-//!   some discriminant, a niche value names its variant or the untagged one) and every field of
+//!   some discriminant, a niche value names its variant or the untagged one, a TBI tag is the
+//!   top byte) and every field of
 //!   that variant; no variant selected (an empty enum, a direct tag no discriminant equals):
 //!   refused.
 //! - **0x01 only**: a reference is also refused when its pointee has an alignment above 1 (the
@@ -100,7 +101,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                 }
                 continue;
             }
-            node @ (PNode::Ref(_, pointee) | PNode::Ptr(_, pointee)) => {
+            node @ (PNode::Ref(_, pointee) | PNode::OutRef(pointee) | PNode::Ptr(_, pointee)) => {
                 if !scalars_hold(check, &l) {
                     return Ok(false);
                 }
@@ -109,7 +110,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                 if p.tail == Tail::Dyn {
                     return Ok(false);
                 }
-                if check == Check::Ones && matches!(node, PNode::Ref(..)) {
+                if check == Check::Ones && matches!(node, PNode::Ref(..) | PNode::OutRef(_)) {
                     let empty = match p.tail {
                         Tail::Sized => p.size == 0,
                         Tail::Slice { stride } => p.size == 0 && stride == 0,
@@ -139,6 +140,8 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                         None
                     }
                     AdtKind::Enum => {
+                        // TBI removes the top byte from pointer fields. For both fills, the
+                        // remaining address bytes give the same null and alignment checks.
                         let v = match l.variants {
                             Variants::Single { index } => Some(index),
                             Variants::Multiple { tag, .. } => layouts.variant_of_tag(id, check.fill(tag.prim.bits())),
@@ -251,6 +254,7 @@ fn inhabited<A: Allocator + Clone>(ty: PTy, layouts: &mut Layouts<A>, cx: &mut L
             | PNode::Str
             | PNode::Never
             | PNode::Ref(..)
+            | PNode::OutRef(_)
             | PNode::Ptr(..)
             | PNode::Slice(_)
             | PNode::FnDef(..)

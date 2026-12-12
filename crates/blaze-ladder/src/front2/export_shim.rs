@@ -16,18 +16,27 @@
 //!   to be resolved via the native image / `dlsym` as before.
 //! - When TWO OR MORE strong Rust exports in the link closure export the same symbol, binding
 //!   refuses cleanly with [`ExportRefused::DefinedTwice`] naming the two smallest keys.
-//! - Weak definitions (`#[linkage = "weak"]`, such as `compiler_builtins`'s fallback wrappers)
-//!   are skipped so they yield to libc/libm and [`super::program::lazy::seam_rules::libm_float_intrinsic`],
-//!   while `compiler_builtins`'s soft-float routines stay bound via [`super::builtins_shim`].
-//!   The Rust outline-atomics initializer is not a C library override: bind it to the
-//!   linked `compiler_builtins` even when its ABI wrapper is weak.
+//! - Weak definitions (`#[linkage = "weak"]`) in non-`compiler_builtins` crates and standard C99
+//!   `libc`/`libm` fallbacks in `compiler_builtins` (`memcpy`, `fma`, `sqrt`, `roundeven`, ..)
+//!   are skipped so they yield to libc/libm and [`super::program::lazy::seam_rules::libm_float_intrinsic`].
+//! - Runtime/builtin symbols owned by `compiler_builtins` that OS libraries do not reliably
+//!   provide (`__*` such as `__rust_enable_lse`, `__rust_mulhc3`/`__rust_multc3`/`__rust_divhc3`/
+//!   `__rust_divtc3`, `__mulsc3`/`__muldc3`/`__divsc3`/`__divdc3`, `__powisf2`/`__powidf2`/
+//!   `__powitf2`, `__aarch64_*` outline-atomic helpers, and non-C99 `*f16`/`*f128`/`fmaximum*`/
+//!   `fminimum*` libm builtins) bind to `compiler_builtins`'s `#[linkage = "weak"]` wrapper when
+//!   no strong Rust export defines them, while `compiler_builtins`'s legalized soft-float routines
+//!   stay bound via [`super::builtins_shim`]. The Rust outline-atomics LSE initializer is retained
+//!   as the fork-specific owner even when its ABI wrapper is weak.
 
 use core::fmt;
 
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::head;
+use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc};
 use blaze_typeck::ItemKey;
+
+use crate::guarded::Covariant;
 
 use super::check::Records;
 use super::heads::{CrateCfg, Store};
@@ -121,7 +130,7 @@ fn declared_identifier<'b>(v: &blaze_lower::View<'b>) -> Option<&'b str> {
 /// `#[rustc_intrinsic]` (which is handled by `intrinsic_rule`, never exported-symbol binding).
 enum DeclAttrs<'a> {
     Intrinsic,
-    LinkName(AString<'a>),
+    LinkName(Covariant<'a, String>),
     Plain,
 }
 
@@ -141,7 +150,7 @@ fn read_decl_attrs<'n, 'a, S: NamesSource<'n>>(
     let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), alloc)
         .map_err(|_| ())?;
     let v = sig.view();
-    let mut link_name: Option<AString<'a>> = None;
+    let mut link_name = None;
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| ())? {
         let a = v.attr(n).map_err(|_| ())?;
         match v.text_at(a.path).map_err(|_| ())?.trim() {
@@ -153,7 +162,9 @@ fn read_decl_attrs<'n, 'a, S: NamesSource<'n>>(
                     Some(values_at),
                     |item| names.attr_value(item, "link_name"),
                     edition,
-                    |res| res.map(|s| own_str(s, alloc)).map_err(|_| ()),
+                    |res| res.map(|s| {
+                        with alloc = alloc { Covariant::new(String::from_str(s), alloc) }
+                    }).map_err(|_| ()),
                 )?;
                 link_name = Some(sym);
             }
@@ -225,21 +236,38 @@ pub fn declares<'n, 'a, S: NamesSource<'n>>(
     let c_variadic = h.c_variadic;
     match read_decl_attrs(names, krate, values_at, h.text, alloc).map_err(|()| attrs_err())? {
         DeclAttrs::Intrinsic => Ok(None),
-        DeclAttrs::LinkName(symbol) => Ok(Some(Declared { lib: h.lib, symbol, params, c_variadic })),
+        DeclAttrs::LinkName(symbol) => Ok(Some(Declared { lib: h.lib, symbol: own_str(symbol.as_str(), alloc), params, c_variadic })),
         DeclAttrs::Plain => Ok(Some(Declared { lib: h.lib, symbol: own_str(ident, alloc), params, c_variadic })),
     }
 }
 
-/// Checks whether candidate function `key` in `krate` strongly exports `symbol` (i.e. has a body,
-/// is not cfg'd out, is not `#[linkage = "weak"]`, matches `sig_shape` when given, and its
-/// effective exported symbol — with `#[export_name]` taking precedence over `#[no_mangle]` per
-/// Reference `[abi.export_name]` — equals `symbol`).
+/// Whether `symbol` is a `compiler_builtins`-owned runtime/builtin symbol without a reliable
+/// OS-library (`libc`/`libm`/`libSystem`) definition, so `export_shim` should fall back to
+/// `compiler_builtins`'s `#[linkage = "weak"]` export when no strong Rust export defines it.
+///
+/// Standard C99 `libc`/`libm` fallbacks (`memcpy`, `fma`, `sqrt`, `roundeven`, etc.) stay
+/// unbound so they yield to system libraries and `seam_rules::libm_float_intrinsic`.
+pub(crate) fn is_compiler_builtins_runtime_symbol(symbol: &str) -> bool {
+    if symbol.starts_with("__") {
+        return true;
+    }
+    symbol.ends_with("f16")
+        || symbol.ends_with("f128")
+        || symbol.starts_with("fmaximum")
+        || symbol.starts_with("fminimum")
+}
+
+/// Checks whether candidate function `key` in `krate` exports `symbol` (i.e. has a body,
+/// is not cfg'd out, is not `#[linkage = "weak"]` unless `allow_weak` is true, matches
+/// `sig_shape` when given, and its effective exported symbol — with `#[export_name]` taking
+/// precedence over `#[no_mangle]` per Reference `[abi.export_name]` — equals `symbol`).
 fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
     names: S,
     krate: usize,
     key: LibKey,
     symbol: &str,
     sig_shape: Option<(usize, bool)>,
+    allow_weak: bool,
     alloc: Alloc<'a>,
 ) -> Result<bool, ExportRefused<'a>> {
     let unread = || ExportRefused::Unread { symbol: own_str(symbol, alloc), krate };
@@ -275,7 +303,7 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
         }
     }
     let mut no_mangle = false;
-    let mut export_name: Option<AString<'a>> = None;
+    let mut export_matches = None;
     let mut weak = false;
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| attrs_err())? {
         let a = v.attr(n).map_err(|_| attrs_err())?;
@@ -288,9 +316,9 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
                     Some(key),
                     |item| names.attr_value(item, "export_name"),
                     edition,
-                    |res| res.map(|s| own_str(s, alloc)).map_err(|_| attrs_err()),
+                    |res| res.map(|s| s == symbol).map_err(|_| attrs_err()),
                 )?;
-                export_name = Some(sym);
+                export_matches = Some(sym);
             }
             "linkage" => {
                 let args = v.text_at(a.args).map_err(|_| attrs_err())?;
@@ -301,15 +329,15 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
             _ => {}
         }
     }
-    // Rust std calls this after discovering LSE at runtime. Only the Rust builtins
-    // provider owns its dispatch flag; libc and C compiler-rt do not export this setter.
-    if weak && !super::builtins_shim::owns_runtime_symbol(names, krate, symbol) {
+    // The tiered search passes `allow_weak` only for compiler-builtins runtime symbols.
+    // The fork additionally keeps the Rust LSE dispatch initializer owned by compiler_builtins.
+    if weak && !allow_weak && !super::builtins_shim::owns_runtime_symbol(names, krate, symbol) {
         return Ok(false);
     }
     // Reference [abi.export_name]: when both `no_mangle` and `export_name` are applied,
     // `export_name` wins.
-    if let Some(ref exported) = export_name {
-        return Ok(exported.as_str() == symbol);
+    if let Some(matches) = export_matches {
+        return Ok(matches);
     }
     if no_mangle {
         return Ok(declared_identifier(&v) == Some(symbol));
@@ -347,14 +375,19 @@ pub fn linked_crates<'n, 'a, S: NamesSource<'n>>(
     Ok(out)
 }
 
-/// Searches `crates` (skipping any crate in `skip`) for a strong Rust `#[no_mangle]` /
-/// `#[export_name]` function exporting `symbol`.
+/// Searches `crates` (skipping any crate in `skip`) for a Rust `#[no_mangle]` / `#[export_name]`
+/// function exporting `symbol`.
+///
+/// When `compiler_builtins_weak` is `false`, only strong definitions are considered across all
+/// searched crates. When `compiler_builtins_weak` is `true`, only `compiler_builtins` crates are
+/// searched and `#[linkage = "weak"]` definitions are accepted.
 fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
     names: S,
     crates: &[usize],
     skip: &[usize],
     symbol: &str,
     sig_shape: Option<(usize, bool)>,
+    compiler_builtins_weak: bool,
     alloc: Alloc<'a>,
 ) -> Result<Option<LibKey>, ExportRefused<'a>> {
     let mut found: Option<LibKey> = None;
@@ -367,7 +400,10 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
         if names.proc_macro(krate).ok_or_else(unread)? {
             continue;
         }
-        let mut candidates: AVec<'_, LibKey> = AVec::new_in(alloc);
+        if compiler_builtins_weak && !super::builtins_shim::is_compiler_builtins_crate(names, krate) {
+            continue;
+        }
+        let mut candidates = Covariant::new(Vec::new(), alloc);
         let listed = names.each_export_candidate(krate, alloc, &mut |key, name, has_no_mangle, has_export_name| {
             // Fast pre-filter: a `#[no_mangle]`-only item can only export its own identifier, so
             // skip it without opening its source file unless its name matches `symbol`.
@@ -380,13 +416,13 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
                     return;
                 }
             }
-            candidates.push(key);
+            with alloc = alloc { candidates.push(key) };
         });
         if !listed {
             return Err(unread());
         }
         for &key in candidates.iter() {
-            if !exports_symbol(names, krate, key, symbol, sig_shape, alloc)? {
+            if !exports_symbol(names, krate, key, symbol, sig_shape, compiler_builtins_weak, alloc)? {
                 continue;
             }
             // Keep the two smallest keys: the refusal names the same pair in any walk order.
@@ -416,10 +452,12 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
 }
 
 /// Searches `crates` (already filtered to non-proc-macro crates in the program's link closure)
-/// for a strong Rust `#[no_mangle]` / `#[export_name]` function exporting `symbol`.
+/// for a strong Rust `#[no_mangle]` / `#[export_name]` function exporting `symbol`, falling back
+/// to `compiler_builtins`'s `#[linkage = "weak"]` wrapper for compiler-runtime symbols
+/// ([`is_compiler_builtins_runtime_symbol`]) when no strong definition exists.
 ///
-/// When `override_crates` is non-empty (explicitly injected host runtime shim crates such as
-/// `blaze_wasm64_pm_shim` for self-compiled wasm64 proc-macros), strong definitions in
+/// When `override_crates` is non-empty (explicitly injected host runtime shim crates for
+/// self-compiled proc-macros), strong definitions in
 /// `override_crates` take precedence over non-override crates. Duplicate strong definitions
 /// *within* `override_crates` or *within* non-override `crates` are still refused with
 /// [`ExportRefused::DefinedTwice`].
@@ -437,11 +475,17 @@ pub fn definition_in<'n, 'a, S: NamesSource<'n>>(
     alloc: Alloc<'a>,
 ) -> Result<Option<LibKey>, ExportRefused<'a>> {
     if !override_crates.is_empty()
-        && let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, alloc)?
+        && let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, false, alloc)?
     {
         return Ok(Some(found));
     }
-    definition_in_tier(names, crates, override_crates, symbol, sig_shape, alloc)
+    if let Some(found) = definition_in_tier(names, crates, override_crates, symbol, sig_shape, false, alloc)? {
+        return Ok(Some(found));
+    }
+    if is_compiler_builtins_runtime_symbol(symbol) {
+        return definition_in_tier(names, crates, &[], symbol, sig_shape, true, alloc);
+    }
+    Ok(None)
 }
 
 /// The strong Rust definition exporting `symbol` in the link closure of `roots`, if any.

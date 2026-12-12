@@ -22,6 +22,8 @@ use core::alloc::Allocator;
 use core::fmt::{self, Write as _};
 
 use blaze_own::String;
+use blaze_own::cap::Vec;
+use crate::guarded::guard;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
 /// The longest name printed: 1 MiB.
@@ -33,10 +35,11 @@ pub trait TypeNames {
     /// `true`; `false` when the item has no path this world can give (`out` not called).
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool;
 
-    /// Gives the text of `name` (an associated type's, in `dyn Iterator<Item = u8>`) to `out`
-    /// and says `true`. The default: `false`, and such a `dyn` type is refused naming the name.
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        let _ = (name, out);
+    /// Gives the text of associated type `name` declared by `trait_` (as in
+    /// `dyn Iterator<Item = u8>`) to `out` and says `true`. The default: `false`, and such a
+    /// `dyn` type is refused naming the trait and name.
+    fn assoc_type_name(&self, trait_: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        let _ = (trait_, name, out);
         false
     }
 
@@ -65,7 +68,7 @@ pub enum TypeNameError {
     /// The names gave no path for this item.
     NoPath { item: ItemKey },
     /// The names gave no text for this associated type's name.
-    NoName { name: Name },
+    NoName { trait_: ItemKey, name: Name },
     /// A node a ground type does not hold (a parameter, an alias, an opaque type, a hole), or a
     /// form not printed (a pattern type, an enum-valued const argument): named.
     NotGround { ty: PTy, what: &'static str },
@@ -92,7 +95,9 @@ impl fmt::Display for TypeNameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TypeNameError::NoPath { item } => write!(f, "the name of a type: item {:#x} has no path to print", item.0),
-            TypeNameError::NoName { name } => write!(f, "the name of a type: associated type name {:#x} has no text to print", name.0),
+            TypeNameError::NoName { trait_, name } => {
+                write!(f, "the name of a type: associated type name {:#x} of trait {:#x} has no text to print", name.0, trait_.0)
+            }
             TypeNameError::NotGround { ty, what } => write!(f, "the name of type {}: {what}", ty.0),
             TypeNameError::PastTable { ty } => write!(f, "the name of a type: type {} is past the ground table", ty.0),
             TypeNameError::TooLong => write!(f, "the name of a type: longer than {MAX_TEXT} bytes"),
@@ -108,50 +113,54 @@ enum Piece {
     Ty(PTy),
     Text(&'static str),
     Path(ItemKey),
-    Name(Name),
+    AssocName(ItemKey, Name),
 }
 
 /// `ty` (of ground table `tys`) printed as `type_name` prints it, in `alloc`.
 pub fn type_name_text<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, names: &dyn TypeNames, alloc: A) -> Result<String<A>, TypeNameError> {
     let mut out = String::new_in(alloc);
-    let mut stack: Vec<Piece, A> = Vec::new_in(alloc);
-    // One node's pieces in reading order, pushed onto `stack` reversed.
-    let mut seq: Vec<Piece, A> = Vec::new_in(alloc);
-    stack.push(Piece::Ty(ty));
-    while let Some(piece) = stack.pop() {
-        match piece {
-            Piece::Text(t) => out.push_str(t),
-            Piece::Path(item) => {
-                if !names.item_path(item, &mut |p| out.push_str(p)) {
-                    return Err(TypeNameError::NoPath { item });
+    let erased = blaze_own::Erased::new(alloc);
+    let cap_alloc = erased.handle();
+    with alloc = cap_alloc {
+        let mut stack = guard(Vec::new(), cap_alloc);
+        // One node's pieces in reading order, pushed onto `stack` reversed.
+        let mut seq = guard(Vec::new(), cap_alloc);
+        stack.0.push(Piece::Ty(ty));
+        while let Some(piece) = stack.0.pop() {
+            match piece {
+                Piece::Text(t) => out.push_str(t),
+                Piece::Path(item) => {
+                    if !names.item_path(item, &mut |p| out.push_str(p)) {
+                        return Err(TypeNameError::NoPath { item });
+                    }
+                }
+                Piece::AssocName(trait_, name) => {
+                    if !names.assoc_type_name(trait_, name, &mut |p| out.push_str(p)) {
+                        return Err(TypeNameError::NoName { trait_, name });
+                    }
+                }
+                Piece::Ty(t) => {
+                    seq.0.clear();
+                    node(tys, t, &mut out, &mut seq.0)?;
+                    for &p in seq.0.iter().rev() {
+                        stack.0.push(p);
+                    }
                 }
             }
-            Piece::Name(name) => {
-                if !names.name_text(name, &mut |p| out.push_str(p)) {
-                    return Err(TypeNameError::NoName { name });
-                }
-            }
-            Piece::Ty(t) => {
-                seq.clear();
-                node(tys, t, &mut out, &mut seq)?;
-                for &p in seq.iter().rev() {
-                    stack.push(p);
-                }
+            if out.len() > MAX_TEXT {
+                return Err(TypeNameError::TooLong);
             }
         }
-        if out.len() > MAX_TEXT {
-            return Err(TypeNameError::TooLong);
-        }
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// Writes `t`'s leaves straight into `out`, or puts its pieces in `seq` in reading order.
-fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<Piece, A>) -> Result<(), TypeNameError> {
+fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<Piece>) -> Result<(), TypeNameError> using alloc: blaze_own::Alloc<'_> {
     let past = TypeNameError::PastTable { ty: t };
     let list = |l| tys.list(l).map_err(|_| past);
     let not = |what| Err(TypeNameError::NotGround { ty: t, what });
-    let text = |seq: &mut Vec<Piece, A>, s: &'static str| seq.push(Piece::Text(s));
+    let text = |seq: &mut Vec<Piece>, s: &'static str| seq.push(Piece::Text(s));
     match *tys.get(t).ok_or(past)? {
         PNode::Bool => out.push_str("bool"),
         PNode::Char => out.push_str("char"),
@@ -196,6 +205,10 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
         }
         PNode::Ref(m, p) => {
             text(seq, if m == Mutbl::Mut { "&mut " } else { "&" });
+            seq.push(Piece::Ty(p));
+        }
+        PNode::OutRef(p) => {
+            text(seq, "&out ");
             seq.push(Piece::Ty(p));
         }
         PNode::Ptr(m, p) => {
@@ -280,11 +293,11 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
                             }
                             let mut k = a.len();
                             for &q in preds.iter().skip(1) {
-                                if let Some(PNode::ExProj { name, term, .. }) = tys.get(q) {
+                                if let Some(PNode::ExProj { trait_, name, term, .. }) = tys.get(q) {
                                     if k > 0 {
                                         text(seq, ", ");
                                     }
-                                    seq.push(Piece::Name(*name));
+                                    seq.push(Piece::AssocName(*trait_, *name));
                                     text(seq, " = ");
                                     seq.push(Piece::Ty(*term));
                                     k += 1;
@@ -346,7 +359,7 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
 }
 
 /// `<a, b>` after a path, nothing for no arguments.
-fn args<A: Allocator>(seq: &mut Vec<Piece, A>, list: &[PTy]) {
+fn args(seq: &mut Vec<Piece>, list: &[PTy]) using alloc: blaze_own::Alloc<'_> {
     if list.is_empty() {
         return;
     }

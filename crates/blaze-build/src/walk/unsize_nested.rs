@@ -76,7 +76,7 @@ fn offset_by((p, off): (Value, i32), by: u32) -> Result<(Value, i32), BuildError
     Ok((p, off))
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Adjustment `n` of `e`, an unsizing of the value on top (a thin or wide pointer, or a
     /// struct holding one, any depth): the target value is built in a fresh temporary: the
     /// other fields moved to their offsets in the target, then the pointer's two words.
@@ -188,11 +188,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             let ls = self.layout(s).map_err(|error| Self::ty_err(e, error))? as usize;
             let lt = self.layout(t).map_err(|error| Self::ty_err(e, error))? as usize;
-            if self.layouts[ls].is_union || self.layouts[lt].is_union {
+            if self.layouts.0[ls].is_union || self.layouts.0[lt].is_union {
                 return Err(refused(e, Some(key), "an unsizing through a union (its fields overlap: no one field is coerced)"));
             }
             let (Shape::Fields { first: fs, len: ls_len }, Shape::Fields { first: ft, len: lt_len }) =
-                (self.layouts[ls].shape, self.layouts[lt].shape)
+                (self.layouts.0[ls].shape, self.layouts.0[lt].shape)
             else {
                 return Err(refused(e, Some(key), "an unsizing through an enum (only a struct's one field is coerced)"));
             };
@@ -202,9 +202,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             let mut step: Option<(PTy, PTy, u32, u32)> = None;
             for j in 0..ls_len {
                 let (is, it) = ((fs + j) as usize, (ft + j) as usize);
-                let (fty_s, fty_t) = (self.layout_field_tys[is], self.layout_field_tys[it]);
-                let (_, os, rs) = self.layout_fields[is];
-                let (_, ot, rt) = self.layout_fields[it];
+                let (fty_s, fty_t) = (self.layout_field_tys.0[is], self.layout_field_tys.0[it]);
+                let (_, os, rs) = self.layout_fields.0[is];
+                let (_, ot, rt) = self.layout_fields.0[it];
                 if fty_s == fty_t {
                     // The same type on both sides: moved unchanged, offset to offset.
                     if let Some((src, dst)) = at {
@@ -265,12 +265,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             };
             let (types, last_ty) = (adt.types, last.ty);
             let full = || malformed("a struct's arguments past the ground table");
-            let mut args: blaze_own::Vec<PTy, A> = blaze_own::Vec::new_in(self.alloc);
-            args.extend_from_slice(self.ground.view().list(lf).map_err(|_| full())?);
-            let tf = ground(types, last_ty, &args, self.ground, self.scratch, self.adts.facts())?;
-            args.clear();
-            args.extend_from_slice(self.ground.view().list(lg).map_err(|_| full())?);
-            let tg = ground(types, last_ty, &args, self.ground, self.scratch, self.adts.facts())?;
+            let mut args = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+            with alloc = self.cap_alloc {
+                args.0.extend_from_slice(self.ground.view().list(lf).map_err(|_| full())?);
+            }
+            let tf = ground(types, last_ty, &args.0, self.ground, self.scratch, self.adts.facts())?;
+            args.0.clear();
+            with alloc = self.cap_alloc {
+                args.0.extend_from_slice(self.ground.view().list(lg).map_err(|_| full())?);
+            }
+            let tg = ground(types, last_ty, &args.0, self.ground, self.scratch, self.adts.facts())?;
             f = tf;
             g = tg;
         }
@@ -317,7 +321,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             (PNode::Dynamic(_), _, _) | (_, _, Some(_)) => return Err(malformed("an unsizing of a trait object to other than a trait object")),
             (_, PNode::Dynamic(_), None) => {
                 let (principal, args) = self.principal(e, to)?.unwrap_or((crate::vtable::AUTO_ONLY_PRINCIPAL, blaze_typeck::List::EMPTY));
-                self.vtable_addr(crate::vtable::VtableRef { concrete: from, principal, args })?
+                self.vtable_addr(crate::vtable::VtableRef { concrete: from, principal, args, slot_mask: None })?
             }
             _ => return Err(refused(e, None, "an unsizing whose pointer's pointee changes to other than a slice or a trait object")),
         })

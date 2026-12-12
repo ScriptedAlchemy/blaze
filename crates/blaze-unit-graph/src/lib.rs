@@ -1,5 +1,5 @@
 //! The unit graph: which crates a request compiles, and with which features and cfgs, by
-//! cargo's documented rules, without running cargo (docs/v2/plan/design/units.md).
+//! cargo's documented rules, without running cargo (docs/plan/design/units.md).
 //!
 //! A *unit* is one crate compiled once: a package's library, proc macro, binary, build script or
 //! test harness, for the target or for the host, with one feature set. A package appears once
@@ -13,7 +13,7 @@
 //! on disk, never guessed); at the end, [`Pass::Done`] with the whole graph, or
 //! [`Pass::Partial`] when a manifest it reached was answered `None`: a [`PartialGraph`] names
 //! the missing packages and holds no units, so nothing compiles a graph that lacks a
-//! dependency (docs/v2/plan/design/states.md, 35).
+//! dependency (docs/plan/design/states.md, 35).
 //!
 //! ```compile_fail
 //! // A partial graph has no units to compile.
@@ -138,11 +138,11 @@ use blaze_manifest::lock::LockId;
 use blaze_own::{AVec, Alloc, String};
 use edition::PackageEdition;
 
-/// A package's `CARGO_PKG_*` metadata: its home is blaze-manifest's layout (meta.rs).
-pub use blaze_manifest::layout::{PackageMeta, PackageMetaVars};
+/// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
+pub use blaze_manifest::layout::{ArtifactKind, ArtifactSpec, DepKind, PackageMeta, PackageMetaVars};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
-pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, Package, Platform, Resolver, TargetDesc};
+pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, OutsidePatch, Package, Platform, Resolver, TargetDesc};
 pub use resolve::{Resolution, ignores_profile_panic};
 pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 
@@ -357,6 +357,10 @@ pub enum UnitError<'a> {
     /// [`DepSource::OutsideAnchor`]), and nothing answered the lock entry it names: the
     /// layout found that package nowhere it can read.
     PathOutsideAnchor { package: Text<'a>, dep: Text<'a>, path: Text<'a> },
+    /// A selected unit depends on a `-Z bindeps` artifact dependency (`artifact = ...`), which
+    /// blaze does not build yet. Unrelated workspace members still resolve and build cleanly;
+    /// only a graph reaching this edge fails narrowly, naming the crate, dependency, and kind.
+    ArtifactDependency { package: Text<'a>, dep: Text<'a>, kind: DepKind, artifact: ArtifactSpec<'a> },
 }
 
 impl fmt::Display for UnitError<'_> {
@@ -374,9 +378,64 @@ impl fmt::Display for UnitError<'_> {
             UnitError::RootUnanswered { root } => write!(f, "the root package {} was not answered with its manifest", root.0),
             UnitError::PathOutsideAnchor { package, dep, path } => write!(
                 f,
-                "`{package}`'s dependency `{dep}` is `path = \"{path}\"`, which leaves the folder blaze reads the workspace under (its root's folder), \
-                 so no manifest of it was read: a path package outside the workspace's folder is not read yet (agents/feature-requests.md, 2026-11-27)"
+                "`{package}`'s dependency `{dep}` is `path = \"{path}\"`, which leaves the anchor folder blaze reads under, \
+                 so no manifest of it was read: start blaze in an enclosing folder and pass this workspace's path or `--manifest-path <workspace>/Cargo.toml`"
             ),
+            UnitError::ArtifactDependency { package, dep, kind, artifact } => {
+                let table = match kind {
+                    DepKind::Normal => "dependencies",
+                    DepKind::Dev => "dev-dependencies",
+                    DepKind::Build => "build-dependencies",
+                };
+                f.write_str("package `")?;
+                f.write_str(package.as_str())?;
+                f.write_str("` depends on `")?;
+                f.write_str(dep.as_str())?;
+                f.write_str("` via `-Z bindeps` artifact dependency (`[")?;
+                f.write_str(table)?;
+                f.write_str("]`: ")?;
+                if let [only] = artifact.kinds.as_slice() {
+                    f.write_str("artifact = \"")?;
+                    match only {
+                        ArtifactKind::Bin => f.write_str("bin")?,
+                        ArtifactKind::BinName(name) => {
+                            f.write_str("bin:")?;
+                            f.write_str(name.as_str())?;
+                        }
+                        ArtifactKind::Cdylib => f.write_str("cdylib")?,
+                        ArtifactKind::Staticlib => f.write_str("staticlib")?,
+                    }
+                    f.write_str("\"")?;
+                } else {
+                    f.write_str("artifact = [")?;
+                    for (i, k) in artifact.kinds.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("\"")?;
+                        match k {
+                            ArtifactKind::Bin => f.write_str("bin")?,
+                            ArtifactKind::BinName(name) => {
+                                f.write_str("bin:")?;
+                                f.write_str(name.as_str())?;
+                            }
+                            ArtifactKind::Cdylib => f.write_str("cdylib")?,
+                            ArtifactKind::Staticlib => f.write_str("staticlib")?,
+                        }
+                        f.write_str("\"")?;
+                    }
+                    f.write_str("]")?;
+                }
+                if artifact.lib {
+                    f.write_str(", lib = true")?;
+                }
+                if let Some(target) = &artifact.target {
+                    f.write_str(", target = \"")?;
+                    f.write_str(target.as_str())?;
+                    f.write_str("\"")?;
+                }
+                f.write_str("), which blaze does not build yet")
+            }
         }
     }
 }

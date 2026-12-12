@@ -1363,7 +1363,7 @@ class CalledHeadQualification(unittest.TestCase):
         for other in (
             {"called_heads": "yes"}, {"args": ["--release"]}, {"profile": "release"},
             {"program": "other"}, {"run": ["12"]}, {"faults": True}, {"release_fold": True},
-            {"cache_overlap": True}, {"dev_latency": True}, {"module_builder": sys.executable},
+            {"cache_overlap": True}, {"dev_latency": True},
             {"project": "/other-fixture"}, {"cores": None},
         ):
             with self.subTest(other=other), self.assertRaises(e.Failed):

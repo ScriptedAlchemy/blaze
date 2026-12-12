@@ -1,6 +1,6 @@
 //! Findings placed when printed (drive.md; rule 71): a finding holds its item's
 //! start and an item-relative range; its frame (or line) is drawn here by blaze-report, from the
-//! file's text, and nowhere else. And the profile (rule 17): written to `.blaze/v2/profile.txt`
+//! file's text, and nowhere else. And the profile (rule 17): written to `.blaze/profile.txt`
 //! on every command, its summary line on stderr under `--stats`.
 
 use blaze_drive::condition::OVER_CAP_RULE;
@@ -93,6 +93,10 @@ pub struct Shown<'f> {
     /// counts them beside the items not checked for their own causes (main.rs `close`), so it
     /// never reads better than the truth.
     pub behind: crate::not_checked::Behind,
+    /// Invoked subcommand and relevant user flags/passthrough args (without leading `"blaze "`),
+    /// e.g. `"test"`, `"run -- seize"`, `"build -p app"`. Threaded into remedy hints and hashed
+    /// into [`Shown::presentation`].
+    pub command: &'f str,
 }
 
 impl<'f> Shown<'f> {
@@ -119,6 +123,7 @@ impl<'f> Shown<'f> {
             each: false,
             verbose: false,
             behind: crate::not_checked::Behind::default(),
+            command: "check",
         }
     }
 
@@ -139,7 +144,7 @@ impl<'f> Shown<'f> {
     }
 
     pub(crate) fn presentation(&self, tools: &blaze_engine::Tools) -> blaze_ids::ContentId {
-        let mut h = blaze_ids::Hasher::new("blaze-cli rendered presentation 1");
+        let mut h = blaze_ids::Hasher::new("blaze-cli rendered presentation 2");
         for tool in &tools.0 {
             h.update(&tool.0.0);
         }
@@ -148,7 +153,8 @@ impl<'f> Shown<'f> {
         if self.view == View::Person && caps.form == Form::Frames && caps.hyperlinks {
             h.part(self.root.as_bytes());
         }
-        h.part(self.lints.name().as_bytes())
+        h.part(self.command.as_bytes())
+            .part(self.lints.name().as_bytes())
             .update(&[self.view as u8, self.each as u8, self.verbose as u8, self.quiet as u8, caps.form as u8,
                 caps.colour as u8, caps.curly as u8, caps.underline_colour as u8,
                 caps.hyperlinks as u8, caps.unicode as u8, caps.background as u8])
@@ -202,7 +208,7 @@ fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar:
             let name = core::str::from_utf8(message).map_err(|_| CliError::Text { what: "a finding's message is not UTF-8" })?;
             Some(Change { start, end, insert: "", reason: HelpKind::ToolchainLine, args: [name, ""], given: 1 })
         }
-        (Area::Cli, crate::unused_deps::UNUSED_DEPENDENCY) => {
+        (Area::Cli, crate::unused_deps::UNUSED_DEPENDENCY | crate::unused_deps::UNUSED_DEPENDENCY_WARN) => {
             crate::unused_deps::line_deletion_fix(text, start, end, message).map(|(line_start, line_end, dep_key)| {
                 Change { start: line_start, end: line_end, insert: "", reason: HelpKind::UnusedDependencyLine, args: [dep_key, ""], given: 1 }
             })
@@ -611,7 +617,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
         let (file, one, held, placing) = (&scratch.file, &mut scratch.one, &mut scratch.held, &mut scratch.placing);
         let placed = crate::work::unwinding(|| -> Result<(), CliError> {
             let mut bytes = Bytes::new_in(file, FILE_ARENA);
-            root.read_all(cx, &Path::new(path)?, &mut bytes)?;
+            crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
             placing.placed = placing.placed.saturating_add(1);
             observe(path, bytes.as_slice())?;
             // A file that is not text has no item to place a finding at (its own finding, a
@@ -748,7 +754,7 @@ pub fn file_findings<'f>(cx: &Cx, root: &Dir<ReadWrite>, path: Option<&str>, whi
     let (file, one, held, placing) = (&scratch.file, &mut scratch.one, &mut scratch.held, &mut scratch.placing);
     let drawn = crate::work::unwinding(|| -> Result<bool, CliError> {
         let mut bytes = Bytes::new_in(file, FILE_ARENA);
-        root.read_all(cx, &Path::new(path)?, &mut bytes)?;
+        crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
         placing.drawn = placing.drawn.saturating_add(1);
         let read = crate::fix::text_id(bytes.as_slice());
         for at in which {
@@ -825,7 +831,7 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
     // task that failed on its own a failure, counted apart from the code's errors.
     let kind = match lint {
         Some(_) => None,
-        None => Some(words::wording(l.area, l.rule).map(|row| row.kind).ok_or(CliError::Text { what: "a finding's rule has no row in blaze_report::frame::words::WORDINGS (print.rs `finding_about`, D164)" })?),
+        None => Some(words::wording(l.area, l.rule).map(|row| row.kind).ok_or_else(|| CliError::Text { what: "a finding's rule has no row in blaze_report::frame::words::WORDINGS (print.rs `finding_about`, D164)" })?),
     };
     let policy = words::Policy { borrows_are_errors: crate::body_types::BORROWS_ARE_ERRORS };
     let unchecked = kind == Some(words::Kind::Unchecked);
@@ -990,10 +996,7 @@ fn drawing<'a>(
         written(&mut line, &plain, shown.view)?;
         return Ok(line);
     }
-    let mut absolute = AString::new_in(alloc);
-    absolute.push_str(shown.root);
-    absolute.push_str("/");
-    absolute.push_str(path);
+    let absolute = crate::guarded::format_scratch(alloc, format_args!("{}/{path}", shown.root));
     let others = [Mark { start: secondary.map_or(0, |it| it.0), end: secondary.map_or(0, |it| it.1), label: "" }];
     // The fix drawn as a preview, and applied by `blaze check --fix <id>` (D70).
     let edits = [fix.map_or(Edit { start, end, insert: "" }, |(edit, _)| edit)];
@@ -1007,7 +1010,7 @@ fn drawing<'a>(
         secondary: if secondary.is_some() { &others } else { &[] },
         fix: if fix.is_some() { &edits } else { &[] },
     };
-    let sources = [Source { shown: path, absolute: absolute.as_str(), text }];
+    let sources = [Source { shown: path, absolute: absolute.0.as_str(), text, first_line: 0 }];
     let ids = [id];
     let input = Input { findings: core::slice::from_ref(&finding), sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &ids };
     let mut drawn = AString::new_in(alloc);
@@ -1022,6 +1025,21 @@ fn drawing<'a>(
         blaze_report::frame::help(&mut drawn, reason.as_str(), text, None, shown.caps).map_err(|_| CliError::Text { what: "a fix's range is outside its file" })?;
     }
     Ok(drawn)
+}
+
+/// What the terminal behind `out` can draw (`blaze_report::frame::detect`), from the command's
+/// environment: the one place the CLI decides frames vs lines and colour for a stream. Every
+/// variable `detect` inspects is read first, so a refused read fails here through `?`.
+pub(crate) fn report_caps(env: Option<&bstd::env::Env>, out: &Out, color: blaze_report::frame::Choice) -> Result<Caps, CliError> {
+    const NAMES: [&str; 14] = [
+        "TERM", "TERM_PROGRAM", "CLICOLOR_FORCE", "CI", "NO_COLOR", "COLORTERM", "TMUX", "STY", "KITTY_WINDOW_ID", "LC_ALL", "LC_CTYPE", "LANG", "WT_SESSION", "COLORFGBG",
+    ];
+    let mut values: [Option<&str>; 14] = [None; 14];
+    for (value, name) in values.iter_mut().zip(NAMES) {
+        *value = crate::env_var(env, name)?;
+    }
+    let var = |name: &str| NAMES.iter().position(|&n| n == name).and_then(|at| values[at]);
+    Ok(blaze_report::frame::detect(&var, out.is_terminal(), out.size().map(|size| size.cols), color))
 }
 
 /// A note about the command, not about a place in a file: one quiet line after the findings,
@@ -1193,6 +1211,7 @@ mod tests {
             (Area::Cli, crate::graph::TARGET_SKIPPED),
             (Area::Cli, crate::graph::RUSTFLAGS_NOT_APPLIED),
             (Area::Cli, crate::unused_deps::UNUSED_DEPENDENCY),
+            (Area::Cli, crate::unused_deps::UNUSED_DEPENDENCY_WARN),
             (Area::Cli, crate::work::MODULE_AT_BOTH),
             (Area::Cli, crate::work::FILE_NOT_TEXT),
             (Area::Cli, crate::names::UNRESOLVED),

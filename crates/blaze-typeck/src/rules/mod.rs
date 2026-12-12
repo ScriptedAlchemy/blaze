@@ -32,30 +32,59 @@ pub(crate) mod coerce;
 pub(crate) mod coerce_lub;
 pub(crate) mod coerce_nested;
 pub(crate) mod coerce_interior;
+pub mod compute_contracts;
+pub(crate) mod const_check;
+pub mod context;
+pub mod contracts;
 pub(crate) mod control;
 pub(crate) mod coroutine;
 pub(crate) mod cost;
 pub(crate) mod do_expr;
+pub(crate) mod dispatch;
+#[cfg(test)]
+mod dispatch_tests;
+mod clippy_lints;
+mod wave2_lints;
+mod rustc_lints;
+pub mod drop_with;
 pub(crate) mod expect_inputs;
 pub(crate) mod fallback;
 pub(crate) mod field;
+pub mod immovable;
+pub(crate) mod impl_sig;
 pub(crate) mod legacy_const;
 pub(crate) mod lit_path;
+pub mod machine_check;
+pub(crate) mod match_exhaust;
 pub(crate) mod method;
+pub mod nbe_norm;
 pub(crate) mod obligation_site;
 pub(crate) mod mut_places;
 pub(crate) mod op;
 pub(crate) mod opaque_def;
+pub mod out_init;
 pub(crate) mod pat;
+pub mod pod_check;
 pub(crate) mod promote;
+pub mod pure_inline;
 pub(crate) mod qpath_defaults;
+pub mod record_layout;
+pub mod region_escape;
 pub(crate) mod reify;
+pub(crate) mod row_poly;
 pub(crate) mod rpitit_use;
 pub(crate) mod self_path;
+pub mod soa_bounds;
 pub(crate) mod tail_call;
 pub(crate) mod target_feature;
+pub mod union_try;
+pub mod unsafe_contracts;
 pub(crate) mod unsafety;
 pub mod suggest;
+pub mod uniformity;
+pub(crate) mod using_regions;
+pub mod verified_by;
+pub mod view_types;
 pub(crate) mod writeback;
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
@@ -105,6 +134,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Underscore => self.expr_underscore(e),
             Expr::OffsetOf { ty, fields } => self.expr_offset_of(e, ty, fields),
             Expr::RawRef { mutbl, operand } => self.expr_raw_ref(f, e, mutbl, operand),
+            Expr::OutRef { operand } => self.expr_out_ref(f, e, operand),
             Expr::ConstBlock { stmts, tail, scope: _ } => self.expr_block(f, e, stmts, tail),
             Expr::Asm { operands, options, arch, .. } => self.expr_asm(f, operands, arch, options),
         }

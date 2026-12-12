@@ -20,6 +20,9 @@ pub enum Area {
     Types,
 }
 
+/// The CLI's placement diagnostic when two imports bind the same name.
+pub const CLI_DUPLICATE_IMPORT: u16 = 52;
+
 /// One rule's words.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Wording {
@@ -550,7 +553,7 @@ pub const WORDINGS: &[Wording] = &[
         kind: Kind::Told,
     },
     // A dependency declared in a member's `Cargo.toml` that none of that member's checked targets
-    // reference (blaze-cli unused_deps.rs `UNUSED_DEPENDENCY`).
+    // semantically reference (blaze-cli unused_deps.rs `UNUSED_DEPENDENCY`). Denied by default.
     Wording {
         area: Area::Cli,
         number: 48,
@@ -558,7 +561,7 @@ pub const WORDINGS: &[Wording] = &[
         headline: "dependency {code:0} is declared in {code:1} of {code:2} but never referenced",
         label: "unused dependency; remove this line",
         args: 3,
-        kind: Kind::Warning,
+        kind: Kind::Error,
     },
     // An internal workspace member whose `std` is Rust's `std` while
     // `[workspace.metadata.blaze] std = "bstd"` requires bstd (blaze-cli units.rs `STD_NOT_BSTD`).
@@ -582,11 +585,20 @@ pub const WORDINGS: &[Wording] = &[
         args: 0,
         kind: Kind::Error,
     },
-    // blaze-cli names.rs `DUPLICATE_IMPORT`: the fork's 49 renumbered at the 2026-11-30 sync,
-    // where upstream's `std-not-bstd` took 49 and `E0658` 50.
+    // An unused dependency downgraded to a warning via `#![warn(unused_dependencies)]` or
+    // `[lints]` in `Cargo.toml` (blaze-cli unused_deps.rs `UNUSED_DEPENDENCY_WARN`).
     Wording {
         area: Area::Cli,
         number: 51,
+        name: "unused-dependency",
+        headline: "dependency {code:0} is declared in {code:1} of {code:2} but never referenced",
+        label: "unused dependency; remove this line",
+        args: 3,
+        kind: Kind::Warning,
+    },
+    Wording {
+        area: Area::Cli,
+        number: CLI_DUPLICATE_IMPORT,
         name: "E0252",
         headline: "the name {code:0} is imported more than once",
         label: "{code:0} was already imported in this namespace",

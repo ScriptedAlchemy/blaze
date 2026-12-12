@@ -120,7 +120,7 @@ pub(crate) fn entry_key(bytes: &[u8]) -> Key {
     Key(ContentId::of(DOMAIN, bytes))
 }
 
-pub(super) fn write<'a>(
+pub(crate) fn write<'a>(
     toolchain: ToolchainId,
     target: &str,
     task: Key,

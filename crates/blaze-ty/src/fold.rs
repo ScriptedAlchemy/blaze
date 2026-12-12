@@ -27,7 +27,9 @@
 
 use core::convert::Infallible;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::error::FoldError;
 use crate::flags::Flags;
@@ -98,7 +100,7 @@ pub(crate) const fn position(tag: u32, k: u8, b: bool) -> (Variance, u8) {
         ty::ADT | ty::FN_DEF | ty::OPAQUE | ty::RIGID_OPAQUE => (Co, RULE_ITEM),
         ty::FN_PTR => (Co, RULE_SIG),
         ty::TUPLE | ty::RECORD | ty::UNION | ty::ARRAY | ty::SLICE | ty::PTR | ty::REF => (Co, RULE_SAME),
-        ty::REF_MUT | ty::DYNAMIC => {
+        ty::REF_MUT | ty::OUT_REF | ty::DYNAMIC => {
             if b {
                 (Co, RULE_SAME)
             } else {
@@ -196,21 +198,21 @@ const NO_MEMO: u64 = u64::MAX;
 /// a deep chain. `want` and `pend` are the rows waiting, in result-stack order, so a list's
 /// elements' are a suffix.
 pub(crate) struct Stacks<'a> {
-    stack: Vec<Frame, Alloc<'a>>,
-    out: Vec<Node, Alloc<'a>>,
+    stack: GuardedVec<'a, Frame>,
+    out: GuardedVec<'a, Node>,
     memo: Cache<'a>,
-    want: Vec<Want, Alloc<'a>>,
-    pend: Vec<Pend, Alloc<'a>>,
+    want: GuardedVec<'a, Want>,
+    pend: GuardedVec<'a, Pend>,
 }
 
 impl<'a> Stacks<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Stacks<'a> {
         Stacks {
-            stack: Vec::new_in(alloc),
-            out: Vec::new_in(alloc),
+            stack: GuardedVec::new_in(alloc),
+            out: GuardedVec::new_in(alloc),
             memo: Cache::new_in(alloc),
-            want: Vec::new_in(alloc),
-            pend: Vec::new_in(alloc),
+            want: GuardedVec::new_in(alloc),
+            pend: GuardedVec::new_in(alloc),
         }
     }
 
@@ -433,7 +435,7 @@ fn descend(st: &mut Stacks<'_>, tys: &Tys<'_>, vo: &mut dyn VarianceOf, f: Frame
     let (k, a, b) = tys.raw(n);
     let d = tys.desc(n);
     let depth = if d.binder { f.depth + 1 } else { f.depth };
-    let alias = if opens_alias(n.tag(), k) { IN_ALIAS } else { alias };
+    let alias = alias | if opens_alias(n.tag(), k) { IN_ALIAS } else { 0 };
     let def = if d.a == Role::Def { a } else { 0 };
     if d.b == Role::Child {
         let (pv, rule) = position(n.tag(), k, true);

@@ -870,9 +870,10 @@ pub use inode_record::{
 };
 #[cfg(target_os = "linux")]
 pub use landlock::{
-    HostLdCaps, PreloadScanner, dl_dst_lib_token, dl_dst_platform_token, expand_rpath_tokens,
-    feed_nix_runtime_closure, feed_nix_runtime_closure_with, parse_ld_so_cache_match,
-    validate_rpath_entry, x86_64_fhs_hwcap_subdirs,
+    ElfClosureTarget, HostLdCaps, LEAST_ABI as LANDLOCK_LEAST_ABI, PreloadScanner,
+    SYSTEM as LANDLOCK_SYSTEM, dl_dst_lib_token, dl_dst_platform_token, expand_rpath_tokens,
+    feed_nix_runtime_closure, feed_nix_runtime_closure_with, grant_elf_closure_rules,
+    parse_ld_so_cache_match, validate_rpath_entry, x86_64_fhs_hwcap_subdirs,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use crate::rt::{
@@ -1643,9 +1644,8 @@ pub fn drive<'a, Pt: Port, P: blaze_own::planted::Planted<HermeticPlant>>(
             Some(Effect::Kill) => port.kill()?,
             Some(Effect::ReadReport) => report::read(machine, spec, files, now, alloc)?,
             Some(Effect::ReadWholeRoots) => {
-                for at in 0..spec.roots().len() {
-                    let root = RootId(at as u8);
-                    if matches!(spec.roots().get(root).map(|r| r.kind), Some(blaze_roots::RootKind::Package { .. })) {
+                for (root, info) in spec.roots().iter() {
+                    if matches!(info.kind, blaze_roots::RootKind::Package { .. }) {
                         files.package_files(root, &mut |path, digest, len| {
                             machine.step(now, Event::Read { root, path, seen: Seen::File { digest, len } })
                         })?;

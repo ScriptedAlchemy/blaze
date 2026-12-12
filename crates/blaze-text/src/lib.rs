@@ -1,4 +1,4 @@
-//! Text out and in without `core::fmt` (docs/v2/plan/design/std.md, "What Rust's std got
+//! Text out and in without `core::fmt` (docs/plan/design/std.md, "What Rust's std got
 //! wrong": "typed writers straight into a string", and "`FromStr` cannot borrow from its
 //! input").
 //!
@@ -200,7 +200,9 @@ pub use plant::TextPlant;
 pub use debug::{DebugForm, DebugList, DebugMap, DebugStruct, DebugTuple};
 pub use float::Float;
 pub use int::Integer;
-pub use parse::{IntSyntax, Parse, ParseError, Unquoted, parse_all, parse_int, parse_quoted_in};
+pub use parse::{IntSyntax, Parse, ParseError, parse_all, parse_int};
+#[cfg(not(blaze_stage0_rustc))]
+pub use parse::{Unquoted, parse_quoted};
 pub use put::{Count, Put, frame_text_in, text_exact_in, text_exact_in_arena, text_in, text_in_arena};
 pub use show::{Bin, Bytes, Dbg, Fixed, Hex, HexUpper, Nanos, Oct, Quoted, Show, ShowWith, show_with};
 pub use write::Writes;

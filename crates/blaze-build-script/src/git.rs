@@ -1,5 +1,5 @@
 //! The `git` a script spawns, answered by blaze from the checkout, read-only (decision D53 in
-//! docs/v2/plan/design/build-scripts.md). Sans-IO: the files of `.git` come through
+//! docs/plan/design/build-scripts.md). Sans-IO: the files of `.git` come through
 //! [`GitFiles`], and each is a tracked read of the run's record (an absent one too), so a new
 //! commit or checkout reruns exactly the scripts that asked.
 //!
@@ -32,6 +32,9 @@
 //! The clock is not git's to answer: a build timestamp is the sandbox's fixed instant.
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::String as CapString;
+
+use crate::guarded::{Guarded, Scratch, guard};
 
 /// What `git --version` prints, without its newline: blaze's fixed answer, not a real git's.
 pub const VERSION: &str = "git version 2.51.0";
@@ -108,17 +111,162 @@ pub enum Piece {
     Placeholder(Placeholder),
 }
 
-/// The placeholders the three units ask for (D54); any other is refused naming it.
+/// The placeholders answered for `log` / `show` (D54, #2908); any other is refused naming it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Placeholder {
-    /// `%cI`
+    /// `%cI` (committer date, strict ISO 8601)
+    CommitterIsoStrict,
+    /// `%ci` (committer date, ISO 8601-like: `YYYY-MM-DD HH:MM:SS ±HHMM`)
     CommitterIso,
-    /// `%cs`
+    /// `%cs` (committer date, short `YYYY-MM-DD`)
     CommitterShort,
-    /// `%ct`
+    /// `%ct` (committer date, UNIX timestamp)
     CommitterSeconds,
-    /// `%H`
+    /// `%cd` (committer date, formatted according to `--date=...`)
+    CommitterDate,
+    /// `%aI` (author date, strict ISO 8601)
+    AuthorIsoStrict,
+    /// `%ai` (author date, ISO 8601-like: `YYYY-MM-DD HH:MM:SS ±HHMM`)
+    AuthorIso,
+    /// `%as` (author date, short `YYYY-MM-DD`)
+    AuthorShort,
+    /// `%at` (author date, UNIX timestamp)
+    AuthorSeconds,
+    /// `%ad` (author date, formatted according to `--date=...`)
+    AuthorDate,
+    /// `%H` (commit hash)
     Hash,
+    /// `%%` (literal `%`)
+    Percent,
+}
+
+/// One piece of a `--date=format:<strftime>` string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StrftimePiece {
+    Byte(u8),
+    /// `%Y`: 4-digit year (`0000`..`9999`)
+    Year,
+    /// `%m`: 2-digit month (`01`..`12`)
+    Month,
+    /// `%d`: 2-digit day of month (`01`..`31`)
+    Day,
+    /// `%e`: space-padded day of month (` 1`..`31`)
+    DaySpace,
+    /// `%H`: 2-digit hour (`00`..`23`)
+    Hour,
+    /// `%M`: 2-digit minute (`00`..`59`)
+    Minute,
+    /// `%S`: 2-digit second (`00`..`59`)
+    Second,
+    /// `%z`: timezone offset `±HHMM`
+    Zone,
+    /// `%:z`: timezone offset `±HH:MM`
+    ZoneColon,
+    /// `%F`: ISO date `%Y-%m-%d`
+    IsoDate,
+    /// `%T`: ISO time `%H:%M:%S`
+    IsoTime,
+    /// `%s`: UNIX seconds since epoch
+    UnixSeconds,
+    /// `%a`: abbreviated weekday name (`Sun`..`Sat`)
+    WeekdayShort,
+    /// `%b` / `%h`: abbreviated month name (`Jan`..`Dec`)
+    MonthShort,
+    /// `%%`: literal `%`
+    Percent,
+}
+
+/// The most pieces of a `--date=format:` string read.
+pub const MOST_DATE_FORMAT: usize = 32;
+
+/// A parsed `--date=format:<strftime>` format string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StrftimeFormat {
+    pieces: [StrftimePiece; MOST_DATE_FORMAT],
+    len: u8,
+}
+
+impl StrftimeFormat {
+    pub fn parse(text: &str) -> Result<StrftimeFormat, Refused> {
+        let mut out = StrftimeFormat { pieces: [StrftimePiece::Byte(0); MOST_DATE_FORMAT], len: 0 };
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        while at < bytes.len() {
+            if usize::from(out.len) == MOST_DATE_FORMAT {
+                return Err(Refused::DateFormatTooLong);
+            }
+            let piece = if bytes[at] == b'%' {
+                let rest = &bytes[at + 1..];
+                let (spec, used) = match rest {
+                    [b'Y', ..] => (StrftimePiece::Year, 1),
+                    [b'm', ..] => (StrftimePiece::Month, 1),
+                    [b'd', ..] => (StrftimePiece::Day, 1),
+                    [b'e', ..] => (StrftimePiece::DaySpace, 1),
+                    [b'H', ..] => (StrftimePiece::Hour, 1),
+                    [b'M', ..] => (StrftimePiece::Minute, 1),
+                    [b'S', ..] => (StrftimePiece::Second, 1),
+                    [b'z', ..] => (StrftimePiece::Zone, 1),
+                    [b':', b'z', ..] => (StrftimePiece::ZoneColon, 2),
+                    [b'F', ..] => (StrftimePiece::IsoDate, 1),
+                    [b'T', ..] => (StrftimePiece::IsoTime, 1),
+                    [b's', ..] => (StrftimePiece::UnixSeconds, 1),
+                    [b'a', ..] => (StrftimePiece::WeekdayShort, 1),
+                    [b'b' | b'h', ..] => (StrftimePiece::MonthShort, 1),
+                    [b'%', ..] => (StrftimePiece::Percent, 1),
+                    _ => return Err(Refused::DateFormat([rest.first().copied().unwrap_or(0), rest.get(1).copied().unwrap_or(0)])),
+                };
+                at += 1 + used;
+                spec
+            } else {
+                at += 1;
+                StrftimePiece::Byte(bytes[at - 1])
+            };
+            out.pieces[usize::from(out.len)] = piece;
+            out.len += 1;
+        }
+        Ok(out)
+    }
+
+    pub fn pieces(&self) -> &[StrftimePiece] {
+        &self.pieces[..usize::from(self.len)]
+    }
+}
+
+/// Deterministic `--date=<mode>` formatting for `%ad` / `%cd` (always using the commit's stored
+/// author/committer timezone offset — zero dependence on host timezone or wall clock, rule 25).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DateFormat {
+    /// Git's default date format (`DATE_NORMAL`): `Wed Dec 2 11:57:51 2026 -0800`.
+    Default,
+    /// `--date=short`: `YYYY-MM-DD`.
+    Short,
+    /// `--date=iso` / `--date=iso8601`: `YYYY-MM-DD HH:MM:SS ±HHMM`.
+    Iso,
+    /// `--date=iso-strict` / `--date=iso8601-strict`: `YYYY-MM-DDTHH:MM:SS±HH:MM` (or `Z`).
+    IsoStrict,
+    /// `--date=unix`: seconds since the UNIX epoch.
+    Unix,
+    /// `--date=raw`: `<seconds> ±HHMM`.
+    Raw,
+    /// `--date=format:<strftime>`.
+    Strftime(StrftimeFormat),
+}
+
+impl DateFormat {
+    pub fn parse(mode: &str) -> Result<DateFormat, Refused> {
+        match mode {
+            "default" => Ok(DateFormat::Default),
+            "short" => Ok(DateFormat::Short),
+            "iso" | "iso8601" => Ok(DateFormat::Iso),
+            "iso-strict" | "iso8601-strict" => Ok(DateFormat::IsoStrict),
+            "unix" => Ok(DateFormat::Unix),
+            "raw" => Ok(DateFormat::Raw),
+            _ => match mode.strip_prefix("format:") {
+                Some(fmt) => Ok(DateFormat::Strftime(StrftimeFormat::parse(fmt)?)),
+                None => Err(Refused::DateMode),
+            },
+        }
+    }
 }
 
 /// The most pieces of a `log` format string read.
@@ -132,6 +280,8 @@ pub struct LogFormat {
     /// `tformat:` (what `--format=<f>` means): a newline after the commit. `format:` separates
     /// commits instead, so the one commit gets none.
     terminated: bool,
+    /// The `--date=...` mode applied to `%ad` / `%cd` (default: [`DateFormat::Default`]).
+    date: DateFormat,
 }
 
 impl LogFormat {
@@ -139,17 +289,22 @@ impl LogFormat {
     /// unknown placeholder is refused naming its first two bytes, a longer string as
     /// [`Refused::FormatTooLong`].
     pub fn parse(text: &str) -> Result<LogFormat, Refused> {
-        LogFormat::read(text, false)
+        LogFormat::read(text, false, DateFormat::Default)
     }
 
     /// `text` read as `--format=<text>`, which is `--pretty=tformat:<text>` (git-log(1),
     /// "PRETTY FORMATS"): the same pieces, then a newline.
     pub fn parse_terminated(text: &str) -> Result<LogFormat, Refused> {
-        LogFormat::read(text, true)
+        LogFormat::read(text, true, DateFormat::Default)
     }
 
-    fn read(text: &str, terminated: bool) -> Result<LogFormat, Refused> {
-        let mut out = LogFormat { pieces: [Piece::Byte(0); MOST_FORMAT], len: 0, terminated };
+    /// `text` read with an explicit `terminated` flag and `--date=` [`DateFormat`].
+    pub fn parse_with_date(text: &str, terminated: bool, date: DateFormat) -> Result<LogFormat, Refused> {
+        LogFormat::read(text, terminated, date)
+    }
+
+    fn read(text: &str, terminated: bool, date: DateFormat) -> Result<LogFormat, Refused> {
+        let mut out = LogFormat { pieces: [Piece::Byte(0); MOST_FORMAT], len: 0, terminated, date };
         let bytes = text.as_bytes();
         let mut at = 0;
         while at < bytes.len() {
@@ -159,10 +314,18 @@ impl LogFormat {
             let piece = if bytes[at] == b'%' {
                 let rest = &bytes[at + 1..];
                 let (placeholder, used) = match rest {
-                    [b'c', b'I', ..] => (Placeholder::CommitterIso, 2),
+                    [b'c', b'I', ..] => (Placeholder::CommitterIsoStrict, 2),
+                    [b'c', b'i', ..] => (Placeholder::CommitterIso, 2),
                     [b'c', b's', ..] => (Placeholder::CommitterShort, 2),
                     [b'c', b't', ..] => (Placeholder::CommitterSeconds, 2),
+                    [b'c', b'd', ..] => (Placeholder::CommitterDate, 2),
+                    [b'a', b'I', ..] => (Placeholder::AuthorIsoStrict, 2),
+                    [b'a', b'i', ..] => (Placeholder::AuthorIso, 2),
+                    [b'a', b's', ..] => (Placeholder::AuthorShort, 2),
+                    [b'a', b't', ..] => (Placeholder::AuthorSeconds, 2),
+                    [b'a', b'd', ..] => (Placeholder::AuthorDate, 2),
                     [b'H', ..] => (Placeholder::Hash, 1),
+                    [b'%', ..] => (Placeholder::Percent, 1),
                     _ => return Err(Refused::Placeholder([rest.first().copied().unwrap_or(0), rest.get(1).copied().unwrap_or(0)])),
                 };
                 at += 1 + used;
@@ -184,6 +347,11 @@ impl LogFormat {
     /// Whether a newline follows the commit ([`LogFormat::parse_terminated`]).
     pub fn terminated(&self) -> bool {
         self.terminated
+    }
+
+    /// The `--date=...` format applied to `%ad` / `%cd`.
+    pub fn date(&self) -> DateFormat {
+        self.date
     }
 }
 
@@ -258,25 +426,72 @@ pub fn question(args: &[&str]) -> Question {
         ["status", "--porcelain", "--untracked-files=all"] | ["status", "--porcelain", "-uall"] => Question::Status { untracked: true, all: true },
         ["status", ..] | ["diff-index", ..] => Question::Dirty,
         ["describe", rest @ ..] => describe(rest),
-        ["log", "-1", format] => log_format(format),
+        ["log", rest @ ..] => log_args(rest, false),
         // `show` of one commit with its diff off: the commit's line in the format (turso_core's
-        // build.rs: `show -s --format=%ct HEAD`).
-        ["show", "-s" | "--no-patch", format] | ["show", "-s" | "--no-patch", format, "HEAD"] => log_format(format),
+        // build.rs: `show -s --format=%ct HEAD`; #2908: `show --no-patch --format=%ad --date=...`).
+        ["show", rest @ ..] => log_args(rest, true),
         _ => Question::Other,
     }
 }
 
-/// A `log`/`show` format argument: `--pretty=format:<f>` (no newline after the one commit),
-/// `--format=<f>` (`--pretty=tformat:<f>`: a newline after it); any other is
-/// [`Question::Other`].
-fn log_format(format: &str) -> Question {
-    if let Some(text) = format.strip_prefix("--pretty=format:") {
-        Question::Log(LogFormat::parse(text))
-    } else if let Some(text) = format.strip_prefix("--format=") {
-        Question::Log(LogFormat::parse_terminated(text))
-    } else {
-        Question::Other
+/// Parses `log` (`is_show = false`, requiring `-1` / `-n1` / `-n 1`) or `show` (`is_show = true`,
+/// requiring `-s` / `--no-patch`) arguments in any order: one `--pretty=format:` /
+/// `--pretty=tformat:` / `--format=` argument, optional `--date=<mode>` / `--date <mode>`, and
+/// optional `HEAD`.
+fn log_args(args: &[&str], is_show: bool) -> Question {
+    let mut saw_limit_or_no_patch = false;
+    let mut saw_head = false;
+    let mut format: Option<(&str, bool)> = None;
+    let mut date: Option<Result<DateFormat, Refused>> = None;
+    let mut at = 0;
+    while at < args.len() {
+        let arg = args[at];
+        if !is_show && matches!(arg, "-1" | "-n1" | "-n=1" | "--max-count=1") {
+            saw_limit_or_no_patch = true;
+        } else if !is_show && arg == "-n" && args.get(at + 1) == Some(&"1") {
+            saw_limit_or_no_patch = true;
+            at += 1;
+        } else if is_show && matches!(arg, "-s" | "--no-patch") {
+            saw_limit_or_no_patch = true;
+        } else if let Some(text) = arg.strip_prefix("--pretty=format:") {
+            if format.is_some() {
+                return Question::Other;
+            }
+            format = Some((text, false));
+        } else if let Some(text) = arg.strip_prefix("--pretty=tformat:") {
+            if format.is_some() {
+                return Question::Other;
+            }
+            format = Some((text, true));
+        } else if let Some(text) = arg.strip_prefix("--format=") {
+            if format.is_some() {
+                return Question::Other;
+            }
+            format = Some((text, true));
+        } else if let Some(mode) = arg.strip_prefix("--date=") {
+            date = Some(DateFormat::parse(mode));
+        } else if arg == "--date" && at + 1 < args.len() {
+            at += 1;
+            date = Some(DateFormat::parse(args[at]));
+        } else if arg == "HEAD" && !saw_head {
+            saw_head = true;
+        } else {
+            return Question::Other;
+        }
+        at += 1;
     }
+    if !saw_limit_or_no_patch {
+        return Question::Other;
+    }
+    let Some((text, terminated)) = format else {
+        return Question::Other;
+    };
+    let parsed_date = match date {
+        Some(Ok(d)) => d,
+        Some(Err(why)) => return Question::Log(Err(why)),
+        None => DateFormat::Default,
+    };
+    Question::Log(LogFormat::parse_with_date(text, terminated, parsed_date))
 }
 
 /// git's own answer to a question that needs a repository, asked where there is none (setup.c
@@ -292,6 +507,11 @@ pub const NOT_A_REPOSITORY: &str = "fatal: not a git repository (or any of the p
 /// relative form names the same folder from the script's folder and holds nothing of the
 /// machine (rule 25), so it is the answer in every folder.
 pub fn relative_to<'a>(folder: &str, target: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let path = with alloc = alloc { relative_path(folder, target) };
+    String::from_str_in(&path.0, alloc)
+}
+
+fn relative_path<'a>(folder: &str, target: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
     let parts = |path: &'_ str| path.split('/').filter(|part| !part.is_empty()).count();
     let mut from = folder.split('/').filter(|part| !part.is_empty()).peekable();
     let mut to = target.split('/').filter(|part| !part.is_empty()).peekable();
@@ -304,21 +524,21 @@ pub fn relative_to<'a>(folder: &str, target: &str, alloc: Alloc<'a>) -> AString<
         to.next();
         shared += 1;
     }
-    let mut out = String::new_in(alloc);
+    let mut out = guard(CapString::new(), alloc);
     for _ in shared..parts(folder) {
-        if !out.is_empty() {
-            out.push('/');
+        if !out.0.is_empty() {
+            out.0.push('/');
         }
-        out.push_str("..");
+        out.0.push_str("..");
     }
     for part in to {
-        if !out.is_empty() {
-            out.push('/');
+        if !out.0.is_empty() {
+            out.0.push('/');
         }
-        out.push_str(part);
+        out.0.push_str(part);
     }
-    if out.is_empty() {
-        out.push('.');
+    if out.0.is_empty() {
+        out.0.push('.');
     }
     out
 }
@@ -330,10 +550,10 @@ pub const MOST_SHELL_COMMAND: usize = 4096;
 /// The paths of `.git/index`'s entries (`bytes`), in the index's order: what `status` stats,
 /// one each. Read as `status` reads them, refusals included.
 pub fn index_paths<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, Refused> {
-    let index = crate::git_objects::parse_index(bytes, alloc)?;
-    let mut paths = Vec::new_in(alloc);
+    let index = with alloc = alloc { crate::git_objects::parse_index(bytes) }?;
+    let mut paths = Vec::with_capacity_in(index.entries.len(), alloc);
     for entry in index.entries.iter() {
-        paths.push(String::from_str_in(&entry.path, alloc));
+        paths.push(String::from_str_in(&entry.path.0, alloc));
     }
     Ok(paths)
 }
@@ -346,6 +566,15 @@ pub fn index_paths<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, AStrin
 /// read. `None` for anything else (or a command over [`MOST_SHELL_COMMAND`] bytes), which the
 /// sandbox refuses as the shell it is.
 pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString<'a>>> {
+    let words = with alloc = alloc { shell_words(command) }?;
+    let mut args = Vec::with_capacity_in(words.len() - 1, alloc);
+    for word in &words[1..] {
+        args.push(String::from_str_in(&word.0, alloc));
+    }
+    Some(args)
+}
+
+fn shell_words<'a>(command: &str) -> Option<Scratch<'a, Guarded<'a, CapString>>> using alloc: Alloc<'a> {
     const SPECIAL: &[char] = &[
         '\\', '$', '`', ';', '&', '|', '<', '>', '(', ')', '{', '}', '*', '?', '[', ']', '~', '#', '!', '\n',
     ];
@@ -353,8 +582,8 @@ pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString
     if command.len() > MOST_SHELL_COMMAND {
         return None;
     }
-    let mut words: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-    let mut word: Option<AString<'a>> = None;
+    let mut words = Scratch::new();
+    let mut word = None;
     let mut rest = command;
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
@@ -370,20 +599,19 @@ pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString
                 if c == '"' && part.contains(IN_DOUBLE) {
                     return None;
                 }
-                word.get_or_insert_with(|| String::new_in(alloc)).push_str(part);
+                word.get_or_insert_with(|| guard(CapString::new(), alloc)).0.push_str(part);
                 rest = &rest[end + 1..];
             }
             c if SPECIAL.contains(&c) => return None,
-            c => word.get_or_insert_with(|| String::new_in(alloc)).push(c),
+            c => word.get_or_insert_with(|| guard(CapString::new(), alloc)).0.push(c),
         }
     }
     if let Some(done) = word.take() {
         words.push(done);
     }
-    if words.first().map(|first| first.as_str()) != Some("git") {
+    if words.first().map(|first| first.0.as_str()) != Some("git") {
         return None;
     }
-    words.remove(0);
     Some(words)
 }
 
@@ -447,8 +675,14 @@ pub enum Refused {
     /// An alternate with alternates of its own (git follows five deep; blaze one).
     NestedAlternates,
     TooManyPacks,
-    /// A committer date outside the years 0 to 9999.
+    /// A commit date outside the years 0 to 9999.
     DateOutOfRange,
+    /// An unsupported `--date=<mode>` value (e.g. `relative`, `local`).
+    DateMode,
+    /// An unsupported `--date=format:` strftime specifier (its first two bytes).
+    DateFormat([u8; 2]),
+    /// A `--date=format:` string longer than [`MOST_DATE_FORMAT`] pieces.
+    DateFormatTooLong,
     /// A `log` format placeholder no unit asks for (its first two bytes).
     Placeholder([u8; 2]),
     FormatTooLong,
@@ -508,8 +742,29 @@ impl core::fmt::Display for Refused {
             Refused::MultiPackIndex => f.write_str("a multi-pack-index (it counts toward the abbreviation's length; not read)"),
             Refused::NestedAlternates => f.write_str("an alternate object folder with alternates of its own (followed one level)"),
             Refused::TooManyPacks => f.write_str("more than 1024 packs"),
-            Refused::DateOutOfRange => f.write_str("a committer date outside the years 0 to 9999"),
-            Refused::Placeholder(bytes) => write!(f, "the `log` placeholder `%{}{}` (answered: %cI %cs %ct %H)", bytes[0] as char, bytes[1] as char),
+            Refused::DateOutOfRange => f.write_str("a commit date outside the years 0 to 9999"),
+            Refused::DateMode => f.write_str("an unsupported `--date=` mode (answered: default, short, iso, iso-strict, unix, raw, format:<strftime>)"),
+            Refused::DateFormat(bytes) => {
+                f.write_str("the `--date=format:` specifier `%")?;
+                if bytes[0] != 0 {
+                    write!(f, "{}", bytes[0] as char)?;
+                }
+                if bytes[1] != 0 {
+                    write!(f, "{}", bytes[1] as char)?;
+                }
+                f.write_str("` (answered: %Y %m %d %e %H %M %S %z %:z %F %T %s %a %b %h %%)")
+            }
+            Refused::DateFormatTooLong => f.write_str("a `--date=format:` string longer than 32 pieces"),
+            Refused::Placeholder(bytes) => {
+                f.write_str("the `log` placeholder `%")?;
+                if bytes[0] != 0 {
+                    write!(f, "{}", bytes[0] as char)?;
+                }
+                if bytes[1] != 0 {
+                    write!(f, "{}", bytes[1] as char)?;
+                }
+                f.write_str("` (answered: %H %cI %ci %cs %ct %cd %aI %ai %as %at %ad %%)")
+            }
             Refused::FormatTooLong => f.write_str("a `log` format longer than 32 pieces"),
             Refused::IndexMalformed { at } => write!(f, "`.git/index` is not what git writes at byte {at}"),
             Refused::TooManyEntries => f.write_str("more index entries or worktree names than the cap of 4194304"),
@@ -604,7 +859,8 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
         Question::Log(Err(why)) => return Err(why),
         _ => {}
     }
-    let repo = match find(folder, files, alloc) {
+    let repo = with alloc = alloc { find(folder, files) };
+    let repo = match repo {
         Ok(repo) => repo,
         // git's own answer: every question left needs a repository ([`NOT_A_REPOSITORY`]).
         // The served tree's root is the ceiling (as `GIT_CEILING_DIRECTORIES` makes one):
@@ -617,53 +873,62 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
     };
     match question {
         Question::InsideWorkTree => return Ok(ok("true")),
-        Question::GitDir => return Ok(ok(&relative_to(folder, &repo.gitdir, alloc))),
-        Question::CommonDir => return Ok(ok(&relative_to(folder, &repo.common, alloc))),
+        Question::GitDir => {
+            let path = with alloc = alloc { relative_path(folder, &repo.gitdir.0) };
+            return Ok(ok(&path.0));
+        }
+        Question::CommonDir => {
+            let path = with alloc = alloc { relative_path(folder, &repo.common.0) };
+            return Ok(ok(&path.0));
+        }
         Question::Short { min_len } => {
             let commit = head_commit(&repo, files, alloc)?;
-            let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+            let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
             let len = store.abbrev_min(&commit, min_len, files, alloc)?;
             let hex = commit.hex();
             return Ok(ok(core::str::from_utf8(&hex[..len]).expect("hex")));
         }
         Question::Log(Ok(format)) => {
             let commit = head_commit(&repo, files, alloc)?;
-            let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+            let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
             let mut body = Vec::new_in(alloc);
             crate::git_objects::read_commit(&store, &commit, files, alloc, &mut body)?;
             let parsed = blaze_git_fetch::store::Commit::parse(&body).map_err(|(at, why)| Refused::Commit { commit, at, why })?;
-            let mut stdout = String::new_in(alloc);
-            let mut run = Vec::new_in(alloc);
+            let mut stdout = guard(CapString::new(), alloc);
+            let mut run = with alloc = alloc { Scratch::new() };
             // The bytes between placeholders were cut from a `&str` at ASCII `%`: whole UTF-8.
-            let flush = |stdout: &mut AString<'a>, run: &mut AVec<'a, u8>| {
-                stdout.push_str(core::str::from_utf8(run).expect("cut at ASCII"));
+            let flush = |stdout: &mut CapString, run: &mut Scratch<'_, u8>| {
+                with alloc = alloc { stdout.push_str(core::str::from_utf8(run).expect("cut at ASCII")) };
                 run.clear();
             };
             for piece in format.pieces() {
                 match *piece {
-                    Piece::Byte(byte) => run.push(byte),
+                    Piece::Byte(byte) => with alloc = alloc { run.push(byte) },
                     Piece::Placeholder(which) => {
-                        flush(&mut stdout, &mut run);
-                        crate::git_objects::placeholder(&mut stdout, which, &parsed, &commit)?;
+                        flush(&mut stdout.0, &mut run);
+                        with alloc = alloc { crate::git_objects::placeholder(&mut stdout.0, which, format.date(), &parsed, &commit) }?;
                     }
                 }
             }
-            flush(&mut stdout, &mut run);
+            flush(&mut stdout.0, &mut run);
             // `format:` separates commits: no newline after the one commit; `tformat:`
             // (`--format=`) ends it with one.
             if format.terminated() {
-                stdout.push('\n');
+                with alloc = alloc { stdout.0.push('\n') };
             }
+            let stdout = String::from_str_in(&stdout.0, alloc);
             return Ok(Answer { code: 0, stdout, stderr: "" });
         }
         Question::Status { untracked, all } => {
             let tree = head_tree(&repo, files, alloc)?;
-            let stdout = crate::git_objects::status(&repo.gitdir, &repo.common, &repo.work, untracked, all, tree, files, alloc)?;
+            let text = with alloc = alloc { crate::git_objects::status(&repo.gitdir.0, &repo.common.0, &repo.work.0, untracked, all, tree, files) }?;
+            let stdout = String::from_str_in(&text.0, alloc);
             return Ok(Answer { code: 0, stdout, stderr: "" });
         }
         Question::Describe { always, dirty } => {
             let commit = head_commit(&repo, files, alloc)?;
-            if crate::git_objects::has_tags(&repo.common, files, alloc)? {
+            let has_tags = with alloc = alloc { crate::git_objects::has_tags(&repo.common.0, files) }?;
+            if has_tags {
                 return Err(Refused::DescribeNotBuilt);
             }
             if !always {
@@ -671,7 +936,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             }
             // No tag at all: `describe --always` prints the abbreviated commit (git's describe
             // documentation: "Show uniquely abbreviated commit object as fallback").
-            let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+            let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
             let len = store.abbrev(&commit, files, alloc)?;
             let hex = commit.hex();
             let answer = ok(core::str::from_utf8(&hex[..len]).expect("hex"));
@@ -679,13 +944,14 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
                 return Ok(answer);
             }
             let tree = head_tree(&repo, files, alloc)?;
-            let tracked = crate::git_objects::status(&repo.gitdir, &repo.common, &repo.work, false, false, tree, files, alloc)?;
-            return Ok(dirty_marked(answer, &tracked));
+            let tracked = with alloc = alloc { crate::git_objects::status(&repo.gitdir.0, &repo.common.0, &repo.work.0, false, false, tree, files) }?;
+            return Ok(dirty_marked(answer, &tracked.0));
         }
         _ => {}
     }
     let mut bytes = Vec::new_in(alloc);
-    if !files.read(&join(&repo.gitdir, "HEAD", alloc), &mut bytes) {
+    let head_path = with alloc = alloc { join(&repo.gitdir.0, "HEAD") };
+    if !files.read(&head_path.0, &mut bytes) {
         return Err(Refused::Malformed(GitFile::Head));
     }
     let head = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Head))?.trim_end();
@@ -701,10 +967,13 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
         out
     };
     Ok(match (question, symbolic) {
-        (Question::Head, Some(name)) => ok(&resolve(&repo, name, files, alloc, 0)?),
+        (Question::Head, Some(name)) => {
+            let commit = with alloc = alloc { resolve(&repo, name, files, 0) }?;
+            ok(&commit.0)
+        }
         (Question::Head, None) => ok(head),
         (Question::Branch, Some(name)) => {
-            resolve(&repo, name, files, alloc, 0)?;
+            with alloc = alloc { resolve(&repo, name, files, 0) }?;
             Answer { code: 0, stdout: short_branch(name), stderr: "" }
         }
         (Question::Branch, None) => ok("HEAD"),
@@ -797,22 +1066,23 @@ pub fn dirty_marked<'a>(mut answer: Answer<'a>, tracked_status: &str) -> Answer<
 /// The commit HEAD names, through its ref.
 fn head_commit(repo: &Repo<'_>, files: &mut impl GitFiles, alloc: Alloc<'_>) -> Result<Oid, Refused> {
     let mut bytes = Vec::new_in(alloc);
-    if !files.read(&join(&repo.gitdir, "HEAD", alloc), &mut bytes) {
+    let head_path = with alloc = alloc { join(&repo.gitdir.0, "HEAD") };
+    if !files.read(&head_path.0, &mut bytes) {
         return Err(Refused::Malformed(GitFile::Head));
     }
     let head = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Head))?.trim_end();
     let hex = match head.strip_prefix("ref: ") {
-        Some(name) if name.starts_with("refs/") => resolve(repo, name, files, alloc, 0)?,
+        Some(name) if name.starts_with("refs/") => with alloc = alloc { resolve(repo, name, files, 0) }?,
         Some(_) => return Err(Refused::Malformed(GitFile::Head)),
-        None => String::from_str_in(head, alloc),
+        None => with alloc = alloc { guard(CapString::from_str(head), alloc) },
     };
-    Oid::parse_hex(hex.as_bytes()).ok_or(Refused::Malformed(GitFile::Head))
+    Oid::parse_hex(hex.0.as_bytes()).ok_or(Refused::Malformed(GitFile::Head))
 }
 
 /// The tree of the commit HEAD names: what the index's cache tree must equal.
 fn head_tree(repo: &Repo<'_>, files: &mut impl GitFiles, alloc: Alloc<'_>) -> Result<Oid, Refused> {
     let commit = head_commit(repo, files, alloc)?;
-    let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+    let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
     let mut body = Vec::new_in(alloc);
     crate::git_objects::read_commit(&store, &commit, files, alloc, &mut body)?;
     let parsed = blaze_git_fetch::store::Commit::parse(&body).map_err(|(at, why)| Refused::Commit { commit, at, why })?;
@@ -841,9 +1111,9 @@ pub fn status_after<'a, F: GitFiles>(
     alloc: Alloc<'a>,
     plant: impl blaze_own::planted::Planted<StatusPlant>,
 ) -> Result<After<'a>, Refused> {
-    let repo = find(folder, files, alloc)?;
-    let work = repo.work.as_str();
-    let mut rebased: AVec<'_, &str> = Vec::new_in(alloc);
+    let repo = with alloc = alloc { find(folder, files) }?;
+    let work = repo.work.0.as_str();
+    let mut rebased = with alloc = alloc { Scratch::new() };
     let mut proof = None;
     if let Some(covered) = covered {
         for path in covered.changed() {
@@ -859,7 +1129,7 @@ pub fn status_after<'a, F: GitFiles>(
             } else {
                 None
             };
-            rebased.extend(rel);
+            with alloc = alloc { rebased.extend_from_iter(rel) }
         }
         // The ignored folder (if any) is rebased with the paths: a proof made anew here would
         // drop it, and the walk under blaze's own folder would run every command.
@@ -867,36 +1137,38 @@ pub fn status_after<'a, F: GitFiles>(
     }
     // HEAD's tree is read only for a whole computation (git_objects.rs `status_after`).
     let tree = |files: &mut F, alloc: Alloc<'a>| head_tree(&repo, files, alloc);
-    crate::git_objects::status_after(previous, proof.as_ref(), untracked, all, &repo.gitdir, &repo.common, work, tree, now, files, alloc, plant)
+    with alloc = alloc {
+        crate::git_objects::status_after(previous, proof.as_ref(), untracked, all, &repo.gitdir.0, &repo.common.0, work, tree, now, files, plant)
+    }
 }
 
 /// A repository: its own git folder (HEAD, index), the common one (refs, objects), and its
 /// worktree (the folder holding `.git`), from the tree's root.
 struct Repo<'a> {
-    gitdir: AString<'a>,
-    common: AString<'a>,
-    work: AString<'a>,
+    gitdir: Guarded<'a, CapString>,
+    common: Guarded<'a, CapString>,
+    work: Guarded<'a, CapString>,
 }
 
 /// The repository from `folder` up: a `.git` file (`gitdir: <path>`) or a `.git` folder with a
 /// `HEAD`, the nearest first. Each place looked at is a read.
-fn find<'a>(folder: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<Repo<'a>, Refused> {
+fn find<'a>(folder: &str, files: &mut impl GitFiles) -> Result<Repo<'a>, Refused> using alloc: Alloc<'a> {
     let mut at = folder;
     let mut bytes = Vec::new_in(alloc);
     loop {
-        let dot = join(at, ".git", alloc);
+        let dot = join(at, ".git");
         bytes.clear();
-        if files.read(&dot, &mut bytes) {
+        if files.read(&dot.0, &mut bytes) {
             let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Gitdir))?;
             let path = text.strip_prefix("gitdir: ").ok_or(Refused::Malformed(GitFile::Gitdir))?.trim_end();
-            let gitdir = locate(at, path, GitFile::Gitdir, files, alloc)?;
-            let common = common_dir(&gitdir, files, alloc)?;
-            return Ok(Repo { gitdir, common, work: String::from_str_in(at, alloc) });
+            let gitdir = locate(at, path, GitFile::Gitdir, files)?;
+            let common = common_dir(&gitdir.0, files)?;
+            return Ok(Repo { gitdir, common, work: guard(CapString::from_str(at), alloc) });
         }
         bytes.clear();
-        if files.read(&join(&dot, "HEAD", alloc), &mut bytes) {
-            let common = common_dir(&dot, files, alloc)?;
-            return Ok(Repo { gitdir: dot, common, work: String::from_str_in(at, alloc) });
+        if files.read(&join(&dot.0, "HEAD").0, &mut bytes) {
+            let common = common_dir(&dot.0, files)?;
+            return Ok(Repo { gitdir: dot, common, work: guard(CapString::from_str(at), alloc) });
         }
         if at.is_empty() {
             return Err(Refused::NoRepository);
@@ -906,28 +1178,28 @@ fn find<'a>(folder: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result
 }
 
 /// The common folder of `gitdir`: its `commondir` file's, or itself.
-fn common_dir<'a>(gitdir: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
+fn common_dir<'a>(gitdir: &str, files: &mut impl GitFiles) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
     let mut bytes = Vec::new_in(alloc);
-    if !files.read(&join(gitdir, "commondir", alloc), &mut bytes) {
-        return Ok(String::from_str_in(gitdir, alloc));
+    if !files.read(&join(gitdir, "commondir").0, &mut bytes) {
+        return Ok(guard(CapString::from_str(gitdir), alloc));
     }
     let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Commondir))?.trim_end();
-    locate(gitdir, text, GitFile::Commondir, files, alloc)
+    locate(gitdir, text, GitFile::Commondir, files)
 }
 
 /// `path` as a `.git` file in `base` names it (absolute, or relative to `base`), from the
 /// tree's root, `.` and `..` resolved.
-pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl GitFiles, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
+pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl GitFiles) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
     if path.is_empty() {
         return Err(Refused::Malformed(file));
     }
     let joined = if path.starts_with('/') {
-        String::from_str_in(files.within(path).ok_or(Refused::Outside(file))?, alloc)
+        guard(CapString::from_str(files.within(path).ok_or(Refused::Outside(file))?), alloc)
     } else {
-        join(base, path, alloc)
+        join(base, path)
     };
-    let mut parts: AVec<'_, &str> = Vec::new_in(alloc);
-    for part in joined.split('/') {
+    let mut parts = Scratch::new();
+    for part in joined.0.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -936,35 +1208,37 @@ pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl Git
             part => parts.push(part),
         }
     }
-    let mut out = String::new_in(alloc);
+    let mut out = guard(CapString::new(), alloc);
     for (at, part) in parts.iter().enumerate() {
         if at > 0 {
-            out.push('/');
+            out.0.push('/');
         }
-        out.push_str(part);
+        out.0.push_str(part);
     }
     Ok(out)
 }
 
 /// The commit the ref `name` names: its loose file (a symbolic one followed, at most five
 /// deep), else its line of `packed-refs`.
-fn resolve<'a>(repo: &Repo<'_>, name: &str, files: &mut impl GitFiles, alloc: Alloc<'a>, depth: u8) -> Result<AString<'a>, Refused> {
+fn resolve<'a>(repo: &Repo<'_>, name: &str, files: &mut impl GitFiles, depth: u8) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
     if depth > 5 {
         return Err(Refused::Malformed(GitFile::LooseRef));
     }
     let mut bytes = Vec::new_in(alloc);
-    if files.read(&join(&repo.common, name, alloc), &mut bytes) {
+    let loose_path = join(&repo.common.0, name);
+    if files.read(&loose_path.0, &mut bytes) {
         let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::LooseRef))?.trim_end();
         if let Some(next) = text.strip_prefix("ref: ") {
-            return resolve(repo, next, files, alloc, depth + 1);
+            return resolve(repo, next, files, depth + 1);
         }
         if !is_commit(text) {
             return Err(Refused::Malformed(GitFile::LooseRef));
         }
-        return Ok(String::from_str_in(text, alloc));
+        return Ok(guard(CapString::from_str(text), alloc));
     }
     bytes.clear();
-    if files.read(&join(&repo.common, "packed-refs", alloc), &mut bytes) {
+    let packed_path = join(&repo.common.0, "packed-refs");
+    if files.read(&packed_path.0, &mut bytes) {
         let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::PackedRefs))?;
         for line in text.lines() {
             if line.starts_with('#') || line.starts_with('^') {
@@ -975,7 +1249,7 @@ fn resolve<'a>(repo: &Repo<'_>, name: &str, files: &mut impl GitFiles, alloc: Al
                 if !is_commit(commit) {
                     return Err(Refused::Malformed(GitFile::PackedRefs));
                 }
-                return Ok(String::from_str_in(commit, alloc));
+                return Ok(guard(CapString::from_str(commit), alloc));
             }
         }
     }
@@ -988,11 +1262,11 @@ fn is_commit(text: &str) -> bool {
 }
 
 /// `base/name`, or `name` when `base` is the root.
-fn join<'a>(base: &str, name: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::from_str_in(base, alloc);
-    if !base.is_empty() {
-        out.push('/');
+pub(crate) fn join<'a>(base: &str, name: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut out = guard(CapString::from_str(base), alloc);
+    if !base.is_empty() && !name.is_empty() {
+        out.0.push('/');
     }
-    out.push_str(name);
+    out.0.push_str(name);
     out
 }

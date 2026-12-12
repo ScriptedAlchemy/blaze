@@ -170,7 +170,7 @@ pub struct CState<'a> {
     pub entries: AVec<'a, (AString<'a>, Snap)>,
 }
 
-/// The home's file area, under `<home>/.blaze/v2`: each stored file at `<this>/<sha256 hex>`,
+/// The home's file area, under `<home>/.blaze`: each stored file at `<this>/<sha256 hex>`,
 /// placed once by whoever ran the script and read by every command that opens its record.
 pub const FILE_AREA: &str = "build-script/files";
 
@@ -416,9 +416,7 @@ impl<'a> Outputs<'a> {
     /// `bytes`, whose digest is `digest` ([`snap_digest`]), held once in [`Outputs::c_bytes`].
     pub fn hold_c_bytes(&mut self, digest: [u8; 32], bytes: &[u8], alloc: Alloc<'a>) {
         if let Err(at) = self.c_bytes.binary_search_by(|(held, _)| held.cmp(&digest)) {
-            let mut owned = Vec::with_capacity_in(bytes.len(), alloc);
-            owned.extend_from_slice(bytes);
-            self.c_bytes.insert(at, (digest, owned));
+            self.c_bytes.insert_shift(at, (digest, Vec::from_slice_in(bytes, alloc)));
         }
     }
 
@@ -477,9 +475,7 @@ impl<'a> Outputs<'a> {
             Ok(_) => return Err(FileError::Twice),
             Err(at) => at,
         };
-        let mut owned = Vec::with_capacity_in(bytes.len(), alloc);
-        owned.extend_from_slice(bytes);
-        self.files.insert(at, OutFile { name: own(name, alloc), bytes: owned });
+        self.files.insert_shift(at, OutFile { name: own(name, alloc), bytes: Vec::from_slice_in(bytes, alloc) });
         Ok(())
     }
 
@@ -491,7 +487,7 @@ impl<'a> Outputs<'a> {
             Ok(_) => return Err(FileError::Twice),
             Err(at) => at,
         };
-        self.stored.insert(at, StoredFile { name: own(name, alloc), len, mode, sha256 });
+        self.stored.insert_shift(at, StoredFile { name: own(name, alloc), len, mode, sha256 });
         Ok(())
     }
 
@@ -1168,9 +1164,7 @@ impl<'b> OutputsRef<'b> {
         self.errors().for_each(|it| out.errors.push(own(it, alloc)));
         self.notes().for_each(|(line, kind, key)| out.notes.push(Note { line, kind, key: own(key, alloc) }));
         for (name, bytes) in self.files() {
-            let mut owned = Vec::with_capacity_in(bytes.len(), alloc);
-            owned.extend_from_slice(bytes);
-            out.files.push(OutFile { name: own(name, alloc), bytes: owned });
+            out.files.push(OutFile { name: own(name, alloc), bytes: Vec::from_slice_in(bytes, alloc) });
         }
         for (argv, state) in self.c_requests().zip(self.c_request_states()) {
             out.c_requests.push(CRequest { argv: own(argv, alloc), state });
@@ -1179,15 +1173,14 @@ impl<'b> OutputsRef<'b> {
             out.stored.push(StoredFile { name: own(stored.name, alloc), len: stored.len, mode: stored.mode, sha256: *stored.sha256 });
         }
         for state in 0..self.c_state_count() {
-            let mut entries = Vec::new_in(alloc);
-            if let Some(state) = self.c_state(state) {
-                state.for_each(|(name, snap)| entries.push((own(name, alloc), snap)));
-            }
+            let entries = Vec::from_iter_in(
+                self.c_state(state).into_iter().flatten().map(|(name, snap)| (own(name, alloc), snap)),
+                alloc,
+            );
             out.c_states.push(CState { entries });
         }
         for tree in self.c_trees() {
-            let mut env = Vec::new_in(alloc);
-            tree.env().for_each(|(a, b)| env.push((own(a, alloc), own(b, alloc))));
+            let env = Vec::from_iter_in(tree.env().map(|(a, b)| (own(a, alloc), own(b, alloc))), alloc);
             out.c_trees.push(CTree { request: tree.request, cwd: own(tree.cwd, alloc), env });
         }
         let (start, n) = self.c_bytes;

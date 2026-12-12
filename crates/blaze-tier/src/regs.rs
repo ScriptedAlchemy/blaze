@@ -12,6 +12,18 @@ pub mod x86_64;
 pub enum Arch {
     Arm64,
     X86_64,
+    /// NVIDIA PTX 64-bit GPU target (`nvptx64-nvidia-cuda`).
+    Nvptx64,
+    /// AMD GCN/CDNA/RDNA 64-bit GPU target (`amdgcn-amd-amdhsa`).
+    Amdgpu,
+}
+
+impl Arch {
+    /// Whether this target architecture is a GPU device ISA rather than a host CPU.
+    #[inline]
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Arch::Nvptx64 | Arch::Amdgpu)
+    }
 }
 
 /// The operating system a record is made for (its calling convention's variants and its traps).
@@ -19,6 +31,8 @@ pub enum Arch {
 pub enum Os {
     MacOs,
     Linux,
+    /// Bare GPU device environment (`nvptx64-nvidia-cuda` / `amdgcn-amd-amdhsa`).
+    Device,
 }
 
 /// The machine a tier compiles for. `features` is a bit set ([`Machine::LSE`], ..); it is part of
@@ -59,6 +73,11 @@ impl Machine {
     pub const SME: u64 = 1 << 12;
     /// AArch64 Scalable Matrix Extension 2 (`FEAT_SME2`: multi-vector `ld1w`/`st1w`, `mova` tiles, `fmopa` 2x/4x groups on Apple M4/M5).
     pub const SME2: u64 = 1 << 13;
+    /// The x86-64 features blaze's x86-64 code may use: x86-64-v3's AVX2 and FMA (every x86-64
+    /// processor since 2013). One level for every build, never the building machine's: a
+    /// `#[target_feature(enable = "avx2")]` function (memchr's `find_avx2`) needs its 256-bit
+    /// vectors, and a key holds nothing of the machine.
+    pub const X64_LEVEL: u64 = Machine::AVX2 | Machine::FMA;
 }
 
 /// Interprocedural Register Allocation (IPRA) clobber summary for a compiled callee:

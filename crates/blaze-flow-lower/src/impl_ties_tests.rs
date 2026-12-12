@@ -166,9 +166,13 @@ impl Facts for Heads<'_> {
     fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
         Some(true)
     }
-    /// `Vis<'a>` holds `&'a S`: its drop observes no lifetime.
-    fn drop_lifetimes(&self, adt: ItemKey) -> Option<&[bool]> {
-        if self.with_lifetime.scan_for(&adt).is_some() { Some(&[false]) } else { None }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    /// `Vis<'a>` holds `&'a S`: its drop observes no lifetime. The selected impl's
+    /// header, not a destructor, supplies the relation exercised by these cases.
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        Some(if self.with_lifetime.contains(&k) { &[false] } else { &[] })
     }
     /// `Vis<'a>` holds `&'a S`: covariant in `'a`; `S`, `Plain` and `Keep` have no parameter.
     fn adt_variances(&self, k: ItemKey) -> Option<&[crate::Variance]> {

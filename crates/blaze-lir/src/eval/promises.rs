@@ -25,11 +25,14 @@
 //! Refused by name: `ptr_add nuw` (its promise is about the absolute address, which the
 //! evaluator does not hold), and every flag on every other operation.
 
-use crate::{Flags, Op};
+use crate::{Flags, Op, flags::FlagKind};
 
 /// Why instruction flags `flags` on `op` are outside the modelled core, or `None` when the
 /// evaluator models every one of them.
 pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {
+    // Pure optimization hints (`expect_true`, `expect_false`, `unpredictable`, `cold`,
+    // `nontemporal`) carry no UB promise and never alter execution semantics.
+    let flags = flags.without(op.info().flags.of_kind(FlagKind::Hint));
     if flags == Flags::NONE {
         return None;
     }
@@ -38,6 +41,15 @@ pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {
             Some("`nuw` on a `ptr_add` (its promise is about the absolute address, which a run does not hold)")
         }
         Op::PtrAdd if flags.without(Flags::INBOUNDS) == Flags::NONE => None,
+        Op::Call
+        | Op::CallIndirect
+        | Op::Invoke
+        | Op::TailCall
+        | Op::TailCallIndirect
+            if flags.without(Flags::PURE) == Flags::NONE =>
+        {
+            None
+        }
         _ => Some("an instruction with flags"),
     }
 }

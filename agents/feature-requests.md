@@ -19,7 +19,7 @@ Format for new entries:
 
 ### 2026-11-26 — End-to-end `ConstSetPatTy` (`T is in CONST_SLICE`) + `core::reflect::FinitePat`
 
-- **Area**: `crates/blaze-ty/src/pat_ty.rs`, `crates/blaze-typeck`, `crates/blaze-consteval`, `library/core/src/reflect.rs`, `docs/v2/plan/design/refined-values.md`
+- **Area**: `crates/blaze-ty/src/pat_ty.rs`, `crates/blaze-typeck`, `crates/blaze-consteval`, `library/core/src/reflect.rs`, `docs/plan/design/refined-values.md`
 - **Kind**: `language` + `strictness/lint`
 - **Friction / Bug**: `ConstSetPatTy` exists in `blaze-ty::pat_ty` as a type algebra (`SemVer is in VERSIONS`, `&str is in ["1.1.1", "1.2.2"]`), but `blaze-typeck`, `matchck`, and `blaze-consteval` do not yet wire it end-to-end, forcing stringly-typed validation or manual enums when a domain is a finite const set.
 - **Request**: Wire `T is in CONST_SLICE` end-to-end across lowering, `blaze-consteval` member evaluation, `blaze-typeck` subtyping/`&uniq` write guards, and `matchck` flow-sensitive exhaustiveness narrowing with missing-member witnesses, plus a `core::reflect::FinitePat` reflection surface for generic deserialization and validation.
@@ -110,9 +110,9 @@ Format for new entries:
 
 ### 2026-11-27 — Deleting a crate or a doc leaves rows and citations nothing checks
 
-- **Area**: `tools/ratchets/*.txt`, `scripts/layouts.txt`, `harness/v2/nostd.json`, `crates/blaze-report/tests/{prints,backticks}.txt`, `tools/ratchets/dups-not.json`, the hot crates' `clippy.toml` bans, `crates/blaze-ctx/src/tree.rs`, `docs/v2/plan/design/caches.md`, `agents/kb/facts.jsonl`, `record` docs, code comments
+- **Area**: `tools/ratchets/*.txt`, `scripts/layouts.txt`, `harness/v2/nostd.json`, `crates/blaze-report/tests/{prints,backticks}.txt`, `tools/ratchets/dups-not.json`, the hot crates' `clippy.toml` bans, `crates/blaze-ctx/src/tree.rs`, `docs/plan/design/caches.md`, `agents/kb/facts.jsonl`, `record` docs, code comments
 - **Kind**: `tooling` + `strictness/lint`
-- **Friction / Bug**: Deleting ten crates (D216, D218) meant hand-editing about twenty per-crate tables, a `match` of crate names in blaze-ctx, caches.md's domain lists (a domain string, `=blaze-bench-protocol`, only the deleted crate wrote), clippy bans on `blaze_profile::` paths, and about fifty comments citing deleted crates, paths (`crates/blaze-profile/src/schema.rs`) or docs (`no-tracing.md`, `profiling.md`). Nothing fails for a row or a citation of a path that no longer exists, so every missed one stays: `agents/kb/facts.jsonl` facts anchored on deleted files, and `record` docs (`docs/support.md`) linking to deleted docs.
+- **Friction / Bug**: Deleting ten crates (D216, D218) meant hand-editing about twenty per-crate tables, a `match` of crate names in blaze-ctx, caches.md's domain lists (a domain string, `=blaze-bench-protocol`, only the deleted crate wrote), clippy bans on `blaze_profile::` paths, and about fifty comments citing deleted crates, paths (`crates/blaze-profile/src/schema.rs`) or docs (`no-tracing.md`, `profiling.md`). Nothing fails for a row or a citation of a path that no longer exists, so every missed one stays: `agents/kb/facts.jsonl` facts anchored on deleted files, and `record` docs linking to deleted docs.
 - **Request**: Every per-crate table fails on a row whose crate directory does not exist (and its `write` drops it); blaze-ctx derives its crate grouping from data, not a Rust `match`; one "names a tracked path" check covers comments, `clippy.toml` reasons, kb facts and every doc status including `record`; and a `git rm -r crates/<x>` helper lists what still names it.
 
 ### 2026-11-27 — A test that reads another crate's files, and a script that calls a command the CLI does not have
@@ -204,7 +204,7 @@ Format for new entries:
 
 ### 2026-11-27 — `Dir::txn_in(frame)` is asked for but has no design
 
-- **Area**: `crates/blaze-std/src/fs.rs`, `docs/v2/plan/design/std.md`
+- **Area**: `crates/blaze-std/src/fs.rs`, `docs/plan/design/std.md`
 - **Kind**: `bstd`
 - **Friction / Bug**: The no-std lane's brief asked for `Dir::txn_in(frame)`. std.md says nothing about a directory transaction: what it covers, how it commits, or how a crash is recovered. So it was not built. Per rule 43, a durable transaction also needs a DST before it lands.
 - **Request**: First a std.md section on what a `Dir` transaction is (a staged set of writes published by one rename, or a journal), then the API and a crash DST.
@@ -255,7 +255,7 @@ Format for new entries:
 - **Area**: `crates/blaze-cli/src/fetch.rs` (~1226, `Machine::wanting`), `crates/blaze-drive/src/fetch_task.rs`, `crates/blaze-cli/src/scripts.rs` `files_of`/`tree_of`, `crates/blaze-world/src/list.rs:518-561` + `crate_list.rs:420,713,947`, `crates/blaze-proc-macro/src/native_unit.rs:507-516`
 - **Kind**: `language` (rule 4)
 - **Friction / Bug**: built (uncompiled): `SeenRoot::Git`, `ScriptRoot::git`, `script_sandbox::fetched_tree` (a git dependency's script is served its commit's whole record at `/repo`, the package at `/repo/<dir>`), `blaze_fetch::submodule` (`.gitmodules` + gitlinks to `Unit::Git`s). Not built: the fetch stage does not fetch submodule commits yet, and no caller hands their records to `fetched_tree`, so flecs-c's `vendor/flecs/distr/flecs.c` is now in the tree but inside an unpopulated submodule (refused by name). The crate side still sees `/package` for a git crate, so a script's `cargo:rustc-env` naming its manifest dir is not under the crate's root. The native runner writes a `Tree::Mem` whole and takes the written root as the package folder (wrong for a git tree). A link in a fetched record is served as its target's text, never followed.
-- **Request**: pieces C2, C3, D1-D3 of `docs/v2/plan/design/git-dep-root.md`, each with its file and signature there.
+- **Request**: pieces C2, C3, D1-D3 of `docs/plan/design/git-dep-root.md`, each with its file and signature there.
 
 ### 2026-11-27 — pinned native inputs (D232): no bzip2 or xz decoder, and an opt-out table nothing read
 
@@ -319,9 +319,8 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **A fn-local static read 0 after a Drop impl beside it bumped it** (`correctness`, unreduced on hardware): blaze-own's four drop-count tests; rows in blaze-ladder tests/local_statics.rs and tests/front2_locals/drop_count_shapes_run.rs.
 - **A linearity finding does not name the value it drops** (`tooling`): "a must-handle error is dropped here" at an early `?`/`continue`/`return` points at the exit, not at the live local (blaze-cli engine_bodies.rs: one `grown: Result<(), EngineCheckError>` held across a 1,100-line loop raised 11 findings at 11 exits). Request: the finding names the local and the line it was made at.
 - **A `FieldRepresentingType` has two `TypeId`s** (`correctness`, rule 21 `TwoValues` class): blaze-consteval `type_id_field_representing_type` answers `frt_hash(base, variant, field)` (record.rs), while `type_id::<FieldRepresentingType<T, V, F>>()` (core reflect.rs `Field::NAME`) answers `type_id_hash` of the ADT; `type_id_eq` calls them unequal. Request: one id (the ADT's), which needs the FRT lang item in `ConstWorld`; `field_offset::<F>()` and `blaze_field_index::<F>()` wait on the same lang item.
-- **`cfg(blaze)` is not set, so `#[cfg(not(blaze))]` blocks are evaluated** (`correctness`): bstd chan.rs `bounded`'s `const { assert!(is_flat::<T>()) }` ran the comptime walk (docs/v2/plan/design/std.md:239).
+- **`cfg(blaze)` is not set, so `#[cfg(not(blaze))]` blocks are evaluated** (`correctness`): bstd chan.rs `bounded`'s `const { assert!(is_flat::<T>()) }` ran the comptime walk (docs/plan/design/std.md:239).
 - **No pass input lays blocks out of dominance order** (`correctness`, rule 54 class): LIR asks only that a definition dominate its uses (verify.rs), yet 22 simplify passes copy a function block by block in layout order through one value map (soa ifconv vectorize sched amac escape devirt bce gemm slp unroll egraph semproof modulo_sched loopnest prefetch memssa speculate mach_egraph taildup superopt simd_idioms); a use laid out before its dominating definition is copied as an unset operand and the verifier fails the build. modulo_sched now declines such a function by name (`NotPipelined::UseBeforeDefInLayout`); the rest are unread. Wanted: a `ShuffledLayout` shape in `blaze_lir::random::pass_input` so `simplify::sound_tests` finds each, then one typed proof (`LayoutOrdered`, from `reorder_blocks_rpo`) the copying passes take.
-||||||| ca37b11228
 
 ## 2026-11-27 — `names.rs` `ListDiffers` under one graph key after adding a workspace member and editing `.rs` files
 
@@ -344,6 +343,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-11-28 — `PartialEq for CStr` (`SlicePartialEq<[i8]>` with `poly::OpaqueThin`) SIGSEGV in `blaze test`
 - **Observed**: Comparing `&CStr == c"..."` inside `blaze-sys::macos::tests::set_process_name_updates_proc_name_and_getprogname` under `blaze test` triggered SIGSEGV in `core::slice::cmp::SlicePartialEq::equal_same_length [Int(I8), poly::OpaqueThin]` (while `prog.to_bytes() == b"..."` over `[u8]` passed cleanly).
 - **Request**: Fix polymorphic `SlicePartialEq` / `BytewiseEq` lowering for `[i8]` (`CStr::eq`) so `&CStr == &CStr` executes cleanly under `blaze run` / `blaze test`.
+
+- **[2026-11-28] `blaze-typeck` trait method signature check accepts distinct nominal types with the same identifier (`blaze_own::FixedVec` vs `blaze_machine::FixedVec`):** `DirectFsHandler` implemented `blaze_machine::Handler<Batch<Stat<'io>, CAP>>` with `deliver: impl FnOnce(Perform<blaze_own::FixedVec<...>>)` where `Batch::Answer<'s>` required `blaze_machine::FixedVec<...>`. The two structs have opposite field orders (`slots` first vs `len` first), causing a silent runtime layout misread (`ready.len() == 0` instead of `4`) instead of a compile-time `E0053`/`E0308` mismatch error.
+- **[2026-11-28] `blaze test -p <no-script-crate>` fails with `Scripts and Names have pending readers with no runnable producer` (`engine_check.rs:6472`):** Running `blaze test -p blaze-machine` or `blaze test -p blaze-int` (crates whose test closure has 0 `Scripts` tasks) fails after stage `Names` with exit 125 (`Scripts and Names have pending readers with no runnable producer`).
+- **[2026-11-28] `blaze-lint` missing linear-in-loop complexity check:** Add a default lint flagging `insert_shift`, `remove_shift`, `.iter().any(...)`, and `.iter().find(...)` inside loops over `Vec` (would have caught `O(N^2)` scans in `consts.rs`, `const_at.rs`, `wasm64.rs`, `promote.rs`, `coroutine_needs.rs`, and `make_one.rs` at check time).
 
 ## 2026-11-28 — linear check: an or-pattern that moves a linear binding out of each alternative is read as dropping the later alternative's field (suspected false positive)
 - **Observed**: `crates/bgit/src/machine.rs:477` `State::Init { oid_buf, .. } | State::Locking { oid_buf, .. } => { oid_buf.release(); .. }` (both variants hold `oid_buf: DmaBuf<'a>`, `#[blaze::linear]`, beside non-linear `FileName`s) is refused at the SECOND alternative's `..` (col 68: "a linear value is dropped here"); the first alternative's identical shape is not. The front2_linear `or_binding` rows bind a `Copy` payload only.
@@ -389,3 +392,133 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 ## 2026-12-01 — a names `Par` kept its scratch by default; a test bump never freed
 - **Observed**: blaze-scope's `Par::call_scratch` and `Par::solve_scratch` default to `Scratch::Kept`, so a driver that forgets one keeps that scratch in the names' arena with no sign: blaze-ladder's `ScratchSerial` (every `Inputs::resolve`) kept the cell solve's (1,721 MB of names for hello-world over the toolchain, 965 MB reset), and `Library::solve` used plain `Serial` (both kept; a test peaked at 7.4 GB). Separately, tests/front2_borrow_reads.rs resolved the whole toolchain per version into `blaze_own::testing::bump()`, never freed, and peaked at 19.2 GB over four parallel tests (a 16 GB CI runner killed).
 - **Request**: no default for the two hooks (a `Par` names its scratch, `Kept` only by an explicit choice with a reason), and a profile line of the names arena's bytes per crate so a resolve's footprint is read, not found by a heap probe; `testing::bump()` refused (a lint) inside a loop or closure called more than once, pointing at `TestArena`.
+
+### 2026-11-29 — `#[comptime]` / `blaze_format_core::persisted!` auto-generates layout version checks + previous-version rejection tests
+
+- **Area**: `crates/blaze-format-core`, `scripts/src/bin/layouts.rs`, `scripts/layouts.txt`
+- **Kind**: `language` + `bstd` + `strictness/lint`
+- **Friction / Bug**: Every persisted record (`BZTR`, `BZG3`, `BLZMEMB\x04`, `BodyRoot`, `BZCL`, `BELA`) hand-writes its magic/version constant, hand-writes a repetitive `rejects_previous_version`/`rejects_previous_magic` unit test, and manually maintains a tab-separated row in `scripts/layouts.txt`.
+- **Request**: Provide a single declarative `blaze_format_core::persisted!` (or `#[comptime]` reflection attribute) declaring `(magic, version, previous)` in one place that generates the header encoder/decoder AND the previous-layout rejection test automatically, eliminating manual boilerplate and `scripts/layouts.txt` drift.
+
+### 2026-11-29 — `blaze build --features` / `--no-default-features` + `build.rs` keys scoped to `build-dependencies`
+
+- **Area**: `crates/blaze-cli-spec`, `crates/blaze-cli/src/engine_export.rs`, `crates/blaze-proc-macro/src/script_unit.rs`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: `blaze build` cannot toggle package features (`--no-default-features --features sandbox`) to skip heavy optional subgraphs like `blaze-http` (`rustls`/`ring`, ~20k fns) during dev/bootstrap builds, and editing target features in `Cargo.toml` needlessly invalidated `blaze-cli/build.rs`'s compiled module key.
+- **Request**: Add `--features` / `--no-default-features` to `blaze build` / `check` / `test`, and key a build script's compiled binary strictly on its `build-dependencies` + `build.rs` sources (never unrelated target `[features]`).
+
+### 2026-11-29 — Implicit/erased `Alloc<'a>` capability (`with alloc`) + lint against generic `A: Allocator` monomorphization bloat & mega-functions
+
+- **Area**: `crates/blaze-ty`, `crates/blaze-own`, `crates/blaze-lint`, `crates/blaze-cli`
+- **Kind**: `language` + `strictness/lint`
+- **Friction / Bug**: Parameterizing internal compiler state machines over generic `A: Allocator` / `D: Driver` (`Vec<T, A>`, `Driven<D, A>`, `Machine<W, C>`) explodes `blaze-cli` to ~75,000 monomorphized functions, while 6k–12k-line files with 26k–56k-block functions (`checking`, `export_program`) serialize 18 cores onto 1 core at item grain.
+- **Request**: Support erased `Alloc<'a>` by default (or a language-level `with alloc: Alloc` capability passed implicitly without monomorphizing per allocator type) and add a `blaze-lint` check flagging functions past an LIR/AST size budget (e.g. >500 lines / >5k blocks) so item-grain parallelism stays uniformly fast for future agents.
+
+### 2026-11-29 — Share/deduplicate unwind drop-cleanup ladders in `blaze-body-lower` / `blaze-build` (eliminates $O(\text{locals} \times \text{calls})$ LIR block blowup)
+
+- **Area**: `crates/blaze-body-lower`, `crates/blaze-build`, `crates/blaze-lir`
+- **Kind**: `language` + `tooling`
+- **Friction / Bug**: `fn checking` (2,194 lines, 483 named locals) expands to **56,671 LIR blocks / 330,480 insts / 2.03 MB machine code** (~26 basic blocks per source line), and `fn export_program` (1,712 lines) expands to **26,349 LIR blocks / 255,413 insts / 4.34 s lower time** because unwind/drop cleanup ladders scale quadratically ($O(\text{live\_drops} \times \text{calls})$) inside large functions.
+- **Request**: Deduplicate/share unwind drop-cleanup suffix chains (and merge identical cleanup pads) in `blaze-body-lower` / `blaze-build` so cleanup blocks scale $O(\text{live\_drops} + \text{calls})$ instead of $O(\text{live\_drops} \times \text{calls})$, cutting mega-function LIR size and lower time ~10× automatically across all Rust code without manual function splitting.
+
+### 2026-11-29 — Per-home answer isolation for `blaze jit-exec` dogfooding
+
+- **Area**: `crates/blaze-cli/src/jit_exec.rs`, `crates/blaze-cli/src/engine_check.rs`
+- **Kind**: `tooling` + `dogfooding`
+- **Friction / Bug**: Running a `--jit` build of `blaze` against its own repository with an isolated `HOME=/tmp/stage2-home` overwrites `<checkout>/.blaze/v2/answer` with keys that live only in `/tmp/stage2-home`, causing the parent `blaze jit-exec` (whose pinned `manifest.store_home` is `/tmp/self-home`) to fail with `a page of the stored answer is refused` on the next invocation.
+- **Request**: Have `open_pinned_standing` resolve `manifest.cert` directly from `manifest.store_home` without reading `<checkout>/.blaze/v2/answer` (or key checkout answer pointers by store home identity), so self-hosted `--jit` runs against blaze's own checkout never collide.
+
+### 2026-11-29 — Lint against generic `impl Fn` monomorphization on mega-functions & retire legacy `isel.rs`
+
+- **Area**: `crates/blaze-emit/src/opt/isel.rs`, `crates/blaze-emit/src/opt/misel.rs`, `crates/blaze-lint`
+- **Kind**: `strictness/lint` + `perf`
+- **Friction / Bug**: `emit_opt_a64_with_abi_profile` (13.8k lines, 1.56M LIR insts / 16.7 MB pre-split) took `call_clobbers: impl Fn(usize) -> CallClobbers`, monomorphizing 4× duplicate 16.7 MB copies and blowing past Stage-0's 2 GiB LTO worker frame (`160 MiB` `MOp` alloc).
+- **Request**: Add a `blaze-lint` check flagging `impl Fn`/`F: Fn` parameters on large functions (>500 lines) in favor of `&dyn Fn` (or a small thin wrapper delegating to a non-generic core), and finish absorbing the remaining `isel.rs` ops into `misel.rs` so legacy `isel.rs` can be deleted completely (Rule 24).
+
+- **LLM-first composable `-p` package/target/test query language** (2026-11-29): Support glob + set/datalog query expressions in `-p` / `--select` (e.g. `blaze-*`, `deps(blaze-cli)`, `rdeps(blaze-own)`, `changed()`, `nondet()`, `tag(sans-io)`, set union/diff `|`/`&`/`-`) across `blaze check`, `blaze build`, `blaze test`, and `blaze inspect`, plus `blaze test --list [--nondet | --json]` showing exact static determinism classification and host-IO call chains.
+
+- **2026-11-29 (Strictness win — non-exhaustive `match` on enum variants):** `crates/blaze-effects/src/scan.rs` (`value_facts`, `value_events`) was missing `blaze_body::Value::OffsetOf` and `Value::FormatArgs` after those variants were added to `blaze-body`, yet `blaze check` did not emit a hard E0004 non-exhaustive match error and emitted `brk #0xff02` (runtime `SIGTRAP` when checking any body using `format_args!`/`offset_of!`). Ensure `blaze-typeck` exhaustiveness checking refuses missing enum variants as a hard compile error on every `match`.
+
+### 2026-11-30 — Stage-3 bootstrap & incremental-check findings
+
+- **Temporary dropped while borrowed in `let ... else` (`strictness/borrowck`)**: `crates/blaze-ctx/src/tree.rs:1602` wrote `let Ok(Value::Map(ref map)) = blaze_json::read_in(...) else { continue; };`. In Rust's `let ... else` semantics, temporaries in the initializer are dropped at the `;`, not extended across the loop body; blaze accepted it silently instead of rejecting temporary-dropped-while-borrowed like rustc, causing 5 test panics reading a dropped map. Request: enforce `let ... else` temporary lifetime drop checks in `blaze-flow-lower`/`blaze-borrowck`.
+- **`blaze gc` unlinking a segment still named by an active answer's `BodyCheck` record (`durability/store`)**: After running `blaze gc` on `/tmp/blaze-s3-home` (`17 files unlinked`), the immediately following `blaze build --jit` failed with `the answer has a row for BodyCheck(09f40560d294) whose record the store does not hold`. Request: trace active answer roots during `blaze gc` (and add a crash/eviction DST control in `blaze-cas`) so live `BodyCheck` records named by a standing answer are never unlinked.
+- **Unflushed `InMemLirSlab` vs committed `LirStub` on interrupted `blaze build --aot` (`durability/export`)**: If an AOT build is interrupted between `export_walk` (which writes `LirStub`s to `HomeCodeStore` while retaining `BLZLIR02` in `InMemLirSlab` RAM) and `run_export_lto_phase`'s post-LTO flush, a resumed build skips walking those stubs and loses their `BLZLIR02` payloads, forcing `export_lto` to rebuild them via `build_lir_batch`. Request: flush `BLZLIR02` alongside `LirStub` batches (or only mark a stub LTO-ready once its `BLZLIR02` is persisted).
+- **Double `resolve_single_pass` in `crates/blaze-cli/src/names/scope.rs:862-896` (`perf`)**: Whenever `!done_ok.names.bodies.is_empty()` under `BlockScopes::Bodies`, `names/scope.rs` runs a second full `resolve_single_pass` under `BlockScopes::Modules`, roughly doubling `crate scope` wall time (~1.3 s) on crates with held bodies. Request: reuse the first pass's module scopes without re-running full crate resolution.
+- **`blaze-own::macros::enum_from_tests` (`StretchHeads::known`) (`tests`)**: Pre-existing test failure observed during Stage-3 verification; needs triage and fix.
+
+### 2026-12-01 — `core::iter::Chain::next` with foreign-crate `.map(|...|)` closures emits `ForeignClosure` `UnbuiltStub` in `export_walk`
+
+- **Area**: `crates/blaze-ladder/src/front2/body.rs` (`ForeignClosure`), `crates/blaze-ladder/src/run/make_one.rs`, `crates/blaze-cli/src/engine_export.rs`
+- **Kind**: `correctness` (rule 4)
+- **Friction / Bug**: Instantiating `core::iter::Chain<A, core::iter::Map<Iter, [closure in crate X]>>::next` during `export_walk` fails with `Gap { owner: Chain::next, gaps: [ForeignClosure { owner: <fn in crate X>, ordinal: 0, text: "closure #0 of an item the names source holds no path for" }] }`, emitting an `UnbuiltStub` that traps at runtime (`called unbuilt function`) when called (hit live in `blaze-file-items/src/nested.rs:1166`).
+- **Request**: Resolve foreign-crate closure owners across crate boundaries in `export_walk`'s `NamesSource` when instantiating `core`/`alloc` generic methods parameterized over workspace closures, and make `export_walk` refuse any reachable `UnbuiltStub` on `Chain::next` instead of linking a trapping binary. (Partially resolved 2026-12-01 via `Fill::OwnerBody` in `world_items.rs`/`opaque_auto.rs`/`check.rs` for `Reveal::All` queries.)
+
+### 2026-12-01 — Multi-bin `blaze build --bins` shared dep check, store GC partial answer eviction, and `Result::expect` linear ergonomics
+
+- **`blaze build -p <pkg> --bins` shared dep check (`perf`)**: Building 27 separate `--bin` targets in `scripts` via sequential `blaze build --jit -p scripts --bin <name>` re-checked all 86,214 dependency items for each `--bin` because the answer root key includes `--bin <name>`. Request: support `--bins` and share dependency `CrateScope`/`BodyCheck` answer cells across bin targets of the same package.
+- **`blaze gc` partial page eviction on older answer roots (`durability/store`)**: After building 27 separate `--bin` targets sequentially into `~/.blaze`, background GC evicted individual pages (`page 6930 is not in the store`) of earlier answer roots (`docs`) while leaving the root pointer live, causing `blaze run` to fail instead of treating an evicted root cleanly or evicting whole answer roots atomically.
+- **`Result::expect` / `Result::unwrap` linear error ergonomics in tests (`strictness/ergonomics`)**: Calling `.expect()` / `.unwrap()` on `Result<T, E>` where `E` is `#[blaze::must_handle]` triggers `linear.md rule 4` (~1,687 test-only sites in `blaze-cli`). Request: allow diverging `expect`/`unwrap` (which format and panic on `Err(e)`) to count as consuming `#[blaze::must_handle]` errors, or provide a `bstd::test_ok!` helper.
+
+### 2026-12-01 — Nix-style CAS version archive for `blaze` binaries & JIT `DEMAND_BOUND`
+
+- **Nix-style content-addressed `blaze` version archive by default (`ergonomics/bootstrapping`)**: Store every self-built or installed `blaze` binary (plus sibling helpers `blaze-launcher`, `blaze-fact-shim`, `blaze-toolchain`) under a content-addressed release directory such as `~/.blaze/releases/<version>-<short-sha>-<blake3-8>/` with a `current` symlink and `blaze self list` / `blaze self use <id>` / `blaze self rollback` commands, so rolling back to any known-good compiler is instant and builds are identified by version + commit/hash instead of ad-hoc `/tmp/` stage names.
+- **Align JIT `DEMAND_BOUND` with `ASK_BOUND` & trace cold-slot latency (`perf/jit`)**: `crates/blaze-launch-rt/src/run_mode.rs:111` raised `ASK_BOUND` to `300s`, while `crates/blaze-cli/src/own_process.rs:2384` still caps individual JIT slot compiles at `DEMAND_BOUND = 60s`, causing cold `--jit` runs of large binaries like `blaze-cli` itself to fail with `no answer within 60000 ms (rule 18)`. Align `DEMAND_BOUND` with `ASK_BOUND` and trace why cold JIT compilation of single giant functions can exceed `60s`.
+
+### 2026-12-02 — JIT function-local `static AtomicUsize` in nested `impl Drop` reads 0; `engine_body_plan::reached` missing outline after `git rebase`
+
+- **JIT function-local `static` shared with nested `impl Drop` (`correctness/jit`)**: Under `blaze test`, tests with a function-local `static DROPS: AtomicUsize = AtomicUsize::new(0)` incremented inside a local `struct`'s `impl Drop` (e.g. `blaze-own` `lists::tests::*`, `thin_arc::tests::zst_drop_count`, `thin_vec::tests::zst_drop_counts`) execute `Drop::drop` (panicking drops fire), yet the outer function reads `0` from `DROPS.load(Relaxed)` — indicating the nested `Drop` and enclosing function resolve different static storage under JIT.
+- **`engine_body_plan.rs` `reached` missing outline after rebase/edit (`correctness/incremental`)**: Running `blaze run -q -p scripts --bin rules` after `git rebase origin/main` + editing `scripts/src/bin/rules.rs` failed with `Name { kind: FileItems, subject: feb2c1726593 }: the module tree of the crate rooted at ... reaches this file, and none of the request's outlines holds it (engine_body_plan.rs reached)`. Request: invalidate stale module-tree / outline sets cleanly when a package's files shift across a rebase.
+- **Strictness win — `#[blaze::linear]` excluded from `AUTO_COPY_PUB` (`strictness/linear`)**: Fixing `front2/heads.rs` so `#[blaze::linear]` structs are never treated as auto-`Copy` immediately caught `crates/blaze-hash/src/unmanaged_map.rs:299` (`UnmanagedMap::try_with_capacity_and_hasher_in` dropping a live linear `UnmanagedMap` on `map.try_reserve(alloc, capacity)?`). Note also that `blaze-hash`'s `DropWith<&'a BrandedAlloc<'id, A>>` impl was not auto-elaborated at that `?` site under `src-bfa0629d` (emitted `LinearKind::Dropped` rather than resolving `alloc`); verify whether generic `A: Allocator` on `DropWith` impls needs pattern matching support in `borrow_linear.rs`.
+
+
+
+### 2026-12-03 — `blaze check` / `blaze test` `--features` CLI flag for non-default Cargo features
+
+- **`--features` / `--all-features` / `--no-default-features` on `blaze check`/`test`/`build` (`ergonomics/cli`)**: `crates/blaze-cli/src/graph.rs:317` currently constructs `Ask` with `features: Vec::new_in(..)`, `all_features: false`, `no_default_features: false`, and `blaze test --help` / `blaze check --help` do not yet accept `--features <LIST>`. Testing an opt-in non-default feature (such as `blaze-std`'s `std-bridge`) currently requires a separate consumer crate whose `Cargo.toml` enables the feature. Request: wire `--features` / `-F`, `--all-features`, and `--no-default-features` through `blaze-cli` into `Ask`.
+### 2026-12-03 — `blaze journal-helper` inherits parent stdout/stderr pipe FDs on spawn
+
+- **Area**: `crates/blaze-cli/src/journal_helper.rs`, `tools/blaze-mcp/src/main.rs`
+- **Kind**: `tooling` + `strictness/lint`
+- **Friction / Bug**: When a caller spawns `blaze run --quiet` with piped `stdout`/`stderr` (e.g. `blaze-mcp`), `blaze` daemonizes a long-lived `blaze journal-helper` child that inherits the pipe write descriptors, causing the parent's pipe reader threads to block indefinitely after `blaze` itself has exited (until `journal-helper` times out).
+- **Request**: Explicitly redirect `stdin`/`stdout`/`stderr` to `/dev/null` (and set `CLOEXEC` on non-IPC FDs) when spawning `blaze journal-helper`, and add a regression test asserting piped `blaze run` closes stdout/stderr immediately on command exit.
+
+### 2026-12-03 — JIT `core::ptr::drop_glue` erases generic reference allocator `&Frame` to `&()`
+
+- **Area**: `crates/blaze-body-build` / `crates/blaze-ladder` (`core::ptr::drop_glue` monomorphization)
+- **Kind**: `language` / `tooling`
+- **Friction / Bug**: Dropping a generic struct field `Option<Struct<A>>` containing `Vec<T, A>` where `A = &'f Frame` (such as `ReachCache<&Frame>` and `Snapshot` test vectors in `crates/blaze-cas`) fails JIT compilation with `core::ptr::drop_glue [blaze_own::vec::Vec<..., &()>]: selecting an impl: no impl of trait ... holds at these arguments` because `&Frame` is erased to `&()` when constructing the drop glue substs.
+- **Request**: Preserve the concrete pointee type (instead of erasing to `&()`) when monomorphizing `core::ptr::drop_glue` for reference-typed generic parameters that carry trait bounds (`A: Allocator`).
+
+### 2026-12-03 — `diagnostics` arena OOM on `apps/` & orphaned `Signature` after `SIGTERM`
+
+- **1 GiB `diagnostics` arena OOM on large `apps/` check (`memory/engine_bodies`)**: Running `blaze test --manifest-path apps/Cargo.toml -p blaze-sqlite --lib` panicked with `blaze_own: the allocator refused 640 bytes ... diagnostics (made at src/engine_bodies.rs:10214:27) is full: 1073741596 of its 1073741824 bytes used` during `lower_effect_ir`/`view_infer`. Request: bound or reset per-body scratch frames inside `engine_bodies` so `diagnostics` only holds emitted diagnostics rather than transient lowering tokens/slots.
+- **Interrupted `SIGTERM` mid-stage leaves orphaned `Signature` row in stored answer (`store/durability`)**: When a cold `blaze test crates/blaze-cas` was terminated by `timeout` (`SIGTERM`) mid-Bodies, a subsequent run failed with `the answer has a row for Signature(2c76065407e3) whose record the store does not hold (run_ids.rs, engine_start.rs body_ids)`. Request: ensure partial/aborted runs never commit an answer pointing to uncommitted `Signature` records (or verify root completeness before flipping the stored answer pointer).
+
+### 2026-12-03 — ARM64 JIT `extern "C"` fn pointer calls with HFA (`CGRect`/`CGSize`) SIMD registers
+
+- **Area**: `crates/blaze-lir` / `crates/blaze-jit` (AAPCS64 indirect `extern "C"` call ABI)
+- **Kind**: `language` / `tooling`
+- **Friction / Bug**: Calling an `extern "C"` function pointer (`objc_msgSend`) with a `#[repr(C)]` homogeneous floating-point aggregate (`CGRect` / `CGSize`) fails JIT lowering with `a call through an extern "C" fn pointer: a homogeneous float aggregate (the SIMD registers are not built)`, requiring callers to manually flatten HFA arguments to scalar `f64` parameters (`d0..d3`).
+- **Request**: Implement AAPCS64 HFA (`f32`/`f64` aggregates up to 4 elements) argument and return marshaling in `d0..d3` / `s0..s3` for indirect `extern "C"` calls in the ARM64 JIT.
+
+### 2026-12-04 — Incremental `Heads` wave 0 `TwoValues` after editing `tools/bfind` + `tools/bfind/Cargo.lock` drift
+
+- **Area**: `crates/blaze-cli` / `crates/blaze-ladder` (`Heads` wave 0 key `e5771fc7f10481c9`), `tools/bfind/Cargo.lock`
+- **Kind**: `strictness/lint` + `tooling`
+- **Friction / Bug**: (1) After running `blaze test --manifest-path tools/bfind/Cargo.toml` and then adding fields to `QueryTerm`/`PathMatchSummary` and helpers in `tokenize.rs`, incremental `blaze test` failed in `Heads` wave 0 with `TwoValues` under key `e5771fc7f10481c9` (496 B now vs 40 B committed in `.blaze/store/f6s3`, first diff at byte 4), requiring `blaze clean --store`. (2) Updating `crates/gpu/Cargo.toml` on `main` without updating `tools/bfind/Cargo.lock` broke `tools/bfind`'s unit graph silently until the next `tools/bfind` build.
+- **Request**: Ensure `Heads` keys hash all inputs that affect record form (rule 21), and check sub-workspace lockfiles (`tools/bfind/Cargo.lock`) in CI when shared path crates change.
+
+### 2026-12-04 — `scripts` cold-build & startup latency (why we almost reached for Python for `tasks.py`)
+
+- **Area**: `scripts/Cargo.toml`, `crates/blaze-cli-spec`, `crates/blaze-lint`, `crates/blaze-std`, `blaze run -q -p scripts --bin <name>`
+- **Kind**: `perf` + `dogfooding` (Rule 101 `no-python-dogfood-blaze`)
+- **Friction / Bug**: Adding a small repo helper script (`tasks`) under `scripts/src/bin/` triggered temptation to write `tools/tasks.py` in Python because `scripts/Cargo.toml` pulls ~50 transitive battery crates (via `blaze-cli-spec` / `blaze-lint` -> `blaze-std` and `blaze-fetch` / `blaze-toolchain` / `blaze-unit-graph`), making cold `blaze run -q -p scripts --bin <name>` latency orders of magnitude higher than an instant CLI invocation.
+- **Request**: (1) Keep lightweight repo scripts decoupled from heavy compiler/release/lint crate graphs (split heavy bins or make `blaze-cli-spec`/`blaze-lint` narrow leaf deps, and trim unused `scripts` transitive battery crates), (2) ensure `blaze run -p scripts --bin <name>` only checks/compiles crates actually referenced by that bin (item/bin-grained dep pruning instead of compiling all ~50 workspace deps of `scripts/Cargo.toml` on cold run), and (3) cache/shelf compiled script binaries so warm `blaze run -q -p scripts --bin <name>` runs in single-digit milliseconds — removing every excuse to ever reach for Python.
+
+### 2026-12-11 — Bounded capability-scoped compiler-input session for native module receipts
+
+- **Area**: `crates/blaze-build-script/src/receipt.rs`, `crates/blaze-cli/src/native_compile_inputs.rs`, native compile/lookup and engine dependency wiring
+- **Kind**: `tooling` + `strictness/lint` + `correctness`
+- **Friction / Bug**: Native build-script and proc-macro reuse can be keyed from coarse source globs or reconstructed package fields, while the actual compiler reads—including optional module probes, data includes, environment answers, nested producer outputs and transitive dependency selections—are not captured as one bounded, replayable session. Negative probes can be confused with directories, links, permission failures or unreadable sources; raw environment values cannot safely be placed in receipts; and worker observations can conflict silently at merge.
+- **Request**: Build a primitive `CompilerInputSession` with typed subjects/answers, per-worker partitions, named row/byte/path bounds, canonical sealed receipts, strict versioned codec, injected current-input replay, and a private verify-once proof. The CLI driver must answer checkout reads through the settled confined sweep, distinguish `Present(digest)` / `Absent` / `Refused(reason)` / env `Unset` / opaque `Present(fact)` / `Unknown`, and bind dependency/producer facts to verified selected records. This primitive should be reused by both compiler phases and lookup/publication instead of adding another filesystem tracer or fallback path.

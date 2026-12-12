@@ -83,15 +83,30 @@ pub enum Target {
     Aarch64Dsb,
     /// `llvm.aarch64.hint`: a hint instruction, `hint #imm` (`yield` is `hint #1`).
     Aarch64Hint,
-    /// `llvm.wasm.memory.grow.i64`: WebAssembly `memory64` `memory.grow` `(mem: u32, pages: usize) -> usize`.
-    Wasm64MemoryGrow,
-    /// `llvm.wasm.memory.size.i64`: WebAssembly `memory64` `memory.size` `(mem: u32) -> usize`.
-    Wasm64MemorySize,
+    /// `llvm.x86.sse2.pause`: the spin-loop hint `pause`, `fn()` (core's `hint::spin_loop` on
+    /// x86-64 is `_mm_pause`). Built by [`build_pause`].
+    X86Pause,
+    /// `llvm.x86.xgetbv`: read extended control register `XCR[ecx]` into `edx:eax` (`fn(u32) -> i64`;
+    /// core's `core::arch::x86_64::_xgetbv`). Built by [`build_xgetbv`].
+    X86Xgetbv,
+    /// `llvm.x86.ssse3.pshuf.b.128`: 16-byte in-lane shuffle (`fn(u8x16, u8x16) -> u8x16`).
+    X86Pshufb128,
+    /// `llvm.x86.avx2.pshuf.b`: 32-byte (2x16-byte in-lane) shuffle (`fn(u8x32, u8x32) -> u8x32`).
+    X86Pshufb256,
 }
 
-/// Every barrier and hint, in declaration order (the float functions are target/float.rs's
-/// `FNS` at its `SHAPES`).
-pub const ALL: [Target; 4] = [Target::Aarch64Isb, Target::Aarch64Dmb, Target::Aarch64Dsb, Target::Aarch64Hint];
+/// Every barrier, hint, and standalone x86 target intrinsic in declaration order (the float, NEON,
+/// SHA3, SHA2, CRC32 and PMULL families live in their own submodules).
+pub const ALL: [Target; 8] = [
+    Target::Aarch64Isb,
+    Target::Aarch64Dmb,
+    Target::Aarch64Dsb,
+    Target::Aarch64Hint,
+    Target::X86Pause,
+    Target::X86Xgetbv,
+    Target::X86Pshufb128,
+    Target::X86Pshufb256,
+];
 
 /// The most bytes of an unknown name [`UnknownTarget`] keeps.
 const KEPT: usize = 64;
@@ -154,12 +169,6 @@ pub fn named(link_name: &str) -> Result<Target, UnknownTarget> {
     if let Some(f) = pmull::named(link_name) {
         return Ok(Target::Pmull(f));
     }
-    if link_name == "llvm.wasm.memory.grow.i64" {
-        return Ok(Target::Wasm64MemoryGrow);
-    }
-    if link_name == "llvm.wasm.memory.size.i64" {
-        return Ok(Target::Wasm64MemorySize);
-    }
     ALL.iter().copied().find(|t| t.link_name() == link_name).ok_or_else(|| UnknownTarget::of(link_name))
 }
 
@@ -171,8 +180,10 @@ impl Target {
             Target::Aarch64Dmb => "llvm.aarch64.dmb",
             Target::Aarch64Dsb => "llvm.aarch64.dsb",
             Target::Aarch64Hint => "llvm.aarch64.hint",
-            Target::Wasm64MemoryGrow => "llvm.wasm.memory.grow.i64",
-            Target::Wasm64MemorySize => "llvm.wasm.memory.size.i64",
+            Target::X86Pause => "llvm.x86.sse2.pause",
+            Target::X86Xgetbv => "llvm.x86.xgetbv",
+            Target::X86Pshufb128 => "llvm.x86.ssse3.pshuf.b.128",
+            Target::X86Pshufb256 => "llvm.x86.avx2.pshuf.b",
             Target::Float(call) => call.link_name(),
             Target::Neon(call) => call.link_name(),
             Target::Sha3(call) => call.link_name(),
@@ -204,8 +215,14 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
         Target::Sha2(_) | Target::Crc32(_) | Target::Pmull(_) => {
             return Err(BuildError::Target { target: t, expr: None, why: "a crypto/CRC/PMULL function built as a barrier (a build bug)" });
         }
-        Target::Wasm64MemoryGrow | Target::Wasm64MemorySize => {
-            return Err(BuildError::Target { target: t, expr: None, why: "a wasm64 memory intrinsic built as a barrier (a build bug)" });
+        Target::X86Pause => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`pause` built as a barrier with an immediate (a build bug)" });
+        }
+        Target::X86Xgetbv => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`xgetbv` built as a barrier with an immediate (a build bug)" });
+        }
+        Target::X86Pshufb128 | Target::X86Pshufb256 => {
+            return Err(BuildError::Target { target: t, expr: None, why: "`pshufb` built as a barrier with an immediate (a build bug)" });
         }
         Target::Aarch64Isb | Target::Aarch64Dmb | Target::Aarch64Dsb | Target::Aarch64Hint => {}
     }
@@ -221,4 +238,31 @@ pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, imm: Val
     let id = b.intrinsic(t.link_name(), sig);
     b.target_intrinsic(id, &[imm]);
     Ok(())
+}
+
+/// Builds `llvm.x86.sse2.pause`: declared once per function as `fn()` in `Conv::C`, then a
+/// `target_intrinsic` with no operands and no result.
+pub fn build_pause<A: Allocator + Clone>(b: &mut Builder<A, Full>) {
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    let id = b.intrinsic(Target::X86Pause.link_name(), sig);
+    b.target_intrinsic(id, &[]);
+}
+
+/// Builds `llvm.x86.xgetbv`: declared once per function as `fn(i32) -> i64` in `Conv::C`, then a
+/// `target_intrinsic` returning the 64-bit `XCR[xcr]` value.
+pub fn build_xgetbv<A: Allocator + Clone>(b: &mut Builder<A, Full>, xcr: Value) -> Result<Value, BuildError> {
+    if b.ty(xcr) != Ty::I32 {
+        return Err(BuildError::Target { target: Target::X86Xgetbv, expr: None, why: "an `xgetbv` register index that is not an `i32`" });
+    }
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+    let id = b.intrinsic(Target::X86Xgetbv.link_name(), sig);
+    Ok(b.target_intrinsic(id, &[xcr]))
+}
+
+/// Builds `llvm.x86.ssse3.pshuf.b.128` (`vty = <16 x i8>`) or `llvm.x86.avx2.pshuf.b`
+/// (`vty = <32 x i8>`) as a native `Op::TargetIntrinsic` lowered directly to `(v)pshufb`.
+pub fn build_x86_pshufb<A: Allocator + Clone>(b: &mut Builder<A, Full>, t: Target, vty: Ty, tbl: Value, mask: Value) -> Value {
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(vty), Param::of(vty)], &[Param::of(vty)]);
+    let id = b.intrinsic(t.link_name(), sig);
+    b.target_intrinsic(id, &[tbl, mask])
 }

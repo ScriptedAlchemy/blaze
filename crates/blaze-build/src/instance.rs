@@ -248,6 +248,7 @@ fn node_head(node: PNode) -> Result<(u8, u128, Option<u32>), BuildError> {
         PNode::Record(s, _) => (25, u128::from(s.0), None),
         PNode::Union(_) => (26, 0, None),
         PNode::Ref(m, _) => (8, m as u128, None),
+        PNode::OutRef(_) => (27, 0, None),
         PNode::Ptr(m, _) => (9, m as u128, None),
         // The length is the second child, a `ConstValue`.
         PNode::Array(..) => (10, 0, None),
@@ -371,7 +372,7 @@ pub fn closure_method_key_args(instance: Instance, ground: &mut PortableTys<'_>,
 /// The shim has the plain fn pointer ABI (no hidden `&Location` parameter), materializes a
 /// `Location` row for `target`'s own definition site (`Adts::def_site(target)`), and calls
 /// `target` directly with that location passed last.
-pub const REIFY_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build rfy1"));
+pub use crate::synthetic_item::REIFY_SHIM_ITEM;
 
 /// The `ReifyShim` instance of `#[track_caller]` fn `callee`:
 /// `Instance { item: REIFY_SHIM_ITEM, args: [PNode::FnDef(callee.item, callee.args)] }`.
@@ -413,7 +414,7 @@ pub fn reify_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scrat
 /// The shim takes `(data_ptr: *mut Self, args..)` where `data_ptr` points to the concrete
 /// receiver in memory (e.g. a `Box`'s heap allocation), reads/moves the concrete `Self` out by
 /// value according to its Rust ABI, and calls `target` directly.
-pub const VTABLE_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vts1"));
+pub use crate::synthetic_item::VTABLE_SHIM_ITEM;
 
 /// The `VTableShim` instance wrapping concrete by-value callee `callee`:
 /// `Instance { item: VTABLE_SHIM_ITEM, args: [PNode::FnDef(callee.item, callee.args)] }`.
@@ -449,13 +450,13 @@ pub fn vtable_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scra
 }
 
 /// Synthetic item key naming the test report shim of a `#[test]` fn returning a `T: Termination`
-/// other than `()` (docs/v2/plan/design/test.md, piece 8):
+/// other than `()` (docs/plan/design/test.md, piece 8):
 /// `Instance { item: TEST_REPORT_SHIM_ITEM, args: [PNode::FnDef(test, List::EMPTY)] }`.
 ///
 /// The shim has C `main`'s signature `extern "C" fn(argc: i32, argv: *const *const c_char) -> i32`,
 /// ignores its arguments, calls `test()`, passes the returned value to
 /// `<R as Termination>::report`, and returns the resulting `ExitCode` byte zero-extended to `i32`.
-pub const TEST_REPORT_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build trs1"));
+pub use crate::synthetic_item::TEST_REPORT_SHIM_ITEM;
 
 /// The test report shim instance wrapping monomorphic test fn `test`:
 /// `Instance { item: TEST_REPORT_SHIM_ITEM, args: [PNode::FnDef(test, List::EMPTY)] }`.
@@ -483,6 +484,185 @@ pub fn test_report_shim_key_args(ground: &mut PortableTys<'_>) -> Result<List, B
     let full = |_| BuildError::Malformed { what: "the ground table is full" };
     let marker = ground.intern(PNode::FnDef(TEST_REPORT_SHIM_ITEM, List::EMPTY)).map_err(full)?;
     ground.intern_list(&[marker]).map_err(full)
+}
+
+/// Synthetic item key naming a monomorphic region outlined from a generic function body
+/// (Phase 1A MIR/body monomorphic region outlining):
+/// `Instance { item: MONO_OUTLINE_ITEM, args: [FnDef(owner, []), ConstValue(usize, region_index), ConstValue(u128, region_key)] }`.
+///
+/// Carries ZERO generic substitutions (`owner`'s args are `List::EMPTY`), so every
+/// monomorphization `(owner, [T1])`, `(owner, [T2])`, `(owner, [T3])` calls the EXACT SAME single
+/// monomorphic `Instance` and compiles/caches the shared region body 1× (Rules 21, 25).
+pub use crate::synthetic_item::MONO_OUTLINE_ITEM;
+
+/// Decoded identity of a [`MONO_OUTLINE_ITEM`] instance.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct MonoOutlineTarget {
+    /// The generic function item whose body defines this outlined monomorphic region.
+    pub owner: ItemKey,
+    /// Region ordinal within `owner` (`0, 1, ...`).
+    pub region_index: u32,
+    /// Deterministic, content-addressed, item-relative synthetic key of the region (zero host
+    /// paths, zero generic substs).
+    pub region_key: ItemKey,
+}
+
+/// Constructs the shared monomorphic [`Instance`] for outlined region `target`:
+/// `Instance { item: MONO_OUTLINE_ITEM, args: [FnDef(owner, []), ConstValue(usize, region_index), ConstValue(u128, region_key)] }`.
+pub fn mono_outline_instance(target: MonoOutlineTarget, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
+    let full = |_| BuildError::Malformed { what: "the ground table is full" };
+    let owner_fn = ground.intern(PNode::FnDef(target.owner, List::EMPTY)).map_err(full)?;
+    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
+    let u128_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U128)).map_err(full)?;
+    let idx_val = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(target.region_index) }).map_err(full)?;
+    let key_val = ground.intern(PNode::ConstValue { ty: u128_ty, bits: target.region_key.0 }).map_err(full)?;
+    let args = ground.intern_list(&[owner_fn, idx_val, key_val]).map_err(full)?;
+    Ok(Instance { item: MONO_OUTLINE_ITEM, args })
+}
+
+/// If `instance` is a [`MONO_OUTLINE_ITEM`] instance, returns its decoded [`MonoOutlineTarget`].
+pub fn mono_outline_of(instance: Instance, ground: PTys<'_>) -> Option<MonoOutlineTarget> {
+    if instance.item != MONO_OUTLINE_ITEM {
+        return None;
+    }
+    let &[owner_ty, idx_ty, key_ty] = ground.list(instance.args).ok()? else { return None };
+    let PNode::FnDef(owner, owner_args) = ground.node(owner_ty).ok()? else { return None };
+    if owner_args.len != 0 {
+        return None;
+    }
+    let PNode::ConstValue { bits: idx_bits, .. } = ground.node(idx_ty).ok()? else { return None };
+    let PNode::ConstValue { bits: key_bits, .. } = ground.node(key_ty).ok()? else { return None };
+    let region_index = u32::try_from(idx_bits).ok()?;
+    Some(MonoOutlineTarget { owner, region_index, region_key: ItemKey(key_bits) })
+}
+
+/// The list a [`MONO_OUTLINE_ITEM`] target is keyed by over `target.owner`'s code identity:
+/// `[FnDef(MONO_OUTLINE_ITEM, []), ConstValue(usize, region_index), ConstValue(u128, region_key)]`.
+/// Contains ZERO generic substs and covers both `owner`'s code identity and the region's content
+/// hash (Rule 21, Rule 25).
+pub fn mono_outline_key_args(target: MonoOutlineTarget, ground: &mut PortableTys<'_>) -> Result<List, BuildError> {
+    let full = |_| BuildError::Malformed { what: "the ground table is full" };
+    let marker = ground.intern(PNode::FnDef(MONO_OUTLINE_ITEM, List::EMPTY)).map_err(full)?;
+    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
+    let u128_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::U128)).map_err(full)?;
+    let idx_val = ground.intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(target.region_index) }).map_err(full)?;
+    let key_val = ground.intern(PNode::ConstValue { ty: u128_ty, bits: target.region_key.0 }).map_err(full)?;
+    ground.intern_list(&[marker, idx_val, key_val]).map_err(full)
+}
+
+/// Synthetic item key naming the 1× compiled witness-parameterized generic body
+/// (Phase 2 reference/Box witness-table generics):
+/// `Instance { item: WITNESS_BODY_ITEM, args: [FnDef(owner, erased_args), Tuple([Tuple([ConstValue(usize, param_idx), Dynamic([ExPrincipal(principal, trait_args)])]), ...])] }`.
+///
+/// Encoding each bound inside `PNode::Dynamic([PNode::ExPrincipal(principal, trait_args)])` lets
+/// `held_owners_slice` automatically demand `FrontEnd::object_table(principal)` before lowering
+/// and keeps the instance name 100% self-describing across `symbols.rs` and `body_ids::each_item`
+/// with zero key collision against monomorphic `(owner, concrete_args)` (Rules 21, 25).
+pub use crate::synthetic_item::WITNESS_BODY_ITEM;
+
+/// Decoded identity of a [`WITNESS_BODY_ITEM`] instance.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct WitnessBodyTarget {
+    /// The generic function item whose body is compiled once with hidden `*const PolyWitness` params.
+    pub owner: ItemKey,
+    /// Ground arguments for `owner` with every witness-erased `Param(p)` replaced by `OpaqueThin`.
+    pub erased_args: List,
+    /// Active witness bounds in deterministic order (`bounds[..bound_count as usize]`).
+    pub bounds: [crate::vtable::PolyWitnessBound; crate::vtable::MAX_WITNESS_BOUNDS],
+    /// Number of valid entries in `bounds` (`1..=MAX_WITNESS_BOUNDS`).
+    pub bound_count: u8,
+}
+
+impl WitnessBodyTarget {
+    #[inline]
+    pub fn bounds(&self) -> &[crate::vtable::PolyWitnessBound] {
+        &self.bounds[..usize::from(self.bound_count)]
+    }
+}
+
+/// Constructs the shared 1× [`WITNESS_BODY_ITEM`] [`Instance`] for `owner` at `erased_args`
+/// carrying hidden witness tables for `bounds` (`1..=MAX_WITNESS_BOUNDS`).
+pub fn witness_body_instance(
+    owner: ItemKey,
+    erased_args: List,
+    bounds: &[crate::vtable::PolyWitnessBound],
+    ground: &mut PortableTys<'_>,
+) -> Result<Instance, BuildError> {
+    let full = |_| BuildError::Malformed { what: "the ground table is full" };
+    if bounds.is_empty() || bounds.len() > crate::vtable::MAX_WITNESS_BOUNDS {
+        return Err(BuildError::Malformed { what: "poly-witness bound count out of range (1..=MAX_WITNESS_BOUNDS)" });
+    }
+    let owner_fn = ground.intern(PNode::FnDef(owner, erased_args)).map_err(full)?;
+    let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
+    let mut encoded_bounds = [PTy(0); crate::vtable::MAX_WITNESS_BOUNDS];
+    for (idx, b) in bounds.iter().enumerate() {
+        let param_val = ground
+            .intern(PNode::ConstValue { ty: usize_ty, bits: u128::from(b.param_index) })
+            .map_err(full)?;
+        let principal_ex = ground.intern(PNode::ExTrait(b.principal, b.args)).map_err(full)?;
+        let ex_list = ground.intern_list(&[principal_ex]).map_err(full)?;
+        let dyn_ty = ground.intern(PNode::Dynamic(ex_list)).map_err(full)?;
+        let pair_list = ground.intern_list(&[param_val, dyn_ty]).map_err(full)?;
+        encoded_bounds[idx] = ground.intern(PNode::Tuple(pair_list)).map_err(full)?;
+    }
+    let bounds_list = ground.intern_list(&encoded_bounds[..bounds.len()]).map_err(full)?;
+    let bounds_tuple = ground.intern(PNode::Tuple(bounds_list)).map_err(full)?;
+    let args = ground.intern_list(&[owner_fn, bounds_tuple]).map_err(full)?;
+    Ok(Instance { item: WITNESS_BODY_ITEM, args })
+}
+
+/// If `instance` is a [`WITNESS_BODY_ITEM`] instance, returns its decoded [`WitnessBodyTarget`].
+pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBodyTarget> {
+    if instance.item != WITNESS_BODY_ITEM {
+        return None;
+    }
+    let &[owner_ty, bounds_ty] = ground.list(instance.args).ok()? else { return None };
+    let PNode::FnDef(owner, erased_args) = ground.node(owner_ty).ok()? else { return None };
+    let PNode::Tuple(bounds_list) = ground.node(bounds_ty).ok()? else { return None };
+    let entries = ground.list(bounds_list).ok()?;
+    if entries.is_empty() || entries.len() > crate::vtable::MAX_WITNESS_BOUNDS {
+        return None;
+    }
+    let mut bounds = [crate::vtable::PolyWitnessBound {
+        param_index: 0,
+        principal: ItemKey(0),
+        args: List::EMPTY,
+    }; crate::vtable::MAX_WITNESS_BOUNDS];
+    for (idx, &entry_ty) in entries.iter().enumerate() {
+        let PNode::Tuple(pair_list) = ground.node(entry_ty).ok()? else { return None };
+        let &[param_ty, dyn_ty] = ground.list(pair_list).ok()? else { return None };
+        let PNode::ConstValue { bits, .. } = ground.node(param_ty).ok()? else { return None };
+        let param_index = u32::try_from(bits).ok()?;
+        let PNode::Dynamic(ex_list) = ground.node(dyn_ty).ok()? else { return None };
+        let &[ex_ty] = ground.list(ex_list).ok()? else { return None };
+        let PNode::ExTrait(principal, args) = ground.node(ex_ty).ok()? else { return None };
+        bounds[idx] = crate::vtable::PolyWitnessBound { param_index, principal, args };
+    }
+    Some(WitnessBodyTarget {
+        owner,
+        erased_args,
+        bounds,
+        bound_count: entries.len() as u8,
+    })
+}
+
+/// The list a [`WITNESS_BODY_ITEM`] target is keyed by over `target.owner`'s code identity.
+/// Distinct from `owner`'s monomorphic argument list and every other synthetic shim (Rule 21).
+pub fn witness_body_key_args(
+    target: &WitnessBodyTarget,
+    ground: &mut PortableTys<'_>,
+) -> Result<List, BuildError> {
+    let full = |_| BuildError::Malformed { what: "the ground table is full" };
+    let marker = ground.intern(PNode::FnDef(WITNESS_BODY_ITEM, List::EMPTY)).map_err(full)?;
+    let inst = witness_body_instance(target.owner, target.erased_args, target.bounds(), ground)?;
+    let &[owner_ty, bounds_ty] = ground
+        .view()
+        .list(inst.args)
+        .map_err(|_| BuildError::Malformed { what: "witness body args past ground table" })?
+    else {
+        return Err(BuildError::Malformed { what: "witness body args malformed" });
+    };
+    ground.intern_list(&[marker, owner_ty, bounds_ty]).map_err(full)
 }
 
 /// The one function every type lowered at an instance passes through (signatures, locals,
@@ -856,6 +1036,7 @@ fn map_tree(
             PNode::Record(s, l) => PNode::Record(s, map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
             PNode::Union(l) => PNode::Union(map_list_sparse(from, l, &reached, &mapped, ground, &mut list)?),
             PNode::Ref(mu, t) => PNode::Ref(mu, m(t)?),
+            PNode::OutRef(t) => PNode::OutRef(m(t)?),
             PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t)?),
             PNode::Array(t, n) => PNode::Array(m(t)?, m(n)?),
             PNode::Slice(t) => PNode::Slice(m(t)?),
@@ -946,7 +1127,7 @@ pub fn each_child(from: PTys<'_>, node: PNode, out: &mut Vec<PTy, Alloc<'_>>) ->
         PNode::Alias { args, .. } | PNode::Closure { args, .. } | PNode::Coroutine { args, .. } => {
             out.extend_from_slice(from.list(args).map_err(malformed)?)
         }
-        PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => out.push(t),
+        PNode::Ref(_, t) | PNode::OutRef(t) | PNode::Ptr(_, t) | PNode::Slice(t) | PNode::ConstValue { ty: t, .. } => out.push(t),
         PNode::Future(_, o, i) | PNode::Array(o, i) => {
             out.push(o);
             out.push(i);

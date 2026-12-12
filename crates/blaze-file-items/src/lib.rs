@@ -1,5 +1,5 @@
 //! A Rust source file's text to the list of items it declares: [`outline`], one pure function
-//! with no tree kept and no database (docs/v2/plan/design/bottom.md, the `FileItems` row and
+//! with no tree kept and no database (docs/plan/design/bottom.md, the `FileItems` row and
 //! design point 2).
 //!
 //! The file is lexed and parsed once, and the parser's event stream is walked with a stack of
@@ -188,6 +188,7 @@ extern crate std;
 
 // D189's surface pass: a body call's path and input, a block `use`'s bindings, by tokens.
 pub mod body_paths;
+mod bp_tree;
 mod chain;
 mod digest;
 mod flags;
@@ -206,6 +207,7 @@ use blaze_surface::{
 };
 
 pub use blaze_ids::ContentId;
+pub use bp_tree::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
 pub use chain::{CHAIN_DOMAIN, chain_at, head_of, item_chain};
 pub use header::{GenericsError, HeaderError, ImplHeader, declared_lifetimes, impl_header, impl_may_dangle_params};
 pub use walk::Bodies;
@@ -224,8 +226,10 @@ pub const SIGNATURE_DOMAIN: &str = "blaze v2 file item signature 2";
 /// The domain of an entry's names digest ([`Outline::names_digest`]): what name resolution can
 /// observe of it without its types (crate::names_digest). `2` since #2861: `lowered_one_by_one`
 /// includes `ItemDetail::Trait` and `ItemDetail::Impl` so attributes on associated items move
-/// their names digest and file surface.
-pub const NAMES_DOMAIN: &str = "blaze v2 file item names 2";
+/// their names digest and file surface. `3`: body-elided structural surface digest in
+/// `nested::digest_body_blocks` (hashing written blocks, gating `#[cfg]`/`#[cfg_attr]`, inner
+/// items, and macro calls while eliding ordinary expression/statement tokens in item bodies).
+pub const NAMES_DOMAIN: &str = "blaze v2 file item names 3";
 
 /// The domain of [`Outline::surface`] (the drive's `Surface` part). `v2` since 2026-11-16: the
 /// surface hashes each entry's names digest, no longer its signature digest, so a surface of
@@ -352,7 +356,7 @@ pub fn outline_tokens<'a>(
     walk::with_shelved(|scratch| scratch.outline_tokens(text, tokens, edition, alloc))
 }
 
-pub use walk::rows::{TokenColumns, TokensRefused};
+pub use walk::rows::{DelimToken, LitToken, TokenColumns, TokensRefused};
 
 /// The outline of an expansion's token record (drive.md D122 rule 3), with no text: names are
 /// lexemes, every extent a `TokenRange`, every digest the record's token digest
@@ -390,8 +394,9 @@ pub fn outline_with_extensions<'a>(
 }
 
 /// Scans leading inner attributes (`#![blaze::uniq]`, `#![blaze::records]`,
-/// `#![blaze::error_unions]`) at the top of `text` before the first item, returning the combined
-/// [`Extensions`] set with zero allocations.
+/// `#![blaze::error_unions]`, `#![blaze::compute]`, `#![blaze::numeric]`,
+/// `#![blaze::schedule]`, and `#![blaze::edition = "2027"]`) at the top of `text` before the
+/// first item, returning the combined [`Extensions`] set with zero allocations.
 pub fn detect_blaze_extensions(text: &str) -> Extensions {
     let mut rest = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut ext = Extensions::NONE;
@@ -449,13 +454,25 @@ pub fn detect_blaze_extensions(text: &str) -> Extensions {
         if let Some(inner) = after.get(..end) {
             let trimmed = inner.trim();
             if let Some(after_blaze) = trimmed.strip_prefix("blaze")
-                && let Some(name) = after_blaze.trim_start().strip_prefix("::")
+                && let Some(after_colons) = after_blaze.trim_start().strip_prefix("::")
             {
-                match name.trim() {
+                let rest_attr = after_colons.trim();
+                match rest_attr {
                     "uniq" => ext = ext.with(Extensions::UNIQ),
                     "records" => ext = ext.with(Extensions::RECORDS),
                     "error_unions" => ext = ext.with(Extensions::ERROR_UNIONS),
-                    _ => {}
+                    "compute" => ext = ext.with(Extensions::COMPUTE),
+                    "numeric" => ext = ext.with(Extensions::NUMERIC),
+                    "schedule" => ext = ext.with(Extensions::SCHEDULE),
+                    _ => {
+                        if let Some(after_edition) = rest_attr.strip_prefix("edition")
+                            && let Some(rhs) = after_edition.trim_start().strip_prefix('=')
+                            && let Some(ver) = rhs.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                            && let Some(ed) = parser::BlazeEdition::from_version(ver)
+                        {
+                            ext = ext.with(ed.default_extensions());
+                        }
+                    }
                 }
             }
         }
@@ -521,6 +538,8 @@ pub fn syntax_kind(syntax: u16) -> SyntaxKind {
 /// `FileItems` record ([`Outline::to_file_items`]).
 pub struct Outline<'a> {
     items: AVec<'a, Item>,
+    /// Preorder topology. The parser's in-progress scratch outline has no topology yet.
+    topology: Option<BpTree<'a>>,
     attrs: AVec<'a, Attr>,
     file_attrs: AttrSpan,
     errors: AVec<'a, SyntaxError>,
@@ -556,6 +575,10 @@ impl Outline<'_> {
         }
         Outline {
             items: exact(&self.items, alloc),
+            topology: Some(match &self.topology {
+                Some(topology) => topology.copy_in(alloc),
+                None => BpTree::from_items(&self.items, alloc),
+            }),
             attrs: exact(&self.attrs, alloc),
             file_attrs: self.file_attrs,
             errors: exact(&self.errors, alloc),
@@ -650,13 +673,52 @@ impl Outline<'_> {
         &self.items[at.at()]
     }
 
+    /// The compressed topology of the outline, indexed in the order of its items.
+    pub fn topology(&self) -> BpTreeView<'_> {
+        self.topology.as_ref().expect("a finished outline has topology").view()
+    }
+
+    /// The enclosing item, if any.
+    pub fn parent(&self, item: ItemIndex) -> Option<ItemIndex> {
+        self.topology().parent(item.0).map(ItemIndex)
+    }
+
+    /// The first item directly inside this item, if any.
+    pub fn first_child(&self, item: ItemIndex) -> Option<ItemIndex> {
+        self.topology().first_child(item.0).map(ItemIndex)
+    }
+
+    /// The next sibling, including adjacent file-level items.
+    pub fn next_sibling(&self, item: ItemIndex) -> Option<ItemIndex> {
+        self.topology().next_sibling(item.0).map(ItemIndex)
+    }
+
+    /// The number of items in the subtree, including this item.
+    pub fn subtree_size(&self, item: ItemIndex) -> u32 {
+        self.topology().subtree_size(item.0)
+    }
+
+    /// The number of enclosing items. A file-level item has depth zero.
+    pub fn depth(&self, item: ItemIndex) -> u32 {
+        self.topology().depth(item.0)
+    }
+
+    /// The lowest common ancestor, including either input if it encloses the other.
+    pub fn lca(&self, left: ItemIndex, right: ItemIndex) -> Option<ItemIndex> {
+        self.topology().lca(left.0, right.0).map(ItemIndex)
+    }
+
     /// The entries written directly in `parent` (in the file itself, for `None`), in order.
     pub fn children(&self, parent: Option<ItemIndex>) -> Children<'_> {
-        let (at, end) = match parent {
-            None => (0, self.items.len()),
-            Some(parent) => (parent.at() + 1, self.item(parent).end.at()),
+        let topology = self.topology();
+        let next = match parent {
+            None => (!topology.is_empty()).then_some(0),
+            Some(parent) => {
+                assert!(parent.0 < topology.len(), "the parent is an item of the outline");
+                topology.first_child(parent.0)
+            }
         };
-        Children { items: &self.items, at, end }
+        Children { items: &self.items, topology, next }
     }
 
     /// The attributes and doc comments of `item`.
@@ -688,22 +750,17 @@ impl Outline<'_> {
 /// The entries written directly in one entry or in the file ([`Outline::children`]).
 pub struct Children<'o> {
     items: &'o [Item],
-    at: usize,
-    end: usize,
+    topology: BpTreeView<'o>,
+    next: Option<u32>,
 }
 
 impl<'o> Iterator for Children<'o> {
     type Item = (ItemIndex, &'o Item);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.at >= self.end {
-            return None;
-        }
-        let item = &self.items[self.at];
-        let index = ItemIndex(u32::try_from(self.at).expect("an outline's entries are counted in u32"));
-        // A child's descendants follow it: the next child is past them.
-        self.at = item.end.at();
-        Some((index, item))
+        let index = ItemIndex(self.next?);
+        self.next = self.topology.next_sibling(index.0);
+        Some((index, &self.items[index.at()]))
     }
 }
 
@@ -761,5 +818,70 @@ mod extensions_tests {
         let s_none = scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::NONE, alloc).surface();
         let s_uniq = scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, Extensions::UNIQ, alloc).surface();
         assert_ne!(s_none, s_uniq, "extensions must participate in Outline::surface()");
+    }
+
+    #[test]
+    fn detect_compute_numeric_schedule_and_edition_2027_extensions() {
+        assert_eq!(detect_blaze_extensions("#![blaze::compute]\nfn f() {}\n"), Extensions::COMPUTE);
+        assert_eq!(detect_blaze_extensions("#![blaze::numeric]\nfn f() {}\n"), Extensions::NUMERIC);
+        assert_eq!(detect_blaze_extensions("#![blaze::schedule]\nfn f() {}\n"), Extensions::SCHEDULE);
+        assert_eq!(
+            detect_blaze_extensions("#![blaze::compute]\n#![blaze::numeric]\n#![blaze::schedule]\nfn f() {}\n"),
+            Extensions::COMPUTE.with(Extensions::NUMERIC).with(Extensions::SCHEDULE),
+        );
+        assert_eq!(detect_blaze_extensions("#![blaze::edition = \"2027\"]\nfn f() {}\n"), Extensions::BLAZE_2027);
+        assert_eq!(detect_blaze_extensions("#![blaze::edition=\"2027\"]\nfn f() {}\n"), Extensions::BLAZE_2027);
+        assert_eq!(
+            detect_blaze_extensions("//! doc\n#![no_std]\n#![blaze::edition = \"2027\"]\nfn f() {}\n"),
+            Extensions::BLAZE_2027,
+        );
+        assert_eq!(detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\nfn f() {}\n"), Extensions::NONE);
+        assert_eq!(
+            detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\n#![blaze::compute]\nfn f() {}\n"),
+            Extensions::COMPUTE,
+        );
+        assert_eq!(detect_blaze_extensions("#![blaze::edition = \"unknown\"]\nfn f() {}\n"), Extensions::NONE);
+        assert_eq!(detect_blaze_extensions("#![blaze::edition_extra = \"2027\"]\nfn f() {}\n"), Extensions::NONE);
+        assert_eq!(detect_blaze_extensions("#[blaze::compute]\nfn f() {}\n"), Extensions::NONE);
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let src = "#![blaze::edition = \"2027\"]\nfn kernel(x: &u32) {}\n";
+        let out = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Skipped, alloc);
+        assert_eq!(out.extensions(), Extensions::BLAZE_2027);
+        assert!(out.errors().is_empty(), "expected zero syntax errors for edition 2027, got {:?}", out.errors());
+        assert_eq!(out.items().len(), 1);
+        assert_eq!(out.items()[0].name.map(|n| out.items()[0].text(src, n)), Some("kernel"));
+    }
+
+    #[test]
+    fn outline_surface_digest_changes_for_each_new_extension_bit() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let plain = "fn f(x: &u32) {}\n";
+        let sets = [
+            Extensions::NONE,
+            Extensions::UNIQ,
+            Extensions::ERROR_UNIONS,
+            Extensions::RECORDS,
+            Extensions::COMPUTE,
+            Extensions::NUMERIC,
+            Extensions::SCHEDULE,
+            Extensions::BLAZE_2027,
+        ];
+        let surfaces = sets.map(|ext| {
+            scratch.outline_with_extensions(plain, Edition::E2024, Bodies::Skipped, ext, alloc).surface()
+        });
+        for i in 0..sets.len() {
+            for j in (i + 1)..sets.len() {
+                assert_ne!(
+                    surfaces[i], surfaces[j],
+                    "Outline::surface() must differ between {:?} and {:?}",
+                    sets[i], sets[j],
+                );
+            }
+        }
     }
 }

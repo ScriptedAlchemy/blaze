@@ -1,4 +1,4 @@
-//! A pinned native input's archive (docs/v2/plan/design/native-inputs.md, D232) into a record:
+//! A pinned native input's archive (docs/plan/design/native-inputs.md, D232) into a record:
 //! the pin's size and SHA-256 checked on the whole archive before a byte of it is decoded
 //! ([`verify`], whose [`Verified`] is the only way into [`record_in`], rule 74), then decoded
 //! and read as tar under [`Limits`], every entry placed by the one rule a `.crate`'s are
@@ -305,7 +305,25 @@ pub fn record_in<'a, S: Sink>(
             loop {
                 let step = bzip2.step(bytes.get(fed_at..).unwrap_or(&[]), piece.as_mut_slice()).map_err(NativeError::Bzip2)?;
                 fed_at += step.consumed;
-                into.take(piece.get(..step.produced).unwrap_or(&[]))?;
+                if let Err(err) = into.take(piece.get(..step.produced).unwrap_or(&[])) {
+                    // `blaze_bzip2` verifies a block's CRC only once the block's last byte leaves
+                    // `State::Output`. If `into.take` rejected bytes from an in-progress block,
+                    // drain that single block (with zero new input) so a corrupt bzip2 block
+                    // surfaces as `NativeError::Bzip2` rather than a downstream tar error.
+                    match step.status {
+                        blaze_bzip2::Status::OutputFull => loop {
+                            let drain = bzip2.step(&[], piece.as_mut_slice()).map_err(NativeError::Bzip2)?;
+                            if drain.status != blaze_bzip2::Status::OutputFull {
+                                break;
+                            }
+                        },
+                        blaze_bzip2::Status::NeedsInput => {
+                            bzip2.finish().map_err(NativeError::Bzip2)?;
+                        }
+                        blaze_bzip2::Status::Done => {}
+                    }
+                    return Err(err);
+                }
                 match step.status {
                     blaze_bzip2::Status::OutputFull => {}
                     blaze_bzip2::Status::NeedsInput | blaze_bzip2::Status::Done => break,

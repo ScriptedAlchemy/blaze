@@ -17,31 +17,43 @@
 //! `CLICOLOR_FORCE`, lines otherwise; blaze_report::frame::detect), `--stats` (the profile's
 //! summary line on stderr), `--origin <folder> --origin-key <hex>` (the shared cache).
 
-#![feature(macro_attr, allocator_api, alloc_error_hook)]
+#![feature(macro_attr, allocator_api, alloc_error_hook, register_tool)]
+#![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
+mod bin_shelf;
 mod body_types;
+mod boot_image;
+mod code_pool;
 // The code index over the home's store: run_parent.rs `Lazy` finds and keeps a program's code
 // entries there across commands.
 mod code_store;
 mod engine_dist;
 mod reach_dump;
+mod compile_stats;
 mod item_name;
 mod checkout;
 mod clean;
 mod data_include;
+mod deploy;
+mod env_cmd;
 mod fetch;
 mod fix;
 mod front_load;
 mod gc;
+mod grant_spec;
+mod guarded;
 mod home;
 mod host_check;
 mod jit_exec;
 mod job_texts;
 mod launcher_stub;
 mod lints;
+mod live_slot;
 mod macro_files;
 mod macros;
+mod mcp_command;
+mod probe_checker;
 mod proc_callers;
 mod proc_env;
 #[cfg(test)]
@@ -51,22 +63,35 @@ mod proc_env_unknown_tests;
 mod proc_runner;
 mod names;
 mod native_image;
-#[allow(dead_code, reason = "wired by Tier-2 native proc-macro compiler (PR 3)")]
-mod native_pm_harness;
 mod native_runner_c;
+mod native_compile_inputs;
+mod native_sysroot;
 mod script_modules;
 mod scripts;
 mod sdk;
+mod shell_assets;
 mod not_checked;
+mod par_split;
 mod peer;
 mod pgo_store;
 mod phases;
+mod prebuilt_run;
+mod cap_sandbox;
 mod print;
 mod producers;
+mod prof;
 mod program;
+mod pkg_picker;
+mod pkg_selector;
+mod query_command;
+mod codemod_command;
+// Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
+mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
 mod host_grants;
 mod caller_env;
+// Live incremental hot-reload watcher & atomic slot-patching driver (`blaze run --live` / `--hot`).
+mod hot_reload;
 // `blaze run` of a Rust-edition program: in its own process, under the run parent (D103).
 mod own_process;
 // The run parent's sans-IO half; its driver loop waits on the bstd surface its head names.
@@ -85,6 +110,7 @@ mod run_fault;
 mod run_ids;
 // `blaze run`'s live status line on stderr: blaze-screen's `RunStatus` driven by the run's events.
 mod run_line;
+mod split_pane_driver;
 mod run_names;
 // `blaze run`'s program: `-p`, `--bin` and the workspace's defaults.
 mod run_package;
@@ -95,18 +121,21 @@ mod start_list;
 /// A head as a drive task (D114): its name, source and out.
 mod signature;
 mod single_file;
+mod source_tree;
 mod store;
 mod sweep;
 // The sweep's change detection from the system's journal of changes (plan row S1).
 mod journal_sweep;
 // The journal's checkpoint: a certificate's places, so a no-op replays only what came since (D150).
 mod journal_checkpoint;
-// The checkout's journal helper: a command's ask (journal_ask.rs) and the helper (journal_helper.rs).
+// The checkout's journal helper: a command's ask (journal_ask.rs), wire (journal_wire.rs), and helper (journal_helper.rs).
 mod journal_ask;
 mod journal_helper;
+mod journal_wire;
 // Resident daemon removed; cold-process commands use the lightweight `journal-helper`.
 mod graph;
 mod graph_payload;
+mod doctest;
 mod test_args;
 mod test_bins;
 mod test_cache;
@@ -114,18 +143,21 @@ mod test_drive;
 mod test_loop;
 mod test_run;
 mod toolchain;
+mod top_command;
+mod unbuilt_stub;
 mod units;
 mod unused_deps;
-mod wasm64_compile;
+mod native_module_compile;
 mod work;
 mod check_command;
 mod ci_command;
 mod inspect_command;
+mod prove_command;
 mod engine_answer;
 mod engine_answer_rows;
 mod engine_check;
 mod engine_dry;
-mod engine_export;
+mod build;
 mod engine_ready_edit;
 mod engine_ready_check;
 mod engine_bodies;
@@ -180,6 +212,18 @@ use bstd::{Cx, Io, entry::Error};
 
 use crate::phases::Phases;
 
+/// One-line experimental notice printed on stderr when running on Windows v0.2.
+#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
+pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =
+    "note: Windows support is experimental in v0.2 — please report issues on #1389 or https://discord.gg/KWnzdyJpZ3";
+
+/// Whether `subcommand` emits [`WINDOWS_EXPERIMENTAL_BANNER`] on stderr on Windows hosts.
+/// Machine-consumed and installer-hook commands (`__complete`, `rpc`, `mcp`, `toolchain`) stay clean.
+#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "called on Windows hosts and asserted in tests"))]
+pub(crate) fn show_windows_banner(subcommand: &str) -> bool {
+    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain")
+}
+
 /// The variable `name` of the command's environment as read at its edge (rule 75): `None`
 /// when there is no environment grant or the variable is unset. A name that is no variable's,
 /// or an `Env` narrowed so it may not read it, is the error naming it, never read as unset
@@ -190,13 +234,47 @@ pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result
     env.get(&key).map_err(CliError::EnvNotAllowed)
 }
 
+/// Resolves the explicit `BLAZE_HOME` override from the command's environment (rule 75, rule 30):
+/// `Some(path)` when set and non-empty (used directly as the `.blaze` root directory, matching
+/// `docs/plan/design/caches.md` and `site/install.sh`), else `None` (callers fall back to
+/// `<user_home>/.blaze`).
+pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
+    Ok(env_var(env, blaze_paths::env_vars::BLAZE_HOME)?.filter(|val| !val.is_empty()))
+}
+
+/// Resolves the user's home root from the command's environment:
+/// - Unix: `HOME` (exact existing behavior).
+/// - Windows: `HOME` (if set and non-empty), else `USERPROFILE` (`%USERPROFILE%\.blaze`),
+///   else `LOCALAPPDATA` (`%LOCALAPPDATA%\.blaze`).
+pub(crate) fn user_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
+    #[cfg(not(windows))]
+    {
+        env_var(env, blaze_paths::env_vars::HOME)
+    }
+    #[cfg(windows)]
+    {
+        for name in [
+            blaze_paths::env_vars::HOME,
+            blaze_paths::env_vars::USERPROFILE,
+            blaze_paths::env_vars::LOCALAPPDATA,
+        ] {
+            if let Some(val) = env_var(env, name)? {
+                if !val.is_empty() {
+                    return Ok(Some(val));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// Why a command stopped: each names its thing (rule 19).
 #[derive(Debug)]
 pub enum CliError {
     Usage(&'static str),
     BuildEnv(caller_env::Error),
-    /// Dynamic usage refusal from `blaze-cli-spec::app::parse_argv` (unknown flag/command,
-    /// wrong-command flag, missing value, or disallowed passthrough), kept inline without heap allocation.
+    /// Dynamic usage refusal from `bstd::cli::parse_in` (unknown flag/command,
+    /// invalid value, missing value, or disallowed passthrough), kept inline without heap allocation.
     UsageText(blaze_own::fixed::FixedString<160>),
     /// A word that is no command of blaze and never will be: the commands that do its work.
     NoSuchCommand { command: &'static str, instead: &'static str },
@@ -223,6 +301,9 @@ pub enum CliError {
     Leaves(WireError),
     /// A file the outline cannot read: not UTF-8, or past 4 GiB.
     Text { what: &'static str },
+    /// The fetch state machine failed to settle `unit` after `steps` consecutive steps without
+    /// any unit settling (rule 18).
+    FetchStalled { unit: blaze_own::String<blaze_own::SharedAlloc<'static>>, steps: u64 },
     /// `blaze-fact-shim` beside blaze is there but could not be read to digest it, while the
     /// sweep followed a native build-script probe (sweep.rs): the OS's reason kept.
     FactShim { kind: std::io::ErrorKind },
@@ -249,6 +330,22 @@ pub enum CliError {
     HostGrant(host_grants::HostGrantError),
     /// The native wait driver could not complete the installer's bounded host check.
     HostCheck(host_check::HostCheckError),
+    /// Capability grant specification (`--grants` / `--grant`) failed to classify, load, parse,
+    /// validate, or encode (grant_spec.rs).
+    GrantSpec(grant_spec::GrantSpecError),
+    /// Attested prebuilt resolution refused execution (`SecurityRefusal`, `--require-attested`, or
+    /// transport error; `prebuilt_run.rs`).
+    Prebuilt(blaze_own::fixed::FixedString<256>),
+    /// Compiler-enforced capability sandbox (`--allow-read`/`--allow-write`/`--allow-net`/
+    /// `--allow-env`/`--allow-run`, `.blzcap` manifest; `cap_sandbox.rs`) refused configuration.
+    CapSandbox(blaze_own::fixed::FixedString<256>),
+    /// Portable `.blzpgo` profile (`--pgo-profile`) failed to load, verify, or merge (`pgo_store.rs`).
+    PgoProfile(blaze_own::fixed::FixedString<256>),
+    /// Zero-tarball streaming Remote CAS (`--remote-cache` / `BLAZE_REMOTE_CACHE`) refused configuration or transport (`store/remote_cas_client.rs`).
+    RemoteCas(blaze_own::fixed::FixedString<256>),
+    /// Remote GitHub repository checkout preparation failed (remote_checkout.rs). Boxed in the
+    /// process heap (`CliError`'s size cap).
+    RemoteCheckout(blaze_own::Box<remote_checkout::RemoteCheckoutError, blaze_own::Alloc<'static>>),
     /// A named origin's read path stopped the command (store.rs; a miss is not this).
     Remote(store::RemoteError),
     /// The one store under the home refused (store.rs `StoreFailure`: no `HOME`, the open, a
@@ -304,13 +401,26 @@ pub enum CliError {
     RunLine(run_line::RunLineError),
     /// `blaze peer` failed (peer.rs).
     Peer(peer::PeerError),
+    /// `blaze deploy` failed (deploy.rs). Boxed in the process heap (`CliError`'s size cap).
+    Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
+    /// `blaze update` / `blaze env` / `blaze home` / `blaze os` failed (env_cmd.rs). Boxed in the process heap (`CliError`'s size cap).
+    Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
     Inspect(blaze_own::Box<blaze_ladder::front2::inspect::InspectError, blaze_own::Alloc<'static>>),
-    /// `blaze build` failed to build or write the standalone executable (engine_export.rs).
+    /// `blaze build` failed to build or write the executable (build/mod.rs).
     /// Boxed in the process heap (`CliError`'s size cap).
-    Export(blaze_own::Box<engine_export::ExportCliError, blaze_own::Alloc<'static>>),
+    Export(blaze_own::Box<build::ExportCliError, blaze_own::Alloc<'static>>),
+    /// `blaze completions`, `blaze man`, or `blaze __complete` failed (shell_assets.rs).
+    ShellAssets(blaze_own::String<blaze_own::Alloc<'static>>),
+    /// Pinned clang toolchain shelf fetch/verification/unpack failed (`clang_shelf.rs`).
+    /// Boxed in the process heap (`CliError`'s size cap).
+    ClangShelf(blaze_own::Box<blaze_proc_macro::clang_shelf::ClangShelfError, blaze_own::Alloc<'static>>),
+    /// The command was stopped by `SIGINT` or `SIGTERM` (`bstd::procs::CommandInterrupt`).
+    Interrupted(bstd::procs::By),
+    /// Installing the process-wide [`bstd::procs::CommandInterrupt`] signal guard failed.
+    Signals(bstd::procs::SignalError),
 }
 
 // THE ERROR IS SMALL: a debug build reserves a `Result<_, CliError>` and its `?` residual for
@@ -364,13 +474,10 @@ impl fmt::Display for CliError {
         match self {
             CliError::BuildEnv(error) => write!(f, "{error}"),
             CliError::Usage(what) => {
-                blaze_cli_spec::app::render_usage(&blaze_cli_spec::blaze_app::BLAZE_APP, f)?;
+                blaze_cli_spec::blaze_app::render_usage(f)?;
                 write!(f, ": {what}; {USAGE_HINT}")
             }
-            CliError::UsageText(what) => {
-                blaze_cli_spec::app::render_usage(&blaze_cli_spec::blaze_app::BLAZE_APP, f)?;
-                write!(f, ": {what}; {USAGE_HINT}")
-            }
+            CliError::UsageText(what) => f.write_str(what.as_str()),
             CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
             CliError::Missing(missing) => write!(f, "{missing}"),
@@ -382,8 +489,12 @@ impl fmt::Display for CliError {
             CliError::Changed { paths } => write!(f, "changed while the command ran; run again (nothing of these was kept):\n{paths}"),
             CliError::MacroFiles(error) => write!(f, "{error}"),
             CliError::BuildScriptModule(error) => write!(f, "{error}"),
-            CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of .blaze/v2/at), of this build's form, is malformed: {error}"),
+            CliError::Leaves(error) => write!(f, "the checkout's leaf table (in a pointer of {}), of this build's form, is malformed: {error}", blaze_paths::checkout::AT),
             CliError::Text { what } => write!(f, "{what}"),
+            CliError::FetchStalled { unit, steps } => write!(
+                f,
+                "the fetch machine did not settle {unit} within {steps} steps without progress (rule 18)"
+            ),
             CliError::FactShim { kind } => write!(f, "cannot read blaze-fact-shim beside blaze while following a native build-script probe: {kind} (sweep.rs)"),
             CliError::Sdk(why) => write!(f, "{why}"),
             CliError::Program(error) => write!(f, "the program: {error}"),
@@ -392,6 +503,12 @@ impl fmt::Display for CliError {
             CliError::RunPackage(why) => write!(f, "{why}"),
             CliError::HostGrant(error) => write!(f, "{error}"),
             CliError::HostCheck(error) => write!(f, "{error}"),
+            CliError::GrantSpec(error) => write!(f, "{error}"),
+            CliError::Prebuilt(msg) => f.write_str(msg.as_str()),
+            CliError::CapSandbox(msg) => f.write_str(msg.as_str()),
+            CliError::PgoProfile(msg) => f.write_str(msg.as_str()),
+            CliError::RemoteCas(msg) => f.write_str(msg.as_str()),
+            CliError::RemoteCheckout(error) => write!(f, "{error}"),
             CliError::Remote(error) => write!(f, "{error}"),
             CliError::Store(failure) => write!(f, "{failure}"),
             CliError::HeadPublication(failure) => write!(f, "{failure}"),
@@ -406,7 +523,7 @@ impl fmt::Display for CliError {
             CliError::CrateInput { krate, name, why } => write!(f, "the input {name} the crate `{krate}` needed could not be read: {why}"),
             CliError::Shelf(error) => write!(f, "{error}"),
             CliError::Toolchain(error) => write!(f, "the pinned toolchain: {error}"),
-            CliError::Panicked { command } => write!(f, "blaze {command} panicked (its message is above); what it had done is in .blaze/v2/profile.txt"),
+            CliError::Panicked { command } => write!(f, "blaze {command} panicked (its message is above); what it had done is in {}", blaze_paths::checkout::PROFILE),
             CliError::Draw(error) => write!(f, "{error}"),
             CliError::Lints(error) => write!(f, "{error}"),
             CliError::RunNames(error) => write!(f, "{error}"),
@@ -416,25 +533,59 @@ impl fmt::Display for CliError {
             CliError::Start(error) => write!(f, "{error}"),
             CliError::Inspect(error) => write!(f, "{error}"),
             CliError::Export(error) => write!(f, "{error}"),
+            CliError::ShellAssets(error) => write!(f, "{error}"),
+            CliError::ClangShelf(error) => write!(f, "{error}"),
             CliError::RunLine(error) => write!(f, "{error}"),
             CliError::Peer(error) => write!(f, "{error}"),
+            CliError::Deploy(error) => write!(f, "{error}"),
+            CliError::Env(error) => write!(f, "{error}"),
+            CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
+            CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
+    }
+}
+
+/// Checks whether the command's unified [`bstd::procs::CommandInterrupt`] token has been cancelled
+/// by `SIGINT` or `SIGTERM`.
+#[inline]
+pub(crate) fn check_cancelled() -> Result<(), CliError> {
+    match bstd::procs::CancelToken::active().reason() {
+        Some(by) => Err(CliError::Interrupted(by)),
+        None => Ok(()),
+    }
+}
+
+/// Extracts the stopping signal from any `CliError` variant representing a graceful signal
+/// cancellation across all commands (`check`, `build`, `run`, `test`, `warm-toolchain`, `gc`,
+/// `store`, `ci`, `prof`, `codemod`).
+pub(crate) fn interrupted_by(error: &CliError) -> Option<bstd::procs::By> {
+    match error {
+        CliError::Interrupted(by) => Some(*by),
+        CliError::EngineCheck(engine_check::EngineCheckError::Stopped { by, .. }) => Some(*by),
+        CliError::Test(err) => match err.as_ref() {
+            test_drive::DriveError::Interrupted { by, .. } => Some(*by),
+            _ => None,
+        },
+        CliError::Export(err) => match err.as_ref() {
+            build::ExportCliError::Interrupted(by) => Some(*by),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
 impl core::error::Error for CliError {}
 
-macro_rules! from {
-    ($($variant:ident($ty:ty)),+) => {
-        $(impl From<$ty> for CliError {
-            fn from(error: $ty) -> CliError {
-                CliError::$variant(error)
-            }
-        })+
-    };
-}
-
-from!(Missing(Missing), Path(PathError), Fs(FsError), Out(OutError), BuildId(bstd::host::NoBuildId), Lints(lints::StepError), JournalHelper(journal_helper::HelperError));
+blaze_own::enum_from!(CliError {
+    Missing(Missing),
+    Path(PathError),
+    Fs(FsError),
+    Out(OutError),
+    BuildId(bstd::host::NoBuildId),
+    Lints(lints::StepError),
+    JournalHelper(journal_helper::HelperError),
+    GrantSpec(grant_spec::GrantSpecError),
+});
 
 /// `blaze run` and `test` fail on any finding, lints included (bottom.md 11); `check` reports.
 /// A body whose types were not checked (`body_types::TYPES_NOT_CHECKED`) says what the command
@@ -444,7 +595,7 @@ fn every_rule(rule: u16) -> bool {
     // A names warning (D111's include outside its package; a test marked twice) is never an
     // error.
     !names::warning(rule)
-        && rule != unused_deps::UNUSED_DEPENDENCY
+        && rule != unused_deps::UNUSED_DEPENDENCY_WARN
         && rule != body_types::TYPES_NOT_CHECKED
         && rule != body_types::BORROWS_NOT_CHECKED
         // A task that failed only because one it needs failed: its root is the failure.
@@ -456,10 +607,16 @@ fn every_rule(rule: u16) -> bool {
 }
 
 /// What follows the command word.
-struct Flags<'a> {
+pub(crate) struct Flags<'a> {
     dir: Option<&'a str>,
+    /// `--manifest-path <path>`: path to `Cargo.toml` relative to the checkout anchor
+    /// (e.g. `apps/Cargo.toml`), keeping sibling `../crates/*` path deps inside the anchor.
+    pub(crate) manifest_path: Option<&'a str>,
     color: Choice,
     stats: bool,
+    /// `--offline`: forbid network access (e.g. on-demand clang shelf fetch fails loudly naming
+    /// `blaze warm-toolchain` and the expected shelf path).
+    pub(crate) offline: bool,
     /// `--each`: every consequence finding (a task waiting on a failed one, an item not
     /// checked) drawn one by one as well as counted under its cause (print.rs `Shown::each`).
     each: bool,
@@ -471,9 +628,17 @@ struct Flags<'a> {
     /// `--reach-dump <file>` (`blaze export`): each reachability walk appends its rows to the
     /// file (reach_dump.rs); none named, nothing is written.
     reach_dump: Option<&'a str>,
+    /// Explicit shared-library product selected by `blaze build/export --lib`.
+    export_kind: run_package::ExportKind,
     /// `--grant name=value`, each a capability the program is given (run.md).
+    /// `--grant name=value` pairs for backward-compatible `bstd` hosted grants (run.md).
     grants: std::vec::Vec<(&'a str, &'a str)>,
     build_env: std::vec::Vec<&'a str>,
+    /// Raw `--grants <spec>` arguments (inline `{...}`, `@file.json`, or `@-`).
+    pub(crate) grants_specs: std::vec::Vec<&'a str>,
+    /// Raw `--grant <spec>` arguments in command-line order (supports bare shorthands like
+    /// `all`, `net`, `time`, `env-write`, `fs=ro:.`, as well as `<param>=whole`).
+    pub(crate) raw_grants: std::vec::Vec<&'a str>,
     /// The words after `--`: the program's own arguments.
     program: std::vec::Vec<&'a str>,
     /// `--workers N`: at most N of a batch's tasks at once (default: one per core). For
@@ -486,22 +651,73 @@ struct Flags<'a> {
     view: Option<View>,
     /// `--fix <selector>...`: the arguments that are its selectors, `start..end` of the list.
     fix: Option<(usize, usize)>,
+    /// `--verify`: explicit verification flag (on by default during `blaze check`).
+    verify: bool,
+    /// `--no-verify`: opt out of automatic proof-carrying verification during `blaze check`.
+    no_verify: bool,
+    /// Canonical subcommand parsed from argv (`"check"`, `"build"`, `"run"`, `"test"`, ...).
+    pub(crate) subcommand: &'a str,
+    /// All `-p <pkg>` values in CLI order (for reconstructing invoked commands in fix hints).
+    pub(crate) packages: std::vec::Vec<&'a str>,
     /// `-p <package>` and `--bin <name>`: which program `blaze run` or `blaze build` picks (run_package.rs).
     select: run_package::Select<'a>,
+    /// `--lib`: check and run only library unit tests (`blaze test`).
+    pub(crate) test_lib: bool,
+    /// `--doc`: check and run only library documentation tests (`blaze test`).
+    pub(crate) test_doc: bool,
+    /// `--test <name>`: integration test target(s) to check and run (`blaze test`, repeatable).
+    pub(crate) test_targets: std::vec::Vec<&'a str>,
+    /// `--bin <name>`: binary target(s) to check and run (`blaze test`, repeatable).
+    pub(crate) test_bins: std::vec::Vec<&'a str>,
+    /// `--fail-fast` / `--no-fail-fast`: whether `blaze test` stops starting queued tests after the first failure.
+    pub(crate) test_fail_fast: Option<blaze_run::plan::FailFast>,
     /// `--open`: opt-in to opening the Explore web page in the browser on `blaze run` (default: off).
     open: blaze_run::viewer::OpenExplore,
+    /// `--live` (alias `--hot`): watch workspace sources and atomically hot-patch edited functions
+    /// in the already-running child process without restarting it.
+    pub(crate) live: bool,
     /// `-q` / `--quiet`: suppress `blaze run`'s persistent status lines and live TUI on stderr.
     quiet: bool,
     /// `-o <path>` / `--output <path>`: where `blaze build` writes the executable.
     output: Option<&'a str>,
-    /// Explicit shared-library product selection for `blaze export`.
-    export_kind: run_package::ExportKind,
-    /// `--target <triple>`: target backend for `blaze build` (`native` or `wasm64`).
+    /// `--target <triple>`: target triple for `blaze build` / `blaze check` (defaults to host).
     target: Option<&'a str>,
-    /// `--release` / `-r`: build a standalone AOT PGO-optimized release binary (`blaze build`).
+    /// `--release` / `-r`: deprecated alias on `blaze build` (warn and guide toward `--jit` / `--aot-experimental`).
     release: bool,
-    /// `--standalone`: build a standalone AOT binary instead of a JIT-on-call executable (`blaze build`).
-    standalone: bool,
+    /// `--jit`: build a fast slot-based JIT + persisted PGO executable (`blaze build`, primary path).
+    pub(crate) jit: bool,
+    /// `--aot-experimental`: opt-in experimental standalone AOT native executable export (`blaze build`).
+    pub(crate) aot_experimental: bool,
+    /// `--opt-all`: optimize all functions with the optimizing backend in `blaze build --aot-experimental` (default optimizes hot/PGO paths only).
+    pub(crate) opt_all: bool,
+    /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
+    pub(crate) compile_all: bool,
+    /// `--bundle`: build a self-contained JIT executable.
+    pub(crate) bundle: bool,
+    /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
+    pub(crate) allow_unsafe: bool,
+    /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
+    pub(crate) prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy,
+    /// `--pgo-profile <path.blzpgo>`: external portable `.blzpgo` profile to lattice-merge (`pgo_store.rs`).
+    pub(crate) pgo_profile: Option<&'a str>,
+    /// `--emit-stream-bundle <dir>`: emit startup-priority `BZST01` chunks + `monorepo-index.bzmi` (`build/mod.rs`).
+    pub(crate) emit_stream_bundle: Option<&'a str>,
+    /// `--remote-cache <url>`: zero-tarball streaming Remote CAS endpoint (`store/remote_cas_client.rs`).
+    pub(crate) remote_cache: Option<&'a str>,
+    /// `--peer <url>`: P2P cryptographic chunk swarm peer URLs (`prebuilt_run.rs`).
+    pub(crate) swarm_peers: std::vec::Vec<&'a str>,
+    /// `--allow-read=<paths>`: capability sandbox read-path allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_read: std::vec::Vec<&'a str>,
+    /// `--allow-write=<paths>`: capability sandbox write-path allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_write: std::vec::Vec<&'a str>,
+    /// `--allow-net=<hosts>`: capability sandbox network allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_net: std::vec::Vec<&'a str>,
+    /// `--allow-env=<vars>`: capability sandbox environment allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_env: std::vec::Vec<&'a str>,
+    /// `--allow-run=<exes>`: capability sandbox subprocess allowlist (`cap_sandbox.rs`).
+    pub(crate) cap_allow_run: std::vec::Vec<&'a str>,
+    /// `--allow-all`: disable capability sandbox restrictions (`cap_sandbox.rs`).
+    pub(crate) cap_allow_all: bool,
     /// `--names-oracle`: `check` decides every crate's names twice and compares them (D158 step
     /// 1, engine_names.rs `NamesOracle`).
     names_oracle: engine_names::NamesOracle,
@@ -528,27 +744,57 @@ impl<'a> Flags<'a> {
         Flags {
             view: None,
             fix: None,
+            verify: false,
+            no_verify: false,
             dir: None,
+            manifest_path: None,
             color: Choice::Auto,
             stats: false,
+            offline: false,
             each: false,
             verbose: false,
             origin: None,
             origin_key: None,
             reach_dump: None,
+            export_kind: run_package::ExportKind::Binary,
             grants: std::vec::Vec::new(),
             build_env: std::vec::Vec::new(),
+            grants_specs: std::vec::Vec::new(),
+            raw_grants: std::vec::Vec::new(),
             program: std::vec::Vec::new(),
             workers: None,
             status_every: None,
+            subcommand: "check",
+            packages: std::vec::Vec::new(),
             select: run_package::Select::NONE,
+            test_lib: false,
+            test_doc: false,
+            test_targets: std::vec::Vec::new(),
+            test_bins: std::vec::Vec::new(),
+            test_fail_fast: None,
             open: blaze_run::viewer::OpenExplore::No,
+            live: false,
             quiet: false,
             output: None,
-            export_kind: run_package::ExportKind::Binary,
             target: None,
             release: false,
-            standalone: false,
+            jit: false,
+            aot_experimental: false,
+            opt_all: false,
+            compile_all: false,
+            bundle: false,
+            allow_unsafe: false,
+            prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
+            pgo_profile: None,
+            emit_stream_bundle: None,
+            remote_cache: None,
+            swarm_peers: std::vec::Vec::new(),
+            cap_allow_read: std::vec::Vec::new(),
+            cap_allow_write: std::vec::Vec::new(),
+            cap_allow_net: std::vec::Vec::new(),
+            cap_allow_env: std::vec::Vec::new(),
+            cap_allow_run: std::vec::Vec::new(),
+            cap_allow_all: false,
             names_oracle: engine_names::NamesOracle::Off,
             driver: None,
             block_scopes: blaze_scope::surface::BlockScopes::Modules,
@@ -565,9 +811,151 @@ impl<'a> Flags<'a> {
             no_default_features: self.no_default_features,
         }
     }
+
+    /// Resolves `--target <TRIPLE>` (defaulting to the host triple when omitted).
+    pub(crate) fn target_triple(&self) -> Result<graph::TargetTriple, CliError> {
+        graph::TargetTriple::resolve(self.target)
+    }
+
+    /// Formats the invoked subcommand plus relevant target, safety, and passthrough arguments
+    /// (without a leading `"blaze "`) for actionable remedy hints.
+    pub(crate) fn rerun_command_in<'f>(&self, frame: &'f Frame) -> &'f str {
+        let sub = if self.subcommand.is_empty() { "check" } else { self.subcommand };
+        let has_extra = self.dir.is_some()
+            || self.manifest_path.is_some()
+            || !self.packages.is_empty()
+            || self.select.package.is_some()
+            || self.test_lib
+            || self.test_fail_fast.is_some()
+            || !self.test_targets.is_empty()
+            || !self.test_bins.is_empty()
+            || self.select.bin.is_some()
+            || self.output.is_some()
+            || self.target.is_some()
+            || self.emit_stream_bundle.is_some()
+            || self.remote_cache.is_some()
+            || self.jit
+            || self.aot_experimental
+            || self.opt_all
+            || self.compile_all
+            || self.bundle
+            || self.live
+            || !self.program.is_empty();
+        if !has_extra {
+            return work::held_str(sub, frame);
+        }
+        let mut out = blaze_own::String::new_in(frame);
+        out.push_str(sub);
+        if let Some(dir) = self.dir {
+            push_shell_arg(&mut out, dir);
+        }
+        if let Some(manifest) = self.manifest_path {
+            out.push_str(" --manifest-path");
+            push_shell_arg(&mut out, manifest);
+        }
+        if !self.packages.is_empty() {
+            for &pkg in &self.packages {
+                out.push_str(" -p");
+                push_shell_arg(&mut out, pkg);
+            }
+        } else if let Some(pkg) = self.select.package {
+            out.push_str(" -p");
+            push_shell_arg(&mut out, pkg);
+        }
+        if self.test_lib {
+            out.push_str(" --lib");
+        }
+        match self.test_fail_fast {
+            Some(blaze_run::plan::FailFast::On) => out.push_str(" --fail-fast"),
+            Some(blaze_run::plan::FailFast::Off) => out.push_str(" --no-fail-fast"),
+            None => {}
+        }
+        for &target in &self.test_targets {
+            out.push_str(" --test");
+            push_shell_arg(&mut out, target);
+        }
+        if !self.test_bins.is_empty() {
+            for &bin in &self.test_bins {
+                out.push_str(" --bin");
+                push_shell_arg(&mut out, bin);
+            }
+        } else if let Some(bin) = self.select.bin {
+            out.push_str(" --bin");
+            push_shell_arg(&mut out, bin);
+        }
+        if let Some(output) = self.output {
+            out.push_str(" -o");
+            push_shell_arg(&mut out, output);
+        }
+        if let Some(target) = self.target {
+            out.push_str(" --target");
+            push_shell_arg(&mut out, target);
+        }
+        if let Some(dir) = self.emit_stream_bundle {
+            out.push_str(" --emit-stream-bundle");
+            push_shell_arg(&mut out, dir);
+        }
+        if let Some(url) = self.remote_cache {
+            out.push_str(" --remote-cache");
+            push_shell_arg(&mut out, url);
+        }
+        if self.jit {
+            out.push_str(" --jit");
+        }
+        if self.aot_experimental {
+            out.push_str(" --aot-experimental");
+        }
+        if self.opt_all {
+            out.push_str(" --opt-all");
+        }
+        if self.compile_all {
+            out.push_str(" --compile-all");
+        }
+        if self.bundle {
+            out.push_str(" --bundle");
+        }
+        if self.live {
+            out.push_str(" --live");
+        }
+        if !self.program.is_empty() {
+            out.push_str(" --");
+            for &arg in &self.program {
+                push_shell_arg(&mut out, arg);
+            }
+        }
+        work::held_str(out.as_str(), frame)
+    }
 }
 
-fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedString<160> {
+fn needs_shell_quote(word: &str) -> bool {
+    word.is_empty()
+        || !word.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'+' | b',')
+        })
+}
+
+fn push_shell_word(out: &mut blaze_own::String<&Frame>, word: &str) {
+    if !needs_shell_quote(word) {
+        out.push_str(word);
+        return;
+    }
+    out.push('\'');
+    for ch in word.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+}
+
+fn push_shell_arg(out: &mut blaze_own::String<&Frame>, word: &str) {
+    out.push(' ');
+    push_shell_word(out, word);
+}
+
+pub(crate) fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedString<160> {
     struct Capped {
         buf: blaze_own::fixed::FixedString<160>,
         truncated: bool,
@@ -607,9 +995,33 @@ fn format_usage_text(display: &dyn fmt::Display) -> blaze_own::fixed::FixedStrin
     out.buf
 }
 
-fn parse_error_to_cli(error: blaze_cli_spec::app::ParseError<'_>) -> CliError {
+pub(crate) fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     match error {
-        blaze_cli_spec::app::ParseError::Renamed { old, instead } => CliError::NoSuchCommand { command: old, instead },
+        bstd::cli::CliError::RenamedCommand { old, .. } => {
+            if let Some(ren) = blaze_cli_spec::blaze_app::BLAZE_APP.renamed.iter().find(|r| r.old == old) {
+                CliError::NoSuchCommand { command: ren.old, instead: ren.message }
+            } else {
+                CliError::UsageText(format_usage_text(&error))
+            }
+        }
+        bstd::cli::CliError::UnknownSubcommand { name, .. } => {
+            let mut text = blaze_own::fixed::FixedString::<160>::new();
+            let _ = fmt::write(&mut text, format_args!("unknown command `{name}`; commands: "));
+            let mut first = true;
+            for sub in blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.iter().take(5) {
+                if sub.hidden {
+                    continue;
+                }
+                if !first {
+                    let _ = text.try_push_str(", ");
+                }
+                let _ = text.try_push_str(sub.name);
+                first = false;
+            }
+            let _ = text.try_push_str("; ");
+            let _ = text.try_push_str(USAGE_HINT);
+            CliError::UsageText(text)
+        }
         other => CliError::UsageText(format_usage_text(&other)),
     }
 }
@@ -636,30 +1048,74 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     let mut argv: Vec<&'a str, &Frame> = Vec::with_capacity_in(args.len(), frame);
     argv.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
-    let parsed = match blaze_cli_spec::app::parse_argv(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle()) {
-        Ok(blaze_cli_spec::app::ParseOutcome::Command(parsed)) => parsed,
-        Ok(blaze_cli_spec::app::ParseOutcome::Help(_) | blaze_cli_spec::app::ParseOutcome::Version) => return Ok(Flags::empty()),
+    let parsed = match bstd::cli::parse_in(
+        &blaze_cli_spec::blaze_app::BLAZE_APP,
+        argv.as_slice().get(1..).unwrap_or(&[]),
+        erased.handle(),
+    ) {
+        Ok(bstd::cli::ParseOutcome::Matched(parsed)) => parsed,
+        Ok(bstd::cli::ParseOutcome::Help { .. } | bstd::cli::ParseOutcome::Version { .. }) => return Ok(Flags::empty()),
         Err(error) => return Err(parse_error_to_cli(error)),
     };
     let mut flags = Flags::empty();
-    if parsed.positionals.len() > 1 {
+    flags.subcommand = parsed.active_command().name;
+    let positionals = parsed.pre_passthrough_positionals();
+    if positionals.len() > 1 {
         return Err(CliError::Usage("one checkout directory at most"));
     }
-    flags.dir = parsed.positionals.first().copied();
-    for &word in parsed.passthrough.iter() {
+    flags.dir = positionals.first().copied();
+    if let Some(path) = parsed.opt("manifest-path") {
+        flags.manifest_path = Some(path);
+    }
+    for &word in parsed.passthrough() {
         flags.program.push(word);
     }
-    for name in parsed.values("package") {
+    for name in parsed.opt_all("package", frame).map_err(|_| CliError::Text { what: "cannot allocate package list" })? {
         package(name);
+        flags.packages.push(name);
         flags.select.package = Some(name);
     }
-    flags.features.extend(parsed.values("features"));
-    flags.all_features = parsed.has("all-features");
-    flags.no_default_features = parsed.has("no-default-features");
-    if parsed.has("lib") {
-        flags.export_kind = run_package::ExportKind::Cdylib;
+    if parsed.flag("lib") {
+        if flags.subcommand == "test" {
+            flags.test_lib = true;
+        } else if flags.subcommand == "build" {
+            flags.export_kind = run_package::ExportKind::Cdylib;
+        }
     }
-    for name in parsed.values("build-env") {
+    if parsed.flag("doc") {
+        flags.test_doc = true;
+    }
+    match (parsed.flag("fail-fast"), parsed.flag("no-fail-fast")) {
+        (true, true) => {
+            return Err(CliError::Usage("`blaze test` takes `--fail-fast` or `--no-fail-fast`, not both"));
+        }
+        (true, false) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::On),
+        (false, true) => flags.test_fail_fast = Some(blaze_run::plan::FailFast::Off),
+        (false, false) => {}
+    }
+    for name in parsed.opt_all("test", frame).map_err(|_| CliError::Text { what: "cannot allocate test target list" })? {
+        flags.test_targets.push(name);
+    }
+    for name in parsed.opt_all("bin", frame).map_err(|_| CliError::Text { what: "cannot allocate bin list" })? {
+        flags.test_bins.push(name);
+        flags.select.bin = Some(name);
+    }
+    if let Some(path) = parsed.opt("output") {
+        flags.output = Some(path);
+    }
+    if let Some(path) = parsed.opt("reach-dump") {
+        flags.reach_dump = Some(path);
+    }
+    for name in parsed.opt_all("features", frame).map_err(|_| CliError::Text { what: "cannot allocate feature list" })? {
+        flags.features.push(name);
+    }
+    if parsed.flag("all-features") {
+        flags.all_features = true;
+    }
+    if parsed.flag("no-default-features") {
+        flags.no_default_features = true;
+    }
+    for name in parsed.opt_all("build-env", frame).map_err(|_| CliError::Text { what: "cannot allocate build-env list" })? {
         if !blaze_build_script::env::CallerEnv::allows(name) {
             return Err(CliError::Usage("--build-env requires an unreserved application variable such as APP_SETTING"));
         }
@@ -670,74 +1126,137 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
             flags.build_env.insert(at, name);
         }
     }
-    if let Some(name) = parsed.last_value("bin") {
-        flags.select.bin = Some(name);
-    }
-    if let Some(path) = parsed.last_value("output") {
-        flags.output = Some(path);
-    }
-    if let Some(target) = parsed.last_value("target") {
+    if let Some(target) = parsed.opt("target") {
         flags.target = Some(target);
     }
-    for word in parsed.values("view") {
-        flags.view = Some(View::parse(word).ok_or(CliError::Usage("--view is person, agent or json"))?);
+    if let Some(word) = parsed.opt("view") {
+        flags.view = Some(View::parse(word).ok_or_else(|| CliError::Usage("--view is person, agent or json"))?);
     }
-    for word in parsed.values("color") {
+    if let Some(word) = parsed.opt("color") {
         flags.color = choice(word)?;
     }
-    if let Some(span) = parsed.span("fix") {
-        flags.fix = Some(span);
+    if let Some((start, end)) = parsed.opt_span("fix") {
+        // `bstd::cli::parse_in` receives `&argv[1..]` (omitting `argv[0]`), while `flags.fix`
+        // indexes into `args` (which includes `argv[0]`).
+        flags.fix = Some((start + 1, end + 1));
     }
-    for grant in parsed.values("grant") {
-        let pair = grant.split_once('=').ok_or(CliError::Usage("--grant takes name=value"))?;
-        flags.grants.push(pair);
+    if parsed.flag("verify") {
+        flags.verify = true;
     }
-    if parsed.has("stats") {
+    if parsed.flag("no-verify") {
+        flags.no_verify = true;
+    }
+    for spec in parsed.opt_all("grants", frame).map_err(|_| CliError::Text { what: "cannot allocate grants list" })? {
+        flags.grants_specs.push(spec);
+    }
+    for grant in parsed.opt_all("grant", frame).map_err(|_| CliError::Text { what: "cannot allocate grant list" })? {
+        flags.raw_grants.push(grant);
+        if let Some(pair) = grant.split_once('=') {
+            flags.grants.push(pair);
+        }
+    }
+    if parsed.flag("stats") {
         flags.stats = true;
     }
-    if parsed.has("each") {
+    if parsed.flag("offline") {
+        flags.offline = true;
+    }
+    if parsed.flag("each") {
         flags.each = true;
     }
-    if parsed.has("verbose") {
+    if parsed.flag("verbose") {
         flags.verbose = true;
     }
-    if parsed.has("open") {
+    if parsed.flag("open") {
         flags.open = blaze_run::viewer::OpenExplore::Open;
     }
-    if parsed.has("quiet") {
+    if parsed.flag("live") || parsed.flag("hot") {
+        flags.live = true;
+    }
+    if parsed.flag("quiet") {
         flags.quiet = true;
     }
-    if parsed.has("release") {
+    if parsed.flag("release") {
         flags.release = true;
     }
-    if parsed.has("standalone") {
-        flags.standalone = true;
+    if parsed.flag("jit") {
+        flags.jit = true;
     }
-    if parsed.has("names-oracle") {
+    if parsed.flag("aot-experimental") {
+        flags.aot_experimental = true;
+    }
+    if parsed.flag("opt-all") {
+        flags.opt_all = true;
+    }
+    if parsed.flag("compile-all") {
+        flags.compile_all = true;
+    }
+    if parsed.flag("bundle") {
+        flags.bundle = true;
+    }
+    if parsed.flag("allow-unsafe") {
+        flags.allow_unsafe = true;
+    }
+    match (parsed.flag("from-source"), parsed.flag("require-attested")) {
+        (true, true) => {
+            return Err(CliError::Usage("`blaze run` takes `--from-source` or `--require-attested`, not both"));
+        }
+        (true, false) => flags.prebuilt_policy = blaze_fetch::attested::PrebuiltPolicy::FromSource,
+        (false, true) => flags.prebuilt_policy = blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt,
+        (false, false) => {}
+    }
+    if let Some(path) = parsed.opt("pgo-profile") {
+        flags.pgo_profile = Some(path);
+    }
+    if let Some(dir) = parsed.opt("emit-stream-bundle") {
+        flags.emit_stream_bundle = Some(dir);
+    }
+    if let Some(url) = parsed.opt("remote-cache") {
+        flags.remote_cache = Some(url);
+    }
+    for peer in parsed.opt_all("peer", frame).map_err(|_| CliError::Text { what: "cannot allocate --peer list" })? {
+        flags.swarm_peers.push(peer);
+    }
+    for paths in parsed.opt_all("allow-read", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-read list" })? {
+        flags.cap_allow_read.push(paths);
+    }
+    for paths in parsed.opt_all("allow-write", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-write list" })? {
+        flags.cap_allow_write.push(paths);
+    }
+    for hosts in parsed.opt_all("allow-net", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-net list" })? {
+        flags.cap_allow_net.push(hosts);
+    }
+    for vars in parsed.opt_all("allow-env", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-env list" })? {
+        flags.cap_allow_env.push(vars);
+    }
+    for exes in parsed.opt_all("allow-run", frame).map_err(|_| CliError::Text { what: "cannot allocate --allow-run list" })? {
+        flags.cap_allow_run.push(exes);
+    }
+    if parsed.flag("allow-all") {
+        flags.cap_allow_all = true;
+    }
+    if parsed.flag("names-oracle") {
         flags.names_oracle = engine_names::NamesOracle::On;
     }
-    for word in parsed.values("driver") {
-        flags.driver = Some(engine_ready_edit::Driver::parse(word).ok_or(CliError::Usage("--driver is ready or phases (unset, the driver is chosen from the edit)"))?);
+    if let Some(word) = parsed.opt("driver") {
+        flags.driver = Some(engine_ready_edit::Driver::parse(word).ok_or_else(|| CliError::Usage("--driver is ready or phases (unset, the driver is chosen from the edit)"))?);
     }
-    for word in parsed.values("block-scopes") {
-        flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or(CliError::Usage("--block-scopes is bodies or modules"))?;
+    if let Some(word) = parsed.opt("block-scopes") {
+        flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or_else(|| CliError::Usage("--block-scopes is bodies or modules"))?;
     }
-    for word in parsed.values("workers") {
+    if let Some(word) = parsed.opt("workers") {
         let n = word.parse::<core::num::NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a count of at least 1"))?;
         flags.workers = Some(n);
     }
-    for word in parsed.values("status-every") {
+    if let Some(word) = parsed.opt("status-every") {
         let seconds = word.parse::<core::num::NonZeroU32>().map_err(|_| CliError::Usage("--status-every takes a count of seconds of at least 1"))?;
         flags.status_every = Some(seconds);
     }
-    if let Some(origin) = parsed.last_value("origin") {
+    if let Some(origin) = parsed.opt("origin") {
         flags.origin = Some(origin);
     }
-    if let Some(key) = parsed.last_value("origin-key") {
+    if let Some(key) = parsed.opt("origin-key") {
         flags.origin_key = Some(key);
-    }
-    if let Some(path) = parsed.last_value("reach-dump") {
-        flags.reach_dump = Some(path);
     }
     // D189 step 4: the block-scopes differential reports inside the names oracle, so without
     // the oracle it would have no place to report and is refused (rule 3).
@@ -750,7 +1269,7 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     Ok(flags)
 }
 
-fn choice(word: &str) -> Result<Choice, CliError> {
+pub(crate) fn choice(word: &str) -> Result<Choice, CliError> {
     match word {
         "auto" => Ok(Choice::Auto),
         "always" => Ok(Choice::Always),
@@ -776,10 +1295,14 @@ fn choice(word: &str) -> Result<Choice, CliError> {
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
-/// Release version embedded at build time (`BLAZE_RELEASE` in release CI, else `CARGO_PKG_VERSION`).
-const BLAZE_VERSION: &str = match option_env!("BLAZE_RELEASE") {
+const RELEASE_FILE: &str = include_str!("../RELEASE");
+
+/// Minecraft-style `MAJOR.MINOR` release version (`BLAZE_RELEASE` in cargo builds, else
+/// `crates/blaze-cli/RELEASE`, which `release.yaml` stamps before self-hosted `blaze build`
+/// and defaults to `0.2-dev` on local development builds; never ambiguous `0.0.0`).
+pub(crate) const BLAZE_VERSION: &str = match option_env!("BLAZE_RELEASE") {
     Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    None => RELEASE_FILE,
 };
 
 /// Formats `blaze-<version>` into a NUL-terminated fixed buffer fitting within `max_bytes`
@@ -792,38 +1315,47 @@ const fn build_process_name(version: &str, max_bytes: usize) -> [u8; 64] {
     let mut out = [0u8; 64];
     let limit = if max_bytes < 63 { max_bytes } else { 63 };
     let prefix = b"blaze-";
-    let v = version.as_bytes();
-    // Strip leading `v` if present (`v0.20261128.0` -> `0.20261128.0`).
-    let mut v_start = 0usize;
-    if v.len() > 1 && v[0] == b'v' && v[1].is_ascii_digit() {
-        v_start = 1;
+    let bytes = version.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
     }
-    let v_len = v.len() - v_start;
-    if prefix.len() + v_len > limit
-        && v_len >= 5
-        && v[v_start] == b'0'
-        && v[v_start + 1] == b'.'
-        && v[v_start + 2] == b'2'
-        && v[v_start + 3] == b'0'
-        && v[v_start + 4].is_ascii_digit()
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    // Strip leading `v` if present (`v0.2` -> `0.2`, `v0.20261128.0` -> `0.20261128.0`).
+    if end - start >= 2 && bytes[start] == b'v' && bytes[start + 1].is_ascii_digit() {
+        start += 1;
+    }
+    if prefix.len() + (end - start) > limit
+        && end - start >= 5
+        && bytes[start] == b'0'
+        && bytes[start + 1] == b'.'
+        && bytes[start + 2] == b'2'
+        && bytes[start + 3] == b'0'
+        && bytes[start + 4].is_ascii_digit()
     {
-        v_start += 4;
+        start += 4;
     }
-    let mut i = 0usize;
-    while i < prefix.len() && i < limit {
-        out[i] = prefix[i];
-        i += 1;
-    }
-    let mut j = v_start;
-    while j < v.len() && i < limit {
-        let b = v[j];
-        if b != 0 {
-            out[i] = b;
+    {
+        let mut written = 0usize;
+        let mut i = 0usize;
+        while i < prefix.len() && written < limit {
+            out[written] = prefix[i];
+            written += 1;
             i += 1;
         }
-        j += 1;
+        let mut j = start;
+        while j < end && written < limit {
+            let b = bytes[j];
+            j += 1;
+            if b != 0 {
+                out[written] = b;
+                written += 1;
+            }
+        }
     }
-    out[i] = 0;
     out
 }
 
@@ -841,7 +1373,17 @@ fn set_versioned_process_name() {
 }
 
 fn main() -> bstd::entry::Exit {
+    blaze_proc_macro::host::maybe_run_worker_and_exit();
     set_versioned_process_name();
+    #[cfg(windows)]
+    {
+        let _ = blaze_sys::windows::console::enable_virtual_terminal(
+            blaze_sys::windows::console::StdStream::Output,
+        );
+        let _ = blaze_sys::windows::console::enable_virtual_terminal(
+            blaze_sys::windows::console::StdStream::Error,
+        );
+    }
     // The process's heap is a grant bstd's entry hands `main` (D102, D120), never reached for
     // here or below: every allocator under the command is its handle, a frame, or an arena.
     bstd::entry::run_with_heap_at(bstd::entry::Os::process(), telemetry_level, |cx, io, heap| run(cx, io, heap))
@@ -857,10 +1399,54 @@ mod process_name_tests {
 
     #[test]
     fn process_name_includes_full_version_on_macos_and_compacts_calver_on_linux() {
+        assert_eq!(as_str(&build_process_name("0.2", 31)), "blaze-0.2");
+        assert_eq!(as_str(&build_process_name("v0.2", 15)), "blaze-0.2");
+        assert_eq!(as_str(&build_process_name("0.2\n", 15)), "blaze-0.2");
+        assert_eq!(as_str(&build_process_name("0.2-dev\n", 31)), "blaze-0.2-dev");
         assert_eq!(as_str(&build_process_name("0.20261128.0", 31)), "blaze-0.20261128.0");
         assert_eq!(as_str(&build_process_name("v0.20261128.0", 31)), "blaze-0.20261128.0");
         assert_eq!(as_str(&build_process_name("0.20261128.0", 15)), "blaze-261128.0");
         assert_eq!(as_str(&build_process_name("0.2.0", 15)), "blaze-0.2.0");
+    }
+
+    #[test]
+    fn interrupted_by_maps_all_command_cancel_errors_to_posix_exit_codes() {
+        use bstd::procs::By;
+        let heap = blaze_own::testing::heap().alloc();
+
+        fn exit_code(err: crate::CliError) -> Option<u8> {
+            let code = crate::interrupted_by(&err).map(|b| 128 + b.number());
+            bstd::error::ignored(err, crate::Ignore::Interrupted);
+            code
+        }
+
+        assert_eq!(exit_code(crate::CliError::Interrupted(By::Interrupt)), Some(130));
+        assert_eq!(exit_code(crate::CliError::Interrupted(By::Terminate)), Some(143));
+        assert_eq!(
+            exit_code(crate::CliError::EngineCheck(
+                crate::engine_check::EngineCheckError::Stopped {
+                    by: By::Interrupt,
+                    stage: None,
+                    at_ms: 12,
+                },
+            )),
+            Some(130)
+        );
+        assert_eq!(
+            exit_code(crate::CliError::Test(blaze_own::Box::new_in(
+                crate::test_drive::DriveError::Interrupted { by: By::Interrupt, stopped: 2 },
+                heap,
+            ))),
+            Some(130)
+        );
+        assert_eq!(
+            exit_code(crate::CliError::Export(blaze_own::Box::new_in(
+                crate::build::ExportCliError::Interrupted(By::Interrupt),
+                heap,
+            ))),
+            Some(130)
+        );
+        assert_eq!(exit_code(crate::CliError::Usage("bad flag")), None);
     }
 }
 
@@ -880,21 +1466,30 @@ fn telemetry_level(args: &bstd::args::Args) -> bstd::telemetry::Level {
 enum Ignore {
     /// A command's error, written on stderr as its answer.
     SaidOnStderr,
+    /// A command's error, written as a structured JSON-RPC error response as its answer.
+    SaidInRpc,
     /// A failed stderr write, met while saying an error that is returned instead.
     ErrorReturned,
+    /// The command stopped cleanly due to `SIGINT`/`SIGTERM` and exits with `128 + signum`.
+    Interrupted,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidOnStderr => "said-on-stderr: the error is written whole on stderr (`error: ` and its words) and the command exits `program::NOT_RUN`, its answer",
+            Ignore::SaidInRpc => "said-in-rpc: the error is written whole as a structured JSON-RPC error response and the command exits with its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
+            Ignore::Interrupted => "interrupted: the command stopped cleanly on SIGINT/SIGTERM, tore down terminal state, and exits with 128 + signal number",
         }
     }
 }
 
 /// The status: 0 for a check that passed; `blaze run`'s, the status its program's `main` ended with.
 fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
+    // ONE unified DRY `CommandInterrupt` installed at command entry across ALL `blaze` commands
+    // (Rule 30). Restores all signal dispositions and closes its self-pipe on drop.
+    let _command_interrupt = bstd::procs::CommandInterrupt::install().map_err(CliError::Signals)?;
     let heap = heap.root();
     let clock = io.need_clock()?;
     let mut phases = Phases::new(clock.clone());
@@ -919,6 +1514,38 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     // `Ran` is made only from `Program`, whose every constructor is a manifest refusal; a trap
     // in the program's own process is the run loop's words, run_loop.rs `LoopError`.)
     match command(cx, &args, &fs, env.as_ref(), net.as_ref(), &host, clock, &mut rng, &out, &err, &mut phases, heap) {
+        Err(error) if interrupted_by(&error).is_some() => {
+            let by = interrupted_by(&error).unwrap_or(bstd::procs::By::Interrupt);
+            if err.is_terminal() {
+                let _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
+            }
+            bstd::error::ignored(error, Ignore::Interrupted);
+            Ok(Status(128 + by.number()))
+        }
+        Err(error) if matches!(error, CliError::UsageText(_) | CliError::NoSuchCommand { .. }) => {
+            let exit = if starts_a_program { Status(program::NOT_RUN) } else { Status::FAILED };
+            match try_write_cli_parse_error(cx, &args, env.as_ref(), &err) {
+                Ok(true) => {
+                    bstd::error::ignored(error, Ignore::SaidOnStderr);
+                    Ok(exit)
+                }
+                Ok(false) if starts_a_program => match err.line(cx, format_args!("error: {error}")) {
+                    Ok(()) => {
+                        bstd::error::ignored(error, Ignore::SaidOnStderr);
+                        Ok(exit)
+                    }
+                    Err(unsaid) => {
+                        bstd::error::ignored(unsaid, Ignore::ErrorReturned);
+                        Err(Error::from(error))
+                    }
+                },
+                Ok(false) => Err(Error::from(error)),
+                Err(unsaid) => {
+                    bstd::error::ignored(unsaid, Ignore::ErrorReturned);
+                    Err(Error::from(error))
+                }
+            }
+        }
         // D86 and the ladder's L6: any failure of `run` or `test` before the program starts
         // (manifest, check, build, start, or a stub that stopped it) exits `program::NOT_RUN`,
         // never 1, which a program's `main` returning `Err` also exits with (std's
@@ -943,6 +1570,34 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     }
 }
 
+/// Re-parse `args` against `BLAZE_APP` to render a TTY-aware `bstd::cli` diagnostic (emerald/teal
+/// `╭─ fix ──╮` callout box on TTYs, clean box-free plain fallback off a TTY or under `NO_COLOR`)
+/// directly to `err`.
+fn try_write_cli_parse_error(
+    cx: &Cx,
+    args: &Args,
+    env: Option<&bstd::env::Env>,
+    err: &Out,
+) -> Result<bool, bstd::out::OutError> {
+    let frame = cx.frame();
+    let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each());
+    let tail = argv.as_slice().get(1..).unwrap_or(&[]);
+    let erased = blaze_own::Erased::new(frame);
+    let Err(cli_err) = bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, tail, erased.handle()) else {
+        return Ok(false);
+    };
+    // Commands with no close typo keep the fork's compact command list and help hint in one
+    // uncut line. Suggested typos still use the richer bstd diagnostic below.
+    if matches!(cli_err, bstd::cli::CliError::UnknownSubcommand { suggestion: None, .. }) {
+        let compat = parse_error_to_cli(cli_err);
+        err.line(cx, format_args!("error: {compat}"))?;
+        return Ok(true);
+    }
+    bstd::cli::write_error(cx, err, env, &blaze_cli_spec::blaze_app::BLAZE_APP, tail, &cli_err)?;
+    Ok(true)
+}
+
 /// Where blaze's own words go (findings, notes, the closing line): standard output for `check`
 /// and `test`, standard error for `run`, whose standard output is its program's alone
 /// (`blaze run | consumer` sees only what the program wrote).
@@ -953,9 +1608,48 @@ fn words<'o>(command: Command, out: &'o Out, err: &'o Out) -> &'o Out {
     }
 }
 
+/// Prints the single-line `blaze <MAJOR.MINOR> (<date>, <rev>, <toolchain>)` banner to `out`.
+pub(crate) fn print_blaze_version(cx: &Cx, out: &Out) -> Result<(), CliError> {
+    let ver = BLAZE_VERSION.trim();
+    let tc = include_str!("../../../pins/toolchain").trim();
+    let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
+    let date = option_env!("BLAZE_BUILD_DATE").filter(|s| !s.is_empty());
+    let sha = option_env!("BLAZE_GIT_SHA").filter(|s| !s.is_empty());
+    match (date, sha) {
+        (Some(d), Some(s)) => {
+            out.line(cx, format_args!("blaze {ver} ({d}, {s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+        (Some(d), None) => {
+            out.line(cx, format_args!("blaze {ver} ({d}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+        (None, Some(s)) => {
+            out.line(cx, format_args!("blaze {ver} ({s}, src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+        (None, None) => {
+            out.line(cx, format_args!("blaze {ver} (src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}, {tc})"))?;
+        }
+    }
+    Ok(())
+}
+
 fn print_help(cx: &Cx, sub: Option<&str>, out: &Out) -> Result<Status, CliError> {
     let mut buf = blaze_own::String::new_in(cx.frame());
-    if blaze_cli_spec::app::render_help(&blaze_cli_spec::blaze_app::BLAZE_APP, sub, &mut buf).is_err() {
+    let color = out.is_terminal();
+    // `export` is the retained alias of `build`; help for `blaze export` must keep the historical
+    // invocation word even though the canonical spec/command is `build`.
+    let help_path = if sub == Some("export") { &["blaze", "export"][..] } else { &[] };
+    let res = if let Some(entry) = sub.and_then(blaze_cli_spec::blaze_app::find_subcommand) {
+        let path = if help_path.is_empty() { &["blaze", entry.name][..] } else { help_path };
+        bstd::cli::format_help_with_path_into(entry.spec, path, color, &mut buf)
+    } else {
+        bstd::cli::format_help_with_path_into(
+            &blaze_cli_spec::blaze_app::BLAZE_APP,
+            &["blaze"],
+            color,
+            &mut buf,
+        )
+    };
+    if res.is_err() {
         return Err(CliError::Text { what: "cannot render CLI help text" });
     }
     out.line(cx, format_args!("{}", buf.as_str().trim_end_matches('\n')))?;
@@ -984,9 +1678,7 @@ fn command(
         "--help" | "-h" => return print_help(cx, None, out),
         "help" => return print_help(cx, args.get(2), out),
         "--version" | "-V" | "version" => {
-            let ver = BLAZE_VERSION;
-            let tc = include_str!("../../../pins/toolchain").trim();
-            out.line(cx, format_args!("blaze {ver} ({tc})"))?;
+            print_blaze_version(cx, out)?;
             return Ok(Status::OK);
         }
         _ => {}
@@ -994,20 +1686,59 @@ fn command(
     if let Some(renamed) = blaze_cli_spec::blaze_app::BLAZE_APP.renamed.iter().find(|r| r.old == sub) {
         return Err(CliError::NoSuchCommand { command: renamed.old, instead: renamed.message });
     }
-    let Some(spec) = blaze_cli_spec::app::find_command(&blaze_cli_spec::blaze_app::BLAZE_APP, sub) else {
-        return Err(parse_error_to_cli(blaze_cli_spec::app::ParseError::UnknownCommand { got: sub }));
+    let Some(spec) = blaze_cli_spec::blaze_app::find_subcommand(sub) else {
+        let frame = cx.frame();
+        let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
+        argv.extend(args.each());
+        let erased = blaze_own::Erased::new(frame);
+        let cli_err = match bstd::cli::parse_in(
+            &blaze_cli_spec::blaze_app::BLAZE_APP,
+            argv.as_slice().get(1..).unwrap_or(&[]),
+            erased.handle(),
+        ) {
+            Err(err) => err,
+            Ok(_) => bstd::cli::CliError::UnknownSubcommand {
+                name: sub,
+                suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
+            },
+        };
+        return Err(parse_error_to_cli(cli_err));
     };
-    if spec.name != "warm-toolchain"
+    #[cfg(windows)]
+    if show_windows_banner(spec.name) {
+        let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
+    }
+    if !matches!(spec.name, "warm-toolchain" | "__complete")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
-        return print_help(cx, Some(spec.name), out);
+        let help_name = if args.get(1) == Some("export") { "export" } else { spec.name };
+        return print_help(cx, Some(help_name), out);
     }
+    env_cmd::maybe_warn_outdated_blaze(cx, args, fs, env, &clock, err);
+    let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why") {
+        let path = extract_manifest_path(args)?;
+        if let Some(raw) = path {
+            let _ = units::manifest_start_dir(raw, cx.frame())?;
+        }
+        path
+    } else {
+        None
+    };
+    let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path, heap.shared());
+    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test") {
+        extract_packages(args, cx.frame())
+    } else {
+        Vec::new_in(cx.frame())
+    };
+    let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice(), heap.shared());
+    let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
         // (rule 30). `engine-check` is its alias in `BLAZE_APP`.
         "check" => check_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "ci" => ci_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
+        "prove" => prove_command::run(cx, args, fs, out, err, heap),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).
         "engine-dry" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Dry),
@@ -1015,11 +1746,12 @@ fn command(
         "engine-keys" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Keys),
         // `run` and `test` start from the engine's answer (engine_start.rs, D147): the engine's
         // check, then the program or the tests over what it stored.
-        "run" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run),
+        "run" => own_process::with_fleet_origin(cx, args, fs, env, net, heap, || {
+            engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
+        }),
         "test" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
         // The commands are `check`, `build`, `run` and `test` (1:1 with Cargo).
-        "build" => engine_export::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, engine_export::Invocation::Build),
-        "export" => engine_export::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, engine_export::Invocation::Export),
+        "build" => build::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "host-check" => host_check::run(host_check::Run { cx, args, env, clock: &clock, out }),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
@@ -1028,7 +1760,7 @@ fn command(
         "gc" => gc::run(cx, args, fs, env, host, &clock, rng, out, err, heap),
         // Hidden: the checkout's journal helper, run by hand until a command starts one
         // (journal_ask.rs `HelperStart`): one stream held open, asks answered on its socket.
-        "journal-helper" => journal_helper::run(cx, fs, &clock, host, rng, env, args, out),
+        "journal-helper" => journal_helper::run(cx, fs, &clock, host, rng, env, args, out, heap),
         // Hidden: executes a self-describing JIT-on-call binary produced by default `blaze build`.
         "jit-exec" => jit_exec::command(cx, args, fs, env, host, &clock, rng, out, err, phases, heap),
         "toolchain" => {
@@ -1049,7 +1781,757 @@ fn command(
         "warm-toolchain" => engine_check::warm_toolchain(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "store" => store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap),
         "peer" => peer::run(cx, args, fs, env, net, &clock, rng, out),
-        _ => Err(parse_error_to_cli(blaze_cli_spec::app::ParseError::UnknownCommand { got: sub })),
+        "completions" => shell_assets::completions(cx, args, fs, env, out, heap),
+        "man" => shell_assets::man(cx, args, fs, env, out, heap),
+        "prof" => prof::command(cx, args, fs, env, &clock, out, err),
+        "top" => top_command::command(cx, args, fs, env, out),
+        "query" => query_command::command(cx, args, fs, out, heap),
+        "codemod" => codemod_command::command(cx, args, fs, out, heap),
+        "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "mcp" => mcp_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
+        "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
+        "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
+        "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
+        "os" => env_cmd::run_os(cx, args, fs, env, out, heap),
+        "__complete" => shell_assets::complete(cx, args, fs, env, &clock, out, heap),
+        _ => Err(parse_error_to_cli(bstd::cli::CliError::UnknownSubcommand {
+            name: sub,
+            suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
+        })),
+    }
+}
+
+/// Extracts `--manifest-path <PATH>` or `--manifest-path=<PATH>` from `args` before any `--`
+/// passthrough separator so child program arguments are never misinterpreted.
+fn extract_manifest_path(args: &Args) -> Result<Option<&str>, CliError> {
+    let mut iter = args.each().skip(2).take_while(|a| *a != "--");
+    let mut found = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--manifest-path" {
+            let val = iter.next().ok_or_else(|| CliError::Usage("--manifest-path requires a path to a `Cargo.toml` file"))?;
+            found = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            found = Some(val);
+        }
+    }
+    Ok(found)
+}
+
+/// Extracts explicit `-p` / `--package` values from `args` before any `--` passthrough
+/// separator so `units::lay` and `Graph::new` prune unreachable workspace proc-macros and
+/// external crate fetches. Returns empty when `--workspace` / `--all` is present.
+fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> Vec<&'a str, &'f Frame> {
+    let mut out = Vec::new_in(frame);
+    let mut iter = args.each().skip(2).take_while(|a| *a != "--");
+    while let Some(arg) = iter.next() {
+        if arg == blaze_cli_spec::FLAG_WORKSPACE || arg == "--all" {
+            out.clear();
+            return out;
+        }
+        if matches!(arg, "-p" | "--package") {
+            if let Some(val) = iter.next()
+                && !val.is_empty()
+                && !val.starts_with('-')
+            {
+                out.push(val);
+            }
+        } else if let Some(val) = arg.strip_prefix("--package=").or_else(|| arg.strip_prefix("-p=")) {
+            if !val.is_empty() {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+/// Maximum size of a JSON request read from stdin by `blaze rpc` (1 MiB, rule 18).
+const MAX_RPC_INPUT_BYTES: usize = 1024 * 1024;
+/// Maximum captured stdout/stderr bytes per `blaze rpc` invocation (16 MiB, rule 18).
+const MAX_RPC_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) struct RpcCaptureSink {
+    pub(crate) buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+}
+
+pub(crate) struct CapturePair {
+    out_buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+    err_buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
+    pub(crate) out: Out,
+    pub(crate) err: Out,
+}
+
+impl CapturePair {
+    pub(crate) fn new(heap: &'static blaze_own::Heap) -> Self {
+        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+        let err_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
+        let out = Out::with_sink_in(
+            bstd::out::Stream::Out,
+            bstd::term::Tty::NotTerminal,
+            RpcCaptureSink { buf: std::sync::Arc::clone(&out_buf) },
+            heap.shared(),
+        );
+        let err = Out::with_sink_in(
+            bstd::out::Stream::Err,
+            bstd::term::Tty::NotTerminal,
+            RpcCaptureSink { buf: std::sync::Arc::clone(&err_buf) },
+            heap.shared(),
+        );
+        Self { out_buf, err_buf, out, err }
+    }
+
+    pub(crate) fn take_strings<'a>(
+        &self,
+        alloc: blaze_own::Alloc<'a>,
+    ) -> (blaze_own::String<blaze_own::Alloc<'a>>, blaze_own::String<blaze_own::Alloc<'a>>) {
+        let out_g = self.out_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&out_g), alloc);
+        let err_g = self.err_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let err_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&err_g), alloc);
+        (out_s, err_s)
+    }
+}
+
+impl bstd::out::OutSink for RpcCaptureSink {
+    fn write_chunk(&self, _cx: &Cx, bytes: &[u8]) -> Result<(), &'static str> {
+        let mut guard = self.buf.lock().map_err(|_| "rpc capture buffer lock poisoned")?;
+        let room = MAX_RPC_CAPTURE_BYTES.saturating_sub(guard.len());
+        let take = bytes.len().min(room);
+        guard.extend_from_slice(&bytes[..take]);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcDispatchKind {
+    Check,
+    Build,
+    Run,
+    Test,
+    WhyDirect(engine_why::WhyQuery<'static>),
+    WhyTarget,
+}
+
+struct RpcDispatch<'r, 'a> {
+    kind: RpcDispatchKind,
+    argv: Vec<&'r str, blaze_own::Alloc<'a>>,
+    artifact: Option<&'r str>,
+    stats: bool,
+    plain: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RpcPlanError {
+    code: &'static str,
+    path: Option<&'static str>,
+    message: &'static str,
+}
+
+fn rpc_push_safety<'r, 'a>(argv: &mut Vec<&'r str, blaze_own::Alloc<'a>>, safety: &'r blaze_api::ASafetyPolicy<'a>) {
+    if safety.allow_all_unsafe {
+        argv.push("--allow-unsafe");
+    }
+}
+
+fn rpc_push_debug<'r, 'a>(argv: &mut Vec<&'r str, blaze_own::Alloc<'a>>, debug: blaze_api::DebugOpts) {
+    if debug.stats {
+        argv.push("--stats");
+    }
+    argv.push("--color");
+    argv.push("never");
+    argv.push("--view");
+    argv.push(if debug.plain { "agent" } else { "json" });
+}
+
+/// Sans-IO planner translating a canonical [`blaze_api::Request`] into an internal command
+/// dispatch plan and canonical argv.
+fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a>) -> Result<RpcDispatch<'r, 'a>, RpcPlanError> {
+    use blaze_api::{CompileMode, Request, Target, WhyQuery};
+
+    let mut argv = Vec::new_in(alloc);
+    argv.push("blaze");
+    match req {
+        Request::Check { target, safety, debug } => {
+            argv.push("check");
+            match target {
+                Target::Workspace => {}
+                Target::Package(pkg) => {
+                    argv.push("-p");
+                    argv.push(pkg.as_str());
+                }
+                Target::Bin { .. } => {
+                    return Err(RpcPlanError {
+                        code: "invalid_target",
+                        path: Some("target"),
+                        message: "target kind `bin` is not valid for `check`",
+                    });
+                }
+                Target::Test { package, filter } => {
+                    if filter.is_some() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.filter"),
+                            message: "target kind `test` with `filter` is only valid for `test`",
+                        });
+                    }
+                    if let Some(pkg) = package {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                }
+            }
+            rpc_push_safety(&mut argv, safety);
+            rpc_push_debug(&mut argv, *debug);
+            Ok(RpcDispatch {
+                kind: RpcDispatchKind::Check,
+                argv,
+                artifact: None,
+                stats: debug.stats,
+                plain: debug.plain,
+            })
+        }
+        Request::Build { target, mode, out, safety, debug } => {
+            argv.push("build");
+            match target {
+                Target::Workspace => {}
+                Target::Package(pkg) => {
+                    argv.push("-p");
+                    argv.push(pkg.as_str());
+                }
+                Target::Bin { package, name } => {
+                    if let Some(pkg) = package {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                    argv.push("--bin");
+                    argv.push(name.as_str());
+                }
+                Target::Test { .. } => {
+                    return Err(RpcPlanError {
+                        code: "invalid_target",
+                        path: Some("target"),
+                        message: "target kind `test` is not valid for `build`",
+                    });
+                }
+            }
+            match *mode {
+                CompileMode::Jit { eager: false } => {
+                    argv.push("--jit");
+                }
+                CompileMode::Jit { eager: true } => {
+                    argv.push("--jit");
+                    argv.push("--compile-all");
+                }
+                CompileMode::ExperimentalAot { opt_all: false } => {
+                    argv.push("--aot-experimental");
+                }
+                CompileMode::ExperimentalAot { opt_all: true } => {
+                    argv.push("--aot-experimental");
+                    argv.push("--opt-all");
+                }
+            }
+            if let Some(out_path) = out {
+                argv.push("--output");
+                argv.push(out_path.as_str());
+            }
+            rpc_push_safety(&mut argv, safety);
+            rpc_push_debug(&mut argv, *debug);
+            Ok(RpcDispatch {
+                kind: RpcDispatchKind::Build,
+                argv,
+                artifact: out.as_ref().map(|s| s.as_str()),
+                stats: debug.stats,
+                plain: debug.plain,
+            })
+        }
+        Request::Run { target, args, safety, debug } => {
+            argv.push("run");
+            argv.push("--quiet");
+            match target {
+                Target::Workspace => {}
+                Target::Package(pkg) => {
+                    argv.push("-p");
+                    argv.push(pkg.as_str());
+                }
+                Target::Bin { package, name } => {
+                    if let Some(pkg) = package {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                    argv.push("--bin");
+                    argv.push(name.as_str());
+                }
+                Target::Test { .. } => {
+                    return Err(RpcPlanError {
+                        code: "invalid_target",
+                        path: Some("target"),
+                        message: "target kind `test` is not valid for `run`",
+                    });
+                }
+            }
+            rpc_push_safety(&mut argv, safety);
+            rpc_push_debug(&mut argv, *debug);
+            if !args.is_empty() {
+                argv.push("--");
+                for arg in args.iter() {
+                    argv.push(arg.as_str());
+                }
+            }
+            Ok(RpcDispatch {
+                kind: RpcDispatchKind::Run,
+                argv,
+                artifact: None,
+                stats: debug.stats,
+                plain: debug.plain,
+            })
+        }
+        Request::Test { target, safety, debug } => {
+            argv.push("test");
+            let mut test_filter: Option<&'r str> = None;
+            match target {
+                Target::Workspace => {}
+                Target::Package(pkg) => {
+                    argv.push("-p");
+                    argv.push(pkg.as_str());
+                }
+                Target::Bin { package, name } => {
+                    if let Some(pkg) = package {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                    argv.push("--bin");
+                    argv.push(name.as_str());
+                }
+                Target::Test { package, filter } => {
+                    if let Some(pkg) = package {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                    test_filter = filter.as_ref().map(|f| f.as_str());
+                }
+            }
+            rpc_push_safety(&mut argv, safety);
+            rpc_push_debug(&mut argv, *debug);
+            if let Some(flt) = test_filter {
+                argv.push("--");
+                argv.push(flt);
+            }
+            Ok(RpcDispatch {
+                kind: RpcDispatchKind::Test,
+                argv,
+                artifact: None,
+                stats: debug.stats,
+                plain: debug.plain,
+            })
+        }
+        Request::Why { query } => {
+            argv.push("why");
+            let kind = match query {
+                WhyQuery::Summary { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Summary {
+                    limit: usize::try_from(*limit).unwrap_or(usize::MAX),
+                }),
+                WhyQuery::Top { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Top {
+                    limit: usize::try_from(*limit).unwrap_or(usize::MAX),
+                }),
+                WhyQuery::Wasted { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Wasted {
+                    limit: usize::try_from(*limit).unwrap_or(usize::MAX),
+                }),
+                WhyQuery::Target { target } => {
+                    argv.push(target.as_str());
+                    RpcDispatchKind::WhyTarget
+                }
+            };
+            Ok(RpcDispatch { kind, argv, artifact: None, stats: false, plain: false })
+        }
+    }
+}
+
+/// Parses `--view json` finding/note/refused lines emitted by `blaze-report` into canonical
+/// [`blaze_api::Diagnostic`] entries.
+fn parse_json_diagnostics<'a>(
+    text: &str,
+    alloc: blaze_own::Alloc<'a>,
+) -> Vec<blaze_api::ADiagnostic<'a>, blaze_own::Alloc<'a>> {
+    use blaze_api::{Diagnostic, DiagnosticSeverity};
+    use bstd::data::Value;
+
+    let mut diags = Vec::new_in(alloc);
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(Value::Map(ref map)) = bstd::json::read_in(line.as_bytes(), bstd::json::Limits::SHIPPED, alloc) else {
+            continue;
+        };
+        if let (Some(Value::Text(sev)), Some(Value::Text(msg))) = (map.get("severity"), map.get("message")) {
+            let severity = match sev.as_str() {
+                "error" => DiagnosticSeverity::Error,
+                "warning" | "advice" => DiagnosticSeverity::Warning,
+                "help" => DiagnosticSeverity::Help,
+                _ => DiagnosticSeverity::Note,
+            };
+            let code = match map.get("code") {
+                Some(Value::Text(s)) if !s.is_empty() => Some(blaze_own::String::from_str_in(s.as_str(), alloc)),
+                _ => None,
+            };
+            let file = match map.get("path") {
+                Some(Value::Text(s)) if !s.is_empty() => Some(blaze_own::String::from_str_in(s.as_str(), alloc)),
+                _ => None,
+            };
+            let line_no = match map.get("line") {
+                Some(Value::Int(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+                _ => None,
+            };
+            let col_no = match map.get("col") {
+                Some(Value::Int(n)) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+                _ => None,
+            };
+            diags.push(Diagnostic {
+                severity,
+                message: blaze_own::String::from_str_in(msg.as_str(), alloc),
+                code,
+                file,
+                line: line_no,
+                column: col_no,
+            });
+        } else if let Some(Value::Text(note)) = map.get("note") {
+            diags.push(Diagnostic {
+                severity: DiagnosticSeverity::Note,
+                message: blaze_own::String::from_str_in(note.as_str(), alloc),
+                code: None,
+                file: None,
+                line: None,
+                column: None,
+            });
+        } else if let Some(Value::Text(refused)) = map.get("refused") {
+            diags.push(Diagnostic {
+                severity: DiagnosticSeverity::Error,
+                message: blaze_own::String::from_str_in(refused.as_str(), alloc),
+                code: None,
+                file: None,
+                line: None,
+                column: None,
+            });
+        }
+    }
+    diags
+}
+
+fn rpc_error_code(error: &CliError) -> &'static str {
+    match error {
+        CliError::Usage(_) | CliError::UsageText(_) | CliError::NoSuchCommand { .. } | CliError::NotOnEngine { .. } => {
+            "invalid_usage"
+        }
+        CliError::RunPackage(_) => "package_selection",
+        CliError::Program(_) | CliError::Ran { .. } => "manifest_refused",
+        CliError::GrantSpec(_) | CliError::HostGrant(_) => "grant_error",
+        CliError::Export(_) => "build_error",
+        CliError::EngineCheck(_) => "check_error",
+        CliError::Start(_) | CliError::OwnProcess(_) | CliError::RunNames(_) | CliError::RunLine(_) => "run_error",
+        CliError::Test(_) | CliError::TestArgs | CliError::TestPool(_) => "test_error",
+        CliError::Fs(_)
+        | CliError::Path(_)
+        | CliError::Out(_)
+        | CliError::Missing(_)
+        | CliError::EnvName(_)
+        | CliError::EnvNotAllowed(_) => "io_error",
+        CliError::Interrupted(_) => "interrupted",
+        CliError::Changed { .. }
+        | CliError::MacroFiles(_)
+        | CliError::Leaves(_)
+        | CliError::Text { .. }
+        | CliError::FetchStalled { .. }
+        | CliError::FactShim { .. }
+        | CliError::Sdk(_)
+        | CliError::RemoteCheckout(_)
+        | CliError::Remote(_)
+        | CliError::Store(_)
+        | CliError::BuildId(_)
+        | CliError::Pool(_)
+        | CliError::ProcAnswers(_)
+        | CliError::Clean(_)
+        | CliError::Gc(_)
+        | CliError::JournalHelper(_)
+        | CliError::Input { .. }
+        | CliError::CrateInput { .. }
+        | CliError::Shelf(_)
+        | CliError::Toolchain(_)
+        | CliError::Panicked { .. }
+        | CliError::Draw(_)
+        | CliError::Lints(_)
+        | CliError::Peer(_)
+        | CliError::Deploy(_)
+        | CliError::Env(_)
+        | CliError::Inspect(_)
+        | CliError::ShellAssets(_)
+        | CliError::Prebuilt(_)
+        | CliError::CapSandbox(_)
+        | CliError::PgoProfile(_)
+        | CliError::RemoteCas(_)
+        | CliError::ClangShelf(_)
+        | CliError::Signals(_) => "command_error",
+    }
+}
+
+fn emit_rpc_error<'a>(
+    cx: &Cx,
+    out: &Out,
+    code: &str,
+    message: &str,
+    path: Option<&str>,
+    diagnostics: Vec<blaze_api::ADiagnostic<'a>, blaze_own::Alloc<'a>>,
+    alloc: blaze_own::Alloc<'a>,
+) -> Result<Status, CliError> {
+    let response = blaze_api::Response::Err {
+        error: blaze_api::ResponseError {
+            code: blaze_own::String::from_str_in(code, alloc),
+            message: blaze_own::String::from_str_in(message, alloc),
+            path: path.map(|p| blaze_own::String::from_str_in(p, alloc)),
+        },
+        diagnostics,
+    };
+    let encoded = blaze_api::encode_response_json(&response, alloc);
+    out.line(cx, encoded.as_str())?;
+    Ok(Status::FAILED)
+}
+
+fn read_rpc_stdin<'f>(frame: &'f Frame) -> Result<&'f str, &'static str> {
+    use std::io::Read as _;
+    let stdin = std::io::stdin();
+    let mut locked = stdin.lock().take((MAX_RPC_INPUT_BYTES as u64) + 1);
+    let mut bytes = std::vec::Vec::new();
+    if locked.read_to_end(&mut bytes).is_err() {
+        return Err("failed to read JSON request from stdin");
+    }
+    if bytes.len() > MAX_RPC_INPUT_BYTES {
+        return Err("JSON request on stdin exceeded 1 MiB limit");
+    }
+    let text = core::str::from_utf8(&bytes).map_err(|_| "stdin request is not valid UTF-8")?;
+    Ok(&*frame.alloc_str(text))
+}
+
+/// Top-level `blaze rpc [request-json]` entrypoint: reads a canonical JSON [`blaze_api::Request`]
+/// from the optional positional argument or stdin, dispatches to the matching internal command,
+/// and writes a single canonical [`blaze_api::Response`] JSON line on stdout.
+#[expect(clippy::too_many_arguments, reason = "top-level rpc command: each argument one specific capability")]
+fn rpc_command(
+    cx: &Cx,
+    args: &Args,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+) -> Result<Status, CliError> {
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+    let mut argv: Vec<&str, &Frame> = Vec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each());
+    let parsed = match bstd::cli::parse_in(
+        &blaze_cli_spec::blaze_app::BLAZE_APP,
+        argv.as_slice().get(1..).unwrap_or(&[]),
+        alloc,
+    ) {
+        Ok(bstd::cli::ParseOutcome::Matched(parsed)) => parsed,
+        Ok(bstd::cli::ParseOutcome::Help { .. } | bstd::cli::ParseOutcome::Version { .. }) => {
+            return Ok(Status::OK);
+        }
+        Err(error) => {
+            let msg = bstd::mem::format_in!(frame, "{error}");
+            return emit_rpc_error(cx, out, "invalid_args", msg.as_str(), None, Vec::new_in(alloc), alloc);
+        }
+    };
+    let positionals = parsed.pre_passthrough_positionals();
+    let raw_json = match positionals {
+        [] => match read_rpc_stdin(frame) {
+            Ok(text) => text,
+            Err(msg) => {
+                return emit_rpc_error(cx, out, "stdin_error", msg, None, Vec::new_in(alloc), alloc);
+            }
+        },
+        [json] => *json,
+        _ => {
+            return emit_rpc_error(
+                cx,
+                out,
+                "invalid_args",
+                "blaze rpc takes at most one positional JSON argument",
+                None,
+                Vec::new_in(alloc),
+                alloc,
+            );
+        }
+    };
+    rpc_execute_json(cx, raw_json, fs, env, net, host, clock, rng, out, err, phases, heap)
+}
+
+#[expect(clippy::too_many_arguments, reason = "rpc JSON executor: each argument one specific capability")]
+fn rpc_execute_json(
+    cx: &Cx,
+    raw_json: &str,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    _err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+) -> Result<Status, CliError> {
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let alloc = erased.handle();
+    let request = match blaze_api::decode_request_json(raw_json, alloc) {
+        Ok(req) => req,
+        Err(blaze_api::ApiDecodeError::Syntax(error)) => {
+            let msg = bstd::mem::format_in!(frame, "{error}");
+            return emit_rpc_error(cx, out, "decode_syntax", msg.as_str(), None, Vec::new_in(alloc), alloc);
+        }
+        Err(blaze_api::ApiDecodeError::Schema(error)) => {
+            let msg = bstd::mem::format_in!(frame, "{error}");
+            let path = (!error.path.as_str().is_empty()).then_some(error.path.as_str());
+            return emit_rpc_error(cx, out, "decode_schema", msg.as_str(), path, Vec::new_in(alloc), alloc);
+        }
+    };
+    let (status, response) = rpc_execute_request(cx, &request, fs, env, net, host, clock, rng, phases, heap, alloc);
+    let encoded = blaze_api::encode_response_json(&response, alloc);
+    out.line(cx, encoded.as_str())?;
+    Ok(status)
+}
+
+/// Executes a decoded canonical [`blaze_api::Request`] directly in-process and returns the
+/// command exit status alongside the structured [`blaze_api::Response`].
+///
+/// Shared by both `blaze rpc` and `blaze mcp` (`blaze_rpc` tool) — zero subprocess spawning.
+#[expect(clippy::too_many_arguments, reason = "in-process rpc executor: each argument one specific capability")]
+pub(crate) fn rpc_execute_request<'a>(
+    cx: &Cx,
+    request: &blaze_api::ARequest<'a>,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    alloc: blaze_own::Alloc<'a>,
+) -> (Status, blaze_api::AResponse<'a>) {
+    let frame = cx.frame();
+    let plan = match rpc_plan(request, alloc) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return (
+                Status::FAILED,
+                blaze_api::Response::Err {
+                    error: blaze_api::ResponseError {
+                        code: blaze_own::String::from_str_in(error.code, alloc),
+                        message: blaze_own::String::from_str_in(error.message, alloc),
+                        path: error.path.map(|p| blaze_own::String::from_str_in(p, alloc)),
+                    },
+                    diagnostics: Vec::new_in(alloc),
+                },
+            );
+        }
+    };
+    let capture = CapturePair::new(heap);
+    let cap_out = &capture.out;
+    let cap_err = &capture.err;
+    let arg_list = bstd::args::ArgList::from_slices_in(plan.argv.as_slice(), heap.shared());
+    let synthetic_args = Args::from_list(arg_list);
+    let started = phases.now();
+    let outcome: Result<Status, CliError> = match plan.kind {
+        RpcDispatchKind::Check => {
+            check_command::run(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap)
+        }
+        RpcDispatchKind::Build => {
+            build::command(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap)
+        }
+        RpcDispatchKind::Run => {
+            engine_start::command(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap, Command::Run)
+        }
+        RpcDispatchKind::Test => {
+            engine_start::command(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap, Command::Test)
+        }
+        RpcDispatchKind::WhyDirect(query) => {
+            run_package::locate(cx, fs, &checkout::Checkout::Here, frame).and_then(|located| {
+                Ok(engine_why::query_causal(cx, &located.root, query, cap_out)?.unwrap_or(Status::FAILED))
+            })
+        }
+        RpcDispatchKind::WhyTarget => {
+            engine_check::why(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap)
+        }
+    };
+    let wall_ms = phases.since(started) / 1_000_000;
+    let (captured_out, captured_err) = capture.take_strings(alloc);
+    let diag_source = match plan.kind {
+        RpcDispatchKind::Build | RpcDispatchKind::Run => captured_err.as_str(),
+        RpcDispatchKind::Check
+        | RpcDispatchKind::Test
+        | RpcDispatchKind::WhyDirect(_)
+        | RpcDispatchKind::WhyTarget => captured_out.as_str(),
+    };
+    let diagnostics = if plan.plain || matches!(plan.kind, RpcDispatchKind::WhyDirect(_) | RpcDispatchKind::WhyTarget) {
+        Vec::new_in(alloc)
+    } else {
+        parse_json_diagnostics(diag_source, alloc)
+    };
+    match outcome {
+        Ok(status) => {
+            let is_why = matches!(plan.kind, RpcDispatchKind::WhyDirect(_) | RpcDispatchKind::WhyTarget);
+            let tab = (is_why && !captured_out.is_empty())
+                .then(|| blaze_own::String::from_str_in(captured_out.as_str(), alloc));
+            let stdout_field = (!is_why && !captured_out.is_empty())
+                .then(|| blaze_own::String::from_str_in(captured_out.as_str(), alloc));
+            let stderr_field = (!captured_err.is_empty())
+                .then(|| blaze_own::String::from_str_in(captured_err.as_str(), alloc));
+            let artifact = (status == Status::OK)
+                .then_some(plan.artifact)
+                .flatten()
+                .map(|path| blaze_own::String::from_str_in(path, alloc));
+            let stats = plan.stats.then_some(blaze_api::CommandStats {
+                wall_ms,
+                tasks_total: 0,
+                tasks_cached: 0,
+                tasks_executed: 0,
+                peak_rss_bytes: None,
+            });
+            let response = blaze_api::Response::Ok {
+                exit_code: i32::from(status.0),
+                diagnostics,
+                artifact,
+                stdout: stdout_field,
+                stderr: stderr_field,
+                tab,
+                stats,
+            };
+            (status, response)
+        }
+        Err(error) => {
+            let msg = bstd::mem::format_in!(frame, "{error}");
+            let code = rpc_error_code(&error);
+            bstd::error::ignored(error, Ignore::SaidInRpc);
+            (
+                Status::FAILED,
+                blaze_api::Response::Err {
+                    error: blaze_api::ResponseError {
+                        code: blaze_own::String::from_str_in(code, alloc),
+                        message: blaze_own::String::from_str_in(msg.as_str(), alloc),
+                        path: None,
+                    },
+                    diagnostics,
+                },
+            )
+        }
     }
 }
 
@@ -2094,6 +3576,17 @@ mod tests {
         assert_eq!(parsed.open, OpenExplore::Open);
         assert_eq!(parsed.program, ["--open"]);
 
+        let live_run = args_of(&["blaze", "run", "--live"]);
+        assert!(flags(&live_run).expect("--live run flags").live);
+
+        let hot_run = args_of(&["blaze", "run", "--hot", "--", "--hot"]);
+        let parsed_hot = flags(&hot_run).expect("--hot run flags");
+        assert!(parsed_hot.live);
+        assert_eq!(parsed_hot.program, ["--hot"]);
+
+        let check_live = args_of(&["blaze", "check", "--live"]);
+        bstd::test::assert_err(flags(&check_live));
+
         let open_check = args_of(&["blaze", "check", "--open"]);
         match flags(&open_check) {
             Err(CliError::Usage(_) | CliError::UsageText(_)) => {}
@@ -2118,7 +3611,7 @@ mod tests {
             other => panic!("check-old is refused as usage, not {:?}", other.map(|flags| flags.dir)),
         };
         let said = std::format!("{}", Error::from(error));
-        assert!(said.contains("commands: export, host-check, check, build, run, test"), "{said}");
+        assert!(said.contains("commands: check, build, host-check, run, test"), "{said}");
         assert!(said.contains("unknown command `check-old`"), "{said}");
         assert!(said.ends_with("; see `blaze help [command]`"), "{said}");
         assert!(!said.contains("[cut:"), "{said}");
@@ -2162,9 +3655,10 @@ mod tests {
         assert_eq!(parsed.names_oracle, engine_names::NamesOracle::Blocks);
 
         let export = args_of(&["blaze", "export", "--lib", "--release"]);
-        let parsed = flags(&export).expect("export remains a distinct native product command");
-        assert_eq!(parsed.export_kind, run_package::ExportKind::Cdylib);
-        assert!(parsed.release);
+        let parsed_export = flags(&export).expect("export remains the build alias");
+        assert_eq!(parsed_export.subcommand, "build");
+        assert_eq!(parsed_export.export_kind, run_package::ExportKind::Cdylib);
+        assert!(parsed_export.release);
 
         let io = Io::simulated(SimWorld::new(2, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
@@ -2173,6 +3667,451 @@ mod tests {
         assert_eq!(print_help(&cx, Some("build"), &out).expect("build help"), Status::OK);
         let rendered = stdout(&io);
         assert!(rendered.contains("build"), "help lists build:\n{rendered}");
+        assert!(rendered.contains("--lib"), "build help preserves cdylib selection:\n{rendered}");
+        assert!(rendered.contains("--release"), "build help preserves release flag:\n{rendered}");
+
+        let jit_build = args_of(&["blaze", "build", "--jit", "--allow-unsafe", "--grants", "{\"net\":true}", "--grant", "fs=ro:."]);
+        let parsed = flags(&jit_build).expect("build --jit flags");
+        assert!(parsed.jit);
+        assert!(!parsed.aot_experimental);
+        assert!(parsed.allow_unsafe);
+        assert_eq!(parsed.grants_specs, ["{\"net\":true}"]);
+        assert_eq!(parsed.raw_grants, ["fs=ro:."]);
+        assert_eq!(parsed.grants, [("fs", "ro:.")]);
+
+        let aot_build = args_of(&["blaze", "build", "--aot-experimental"]);
+        let parsed = flags(&aot_build).expect("build --aot-experimental flags");
+        assert!(parsed.aot_experimental);
+        assert!(!parsed.jit);
+
+        let legacy_aot = args_of(&["blaze", "build", "--aot"]);
+        match bstd::test::expect_err(flags(&legacy_aot)) {
+            CliError::UsageText(_) => {}
+            other => panic!("expected UsageText, got {other:?}"),
+        }
+
+        let bare_grants = args_of(&["blaze", "run", "--grant", "all", "--grant", "net", "--grant", "time", "--grant", "env-write", "--grant", "fs=ro:.", "--grant", "files=whole"]);
+        let parsed = flags(&bare_grants).expect("run bare grants");
+        assert_eq!(parsed.raw_grants, ["all", "net", "time", "env-write", "fs=ro:.", "files=whole"]);
+        assert_eq!(parsed.grants, [("fs", "ro:."), ("files", "whole")]);
+
+        let standalone = args_of(&["blaze", "build", "--standalone"]);
+        match bstd::test::expect_err(flags(&standalone)) {
+            CliError::UsageText(_) => {}
+            other => panic!("expected UsageText, got {other:?}"),
+        }
+
+        let compile_all = args_of(&["blaze", "build", "--compile-all"]);
+        let parsed = flags(&compile_all).expect("build --compile-all flags");
+        assert!(parsed.compile_all);
+
+        let legacy_deny_stubs = args_of(&["blaze", "build", "--deny-stubs"]);
+        match bstd::test::expect_err(flags(&legacy_deny_stubs)) {
+            CliError::UsageText(_) => {}
+            other => panic!("expected UsageText, got {other:?}"),
+        }
+
+        for sub in ["build", "check", "run", "test"] {
+            let removed = args_of(&["blaze", sub, "--allow-unsafe-script=cc"]);
+            match bstd::test::expect_err(flags(&removed)) {
+                CliError::UsageText(_) => {}
+                other => panic!("{sub} must reject removed --allow-unsafe-script flag, got {other:?}"),
+            }
+        }
+
+        let version_io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+        let vcx = version_io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let vout = version_io.need_out().expect("out");
+        print_blaze_version(&vcx, &vout).expect("print_blaze_version");
+        let banner = stdout(&version_io);
+        assert!(banner.starts_with("blaze "), "version banner starts with `blaze `: {banner:?}");
+        assert!(banner.contains('(') && banner.contains(')'), "version banner includes toolchain: {banner:?}");
+    }
+
+    #[test]
+    fn manifest_path_flag_parses_across_core_commands_and_ignores_passthrough() {
+        let args_of = |words: &[&str]| {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+
+        for sub in ["check", "build", "run", "test"] {
+            let spaced = args_of(&["blaze", sub, "--manifest-path", "apps/Cargo.toml"]);
+            assert_eq!(flags(&spaced).expect("spaced manifest-path").manifest_path, Some("apps/Cargo.toml"));
+            assert_eq!(extract_manifest_path(&spaced).expect("extract spaced"), Some("apps/Cargo.toml"));
+
+            let eq = args_of(&["blaze", sub, "--manifest-path=apps/Cargo.toml"]);
+            assert_eq!(flags(&eq).expect("eq manifest-path").manifest_path, Some("apps/Cargo.toml"));
+            assert_eq!(extract_manifest_path(&eq).expect("extract eq"), Some("apps/Cargo.toml"));
+
+            let bad_alias = args_of(&["blaze", sub, "--manifest", "apps/Cargo.toml"]);
+            match bstd::test::expect_err(flags(&bad_alias)) {
+                CliError::UsageText(_) => {}
+                other => panic!("expected UsageText, got {other:?}"),
+            }
+        }
+
+        let after_passthrough = args_of(&["blaze", "run", "--", "--manifest-path", "child/Cargo.toml"]);
+        assert_eq!(extract_manifest_path(&after_passthrough).expect("ignore after --"), None);
+        let parsed = flags(&after_passthrough).expect("run passthrough");
+        assert_eq!(parsed.manifest_path, None);
+        assert_eq!(parsed.program, ["--manifest-path", "child/Cargo.toml"]);
+    }
+
+    #[test]
+    fn extract_packages_handles_all_forms_and_passthrough() {
+        let args_of = |words: &[&str]| {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = words.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let a = args_of(&["blaze", "check", "-p", "blaze-own", "--package", "blaze-int", "--package=blaze-sim", "-p=blaze-rng", "--", "-p", "ignored"]);
+        bstd::test::assert_eq!(extract_packages(&a, &frame).as_slice(), &["blaze-own", "blaze-int", "blaze-sim", "blaze-rng"]);
+        let ws = args_of(&["blaze", "check", "-p", "blaze-own", "--workspace"]);
+        assert!(extract_packages(&ws, &frame).is_empty(), "--workspace overrides -p");
+        let none = args_of(&["blaze", "check"]);
+        assert!(extract_packages(&none, &frame).is_empty());
+    }
+
+    #[test]
+    fn rpc_plan_dispatches_all_request_variants_and_rejects_invalid_targets() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let check_req = blaze_api::decode_request_json(
+            r#"{"cmd":"check","target":{"kind":"package","name":"demo"},"safety":{"allow_all_unsafe":true},"debug":{"stats":true,"causal_parquet":false,"plain":false}}"#,
+            alloc,
+        )
+        .expect("decode check");
+        let plan = rpc_plan(&check_req, alloc).expect("plan check");
+        assert_eq!(plan.kind, RpcDispatchKind::Check);
+        assert_eq!(
+            plan.argv.as_slice(),
+            &["blaze", "check", "-p", "demo", "--allow-unsafe", "--stats", "--color", "never", "--view", "json"]
+        );
+        assert!(matches!(
+            bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, &plan.argv.as_slice()[1..], alloc),
+            Ok(bstd::cli::ParseOutcome::Matched(_))
+        ));
+
+        let build_jit = blaze_api::decode_request_json(
+            r#"{"cmd":"build","target":{"kind":"bin","package":"demo","name":"app"},"mode":{"kind":"jit","eager":true},"out":"./app"}"#,
+            alloc,
+        )
+        .expect("decode build jit");
+        let plan = rpc_plan(&build_jit, alloc).expect("plan build jit");
+        assert_eq!(plan.kind, RpcDispatchKind::Build);
+        assert_eq!(plan.artifact, Some("./app"));
+        assert!(plan.argv.as_slice().contains(&"--jit"));
+        assert!(plan.argv.as_slice().contains(&"--compile-all"));
+        assert!(plan.argv.as_slice().contains(&"--output"));
+        assert!(matches!(
+            bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, &plan.argv.as_slice()[1..], alloc),
+            Ok(bstd::cli::ParseOutcome::Matched(_))
+        ));
+
+        let build_aot = blaze_api::decode_request_json(
+            r#"{"cmd":"build","target":{"kind":"workspace"},"mode":{"kind":"experimental_aot","opt_all":true}}"#,
+            alloc,
+        )
+        .expect("decode build aot");
+        let plan = rpc_plan(&build_aot, alloc).expect("plan build aot");
+        assert_eq!(plan.kind, RpcDispatchKind::Build);
+        assert!(plan.argv.as_slice().contains(&"--aot-experimental"));
+        assert!(plan.argv.as_slice().contains(&"--opt-all"));
+        assert!(matches!(
+            bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, &plan.argv.as_slice()[1..], alloc),
+            Ok(bstd::cli::ParseOutcome::Matched(_))
+        ));
+
+        let run_req = blaze_api::decode_request_json(
+            r#"{"cmd":"run","target":{"kind":"bin","name":"tool"},"args":["--flag","42"]}"#,
+            alloc,
+        )
+        .expect("decode run");
+        let plan = rpc_plan(&run_req, alloc).expect("plan run");
+        assert_eq!(plan.kind, RpcDispatchKind::Run);
+        assert!(plan.argv.as_slice().ends_with(&["--", "--flag", "42"]));
+        assert!(matches!(
+            bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, &plan.argv.as_slice()[1..], alloc),
+            Ok(bstd::cli::ParseOutcome::Matched(_))
+        ));
+
+        let test_req = blaze_api::decode_request_json(
+            r#"{"cmd":"test","target":{"kind":"test","package":"demo","filter":"smoke"}}"#,
+            alloc,
+        )
+        .expect("decode test");
+        let plan = rpc_plan(&test_req, alloc).expect("plan test");
+        assert_eq!(plan.kind, RpcDispatchKind::Test);
+        assert!(plan.argv.as_slice().ends_with(&["--", "smoke"]));
+        assert!(matches!(
+            bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, &plan.argv.as_slice()[1..], alloc),
+            Ok(bstd::cli::ParseOutcome::Matched(_))
+        ));
+
+        let why_summary = blaze_api::decode_request_json(
+            r#"{"cmd":"why","query":{"kind":"summary","limit":7}}"#,
+            alloc,
+        )
+        .expect("decode why summary");
+        let plan = rpc_plan(&why_summary, alloc).expect("plan why summary");
+        assert_eq!(plan.kind, RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Summary { limit: 7 }));
+
+        let why_target = blaze_api::decode_request_json(
+            r#"{"cmd":"why","query":{"kind":"target","target":"src/lib.rs::f"}}"#,
+            alloc,
+        )
+        .expect("decode why target");
+        let plan = rpc_plan(&why_target, alloc).expect("plan why target");
+        assert_eq!(plan.kind, RpcDispatchKind::WhyTarget);
+        assert_eq!(plan.argv.as_slice(), &["blaze", "why", "src/lib.rs::f"]);
+
+        // Invalid target/command pairs fail cleanly with `invalid_target`.
+        let check_bin = blaze_api::decode_request_json(
+            r#"{"cmd":"check","target":{"kind":"bin","name":"app"}}"#,
+            alloc,
+        )
+        .expect("decode check bin");
+        assert_eq!(rpc_plan(&check_bin, alloc).err().map(|e| e.code), Some("invalid_target"));
+
+        let build_test = blaze_api::decode_request_json(
+            r#"{"cmd":"build","target":{"kind":"test"},"mode":{"kind":"jit","eager":false}}"#,
+            alloc,
+        )
+        .expect("decode build test");
+        assert_eq!(rpc_plan(&build_test, alloc).err().map(|e| e.code), Some("invalid_target"));
+    }
+
+    #[test]
+    fn rpc_command_emits_canonical_response_json_for_decode_errors_why_and_diagnostics() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let run_rpc = |argv: &[&str], write_manifest: bool| -> (Status, blaze_api::AResponse<'static>) {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = argv.iter().map(|&s| s.into()).collect();
+            let io = Io::simulated(world);
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+            let fs = io.need_fs().expect("fs");
+            if write_manifest {
+                fs.root()
+                    .publish(&cx, &Path::new("Cargo.toml").expect("path"), Content::bytes(MANIFEST.as_bytes()), Durable::No)
+                    .expect("write Cargo.toml");
+            }
+            let args = io.need_args().expect("args");
+            let env = io.env();
+            let net = io.net();
+            let host = io.need_host().expect("host");
+            let clock = io.need_clock().expect("clock");
+            let mut rng = io.need_rng().expect("rng");
+            let out = io.need_out().expect("out");
+            let err = io.need_err().expect("err");
+            let mut phases = crate::tests::engine_check_tests::boxed(|| Phases::new(clock.clone()));
+            let status = command(
+                &cx,
+                &args,
+                &fs,
+                env.as_ref(),
+                net.as_ref(),
+                &host,
+                clock,
+                &mut rng,
+                &out,
+                &err,
+                &mut phases,
+                blaze_own::testing::heap(),
+            )
+            .expect("rpc command returns Ok(Status)");
+            let raw = stdout(&io);
+            let decoded = blaze_api::decode_response_json(raw.trim(), alloc)
+                .unwrap_or_else(|e| panic!("rpc stdout must be canonical Response JSON: {e}\nraw={raw:?}"));
+            (status, decoded)
+        };
+
+        // 1. JSON syntax error -> Response::Err with code "decode_syntax"
+        let (st, resp) = run_rpc(&["blaze", "rpc", "{not valid json"], false);
+        assert_eq!(st, Status::FAILED);
+        match resp {
+            blaze_api::Response::Err { error, diagnostics } => {
+                assert_eq!(error.code.as_str(), "decode_syntax");
+                assert!(diagnostics.is_empty());
+            }
+            blaze_api::Response::Ok { .. } => panic!("expected Response::Err for syntax error"),
+        }
+
+        // 2. Schema error (missing required `mode` on `build`) -> Response::Err with code "decode_schema" and path "mode"
+        let (st, resp) = run_rpc(&["blaze", "rpc", r#"{"cmd":"build"}"#], false);
+        assert_eq!(st, Status::FAILED);
+        match resp {
+            blaze_api::Response::Err { error, .. } => {
+                assert_eq!(error.code.as_str(), "decode_schema");
+                assert_eq!(error.path.as_ref().map(|p| p.as_str()), Some("mode"));
+            }
+            blaze_api::Response::Ok { .. } => panic!("expected Response::Err for missing build mode"),
+        }
+
+        // 3. Invalid CLI flag on `blaze rpc` -> Response::Err with code "invalid_args"
+        let (st, resp) = run_rpc(&["blaze", "rpc", "--bogus"], false);
+        assert_eq!(st, Status::FAILED);
+        match resp {
+            blaze_api::Response::Err { error, .. } => assert_eq!(error.code.as_str(), "invalid_args"),
+            blaze_api::Response::Ok { .. } => panic!("expected Response::Err for unknown flag"),
+        }
+
+        // 4. `why` summary dispatch against checkout with no causal.parquet yet -> canonical Response::Ok with tab text
+        let (st, resp) = run_rpc(&["blaze", "rpc", r#"{"cmd":"why","query":{"kind":"summary","limit":5}}"#], true);
+        assert_eq!(st, Status::FAILED);
+        match resp {
+            blaze_api::Response::Ok { exit_code, tab, .. } => {
+                assert_eq!(exit_code, 1);
+                let tab = tab.expect("why summary populates tab");
+                assert!(tab.as_str().contains("causal"), "{tab:?}");
+            }
+            blaze_api::Response::Err { error, .. } => panic!("expected Response::Ok from why summary, got {error:?}"),
+        }
+
+        // 5. Structured diagnostic parsing from `--view json` output lines
+        let sample = concat!(
+            "blaze 0.1-dev (src-00000000, nightly)\n",
+            "{\"id\":\"1\",\"severity\":\"error\",\"code\":\"types\",\"path\":\"src/lib.rs\",\"line\":3,\"col\":5,\"end_line\":3,\"end_col\":8,\"message\":\"mismatched types\",\"fix\":null}\n",
+            "{\"note\":\"checked 1 crate\"}\n",
+        );
+        let diags = parse_json_diagnostics(sample, alloc);
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].severity, blaze_api::DiagnosticSeverity::Error);
+        assert_eq!(diags[0].code.as_ref().map(|s| s.as_str()), Some("types"));
+        assert_eq!(diags[0].file.as_ref().map(|s| s.as_str()), Some("src/lib.rs"));
+        assert_eq!((diags[0].line, diags[0].column), (Some(3), Some(5)));
+        assert_eq!(diags[0].message.as_str(), "mismatched types");
+        assert_eq!(diags[1].severity, blaze_api::DiagnosticSeverity::Note);
+        assert_eq!(diags[1].message.as_str(), "checked 1 crate");
+    }
+
+    #[test]
+    fn cli_did_you_mean_suggestions_and_tty_vs_plain_rendering() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
+
+        // 1. Subcommand typos against real BLAZE_APP (`tun -> run`, `chek -> check`, `clena -> clean`).
+        for (typo, expected) in [("tun", "run"), ("chek", "check"), ("clena", "clean")] {
+            assert_eq!(
+                bstd::cli::parse_in(app, &[typo], alloc),
+                Err(bstd::cli::CliError::UnknownSubcommand { name: typo, suggestion: Some(expected) }),
+                "expected `{typo}` -> `{expected}`"
+            );
+        }
+
+        // 2. Flag typos against real BLAZE_APP (`--alow-unsafe`, `--verbos`).
+        assert_eq!(
+            bstd::cli::parse_in(app, &["check", "--alow-unsafe"], alloc),
+            Err(bstd::cli::CliError::UnknownFlag { flag: "alow-unsafe", suggestion: Some("allow-unsafe") })
+        );
+        assert_eq!(
+            bstd::cli::parse_in(app, &["check", "--verbos"], alloc),
+            Err(bstd::cli::CliError::UnknownFlag { flag: "verbos", suggestion: Some("verbose") })
+        );
+
+        // 3. Gibberish omits `Did you mean` cleanly.
+        assert_eq!(
+            bstd::cli::parse_in(app, &["zzzzzz"], alloc),
+            Err(bstd::cli::CliError::UnknownSubcommand { name: "zzzzzz", suggestion: None })
+        );
+
+        // 4. `blaze tun -- seize` renders the emerald/teal `╭─ fix ──╮` box on TTY and clean
+        //    box-free plain text off a TTY, preserving `-- seize`.
+        let tun_args = &["tun", "--", "seize"];
+        let tun_err = bstd::cli::parse_in(app, tun_args, alloc).expect_err("tun unknown");
+        let rich = bstd::cli::format_error_in(app, tun_args, &tun_err, bstd::cli::ErrorRenderOpts::RICH, alloc)
+            .expect("rich render");
+        assert!(bstd::ansi::has_ansi(rich.as_str()));
+        let rich_plain = bstd::ansi::strip_in(rich.as_str(), alloc).expect("strip");
+        assert!(rich_plain.as_str().contains("╭─ fix ─"), "\n{}", rich_plain.as_str());
+        assert!(rich_plain.as_str().contains("Did you mean   blaze run -- seize"), "\n{}", rich_plain.as_str());
+        assert!(!rich_plain.as_str().contains("bstd::cli:"), "\n{}", rich_plain.as_str());
+        assert!(!rich_plain.as_str().contains('`'), "\n{}", rich_plain.as_str());
+
+        let plain = bstd::cli::format_error_in(app, tun_args, &tun_err, bstd::cli::ErrorRenderOpts::PLAIN, alloc)
+            .expect("plain render");
+        assert!(!bstd::ansi::has_ansi(plain.as_str()));
+        assert!(!plain.as_str().contains('╭') && !plain.as_str().contains('│'));
+        assert!(plain.as_str().contains("error: unknown command `tun`"), "\n{}", plain.as_str());
+        assert!(plain.as_str().contains("fix: Did you mean `blaze run -- seize`"), "\n{}", plain.as_str());
+        assert!(!plain.as_str().contains("bstd::cli:"), "\n{}", plain.as_str());
+
+        // 5. End-to-end `try_write_cli_parse_error` in a simulated non-TTY world writes the clean
+        //    plain diagnostic with `Did you mean` directly to stderr.
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.args = ["blaze", "tun", "--", "seize"].into_iter().map(Into::into).collect();
+        let io = Io::simulated(world);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let args = io.need_args().expect("args");
+        let env = io.env();
+        let err = io.need_err().expect("err");
+        assert!(try_write_cli_parse_error(&cx, &args, env.as_ref(), &err).expect("write"));
+        let stderr_bytes = io.script(|host| host.err.clone()).expect("a simulated host");
+        let stderr_out = std::string::String::from_utf8(stderr_bytes).expect("UTF-8");
+        assert!(!bstd::ansi::has_ansi(&stderr_out), "{stderr_out:?}");
+        assert!(stderr_out.contains("error: unknown command `tun`"), "{stderr_out:?}");
+        assert!(stderr_out.contains("fix: Did you mean `blaze run -- seize`"), "{stderr_out:?}");
+        assert!(!stderr_out.contains("bstd::cli:"), "{stderr_out:?}");
+    }
+
+    #[test]
+    fn flags_rerun_command_preserves_subcommand_flags_and_passthrough() {
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let parse_rerun = |argv: &[&str]| -> std::string::String {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = argv.iter().map(|&s| s.into()).collect();
+            let args = Io::simulated(world).need_args().expect("args");
+            let parsed = match flags_in(&args, &frame) {
+                Ok(p) => p,
+                Err(e) => panic!("parse flags failed: {e}"),
+            };
+            std::string::String::from(parsed.rerun_command_in(&frame))
+        };
+
+        assert_eq!(parse_rerun(&["blaze", "check"]), "check");
+        assert_eq!(parse_rerun(&["blaze", "build"]), "build");
+        assert_eq!(parse_rerun(&["blaze", "run"]), "run");
+        assert_eq!(parse_rerun(&["blaze", "test"]), "test");
+        assert_eq!(parse_rerun(&["blaze", "run", "--", "seize"]), "run -- seize");
+        assert_eq!(
+            parse_rerun(&["blaze", "test", "-p", "grep", "-p", "ignore", "--", "my_test"]),
+            "test -p grep -p ignore -- my_test"
+        );
+        assert_eq!(
+            parse_rerun(&["blaze", "run", "-p", "rg", "--bin", "rg", "--", "hello world"]),
+            "run -p rg --bin rg -- 'hello world'"
+        );
+    }
+
+    #[test]
+    fn windows_banner_suppression_and_user_home_resolution() {
+        assert!(WINDOWS_EXPERIMENTAL_BANNER.contains("Windows support is experimental in v0.2"));
+        assert!(WINDOWS_EXPERIMENTAL_BANNER.contains("#1389"));
+        assert!(!show_windows_banner("__complete"));
+        assert!(!show_windows_banner("rpc"));
+        assert!(!show_windows_banner("mcp"));
+        assert!(!show_windows_banner("toolchain"));
+        assert!(show_windows_banner("check"));
+        assert!(show_windows_banner("build"));
+        assert!(show_windows_banner("run"));
+        assert!(show_windows_banner("test"));
+
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.env = vec![
+            ("HOME".into(), "".into()),
+            ("USERPROFILE".into(), r"C:\Users\runneradmin".into()),
+        ];
+        let io = Io::simulated(world);
+        let env = io.env();
+        let resolved = user_home(env.as_ref()).expect("user_home");
+        if cfg!(windows) {
+            assert_eq!(resolved, Some(r"C:\Users\runneradmin"));
+        } else {
+            assert_eq!(resolved, Some(""));
+        }
     }
 
     /// `-F`/`--features`, `--all-features`, and `--no-default-features` parse across forms and

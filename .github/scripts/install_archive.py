@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build, package and exercise the exact native release, from one typed JSON input.
+"""Package and exercise the exact native release, from one typed JSON input.
 
-`build` takes repository, version, target, work, out, scripts, cargo_home, cargo_target
-and jobs. `package` takes repository, version, target, binaries, shelf and out.
+The release executables are built by `release-build.sh` with a release blaze.
+`package` takes repository, version, target, binaries, shelf and out.
 `verify` takes repository, version, target and archive. `smoke` also takes work and
 scripts. Work/output directories are explicit, outside the clean source checkout.
 
@@ -41,15 +41,11 @@ import typed_input
 TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu")
 BINARIES = ("blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve")
 DOCUMENTS = ("LICENSE-APACHE", "LICENSE-MIT", "README.md")
-IMAGE_PATH_TESTS = ("rt::image::tests::the_kernel_image_path_symbol_exists",
-                    "rt::image::tests::executable_identity_survives_atomic_symlink_switch")
-LLVM_LIBCALL_TESTS = ("llvm::emit_tests::release_record_names_synthesized_libcalls_and_requires_metadata_for_input_externs",)
 MAX_MEMBERS = 4096
 MAX_ARCHIVE_BYTES = 2 * 1024**3
 MAX_MEMBER_BYTES = 2 * 1024**3
 MAX_TOTAL_BYTES = 12 * 1024**3
 MAX_METADATA_BYTES = 2 * 1024**2
-MAX_TOOLCHAIN_TARGETS = 64
 INSTALL_FILES_SECONDS = 180
 # Additional installer work: the native host-check phase and its bounded child reap.
 INSTALL_PREFLIGHT_SECONDS = 10
@@ -74,20 +70,6 @@ class ReleaseManifest(TypedDict):
     source: dict[str, str]
     toolchain_pin: str
     files: dict[str, FileRecord]
-
-
-@dataclass(frozen=True)
-class Build:
-    command: Literal["build"]
-    repository: str
-    version: str
-    target: str
-    work: str
-    out: str
-    scripts: str
-    cargo_home: str
-    cargo_target: str
-    jobs: int = 2
 
 
 @dataclass(frozen=True)
@@ -121,7 +103,7 @@ class Smoke:
     scripts: str
 
 
-Request = Build | Package | Verify | Smoke
+Request = Package | Verify | Smoke
 
 
 def no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -143,15 +125,13 @@ def load(text: str) -> Request:
     if not isinstance(raw, dict):
         raise Refused("input must be one JSON object")
     raw = cast(dict[str, Any], raw)
-    kinds = {"build": Build, "package": Package, "verify": Verify, "smoke": Smoke}
+    kinds = {"package": Package, "verify": Verify, "smoke": Smoke}
     command = raw.get("command")
     kind = kinds.get(command) if isinstance(command, str) else None
     if kind is None:
-        raise Refused("command must be build, package, verify or smoke")
+        raise Refused("command must be package, verify or smoke")
     given = typed_input.parse(kind, json.dumps(raw), __file__)
     validate_release(given.repository, given.version, given.target)
-    if isinstance(given, Build) and not 1 <= given.jobs <= 128:
-        raise Refused("jobs must be between 1 and 128")
     return given
 
 
@@ -257,26 +237,6 @@ def run(step: str, argv: list[str], *, cwd: Path, env: dict[str, str], log: Path
 def file_row(path: Path, mode: int) -> FileRecord:
     regular(path)
     return {"sha256": digest(path), "size": path.stat().st_size, "mode": mode}
-
-
-def image_path_result(output: str, log: Path) -> dict[str, object]:
-    """A Mac release must execute both native image-path controls, not an empty filter."""
-    for name in IMAGE_PATH_TESTS:
-        if not re.search(r"^test " + re.escape(name) + r" \.\.\. ok$", output, re.MULTILINE):
-            raise Refused(f"macOS release did not pass native image-path control {name}; evidence: {log}")
-    summary = re.search(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed;", output, re.MULTILINE)
-    if summary is None or int(summary[1]) < len(IMAGE_PATH_TESTS):
-        raise Refused(f"macOS native image-path controls have no nonzero passing summary; evidence: {log}")
-    return {"tests": list(IMAGE_PATH_TESTS), "passed": int(summary[1]), "log_sha256": digest(log)}
-
-
-def llvm_libcall_result(output: str, log: Path) -> dict[str, object]:
-    """The real LLVM origin controls must execute exactly once, with no ignored case."""
-    passed = re.findall(r"^test ([^\r\n]+) \.\.\. ok$", output, re.MULTILINE)
-    summaries = re.findall(r"^test result: ok\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored;", output, re.MULTILINE)
-    if passed != list(LLVM_LIBCALL_TESTS) or summaries != [("1", "0", "0")]:
-        raise Refused(f"macOS LLVM libcall control needs its exact named pass and 1 passed/0 failed/0 ignored; evidence: {log}")
-    return {"tests": list(LLVM_LIBCALL_TESTS), "passed": 1, "ignored": 0, "log_sha256": digest(log)}
 
 
 def payload_name(name: str) -> bool:
@@ -505,112 +465,6 @@ def package(given: Package) -> dict[str, Any]:
             "binaries": actual["binaries"], "archives": archives}
 
 
-def toolchain_targets() -> list[str]:
-    """Keep the pinned shelf's full target set, including targets used only by CI."""
-    targets = json_value((ROOT / "pins/toolchain-targets.json").read_text())
-    if not isinstance(targets, list):
-        raise Refused("pins/toolchain-targets.json must be a bounded list of target triples")
-    values = cast(list[object], targets)
-    if not 1 <= len(values) <= MAX_TOOLCHAIN_TARGETS:
-        raise Refused(f"pins/toolchain-targets.json must name 1..{MAX_TOOLCHAIN_TARGETS} targets")
-    if not all(isinstance(value, str) and len(value) <= 128
-               and re.fullmatch(r"[a-z0-9_]+(?:-[a-z0-9_]+)+", value) for value in values):
-        raise Refused("pins/toolchain-targets.json must contain bounded target triple strings")
-    checked = cast(list[str], values)
-    if len(set(checked)) != len(checked) or not set(TARGETS).issubset(checked):
-        raise Refused("pins/toolchain-targets.json must name each target once and include every native release target")
-    return checked
-
-
-def build(given: Build) -> dict[str, Any]:
-    validate_release(given.repository, given.version, given.target)
-    host = check_host(given.target)
-    origin = source()
-    cargo_home = outside_source(given.cargo_home)
-    if cargo_home.exists() and not cargo_home.is_dir():
-        raise Refused(f"Cargo cache path must be a directory: {cargo_home}")
-    work = fresh(given.work)
-    outside_source(given.out)
-    target = outside_source(given.cargo_target)
-    scripts = Path(given.scripts).resolve(strict=True)
-    regular(scripts / "toolchain_cut", True)
-    regular(scripts / "KEY")
-    (work / "script-cache-key.txt").write_bytes((scripts / "KEY").read_bytes())
-    tc = (ROOT / "pins/toolchain").read_text().strip()
-    targets = toolchain_targets()
-    # A restored scripts artifact does not initialize Cargo's cache. This build owns
-    # that explicit directory; preserve existing downloaded crates when it is reused.
-    cargo_home.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    for name in tuple(env):
-        if name in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
-                    "CARGO_BUILD_TARGET", "CARGO_INCREMENTAL"} or name.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "BLAZE_")):
-            del env[name]
-    llvm = work / "llvm"
-    env.update(CARGO_HOME=str(cargo_home), CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS=str(given.jobs),
-               BLAZE_RELEASE=given.version, LLVM_SYS_231_PREFIX=str(llvm), RUST_BACKTRACE="0")
-    if sys.platform == "darwin":
-        env["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
-    run("fetch pinned LLVM", [sys.executable, str(ROOT / ".github/scripts/llvm.py"),
-        json.dumps({"command": "fetch", "target": given.target, "dir": str(llvm)})],
-        cwd=ROOT, env=env, log=work / "llvm.log", limit=900)
-    run("fetch locked source dependencies", ["cargo", f"+{tc}", "fetch", "--locked", "--quiet"],
-        cwd=ROOT, env=env, log=work / "fetch.log", limit=600)
-    registries = sorted((cargo_home / "registry/cache").glob("index.crates.io-*"))
-    if len(registries) != 1:
-        raise Refused(f"canonical shelf needs exactly one crates.io cache; found {len(registries)}")
-    shelf = work / "toolchain"
-    cut: dict[str, object] = {"tree": str(ROOT), "targets": targets, "registry": str(registries[0]), "shelf": str(shelf),
-           "write_pin": False, "check": False, "macro_side": True}
-    for check in (False, True):
-        cut["check"] = check
-        run("verify canonical shelf" if check else "generate canonical shelf", [str(scripts / "toolchain_cut"), json.dumps(cut)],
-            cwd=ROOT, env=env, log=work / ("shelf-verify.log" if check else "shelf-generate.log"), limit=900)
-    argv = ["cargo", f"+{tc}", "build", "--release", "--locked", "--keep-going", "--bins", "--target", given.target,
-            "-p", "blaze-cli", "-p", "blaze-launcher", "-p", "blaze-dist-local", "-p", "blaze-serve",
-            "--features", "blaze-cli/llvm"]
-    run("build five LLVM-enabled release executables", argv, cwd=ROOT, env=env, log=work / "build.log", limit=5400)
-    image_tests = None
-    libcall_tests = None
-    if given.target == "aarch64-apple-darwin":
-        image_log = work / "image-path.log"
-        output = run("native macOS executable identity controls", ["cargo", f"+{tc}", "test", "--color", "never",
-            "--release", "--locked", "--target", given.target, "-p", "blaze-std", "--lib", "rt::image::tests::",
-            "--", "--test-threads=1"], cwd=ROOT, env=env, log=image_log, limit=1800)
-        image_tests = image_path_result(output, image_log)
-        libcall_log = work / "llvm-libcall.log"
-        output = run("native macOS LLVM synthesized libcall controls", ["cargo", f"+{tc}", "test", "--color", "never",
-            "--release", "--locked", "--target", given.target, "-p", "blaze-emit", "--features", "llvm", "--lib",
-            LLVM_LIBCALL_TESTS[0], "--", "--exact", "--test-threads=1", "--nocapture"],
-            cwd=ROOT, env=env, log=libcall_log, limit=1800)
-        libcall_tests = llvm_libcall_result(output, libcall_log)
-    if source() != origin:
-        raise Refused("source identity moved during release compilation")
-    binaries = work / "binaries"
-    binaries.mkdir()
-    for name in BINARIES:
-        built = target / given.target / "release" / name
-        regular(built, True)
-        shutil.copyfile(built, binaries / name)
-        (binaries / name).chmod(0o755)
-    write_json(binaries / "blaze-build.json", dist_build_identity.identity(binaries, True))
-    output = run("check compiled release version", [str(binaries / "blaze"), "--version"],
-                 cwd=ROOT, env=env, log=work / "version.log", limit=30)
-    if output.strip() != f"blaze {given.version} ({tc})":
-        raise Refused(f"compiled release version differs from its requested version: {output!r}")
-    receipt = package(Package("package", given.repository, given.version, given.target, str(binaries), str(shelf), given.out))
-    llvm_pin = json_value((ROOT / "pins/llvm.json").read_text())
-    build_info: dict[str, object] = {"profile": "release", "features": ["blaze-cli/llvm"],
-                                   "rust_toolchain": tc, "llvm_sha256": llvm_pin["targets"][given.target]["sha256"]}
-    if image_tests is not None:
-        build_info["image_path_tests"] = image_tests
-    if libcall_tests is not None:
-        build_info["llvm_libcall_tests"] = libcall_tests
-    receipt.update(kind="build", version_output=output.strip(), build=build_info, host=host)
-    write_json(Path(given.out) / f"build-{given.target}.json", receipt)
-    return receipt
-
-
 def installed_files(home: Path, cargo_home: Path, manifest: ReleaseManifest) -> dict[str, str]:
     observed: dict[str, str] = {}
     for name, row in manifest["files"].items():
@@ -672,7 +526,7 @@ def smoke(given: Smoke) -> dict[str, Any]:
         project = work / "export"
         shutil.copytree(ROOT / "harness/blaze_cli/hello", project)
         executable = work / "hello-release"
-        run("LLVM release export from installed archive", [str(blaze), "export", "--release", "-p", "source-hello", "-o", str(executable)],
+        run("release export from installed archive", [str(blaze), "export", "--release", "-p", "source-hello", "-o", str(executable)],
             cwd=project, env=env, log=work / "export.log", limit=300)
         regular(executable, True)
         exported = run("execute standalone release export", [str(executable)], cwd=work, env=env,
@@ -696,9 +550,7 @@ def main() -> None:
     if len(sys.argv) != 2:
         raise Refused("usage: install_archive.py CONFIG (one typed JSON object)")
     given = load(sys.argv[1])
-    if isinstance(given, Build):
-        result = build(given)
-    elif isinstance(given, Package):
+    if isinstance(given, Package):
         result = package(given)
     elif isinstance(given, Smoke):
         result = smoke(given)

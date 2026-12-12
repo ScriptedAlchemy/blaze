@@ -1,5 +1,5 @@
 //! `blaze test` RUNS tests (crates/blaze-cli/src/test_drive.rs over test_loop.rs and
-//! test_run.rs; docs/v2/plan/design/test.md "End state", "One process per test"): a one-crate
+//! test_run.rs; docs/plan/design/test.md "End state", "One process per test"): a one-crate
 //! package, each `#[test]` fn entered in a process of its own under the lazy parent `blaze run`
 //! uses, its output captured, its verdict read from how the process ended.
 //!
@@ -176,6 +176,64 @@ fn run(dir: &Path, home: &Path, args: &[&str]) -> Said {
     };
     let tests = tests.to_owned();
     Said { stdout: tests, ..said }
+}
+
+#[test]
+fn runnable_doctest_reuses_pass_until_source_or_parent_changes() {
+    const DOC: &str = "/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn documented() {}\n";
+    fixture("doctest-kept-result", &[("Cargo.toml", MANIFEST), ("src/lib.rs", DOC)], |dir, home| {
+        let check = |args: &[&str], ran, reused| {
+            let said = run_cmd(dir, home, "test", args);
+            assert_eq!(said.code, Some(0), "{}", evidence("doctest passes", &said));
+            let counts = format!(
+                "\"event\":\"doctest_summary\",\"ok\":true,\"ran\":{ran},\"passed\":{ran},\"failed\":0,\"reused\":{reused}"
+            );
+            assert!(said.stdout.contains(&counts), "{}", evidence(&counts, &said));
+        };
+        let normal = ["--doc", "--", "--format", "json", "--deadline", "20s"];
+        check(&normal, 1, 0);
+        check(&normal, 0, 1);
+        check(&["--doc", "--", "--format", "json", "--deadline", "20s", "--no-cache"], 1, 0);
+
+        let src = dir.join("src/lib.rs");
+        let parent_edited = DOC.replace("documented() {}", "documented() -> u32 { 42 }");
+        write_source(&src, &parent_edited, "the doctest's parent item");
+        check(&normal, 1, 0);
+        check(&normal, 0, 1);
+        write_source(&src, &parent_edited.replace("2 + 2, 4", "3 + 3, 6"), "the doctest snippet");
+        check(&normal, 1, 0);
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cached_test_output_replays_and_capture_modes_get_distinct_passes() {
+    const SOURCE: &str = r#"
+#[test]
+fn prints() {
+    println!("a captured stdout line");
+    eprintln!("a captured stderr line");
+}
+"#;
+    fixture("test-captured-pass", &[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)], |dir, home| {
+        let run_mode = |mode: &[&str], ran, reused| {
+            let mut args = vec!["--", "--deadline", "20s"];
+            args.extend_from_slice(mode);
+            let said = run_cmd(dir, home, "test", &args);
+            assert_eq!(said.code, Some(0), "{}", evidence("passing test", &said));
+            let counts = format!("ran {ran}: {ran} passed, 0 failed; {reused} reused from kept results");
+            assert!(said.stdout.contains(&counts), "{}", evidence(&counts, &said));
+            for marker in ["a captured stdout line", "a captured stderr line"] {
+                assert_eq!(said.stdout.contains(marker), !mode.is_empty(), "{}", evidence(marker, &said));
+            }
+        };
+        run_mode(&[], 1, 0);
+        run_mode(&[], 0, 1);
+        run_mode(&["--show-output"], 1, 0);
+        run_mode(&["--show-output"], 0, 1);
+        run_mode(&["--nocapture"], 1, 0);
+        run_mode(&["--no-capture"], 0, 1);
+    });
 }
 
 /// Quote each stream as ASCII so binary data and long lines survive the test log.
@@ -754,9 +812,11 @@ fn incremental_reruns_only_changed_test_and_reuses_unchanged() {
         assert_eq!(warm.code, Some(0), "{}", evidence("warm rerun passes", &warm));
         assert_eq!(warm.stdout, expect_warm, "{}", evidence(expect_warm, &warm));
 
-        // 3. Edit helper_a only: only test_a reruns; test_b is reused from kept results.
+        // 3. Check the edited tree first, then test against the previous test suite's snapshot.
         let edit_1 = make_lib("21 * 2", "100");
         write_source(&lib_path, &edit_1, "edit helper_a");
+        let checked = run_cmd(dir, home, "check", &[]);
+        assert_eq!(checked.code, Some(0), "{}", evidence("intervening check passes", &checked));
         let edited = run(dir, home, &["--", "--deadline", "20s"]);
         let expect_edited = "test result: ok. ran 1: 1 passed, 0 failed; 1 reused from kept results; 0 not kept; 0 ignored; 0 benches not run; 0 filtered out; 0 flaky\n";
         assert_eq!(edited.code, Some(0), "{}", evidence("only test_a reruns after helper_a edit", &edited));
@@ -1261,4 +1321,63 @@ fn spawns_via_compile_time_and_runtime_env() {
             );
         },
     );
+}
+
+/// Issue #1604 regression: crate-level `compile_error!` (macro-call-failed) in a library target
+/// must fail `blaze test --lib` (both after a warm passing build and on a fresh/list invocation)
+/// with non-zero exit status and `test result: FAILED.` (never false-green `test result: ok.`).
+/// Control (rule 23): removing `compile_error!` restores exit status 0 and `test result: ok.`.
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn crate_level_compile_error_fails_test_lib_cold_warm_and_list() {
+    const CLEAN_LIB: &str = "\
+pub fn answer() -> u32 { 42 }
+
+#[test]
+fn answer_is_42() { assert_eq!(answer(), 42); }
+";
+    const BROKEN_LIB: &str = "\
+pub fn answer() -> u32 { 42 }
+
+#[test]
+fn answer_is_42() { assert_eq!(answer(), 42); }
+
+compile_error!(\"BLAZE_COMPILE_ERROR_REPRO\");
+";
+    fixture("test_command_compile_error_1604", &[("Cargo.toml", MANIFEST), ("src/lib.rs", CLEAN_LIB)], |dir, home| {
+        // 1. Clean baseline passes and populates TestCache.
+        let clean = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
+        assert_eq!(clean.code, Some(0), "{}", evidence("clean control passes", &clean));
+        assert!(clean.stdout.contains("test result: ok."), "{}", evidence("clean ok summary", &clean));
+
+        // 2. Add crate-level `compile_error!`: warm run MUST fail non-zero and never print `test result: ok`.
+        write_source(&dir.join("src/lib.rs"), BROKEN_LIB, "src/lib.rs with compile_error!");
+        let warm_broken = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
+        assert_ne!(warm_broken.code, Some(0), "{}", evidence("warm compile_error! must exit non-zero", &warm_broken));
+        assert!(
+            warm_broken.stdout.contains("BLAZE_COMPILE_ERROR_REPRO"),
+            "{}",
+            evidence("diagnostic names compile_error! message", &warm_broken)
+        );
+        assert!(
+            !warm_broken.stdout.contains("test result: ok"),
+            "{}",
+            evidence("must never print test result: ok on compile_error!", &warm_broken)
+        );
+        assert!(
+            warm_broken.stdout.contains("test result: FAILED.") && warm_broken.stdout.contains("the check found 1 error"),
+            "{}",
+            evidence("must print FAILED with check error count", &warm_broken)
+        );
+
+        // 3. `--lib -- --list` on the same broken crate must also exit non-zero.
+        let list_broken = run_cmd(dir, home, "test", &["--lib", "--", "--list"]);
+        assert_ne!(list_broken.code, Some(0), "{}", evidence("--list with compile_error! must exit non-zero", &list_broken));
+
+        // 4. Control: removing `compile_error!` restores exit 0 and `test result: ok.`.
+        write_source(&dir.join("src/lib.rs"), CLEAN_LIB, "src/lib.rs restored");
+        let restored = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
+        assert_eq!(restored.code, Some(0), "{}", evidence("restored control passes", &restored));
+        assert!(restored.stdout.contains("test result: ok."), "{}", evidence("restored ok summary", &restored));
+    });
 }

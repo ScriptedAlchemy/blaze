@@ -28,13 +28,16 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// nothing still starts a node or makes an error each turn (or asks to bump at `EOF`), so
     /// counting those, and not every kind test, catches it.
     steps: u32,
+    /// Current syntactic recursion depth, bounded by [`PARSER_DEPTH_LIMIT`] via
+    /// [`Parser::with_depth`] and [`Parser::with_depth_or`].
+    depth: u32,
     /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
     outline: bool,
     /// Which tokens are a `{` some `}` closes ([`Parser::curly_closes`]), made when first asked.
     closed_curlies: Option<Vec<bool>>,
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
-    /// (`#![blaze::pattern_types]`, docs/v2/plan/design/edition.md, section 8). True for a
-    /// whole file or expansion, where `T is` was never valid; false for a macro fragment
+    /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
+        /// whole file or expansion, where `T is` was never valid; false for a macro fragment
     /// (`$t:ty`), so a `macro_rules!` matcher takes exactly the tokens it took before.
     bare_pattern_types: bool,
     /// Whether a type here may be an error union `A | B` (`#![blaze::error_unions]`): whether
@@ -53,9 +56,21 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// (tuples, tuple structs, slices, parens); false at top-level `let`, `fn`, and closure
     /// parameter bindings where `:` belongs to the surrounding item.
     typed_pats: bool,
+    /// Whether the type being parsed is the outer return type of a `fn` or `fn(...)` pointer
+    /// right after `->`, outside any delimiter: there `! {Alloc}` / `! E` belongs to the
+    /// enclosing function's effect row, not a `MACRO_TYPE` (`Parser::with_ret_type`).
+    ret_type: bool,
 }
 
 const PARSER_STEP_LIMIT: usize = if cfg!(debug_assertions) { 150_000 } else { 15_000_000 };
+
+/// Maximum syntactic nesting depth before the parser stops recursing and emits an error.
+///
+/// Iterative constructs (`else if` chains, `#[cfg]`/`#[cfg_attr]`, macro token trees, left-
+/// associative binary chains, postfix chains, `|` patterns/unions) use O(1) stack and do not
+/// count against this limit. 256 levels of true nesting covers real Rust code (twice rustc's
+/// default `#![recursion_limit]`) while staying safely within a 2 MiB debug thread stack.
+const PARSER_DEPTH_LIMIT: u32 = 256;
 
 impl<'t> Parser<'t> {
     pub(super) fn new(inp: impl Into<Tokens<'t>>) -> Parser<'t> {
@@ -87,12 +102,14 @@ impl<'t, S: Sink> Parser<'t, S> {
             pos: 0,
             sink,
             steps: 0,
+            depth: 0,
             outline,
             closed_curlies: None,
             bare_pattern_types: true,
             unions: inp.any_extensions().error_unions(),
             pattern_base: false,
             typed_pats: false,
+            ret_type: false,
         }
     }
 
@@ -135,10 +152,30 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether the current token, a `{`, is of a crate that says `#![blaze::records]`: only then
     /// does the grammar read it as a record type, value or pattern
-    /// (docs/v2/plan/design/records.md). A `{` another crate wrote (a macro's own, expanded
-    /// here) is Rust's.
+    /// (docs/plan/design/records.md). A `{` another crate wrote (a macro's own, expanded
+        /// here) is Rust's.
     pub(crate) fn records_gate(&self) -> bool {
         self.inp.extensions_at(self.pos).records()
+    }
+
+    /// Whether the current token is of a crate that says `#![blaze::compute]`: only then does the
+    /// grammar read pure parallel comprehensions (`for [i: N] { ... }`), algebraic reductions
+    /// (`sum[k: K](...)`), and multi-index tensor accesses (`a[i, k]`).
+    pub(crate) fn compute_enabled(&self) -> bool {
+        self.inp.extensions_at(self.pos).compute()
+    }
+
+    /// Whether the current token is of a crate that says `#![blaze::numeric]`: only then does the
+    /// grammar read lexical numeric contracts (`with numeric(...) { ... }`).
+    pub(crate) fn numeric_enabled(&self) -> bool {
+        self.inp.extensions_at(self.pos).numeric()
+    }
+
+    /// Whether the current token is of a crate that says `#![blaze::schedule]`: only then does
+    /// the grammar enable schedule extensions.
+    #[allow(dead_code)]
+    pub(crate) fn schedule_enabled(&self) -> bool {
+        self.inp.extensions_at(self.pos).schedule()
     }
 
     /// Whether a typed binding pattern (`e: FsError`, `_: Stopped`) is permitted here under
@@ -163,11 +200,71 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn with_unions(&mut self, allowed: bool, parse: impl FnOnce(&mut Parser<'t, S>)) {
         let pattern_base = self.pattern_base && !allowed;
         let pattern_base_before = core::mem::replace(&mut self.pattern_base, pattern_base);
+        let ret_type = self.ret_type && !allowed;
+        let ret_type_before = core::mem::replace(&mut self.ret_type, ret_type);
         let allowed = allowed && self.inp.any_extensions().error_unions();
         let before = core::mem::replace(&mut self.unions, allowed);
         parse(self);
         self.unions = before;
+        self.ret_type = ret_type_before;
         self.pattern_base = pattern_base_before;
+    }
+
+    /// Runs `parse` on the outer return type of a `fn` or `fn(...)` pointer right after `->`:
+    /// until a delimiter opens, `! E` or a spaced/generic `! {Effects}` belongs to the
+    /// function's effect row rather than a `MACRO_TYPE`.
+    pub(crate) fn with_ret_type(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
+        let before = core::mem::replace(&mut self.ret_type, true);
+        parse(self);
+        self.ret_type = before;
+    }
+
+    /// Whether `!` at `self.pos` starts a Blaze 2040 effect row (`! E`, `! {Alloc, Fs}`, `! {}`)
+    /// rather than a Rust `MACRO_TYPE` (`m!{u8}`, `m!(u8)`).
+    pub(crate) fn at_ret_effect_bang(&self) -> bool {
+        if self.pos >= self.inp.len() || self.inp.kind(self.pos) != T![!] {
+            return false;
+        }
+        if self.inp.is_joint(self.pos) && self.peek_kind(1) == T![=] {
+            return false;
+        }
+        if self.peek_kind(1) == SyntaxKind::IDENT {
+            return true;
+        }
+        if !self.ret_type || self.peek_kind(1) != T!['{'] {
+            return false;
+        }
+        if self.pos > 0 && self.inp.kind(self.pos - 1) == T![>] {
+            return true;
+        }
+        !self.inp.is_joint(self.pos) && self.is_braced_effect_row(1)
+    }
+
+    /// Bounded check whether `self.pos + brace_offset` is `{}` or `{Ident (, Ident)* (| Ident | , ..Ident)?}`.
+    fn is_braced_effect_row(&self, brace_offset: usize) -> bool {
+        let limit = self.inp.len();
+        let start = self.pos + brace_offset;
+        if start >= limit || self.inp.kind(start) != T!['{'] {
+            return false;
+        }
+        let mut pos = start + 1;
+        for _ in 0..128 {
+            if pos >= limit {
+                return false;
+            }
+            match self.inp.kind(pos) {
+                T!['}'] => return true,
+                SyntaxKind::IDENT | T![,] | T![|] => pos += 1,
+                T![.] if pos + 1 < limit
+                    && self.inp.is_joint(pos)
+                    && self.inp.kind(pos + 1) == T![.] =>
+                {
+                    pos += 2;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// In an outline, the number of tokens of the `fn` body at the current `{` when it can be
@@ -273,6 +370,103 @@ impl<'t, S: Sink> Parser<'t, S> {
         false
     }
 
+    /// Bounded lookahead for Blaze 2040 contextual `fn` modifiers (`pure`, `comptime`): whether
+    /// tokens starting at `self.pos + start_offset` form a valid `fn` modifier prefix ending at `fn`.
+    pub(crate) fn is_fn_after_modifiers(&self, start_offset: usize) -> bool {
+        let limit = self.inp.len();
+        let mut pos = self.pos + start_offset;
+        for _ in 0..8 {
+            if pos >= limit {
+                return false;
+            }
+            match self.inp.kind(pos) {
+                T![fn] => return true,
+                T![const] | T![async] | T![gen] | T![unsafe] | T![final] => pos += 1,
+                T![extern] => {
+                    pos += 1;
+                    if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
+                        pos += 1;
+                    }
+                }
+                SyntaxKind::IDENT
+                    if matches!(
+                        self.inp.contextual_kind(pos),
+                        T![pure] | T![comptime] | T![safe] | T![default]
+                    ) =>
+                {
+                    pos += 1;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Scans a bounded prefix field-view brace list `{a, mut b}` / `{.. - b}` / `{}` starting at
+    /// `self.pos + brace_offset` and returns the offset relative to `self.pos` immediately after
+    /// the matching `}`. Rejects record types (`{ a: u8 }`) immediately on `:`.
+    pub(crate) fn prefix_view_end(&self, brace_offset: usize) -> Option<usize> {
+        let limit = self.inp.len();
+        let start = self.pos + brace_offset;
+        if start >= limit || self.inp.kind(start) != T!['{'] {
+            return None;
+        }
+        let mut pos = start + 1;
+        for _ in 0..256 {
+            if pos >= limit {
+                return None;
+            }
+            match self.inp.kind(pos) {
+                T!['}'] => return Some((pos + 1) - self.pos),
+                SyntaxKind::IDENT | SyntaxKind::INT_NUMBER | T![mut] | T![,] | T![-] => pos += 1,
+                T![.] if pos + 1 < limit
+                    && self.inp.is_joint(pos)
+                    && self.inp.kind(pos + 1) == T![.] =>
+                {
+                    pos += 2;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Bounded token kind lookup at `self.pos + offset` (returns `EOF` past input end).
+    pub(crate) fn peek_kind(&self, offset: usize) -> SyntaxKind {
+        let pos = self.pos + offset;
+        if pos < self.inp.len() { self.inp.kind(pos) } else { EOF }
+    }
+
+    /// Whether `self.pos + offset` is an isolated `self` (not followed by `::`).
+    pub(crate) fn is_isolated_self_at(&self, offset: usize) -> bool {
+        let pos = self.pos + offset;
+        let limit = self.inp.len();
+        if pos >= limit || self.inp.kind(pos) != T![self] {
+            return false;
+        }
+        !(pos + 2 < limit
+            && self.inp.kind(pos + 1) == T![:]
+            && self.inp.is_joint(pos + 1)
+            && self.inp.kind(pos + 2) == T![:])
+    }
+
+    /// Whether `self.pos + offset` is `<ident_or_wild> :` (single `:`, not `::`).
+    pub(crate) fn is_name_before_colon_at(&self, offset: usize) -> bool {
+        let pos = self.pos + offset;
+        let limit = self.inp.len();
+        if pos + 1 >= limit {
+            return false;
+        }
+        let name = self.inp.kind(pos);
+        if !(name.is_any_identifier() || name == T![_]) {
+            return false;
+        }
+        if self.inp.kind(pos + 1) != T![:] {
+            return false;
+        }
+        !(pos + 2 < limit && self.inp.is_joint(pos + 1) && self.inp.kind(pos + 2) == T![:])
+    }
+
     /// The index of the current token, for [`Parser::curly_closes`].
     pub(crate) fn token_index(&self) -> usize {
         self.pos
@@ -311,6 +505,41 @@ impl<'t, S: Sink> Parser<'t, S> {
     fn step(&mut self) {
         assert!((self.steps as usize) < PARSER_STEP_LIMIT, "the parser seems stuck");
         self.steps += 1;
+    }
+
+    /// Runs `parse` one recursion level deeper, returning `Some(result)` while below
+    /// [`PARSER_DEPTH_LIMIT`], or `None` without calling `parse` once the limit is reached.
+    #[inline]
+    pub(crate) fn with_depth<R>(
+        &mut self,
+        parse: impl FnOnce(&mut Parser<'t, S>) -> R,
+    ) -> Option<R> {
+        if self.depth >= PARSER_DEPTH_LIMIT {
+            return None;
+        }
+        self.depth += 1;
+        let out = parse(self);
+        self.depth -= 1;
+        Some(out)
+    }
+
+    /// Runs `parse` one recursion level deeper, or runs `on_limit` if [`PARSER_DEPTH_LIMIT`] has
+    /// been reached. Passes `state` (such as an owned [`Marker`]) linearly to whichever branch
+    /// runs.
+    #[inline]
+    pub(crate) fn with_depth_or<T, R>(
+        &mut self,
+        state: T,
+        parse: impl FnOnce(&mut Parser<'t, S>, T) -> R,
+        on_limit: impl FnOnce(&mut Parser<'t, S>, T) -> R,
+    ) -> R {
+        if self.depth >= PARSER_DEPTH_LIMIT {
+            return on_limit(self, state);
+        }
+        self.depth += 1;
+        let out = parse(self, state);
+        self.depth -= 1;
+        out
     }
 
     /// Whether the current token starts a fragment a macro transcribed, which goes on no

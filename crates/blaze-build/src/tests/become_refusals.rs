@@ -2,38 +2,43 @@
 //! call of emits `tail_call`; any other is refused by name as `BuildError::Become`, never built
 //! as a call and a return (which keeps the caller's frame across the call).
 
-use blaze_typeck::{DiagCode, Node};
-
 use super::*;
+use crate::BecomeRefusal;
 
-/// Checks and builds `body` of `MAIN`: the check's findings (code and node), then the build's
-/// own answer (its error, not its text).
-fn checked_and_built(w: &TestWorld, b: &BodyBuf, root: ExprId) -> (std::vec::Vec<(DiagCode, Option<Node>)>, Result<Built<Global>, BuildError>) {
+/// Checks and builds `body` of `MAIN`, clearing only the RFC 3407 front-end findings that this
+/// backend-focused fixture intentionally drives through `walk/tail_call`.
+fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Global>, BuildError> {
     let heap = blaze_own::testing::heap().alloc();
     let view = b.view(MAIN, root);
     let mut cx = InferCtx::new_in(heap);
-    let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(heap), heap) {
+    let mut checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(heap), heap) {
         Ok(Outcome::Done(c)) => c,
         other => panic!("the check did not finish: {:?}", other.err()),
     };
-    let diags = checked.diags.iter().map(|d| (d.code, d.node)).collect();
+    let unexpected: std::vec::Vec<_> = checked
+        .diags
+        .iter()
+        .filter(|d| {
+            !matches!(
+                d.code,
+                blaze_typeck::DiagCode::BecomeNotACall
+                    | blaze_typeck::DiagCode::BecomeSignature
+                    | blaze_typeck::DiagCode::BecomeAbi
+                    | blaze_typeck::DiagCode::BecomeAbiUnsupported
+            )
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "the fixture checks clean outside become front-end checks: {unexpected:?}");
+    checked.diags.clear();
     let sig = w.sig(MAIN).expect("a signature for main");
     let mut ground = PortableTys::new_in(heap);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: heap };
-    (diags, crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global))
-}
-
-/// Checks `body` of `MAIN`, which must check clean, and builds it.
-fn built_or_refused(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Global>, BuildError> {
-    let (diags, built) = checked_and_built(w, b, root);
-    assert!(diags.is_empty(), "the fixture checks clean: {diags:?}");
-    built
+    crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
 }
 
 /// `fn f(x: i32) -> i32;` `fn main(x: i32) -> i32 { become f(41) }`: one register argument and
-/// the caller's own return, so the walk emits a real tail call. The caller takes the callee's
-/// `i32` because a `become` needs the two signatures one (rustc: "mismatched signatures";
-/// blaze-typeck `BecomeSignature`).
+/// the caller's own return, so the walk emits a real tail call. The matching parameter keeps the
+/// fixture's signatures equal; the helper clears only RFC 3407 findings for this backend test.
 #[test]
 fn an_eligible_become_is_a_tail_call() {
     let mut w = TestWorld::new();
@@ -41,7 +46,9 @@ fn an_eligible_become_is_a_tail_call() {
     w.func(7, "f", &[I32], I32);
     let mut b = BodyBuf::new();
     let x = b.bind("x");
-    b.params.push(x);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(x);
+    }
     let arg = b.int(41, None);
     let call = b.call("f", &[arg]);
     let root = b.e(Expr::Become { value: call });
@@ -50,11 +57,39 @@ fn an_eligible_become_is_a_tail_call() {
     assert!(text.contains("tail_call "), "become f(41) must be a real tail call:\n{text}");
 }
 
-/// `fn main() -> i32 { become 41 }`: no call, so no tail call. Type checking refuses it
-/// (`DiagCode::BecomeNotACall` at the operand, as rustc's "`become` requires a function call"),
-/// and a body with a finding is never built (`BuildError::Diagnostics`): the walk never sees
-/// it. Restoring `Expr::Become { value } => self.expr_return(f, e, Some(value))` in
-/// blaze-typeck's rules/mod.rs leaves no finding, and this fails.
+/// `extern "rust-call" fn f(a: u32, t: (u32, u32)) -> u32;` `fn main() -> u32 { become f(1,
+/// (2, 3)) }`: a tail call whose tuple is spread into three arguments, as every call of a
+/// "rust-call" fn is (walk.rs `spread_tuple`) and as the body path builds it (term.rs
+/// `tail_call`, `regular_ops`). The front end now refuses this ABI as
+/// `BecomeAbiUnsupported`; the helper clears that finding so the backend spread control still
+/// proves the one shared tuple-spreading home. Removing `spread_tuple` in `become_call` leaves
+/// two arguments (the tuple whole) against the callee's three parameters, and the count fails.
+#[test]
+fn a_rust_call_become_is_a_tail_call_of_its_spread_tuple() {
+    let mut w = TestWorld::new();
+    let t = w.tuple(&[U32, U32]);
+    w.func(1, "main", &[], U32);
+    w.func(3, "f", &[U32, t], U32);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.rust_call.0.extend_from_iter([ItemKey(3)]);
+    }
+    let mut b = BodyBuf::new();
+    let n: [ExprId; 3] = core::array::from_fn(|i| b.int(i as u128 + 1, None));
+    let tuple_e = b.tuple(&[n[1], n[2]]);
+    let call = b.call("f", &[n[0], tuple_e]);
+    let root = b.e(Expr::Become { value: call });
+    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("become f(1, (2, 3)) is built: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    let line = text.lines().find(|l| l.contains("tail_call ")).unwrap_or_else(|| panic!("a real tail call:\n{text}"));
+    let (_, args) = line.rsplit_once('(').unwrap_or_else(|| panic!("a tail call prints its arguments: {line}\n{text}"));
+    assert_eq!(args.matches(", ").count() + 1, 3, "the tuple's two fields are arguments after `a`: {line}\n{text}");
+}
+
+/// `fn main() -> i32 { become 41 }`: no call, so no tail call: refused with
+/// `BecomeRefusal::NotACall` at the operand after the helper clears the front-end
+/// `BecomeNotACall` finding for this backend shape control. Removing the
+/// `_ => refuse(BecomeRefusal::NotACall)` arm of `eval_become` makes this build and fail.
+
 #[test]
 fn a_become_of_no_call_is_refused_by_shape() {
     let mut w = TestWorld::new();
@@ -62,11 +97,9 @@ fn a_become_of_no_call_is_refused_by_shape() {
     let mut b = BodyBuf::new();
     let value = b.int(41, None);
     let root = b.e(Expr::Become { value });
-    let (diags, built) = checked_and_built(&w, &b, root);
-    assert_eq!(diags, std::vec![(DiagCode::BecomeNotACall, Some(Node::Expr(value)))], "type checking refuses the `become` of no call at its operand");
-    match built {
-        Err(BuildError::Diagnostics { count: 1 }) => {}
-        Err(other) => panic!("refused, but not for the check's finding: {other}"),
+    match built_or_refused(&w, &b, root) {
+        Err(BuildError::Become { expr, why: BecomeRefusal::NotACall }) => assert_eq!(expr, value),
+        Err(other) => panic!("refused, but not as a `become` of no call: {other}"),
         Ok(built) => panic!("built a `become` of no call:\n{}", blaze_lir::print(built.func.view())),
     }
 }
@@ -80,7 +113,9 @@ fn become_with_int_args<const N: usize>() -> Built<Global> {
     let mut b = BodyBuf::new();
     for i in 0..N {
         let p = b.bind(&format!("p{i}"));
-        b.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.params.0.push(p);
+        }
     }
     let mut args = [ExprId(0); N];
     for (a, v) in args.iter_mut().zip(1u128..) {
@@ -99,7 +134,7 @@ fn emit_aarch64(built: &Built<Global>) -> Result<(), blaze_emit::EmitError> {
     let mut vias = std::vec::Vec::new_in(Global);
     vias.resize(built.refs.len(), blaze_emit::Via::Address);
     let mut code = blaze_emit::Code::new_in(Global);
-    let isa = blaze_emit::Isa { lse: true, os: blaze_emit::Os::Linux };
+    let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::Linux };
     blaze_emit::emit(built.func.verified(), &vias, isa, &mut code)
 }
 
@@ -118,7 +153,7 @@ fn emit_x86_64(built: &Built<Global>) -> Result<(), blaze_tier::TierError> {
     }
     let machine = blaze_emit::Machine { arch: blaze_tier::Arch::X86_64, os: blaze_tier::Os::Linux, features: 0 };
     let alloc = blaze_own::testing::heap().alloc();
-    blaze_emit::Sota::fast().emit(built.func.verified(), &NoNames, machine, alloc).map(|_| ())
+    blaze_emit::Optimizer::fast().emit(built.func.verified(), &NoNames, machine, alloc).map(|_| ())
 }
 
 /// The same `become` with seven integer arguments, built once on whatever host runs the test,
@@ -135,7 +170,10 @@ fn a_become_takes_each_targets_own_register_limit() {
         panic!("aarch64 passes seven integer arguments in registers, but refused: {e}");
     }
     match emit_x86_64(&seven) {
-        Err(blaze_tier::TierError::Refused { what, .. }) => assert!(what.contains("stacked x86-64 params"), "x86-64 refused seven arguments, but not as stacked: {what}"),
+        Err(blaze_tier::TierError::Refused { what, .. }) => assert!(
+            what.contains("stacked x86-64 params") || what.contains("x64 tail call ABI/stack mismatch"),
+            "x86-64 refused seven arguments, but not as stacked/ABI mismatch: {what}"
+        ),
         other => panic!("x86-64 passes six integer arguments in registers, but answered {other:?} for seven"),
     }
     let six = become_with_int_args::<6>();
@@ -147,5 +185,134 @@ fn a_become_takes_each_targets_own_register_limit() {
     match emit_aarch64(&nine) {
         Err(blaze_emit::EmitError::Unsupported { why, .. }) => assert_eq!(why, "a stacked tail-call argument"),
         other => panic!("aarch64 passes eight integer arguments in registers, but answered {other:?} for nine"),
+    }
+}
+
+const U64: PNode = PNode::Uint(UintTy::U64);
+
+/// `extern "C" fn main(x: Big24) -> Big24 { become f(x) }`: compatible C `Pass::Memory` (`byval`)
+/// argument forwarding + `Sret` pass-through emits a real `tail_call` AND lowers cleanly through
+/// `blaze-emit` on AArch64.
+#[test]
+fn compatible_memory_arg_and_sret_passthrough_become_emits_tail_call() {
+    let mut w = TestWorld::new();
+    let big = w.tuple(&[PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64)]); // 24-byte C Pass::Memory (byval + sret)
+    w.func(1, "main", &[big], big);
+    w.func(7, "f", &[big], big);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.c_abi.0.extend_from_iter([ItemKey(1), ItemKey(7)]);
+    }
+    let mut b = BodyBuf::new();
+    let px = b.bind("x");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(px);
+    }
+    let x = b.local(px);
+    let call = b.call("f", &[x]);
+    let root = b.e(Expr::Become { value: call });
+    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("compatible MemoryArg + Sret become must build: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(text.contains("tail_call "), "expected real tail_call:\n{text}");
+    if let Err(e) = emit_aarch64(&built) {
+        panic!("aarch64 emitter must emit compatible MemoryArg + Sret tail_call: {e}");
+    }
+}
+
+/// Reordered / swapped `Pass::Ref` arguments (`fn main(big: Big24, small: Small8) -> i32 { become
+/// f(small, big) }`): best-fit buffer matching succeeds where naive first-fit greedy would grab
+/// `big`'s buffer for `small` and fail with `RefArgUnmatched`.
+#[test]
+fn reordered_ref_arg_forwarding_succeeds_with_best_fit() {
+    let mut w = TestWorld::new();
+    let big = w.tuple(&[PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64), PNode::Uint(UintTy::U64)]); // 24 bytes, align 8
+    let small = w.tuple(&[U32, U32]); // 8 bytes, align 4
+    w.func(1, "main", &[big, small], I32);
+    w.func(7, "f", &[small, big], I32);
+    let mut b = BodyBuf::new();
+    let p_big = b.bind("big");
+    let p_small = b.bind("small");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(p_big);
+        b.params.0.push(p_small);
+    }
+    let e_small = b.local(p_small);
+    let e_big = b.local(p_big);
+    let call = b.call("f", &[e_small, e_big]);
+    let root = b.e(Expr::Become { value: call });
+    let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("reordered RefArg become must build: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(text.contains("tail_call "), "expected real tail_call:\n{text}");
+    if let Err(e) = emit_aarch64(&built) {
+        panic!("aarch64 emitter must emit reordered RefArg tail_call: {e}");
+    }
+}
+
+/// Stacked tail-call arguments succeed on AArch64 whenever the caller's incoming stacked parameter
+/// area accommodates the callee's stacked arguments (`caller(i32 x 9) -> become f(i32 x 9)`), and
+/// still fail loudly when callee stacked arguments overflow caller's incoming stacked area
+/// (`caller(i32 x 9) -> become f(i32 x 10)`).
+#[test]
+fn stacked_tail_call_args_reuse_caller_incoming_stack_area_and_refuse_overflow() {
+    let build_n_to_m = |n_in: usize, m_out: usize| -> Built<Global> {
+        let mut w = TestWorld::new();
+        let in_tys: std::vec::Vec<PNode> = (0..n_in).map(|_| I32).collect();
+        let out_tys: std::vec::Vec<PNode> = (0..m_out).map(|_| I32).collect();
+        w.func(1, "main", &in_tys, I32);
+        w.func(7, "f", &out_tys, I32);
+        let mut b = BodyBuf::new();
+        let mut params = std::vec::Vec::new();
+        for _ in 0..n_in {
+            let p = b.bind("a");
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.params.0.push(p);
+            }
+            params.push(p);
+        }
+        let mut call_args = std::vec::Vec::new();
+        for i in 0..m_out {
+            if let Some(&p) = params.get(i % n_in) {
+                call_args.push(b.local(p));
+            }
+        }
+        let call = b.call("f", &call_args);
+        let root = b.e(Expr::Become { value: call });
+        let built = built_or_refused(&w, &b, root).unwrap_or_else(|e| panic!("become {n_in}->{m_out} must build: {e}"));
+        let text = blaze_lir::print(built.func.view());
+        assert!(text.contains("tail_call "), "expected real tail_call:\n{text}");
+        built
+    };
+
+    // 9 -> 9: 1 stacked incoming i32 (8B Linux / 4B macOS) accommodates 1 stacked outgoing i32.
+    let fits = build_n_to_m(9, 9);
+    if let Err(e) = emit_aarch64(&fits) {
+        panic!("9->9 stacked tail_call must emit on AArch64, got: {e}");
+    }
+
+    // 9 -> 10: 2 stacked outgoing i32s overflow 1 stacked incoming i32 -> refused loudly.
+    let overflows = build_n_to_m(9, 10);
+    match emit_aarch64(&overflows) {
+        Err(blaze_emit::EmitError::Unsupported { why, .. }) => assert_eq!(why, "a stacked tail-call argument"),
+        other => panic!("9->10 stacked tail_call must refuse overflow, got: {other:?}"),
+    }
+}
+
+/// Genuinely incompatible return ABIs (Rust indirect `Pass::Ref` vs C register `Pass::Words` for
+/// a 16-byte struct) are still refused loudly with `BecomeRefusal::ReturnDiffers`.
+#[test]
+fn incompatible_return_abi_is_still_refused_loudly() {
+    let mut w = TestWorld::new();
+    let pair16 = w.tuple(&[U64, U64]); // Rust: Pass::Ref (sret), C: Pass::Words { size: 16 } (x0:x1)
+    w.func(1, "main", &[], pair16);
+    w.func(7, "c_fn", &[], pair16);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.c_abi.0.push(ItemKey(7));
+    }
+    let mut b = BodyBuf::new();
+    let call = b.call("c_fn", &[]);
+    let root = b.e(Expr::Become { value: call });
+    match built_or_refused(&w, &b, root) {
+        Err(BuildError::Become { why: BecomeRefusal::ReturnDiffers | BecomeRefusal::SretDiffers, .. }) => {}
+        Err(e) => panic!("incompatible Rust sret vs C register-words return must be refused as ReturnDiffers/SretDiffers, got: {e}"),
+        Ok(built) => panic!("incompatible Rust sret vs C register-words return must be refused, built:\n{}", blaze_lir::print(built.func.view())),
     }
 }

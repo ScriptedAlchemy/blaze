@@ -33,12 +33,14 @@ use blaze_build::coroutine_state::{LaidState, StateName, StateNames, StatePlan, 
 use blaze_build::layout::{LayoutCx, Layouts};
 use blaze_build::{CoroutineOf, coroutines_in};
 use blaze_own::AVec;
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::BodyView;
 
 use super::make_one::{CachedFront, QueryCache};
 use super::*;
 use crate::code_records::reads::{ReadLog, ReadPlant, Recorded, laid_answer};
 use crate::front2::coroutine_needs::{HOLDS_ITSELF, OrderError, held_coroutines, layout_order, referenced_coroutines};
+use crate::guarded::{Covariant, dedup_sorted};
 
 /// How a lay ended.
 pub(super) enum Lay<'a> {
@@ -50,6 +52,17 @@ pub(super) enum Lay<'a> {
     /// (`const_at::needs_of`, plus `plain_needs_of` when `pull_plain`) before `build_laid`
     /// walks their bodies. States laid in this pass have already been forgotten.
     PullConstants(AVec<'a, (ItemKey, List)>),
+}
+
+/// Returns the unchecked defining/owner fn when a coroutine lay or build hits an unchecked
+/// opaque definer, closure owner, or coroutine owner so the caller can `core.ensure` it and retry.
+fn unchecked_owner_in(error: &BuildError) -> Option<ItemKey> {
+    match *error {
+        BuildError::OpaqueOwnerUnchecked { owner, .. }
+        | BuildError::ClosureOwnerUnchecked { owner, .. }
+        | BuildError::CoroutineOwnerUnchecked { owner, .. } => Some(owner),
+        _ => None,
+    }
 }
 
 /// A coroutine the front end gave no upvars' facts or no state recipe for.
@@ -126,23 +139,24 @@ pub(super) fn roots_of_instance<'a, P: FrontEnd>(
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, CoroutineOf>, RunError> {
     let name = || program.function(i).named();
-    let mut roots: AVec<'_, PTy> = AVec::with_capacity_in(args.len(), alloc);
-    roots.extend_from_slice(args);
+    let mut roots = with alloc = alloc { Covariant::new(CapVec::from_slice(args), alloc) };
     if let Some(list) = extra_args
         && let Ok(slice) = ground.view().list(list)
     {
-        roots.extend_from_slice(slice);
+        with alloc = alloc { roots.extend_from_slice(slice); }
     }
     if include_body
         && let (Some((body, _)), Some(done)) = (program.function(i).body, bodies.checked.get(i).and_then(Option::as_ref))
     {
         let view = body.view(program.body_types(i));
         let record = done.types.view();
-        let mut tys: AVec<'_, PTy> = AVec::new_in(alloc);
-        tys.extend_from_slice(&done.expr_ty);
-        tys.extend_from_slice(&done.local_ty);
+        let mut tys = Covariant::new(CapVec::new(), alloc);
+        with alloc = alloc {
+            tys.extend_from_slice(&done.expr_ty);
+            tys.extend_from_slice(&done.local_ty);
+        }
         tys.sort_unstable();
-        tys.dedup();
+        dedup_sorted(&mut tys);
         for &t in tys.iter() {
             if matches!(
                 record.node(t),
@@ -160,7 +174,7 @@ pub(super) fn roots_of_instance<'a, P: FrontEnd>(
                 continue;
             }
             if let Ok(g) = ground_saved(&view, record, t, None, args, ground, adts.facts(), alloc) {
-                roots.push(g);
+                with alloc = alloc { roots.push(g); }
             }
         }
     }
@@ -168,16 +182,14 @@ pub(super) fn roots_of_instance<'a, P: FrontEnd>(
         return Ok(AVec::new_in(alloc));
     }
     roots.sort_unstable();
-    roots.dedup();
+    dedup_sorted(&mut roots);
     referenced_coroutines(ground, &roots, adts.facts(), alloc).map_err(|error| build_error(program, name(), error, None))
 }
 
 /// The ground arguments of coroutine `c`'s owner, copied out of the ground table.
-fn args_of<'a>(ground: &PortableTys<'_>, c: CoroutineOf, alloc: Alloc<'a>) -> Result<AVec<'a, PTy>, BuildError> {
+fn args_of<'a>(ground: &PortableTys<'_>, c: CoroutineOf, alloc: Alloc<'a>) -> Result<Covariant<'a, CapVec<PTy>>, BuildError> {
     let list = ground.view().list(c.owner_args).map_err(|_| BuildError::Malformed { what: "a coroutine's arguments past the ground table" })?;
-    let mut v = AVec::with_capacity_in(list.len(), alloc);
-    v.extend_from_slice(list);
-    Ok(v)
+    with alloc = alloc { Ok(Covariant::new(CapVec::from_slice(list), alloc)) }
 }
 
 /// Every state `roots` need that is not laid, laid out, and each of those coroutines built into
@@ -230,7 +242,7 @@ pub(super) fn lay_and_build<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     // its body: a callee coroutine laid and built ahead of its own owner fn has not been pulled
     // by the caller's own `pull_constants`.
     if program.evaluates_at_args() {
-        let mut seen: AVec<'_, (ItemKey, List)> = AVec::new_in(alloc);
+        let mut seen = Covariant::new(CapVec::new(), alloc);
         let mut missing: AVec<'a, (ItemKey, List)> = AVec::new_in(alloc);
         let mut needs = crate::front2::const_at::Needs::new_in(alloc);
         for &c in all.iter() {
@@ -238,7 +250,7 @@ pub(super) fn lay_and_build<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             if seen.iter().any(|&x| x == key) {
                 continue;
             }
-            seen.push(key);
+            with alloc = alloc { seen.push(key); }
             let Some(ci) = owner_of(c) else {
                 forget_laid(bodies, &all, ground.view());
                 return Ok(Lay::Unchecked(unchecked.get().unwrap_or(c.owner)));
@@ -457,6 +469,9 @@ pub(super) fn relay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             Ok(d) => laid.push((c, d)),
             Err(error) => {
                 forget_laid(bodies, &recorded, ground.view());
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    return Ok(Relaid::Unchecked(owner));
+                }
                 return Err(build_error(program, program.function(asking).named(), error, None));
             }
         }
@@ -510,12 +525,16 @@ pub(super) fn forget_laid_in(coroutines: &crate::front2::coroutines::Coroutines,
     }
 }
 
+type LaidRows<'a> = (LaidState, Covariant<'a, CapVec<StateName>>);
+
 /// Phases 1 and 2 of [`lay_and_build`]'s answer.
 enum Ordered<'a> {
     /// Every state laid, in order, each recorded.
-    Laid { all: AVec<'a, CoroutineOf>, laid: AVec<'a, (LaidState, AVec<'a, StateName>)> },
+    Laid { all: AVec<'a, CoroutineOf>, laid: Covariant<'a, CapVec<LaidRows<'a>>> },
     Unchecked(ItemKey),
 }
+
+use crate::front2::coroutine_needs::MOST_HELD;
 
 /// Phases 1 (ORDER) and 2 (LAY) of [`lay_and_build`]. A lay that stops forgets the states it
 /// recorded: one left recorded would be taken as made by the next lay, never built.
@@ -533,7 +552,6 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     include_uses: bool,
     alloc: Alloc<'a>,
 ) -> Result<Ordered<'a>, RunError> {
-    use crate::front2::coroutine_needs::MOST_HELD;
     let states = &bodies.coroutines.states;
     let unchecked: Cell<Option<ItemKey>> = Cell::new(None);
     // The owner's index and checked body of coroutine `c`, or `None` (and `unchecked` set).
@@ -551,8 +569,7 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     let asking_name = || program.function(asking).named();
     // 1. ORDER.
     let mut all: AVec<'a, CoroutineOf> = AVec::new_in(alloc);
-    let mut pending: AVec<'a, CoroutineOf> = AVec::with_capacity_in(roots.len(), alloc);
-    pending.extend_from_slice(roots);
+    let mut pending = with alloc = alloc { Covariant::new(CapVec::from_slice(roots), alloc) };
     let mut rounds = 0usize;
     while !pending.is_empty() {
         rounds += 1;
@@ -590,7 +607,12 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 let error = BuildError::UnsupportedSig { what: HOLDS_ITSELF };
                 return Err(RunError::ItemRefused { function: asking_name(), error, item, path: Some(path.into_boxed_str()) });
             }
-            Err(OrderError::Build(error)) => return Err(build_error(program, asking_name(), error, None)),
+            Err(OrderError::Build(error)) => {
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    return Ok(Ordered::Unchecked(owner));
+                }
+                return Err(build_error(program, asking_name(), error, None));
+            }
         };
         pending.clear();
         if include_uses {
@@ -603,7 +625,7 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 let uses = roots_of_instance(program, bodies, &adts, ci, &args, None, true, &mut *ground, alloc)?;
                 for &u in uses.iter() {
                     if !all.contains(&u) && !order.contains(&u) && !pending.contains(&u) {
-                        pending.push(u);
+                        with alloc = alloc { pending.push(u); }
                     }
                 }
             }
@@ -614,7 +636,7 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         }
     }
     // 2. LAY.
-    let mut laid_all: AVec<'a, (LaidState, AVec<'a, StateName>)> = AVec::with_capacity_in(all.len(), alloc);
+    let mut laid_all = with alloc = alloc { Covariant::new(CapVec::with_capacity(all.len()), alloc) };
     for (n, &c) in all.iter().enumerate() {
         let Some(ci) = owner_of(c) else {
             forget_laid(bodies, &all[..n], ground.view());
@@ -630,10 +652,13 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             }
             Err(error) => {
                 forget_laid(bodies, &all[..n], ground.view());
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    return Ok(Ordered::Unchecked(owner));
+                }
                 return Err(at_owner(error));
             }
         };
-        laid_all.push(laid);
+        with alloc = alloc { laid_all.push(laid); }
     }
     Ok(Ordered::Laid { all, laid: laid_all })
 }
@@ -651,7 +676,7 @@ fn build_laid<'a, P: FrontEnd>(
     ground: &mut PortableTys<'_>,
     stash: &mut Vec<BuiltParts, Global>,
     all: &[CoroutineOf],
-    laid_all: &[(LaidState, AVec<'a, StateName>)],
+    laid_all: &[LaidRows<'a>],
     owner_of: &dyn Fn(CoroutineOf) -> Option<usize>,
     unchecked: &Cell<Option<ItemKey>>,
     kept: Alloc<'static>,
@@ -680,16 +705,23 @@ fn build_laid<'a, P: FrontEnd>(
             let mut subst = Subst { args: &args, ground: &mut *ground, scratch: alloc };
             blaze_build::build_coroutine(&view, done, c.ordinal, &mut subst, &recorded, Some(plan), Global)
         };
-        let built = built.map_err(|error| {
-            let range = match error {
-                BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
-                    body.expr_ranges.get(expr.0 as usize).copied()
+        let built = match built {
+            Ok(built) => built,
+            Err(error) => {
+                if let Some(owner) = unchecked_owner_in(&error) {
+                    forget_laid(bodies, all, ground.view());
+                    return Ok(Lay::Unchecked(owner));
                 }
-                BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
-                _ => None,
-            };
-            build_error(program, function.named(), error, range)
-        })?;
+                let range = match error {
+                    BuildError::Unsupported { expr, .. } | BuildError::UnsupportedType { expr, .. } | BuildError::Become { expr, .. } => {
+                        body.expr_ranges.get(expr.0 as usize).copied()
+                    }
+                    BuildError::UnsupportedPat { pat, .. } => body.pat_ranges.get(pat.0 as usize).copied(),
+                    _ => None,
+                };
+                return Err(build_error(program, function.named(), error, range));
+            }
+        };
         let mut kept = Vec::with_capacity_in(args.len(), Global);
         kept.extend_from_slice(&args);
         let laid = laid_answer(laid, &rows[..]);
@@ -708,7 +740,7 @@ fn held_types<'a, P: FrontEnd>(
     c: CoroutineOf,
     ground: &mut PortableTys<'_>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, PTy>, BuildError> {
+) -> Result<Covariant<'a, CapVec<PTy>>, BuildError> {
     let function = program.function(ci);
     let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) else {
         return Err(not_answered());
@@ -720,13 +752,14 @@ fn held_types<'a, P: FrontEnd>(
         Some(Err(refusal)) => return Err(BuildError::CoroutineRecipe { owner: c.owner, ordinal: c.ordinal, refusal }),
         None => return Err(not_answered()),
     };
-    let mut args: AVec<'_, PTy> = AVec::new_in(alloc);
-    args.extend_from_slice(ground.view().list(c.owner_args).map_err(|_| BuildError::Malformed { what: "a coroutine's arguments past the ground table" })?);
-    let mut out: AVec<'a, PTy> = AVec::with_capacity_in(recipe.saved.len() + 1, alloc);
-    out.push(blaze_build::ground(facts.types, facts.env, &args, ground, alloc, adts.facts())?);
+    let args = args_of(ground, c, alloc)?;
+    let mut out = with alloc = alloc { Covariant::new(CapVec::with_capacity(recipe.saved.len() + 1), alloc) };
+    let env = blaze_build::ground(facts.types, facts.env, &args, ground, alloc, adts.facts())?;
+    with alloc = alloc { out.push(env); }
     let record = done.types.view();
     for &s in recipe.saved.iter() {
-        out.push(ground_saved(&view, record, s.ty, s.wrap, &args, ground, adts.facts(), alloc)?);
+        let ty = ground_saved(&view, record, s.ty, s.wrap, &args, ground, adts.facts(), alloc)?;
+        with alloc = alloc { out.push(ty); }
     }
     Ok(out)
 }
@@ -744,7 +777,7 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     ground: &mut PortableTys<'_>,
     layouts: &mut Layouts<L>,
     alloc: Alloc<'a>,
-) -> Result<(LaidState, AVec<'a, StateName>), BuildError> {
+) -> Result<LaidRows<'a>, BuildError> {
     let types = held_types(program, bodies, adts, ci, c, &mut *ground, alloc)?;
     let recipe = match program.coroutine_recipe(c.owner, c.ordinal) {
         Some(Ok(r)) => r,
@@ -763,19 +796,19 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         blaze_build::layout::Refusal::Missing(m) => BuildError::MissingRecord { item: m.item },
         _ => BuildError::UnsupportedSig { what: "the layout of an upvar or saved local of a coroutine state was refused" },
     };
-    let mut sizes: AVec<'_, (u64, u8)> = AVec::with_capacity_in(types.len(), alloc);
+    let mut sizes = with alloc = alloc { Covariant::new(CapVec::with_capacity(types.len()), alloc) };
     for &t in types.iter() {
         let mut cx = LayoutCx { ground: &mut *ground, facts: adts.facts(), scratch: alloc };
         let id = layouts.of(t, &mut cx).map_err(refused)?;
         let row = layouts.get(id);
-        sizes.push((row.size, row.align));
+        with alloc = alloc { sizes.push((row.size, row.align)); }
     }
     // One drop flag per saved local whose ground type needs drop (main's ruling (ii)), plus
     // one drop flag per by-value whole-binding upvar whose ground type needs drop (the
     // unresumed path drops upvars if never polled; once polled, the body owns them and may
     // move one conditionally before a suspension).
     let manually_drop = program.lang_named("manually_drop");
-    let mut flags: AVec<'_, bool> = AVec::with_capacity_in(types.len(), alloc);
+    let mut flags = with alloc = alloc { Covariant::new(CapVec::with_capacity(types.len()), alloc) };
     for &t in types.iter().skip(1) {
         let mut drop_impl = |ty: PTy, g: &mut PortableTys<'_>| adts.drop_impl(ty, g);
         let needs = blaze_build::drop_facts::needs_drop(t, &mut *ground, adts.facts(), manually_drop, &mut drop_impl, alloc)
@@ -786,11 +819,11 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 blaze_build::drop_facts::NeedsDropError::Malformed { what } => BuildError::Malformed { what },
                 _ => BuildError::UnsupportedSig { what: "whether a saved local of a coroutine state needs drop was not answered" },
             })?;
-        flags.push(needs);
+        with alloc = alloc { flags.push(needs); }
     }
-    let mut upvar_ids: AVec<'_, blaze_flow_lower::identity::Identity> = AVec::new_in(alloc);
-    let mut upvar_has_flag: AVec<'_, bool> = AVec::new_in(alloc);
-    let mut upvar_has_rest: AVec<'_, bool> = AVec::new_in(alloc);
+    let mut upvar_ids = Covariant::new(CapVec::new(), alloc);
+    let mut upvar_has_flag = Covariant::new(CapVec::new(), alloc);
+    let mut upvar_has_rest = Covariant::new(CapVec::new(), alloc);
     let mut partial: Option<AVec<'_, bool>> = None;
     let mut temp_partial: Option<AVec<'_, bool>> = None;
     if let (Some((body, _)), Some(done)) = (program.function(ci).body, bodies.checked.get(ci).and_then(Option::as_ref)) {
@@ -801,8 +834,7 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             && let Ok(PNode::Tuple(env_list)) = ground.view().node(types[0])
             && let Ok(env_slice) = ground.view().list(env_list)
         {
-            let mut env_tys: AVec<'_, PTy> = AVec::with_capacity_in(env_slice.len(), alloc);
-            env_tys.extend_from_slice(env_slice);
+            let env_tys = with alloc = alloc { Covariant::new(CapVec::from_slice(env_slice), alloc) };
             for (f, &ty) in done.env_fields_by::<blaze_build::layout::BuildEnv>(block).zip(env_tys.iter()) {
                 if !f.is_whole() || f.how != blaze_typeck::CaptureKind::ByValue {
                     continue;
@@ -820,9 +852,11 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 if needs || needs_rest {
                     let id = blaze_flow_lower::identity::Identity::Binding(f.base);
                     if !recipe.saved.iter().any(|s| s.identity == id) && !upvar_ids.iter().any(|&x| x == id) {
-                        upvar_ids.push(id);
-                        upvar_has_flag.push(needs);
-                        upvar_has_rest.push(needs_rest);
+                        with alloc = alloc {
+                            upvar_ids.push(id);
+                            upvar_has_flag.push(needs);
+                            upvar_has_rest.push(needs_rest);
+                        }
                     }
                 }
             }
@@ -837,25 +871,27 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     if saved.len() != recipe.saved.len() {
         return Err(BuildError::Malformed { what: "a coroutine state's held types not one per saved local of its recipe" });
     }
-    let mut needs_rest: AVec<'_, bool> = AVec::with_capacity_in(recipe.saved.len(), alloc);
+    let mut needs_rest = with alloc = alloc { Covariant::new(CapVec::with_capacity(recipe.saved.len()), alloc) };
     for (s, &needs_flag) in recipe.saved.iter().zip(flags.iter()) {
         let want = match s.identity {
             blaze_flow_lower::identity::Identity::Binding(p) => partial.as_deref().and_then(|bits| bits.get(p.ix()).copied()).unwrap_or(false),
             blaze_flow_lower::identity::Identity::Temp(e, _) => needs_flag && temp_partial.as_deref().and_then(|bits| bits.get(e.ix()).copied()).unwrap_or(false),
             _ => false,
         };
-        needs_rest.push(want);
+        with alloc = alloc { needs_rest.push(want); }
     }
     let conflicts = (!recipe.conflicts.is_empty()).then_some(recipe.conflicts.as_slice());
     let laid = lay_state_with_conflicts(env, saved, conflicts, &flags, &needs_rest, &upvar_has_flag, &upvar_has_rest, points, alloc, alloc)?;
     // Every size fits a u32: the state does (`lay_state` refused past 4 GiB).
-    let mut rows: AVec<'a, StateName> = AVec::with_capacity_in(saved.len() + upvar_ids.len(), alloc);
+    let mut rows = with alloc = alloc { Covariant::new(CapVec::with_capacity(saved.len() + upvar_ids.len()), alloc) };
     for (s, (&offset, (&(size, _), (&flag, &rest)))) in recipe
         .saved
         .iter()
         .zip(laid.field.iter().zip(saved.iter().zip(laid.flag.iter().zip(laid.rest.iter()))))
     {
-        rows.push(StateName { identity: s.identity, offset, size: u32::try_from(size).unwrap_or(u32::MAX), flag, rest });
+        with alloc = alloc {
+            rows.push(StateName { identity: s.identity, offset, size: u32::try_from(size).unwrap_or(u32::MAX), flag, rest });
+        }
     }
     for (&id, (&has_flag, (&uflag, &rest))) in upvar_ids
         .iter()
@@ -863,7 +899,7 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     {
         let flag = has_flag.then_some(uflag);
         let offset = flag.or(rest).unwrap_or(laid.state.region.start);
-        rows.push(StateName { identity: id, offset, size: 0, flag, rest });
+        with alloc = alloc { rows.push(StateName { identity: id, offset, size: 0, flag, rest }); }
     }
     // Unique keys (state_recipe.rs refused a saved identity twice): an unstable sort is
     // deterministic.

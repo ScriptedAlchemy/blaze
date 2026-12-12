@@ -1,4 +1,4 @@
-//! Vacuity and power, in observe mode (docs/v2/plan/design/test.md, "End state: the search
+//! Vacuity and power, in observe mode (docs/plan/design/test.md, "End state: the search
 //! itself", piece S4): what a search's passing cases never exercised, and how hard a control's
 //! plant was to catch, as one block of lines after the test's own output.
 //!
@@ -269,7 +269,13 @@ impl Tally {
         if self.last_hit < self.len && self.entries[self.last_hit].label == label {
             return Some(self.last_hit);
         }
-        let found = self.entries[..self.len].iter().position(|entry| entry.label == label);
+        let mut found = None;
+        for at in 0..self.len {
+            if self.entries[at].label == label {
+                found = Some(at);
+                break;
+            }
+        }
         let at = match found {
             Some(at) => at,
             None if self.len < LABELS => {
@@ -365,7 +371,7 @@ impl Caught {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn weak(self) -> bool {
-        u64::from(self.case) * 10 > u64::from(self.cases) * 9
+        u64::from(self.case).wrapping_mul(10) > u64::from(self.cases).wrapping_mul(9)
     }
 }
 

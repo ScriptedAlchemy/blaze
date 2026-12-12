@@ -1,4 +1,4 @@
-//! Cleanup paths (docs/v2/plan/design/run.md, "End state", "Panics"; piece 11): what a call that
+//! Cleanup paths (docs/plan/design/run.md, "End state", "Panics"; piece 11): what a call that
 //! may unwind leaves behind it, when the build unwinds ([`crate::Panic::Unwind`]).
 //!
 //! The rule, from the Reference: "Panic" says the strategy `unwind` "unwinds the stack and is
@@ -57,41 +57,47 @@ use blaze_typeck::ExprId;
 use super::{Callee, V, Walk, malformed};
 use crate::{BuildError, Panic};
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// A block of `kind` (a landing block), noted as not yet reached.
     pub(super) fn landing_block(&mut self, kind: BlockKind) -> Block {
         let block = self.b.create_block(kind);
-        self.reached.push(false);
+        with alloc = self.cap_alloc {
+            self.reached.0.push(false);
+        }
         block
     }
 
-    /// Whether a call made now must land somewhere: the build unwinds, the call is not inside
-    /// a cleanup, and something of this frame needs drop. Refuses what cannot be exact.
-    fn needs_cleanup(&mut self) -> Result<bool, BuildError> {
-        if self.adts.panic() == Panic::Abort || self.cleanup || !self.live {
-            return Ok(false);
-        }
-        // An operand waiting on the value stack (walk/val_stack.rs): one the walk owns whose type
-        // needs drop joins the cleanup; one whose ownership it could not ground is refused there.
-        let waiting = self.waiting_owned(self.vals.len())?;
-        // In an `async` body every call lands, even with nothing to drop: the cleanup's
-        // `resume` is where the coroutine pass stores `Panicked` (ASYNC.md D-A5).
-        Ok(self.co.is_some() || waiting || self.pending_from(0))
-    }
-
-    /// The call `emit_call` makes: an `invoke` whose cleanup drops what is live when
-    /// [`Self::needs_cleanup`] says so, else a plain call. Gives the call's value.
+    /// The call `emit_call` makes: an `invoke` whose cleanup drops the live frame when unwind
+    /// applies and cleanup is needed, else a plain call. Gives the call's value.
     pub(super) fn call_unwinding(&mut self, callee: Callee, sig: SigId, values: &[Value]) -> Result<Value, BuildError> {
         // A body whose ABI does not permit unwinding: no cleanup, the unwind ends in
         // `panic_cannot_unwind` (walk/nounwind.rs; the Reference, [items.fn.extern.abort]).
         if self.adts.panic() == Panic::Unwind && self.live && !self.cleanup && self.is_nounwind() {
             return self.call_terminating(callee, sig, values);
         }
-        if !self.needs_cleanup()? {
+        if self.adts.panic() == Panic::Abort || self.cleanup || !self.live {
             return Ok(match callee {
                 Callee::Direct(reference) => self.b.call(Flags::NONE, reference, sig, values),
                 Callee::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, values),
             });
+        }
+        // An operand waiting on the value stack (walk/val_stack.rs): one the walk owns whose type
+        // needs drop joins the cleanup; one whose ownership it could not ground is refused there.
+        let waiting = self.waiting_owned(self.vals.0.len())?;
+        // In an `async` body every call lands, even with nothing to drop: the cleanup's
+        // `resume` is where the coroutine pass stores `Panicked` (ASYNC.md D-A5).
+        if !(self.co.is_some() || waiting || self.pending_from(0)) {
+            return Ok(match callee {
+                Callee::Direct(reference) => self.b.call(Flags::NONE, reference, sig, values),
+                Callee::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, values),
+            });
+        }
+        let below = self.scope_pats.0.len();
+        // Scope-only frames use the upstream suffix-DAG shared landing chain. A frame with
+        // waiting operands must use `drop_frame`'s interleaved `exit_steps` order; the coarse
+        // shared waiting bridge would move those rows ahead of scopes opened after their push.
+        if self.can_share_cleanup() && !waiting {
+            return self.invoke_shared_cleanup(callee, sig, values, below);
         }
         let normal = self.create();
         let pad = self.landing_block(BlockKind::Cleanup);
@@ -106,11 +112,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         self.cleanup = true;
         // Every open scope's entries and every waiting operand, in exit order: an operand
         // after the entries of the scopes opened since its push, before the rest
-        // (walk/unwind_ladder.rs `exit_steps`).
+        // (walk/unwind_ladder.rs `exit_steps`). The shared suffix planner is disabled for this
+        // interleaved frame so it cannot collapse rows into a coarse waiting-first bridge.
         let dropped = self.drop_frame();
         self.cleanup = false;
         dropped?;
         self.b.resume(exception);
+
         self.begin(normal);
         Ok(r)
     }
@@ -122,8 +130,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if n != 3 {
             return Err(malformed("a `catch_unwind` call not of three arguments"));
         }
-        let base = self.vals.len().checked_sub(3).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let (try_fn, data, catch_fn) = (self.vals[base], self.vals[base + 1], self.vals[base + 2]);
+        let base = self.vals.0.len().checked_sub(3).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let (try_fn, data, catch_fn) = (self.vals.0[base], self.vals.0[base + 1], self.vals.0[base + 2]);
         self.truncate_vals(base);
         let try_fn = self.scalar(try_fn, Ty::PTR)?;
         let data = self.scalar(data, Ty::PTR)?;

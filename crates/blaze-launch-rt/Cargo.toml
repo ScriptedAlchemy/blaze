@@ -1,6 +1,6 @@
 [package]
 name = "blaze-launch-rt"
-description = "blaze's launcher under the `edit` goal (docs/v2/plan/design/launcher.md), step 2: the drivers of blaze-launch's core. A real code area (macOS an anonymous write view remapped with mach_vm_remap, Linux a memfd mapped twice) with a data region beyond it, the slot words, gates, lazy stubs and observe stubs as machine code, a thread's epoch report at a safepoint, and the control thread that speaks the patch protocol over a Unix socket"
+description = "blaze's launcher under the `edit` goal (docs/plan/design/launcher.md), step 2: the drivers of blaze-launch's core. A real code area (macOS an anonymous write view remapped with mach_vm_remap, Linux a memfd mapped twice) with a data region beyond it, the slot words, gates, lazy stubs and observe stubs as machine code, a thread's epoch report at a safepoint, and the control thread that speaks the patch protocol over a Unix socket"
 publish = false
 
 version.workspace = true
@@ -46,11 +46,9 @@ blaze-core.workspace = true
 # run_mode/bind.rs `Table`: a compile-time run's outside names bound through the table and the
 # layer's C functions (D175; feature `child`, the functions themselves).
 blaze-comptime-sys = { workspace = true, features = ["child"] }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-# `zygote`: a test's process group killed through the one wrapper (`kill_group`, D177); already
-# below blaze-core, so no new crate is built.
+# Home runs/records paths (`blaze_paths::home`).
+blaze-paths.workspace = true
+# OS memory/process/thread/signal primitives (macOS, Linux, Windows).
 blaze-sys.workspace = true
 
 [dev-dependencies]

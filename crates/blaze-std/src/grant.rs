@@ -1,4 +1,4 @@
-//! What `main` takes, said in its signature (docs/v2/plan/design/run.md, "What a program is
+//! What `main` takes, said in its signature (docs/plan/design/run.md, "What a program is
 //! given"): after `cx: &Cx`, each parameter is a grant, its TYPE the kind of capability and its
 //! NAME the grant's name.
 //!
@@ -185,16 +185,16 @@ pub struct Param {
 
 /// Byte equality, in a const fn.
 pub(crate) const fn same(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
     }
-    let mut at = 0;
-    while at < a.len() {
-        if a[at] != b[at] {
+    while let (Some((&x, ra)), Some((&y, rb))) = (a.split_first(), b.split_first()) {
+        if x != y {
             return false;
         }
-        at += 1;
+        a = ra;
+        b = rb;
     }
     true
 }
@@ -731,7 +731,6 @@ whole! {
 /// capability by machine ([`BY_MACHINE`]), made from the host's spawner and the run's clock and
 /// handed on as the narrower authority: it starts a child only under a plan's confinement. A
 /// `main` that may start children only this way names `Hermetic` and never `Host`.
-#[cfg(unix)]
 impl Grant for crate::procs::hermetic::Hermetic {
     const KIND: Kind = Kind::Whole("hermetic");
 

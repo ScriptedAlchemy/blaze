@@ -35,20 +35,33 @@ impl bstd::error::Why for TestIgnore {
 const HOME: &str = "/h";
 const DAY_NS: u64 = 86_400 * 1_000_000_000;
 
-/// The legacy layout: a format 4 store's files directly in `v2/store`, and its cache tag.
+const HOME_ROOT: &blaze_paths::ConstPath = &blaze_paths::ConstPath::new("h");
+const HOME_STORE_PATH: &blaze_paths::ConstPath = &HOME_ROOT.join(blaze_paths::home::STORE);
+const LEGACY_HEAD: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("head");
+const LEGACY_FLIP: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("flip");
+const LEGACY_SEG: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("seg-0000000000000001");
+const LEGACY_MANIFESTS: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("manifests-0000000000000002");
+const TAG_PATH: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("CACHEDIR.TAG");
+const NEWER_HEAD: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("f6s2/head");
+const NEWER_SEG: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("f6s2/seg-00000000000000aa");
+const OLDER_HEAD: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("f4s2/head");
+const NOTES_PATH: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("notes");
+const F05_HEAD: &blaze_paths::ConstPath = &HOME_STORE_PATH.join("f05s2/head");
+
+/// The legacy layout: a format 4 store's files directly in `store`, and its cache tag.
 const LEGACY: [(&str, &[u8]); 4] = [
-    ("h/.blaze/v2/store/head", b"a format 4 head, 4096 bytes in life"),
-    ("h/.blaze/v2/store/flip", b""),
-    ("h/.blaze/v2/store/seg-0000000000000001", b"a format 4 segment"),
-    ("h/.blaze/v2/store/manifests-0000000000000002", b"a format 4 manifest"),
+    (LEGACY_HEAD.as_str(), b"a format 4 head, 4096 bytes in life"),
+    (LEGACY_FLIP.as_str(), b""),
+    (LEGACY_SEG.as_str(), b"a format 4 segment"),
+    (LEGACY_MANIFESTS.as_str(), b"a format 4 manifest"),
 ];
-const TAG: &str = "h/.blaze/v2/store/CACHEDIR.TAG";
+const TAG: &str = TAG_PATH.as_str();
 /// A newer blaze's folder.
-const NEWER: [(&str, &[u8]); 2] = [("h/.blaze/v2/store/f6s2/head", b"a format 6 head"), ("h/.blaze/v2/store/f6s2/seg-00000000000000aa", b"a format 6 segment")];
+const NEWER: [(&str, &[u8]); 2] = [(NEWER_HEAD.as_str(), b"a format 6 head"), (NEWER_SEG.as_str(), b"a format 6 segment")];
 /// An older blaze's folder (a store that moved to its place at format 4, say).
-const OLDER: [(&str, &[u8]); 1] = [("h/.blaze/v2/store/f4s2/head", b"a format 4 head in its place")];
+const OLDER: [(&str, &[u8]); 1] = [(OLDER_HEAD.as_str(), b"a format 4 head in its place")];
 /// Names under the root of no store's shape: never said, never removed.
-const NOT_A_STORE: [(&str, &[u8]); 2] = [("h/.blaze/v2/store/notes", b"mine"), ("h/.blaze/v2/store/f05s2/head", b"a leading zero: no form's name")];
+const NOT_A_STORE: [(&str, &[u8]); 2] = [(NOTES_PATH.as_str(), b"mine"), (F05_HEAD.as_str(), b"a leading zero: no form's name")];
 
 fn world(seed: u64, files: &[(&str, &[u8])]) -> Io {
     let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
@@ -94,7 +107,7 @@ fn command(io: &Io, nonce: u64) -> u32 {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let fs = io.need_fs().expect("files");
     let err = io.need_err().expect("err");
-    let home = Home::of(&cx, &fs, Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce }, blaze_own::testing::heap().alloc()).expect("the store opens beside the other forms");
     let said = note_once(&cx, &home.dir, &lent, &err).expect("the note");
     after_answer(&cx, &lent, 0).expect("the commit after the answer");
@@ -110,7 +123,7 @@ fn said_once_and_kept(seed: u64, files: &[(&str, &[u8])], verbatim: &str) {
     println!("{said}");
     assert!(said.contains(verbatim), "the note is not the one stated:\n{said}");
     assert_eq!(said.matches("other-version store").count(), 1, "more than one note group: {said}");
-    assert!(there(&io, &format!("h/.blaze/{STORE_DIR}/head")), "this blaze's folder was not made");
+    assert!(there(&io, &format!("h/{}/{STORE_DIR}/head", blaze_paths::home::ROOT)), "this blaze's folder was not made");
     assert!(there(&io, TAG), "the store root's cache tag is not there");
     assert_eq!(command(&io, 2), 0, "the second command looked again");
     assert_eq!(stderr(&io), said, "the second command said more");
@@ -125,7 +138,7 @@ fn a_legacy_store_is_said_once_by_size_and_kept_byte_for_byte() {
     files.push((TAG, blaze_cas::plain::CACHEDIR_SIGNATURE));
     let size: u64 = LEGACY.iter().map(|(_, it)| it.len() as u64).sum();
     let human = blaze_report::ui::fmt_bytes(size);
-    let verbatim = format!("~/.blaze/v2/store  format <=4 · 4 files · {human}");
+    let verbatim = format!("~/{}  format <=4 · 4 files · {human}", blaze_paths::home::STORE);
     said_once_and_kept(21, &files, &verbatim);
 }
 
@@ -133,7 +146,7 @@ fn a_legacy_store_is_said_once_by_size_and_kept_byte_for_byte() {
 fn a_newer_blazes_folder_is_said_once_and_kept() {
     let size: u64 = NEWER.iter().map(|(_, it)| it.len() as u64).sum();
     let human = blaze_report::ui::fmt_bytes(size);
-    let verbatim = format!("~/.blaze/v2/store/f6s2  other version · 2 files · {human}");
+    let verbatim = format!("~/{}/f6s2  other version · 2 files · {human}", blaze_paths::home::STORE);
     said_once_and_kept(22, &NEWER, &verbatim);
 }
 
@@ -145,7 +158,7 @@ fn a_home_of_this_form_alone_says_nothing() {
     assert_eq!(command(&io, 2), 0);
     assert_eq!(stderr(&io), "", "something was said of a home with no other form");
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 3 }, blaze_own::testing::heap().alloc()).expect("the store opens");
     assert!(lent.roots().iter().any(|(name, _)| name == OTHER_FORMS_LOOKED), "the look is not recorded");
 }
@@ -173,11 +186,12 @@ struct Before {
 
 fn before(io: &Io, own_files: &[std::string::String], forms: &[&[(&str, &[u8])]], now_ns: u64) -> Before {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let listed = list(&cx, &home.dir, &root().expect("the root")).expect("the listing");
     let mut others = std::vec::Vec::new();
+    let store_prefix = format!("{}/", HOME_STORE_PATH.as_str());
     for files in forms {
-        let leaf = files[0].0.trim_start_matches("h/.blaze/v2/store/");
+        let leaf = files[0].0.trim_start_matches(store_prefix.as_str());
         let form = listed
             .iter()
             .find(|it| match it.kind {
@@ -216,7 +230,7 @@ fn oracle(io: &Io, before: &Before) -> Result<(), std::string::String> {
 /// The last use of the legacy layout, as the sweep reads it.
 fn legacy_used(io: &Io) -> u64 {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let listed = list(&cx, &home.dir, &root().expect("the root")).expect("the listing");
     listed.iter().find(|it| it.kind == FormKind::Legacy).expect("the legacy layout").used_ns
 }
@@ -235,11 +249,11 @@ fn sweep_once(seed: u64, days: u64, plant: SweepPlant) -> Result<u32, std::strin
     // that takes it reaches the oracle.
     command(&io, 1);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(HOME)).expect("the home");
+    let home = Home::of(&cx, &io.need_fs().expect("files"), Some(crate::store::HomeRoot::UserHome(HOME))).expect("the home");
     let own_files: std::vec::Vec<std::string::String> = {
         let at = Path::new(STORE_DIR).expect("a path");
         let entries = home.dir.entries(&cx, &at).expect("a listing").expect("this blaze's folder");
-        (0..entries.len()).map(|i| format!("h/.blaze/{STORE_DIR}/{}", entries.name(i))).collect()
+        (0..entries.len()).map(|i| format!("h/{}/{STORE_DIR}/{}", blaze_paths::home::ROOT, entries.name(i))).collect()
     };
     let now_ns = legacy_used(&io) + days * DAY_NS;
     let forms: [&[(&str, &[u8])]; 3] = [&LEGACY, &NEWER, &OLDER];
@@ -314,7 +328,7 @@ fn expiry_is_strictly_past_the_period() {
     assert!(!expired(&form(used), used + EXPIRY_DAYS * DAY_NS));
     assert!(expired(&form(used), used + EXPIRY_DAYS * DAY_NS + 1));
     assert!(!expired(&form(used), used - DAY_NS), "a last use after now is not past");
-    assert_eq!(STORE_ROOT, "v2/store");
-    assert!(STORE_DIR.starts_with("v2/store/f"), "{STORE_DIR}");
+    assert_eq!(STORE_ROOT, blaze_paths::home::names::STORE);
+    assert!(STORE_DIR.starts_with("store/f"), "{STORE_DIR}");
     let _ = Note(&form(used)).to_string();
 }

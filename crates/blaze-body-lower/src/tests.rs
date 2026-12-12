@@ -471,10 +471,68 @@ fn empty_body_view<'b>(owner: ItemKey, types: blaze_typeck::PTys<'b>, root: Expr
         let_regions: &[],
         let_region_ties: &[],
         loop_marks: &[],
+        for_indices_loops: &[],
+        mut_method_bases: &[],
+        requires: &[],
+        ensures: &[],
+        ensures_ret: None,
+        region_stmts: &[],
+        with_stmts: &[],
+        with_blocks: &[],
+        pat_regions: &[],
+        expr_regions: &[],
     }
 }
 
-fn lowered_view(fx: &Fx, bv: &blaze_typeck::BodyView<'_>) -> blaze_own::String<Alloc<'static>> {
+fn fixture_ranges(len: usize) -> crate::guarded::Scratch<'static, blaze_typeck::Range> {
+    let cap_alloc = heap();
+    with alloc = cap_alloc {
+        let mut ranges = crate::guarded::Scratch::with_capacity(len);
+        for i in 0..len {
+            let start = u32::try_from(i).unwrap_or(0);
+            ranges.push(blaze_typeck::Range { start, end: start + 1 });
+        }
+        ranges
+    }
+}
+
+struct TestText(crate::guarded::Guarded<'static, blaze_own::cap::String>);
+
+impl TestText {
+    fn new() -> Self {
+        Self(crate::guarded::guard(blaze_own::cap::String::new(), heap()))
+    }
+
+    fn push_str(&mut self, text: &str) {
+        let cap_alloc = self.0.1;
+        with alloc = cap_alloc {
+            self.0.0.push_str(text);
+        }
+    }
+}
+
+impl core::ops::Deref for TestText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.0.as_str()
+    }
+}
+
+impl core::fmt::Write for TestText {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.push_str(text);
+        Ok(())
+    }
+}
+
+impl core::fmt::Display for TestText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+fn lowered_view(fx: &Fx, bv: &blaze_typeck::BodyView<'_>) -> TestText {
     let mut cx = InferCtx::new_in(heap());
     let c = match blaze_typeck::check(bv, fx, &mut cx, &Needs::new_in(heap()), heap()) {
         Ok(Outcome::Done(c)) => {
@@ -488,13 +546,13 @@ fn lowered_view(fx: &Fx, bv: &blaze_typeck::BodyView<'_>) -> blaze_own::String<A
         Ok(x) => x,
         Err(r) => panic!("refused: {r:?}"),
     };
-    let mut text = blaze_own::String::new_in(heap());
+    let mut text = TestText::new();
     blaze_body::print(&body.view(), &mut text).expect("a lowered body prints");
     if let Err(e) = blaze_body::verify(&body) {
         panic!("verify refused {e:?}:\n{text}");
     }
     let norm = normalize(&text);
-    let mut out = blaze_own::String::new_in(heap());
+    let mut out = TestText::new();
     out.push_str(&norm);
     out
 }
@@ -506,7 +564,7 @@ fn lowered_view(fx: &Fx, bv: &blaze_typeck::BodyView<'_>) -> blaze_own::String<A
 #[test]
 fn structural_record_literal_update_project_and_pattern() {
     use blaze_typeck::{
-        Arm, BindAnn, FieldInit, FieldPat, IntSuffix, List, Lit, PNode, Pat, PatId, PortableTys, Range, RecordSchema,
+        Arm, BindAnn, FieldInit, FieldPat, IntSuffix, List, Lit, PNode, Pat, PatId, PortableTys, RecordSchema,
         ScopeId, Stmt, StmtId, StructBase, UintTy,
     };
 
@@ -542,11 +600,7 @@ fn structural_record_literal_update_project_and_pattern() {
         FieldPat { name: Name::of("a"), pat: PatId(1) },
         FieldPat { name: Name::of("a"), pat: PatId(5) },
     ];
-    let mut pat_ranges = blaze_own::Vec::with_capacity_in(pats.len(), heap());
-    for i in 0..pats.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        pat_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let pat_ranges = fixture_ranges(pats.len());
 
     let exprs = [
         Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U8)))),                                 // 0: 1u8
@@ -562,11 +616,7 @@ fn structural_record_literal_update_project_and_pattern() {
         Expr::Match { scrutinee: ExprId(8), arms: List { start: 0, len: 1 } },                  // 10: match narrow { { a: m } => m }
         Expr::Block { stmts: List { start: 0, len: 4 }, tail: Some(ExprId(10)), scope: ScopeId(0) }, // 11
     ];
-    let mut expr_ranges = blaze_own::Vec::with_capacity_in(exprs.len(), heap());
-    for i in 0..exprs.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        expr_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let expr_ranges = fixture_ranges(exprs.len());
     let field_inits = [
         FieldInit { name: Name::of("b"), expr: ExprId(0) },
         FieldInit { name: Name::of("a"), expr: ExprId(1) },
@@ -609,7 +659,7 @@ fn structural_record_literal_update_project_and_pattern() {
 #[test]
 fn structural_union_inject_widen_and_match_patterns() {
     use blaze_typeck::{
-        Arm, BindAnn, IntSuffix, List, Lit, PNode, Pat, PatId, PortableTys, Range, ScopeId, Stmt, StmtId, UintTy,
+        Arm, BindAnn, IntSuffix, List, Lit, PNode, Pat, PatId, PortableTys, ScopeId, Stmt, StmtId, UintTy,
     };
 
     let mut fx = Fx::new();
@@ -640,11 +690,7 @@ fn structural_union_inject_widen_and_match_patterns() {
         mk_bind("b", Some(b_bool)),  // 4: Variant(0) on bool | u16
         mk_bind("s", Some(b_u16)),   // 5: Variant(1) on bool | u16
     ];
-    let mut pat_ranges = blaze_own::Vec::with_capacity_in(pats.len(), heap());
-    for i in 0..pats.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        pat_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let pat_ranges = fixture_ranges(pats.len());
 
     let exprs = [
         Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U32)))),                // 0: 42u32 (UnionInject -> u2)
@@ -658,11 +704,7 @@ fn structural_union_inject_widen_and_match_patterns() {
         Expr::Match { scrutinee: ExprId(2), arms: List { start: 2, len: 2 } },  // 8: match w { n => n, rest => ... }
         Expr::Block { stmts: List { start: 0, len: 2 }, tail: Some(ExprId(8)), scope: ScopeId(0) }, // 9
     ];
-    let mut expr_ranges = blaze_own::Vec::with_capacity_in(exprs.len(), heap());
-    for i in 0..exprs.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        expr_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let expr_ranges = fixture_ranges(exprs.len());
     let arms = [
         Arm { pat: PatId(4), guard: None, body: ExprId(5) },
         Arm { pat: PatId(5), guard: None, body: ExprId(6) },
@@ -844,11 +886,7 @@ fn let_else_range_or_slice_and_destructuring_assign_lower_and_verify() {
         Pat::Slice { elems: List { start: 2, len: 3 }, rest: Some(1) }, // 12: [first, .., last]
     ];
     let pat_lists = [PatId(4), PatId(5), PatId(9), PatId(10), PatId(11)];
-    let mut pat_ranges = blaze_own::Vec::with_capacity_in(pats.len(), heap());
-    for i in 0..pats.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        pat_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let pat_ranges = fixture_ranges(pats.len());
     let exprs = [
         Expr::Local(PatId(0)),                                          // 0: x
         Expr::Lit(Lit::Int(Some(IntSuffix::Uint(UintTy::U32)))),        // 1: 10u32
@@ -868,11 +906,7 @@ fn let_else_range_or_slice_and_destructuring_assign_lower_and_verify() {
         Expr::Block { stmts: List { start: 0, len: 3 }, tail: Some(ExprId(14)), scope: ScopeId(0) }, // 15
     ];
     let expr_lists = [ExprId(7), ExprId(8), ExprId(9)];
-    let mut expr_ranges = blaze_own::Vec::with_capacity_in(exprs.len(), heap());
-    for i in 0..exprs.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        expr_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let expr_ranges = fixture_ranges(exprs.len());
     let arms = [
         Arm { pat: PatId(3), guard: None, body: ExprId(1) },
         Arm { pat: PatId(6), guard: None, body: ExprId(2) },
@@ -923,7 +957,7 @@ fn let_else_range_or_slice_and_destructuring_assign_lower_and_verify() {
         union_key: None,
     };
     let body = lower(&bv, &ck, &facts, heap()).expect("lowering succeeds");
-    let mut text = blaze_own::String::new_in(heap());
+    let mut text = TestText::new();
     blaze_body::print(&body.view(), &mut text).expect("prints");
     blaze_body::verify(&body).unwrap_or_else(|e| panic!("verify failed: {e:?}\n{text}"));
     assert!(text.contains("ge(") && text.contains("le("), "range pattern emits ge/le:\n{text}");
@@ -938,7 +972,7 @@ fn let_else_range_or_slice_and_destructuring_assign_lower_and_verify() {
 fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and_verify() {
     use blaze_typeck::{
         Arm, BinOp, BindAnn, BodyPath, ClosureKind, FloatTy, IntSuffix, LangItem, List, Lit, Mutbl,
-        PNode, Pat, PatId, PathIdx, PortableTys, Range, ScopeId, Segment, Stmt, StmtId, UintTy, UnOp,
+        PNode, Pat, PatId, PathIdx, PortableTys, ScopeId, Segment, Stmt, StmtId, UintTy, UnOp,
     };
 
     // 1. Binding OrPattern + LetChain + SuperLet + Float/Str ValuePatterns
@@ -984,11 +1018,7 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
         mk_bind("res"),                                                     // 11: let res
     ];
     let pat_lists = [PatId(3), PatId(5), PatId(4), PatId(6)];
-    let mut pat_ranges = blaze_own::Vec::with_capacity_in(pats.len(), heap());
-    for i in 0..pats.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        pat_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let pat_ranges = fixture_ranges(pats.len());
     let exprs = [
         Expr::Local(PatId(0)),                                              // 0: e
         Expr::Let { pat: PatId(7), init: ExprId(0) },                       // 1: let E::A(v) | E::B(v) = e
@@ -1007,11 +1037,7 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
         Expr::Binary { op: BinOp::Add, lhs: ExprId(13), rhs: ExprId(13) },  // 14: res + res
         Expr::Block { stmts: List { start: 1, len: 1 }, tail: Some(ExprId(14)), scope: ScopeId(0) }, // 15
     ];
-    let mut expr_ranges = blaze_own::Vec::with_capacity_in(exprs.len(), heap());
-    for i in 0..exprs.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        expr_ranges.push(Range { start: s, end: s + 1 });
-    }
+    let expr_ranges = fixture_ranges(exprs.len());
     let stmts = [
         Stmt::Let { pat: PatId(10), ty: None, init: Some(ExprId(10)), else_: None }, // 0: super let sl = if ...
         Stmt::Let { pat: PatId(11), ty: None, init: Some(ExprId(11)), else_: None }, // 1: let res = { super let sl = ...; sl }
@@ -1106,7 +1132,7 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
 
     let facts = Wave2Facts { ek, deref_k: None, index_k: None, fn_call_k: None };
     let body = lower(&bv, &ck, &facts, heap()).expect("let-chain + binding or + float/str pat + super let lowers");
-    let mut text = blaze_own::String::new_in(heap());
+    let mut text = TestText::new();
     blaze_body::print(&body.view(), &mut text).expect("prints");
     blaze_body::verify(&body).unwrap_or_else(|e| panic!("verify failed: {e:?}\n{text}"));
     assert!(text.contains("eq("), "float pattern emits eq:\n{text}");
@@ -1135,11 +1161,7 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
     let opt_types2 = [Some(b_u32)];
     let pats2 = [mk_bind("w"), mk_bind("i"), mk_bind("c"), mk_bind("a")];
     let pat_lists2 = [PatId(3)];
-    let mut pat_ranges2 = blaze_own::Vec::with_capacity_in(pats2.len(), heap());
-    for i in 0..pats2.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        pat_ranges2.push(Range { start: s, end: s + 1 });
-    }
+    let pat_ranges2 = fixture_ranges(pats2.len());
     let exprs2 = [
         Expr::Local(PatId(3)),                                              // 0: a
         Expr::Local(PatId(0)),                                              // 1: w
@@ -1154,11 +1176,7 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
         Expr::Block { stmts: List { start: 0, len: 1 }, tail: Some(ExprId(9)), scope: ScopeId(0) }, // 10
     ];
     let expr_lists2 = [ExprId(8)];
-    let mut expr_ranges2 = blaze_own::Vec::with_capacity_in(exprs2.len(), heap());
-    for i in 0..exprs2.len() {
-        let s = u32::try_from(i).unwrap_or(0);
-        expr_ranges2.push(Range { start: s, end: s + 1 });
-    }
+    let expr_ranges2 = fixture_ranges(exprs2.len());
     let stmts2 = [Stmt::Let { pat: PatId(2), ty: None, init: Some(ExprId(4)), else_: None }];
     let stmt_lists2 = [StmtId(0)];
     let params2 = [PatId(0), PatId(1)];
@@ -1193,11 +1211,11 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
     blaze_body::verify(&body2).expect("body2 verifies");
     let closure_body = crate::lower_closure(&bv2, &ck2, &facts2, ExprId(4), heap()).expect("closure body with *w lowers");
     blaze_body::verify(&closure_body).expect("closure body verifies");
-    let mut t2 = blaze_own::String::new_in(heap());
+    let mut t2 = TestText::new();
     blaze_body::print(&body2.view(), &mut t2).expect("prints");
     assert!(t2.contains("method k302"), "OverloadedIndex must emit method call k302:\n{t2}");
     assert!(t2.contains("method k303"), "Closure call must emit Fn-trait method call k303:\n{t2}");
-    let mut tc = blaze_own::String::new_in(heap());
+    let mut tc = TestText::new();
     blaze_body::print(&closure_body.view(), &mut tc).expect("prints");
     assert!(tc.contains("method k301"), "OverloadedDeref in closure must emit method call k301:\n{tc}");
     let _ = Arm { pat: PatId(0), guard: None, body: ExprId(0) };
@@ -1265,7 +1283,7 @@ fn become_and_inline_asm_lower_and_verify() {
     };
     let body1 = lower(&bv1, &ck1, &Plain, heap()).expect("become lowers cleanly");
     blaze_body::verify(&body1).expect("become body verifies");
-    let mut text1 = blaze_own::String::new_in(heap());
+    let mut text1 = TestText::new();
     blaze_body::print(&body1.view(), &mut text1).expect("prints");
     assert!(text1.contains("tail_call fn"), "become g(x) must lower to tail_call:\n{text1}");
 
@@ -1551,7 +1569,7 @@ fn async_fn_async_block_and_await_lower_and_verify() {
     // 1. Outer `async fn` lowers to `AggregateKind::Coroutine` with canonical `PNode::Coroutine`!
     let outer = lower(&bv, &ck, &AsyncFacts, heap()).expect("outer async fn lowers cleanly");
     blaze_body::verify(&outer).expect("outer async fn verifies");
-    let mut outer_txt = blaze_own::String::new_in(heap());
+    let mut outer_txt = TestText::new();
     blaze_body::print(&outer.view(), &mut outer_txt).expect("prints");
     assert!(outer_txt.contains("coroutine "), "outer async fn must construct coroutine aggregate:\n{outer_txt}");
     assert!(!outer_txt.contains("future e"), "canonicalization must replace PNode::Future with PNode::Coroutine:\n{outer_txt}");
@@ -1559,7 +1577,7 @@ fn async_fn_async_block_and_await_lower_and_verify() {
     // 2. Inner coroutine body lowers with 2 `suspend`s, 2 `cancelled` paths, and `drop` on `g`!
     let inner = lower_coroutine(&bv, &ck, &AsyncFacts, ExprId(7), heap()).expect("inner coroutine lowers cleanly");
     let inner_v = blaze_body::verify(&inner).expect("inner coroutine verifies");
-    let mut inner_txt = blaze_own::String::new_in(heap());
+    let mut inner_txt = TestText::new();
     blaze_body::print(&inner.view(), &mut inner_txt).expect("prints");
     assert_eq!(inner_txt.matches("suspend resume").count(), 2, "must emit 2 suspend terminators:\n{inner_txt}");
     assert_eq!(inner_txt.matches("cancelled").count(), 2, "must emit 2 cancel exit terminators:\n{inner_txt}");
@@ -1610,12 +1628,310 @@ fn async_fn_async_block_and_await_lower_and_verify() {
 
     let never_body = lower_coroutine(&bv2, &ck2, &AsyncFacts, ExprId(2), heap()).expect("Poll<!> coroutine lowers");
     blaze_body::verify(&never_body).expect("Poll<!> coroutine verifies");
-    let mut never_txt = blaze_own::String::new_in(heap());
+    let mut never_txt = TestText::new();
     blaze_body::print(&never_body.view(), &mut never_txt).expect("prints");
     assert!(never_txt.contains("suspend resume"), "Poll<!> must suspend:\n{never_txt}");
     assert!(never_txt.contains("cancelled"), "Poll<!> must have cancel exit:\n{never_txt}");
     assert!(!never_txt.contains("discr "), "Poll<!> must not read discriminant of uninhabited Poll<!>:\n{never_txt}");
     let _ = PTy(0);
+}
+
+#[test]
+fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip() {
+    use blaze_typeck::{FmtTrait, FmtUse, IntSuffix, Name, PNode, PortableTys, Segment, UintTy};
+    // 1. `offset_of!`, `format_args!`, `do`, `defer` all lower, verify, and round-trip via BZIR01.
+    let (fx, owner) = world();
+    let mut bt = PortableTys::new_in(heap());
+    let bt_u32 = bt.intern(PNode::Uint(UintTy::U32)).unwrap();
+    let bt_pair_l = bt.intern_list(&[bt_u32, bt_u32]).unwrap();
+    let bt_pair = bt.intern(PNode::Tuple(bt_pair_l)).unwrap();
+
+    // (a) OffsetOf on a tuple `(u32, u32)` with field `Name::of_index(1)`.
+    {
+        let mut b1 = Bb::new();
+        let x = b1.int_valued(Some(IntSuffix::Uint(UintTy::Usize)), 0);
+        let sx = b1.semi(x);
+        let root = b1.block(&[sx], None);
+        let c = checked(&fx, &b1, owner, root);
+        let segs = [Segment { name: Name::of_index(1), generic_args: blaze_typeck::List::EMPTY, has_args: false }];
+        b1.exprs[x.ix()] = Expr::OffsetOf { ty: bt_pair, fields: blaze_typeck::List { start: 0, len: 1 } };
+        let mut view = b1.view(owner, root);
+        view.types = bt.view();
+        view.segments = &segs;
+        let lowered = lower(&view, &c, &Plain, heap()).expect("offset_of lowers cleanly");
+        blaze_body::verify(&lowered).expect("offset_of body verifies");
+        let mut txt = TestText::new();
+        blaze_body::print(&lowered.view(), &mut txt).expect("prints");
+        assert!(txt.contains("offset_of "), "expected offset_of row:\n{txt}");
+        // Round-trip via `lower_bundle` -> `BZIR01` -> `unified::open`!
+        let bundle = crate::lower_bundle(&view, &c, &Plain, &crate::DefaultKeys, heap()).expect("bundle lowers");
+        let bytes = bundle.encode_bzir01(c.types.view(), heap()).expect("encodes BZIR01");
+        let opened = blaze_body::unified::open(&bytes).expect("opens BZIR01");
+        assert_eq!(opened.owner(), owner);
+    }
+
+    // (b) `defer { true }` + `do` + `format_args!`
+    {
+        let mut b2 = Bb::new();
+        let inner = b2.bool();
+        let defer_e = b2.bool();
+        let s_defer = b2.semi(defer_e);
+        let do_op = b2.bool();
+        let do_e = b2.bool();
+        let s_do = b2.semi(do_e);
+        let fmt_arg = b2.bool();
+        let fmt_e = b2.bool();
+        let s_fmt = b2.semi(fmt_e);
+        let root = b2.block(&[s_defer, s_do, s_fmt], None);
+        let mut c = checked(&fx, &b2, owner, root);
+        let unit_l = c.types.intern_list(&[]).unwrap();
+        let unit_t = c.types.intern(PNode::Tuple(unit_l)).unwrap();
+        c.expr_ty[defer_e.ix()] = unit_t;
+        c.expr_ty[fmt_e.ix()] = unit_t;
+        let fmt_args_list = [fmt_arg];
+        let fmt_uses = [FmtUse { arg: 0, trait_: FmtTrait::Display }];
+        b2.exprs[defer_e.ix()] = Expr::Defer(inner);
+        b2.exprs[do_e.ix()] = Expr::Do(do_op);
+        b2.exprs[fmt_e.ix()] = Expr::FormatArgs {
+            args: blaze_typeck::List { start: 0, len: 1 },
+            uses: blaze_typeck::List { start: 0, len: 1 },
+        };
+        let mut view = b2.view(owner, root);
+        view.expr_lists = &fmt_args_list;
+        view.fmt_uses = &fmt_uses;
+        let bundle = crate::lower_bundle(&view, &c, &Plain, &crate::DefaultKeys, heap()).expect("defer+do+fmt bundle lowers");
+        blaze_body::verify(&bundle.root).expect("defer+do+fmt verifies");
+        assert_eq!(bundle.fmt_templates.len(), 1);
+        let mut txt = TestText::new();
+        blaze_body::print(&bundle.root.view(), &mut txt).expect("prints");
+        assert!(txt.contains("do "), "expected do terminator:\n{txt}");
+        assert!(txt.contains("format_args 0("), "expected format_args value:\n{txt}");
+        let bytes = bundle.encode_bzir01(c.types.view(), heap()).expect("encodes BZIR01");
+        let opened = blaze_body::unified::open(&bytes).expect("opens BZIR01");
+        assert_eq!(opened.fmt_templates().len(), 1);
+    }
+}
+
+/// End-to-end bounds-check elision lowering oracle:
+/// - `for i in col.indices()` emits `StmtKind::Assume` and **0 `AssertKind::Bounds`** terminators!
+/// - Control: indexing an unguarded `other[i]` emits `AssertKind::Bounds` and 0 `StmtKind::Assume`!
+#[test]
+fn for_indices_elides_assert_bounds_and_emits_stmt_assume_with_unguarded_control() {
+    use blaze_body::{AssertKind, Stmt, StmtKind};
+    use blaze_typeck::{Expr, Mutbl, PNode, UintTy};
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
+    fx.lang(blaze_typeck::LangItem::Sized, sized);
+    let u32_t = fx.u32();
+    let usize_t = fx.ty(PNode::Uint(UintTy::Usize));
+    let slice_u32 = fx.ty(PNode::Slice(u32_t));
+    let ref_slice = fx.r(Mutbl::Not, slice_u32);
+    let unit = fx.unit();
+    let owner_elided = fx.func("elided_loop", 0, &[ref_slice, usize_t], unit, Default::default());
+    let owner_control = fx.func("unguarded_ctrl", 0, &[ref_slice, ref_slice, usize_t], unit, Default::default());
+    fx.finish();
+
+    // 1. Elided: `for i in col.indices() { let _x = col[i]; }` -> 0 `AssertKind::Bounds`, >= 1 `StmtKind::Assume`.
+    {
+        let mut b = Bb::new();
+        let col = b.param("col");
+        let i_pat = b.param("i");
+        let col_e = b.local(col);
+        let i_e = b.local(i_pat);
+        let idx_e = b.index(col_e, i_e);
+        let x_pat = b.bind("x");
+        let s_let = b.let_(x_pat, None, idx_e);
+        let loop_body = b.block(&[s_let], None);
+        let lp = b.loop_(loop_body);
+        b.mark_for_indices(lp, i_pat, col);
+        let s_lp = b.semi(lp);
+        let root = b.block(&[s_lp], None);
+
+        let view = b.view(owner_elided, root);
+        let c = checked(&fx, &b, owner_elided, root);
+        assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+        assert!(c.is_bounds_elided(idx_e), "col[i] inside for-indices must be bounds-elided");
+
+        let body = lower(&view, &c, &Plain, heap()).expect("body lowers");
+        blaze_body::verify(&body).expect("lowered body with StmtKind::Assume must verify");
+        let bv = body.view();
+        let mut bounds_asserts = 0usize;
+        let mut assumes = 0usize;
+        for s in 0..bv.stmts() {
+            match bv.stmt(Stmt(s)).expect("stmt").kind {
+                StmtKind::Assert { kind: AssertKind::Bounds, .. } => bounds_asserts += 1,
+                StmtKind::Assume(_) => assumes += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(bounds_asserts, 0, "for-indices elided indexing must emit 0 AssertKind::Bounds");
+        assert_eq!(assumes, 1, "for-indices elided indexing must emit 1 StmtKind::Assume");
+    }
+
+    // 2. Control (Rule 23): `for i in col.indices() { let _x = other[i]; }` -> 1 `AssertKind::Bounds`, 0 `StmtKind::Assume`.
+    {
+        let mut b = Bb::new();
+        let col = b.param("col");
+        let other = b.param("other");
+        let i_pat = b.param("i");
+        let other_e = b.local(other);
+        let i_e = b.local(i_pat);
+        let idx_e = b.index(other_e, i_e);
+        let x_pat = b.bind("x");
+        let s_let = b.let_(x_pat, None, idx_e);
+        let loop_body = b.block(&[s_let], None);
+        let lp = b.loop_(loop_body);
+        b.mark_for_indices(lp, i_pat, col);
+        let s_lp = b.semi(lp);
+        let root = b.block(&[s_lp], None);
+
+        let view = b.view(owner_control, root);
+        let c = checked(&fx, &b, owner_control, root);
+        assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+        assert!(!c.is_bounds_elided(idx_e), "other[i] must NOT be bounds-elided");
+
+        let body = lower(&view, &c, &Plain, heap()).expect("body lowers");
+        blaze_body::verify(&body).expect("control body must verify");
+        let bv = body.view();
+        let mut bounds_asserts = 0usize;
+        let mut assumes = 0usize;
+        for s in 0..bv.stmts() {
+            match bv.stmt(Stmt(s)).expect("stmt").kind {
+                StmtKind::Assert { kind: AssertKind::Bounds, .. } => bounds_asserts += 1,
+                StmtKind::Assume(_) => assumes += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(bounds_asserts, 1, "control: unguarded other[i] must emit 1 AssertKind::Bounds");
+        assert_eq!(assumes, 0, "control: unguarded other[i] must emit 0 StmtKind::Assume");
+    }
+}
+
+/// A coercion `as` cast whose operand was already adjusted to the target type (`self as &[u64]`
+/// on `&[u64; 8]`, matching `core::array::<const impl Index<I> for [T; N]>::index`) must lower
+/// cleanly via `CastKind::Unsize` + `Value::Use`, never failing with `Construct::Cast`.
+#[test]
+fn coercion_as_cast_array_ref_to_slice_ref_lowers_and_verifies() {
+    use blaze_body::{CastKind, StmtKind, Value};
+    use blaze_typeck::{BindAnn, Mutbl, PNode, Pat, PatId, PortableTys, Range, UintTy};
+
+    let mut fx = Fx::new();
+    let u64_t = fx.ty(PNode::Uint(UintTy::U64));
+    let usize_t = fx.ty(PNode::Uint(UintTy::Usize));
+    let len_8 = fx.ty(PNode::ConstValue { ty: usize_t, bits: 8 });
+    let arr_t = fx.ty(PNode::Array(u64_t, len_8));
+    let ref_arr_t = fx.ty(PNode::Ref(Mutbl::Not, arr_t));
+    let slice_t = fx.ty(PNode::Slice(u64_t));
+    let ref_slice_t = fx.ty(PNode::Ref(Mutbl::Not, slice_t));
+    let owner = fx.func("as_slice", 0, &[ref_arr_t], ref_slice_t, Default::default());
+    fx.finish();
+
+    let mut body_tys = PortableTys::new_in(heap());
+    let b_u64 = body_tys.intern(PNode::Uint(UintTy::U64)).expect("u64");
+    let b_slice = body_tys.intern(PNode::Slice(b_u64)).expect("[u64]");
+    let b_ref_slice = body_tys.intern(PNode::Ref(Mutbl::Not, b_slice)).expect("&[u64]");
+    let pats = [Pat::Bind {
+        ann: BindAnn { by_ref: None, mutable: false },
+        name: Name::of("self"),
+        sub: None,
+        ty: None,
+    }];
+    let pat_ranges = [Range { start: 0, end: 4 }];
+    let params = [PatId(0)];
+    let exprs = [
+        Expr::Local(PatId(0)),
+        Expr::Cast { operand: ExprId(0), ty: b_ref_slice },
+    ];
+    let expr_ranges = [Range { start: 0, end: 4 }, Range { start: 0, end: 14 }];
+    let mut bv = empty_body_view(owner, body_tys.view(), ExprId(1));
+    bv.params = &params;
+    bv.pats = &pats;
+    bv.pat_ranges = &pat_ranges;
+    bv.exprs = &exprs;
+    bv.expr_ranges = &expr_ranges;
+
+    let mut cx = InferCtx::new_in(heap());
+    let c = match blaze_typeck::check(&bv, &fx, &mut cx, &Needs::new_in(heap()), heap()) {
+        Ok(Outcome::Done(c)) => c,
+        Ok(Outcome::Need(n)) => panic!("world missed {:?}", n.questions),
+        Err(e) => panic!("{e:?}"),
+    };
+    assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+
+    let body = lower(&bv, &c, &Plain, heap()).expect("coercion `as &[u64]` must lower cleanly");
+    blaze_body::verify(&body).expect("lowered body must verify");
+    let bv_ir = body.view();
+    let mut saw_unsize = false;
+    for s in 0..bv_ir.stmts() {
+        if let StmtKind::Assign { value: Value::Cast { kind: CastKind::Unsize, .. }, .. } =
+            bv_ir.stmt(blaze_body::Stmt(s)).expect("stmt").kind
+        {
+            saw_unsize = true;
+        }
+    }
+    assert!(saw_unsize, "coercion `as &[u64]` must emit CastKind::Unsize");
+}
+
+/// Casting a function pointer directly to an integer (`handler as usize`, as in Linux
+/// `SigAction::sa_sigaction` and `vfork::start_on_stack`) lowers to `CastKind::ExposeAddr`
+/// instead of refusing with `Construct::Cast`.
+#[test]
+fn fn_ptr_as_usize_cast_lowers_and_verifies() {
+    use blaze_body::{CastKind, StmtKind, Value};
+    use blaze_typeck::{BindAnn, FnPtrHeader, PNode, Pat, PatId, PortableTys, Range, UintTy};
+
+    let mut fx = Fx::new();
+    let empty = fx.list(&[]);
+    let unit_t = fx.ty(PNode::Tuple(empty));
+    let usize_t = fx.ty(PNode::Uint(UintTy::Usize));
+    let fn_sig = fx.list(&[unit_t]);
+    let fn_ptr_t = fx.ty(PNode::FnPtr(fn_sig, FnPtrHeader::RUST));
+    let owner = fx.func("fn_to_usize", 0, &[fn_ptr_t], usize_t, Default::default());
+    fx.finish();
+
+    let mut body_tys = PortableTys::new_in(heap());
+    let b_usize = body_tys.intern(PNode::Uint(UintTy::Usize)).expect("usize");
+    let pats = [Pat::Bind {
+        ann: BindAnn { by_ref: None, mutable: false },
+        name: Name::of("f"),
+        sub: None,
+        ty: None,
+    }];
+    let pat_ranges = [Range { start: 0, end: 1 }];
+    let params = [PatId(0)];
+    let exprs = [
+        Expr::Local(PatId(0)),
+        Expr::Cast { operand: ExprId(0), ty: b_usize },
+    ];
+    let expr_ranges = [Range { start: 0, end: 1 }, Range { start: 0, end: 10 }];
+    let mut bv = empty_body_view(owner, body_tys.view(), ExprId(1));
+    bv.params = &params;
+    bv.pats = &pats;
+    bv.pat_ranges = &pat_ranges;
+    bv.exprs = &exprs;
+    bv.expr_ranges = &expr_ranges;
+
+    let mut cx = InferCtx::new_in(heap());
+    let c = match blaze_typeck::check(&bv, &fx, &mut cx, &Needs::new_in(heap()), heap()) {
+        Ok(Outcome::Done(c)) => c,
+        Ok(Outcome::Need(n)) => panic!("world missed {:?}", n.questions),
+        Err(e) => panic!("{e:?}"),
+    };
+    assert!(c.diags.is_empty(), "expected clean typeck: {:?}", c.diags);
+
+    let body = lower(&bv, &c, &Plain, heap()).expect("fn ptr `as usize` must lower cleanly");
+    blaze_body::verify(&body).expect("lowered body must verify");
+    let bv_ir = body.view();
+    let mut saw_expose = false;
+    for s in 0..bv_ir.stmts() {
+        if let StmtKind::Assign { value: Value::Cast { kind: CastKind::ExposeAddr, .. }, .. } =
+            bv_ir.stmt(blaze_body::Stmt(s)).expect("stmt").kind
+        {
+            saw_expose = true;
+        }
+    }
+    assert!(saw_expose, "fn ptr `as usize` must emit CastKind::ExposeAddr");
 }
 
 mod become_refusals;

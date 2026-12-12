@@ -1,7 +1,7 @@
 //! `blaze gc [--max-gb <N> | --max-bytes <N>] [--dry-run] [--all-formats] [--background]`:
-//! bounded disk-space maintenance for the global plain store under `<HOME>/.blaze/v2/store`.
+//! bounded disk-space maintenance for the global plain store under `<HOME>/.blaze/store`.
 //!
-//! - Compacts/sweeps segments and runs root-level LRU eviction (down to the 75% low watermark
+//! - Compacts/sweeps segments and runs S3-FIFO root eviction (down to the 75% low watermark
 //!   whenever committed and live bytes exceed the 85% high watermark of the budget, default
 //!   12 GiB; configurable via `BLAZE_STORE_MAX_BYTES`, `BLAZE_STORE_MAX_GB`, or `--max-gb`).
 //! - Removes stale old-format store directories (`f5s2`, legacy format-4 files directly in
@@ -23,7 +23,7 @@ use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, Fs, ReadWrite};
+use bstd::fs::{Dir, EntryKind, Fs, ReadWrite};
 use bstd::host::Host;
 use bstd::out::Out;
 use bstd::path::Path;
@@ -52,7 +52,7 @@ impl bstd::error::Why for Ignore {
 /// `error`, warned on stderr (`said`: that line's write), handed to [`bstd::error::ignored`]
 /// with the write's own refusal: the background gc is skipped, by name.
 #[track_caller]
-fn warned<E>(error: E, said: Result<(), bstd::out::OutError>) {
+fn warned<#[blaze::linear] E>(error: E, said: Result<(), bstd::out::OutError>) {
     bstd::error::ignored(error, Ignore::BackgroundGcWarned);
     if let Err(unsaid) = said {
         bstd::error::ignored(unsaid, Ignore::BackgroundGcWarned);
@@ -128,6 +128,7 @@ pub(crate) struct GcSummary {
     pub(crate) bytes_after: u64,
     pub(crate) cap_bytes: u64,
     pub(crate) slices: u32,
+    pub(crate) merge_passes: u32,
     pub(crate) evicted_roots: u32,
     pub(crate) files_unlinked: u32,
     pub(crate) other_forms_removed: u32,
@@ -177,11 +178,11 @@ pub(crate) fn parse_args<'a>(mut words: impl Iterator<Item = &'a str>) -> Result
             "--all-formats" => opts.all_formats = true,
             "--background" => opts.background = true,
             "--max-gb" => {
-                let raw = words.next().ok_or(CliError::Usage(USAGE))?;
+                let raw = words.next().ok_or_else(|| CliError::Usage(USAGE))?;
                 opts.max_store_bytes = Some(parse_max_gb_flag(raw)?);
             }
             "--max-bytes" => {
-                let raw = words.next().ok_or(CliError::Usage(USAGE))?;
+                let raw = words.next().ok_or_else(|| CliError::Usage(USAGE))?;
                 opts.max_store_bytes = Some(parse_max_bytes_flag(raw)?);
             }
             other => {
@@ -221,31 +222,48 @@ pub(crate) enum BgGc {
     Detached {
         spawner: bstd::procs::Spawner,
         exe: blaze_own::String<StoreAlloc>,
-        home: blaze_own::String<StoreAlloc>,
+        home_env_key: &'static str,
+        home_env_val: blaze_own::String<StoreAlloc>,
         max_store_bytes: Option<u64>,
     },
 }
 
 impl BgGc {
     /// Captures the detached spawner when running on a real native Unix host with a known
-    /// executable and `HOME`; returns [`BgGc::None`] in tests or simulated worlds.
+    /// executable and `BLAZE_HOME`/`HOME`; returns [`BgGc::None`] in tests or simulated worlds.
     #[cfg(unix)]
-    pub(crate) fn detached(cx: &Cx, host: &Host, home: Option<&str>, max_store_bytes: Option<u64>, alloc: StoreAlloc) -> BgGc {
+    pub(crate) fn detached(
+        cx: &Cx,
+        host: &Host,
+        home: Option<crate::store::HomeRoot<'_>>,
+        max_store_bytes: Option<u64>,
+        alloc: StoreAlloc,
+    ) -> BgGc {
         if cfg!(test) || cx.is_simulated() {
             return BgGc::None;
         }
-        let (Ok(spawner), Ok(exe_path), Some(home_path)) = (host.spawner(), host.exe(), home) else {
+        let (Ok(spawner), Ok(exe_path), Some(home_root)) = (host.spawner(), host.exe(), home) else {
             return BgGc::None;
         };
         let mut exe = blaze_own::String::new_in(alloc);
         exe.push_str(&exe_path);
-        let mut home_str = blaze_own::String::new_in(alloc);
-        home_str.push_str(home_path);
-        BgGc::Detached { spawner, exe, home: home_str, max_store_bytes }
+        let (home_env_key, raw_val) = match home_root {
+            crate::store::HomeRoot::BlazeHome(bh) => (blaze_paths::env_vars::BLAZE_HOME, bh),
+            crate::store::HomeRoot::UserHome(uh) => (blaze_paths::env_vars::HOME, uh),
+        };
+        let mut home_env_val = blaze_own::String::new_in(alloc);
+        home_env_val.push_str(raw_val);
+        BgGc::Detached { spawner, exe, home_env_key, home_env_val, max_store_bytes }
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn detached(_cx: &Cx, _host: &Host, _home: Option<&str>, _max_store_bytes: Option<u64>, _alloc: StoreAlloc) -> BgGc {
+    pub(crate) fn detached(
+        _cx: &Cx,
+        _host: &Host,
+        _home: Option<crate::store::HomeRoot<'_>>,
+        _max_store_bytes: Option<u64>,
+        _alloc: StoreAlloc,
+    ) -> BgGc {
         BgGc::None
     }
 
@@ -261,7 +279,7 @@ impl BgGc {
         match self {
             BgGc::None => false,
             #[cfg(unix)]
-            BgGc::Detached { spawner, exe, home, max_store_bytes } => {
+            BgGc::Detached { spawner, exe, home_env_key, home_env_val, max_store_bytes } => {
                 // Fast non-blocking probe of `gc.lock`: skip spawning a duplicate `blaze gc`
                 // process on every rapid edit while an existing background GC is already running.
                 match gc_lock_is_free(cx, blaze_dir) {
@@ -275,13 +293,13 @@ impl BgGc {
                 }
                 let frame = cx.frame();
                 let budget_text = max_store_bytes.map(|b| bstd::mem::format_in!(frame, "{b}"));
-                let two_vars = budget_text.as_ref().map(|val| [("HOME", home.as_str()), (ENV_MAX_BYTES, val.as_str())]);
-                let one_var = [("HOME", home.as_str())];
+                let two_vars = budget_text.as_ref().map(|val| [(*home_env_key, home_env_val.as_str()), (ENV_MAX_BYTES, val.as_str())]);
+                let one_var = [(*home_env_key, home_env_val.as_str())];
                 let env: &[(&str, &str)] = match &two_vars {
                     Some(pair) => pair.as_slice(),
                     None => one_var.as_slice(),
                 };
-                let spec = bstd::procs::DetachedSpec { program: exe.as_str(), args: &BG_GC_ARGS, env, dir: home.as_str() };
+                let spec = bstd::procs::DetachedSpec { program: exe.as_str(), args: &BG_GC_ARGS, env, dir: home_env_val.as_str() };
                 if let Err(error) = spawner.start_detached(cx, &spec) {
                     let said = err.line(cx, format_args!("blaze: warning: failed to start detached background gc: {error}"));
                     warned(error, said);
@@ -301,14 +319,14 @@ pub(crate) fn gc_lock_is_free(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> Result<boo
     Ok(try_acquire_gc_lock(cx, blaze_dir)?.is_some())
 }
 
-/// Acquires the non-blocking exclusive GC lock at `<HOME>/.blaze/v2/store/gc.lock`.
+/// Acquires the non-blocking exclusive GC lock at `<HOME>/.blaze/store/gc.lock`.
 /// Returns `Ok(None)` when another GC process already holds the lock.
 pub(crate) fn try_acquire_gc_lock(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> Result<Option<ExclusiveLock<bstd::io::LentDriver>>, CliError> {
     let store_root = Path::new(STORE_ROOT)?;
     let driver = blaze_dir.lend(&store_root);
     let frame = cx.frame();
     let lock_path = bstd::mem::format_in!(frame, "{}/{GC_LOCK_LEAF}", driver.dir().as_str());
-    let file = FileName::new(lock_path.as_str()).ok_or(CliError::Text { what: "gc lock path is not a valid relative file name" })?;
+    let file = FileName::new(lock_path.as_str()).ok_or_else(|| CliError::Text { what: "gc lock path is not a valid relative file name" })?;
     ExclusiveLock::try_acquire(driver, file).map_err(|error| CliError::Gc(GcError::Lock(error)))
 }
 
@@ -330,12 +348,12 @@ pub(crate) fn run(
     if opts.max_store_bytes.is_none() {
         opts.max_store_bytes = budget_from_env(env)?;
     }
-    let home_str = crate::env_var(env, "HOME")?;
-    let _summary = run_with(cx, fs, host, clock, rng, home_str, opts, out, err, heap)?;
+    let home_root = crate::store::HomeRoot::from_env(env)?;
+    let _summary = run_with(cx, fs, host, clock, rng, home_root, opts, out, err, heap)?;
     Ok(Status::OK)
 }
 
-/// Core `blaze gc` execution, parameterized by `home_str` and `opts` for direct testing on both
+/// Core `blaze gc` execution, parameterized by `home_root` and `opts` for direct testing on both
 /// native and simulated worlds.
 #[expect(clippy::too_many_arguments, reason = "gc runner edge: each argument one specific capability")]
 pub(crate) fn run_with(
@@ -344,7 +362,7 @@ pub(crate) fn run_with(
     host: &Host,
     clock: &Clock,
     rng: &mut Rng,
-    home_str: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     opts: GcOpts,
     out: &Out,
     err: &Out,
@@ -367,7 +385,7 @@ pub(crate) fn run_with(
             .map_err(|errno| CliError::Gc(GcError::Priority { call: "ioprio_set(IOPRIO_CLASS_IDLE)", errno }))?;
     }
 
-    let home = Home::of(cx, fs, home_str)?;
+    let home = Home::of(cx, fs, home_root)?;
     let settings = Settings {
         max_store_bytes: opts.max_store_bytes,
         trusted_writer: TRUSTED_BUILDER,
@@ -397,13 +415,18 @@ pub(crate) fn run_with(
     let boot = crate::store::boot_or_said(cx, host, err)?;
     let facts = Facts { boot, nonce: nonce(rng) };
 
+    let user_home_str = home_root.and_then(crate::store::HomeRoot::user_home_dir);
     if opts.dry_run {
-        return run_dry(cx, &home, &settings, facts, store_exists, now_ns, opts.all_formats, out, heap);
+        return run_dry(cx, &home, user_home_str, &settings, facts, store_exists, now_ns, opts.all_formats, out, heap);
     }
 
     let mut summary = GcSummary { cap_bytes, ..GcSummary::default() };
 
     if store_exists {
+        #[cfg(target_os = "macos")]
+        if let Some(store_root_abs) = home.host_store_root() {
+            crate::store::plain_place::exclude_store_from_backup(store_root_abs)?;
+        }
         let mut remaining_slices = GC_SLICES_MOST;
         let mut totals = Sliced::default();
         // Open the store ONCE: on a compaction conflict (`slice.aborted`), `Plain` refreshes its
@@ -417,6 +440,7 @@ pub(crate) fn run_with(
         let _reclaimed = lent.reclaim_dead_leases(pid_check);
         summary.bytes_before = lent.total_bytes();
         for attempt in 0..=GC_CONFLICT_RETRIES_MOST {
+            crate::check_cancelled()?;
             let ran = if opts.background {
                 lent.compact(remaining_slices)
             } else {
@@ -470,6 +494,7 @@ pub(crate) fn run_with(
         // BLAKE3 re-hashing. Up to 2 passes: pass 1 stamps any earlier-boot segments checked
         // during `map_all` onto the current boot; pass 2 barrier-seals them.
         for _ in 0..2u8 {
+            crate::check_cancelled()?;
             let sealed = if opts.background {
                 lent.seal()
             } else {
@@ -483,6 +508,7 @@ pub(crate) fn run_with(
         summary.bytes_after = lent.total_bytes();
         drop(lent);
         summary.evicted_roots = totals.evicted_roots;
+        summary.merge_passes = totals.merge_passes;
         summary.files_unlinked = totals.removed;
     }
 
@@ -510,12 +536,13 @@ pub(crate) fn run_with(
         }
     }
 
-    // Sweep dead-PID telemetry rings / build summaries (`v2/runs/`), orphaned test temp dirs
-    // (`v2/test/tmp/`), and expired legacy run record files (`v2/run/records/`). When the store
+    // Sweep dead-PID telemetry rings / build summaries (`runs/`), orphaned test temp dirs
+    // (`test/tmp/`), expired legacy run record files (`run/records/`), and evicted CAS binary
+    // snapshots (`bins/`, preserving `current`, `previous`, and last K = 5). When the store
     // budget is unlimited (`BLAZE_STORE_MAX_GB=0` / `--max-gb 0`), auxiliary caches are swept by
-    // age only (no byte-cap eviction of live `v2/build-script/files` outputs).
+    // age only (no byte-cap eviction of live `build-script/files` outputs).
     let probe = OsPidProbe;
-    let aux = sweep_aux_for_budget(cx, home.dir(), now_ns, summary.cap_bytes, &probe, false, AuxSweepPlant::None);
+    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), user_home_str, now_ns, summary.cap_bytes, &probe, false, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
     summary.aux_unread = aux.unread;
@@ -526,12 +553,13 @@ pub(crate) fn run_with(
         out.line(
             cx,
             format_args!(
-                "blaze gc: store ~/.blaze/{STORE_DIR}: {} -> {} ({} freed; budget {}); {} slices, {} roots evicted, {} files unlinked",
+                "blaze gc: store ~/.blaze/{STORE_DIR}: {} -> {} ({} freed; budget {}); {} slices, {} merge passes, {} roots evicted, {} files unlinked",
                 blaze_report::ui::fmt_bytes(summary.bytes_before),
                 blaze_report::ui::fmt_bytes(summary.bytes_after),
                 blaze_report::ui::fmt_bytes(active_freed),
                 budget_label.as_str(),
                 summary.slices,
+                summary.merge_passes,
                 summary.evicted_roots,
                 summary.files_unlinked,
             ),
@@ -573,6 +601,7 @@ pub(crate) fn run_with(
 fn run_dry(
     cx: &Cx,
     home: &Home,
+    home_str: Option<&str>,
     settings: &Settings,
     facts: Facts,
     store_exists: bool,
@@ -592,7 +621,7 @@ fn run_dry(
         let plan = lent.plan_gc().map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
         summary.bytes_before = plan.total_bytes;
         summary.bytes_after = plan.total_bytes.saturating_sub(plan.reclaimable_bytes);
-        summary.evicted_roots = plan.lru_evict_roots;
+        summary.evicted_roots = plan.evict_roots;
         summary.files_unlinked = plan.retired_ready;
         out.line(
             cx,
@@ -609,8 +638,8 @@ fn run_dry(
         out.line(
             cx,
             format_args!(
-                "blaze gc (dry-run): {} segments, {} roots ({} expired, {} to LRU-evict), {} retired files ready to unlink",
-                plan.segments, plan.total_roots, plan.expired_roots, plan.lru_evict_roots, plan.retired_ready,
+                "blaze gc (dry-run): {} segments, {} roots ({} expired, {} to evict), {} retired files ready to unlink",
+                plan.segments, plan.total_roots, plan.expired_roots, plan.evict_roots, plan.retired_ready,
             ),
         )?;
     } else {
@@ -651,7 +680,7 @@ fn run_dry(
     }
 
     let probe = OsPidProbe;
-    let aux = sweep_aux_for_budget(cx, home.dir(), now_ns, summary.cap_bytes, &probe, true, AuxSweepPlant::None);
+    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), home_str, now_ns, summary.cap_bytes, &probe, true, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
     summary.aux_unread = aux.unread;
@@ -684,41 +713,43 @@ fn format_budget<'f>(cx: &'f Cx, bytes: u64) -> bstd::mem::String<&'f bstd::mem:
     }
 }
 
-// ---- Auxiliary directory sweeps (`v2/runs`, `v2/test/tmp`, `v2/run/records`) ----
+// ---- Auxiliary directory sweeps (`runs`, `test/tmp`, `run/records`, `bins`) ----
 
 /// Runs directory beneath `<HOME>/.blaze`.
-const RUNS_DIR: &str = "v2/runs";
+const RUNS_DIR: &str = "runs";
 /// Test temporary root beneath `<HOME>/.blaze`.
-const TEST_TMP_DIR: &str = "v2/test/tmp";
+const TEST_TMP_DIR: &str = "test/tmp";
 /// Legacy run records / native dylib directory beneath `<HOME>/.blaze`.
-const RUN_RECORDS_DIR: &str = "v2/run/records";
+const RUN_RECORDS_DIR: &str = "run/records";
 /// Native unit work root (`<cmd>/{pkg,out,deps,facts,jobs}/...`) beneath `<HOME>/.blaze`.
-const NATIVE_WORK_DIR: &str = "v2/native-work";
+const NATIVE_WORK_DIR: &str = blaze_paths::home::names::NATIVE_WORK;
 /// Build-script emitted file cache beneath `<HOME>/.blaze`.
-const BUILD_SCRIPT_FILES_DIR: &str = "v2/build-script/files";
+const BUILD_SCRIPT_FILES_DIR: &str = "build-script/files";
 /// Immutable on-disk ELF inode records beneath `<HOME>/.blaze` (swept independently of
-/// `v2/build-script/records` so individual records expire past `CACHE_EXPIRY_NS` and evict LRU).
-const ELF_INODE_RECORDS_DIR: &str = "v2/build-script/records/elf-inodes-v1";
+/// `build-script/records` so individual records expire past `CACHE_EXPIRY_NS` and evict LRU).
+const ELF_INODE_RECORDS_DIR: &str = "build-script/records/elf-inodes-v1";
 /// Fetched dependency source records beneath `<HOME>/.blaze`.
-const SOURCES_DIR: &str = "v2/sources";
-/// Compiled Wasmtime proc-macro module cache beneath `<HOME>/.blaze`.
-const PROC_MACRO_COMPILED_DIR: &str = "v2/proc-macro/compiled";
+const SOURCES_DIR: &str = blaze_paths::home::names::SOURCES;
+/// Compiled proc-macro module cache beneath `<HOME>/.blaze`.
+const PROC_MACRO_COMPILED_DIR: &str = "proc-macro/compiled";
 /// Proc-macro expansion record cache beneath `<HOME>/.blaze`.
-const PROC_MACRO_EXPANSIONS_DIR: &str = "v2/proc-macro/expansions";
+const PROC_MACRO_EXPANSIONS_DIR: &str = "proc-macro/expansions";
+/// Immutable CAS Blaze binary snapshot shelf beneath `<HOME>/.blaze`.
+const BINS_DIR: &str = blaze_paths::home::names::BINS;
 /// Retired legacy directories beneath `<HOME>/.blaze` that this blaze never reads or writes
 /// (layout.rs `Scope::All` retired rows; store.rs `OLD_HOME`).
-const LEGACY_RETIRED_DIRS: [&str; 3] = ["v2/shared", "v2/own", "v2/daemon"];
+const LEGACY_RETIRED_DIRS: [&str; 3] = ["shared", "own", "daemon"];
 /// Scratch temporary directory root (`~/.blaze/t/`) holding `bd-*` / `*-<pid>-*` scratch dirs.
 const SCRATCH_TMP_DIR: &str = "t";
 /// Toolchain shelf root beneath `<HOME>/.blaze`.
-const TOOLCHAIN_DIR: &str = "v2/toolchain";
+const TOOLCHAIN_DIR: &str = blaze_paths::home::names::TOOLCHAIN;
 /// Remaining rebuildable cache directories (never touching `modules/` bootstrap dirs) expired at
 /// [`CACHE_EXPIRY_NS`] (`ROOT_LIFE_NS` = 14 days, matching store root lifetime).
 const CACHE_EXPIRY_DIRS: [&str; 4] = [
-    "v2/build-script/compiled",
-    "v2/build-script/records",
+    "build-script/compiled",
+    "build-script/records",
     BUILD_SCRIPT_FILES_DIR,
-    "v2/sdk-answers",
+    blaze_paths::home::names::SDK_ANSWERS,
 ];
 /// Tightened size caps for auxiliary directories under `<HOME>/.blaze/` so total disk footprint
 /// stays bounded. When a directory exceeds its cap, oldest-mtime entries evict down to 75%.
@@ -839,7 +870,15 @@ impl PidProbe for OsPidProbe {
                 Err(_) => PidState::Unknown,
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            match blaze_sys::windows::threading::is_process_alive(pid) {
+                Ok(true) => PidState::Alive,
+                Ok(false) => PidState::Dead,
+                Err(_) => PidState::Unknown,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = pid;
             PidState::Unknown
@@ -967,7 +1006,7 @@ pub(crate) fn should_sweep_run(
     }
 }
 
-/// Probes whether a live telemetry viewer currently holds `LOCK_SH` on `<HOME>/.blaze/v2/runs/viewer.lock`.
+/// Probes whether a live telemetry viewer currently holds `LOCK_SH` on `<HOME>/.blaze/runs/viewer.lock`.
 /// Fast path: 1 `stat` syscall returning `false` when `viewer.lock` does not exist (never creates it).
 pub(crate) fn viewer_lock_is_held(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> bool {
     let frame = cx.frame();
@@ -1056,6 +1095,28 @@ impl AuxSweepCtx {
                 self.summary.unread_one();
                 None
             }
+        }
+    }
+
+    /// Entry `i`'s modified stamp from an already-fetched [`bstd::fs::Entries`] listing
+    /// (`getattrlistbulk` on macOS, `fstatat` on Linux, disk inode in `Sim`), avoiding a second
+    /// `stat()` syscall per entry. Falls back to [`Self::modified_ns`] only when the listing
+    /// reported [`bstd::fs::EntryKind::Unknown`] so unreadable entries are surfaced and counted
+    /// in `AuxSummary::unread` rather than treated as epoch `0`.
+    fn entry_modified_ns(
+        &mut self,
+        cx: &Cx,
+        blaze_dir: &Dir<ReadWrite>,
+        entries: &bstd::fs::Entries,
+        i: usize,
+        path: &Path,
+    ) -> Option<u64> {
+        use bstd::fs::EntryKind;
+        let look = entries.look(i);
+        match look.kind {
+            EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => Some(look.modified_ns),
+            EntryKind::Gone => None,
+            EntryKind::Unknown => self.modified_ns(cx, blaze_dir, path),
         }
     }
 
@@ -1244,7 +1305,8 @@ pub(crate) fn sweep_aux_with(
 
 /// [`sweep_aux_with`] honoring the store's resolved `cap_bytes`: when `cap_bytes == u64::MAX`
 /// (unlimited via `BLAZE_STORE_MAX_GB=0`, `BLAZE_STORE_MAX_BYTES=0`, or `--max-gb 0`), auxiliary
-/// caches sweep by age only so live `v2/build-script/files` artifacts are never LRU-evicted.
+/// caches sweep by age only so live `build-script/files` artifacts are never LRU-evicted.
+#[allow(dead_code, reason = "called by gc_tests without explicit home_abs")]
 pub(crate) fn sweep_aux_for_budget(
     cx: &Cx,
     blaze_dir: &Dir<ReadWrite>,
@@ -1254,10 +1316,25 @@ pub(crate) fn sweep_aux_for_budget(
     dry_run: bool,
     plant: AuxSweepPlant,
 ) -> AuxSummary {
+    sweep_aux_for_budget_in_home(cx, blaze_dir, None, now_ns, cap_bytes, probe, dry_run, plant)
+}
+
+#[expect(clippy::too_many_arguments, reason = "aux sweep entry parameterized by optional host home for bin shelf retention")]
+pub(crate) fn sweep_aux_for_budget_in_home(
+    cx: &Cx,
+    blaze_dir: &Dir<ReadWrite>,
+    home_abs: Option<&str>,
+    now_ns: u64,
+    cap_bytes: u64,
+    probe: &impl PidProbe,
+    dry_run: bool,
+    plant: AuxSweepPlant,
+) -> AuxSummary {
     if cap_bytes == u64::MAX {
-        sweep_aux_inner(
+        sweep_aux_inner_in_home(
             cx,
             blaze_dir,
+            home_abs,
             now_ns,
             AuxLimits { caps: AuxCaps::UNBOUNDED, ..AuxLimits::DEFAULT },
             0,
@@ -1267,7 +1344,18 @@ pub(crate) fn sweep_aux_for_budget(
             plant,
         )
     } else {
-        sweep_aux_with(cx, blaze_dir, now_ns, probe, dry_run, plant)
+        sweep_aux_inner_in_home(
+            cx,
+            blaze_dir,
+            home_abs,
+            now_ns,
+            AuxLimits::DEFAULT,
+            SOURCES_MAX_BYTES,
+            PROC_MACRO_MAX_BYTES,
+            probe,
+            dry_run,
+            plant,
+        )
     }
 }
 
@@ -1309,6 +1397,22 @@ fn sweep_aux_inner(
     dry_run: bool,
     plant: AuxSweepPlant,
 ) -> AuxSummary {
+    sweep_aux_inner_in_home(cx, blaze_dir, None, now_ns, limits, sources_cap, proc_macro_cap, probe, dry_run, plant)
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal aux sweep entry parameterized by all directory caps and optional home")]
+fn sweep_aux_inner_in_home(
+    cx: &Cx,
+    blaze_dir: &Dir<ReadWrite>,
+    home_abs: Option<&str>,
+    now_ns: u64,
+    limits: AuxLimits,
+    sources_cap: u64,
+    proc_macro_cap: u64,
+    probe: &impl PidProbe,
+    dry_run: bool,
+    plant: AuxSweepPlant,
+) -> AuxSummary {
     let mut ctx = AuxSweepCtx::new(now_ns, limits, sources_cap, proc_macro_cap, dry_run, plant);
     sweep_runs(cx, blaze_dir, probe, &mut ctx);
     sweep_test_tmp(cx, blaze_dir, probe, &mut ctx);
@@ -1341,14 +1445,98 @@ fn sweep_aux_inner(
         sweep_expired_dirs_shared_cap(cx, blaze_dir, &[dir], CACHE_EXPIRY_NS, cap, &mut ctx);
     }
     sweep_toolchain_packs_ctx(cx, blaze_dir, blaze_toolchain::PINNED, &mut ctx);
+    sweep_bin_shelf(cx, blaze_dir, home_abs, &mut ctx);
     ctx.summary
+}
+
+/// Sweeps evicted CAS binary snapshots under `<HOME>/.blaze/bins/`, ALWAYS preserving `current`,
+/// `previous`, and the `DEFAULT_KEEP_RECENT` (5) most recent snapshots as GC roots so rollback
+/// targets are never evicted (`bin_shelf::list_retained_hashes`).
+fn sweep_bin_shelf(cx: &Cx, blaze_dir: &Dir<ReadWrite>, home_abs: Option<&str>, ctx: &mut AuxSweepCtx) {
+    use bstd::fs::EntryKind;
+    if ctx.exhausted() {
+        return;
+    }
+    let Ok(bins_root) = Path::new(BINS_DIR) else {
+        return;
+    };
+    let Ok(Some(entries)) = blaze_dir.entries(cx, &bins_root) else {
+        return;
+    };
+    let limit = entries.len().min(AUX_SWEEP_MOST.min(ctx.limits.max_visits));
+    if !cx.is_simulated()
+        && let Some(home_str) = home_abs
+    {
+        let retained = match crate::bin_shelf::list_retained_hashes(
+            std::path::Path::new(home_str),
+            crate::bin_shelf::DEFAULT_KEEP_RECENT,
+        ) {
+            Ok(list) => list,
+            Err(_) => {
+                ctx.summary.unread_one();
+                return;
+            }
+        };
+        for i in 0..limit {
+            if ctx.exhausted() {
+                break;
+            }
+            if entries.kind(i) != EntryKind::Dir {
+                continue;
+            }
+            let name = entries.name(i);
+            if !crate::bin_shelf::is_snapshot_hash_name(name) {
+                continue;
+            }
+            if retained.binary_search_by(|h| h.as_str().cmp(name)).is_ok() {
+                continue;
+            }
+            let Ok(path) = entries.path(i) else {
+                continue;
+            };
+            let _ = ctx.remove_tree(cx, blaze_dir, &path);
+        }
+        return;
+    }
+
+    // Simulated world fallback (no host symlink path): keep newest `DEFAULT_KEEP_RECENT` 16-hex dirs.
+    let frame = cx.frame();
+    let mut snapshots: blaze_own::Vec<(u64, &str, Path), &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
+    for i in 0..limit {
+        if entries.kind(i) != EntryKind::Dir {
+            continue;
+        }
+        let name = entries.name(i);
+        if !crate::bin_shelf::is_snapshot_hash_name(name) {
+            continue;
+        }
+        let Ok(path) = entries.path(i) else {
+            continue;
+        };
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
+            continue;
+        };
+        snapshots.push((mtime_ns, name, path));
+    }
+    snapshots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+    for (_, _, path) in snapshots.into_iter().skip(crate::bin_shelf::DEFAULT_KEEP_RECENT) {
+        if ctx.exhausted() {
+            break;
+        }
+        let _ = ctx.remove_tree(cx, blaze_dir, &path);
+    }
 }
 
 /// The `v2/runs/` sweep over the real folder: the thin driver of [`sweep_runs_in`], its whole
 /// decision core (rule 14; the DST `gc::tests::runs_dst` drives the same core over a model home).
 fn sweep_runs(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe, ctx: &mut AuxSweepCtx) {
     let viewer_active = viewer_lock_is_held(cx, blaze_dir);
-    let folder = RunsOnDisk { cx, blaze_dir, meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "gc run meta read")) };
+    let folder = RunsOnDisk {
+        cx,
+        blaze_dir,
+        meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "gc run meta read")),
+        listed: core::cell::RefCell::new(None),
+    };
     sweep_runs_in(cx.frame(), &folder, probe, viewer_active, ctx, blaze_own::planted::NoPlant);
 }
 
@@ -1399,11 +1587,12 @@ pub(crate) trait RunsFolder {
     fn remove(&self, name: &str) -> bool;
 }
 
-/// `<HOME>/.blaze/v2/runs/` on the file system.
+/// `<HOME>/.blaze/runs/` on the file system.
 struct RunsOnDisk<'a> {
     cx: &'a Cx,
     blaze_dir: &'a Dir<ReadWrite>,
     meta_buf: core::cell::RefCell<bstd::mem::Bytes<'a>>,
+    listed: core::cell::RefCell<Option<bstd::fs::Entries>>,
 }
 
 impl RunsOnDisk<'_> {
@@ -1428,10 +1617,24 @@ impl RunsFolder for RunsOnDisk<'_> {
                 files.push(RunsFile { name: bstd::mem::format_in!(frame, "{}", entries.name(i)), len: entries.len_of(i) });
             }
         }
+        *self.listed.borrow_mut() = Some(entries);
         Seen::Got(files)
     }
 
     fn stamp(&self, name: &str) -> Seen<Stamp> {
+        use bstd::fs::EntryKind;
+        if let Some(entries) = self.listed.borrow().as_ref()
+            && let Some(i) = entries.find(name)
+        {
+            let look = entries.look(i);
+            match look.kind {
+                EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => {
+                    return Seen::Got(Stamp { modified_ns: look.modified_ns, len: look.len });
+                }
+                EntryKind::Gone => return Seen::Gone,
+                EntryKind::Unknown => {}
+            }
+        }
         let Some(path) = self.path(name) else { return Seen::Failed };
         match self.blaze_dir.stat(self.cx, &path) {
             Ok(Some(stat)) => Seen::Got(Stamp { modified_ns: stat.stamp.modified_ns, len: stat.len }),
@@ -1655,7 +1858,7 @@ fn sweep_test_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe, ct
         let Ok(path) = entries.path(i) else {
             continue;
         };
-        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
         let pid_state = parse_pid_prefix(entries.name(i)).map(|p| probe.probe(p));
@@ -1702,7 +1905,7 @@ fn sweep_scratch_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
         let stale = if dead {
             true
         } else {
-            let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+            let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
                 continue;
             };
             ctx.now_ns.saturating_sub(mtime_ns) >= SCRATCH_STALE_NS
@@ -1722,17 +1925,14 @@ fn sweep_scratch_tmp(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
     }
 }
 
-/// Sweeps retired legacy directories (`v2/shared`, `v2/own`, `v2/daemon`) that this blaze never
-/// reads or writes, checking `EntryKind::Dir` so symlinks are never followed.
+/// Sweeps retired legacy directories (`shared`, `own`, `daemon`) beneath `<HOME>/.blaze` that
+/// this blaze never reads or writes, checking `EntryKind::Dir` so symlinks are never followed.
 fn sweep_legacy_dirs(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx) {
     use bstd::fs::EntryKind;
     if ctx.exhausted() {
         return;
     }
-    let Ok(v2_root) = Path::new("v2") else {
-        return;
-    };
-    let Ok(Some(entries)) = blaze_dir.entries(cx, &v2_root) else {
+    let Ok(entries) = blaze_dir.own_entries(cx) else {
         return;
     };
     let limit = entries.len().min(AUX_SWEEP_MOST.min(ctx.limits.max_visits));
@@ -1783,7 +1983,7 @@ fn sweep_run_records(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx)
             continue;
         };
         let len = entries.len_of(i);
-        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
         if ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS {
@@ -1864,7 +2064,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let Ok(item_path) = items.path(i) else {
                         continue;
                     };
-                    let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                    let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &items, i, &item_path) else {
                         continue;
                     };
                     let pid = items.name(i).parse::<u32>().ok().filter(|p| *p > 0);
@@ -1886,7 +2086,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let Ok(item_path) = items.path(i) else {
                         continue;
                     };
-                    let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                    let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &items, i, &item_path) else {
                         continue;
                     };
                     if ctx.now_ns.saturating_sub(mtime_ns) < CACHE_EXPIRY_NS {
@@ -1922,7 +2122,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                     let mtime_ns = if dead_pid {
                         0
                     } else {
-                        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &item_path) else {
+                        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &items, i, &item_path) else {
                             continue;
                         };
                         mtime_ns
@@ -2001,7 +2201,7 @@ fn sweep_expired_dirs_shared_cap(
             let Ok(path) = entries.path(i) else {
                 continue;
             };
-            let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+            let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
                 continue;
             };
             let expired = ctx.now_ns.saturating_sub(mtime_ns) >= expiry_ns;
@@ -2051,7 +2251,6 @@ pub(crate) fn sweep_toolchain_packs(
 }
 
 fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_toolchain::ToolchainId, ctx: &mut AuxSweepCtx) {
-    use bstd::fs::EntryKind;
     if ctx.exhausted() {
         return;
     }
@@ -2087,7 +2286,6 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         ctx.summary.unread_one();
         return;
     };
-    let mut keep: blaze_own::Vec<[u8; 32], &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
     #[cfg(test)]
     let ignore_active = ctx.plant == AuxSweepPlant::IgnoreActiveToolchain;
     #[cfg(not(test))]
@@ -2095,14 +2293,18 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         let _ = ctx.plant;
         false
     };
-    if !ignore_active {
-        keep.push(pinned.0);
-        for krate in view.crates() {
-            keep.push(krate.pack);
+    let keep = with alloc = blaze_own::Alloc::of(frame) {
+        let mut keep = crate::guarded::Scratch::new();
+        if !ignore_active {
+            keep.push(pinned.0);
+            for krate in view.crates() {
+                keep.push(krate.pack);
+            }
+            keep.sort_unstable();
+            crate::guarded::dedup_sorted(&mut keep);
         }
-        keep.sort_unstable();
-        keep.dedup();
-    }
+        keep
+    };
     let Ok(tc_root) = Path::new(TOOLCHAIN_DIR) else {
         return;
     };
@@ -2127,7 +2329,7 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
         let Ok(path) = entries.path(i) else {
             continue;
         };
-        let Some(mtime_ns) = ctx.modified_ns(cx, blaze_dir, &path) else {
+        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
         if ctx.now_ns.saturating_sub(mtime_ns) < CACHE_EXPIRY_NS {
@@ -2199,15 +2401,18 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = match Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
         let put = |rel: &str, bytes: &[u8]| {
             home.dir().publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No).expect("publish");
         };
 
-        // 1. Legacy retired dirs (`v2/shared`, `v2/own`, `v2/daemon`).
-        put("v2/shared/old.seg", &[1u8; 40]);
-        put("v2/own/old.pack", &[2u8; 40]);
-        put("v2/daemon/1234.sock", &[3u8; 16]);
+        // 1. Legacy retired dirs (`shared`, `own`, `daemon`).
+        put("shared/old.seg", &[1u8; 40]);
+        put("own/old.pack", &[2u8; 40]);
+        put("daemon/1234.sock", &[3u8; 16]);
 
         // 2. Scratch dirs under `~/.blaze/t/`: live PID, dead PID, no-PID `bd-*`, and unrelated file.
         put("t/bd-1001-0/a.o", &[4u8; 32]);
@@ -2217,17 +2422,17 @@ mod unified_gc_tests {
         put("t/bd-orphan/stale.o", &[6u8; 32]);
         put("t/keep.txt", b"not-a-scratch-dir");
 
-        // 3. `v2/sources` (3 x 100B age-ordered) and `v2/proc-macro/{compiled,expansions}` (3 x 100B
-        //    combined age-ordered), plus bootstrap `v2/proc-macro/modules/` (never touched).
-        put("v2/proc-macro/modules/boot.wasm", &[9u8; 100]);
-        put("v2/sources/src-old", &[1u8; 100]);
-        put("v2/proc-macro/compiled/pm-old.cwasm", &[2u8; 100]);
+        // 3. `sources` (3 x 100B age-ordered) and `proc-macro/{compiled,expansions}` (3 x 100B
+        //    combined age-ordered), plus bootstrap `proc-macro/modules/` (never touched).
+        put("proc-macro/modules/boot.wasm", &[9u8; 100]);
+        put("sources/src-old", &[1u8; 100]);
+        put("proc-macro/compiled/pm-old.cwasm", &[2u8; 100]);
         clock.sleep(&cx, Duration::from_millis(50)).expect("sleep 1");
-        put("v2/sources/src-mid", &[3u8; 100]);
-        put("v2/proc-macro/expansions/pm-mid.exp", &[4u8; 100]);
+        put("sources/src-mid", &[3u8; 100]);
+        put("proc-macro/expansions/pm-mid.exp", &[4u8; 100]);
         clock.sleep(&cx, Duration::from_millis(50)).expect("sleep 2");
-        put("v2/sources/src-new", &[5u8; 100]);
-        put("v2/proc-macro/compiled/pm-new.cwasm", &[6u8; 100]);
+        put("sources/src-new", &[5u8; 100]);
+        put("proc-macro/compiled/pm-new.cwasm", &[6u8; 100]);
 
         let now_ns = clock.wall().as_ns();
         let probe = FixedPids(&[1001]);
@@ -2235,26 +2440,26 @@ mod unified_gc_tests {
         // Dry-run mutates nothing.
         let dry = sweep_aux_inner(&cx, home.dir(), now_ns, AuxLimits::DEFAULT, 200, 200, &probe, true, AuxSweepPlant::None);
         assert_eq!(dry.files, 9, "3 legacy + 2 dead scratch + 2 old sources + 2 old proc-macro");
-        assert!(home.dir().stat(&cx, &Path::new("v2/shared/old.seg").expect("p")).expect("s").is_some());
+        assert!(home.dir().stat(&cx, &Path::new("shared/old.seg").expect("p")).expect("s").is_some());
 
         // Real sweep at t=now_ns:
         // - sweeps all 3 legacy dirs;
         // - sweeps dead-PID scratch dirs (`bd-2002-0`, `work-2002-1`), keeps live-PID scratch dirs
         //   (`bd-1001-0`, `work-1001-1`), fresh `bd-orphan`, and `keep.txt`;
-        // - LRU-evicts oldest 2 entries in `v2/sources` (cap 200 -> low 150) and oldest 2 across
-        //   `v2/proc-macro/{compiled,expansions}` (cap 200 -> low 150), keeping newest + modules.
+        // - LRU-evicts oldest 2 entries in `sources` (cap 200 -> low 150) and oldest 2 across
+        //   `proc-macro/{compiled,expansions}` (cap 200 -> low 150), keeping newest + modules.
         let swept = sweep_aux_inner(&cx, home.dir(), now_ns, AuxLimits::DEFAULT, 200, 200, &probe, false, AuxSweepPlant::None);
         assert_eq!(swept.files, 9);
         for gone in [
-            "v2/shared",
-            "v2/own",
-            "v2/daemon",
+            "shared",
+            "own",
+            "daemon",
             "t/bd-2002-0",
             "t/work-2002-1",
-            "v2/sources/src-old",
-            "v2/sources/src-mid",
-            "v2/proc-macro/compiled/pm-old.cwasm",
-            "v2/proc-macro/expansions/pm-mid.exp",
+            "sources/src-old",
+            "sources/src-mid",
+            "proc-macro/compiled/pm-old.cwasm",
+            "proc-macro/expansions/pm-mid.exp",
         ] {
             assert!(home.dir().stat(&cx, &Path::new(gone).expect("p")).expect("s").is_none(), "expected swept: {gone}");
         }
@@ -2263,9 +2468,9 @@ mod unified_gc_tests {
             "t/work-1001-1/b.o",
             "t/bd-orphan/stale.o",
             "t/keep.txt",
-            "v2/sources/src-new",
-            "v2/proc-macro/compiled/pm-new.cwasm",
-            "v2/proc-macro/modules/boot.wasm",
+            "sources/src-new",
+            "proc-macro/compiled/pm-new.cwasm",
+            "proc-macro/modules/boot.wasm",
         ] {
             assert!(home.dir().stat(&cx, &Path::new(kept).expect("p")).expect("s").is_some(), "expected kept: {kept}");
         }
@@ -2279,14 +2484,14 @@ mod unified_gc_tests {
         assert!(home.dir().stat(&cx, &Path::new("t/work-1001-1/b.o").expect("p")).expect("s").is_some(), "live PID scratch survives >24h");
         assert!(home.dir().stat(&cx, &Path::new("t/keep.txt").expect("p")).expect("s").is_some(), "non-scratch file untouched");
 
-        // Past 14d (`CACHE_EXPIRY_NS`): remaining `v2/sources` and `v2/proc-macro/compiled` expire,
-        // while `v2/proc-macro/modules/boot.wasm` and live PID scratch dirs still survive.
+        // Past 14d (`CACHE_EXPIRY_NS`): remaining `sources` and `proc-macro/compiled` expire,
+        // while `proc-macro/modules/boot.wasm` and live PID scratch dirs still survive.
         let after_14d = now_ns.saturating_add(CACHE_EXPIRY_NS).saturating_add(1_000_000_000);
         let expired = sweep_aux_with(&cx, home.dir(), after_14d, &probe, false, AuxSweepPlant::None);
         assert_eq!(expired.files, 2, "expired src-new + pm-new.cwasm swept at 14d");
-        assert!(home.dir().stat(&cx, &Path::new("v2/sources/src-new").expect("p")).expect("s").is_none());
-        assert!(home.dir().stat(&cx, &Path::new("v2/proc-macro/compiled/pm-new.cwasm").expect("p")).expect("s").is_none());
-        assert!(home.dir().stat(&cx, &Path::new("v2/proc-macro/modules/boot.wasm").expect("p")).expect("s").is_some());
+        assert!(home.dir().stat(&cx, &Path::new("sources/src-new").expect("p")).expect("s").is_none());
+        assert!(home.dir().stat(&cx, &Path::new("proc-macro/compiled/pm-new.cwasm").expect("p")).expect("s").is_none());
+        assert!(home.dir().stat(&cx, &Path::new("proc-macro/modules/boot.wasm").expect("p")).expect("s").is_some());
 
         // Planted-bug control (rule 43): ignoring PidState::Alive deletes the 2 live scratch dirs.
         let planted = sweep_aux_with(&cx, home.dir(), after_14d, &probe, false, AuxSweepPlant::IgnorePidAlive);
@@ -2302,7 +2507,10 @@ mod unified_gc_tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = match Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
         let dir = super::ELF_INODE_RECORDS_DIR;
         let put = |name: &str, bytes: &[u8]| {
             let rel = std::format!("{dir}/{name}");
@@ -2332,5 +2540,83 @@ mod unified_gc_tests {
         let expired = sweep_aux_with(&cx, home.dir(), after_14d, &probe, false, AuxSweepPlant::None);
         assert!(expired.files >= 1, "remaining expired elf-inodes-v1 record must be swept");
         assert!(home.dir().stat(&cx, &Path::new(&std::format!("{dir}/new-rec")).expect("p")).expect("s").is_none());
+    }
+
+    #[test]
+    fn entry_modified_ns_and_runs_on_disk_match_stat_via_entries_look() {
+        use super::{RunsFolder, RunsOnDisk, Seen};
+
+        let io = Io::simulated(SimWorld::new(92, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let home = match Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))) {
+            Ok(home) => home,
+            Err(why) => panic!("home failed: {why}"),
+        };
+        let put = |rel: &str, bytes: &[u8]| {
+            home.dir()
+                .publish(&cx, &Path::new(rel).expect("path"), Content::bytes(bytes), Durable::No)
+                .expect("publish");
+        };
+
+        put("sources/oldest", &[1u8; 64]);
+        put("runs/r1.telem", &[2u8; 32]);
+        clock.sleep(&cx, Duration::from_millis(50)).expect("sleep 1");
+        put("sources/newest", &[3u8; 64]);
+        put("runs/r1.meta", b"pid=42\n");
+        put("store/f5s2/head", b"old-head");
+        put("store/.metadata_never_index", b"");
+
+        let now_ns = clock.wall().as_ns();
+        let mut ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, false, AuxSweepPlant::None);
+        let entries = home.dir().entries(&cx, &Path::new("sources").expect("p")).expect("entries").expect("some");
+        assert_eq!(entries.len(), 2);
+        for i in 0..entries.len() {
+            let path = entries.path(i).expect("path");
+            let from_look = ctx.entry_modified_ns(&cx, home.dir(), &entries, i, &path);
+            let from_stat = ctx.modified_ns(&cx, home.dir(), &path);
+            assert_eq!(from_look, from_stat, "Entries::look mtime must equal stat mtime for {}", path.as_str());
+            assert_eq!(from_look, Some(entries.look(i).modified_ns));
+        }
+
+        // RunsOnDisk populates cached Entries in `files()` and serves `stamp()` from `Entries::look`.
+        let runs = RunsOnDisk {
+            cx: &cx,
+            blaze_dir: home.dir(),
+            meta_buf: core::cell::RefCell::new(bstd::mem::Bytes::new_in(cx.frame(), "test runs meta")),
+            listed: core::cell::RefCell::new(None),
+        };
+        let Seen::Got(listed) = runs.files(cx.frame()) else {
+            panic!("expected Seen::Got from RunsOnDisk::files");
+        };
+        assert_eq!(listed.len(), 2);
+        for name in ["r1.telem", "r1.meta"] {
+            let expected = home
+                .dir()
+                .stat(&cx, &Path::new(&std::format!("runs/{name}")).expect("p"))
+                .expect("stat")
+                .expect("exists");
+            assert_eq!(
+                runs.stamp(name),
+                Seen::Got(super::Stamp { modified_ns: expected.stamp.modified_ns, len: expected.len }),
+                "RunsOnDisk::stamp via Entries::look must match stat for {name}"
+            );
+        }
+
+        // `forms::list` uses `Entries::look` for folder & head mtimes and ignores `.metadata_never_index`.
+        let forms_root = match forms::root() {
+            Ok(root) => root,
+            Err(why) => panic!("forms::root failed: {why}"),
+        };
+        let other_forms = match forms::list(&cx, home.dir(), &forms_root) {
+            Ok(forms) => forms,
+            Err(why) => panic!("forms::list failed: {why}"),
+        };
+        assert_eq!(other_forms.len(), 1, ".metadata_never_index must not appear as a legacy store");
+        let f5s2 = other_forms.iter().next().expect("f5s2 form");
+        let dir_st = home.dir().stat(&cx, &Path::new("store/f5s2").expect("p")).expect("stat").expect("dir");
+        let head_st = home.dir().stat(&cx, &Path::new("store/f5s2/head").expect("p")).expect("stat").expect("head");
+        assert_eq!(f5s2.used_ns, dir_st.stamp.modified_ns.max(head_st.stamp.modified_ns));
     }
 }

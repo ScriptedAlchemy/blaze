@@ -72,11 +72,16 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     if index < self.ty.list_len(l) { Some((self.ty.list_get(l, index), 0, index, false)) } else { None }
                 }
                 TyView::Record(schema, l) if name.is_some() => {
-                    if let Some(want) = name
-                        && let Some(at) = self.record_field_index(schema, want)
-                        && at < self.ty.list_len(l)
-                    {
-                        Some((self.ty.list_get(l, at), 0, at, false))
+                    if let Some(want) = name {
+                        if let Some(at) = self.record_field_index(schema, want)
+                            && at < self.ty.list_len(l)
+                        {
+                            Some((self.ty.list_get(l, at), 0, at, false))
+                        } else if let Some((ty, at)) = self.open_record_tail_field(step.ty, want)? {
+                            Some((ty, 0, at, false))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -198,9 +203,14 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     (0..n).find(|&i| Name::of_index(i) == want).map(|i| self.ty.list_get(l, i))
                 }
                 TyView::Record(schema, l) if variant.is_none() => {
-                    self.record_field_index(schema, want)
+                    match self
+                        .record_field_index(schema, want)
                         .filter(|&i| i < self.ty.list_len(l))
                         .map(|i| self.ty.list_get(l, i))
+                    {
+                        Some(ty) => Some(ty),
+                        None => self.open_record_tail_field(here, want)?.map(|(ty, _)| ty),
+                    }
                 }
                 TyView::Adt(k, args) => match self.field_adt(k)? {
                     Some(adt) if adt.kind == AdtKind::Enum && variant.is_none() => {
@@ -283,15 +293,19 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                         // An array is indexed at its own step, so the slice step is never
                         // reached by the builtin case.
                         self.adjust_autoderef(base, &steps, i);
+                        self.check_index_for_soa_bounds(e, base, index, idx)?;
                         return Ok(Flow::Done(elem));
                     }
                     if let Some(tr) = index_trait {
                         let args = self.mk_list(&[step.ty, idx])?;
                         if self.ty.may_hold(Goal::Trait { trait_: tr, args }, &mut self.reads)? {
                             self.register_trait(tr, args, Cause::Expr(e))?;
-                            return Ok(Flow::Done(self.finish_overloaded_index(e, base, &steps, i, tr, args)?));
+                            let out = self.finish_overloaded_index(e, base, &steps, i, tr, args)?;
+                            self.check_index_for_soa_bounds(e, base, index, idx)?;
+                            return Ok(Flow::Done(out));
                         }
                         if let Some(out) = self.try_coerced_index(e, base, index, &steps, i, tr, idx)? {
+                            self.check_index_for_soa_bounds(e, base, index, idx)?;
                             return Ok(Flow::Done(out));
                         }
                     }
@@ -379,7 +393,8 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         })
     }
 
-    /// `builtin_index`: an array or slice by `usize` or an integer variable.
+    /// `builtin_index`: an array or slice by `usize`, an integer variable, or a `LenRefinedIdx`
+    /// (`usize is 0..LEN` interned as `TyView::Pat`).
     fn builtin_index(&mut self, base: Ty, idx: Ty) -> Result<Option<Ty>, Stop> {
         let elem = match self.view(base) {
             TyView::Array(t, _) | TyView::Slice(t) => t,
@@ -389,6 +404,11 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
         let ok = match self.view(idx) {
             TyView::Uint(crate::ids::UintTy::Usize) => true,
             TyView::Infer(Var { kind: VarKind::Int, .. }) => self.unify(idx, usize_)?,
+            TyView::Pat(pat_base, _) => {
+                let resolved = self.ty.shallow_resolve(pat_base);
+                self.decode_len_refined_idx(idx).is_some()
+                    && matches!(self.view(resolved), TyView::Uint(crate::ids::UintTy::Usize))
+            }
             _ => false,
         };
         Ok(if ok { Some(elem) } else { None })

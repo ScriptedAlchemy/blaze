@@ -3,7 +3,7 @@
 //!
 //! Reads the workspace's `Cargo.lock` and its members' manifests from the checkout, every other
 //! package's manifest and files from its record in blaze-fetch's store folder
-//! (`records/<key>`), the toolchain from the shelf (`$HOME/.blaze/v2/toolchain`, the pinned id);
+//! (`records/<key>`), the toolchain from the shelf (`$HOME/.blaze/toolchain`, the pinned id);
 //! makes the unit graph, then [`blaze_world::world`], then resolves every crate's names with
 //! `resolve_crates` once per thread count. `--roots` keeps only the named packages' libraries
 //! and what they depend on (a subset closed under dependencies).
@@ -1138,10 +1138,10 @@ fn print_procs(t: usize, p: &Procs) {
 /// each proc-macro crate registered by its lock identity (registry checksum, a path package's
 /// files, a git commit and folder: the folder from the store's module identities, as the lock
 /// does not say it).
-fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, root: &FsPath, world: &World<'static>, graph: &UnitGraph<'static>, lock: &Lock<'static>, paths: &[blaze_world::CheckoutPath<'static>], places: &mut P, heap: &'static blaze_own::Heap) -> Procs {
+fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, root: &FsPath, world: &World<'static>, graph: &UnitGraph<'static>, lock: &Lock<'static>, paths: &[blaze_world::CheckoutPath<'static>], places: &mut P, heap: &'static blaze_own::Heap, fs_root: &blaze_proc_macro::bstd::fs::Dir<blaze_proc_macro::bstd::fs::ReadWrite>) -> Result<Procs, blaze_proc_macro::bstd::fs::HomeError> {
     use blaze_proc_macro::hook::ProcMacros;
     let runtime: &'static blaze_proc_macro::host::Runtime = Box::leak(Box::new(blaze_proc_macro::host::Runtime::timed(proc_clock, heap).unwrap_or_else(|e| panic!("the proc-macro runtime: {e}"))));
-    let records: &'static blaze_proc_macro::record::DirStore = Box::leak(Box::new(blaze_proc_macro::record::DirStore::new(out)));
+    let records: &'static blaze_proc_macro::record::DirStore = Box::leak(Box::new(blaze_proc_macro::record::DirStore::expansions_under(fs_root, out.to_str().unwrap_or("/"))?));
     let mut procs = ProcMacros::new(blaze_proc_macro::hook::ProcMacrosOpts {
         runtime,
         store: records,
@@ -1191,7 +1191,7 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
         }
     }
     let path_dir = |id: LockId| paths.iter().find(|p| p.id == id).map(|p| root.join(p.dir));
-    let made = blaze_world::procs::register_macro_crates(&mut procs, store, lock, graph, macro_units, path_dir, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
+    let made = blaze_world::procs::register_macro_crates(&mut procs, store, lock, graph, macro_units, "", path_dir, heap.alloc()).unwrap_or_else(|e| panic!("{e}"));
     for (i, why) in &made.unregistered {
         println!("procs         {} {}: not registered: {why:?}", world.crates[*i].package, world.crates[*i].version);
     }
@@ -1219,7 +1219,7 @@ fn procs_of<P: blaze_world::Packages<'static>>(store: &FsPath, out: &FsPath, roo
             Some(&*Vec::leak(list))
         })
         .collect();
-    Procs { procs, keys, editions, packages, exports }
+    Ok(Procs { procs, keys, editions, packages, exports })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1575,7 +1575,12 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-fn main() {
+fn main() -> blaze_proc_macro::bstd::entry::Exit {
+    let heap = blaze_own::Heap::process();
+    blaze_proc_macro::bstd::entry::run_with(blaze_proc_macro::bstd::entry::Os::process(), |cx, io| run_names(cx, io, heap))
+}
+
+fn run_names(cx: &blaze_proc_macro::bstd::cx::Cx, io: blaze_proc_macro::bstd::io::Io, heap: &'static blaze_own::Heap) -> Result<(), blaze_proc_macro::bstd::fs::HomeError> {
     let args: Vec<String> = std::env::args().collect();
     // The example's build identity (D105): its own bytes, from the path it was started by
     // (`args[0]`), read once here and handed to the producers' table below.
@@ -1649,7 +1654,7 @@ fn main() {
     let mut packages = Fetched { store: sources, paths: &paths, lock, alloc: bump };
     // The crate list (blaze-scope's units list) and the toolchain crates it needs.
     let listed: &'static blaze_world::Listed<'static, &'static [u8]> = blaze_own::Box::leak_static(blaze_own::Box::new_in(
-        blaze_world::open_list(&mut DirShelf(format!("{home}/.blaze/v2/toolchain")), blaze_toolchain::PINNED, "aarch64-apple-darwin", graph, lock, &mut packages, bump)
+        blaze_world::open_list(&mut DirShelf(format!("{home}/{}", blaze_paths::home::TOOLCHAIN)), blaze_toolchain::PINNED, "aarch64-apple-darwin", graph, lock, &mut packages, bump)
             .unwrap_or_else(|e| panic!("{e}")),
         g(),
     ));
@@ -1694,22 +1699,26 @@ fn main() {
         println!("{used}");
     }
     // `--procs <module store> --procs-out <dir>`: proc macros run through blaze-proc-macro's hook.
-    let procs: Option<&'static Procs> = flag("--procs").map(|store| {
-        let out = flag("--procs-out").unwrap_or_else(|| panic!("--procs needs --procs-out <dir>"));
-        let procs: &'static Procs = Box::leak(Box::new(procs_of(FsPath::new(&store), FsPath::new(&out), &root, world, graph, lock, &paths, &mut packages, blaze_own::Heap::process())));
+    let procs: Option<&'static Procs> = match flag("--procs") {
+        Some(store) => {
+            let out = flag("--procs-out").unwrap_or_else(|| panic!("--procs needs --procs-out <dir>"));
+            let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
+            let built = procs_of(FsPath::new(&store), FsPath::new(&out), &root, world, graph, lock, &paths, &mut packages, heap, &fs_root)?;
+            let procs: &'static Procs = Box::leak(Box::new(built));
         // Every module compiled or loaded from its compiled record before resolution starts:
         // no worker waits on a compile. With `--records` a module is loaded by the first call
         // a solved crate makes ([`Runtime::load`]): a found crate calls nothing, so a repeat
         // with nothing changed loads none (r19-b: 697.8 ms of a 1069.7 ms run, 0 crates solved).
-        if flag("--records").is_some() {
-            return procs;
+        if flag("--records").is_none() {
+            let workers = threads.iter().copied().max().unwrap_or(1);
+            let started = std::time::Instant::now();
+            let compiled = procs.procs.load_all(workers).unwrap_or_else(|e| panic!("the proc-macro modules: {e}"));
+            println!("procs         {} modules ready on {workers} workers in {:.1} ms, {compiled} compiled", procs.procs.crates().filter(|c| c.2).count(), started.elapsed().as_secs_f64() * 1e3);
         }
-        let workers = threads.iter().copied().max().unwrap_or(1);
-        let started = std::time::Instant::now();
-        let compiled = procs.procs.load_all(workers).unwrap_or_else(|e| panic!("the proc-macro modules: {e}"));
-        println!("procs         {} modules ready on {workers} workers in {:.1} ms, {compiled} compiled", procs.procs.crates().filter(|c| c.2).count(), started.elapsed().as_secs_f64() * 1e3);
-        procs
-    });
+        Some(procs)
+        }
+        None => None,
+    };
     let mut bytes = AVec::new_in(g());
     world.write(&mut bytes);
     let digest = blaze_id::ContentId::of("blaze world example inputs", &bytes);
@@ -2134,19 +2143,6 @@ fn main() {
         for (ns, pkg, ver, n) in by_time.iter().take(15) {
             println!("    {:>9.1} ms  {pkg} {ver}: modules {}, imports {}, unresolved {}, macro paths {}, unresolved {}", *ns as f64 / 1e6, n.modules, n.imports, n.unresolved, n.macro_paths, n.macro_unresolved);
         }
-        // The solver's counters of the slowest crates (blaze-scope `FillStats`): where a fill's
-        // time went, counted in the sans-IO core.
-        let mut order: Vec<usize> = (0..world.crates.len()).collect();
-        order.sort_by(|a, b| took[*b].cmp(&took[*a]));
-        println!("  solver counters (slowest crates):");
-        for &i in order.iter().take(5) {
-            let r = names.krate(i).report;
-            let f = r.fill;
-            println!(
-                "    {} {}: steps {}, reads {}, expansions {}, groups {} (largest {}), passes {}, relax rounds {} (queued {}), plans {} (imports {}, globs {}), lookups {}, agains {} (spared {}), touches {} (parks {}), member nodes {}, stalls {} (items {}, edges {}), events {}, wakes {}",
-                world.crates[i].package, world.crates[i].version, r.steps, r.reads, r.expansions, r.groups, r.largest, f.passes, f.relax_rounds, f.relax_queued, f.plans, f.plan_imports, f.plan_globs, f.lookups, f.agains, f.agains_spared, f.touches, f.parks, f.member_nodes, f.stalls, f.stall_items, f.stall_edges, f.events, f.wakes
-            );
-        }
         if per_crate {
             println!("  per crate:");
             for (ns, pkg, ver, n) in &rows {
@@ -2227,4 +2223,5 @@ fn main() {
     }
     let (files, bytes) = checkout.read_so_far();
     println!("\ncheckout read {files} files, {:.1} MB; peak footprint {:.1} MB; total {:.1} ms", bytes as f64 / 1e6, max_footprint() as f64 / 1e6, ms(t0.elapsed()));
+    Ok(())
 }

@@ -8,7 +8,6 @@ use core::{alloc::Allocator, ops::Range, time::Duration};
 use std::{
     alloc::Global,
     collections::BTreeMap,
-    io::Error as IoError,
     path::{Path, PathBuf},
     process,
 };
@@ -52,6 +51,31 @@ pub struct LocalDir {
     dir: PathBuf,
 }
 
+#[cfg(unix)]
+fn file_read_exact_at(file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(out, at)
+}
+
+#[cfg(windows)]
+fn file_read_exact_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !out.is_empty() {
+        let n = file.seek_read(out, at)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer on positioned read",
+            ));
+        }
+        out = &mut out[n..];
+        at = at.checked_add(n as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "positioned read offset overflow")
+        })?;
+    }
+    Ok(())
+}
+
 impl LocalDir {
     pub fn new(dir: impl Into<PathBuf>) -> LocalDir {
         LocalDir { dir: dir.into() }
@@ -73,9 +97,8 @@ impl LocalDir {
 
     /// `out.len()` bytes at `at` of the segment `digest`: one `pread`.
     fn read_at(&self, digest: &ContentId, at: u64, out: &mut [u8]) -> Result<(), StoreError> {
-        use std::os::unix::fs::FileExt;
         let file = std::fs::File::open(self.path(digest, "seg")).map_err(|e| os("open", "a local source's segment", &e))?;
-        file.read_exact_at(out, at).map_err(|e| os("pread", "a local source's segment", &e))
+        file_read_exact_at(&file, out, at).map_err(|e| os("pread", "a local source's segment", &e))
     }
 }
 
@@ -95,7 +118,16 @@ impl Source for LocalDir {
         for entry in entries {
             let entry = entry.map_err(|e| os("readdir", "a local source's directory", &e))?;
             let name = entry.file_name();
-            if let Some(digest) = name.to_str().and_then(|it| it.strip_suffix(".seg")).and_then(|it| blaze_format::hex::decode::<32>(it).map(ContentId)) {
+            if let Some(stem) = name.to_str().and_then(|it| it.strip_suffix(".seg")) {
+                let digest = match blaze_hex::decode_array::<32>(stem.as_bytes()) {
+                    Ok(bytes) => ContentId(bytes),
+                    Err(
+                        blaze_hex::DecodeError::Length { .. }
+                        | blaze_hex::DecodeError::NotADigit { .. }
+                        | blaze_hex::DecodeError::OddLength { .. }
+                        | blaze_hex::DecodeError::OutputTooSmall(..),
+                    ) => continue,
+                };
                 digests.push((digest, entry.metadata().map_err(|e| os("stat", "a local source's segment", &e))?.len()));
             }
         }
@@ -116,7 +148,7 @@ impl Source for LocalDir {
             }
             let reference = SegmentRef::new(segment, len, described.index_at, described.count).map_err(|why| StoreError::Wire { what: "a local source's segment", why })?;
             for (key, slot) in keys.iter().zip(found.iter_mut()) {
-                if slot.is_some() || key.key.0[..] < head[32..64] || key.key.0[..] > head[64..96] {
+                if slot.is_some() {
                     continue;
                 }
                 let index_at = described.index_at;
@@ -217,10 +249,8 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         let driver = blaze_core::native(root, 2).map_err(|e| os("making the native driver", "the store's root", &e))?;
         let nonce = nonce();
         let spelled = root.as_os_str().as_encoded_bytes();
-        let mut own_root = Vec::with_capacity_in(spelled.len(), alloc.clone());
-        own_root.extend_from_slice(spelled);
-        let mut machine = Vec::with_capacity_in(1, alloc.clone());
-        machine.push(own_root);
+        let mut machine = PlainConfig::empty_machine(alloc.clone());
+        machine.insert(spelled);
         let cfg = PlainConfig {
             dir,
             tags: STORE_TAGS,
@@ -248,7 +278,6 @@ impl<A: Allocator + Clone> Driven<Native, A> {
     /// The record under `key` read into `out` by one `pread` of its proved segment (no mapping
     /// is touched, nothing is checked); its tag, or `None` when no namespace read holds it.
     pub fn get_into(&mut self, key: &Key, out: &mut Vec<u8>) -> Result<Option<Tag>, StoreError> {
-        use std::os::unix::fs::FileExt;
         let Some(found) = self.get(key)? else { return Ok(None) };
         let Some(placed) = self.core.placed(found) else {
             // Put and not yet committed: in memory.
@@ -261,7 +290,7 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         self.open_files()?;
         let file = self.files.get(&placed.file).ok_or(StoreError::Other { what: "a segment mapped and not opened for pread" })?;
         out.resize(placed.len as usize, 0);
-        file.read_exact_at(out, placed.at).map_err(|e| os("pread", "a plain store's segment", &e))?;
+        file_read_exact_at(file, out, placed.at).map_err(|e| os("pread", "a plain store's segment", &e))?;
         Ok(Some(placed.tag))
     }
 
@@ -301,6 +330,13 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// Parallel twin of [`Driven::with`]: verifies large earlier-boot segments through `par`.
     pub fn with_par<P: Par>(driver: D, root: &Path, cfg: PlainConfig<A>, alloc: A, par: &P) -> Result<Driven<D, A>, StoreError> {
         Driven::with_core_par(driver, root, Plain::new(cfg, alloc), par)
+    }
+
+    /// Marks `dir` excluded from Time Machine (`com.apple.metadata:com_apple_backup_excludeItem`)
+    /// and Spotlight (`.metadata_never_index`) on macOS. Read-only and zero-write once already
+    /// set; a no-op on other targets.
+    pub fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
+        exclude_from_backup(dir)
     }
 
     /// [`Driven::with`], its store opened with `plant`.
@@ -541,13 +577,17 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         Ok(found)
     }
 
-    /// Zero-allocation lookup of root `name` in the current manifest followed by a hinted read of
-    /// its root record (probing the root's creation generation before older/larger segments).
+    /// Opens root `name` with its manifest generation as a probe hint and counts a hit
+    /// toward S3-FIFO at the next commit.
     pub fn get_root(&mut self, name: &str) -> Result<Option<Found>, StoreError> {
         let Some((key, generation)) = self.core.root_target(name) else {
             return Ok(None);
         };
-        self.get_hinted(&key, Some(generation))
+        let found = self.get_hinted(&key, Some(generation))?;
+        if found.is_some() {
+            self.core.note_root_hit(name, key);
+        }
+        Ok(found)
     }
 
     /// The NEWEST record under `key` in [`Namespace::LOCAL`] ([`Plain::find_newest`]): what a
@@ -580,7 +620,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// Every row mapped and every parked row checked: whole from now on ([`Plain::map_all`]).
     /// The command asks it once, when the request's first pool task is about to start (the
-    /// handle cannot map); a commit, a compaction slice, a scrub and a fetch ask it first.
+    /// handle cannot map); scrub and fetch also ask it first.
     pub fn map_all(&mut self) -> Result<(), StoreError> {
         self.map_all_par(&Serial)
     }
@@ -682,6 +722,21 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     pub(crate) fn root_through_owned(&mut self, name: &str, indexes: &[Key], life_ns: u64, own: &dyn Fn(&Key) -> bool) -> Result<Key, StoreError> {
         self.root_names_held(name, indexes, own)?;
         self.core.root_through(name, indexes, life_ns)
+    }
+
+    /// Monotonic union twin of [`Driven::root_through_owned`]: validates all indexes are held,
+    /// then queues an atomic union-merge update so concurrent writers updating `name` never drop
+    /// each other's indexes under the flip lock.
+    pub(crate) fn root_through_union_owned(
+        &mut self,
+        name: &str,
+        union: super::core::IndexedRootUnion<'_>,
+        life_ns: u64,
+        own: &dyn Fn(&Key) -> bool,
+    ) -> Result<Key, StoreError> {
+        self.root_names_held(name, union.indexes, own)?;
+        self.root_names_held(name, union.added, own)?;
+        self.core.root_through_union(name, union, life_ns)
     }
 
     pub fn unroot(&mut self, name: &str) {
@@ -826,13 +881,14 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// [`Driven::compact`] at the calling thread's current priority (no [`lower_this_thread`]):
     /// for foreground `blaze gc` or a caller that already manages thread QoS itself.
     pub fn compact_foreground(&mut self, slices: u32) -> Result<Vec<Sliced, A>, StoreError> {
-        self.map_all()?;
         let mut out = Vec::new_in(self.core.alloc().clone());
         for _ in 0..slices {
+            let lost = self.core.report().lost.len();
             if !self.core.compact(&mut self.effects) {
                 return Err(StoreError::Busy { phase: self.core.what() });
             }
             self.run("compacting")?;
+            self.hand_losses(lost);
             let sliced = self.core.take_sliced().ok_or(StoreError::Unfinished { what: "a compaction slice" })?;
             out.push(sliced);
             if !sliced.more || sliced.aborted || (sliced.segments == 0 && sliced.evicted_roots == 0 && sliced.removed == 0 && sliced.orphans == 0) {
@@ -844,8 +900,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// Read-only inspection of what a GC pass would reclaim now ([`Plain::plan_gc`]).
     pub fn plan_gc(&mut self) -> Result<GcPlan, StoreError> {
-        self.map_all()?;
         let now = self.driver.wall_ns();
+        let lost = self.core.report().lost.len();
+        while self.core.map_compact_reach(now, true, &mut self.effects)? {
+            self.run("mapping GC reachability candidates")?;
+        }
+        self.hand_losses(lost);
         self.core.plan_gc(now)
     }
 
@@ -869,14 +929,20 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.set_cap(cap_bytes);
     }
 
+    /// Sets the lifetime stream for records committed through this handle.
+    pub fn set_temperature(&mut self, temperature: super::Temperature) {
+        self.core.set_temperature(temperature);
+    }
+
     /// After the answer: one cleanup slice written with no lock, for the next commit's flip to
     /// name ([`Plain::fold_slice`]), on a lowered thread. Whether one is parked; a slice that
     /// found nothing to do is [`Driven::take_sliced`]'s at once.
     pub fn fold_slice(&mut self) -> Result<bool, StoreError> {
         lower_this_thread()?;
-        self.map_all()?;
+        let lost = self.core.report().lost.len();
         if self.core.fold_slice(&mut self.effects)? {
             self.run("writing a cleanup slice")?;
+            self.hand_losses(lost);
         }
         Ok(self.core.slice_parked())
     }
@@ -913,6 +979,20 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.renew_root(name, life_ns, now)
     }
 
+    /// O(1) lease renewal AND exact-key reliance for an already-live sibling root `name`
+    /// ([`Plain::rely_root`]): restores this process's open-time key atomically under the flip
+    /// lock if concurrent GC evicted it OR a concurrent writer replaced it with another key.
+    pub fn rely_root(&mut self, name: &str, life_ns: u64) -> Renewed {
+        let now = self.driver.wall_ns();
+        self.core.rely_root(name, life_ns, now)
+    }
+
+    /// Whether any root edits or fresh-shortcut relied roots are currently staged for the next
+    /// commit transaction ([`Plain::has_pending_roots`]).
+    pub fn has_pending_roots(&self) -> bool {
+        self.core.has_pending_roots()
+    }
+
     /// O(segments + roots + retired) check of whether compaction or GC housekeeping is due at
     /// `now_ns` ([`Plain::needs_housekeeping`]).
     pub fn needs_housekeeping(&self, now_ns: u64) -> bool {
@@ -940,6 +1020,16 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             self.core.take_committed().ok_or(StoreError::Unfinished { what: "a publication pin" })??;
         }
         Ok(())
+    }
+
+    /// [`Plain::index_beside_presorted`].
+    pub fn index_beside_presorted(&mut self, owner_beside: Key, bytes: &[u8], crc: u32) -> Result<Key, StoreError> {
+        self.core.index_beside_presorted(owner_beside, bytes, crc)
+    }
+
+    /// [`Plain::index_beside_presorted_batch_par`].
+    pub fn index_beside_presorted_batch_par<P: Par>(&mut self, items: &[(Key, &[u8], u32)], par: &P) -> Result<(), StoreError> {
+        self.core.index_beside_presorted_batch_par(items, par)
     }
 
     /// [`Plain::release_lease`].
@@ -1160,7 +1250,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             if described.namespace != namespace {
                 return Err(StoreError::Namespace { found: described.namespace, wanted: namespace });
             }
-            let seg = Segment::of(&described, want.size());
+            let mut seg = Segment::of(&described, want.size());
+            seg.temperature = format::temperature(&bytes);
             let file = FileName::new(&format!("{}/seg-{:016x}", self.core.dir().as_str(), seg.id)).expect("a store's file");
             self.effects.push(Effect::WriteUnsynced { file: file.share(), bytes, tag: EffectTag(OWN_TAGS + i as u64) });
             self.run("writing a fetched segment")?;
@@ -1266,22 +1357,20 @@ impl PidCheck for OsPidCheck {
     fn check_pid(&self, pid: u32) -> PidLiveness {
         #[cfg(unix)]
         {
-            let Ok(pid_i32) = libc::pid_t::try_from(pid) else {
+            let Ok(pid_i32) = i32::try_from(pid) else {
                 return PidLiveness::Unknown;
             };
             if pid_i32 <= 0 {
                 return PidLiveness::Dead;
             }
-            // SAFETY: signal 0 performs only a kernel existence/permission check on positive
-            // `pid_i32` without delivering a signal or touching user memory.
-            let rc = unsafe { libc::kill(pid_i32, 0) };
-            if rc == 0 {
-                return PidLiveness::Alive;
-            }
-            match IoError::last_os_error().raw_os_error() {
-                Some(libc::EPERM) => PidLiveness::Alive,
-                Some(libc::ESRCH) => PidLiveness::Dead,
-                _ => PidLiveness::Unknown,
+            match blaze_sys::posix::signal::kill(pid_i32, 0) {
+                Ok(()) | Err(blaze_sys::Errno::Perm) => PidLiveness::Alive,
+                Err(blaze_sys::Errno::Srch) => PidLiveness::Dead,
+                Err(other) => {
+                    // Any errno other than EPERM/ESRCH (e.g. EINVAL) leaves liveness indeterminate.
+                    let _: blaze_sys::Errno = other;
+                    PidLiveness::Unknown
+                }
             }
         }
         #[cfg(not(unix))]
@@ -1297,7 +1386,7 @@ impl PidCheck for OsPidCheck {
 /// nice 19 and the idle IO class on Linux, both per thread there. One way: an unprivileged
 /// thread cannot raise itself again.
 pub fn lower_this_thread() -> Result<(), StoreError> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     {
         // A class that cannot be read is an error, not "lower it anyway": that could raise a
         // thread already below utility (background) to utility.
@@ -1306,43 +1395,78 @@ pub fn lower_this_thread() -> Result<(), StoreError> {
             return Ok(());
         }
         // SAFETY: one call about the calling thread, no memory passed.
-        let rc = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+        let rc = unsafe { blaze_sys::posix::thread::pthread_set_qos_class_self_np(blaze_sys::posix::proc::QOS_CLASS_UTILITY, 0) };
         if rc != 0 {
             return Err(StoreError::Os { call: "pthread_set_qos_class_self_np(QOS_CLASS_UTILITY)", what: "the calling thread", errno: rc });
         }
     }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: one system call about the calling thread (who 0 is the caller), no memory passed.
-        if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) } != 0 {
-            return Err(os("setpriority(PRIO_PROCESS, 0, 19)", "the calling thread", &std::io::Error::last_os_error()));
+        if let Err(errno) = blaze_sys::posix::proc::set_nice(19) {
+            return Err(StoreError::Os { call: "setpriority(PRIO_PROCESS, 0, 19)", what: "the calling thread", errno: i32::from(errno.raw()) });
         }
-        // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_IDLE = 3 in bits 13 and up.
-        // SAFETY: as above.
-        if unsafe { libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13) } != 0 {
-            return Err(os("ioprio_set(IOPRIO_CLASS_IDLE)", "the calling thread", &std::io::Error::last_os_error()));
+        if let Err(errno) = blaze_sys::linux::task::ioprio_set(blaze_sys::linux::task::IoPriority::IDLE) {
+            return Err(StoreError::Os { call: "ioprio_set(IOPRIO_CLASS_IDLE)", what: "the calling thread", errno: i32::from(errno.raw()) });
         }
     }
     Ok(())
 }
 
-/// Marks `dir` excluded from Time Machine on macOS: the sticky attribute `tmutil addexclusion`
-/// sets (`com.apple.metadata:com_apple_backup_excludeItem`, a binary plist of the string
-/// `com.apple.backupd`), which follows the directory if it moves. `CACHEDIR.TAG` (written by
-/// the first commit) covers the tools that honour it elsewhere.
+/// Marks `dir` excluded from Time Machine and Spotlight on macOS:
+/// 1. The sticky attribute `tmutil addexclusion` sets
+///    (`com.apple.metadata:com_apple_backup_excludeItem`, a binary plist of the string
+///    `com.apple.backupd`), which follows the directory if it moves. Checked first with
+///    `fgetxattr` on a read-only directory descriptor so repeated opens on an already-excluded
+///    directory perform zero APFS metadata write transactions; `setxattr` runs only on `ENOATTR`.
+/// 2. An empty 0-byte `.metadata_never_index` marker file in `dir` so Spotlight (`mds`) skips
+///    indexing the store subtree. Checked first with `symlink_metadata` so repeated opens do
+///    zero writes; created with `create_new(true)` (ignoring `AlreadyExists` races) when absent.
+///
+/// `CACHEDIR.TAG` (written by the first commit) covers the tools that honour it elsewhere.
 fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        const NAME: &core::ffi::CStr =c"com.apple.metadata:com_apple_backup_excludeItem";
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        const NAME: &core::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
         const VALUE: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
-        // A path the system gave holds no NUL; one that does is refused as the kernel would.
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os { call: "setxattr", what: "the plain store's directory (a path with a NUL)", errno: libc::EINVAL })?;
-        // SAFETY: both strings are NUL-terminated and live across the call; `VALUE` is
-        // `VALUE.len()` bytes; position 0, no options.
-        let rc = unsafe { libc::setxattr(path.as_ptr(), NAME.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0) };
-        if rc != 0 {
-            return Err(os("setxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &std::io::Error::last_os_error()));
+        // `<sys/errno.h>` on macOS: `ENOATTR` is 93 (distinct from `ENODATA` = 96).
+        const ENOATTR: i32 = 93;
+        let file = std::fs::File::open(dir).map_err(|e| os("open", "the plain store's directory", &e))?;
+        // SAFETY: `file` is a valid open directory descriptor, `NAME` is NUL-terminated, and
+        // passing a null buffer with size 0 queries the attribute's presence/length without writing.
+        let existing = unsafe {
+            blaze_sys::posix::proc::fgetxattr(file.as_raw_fd(), NAME.as_ptr(), core::ptr::null_mut(), 0, 0, 0)
+        };
+        if existing < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENOATTR) {
+                return Err(os("fgetxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &err));
+            }
+            // A path the system gave holds no NUL; one that does is refused as the kernel would.
+            let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StoreError::Os {
+                call: "setxattr",
+                what: "the plain store's directory (a path with a NUL)",
+                errno: i32::from(blaze_sys::Errno::Inval.raw()),
+            })?;
+            // SAFETY: both strings are NUL-terminated and live across the call; `VALUE` is
+            // `VALUE.len()` bytes; position 0, no options.
+            let rc = unsafe { blaze_sys::posix::proc::setxattr(path.as_ptr(), NAME.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0) };
+            if rc != 0 {
+                return Err(os("setxattr(com.apple.metadata:com_apple_backup_excludeItem)", "the plain store's directory", &std::io::Error::last_os_error()));
+            }
+        }
+        let marker = dir.join(".metadata_never_index");
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&marker) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(os("create(.metadata_never_index)", "the plain store's directory", &err)),
+                }
+            }
+            Err(err) => return Err(os("lstat(.metadata_never_index)", "the plain store's directory", &err)),
         }
     }
     let _ = dir;
@@ -1362,25 +1486,26 @@ fn boot() -> Result<Option<u64>, StoreError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(os("read", "the machine's boot id (/proc/sys/kernel/random/boot_id)", &error)),
     };
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     let id: Option<Vec<u8>> = {
         let mut buf = [0u8; 64];
-        let mut len = buf.len();
-        // SAFETY: the name is NUL-terminated, `buf` is `len` bytes to write, no new value is set.
-        let rc = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), buf.as_mut_ptr().cast(), &mut len, core::ptr::null_mut(), 0) };
-        if rc == 0 {
-            let mut out = Vec::with_capacity_in(len, Global);
-            out.extend_from_slice(&buf[..len]);
-            Some(out)
-        } else {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ENOENT) {
-                return Err(os("sysctlbyname(kern.bootsessionuuid)", "the machine's boot id", &error));
+        match blaze_sys::posix::thread::sysctl_bytes(c"kern.bootsessionuuid", &mut buf) {
+            Ok(Some(len)) => {
+                let mut out = Vec::with_capacity_in(len, Global);
+                out.extend_from_slice(&buf[..len]);
+                Some(out)
             }
-            None
+            Ok(None) => None,
+            Err(errno) => {
+                return Err(StoreError::Os {
+                    call: "sysctlbyname(kern.bootsessionuuid)",
+                    what: "the machine's boot id",
+                    errno: i32::from(errno.raw()),
+                });
+            }
         }
     };
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let id: Option<Vec<u8>> = None;
     let Some(id) = id else { return Ok(None) };
     Ok((!id.is_empty()).then(|| format::id_of("blaze plain store boot 1", &[&id])))
@@ -2103,5 +2228,85 @@ mod par_commit_and_open_dst_tests {
             };
             assert_eq!(par_err_b, serial_err_b, "seed {shuffle_seed}: Case B TwoValues must match Serial");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_backup_exclusion_tests {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::*;
+    use super::super::test_root;
+
+    #[test]
+    fn exclude_from_backup_sets_xattr_and_spotlight_marker_idempotently_and_store_scans_cleanly() {
+        const NAME: &core::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+        const VALUE: &[u8] = b"bplist00_\x10\x11com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+
+        let base = std::env::temp_dir().join(format!(
+            "blaze-cas-exclude-backup-{}-{}",
+            std::process::id(),
+            blaze_core::system_wall_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir test dir");
+
+        // First call sets the Time Machine xattr and creates the 0-byte Spotlight marker.
+        Driven::<Native, Global>::exclude_from_backup(&base).expect("first exclude_from_backup");
+
+        let fd = std::fs::File::open(&base).expect("open dir");
+        let mut buf = [0u8; 128];
+        // SAFETY: `fd` is open, `NAME` is NUL-terminated, `buf` is writable for `buf.len()` bytes.
+        let got = unsafe {
+            blaze_sys::posix::proc::fgetxattr(fd.as_raw_fd(), NAME.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+        };
+        assert_eq!(got, isize::try_from(VALUE.len()).expect("value len"), "Time Machine xattr length must match");
+        assert_eq!(&buf[..VALUE.len()], VALUE, "Time Machine xattr value must match tmutil binary plist");
+
+        let marker = base.join(".metadata_never_index");
+        let meta1 = std::fs::symlink_metadata(&marker).expect("Spotlight marker must exist");
+        assert!(meta1.is_file() && meta1.len() == 0, "Spotlight marker must be an empty regular file");
+        let dir_meta1 = std::fs::symlink_metadata(&base).expect("dir stat 1");
+        let dir_ctime1 = (dir_meta1.ctime(), dir_meta1.ctime_nsec());
+        let marker_ino1 = meta1.ino();
+
+        // Second call is idempotent: succeeds without rewriting the xattr or recreating the marker.
+        Driven::<Native, Global>::exclude_from_backup(&base).expect("second exclude_from_backup");
+        let meta2 = std::fs::symlink_metadata(&marker).expect("Spotlight marker still exists");
+        assert_eq!(meta2.ino(), marker_ino1, "idempotent call must not recreate .metadata_never_index");
+        let dir_meta2 = std::fs::symlink_metadata(&base).expect("dir stat 2");
+        let dir_ctime2 = (dir_meta2.ctime(), dir_meta2.ctime_nsec());
+        assert_eq!(dir_ctime2, dir_ctime1, "idempotent call must skip setxattr metadata write");
+
+        // Opening and committing a real plain store in a directory with `.metadata_never_index`
+        // scans and operates cleanly without tripping unknown-file handling.
+        let root = test_root();
+        let settings = Settings { durable: false, ..Settings::default() };
+        let mut store = Driven::open(&base, &settings, &root).expect("Driven::open with backup exclusion");
+        let plain_marker = base.join("plain/.metadata_never_index");
+        assert!(std::fs::symlink_metadata(&plain_marker).expect("plain marker").is_file());
+        let k = Key(ContentId::of("macos backup exclusion store test", b"k1"));
+        match store.put(k, Namespace::LOCAL, Tag(1), b"hello-excluded-store") {
+            Ok(_) => {}
+            Err(why) => panic!("put failed: {why}"),
+        }
+        match store.commit(&[]) {
+            Ok(_) => {}
+            Err(why) => panic!("commit failed: {why}"),
+        }
+        match store.compact(1) {
+            Ok(_) => {}
+            Err(why) => panic!("compact failed: {why}"),
+        }
+        let found = match store.get(&k) {
+            Ok(Some(found)) => found,
+            Ok(None) => panic!("record missing after commit"),
+            Err(why) => panic!("get failed: {why}"),
+        };
+        assert_eq!(store.got(found).bytes, b"hello-excluded-store");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

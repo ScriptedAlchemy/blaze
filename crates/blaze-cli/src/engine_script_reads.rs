@@ -294,7 +294,7 @@ pub(crate) fn parse(subject: &str, digest: Option<ContentId>) -> Result<Checkout
 }
 
 /// Whether `path` is checkout-relative: `/`-separated, no empty, `.` or `..` part ("" the root).
-fn relative(path: &str) -> bool {
+pub(crate) fn relative(path: &str) -> bool {
     !path.contains('\0') && !path.starts_with('/') && (path.is_empty() || path.split('/').all(|part| !part.is_empty() && part != "." && part != ".."))
 }
 
@@ -446,7 +446,8 @@ pub(crate) fn made<'a>(read: &CheckoutRead, by: Name, tools: &Tools, alloc: Shar
 /// handed (`bytes`), as the sandbox digests a file ([`script_sandbox::file_answer`]), [`NONE`]
 /// when it had nothing. `None`: the path is no checkout-relative one, so no cell names it.
 pub(crate) fn file_read(path: &str, bytes: Option<&[u8]>) -> Option<(Name, ContentId)> {
-    (relative(path) && !path.is_empty()).then(|| (cell_name(ReadKind::File, path), bytes.map_or(NONE, script_sandbox::file_answer)))
+    ((relative(path) || crate::sweep::split_above(path).is_some()) && !path.is_empty())
+        .then(|| (cell_name(ReadKind::File, path), bytes.map_or(NONE, script_sandbox::file_answer)))
 }
 
 /// Pushes onto `out` the leaf rows of the checkout reads the answer still reads: each followed
@@ -552,7 +553,7 @@ pub(crate) fn now(
     }
     let meta = match path.is_empty() {
         true => None,
-        false => root.stat(cx, &Path::new(path)?)?,
+        false => crate::sweep::stat_checkout_entry(cx, root, path)?,
     };
     let is_dir = path.is_empty() || meta.as_ref().is_some_and(|meta| meta.dir);
     if !path.is_empty() && meta.is_none() {
@@ -575,9 +576,9 @@ pub(crate) fn now(
         (_, Some(id)) => Ok((0, stamp, id)),
         (ReadKind::File, None) => {
             let mut bytes = Bytes::new_in(frame, "a file a build script read");
-            match root.read_all(cx, &Path::new(path)?, &mut bytes) {
+            match crate::sweep::read_checkout_file(cx, root, path, &mut bytes) {
                 Ok(_) => Ok((0, stamp, script_sandbox::file_answer(bytes.as_slice()))),
-                Err(error) if error.kind == bstd::fs::FsKind::NotFound => Ok((0, None, NONE)),
+                Err(crate::work::Unread::Fs(error)) if error.kind == bstd::fs::FsKind::NotFound => Ok((0, None, NONE)),
                 Err(error) => Err(error.into()),
             }
         }
@@ -599,11 +600,16 @@ pub(crate) fn settled_path_stamp(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl S
     }
 }
 
-/// A settled stamp proving `answer` from a single `stat(path)` alone (zero TOCTOU):
+/// A settled stamp proving `answer` from `stat(path)` under `stamps` (whose `swept_at_ns()` was
+/// captured before the read occurred, zero TOCTOU):
 /// - `ReadKind::Stat`: `stat_answer(meta.dir, meta.len) == answer`
-/// - `ReadKind::File`: `meta.dir && answer == NOT_A_FILE`
-/// - `ReadKind::Listing`: `!meta.dir && answer == NOT_A_FOLDER`
-/// Returns `None` if `path` is empty, non-relative, missing, unsettled, or disagrees with `answer`.
+/// - `ReadKind::File`: `meta.dir` when `answer == NOT_A_FILE`, `!meta.dir` otherwise
+/// - `ReadKind::Listing`: `!meta.dir` when `answer == NOT_A_FOLDER`, `meta.dir` otherwise
+/// Because `stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns())` requires
+/// `max(mtime_ns, ctime_ns) + granularity_ns < swept_at_ns <= t_read <= t_stat`, any file or
+/// directory modified during or within one clock tick before the request returns `None` and is
+/// re-verified on the next sweep. Returns `None` if `path` is empty, non-relative, missing,
+/// unsettled, or disagrees with `answer`'s kind.
 pub(crate) fn settled_meta_stamp(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -613,24 +619,15 @@ pub(crate) fn settled_meta_stamp(
     path: &str,
     answer: ContentId,
 ) -> Option<Stamp> {
-    if path.is_empty() || !relative(path) || answer == NONE || answer == DENIED {
-        return None;
-    }
-    let is_meta_only = match kind {
-        ReadKind::Stat => true,
-        ReadKind::File => answer == NOT_A_FILE,
-        ReadKind::Listing => answer == NOT_A_FOLDER,
-        ReadKind::Git => return None,
-    };
-    if !is_meta_only {
+    if path.is_empty() || !relative(path) || answer == NONE || answer == DENIED || kind == ReadKind::Git {
         return None;
     }
     let path_obj = Path::new(path).ok()?;
     let meta = root.stat(cx, &path_obj).ok()??;
     let matches = match kind {
         ReadKind::Stat => script_sandbox::stat_answer(meta.dir, meta.len) == answer,
-        ReadKind::File => meta.dir,
-        ReadKind::Listing => !meta.dir,
+        ReadKind::File => (answer == NOT_A_FILE) == meta.dir,
+        ReadKind::Listing => (answer == NOT_A_FOLDER) != meta.dir,
         ReadKind::Git => false,
     };
     if !matches {
@@ -1146,7 +1143,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
             // A discovery row (no newline) asks no status.
             let Some((folder, command)) = path.split_once('\n') else { continue };
             let mut words = [""; MOST_GIT_WORDS];
-            let count = git_words(command, &mut words).ok_or(CliError::Text { what: "a kept git row's command is malformed or exceeds MOST_GIT_WORDS" })?;
+            let count = git_words(command, &mut words).ok_or_else(|| CliError::Text { what: "a kept git row's command is malformed or exceeds MOST_GIT_WORDS" })?;
             let (untracked, all) = match git::question(&words[..count]) {
                 git::Question::Status { untracked, all } => (untracked, all),
                 git::Question::Describe { dirty: true, .. } => (false, false),
@@ -1225,13 +1222,15 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
         };
         let answered = match &self.journal {
             Some(journal) => {
-                let mut paths: AVec<'_, &str> = blaze_own::Vec::new_in(alloc);
+                let mut paths = with alloc = alloc { crate::guarded::Scratch::new() };
                 let covered = journal.covered.as_ref().map(|(since, changed)| {
-                    paths.extend(changed.iter().map(|path| path.as_str()));
+                    with alloc = alloc {
+                        paths.extend_from_iter(changed.iter().map(|path| path.as_str()));
+                    }
                     *since
                 });
                 let proof = covered.map(|since| {
-                    let proof = git::CoveredSince::replayed(since, &paths);
+                    let proof = git::CoveredSince::replayed(since, paths.as_slice());
                     match journal.ignored {
                         Some(folder) => proof.ignoring(folder),
                         None => proof,
@@ -1362,6 +1361,7 @@ impl<'t, 'f> CheckoutSweep<'t, 'f> {
 /// whose existing ancestor components under `root_abs` are all non-symlinks (and `path` itself
 /// is not a broken symlink). Such absent paths can only appear via a write in one of their
 /// watched ancestor directories.
+#[cfg(unix)]
 fn absent_direct(root_abs: &str, path: &str) -> bool {
     use blaze_sys::Errno;
     use blaze_sys::posix::io::CWD;
@@ -1427,6 +1427,13 @@ fn absent_direct(root_abs: &str, path: &str) -> bool {
         }
         end = next + 1;
     }
+    false
+}
+
+/// Conservatively skips the absent-path `DIRECT_PATH` optimization off Unix until native reparse-point
+/// ancestor probing lands in `blaze-sys` (issue `#1389`).
+#[cfg(not(unix))]
+fn absent_direct(_root_abs: &str, _path: &str) -> bool {
     false
 }
 

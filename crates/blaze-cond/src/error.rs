@@ -59,11 +59,7 @@ impl fmt::Display for CondError {
 
 impl core::error::Error for CondError {}
 
-impl From<AllocFailure> for CondError {
-    fn from(failure: AllocFailure) -> CondError {
-        CondError::Alloc(failure)
-    }
-}
+blaze_own::enum_from!(CondError { Alloc(AllocFailure) });
 
 /// Why a space could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,11 +101,7 @@ impl fmt::Display for SpaceError {
 
 impl core::error::Error for SpaceError {}
 
-impl From<AllocFailure> for SpaceError {
-    fn from(failure: AllocFailure) -> SpaceError {
-        SpaceError::Alloc(failure)
-    }
-}
+blaze_own::enum_from!(SpaceError { Alloc(AllocFailure) });
 
 /// Why a condition's portable form was refused on import. `row` counts from 1, as a row's
 /// references do (0 is the constant).
@@ -164,11 +156,7 @@ impl fmt::Display for ImportError {
 
 impl core::error::Error for ImportError {}
 
-impl From<CondError> for ImportError {
-    fn from(e: CondError) -> ImportError {
-        ImportError::Cond(e)
-    }
-}
+blaze_own::enum_from!(ImportError { Cond(CondError) });
 
 /// Why a cfg predicate's text could not be parsed: `at` is a byte offset into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,8 +192,4 @@ impl fmt::Display for ParseError {
 
 impl core::error::Error for ParseError {}
 
-impl From<AllocFailure> for ParseError {
-    fn from(failure: AllocFailure) -> ParseError {
-        ParseError::Alloc(failure)
-    }
-}
+blaze_own::enum_from!(ParseError { Alloc(AllocFailure) });

@@ -699,7 +699,7 @@ fn expect(holds: bool, what: &str) {
 
 /// The registered D11 check crosses from this Rust ledger into the retained Python adapter.
 /// Keep its input/dispatch/status regression here, beside the actual ledger implementation;
-/// harness/v2/test_distributed.py checks that the adapter runs both full acceptance profiles.
+/// harness/test_distributed.py checks that the adapter runs both full acceptance profiles.
 fn distributed_selftest() {
     // Read the checkout being checked, not a build-time copy baked into a cached script.
     let ledger: Ledger = input::parse(DATA, SCRIPT);
@@ -709,7 +709,7 @@ fn distributed_selftest() {
     expect(row.checks.len() == 1, "D11 runs one adapter covering both profiles");
     let check = &row.checks[0];
     expect(
-        check.script == "harness/v2/distributed.py"
+        check.script == "harness/distributed.py"
             && check.command.is_empty()
             && check.takes == owned(&["blaze", "out"]),
         "D11 hands the selected blaze and report path to the distributed adapter",
@@ -728,7 +728,7 @@ fn distributed_selftest() {
     let encoded = dumps(&given);
     expect(
         argv_of(check, &encoded)
-            == ["uv", "run", "--frozen", "python", "harness/v2/distributed.py", encoded.as_str()],
+            == ["uv", "run", "--frozen", "python", "harness/distributed.py", encoded.as_str()],
         "D11 dispatches the registered Python adapter with the ledger's actual input",
     );
     let passed = judged(row, &[(check, 0, String::new())], "abc", "d");

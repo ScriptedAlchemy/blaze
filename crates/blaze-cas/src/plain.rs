@@ -28,20 +28,17 @@
 //!   when another magic stands where a slot begins. A torn slot is reported, and what no whole
 //!   generation names is read from the segments' footers and reported.
 //! - `manifests-<id:016x>`: manifests appended at 16-byte-aligned offsets, a new log past
-//!   4 MiB (the old one retired). A manifest: 0..4 `BLPM`, 4..8 format, 8..16 generation,
-//!   16..20 segments `s`, 20..24 retired `r`, 24..28 roots `t`, 28..32 zero; `s` rows of 80
-//!   (32 digest, 8 file length, 8 index offset, 4 entries, 4 flags: bit 0 held here, bit 1
-//!   published, bit 2 sealed; 8 namespace, 8 generation added, 8 boot written or checked); `r` rows of 24
-//!   (8 id, 4 one for a log, 4 zero, 8 retired at, wall ns); `t` roots (32 key, 8 generation,
-//!   2 name length, name, zeros to 8). A segment's id is the first 8 bytes of its digest.
+//!   4 MiB (the old one retired). A manifest begins with `BLPM` for raw rows or `BLPC` for
+//!   rANS-coded rows, followed by its format and generation. See `format::Manifest::encode`
+//!   for the row layout. A segment's id is the first 8 bytes of its digest.
 //! - `seg-<id:016x>`, written once, never changed, and the wire format of the shared cache as
 //!   it lies (nothing of the machine in it): a 128-byte header (`BLPS`, format u32, namespace
-//!   u64, count u32, zero u32, index offset u64, lowest key, highest key, 32 zero); payloads
+//!   u64, 112 zero bytes); payloads
 //!   from 128 at 16-aligned offsets; `count` sorted 48-byte entries (32 key; 8 place:
 //!   offset/16 in bits 0..40, blaze-keyed's `Tag` (u16) in 40..56, zero in 56..64; 4 length;
-//!   4 CRC-32C of key, tag and payload); a 48-byte footer (`BLPE`, count u32, index offset
-//!   u64, the BLAKE3 digest of every byte before the digest). Format 1 (a kind's byte in bits
-//!   56..64) is refused by name, every file of it, never read as empty. Zero records is a valid
+//!   4 CRC-32C of key, tag and payload); a 48-byte EOF footer (`BLE0` for Cold, `BLE1` for Warm,
+//!   `BLE2` for Hot, then count u32, index offset u64, and the BLAKE3 digest of every byte before
+//!   the digest). Zero records is a valid
 //!   segment (176 bytes). The geometry is blaze-keyed's (`store::{HEADER, FOOTER, ENTRY,
 //!   ALIGN}`); [`seal_segment`] and the commit write it through one function, [`check_segment`]
 //!   reads it. A segment never mixes namespaces; one no manifest names
@@ -57,7 +54,7 @@
 //! head is short or missing is the durable `Effect::Write` of `CACHEDIR.TAG` (core.rs
 //! `HEAD_MAKE` 0), which makes each missing folder of its path, from the top, and syncs each
 //! one's name into its parent (blaze-core `make_parent_durably`): a store three levels down
-//! (`.blaze/v2/store/f5s3`) a fresh home makes whole is as durable as one in a folder its
+//! (`.blaze/store/f5s3`) a fresh home makes whole is as durable as one in a folder its
 //! caller made. Only then is the head made (a Truncate, which then makes no folder), synced,
 //! and its name synced into the store's folder; a SyncDir of a folder makes its CONTENTS'
 //! names durable, never its own, which is why the tag's write comes first. Below that, every
@@ -204,6 +201,12 @@ mod arena_tests;
 #[cfg(test)]
 mod cleanup_tests;
 #[cfg(test)]
+mod concurrent_compact_tests;
+#[cfg(test)]
+mod enospc_gc_tests;
+#[cfg(test)]
+mod frontier_tests;
+#[cfg(test)]
 mod index_tests;
 #[cfg(test)]
 mod beside_tests;
@@ -218,6 +221,8 @@ mod lazy_tests;
 #[cfg(test)]
 mod lock_wait_tests;
 #[cfg(test)]
+mod retry_union_tests;
+#[cfg(test)]
 mod phase_commit_tests;
 #[cfg(test)]
 mod pointer_tests;
@@ -225,6 +230,11 @@ mod pointer_tests;
 mod reserved_tag_tests;
 #[cfg(test)]
 mod root_commit_tests;
+/// Segment-cap rotation & missing-index recovery DSTs.
+#[cfg(test)]
+mod segment_cap_recovery_tests;
+#[cfg(test)]
+mod segment_resurrect_tests;
 #[cfg(test)]
 mod tests;
 
@@ -270,7 +280,7 @@ impl bstd::error::Why for TestIgnore {
 /// long-term fix that deletes this.
 #[cfg(test)]
 #[track_caller]
-pub(crate) fn oracle_text<E: ::core::fmt::Display>(doing: &str, error: E) -> String {
+pub(crate) fn oracle_text<#[blaze::linear] E: ::core::fmt::Display>(doing: &str, #[blaze::consumes] error: E) -> String {
     let text = format!("{doing}: {error}");
     bstd::error::ignored(error, TestIgnore::OracleText);
     text
@@ -287,16 +297,16 @@ pub(crate) fn utf8(bytes: &[u8]) -> Option<&str> {
 }
 
 pub use self::core::{
-    Batch, CACHEDIR_SIGNATURE, CACHEDIR_TAG, CARRY_ROUNDS, CommitDurability, Committed, DEFAULT_MAX_STORE_BYTES, Found, GRACE_NS, GcPlan, Got, INDEX_KEYS_MOST, LEASE_NS, LentRecord, Liveness,
+    Batch, CACHEDIR_SIGNATURE, CACHEDIR_TAG, CARRY_ROUNDS, CommitDurability, Committed, DEFAULT_MAX_STORE_BYTES, Found, GRACE_NS, GcPlan, Got, INDEX_KEYS_MOST, IndexedRootUnion, LEASE_NS, LentRecord, Liveness,
     LockStep, LockWaited, Lost, MIN_MAX_STORE_BYTES, Named, NoPidCheck, POINTER_LEN, PidCheck, PidLiveness, Placed, Plain, PlainConfig, Probe, Probes, PutError, PutPath, ROOT_INDEXES_MOST,
-    ROOT_LIFE_NS, Renewed, Report, SEGMENTS_MOST, SLICE_BYTES, SWEEP_BYTES, Scrubbed, Sliced, TAGS, TOUCH_NS, WATERMARK_HIGH_PCT, WATERMARK_LOW_PCT, WINDOW, beside_key, store_leaf,
+    ROOT_LIFE_NS, Renewed, Report, SEGMENTS_MOST, SLICE_BYTES, SWEEP_BYTES, Scrubbed, SealedIndexProbes, Sliced, TAGS, TOUCH_NS, UNION_ROUNDS, WATERMARK_HIGH_PCT, WATERMARK_LOW_PCT, WINDOW, beside_key, store_leaf,
     watermark_bytes,
 };
 pub use self::arena::Visibility;
 pub use self::lent::{Aligned16, CommittedLend, Lend, Lent, LentCounts, LentError, Misaligned, NotInPlace, PutTally, first_difference};
 pub use self::snapshot::{Proved, SNAPSHOT_SEGMENTS_MOST, Snapshot, SnapshotError};
 pub use self::driven::{Driven, ExclusiveLock, HeadIdentity, LocalDir, OsPidCheck, lower_this_thread};
-pub use self::format::{Described, Entry, FORMAT, FORMS, PlaceName, SEGMENT_DIGEST, SEGMENT_FORMAT, Segment, check_segment, check_segment_par, describe, find_many, record_crc, seal_segment};
+pub use self::format::{Described, Entry, FORMAT, FORMS, PlaceName, SEGMENT_DIGEST, SEGMENT_FORMAT, Segment, Temperature, check_segment, check_segment_par, describe, find_many, footer, footer_head, footer_temperature, header, record_crc, seal_segment};
 pub use self::par::{Par, Serial};
 pub use self::handle::{LANES_MOST, LaneId, PlainStore};
 pub use self::image::{ImageError, Placement, StartupImage};

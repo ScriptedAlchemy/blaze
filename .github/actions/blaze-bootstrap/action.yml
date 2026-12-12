@@ -1,0 +1,28 @@
+name: blaze bootstrap
+description: Install the exact checksum-pinned upstream blaze release used to bootstrap this merged tree
+
+inputs:
+  manifest-path:
+    description: Committed typed bootstrap manifest
+    default: .github/blaze-bootstrap.json
+
+outputs:
+  version:
+    description: Exact installed bootstrap version
+    value: ${{ steps.install.outputs.version }}
+  sha256:
+    description: Verified archive digest
+    value: ${{ steps.install.outputs.sha256 }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        MANIFEST_PATH: ${{ inputs.manifest-path }}
+      run: |
+        set -euo pipefail
+        "$GITHUB_ACTION_PATH/install.sh" "$MANIFEST_PATH"
+        echo "version=$BLAZE_BOOTSTRAP_VERSION" >> "$GITHUB_OUTPUT"
+        echo "sha256=$BLAZE_BOOTSTRAP_SHA256" >> "$GITHUB_OUTPUT"

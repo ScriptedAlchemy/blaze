@@ -1,5 +1,5 @@
 //! sys_imports: blaze-sys references no C-library symbol on Linux, and on macOS imports only the
-//! libSystem symbols tools/ratchets/blaze-sys-libsystem.txt lists (docs/v2/plan/design/end-state.md,
+//! libSystem symbols tools/ratchets/blaze-sys-libsystem.txt lists (docs/plan/design/end-state.md,
 //! D180; the owner's no-C-library decision of 2026-11-20). `DOC` below is what its usage error
 //! prints; it says what is read, what is dropped as Rust's own, and the rule.
 //!
@@ -629,9 +629,8 @@ fn selftest() {
     println!("{SCRIPT} selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+pub(crate) fn run_cli(args: &[String]) {
+    match args {
         [one] if one == "selftest" => selftest(),
         [one] => main_with(&input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -639,6 +638,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

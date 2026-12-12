@@ -24,7 +24,7 @@ pub const TOOLS: [&str; 7] = ["blaze", "clippy", "diagnostic", "miri", "rust_ana
 pub const BLAZE: &str = "blaze";
 
 /// A stage of blaze that reads attributes: the lanes of the extensions ledger
-/// (docs/v2/plan/design/extensions.md, section 5).
+/// (docs/plan/design/extensions.md, section 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     /// The effect summary and its row (`noalloc`, `pure`, `sans_io`, ..).
@@ -74,10 +74,13 @@ const fn known(name: &'static str, planned: Stage) -> KnownAttr {
 /// (2026-11-16), every one known and unchecked today but `args` (rule 83, 2026-11-17),
 /// `capability` and `handle` (two-tier sans-IO firewall, 2026-11-27), `cost` (checked complexity
 /// contracts, 2026-11-27), `linear`, `consumes`, `holds`, `must_handle` (the linearity pass,
-/// 2026-11-27), and `max_state_bytes` and `syscalls` (sans-IO machine state budget and syscall
-/// policy, 2026-11-28). A stage that starts to check one, or the verdict that removes one,
-/// changes its `state` here and nowhere else.
-pub const KNOWN: [KnownAttr; 63] = {
+/// 2026-11-27), `hot_state` (comptime-safe hot-reload state root, 2026-12-02), `immovable`
+/// (immovable self-referential types, 2026-12-02), `pod` and `zeroable` (compiler-verified
+/// plain-old-data, 2026-12-02), `max_state_bytes` and `syscalls` (sans-IO machine state budget
+/// and syscall policy, 2026-11-28), and `coarse_key`, `item_query`, and `pure` (item-grained key
+/// boundary and effect checking, 2026-11-29). A stage that starts to check one, or the verdict
+/// that removes one, changes its `state` here and nowhere else.
+pub const KNOWN: [KnownAttr; 74] = {
     use Stage::*;
     [
         known("answers_request", Effects),
@@ -98,6 +101,10 @@ pub const KNOWN: [KnownAttr; 63] = {
         // `capability-in-sans-io` (blaze-typeck rules/capability.rs), read from `AdtRow::capability`.
         KnownAttr { name: "capability", state: State::Checked(Ownership), planned: Ownership },
         known("checkfree", Proofs),
+        // Coarse/graph-level key type (`#[blaze::coarse_key]` on structs/enums/type aliases):
+        // forbidden directly or transitively in `#[blaze::item_query]` parameters
+        // (`blaze-typeck` rules/capability.rs, `TypeAttrs::COARSE_KEY`).
+        KnownAttr { name: "coarse_key", state: State::Checked(Ownership), planned: Ownership },
         // `linear`, `consumes`, `holds` and `must_handle` (linear.md, errors-must-be-handled.md
         // phase 2): checked by the borrow check's linearity pass (front2 borrow_linear.rs over
         // blaze-flow-lower linear.rs), read from `AdtRow::linear` and `FnQualifiers::consumes`.
@@ -131,7 +138,19 @@ pub const KNOWN: [KnownAttr; 63] = {
         // `#![blaze::host_glue]`: a file that selects the host's own system calls; blaze-lint
         // `host-target-fact` reads it (rules.rs FILE_MARKS).
         known("host_glue", Effects),
+        // Hot-reloadable state root struct (`#[blaze::hot_state]`): lowered into a deterministic
+        // `HotTypeSchema` record (`blaze-build::hot_schema`) agreeing bit-for-bit with comptime
+        // reflection (`bstd::reflect::type_schema_hash_u128::<T>()`).
+        KnownAttr { name: "hot_state", state: State::Checked(Comptime), planned: Comptime },
+        // `#[blaze::immovable]` on ADTs: address-stable immovable value that may be constructed
+        // in place (`let x = ...` or via `&out T`) and borrowed (`&T`/`&mut T`), never moved
+        // after initialization (`blaze-typeck` rules/immovable.rs, `AdtFlags::IMMOVABLE`).
+        KnownAttr { name: "immovable", state: State::Checked(Ownership), planned: Ownership },
         known("invariant", Proofs),
+        // Item-grained query function (`#[blaze::item_query]` on fns): checked by
+        // `coarse-key-in-item-query` (`blaze-typeck` rules/capability.rs, `TypeAttrs::ITEM_QUERY`)
+        // to reject any `#[blaze::coarse_key]` parameter directly or transitively.
+        KnownAttr { name: "item_query", state: State::Checked(Effects), planned: Effects },
         KnownAttr { name: "linear", state: State::Checked(Ownership), planned: Ownership },
         known("lock_checked", Effects),
         // `#[blaze::lock_exception(tried = "published"|"gathered"|"claimed", why = "..")]` on
@@ -153,16 +172,33 @@ pub const KNOWN: [KnownAttr; 63] = {
         known("norefcount", Ownership),
         known("pairs_with", Effects),
         known("pattern_types", Syntax),
+        // Compiler-verified plain-old-data invariant (`#[blaze::pod]` on structs): requires
+        // `#[repr(C)]` or `#[repr(transparent)]`, zero padding bytes, all bit patterns valid,
+        // no pointers/references, no `Drop`, and no interior mutability (`blaze-typeck` rules/pod_check.rs).
+        KnownAttr { name: "pod", state: State::Checked(Proofs), planned: Proofs },
         known("policy", Effects),
         known("program_lifetime", Effects),
-        known("pure", Effects),
+        // `#[blaze::proved(cert = "..")]`: verified proof certificate discharging an `unsafe`
+        // block, `unsafe fn`, or `unsafe impl` (read by `blaze-lint` `unproven-unsafe`).
+        known("proved", Proofs),
+        // `#[blaze::provide]` on `Provide<C>`: capability coercion trait supplying `using` params.
+        KnownAttr { name: "provide", state: State::Checked(Ownership), planned: Ownership },
+        // Pure function (`#[blaze::pure]` on fns): checked by effect analysis (`TypeAttrs::PURE`).
+        KnownAttr { name: "pure", state: State::Checked(Effects), planned: Effects },
         known("query", Proofs),
         known("records", Syntax),
-        known("reflect", Comptime),
+        // Comptime field reflection (`#[blaze::reflect]` on structs/records): emits deterministic
+        // field metadata (`name`, `index`, `offset`, `size`, `align`, `ty_name`, `type_tag`) for
+        // `inline for`, `bstd::ecs::reflect`, and zero-copy schema derivation (`TypeAttrs::REFLECT`).
+        KnownAttr { name: "reflect", state: State::Checked(Comptime), planned: Comptime },
         known("renders_positions", Effects),
         known("sans_io", Effects),
         known("sealed", Traits),
         known("simd", Codegen),
+        // Structure-of-Arrays layout (`#[blaze::soa]` on structs): backed directly by
+        // `blaze_ty::soa_ty::SoaLayoutPlan` (arbitrary arity + `bool` bit-packing) and
+        // `blaze_typeck::rules::soa_bounds::SoaLenEnv` bounds-check elision (`TypeAttrs::SOA`).
+        KnownAttr { name: "soa", state: State::Checked(Comptime), planned: Comptime },
         known("specialization", Traits),
         known("specialization_trait", Traits),
         // `#![blaze::spelling_table = "<why>"]`: a file of spellings the language itself defines;
@@ -173,8 +209,17 @@ pub const KNOWN: [KnownAttr; 63] = {
         KnownAttr { name: "syscalls", state: State::Checked(Effects), planned: Effects },
         known("theorem", Proofs),
         known("trust", Effects),
+        // `#[blaze::trusted_axiom(reason = "..")]`: irreducible FFI or hardware trust boundary
+        // discharging `blaze::unproven_unsafe` (read by `blaze-lint` `unproven-unsafe`).
+        known("trusted_axiom", Proofs),
         known("uniq", Syntax),
+        // `#[blaze::unsafe_proved(..)]`: proof marker discharging an `unsafe` block, `unsafe fn`,
+        // or `unsafe impl` (read by `blaze-lint` `unproven-unsafe`).
+        known("unsafe_proved", Proofs),
         known("views", Syntax),
+        // Compiler-verified all-zeroes bit-pattern validity (`#[blaze::zeroable]` on ADTs):
+        // every field must permit the all-zero bit pattern (`blaze-typeck` rules/pod_check.rs).
+        KnownAttr { name: "zeroable", state: State::Checked(Proofs), planned: Proofs },
     ]
 };
 
@@ -252,6 +297,52 @@ mod tests {
             assert_eq!(
                 KNOWN[usize::from(idx)],
                 KnownAttr { name, state: State::Checked(Stage::Effects), planned: Stage::Effects },
+            );
+        }
+    }
+
+    #[test]
+    fn coarse_key_item_query_and_pure_are_checked_attrs() {
+        let cases = [
+            ("coarse_key", Stage::Ownership),
+            ("item_query", Stage::Effects),
+            ("pod", Stage::Proofs),
+            ("pure", Stage::Effects),
+            ("zeroable", Stage::Proofs),
+        ];
+        for (name, stage) in cases {
+            let BlazeAttr::Known(idx) = classify(name) else {
+                panic!("expected `blaze::{name}` to classify as Known");
+            };
+            assert_eq!(
+                KNOWN[usize::from(idx)],
+                KnownAttr { name, state: State::Checked(stage), planned: stage },
+            );
+        }
+    }
+
+    #[test]
+    fn hot_state_reflect_and_soa_are_checked_comptime_attrs() {
+        for name in ["hot_state", "reflect", "soa"] {
+            let BlazeAttr::Known(idx) = classify(name) else {
+                panic!("expected `blaze::{name}` to classify as Known");
+            };
+            assert_eq!(
+                KNOWN[usize::from(idx)],
+                KnownAttr { name, state: State::Checked(Stage::Comptime), planned: Stage::Comptime },
+            );
+        }
+    }
+
+    #[test]
+    fn proved_trusted_axiom_and_unsafe_proved_are_known_proof_attrs() {
+        for name in ["proved", "trusted_axiom", "unsafe_proved"] {
+            let BlazeAttr::Known(idx) = classify(name) else {
+                panic!("expected `blaze::{name}` to classify as Known");
+            };
+            assert_eq!(
+                KNOWN[usize::from(idx)],
+                KnownAttr { name, state: State::Unchecked, planned: Stage::Proofs },
             );
         }
     }

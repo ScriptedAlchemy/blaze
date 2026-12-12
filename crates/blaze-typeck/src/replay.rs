@@ -157,6 +157,12 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
         Question::MemberUnstable(container, name) => {
             reads.member_unstable(container, name)?;
         }
+        Question::AdtHeader(item) => {
+            reads.adt_header(item)?;
+        }
+        Question::ConstCall(callee) => {
+            reads.const_call(body.owner, callee)?;
+        }
     }
     Ok(Asked::Answered)
 }
@@ -249,6 +255,16 @@ mod tests {
             let_regions: &[],
             let_region_ties: &[],
             loop_marks: &[],
+            for_indices_loops: &[],
+            mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 

@@ -1,4 +1,4 @@
-//! Tier fuzzing (docs/v2/plan/design/backend-next.md, (e)): random LIR programs run through
+//! Tier fuzzing (docs/plan/design/backend-next.md, (e)): random LIR programs run through
 //! every tier, each outcome compared with the reference evaluator's ([`crate::eval`]) on the
 //! built function. The tiers today are the evaluator on the function's record read in place
 //! and on its text form parsed back; a backend reading LIR (the stencils, LLVM) joins as a
@@ -58,7 +58,7 @@ impl Tier for Record {
     }
 
     fn run(&self, view: View<'_>, args: &[Val]) -> Result<Outcome<TestHeap>, String> {
-        let bytes = persist::to_bytes(&view);
+        let bytes = persist::to_bytes_in(&view, TestHeap);
         let aligned = Aligned::copy_from(&bytes);
         let read = persist::read(&aligned).map_err(|why| format!("{why:?}"))?;
         evaluated(read, args)

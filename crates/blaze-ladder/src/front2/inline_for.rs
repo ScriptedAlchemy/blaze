@@ -9,16 +9,17 @@
 //!   (`specialize_generic_inline_fors`), creating a specialized `FnHead` + unrolled `Body` +
 //!   `Checked` and reaching every newly discovered callee.
 
-use core::fmt::Write as _;
-
-use blaze_hash::HashMap;
+use blaze_hash::cap::{Map, Set};
 use blaze_ids::Hasher;
 use blaze_lower::scoped::Prepares;
 use blaze_lower::typeck::{InlineForKind, InlineForSite, TypeckBody};
-use blaze_own::{AString, AVec, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, Rc, Vec as OwnVec};
 use blaze_typeck::{
     self as tc, Checked, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys,
 };
+
+use crate::guarded::{Covariant, format_into};
 
 use super::body::{Body, lower_body_with_text};
 use super::check::{CheckFail, Records, check_body, check_rounds_probe, check_rounds_strict, resolve_instance_full};
@@ -37,7 +38,7 @@ pub const MAX_UNROLL_ROUNDS: usize = 8;
 pub const MAX_SPEC_ROUNDS: usize = 32;
 
 /// Maximum nodes compared/walked in one type traversal (bounds iterative worklists).
-const MAX_TY_WALK: usize = 4096;
+pub(super) const MAX_TY_WALK: usize = 4096;
 
 /// One tabled specialization of a generic `inline for` function on `Front2Program`.
 pub struct SpecRow {
@@ -102,8 +103,11 @@ pub fn subst_typeck_body(
         }
     }
     for site in typeck.inline_fors.iter_mut() {
-        if let InlineForKind::Variants { ty, .. } = &mut site.kind {
-            *ty = tys.subst(*ty, args)?;
+        match &mut site.kind {
+            InlineForKind::Variants { ty, .. } | InlineForKind::Fields { ty, .. } => {
+                *ty = tys.subst(*ty, args)?;
+            }
+            _ => {}
         }
     }
     if let Some(tc::CoroutineKind::Async { output }) = &mut typeck.coroutine {
@@ -123,155 +127,174 @@ pub fn args_equal(
     if a_args.len() != b_args.len() {
         return false;
     }
-    let mut stack: AVec<'_, (PTy, PTy)> = OwnVec::with_capacity_in(a_args.len(), alloc);
-    for (&a, &b) in a_args.iter().zip(b_args.iter()) {
-        stack.push((a, b));
-    }
-    let mut steps = 0usize;
-    while let Some((a, b)) = stack.pop() {
-        steps += 1;
-        if steps > MAX_TY_WALK {
-            return false;
+    with alloc = alloc {
+        let mut stack = Covariant::new(Vec::with_capacity(a_args.len()), alloc);
+        for (&a, &b) in a_args.iter().zip(b_args.iter()) {
+            stack.push((a, b));
         }
-        let (Ok(na), Ok(nb)) = (a_tys.node(a), b_tys.node(b)) else {
-            return false;
-        };
-        let push_lists = |la: List, lb: List, st: &mut AVec<'_, (PTy, PTy)>| -> bool {
-            let (Ok(xs), Ok(ys)) = (a_tys.list(la), b_tys.list(lb)) else {
+        let mut steps = 0usize;
+        while let Some((a, b)) = stack.pop() {
+            steps += 1;
+            if steps > MAX_TY_WALK {
+                return false;
+            }
+            let (Ok(na), Ok(nb)) = (a_tys.node(a), b_tys.node(b)) else {
                 return false;
             };
-            if xs.len() != ys.len() {
-                return false;
-            }
-            for (&x, &y) in xs.iter().zip(ys.iter()) {
-                st.push((x, y));
-            }
-            true
-        };
-        match (na, nb) {
-            (PNode::Bool, PNode::Bool)
-            | (PNode::Char, PNode::Char)
-            | (PNode::Str, PNode::Str)
-            | (PNode::Never, PNode::Never)
-            | (PNode::Infer, PNode::Infer)
-            | (PNode::Error, PNode::Error) => {}
-            (PNode::Int(x), PNode::Int(y)) if x == y => {}
-            (PNode::Uint(x), PNode::Uint(y)) if x == y => {}
-            (PNode::Float(x), PNode::Float(y)) if x == y => {}
-            (PNode::Param(x), PNode::Param(y)) if x == y => {}
-            (PNode::ConstParam(x), PNode::ConstParam(y)) if x == y => {}
-            (PNode::ExAuto(x), PNode::ExAuto(y)) if x == y => {}
-            (PNode::Foreign(x), PNode::Foreign(y)) if x == y => {}
-            (PNode::ConstValue { ty: ta, bits: ba }, PNode::ConstValue { ty: tb, bits: bb })
-                if ba == bb =>
-            {
-                stack.push((ta, tb));
-            }
-            (PNode::Ref(ma, xa), PNode::Ref(mb, xb)) if ma == mb => stack.push((xa, xb)),
-            (PNode::Ptr(ma, xa), PNode::Ptr(mb, xb)) if ma == mb => stack.push((xa, xb)),
-            (PNode::Slice(xa), PNode::Slice(xb)) => stack.push((xa, xb)),
-            (PNode::Array(ea, la), PNode::Array(eb, lb)) => {
-                stack.push((ea, eb));
-                stack.push((la, lb));
-            }
-            (PNode::Tuple(la), PNode::Tuple(lb)) | (PNode::Union(la), PNode::Union(lb)) => {
-                if !push_lists(la, lb, &mut stack) {
+            let push_lists = |la: List, lb: List, st: &mut Vec<(PTy, PTy)>| -> bool {
+                let (Ok(xs), Ok(ys)) = (a_tys.list(la), b_tys.list(lb)) else {
+                    return false;
+                };
+                if xs.len() != ys.len() {
                     return false;
                 }
-            }
-            (PNode::Record(sa, la), PNode::Record(sb, lb)) if sa == sb => {
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                for (&x, &y) in xs.iter().zip(ys.iter()) {
+                    with alloc = alloc {
+                        st.push((x, y));
+                    }
                 }
-            }
-            (PNode::Pat(ba, la), PNode::Pat(bb, lb)) => {
-                stack.push((ba, bb));
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                true
+            };
+            match (na, nb) {
+                (PNode::Bool, PNode::Bool)
+                | (PNode::Char, PNode::Char)
+                | (PNode::Str, PNode::Str)
+                | (PNode::Never, PNode::Never)
+                | (PNode::Infer, PNode::Infer)
+                | (PNode::Error, PNode::Error) => {}
+                (PNode::Int(x), PNode::Int(y)) if x == y => {}
+                (PNode::Uint(x), PNode::Uint(y)) if x == y => {}
+                (PNode::Float(x), PNode::Float(y)) if x == y => {}
+                (PNode::Param(x), PNode::Param(y)) if x == y => {}
+                (PNode::ConstParam(x), PNode::ConstParam(y)) if x == y => {}
+                (PNode::ExAuto(x), PNode::ExAuto(y)) if x == y => {}
+                (PNode::Foreign(x), PNode::Foreign(y)) if x == y => {}
+                (PNode::ConstValue { ty: ta, bits: ba }, PNode::ConstValue { ty: tb, bits: bb })
+                    if ba == bb =>
+                {
+                    stack.push((ta, tb));
                 }
-            }
-            (PNode::Adt(ka, la), PNode::Adt(kb, lb))
-            | (PNode::FnDef(ka, la), PNode::FnDef(kb, lb))
-            | (PNode::Opaque(ka, la), PNode::Opaque(kb, lb))
-            | (PNode::ExTrait(ka, la), PNode::ExTrait(kb, lb))
-                if ka == kb =>
-            {
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                (PNode::Ref(ma, xa), PNode::Ref(mb, xb)) if ma == mb => stack.push((xa, xb)),
+                (PNode::Ptr(ma, xa), PNode::Ptr(mb, xb)) if ma == mb => stack.push((xa, xb)),
+                (PNode::Slice(xa), PNode::Slice(xb)) => stack.push((xa, xb)),
+                (PNode::Array(ea, la), PNode::Array(eb, lb)) => {
+                    stack.push((ea, eb));
+                    stack.push((la, lb));
                 }
-            }
-            (PNode::FnPtr(la, ha), PNode::FnPtr(lb, hb)) if ha == hb => {
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                (PNode::Tuple(la), PNode::Tuple(lb)) | (PNode::Union(la), PNode::Union(lb)) => {
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
                 }
-            }
-            (
-                PNode::Closure { owner: oa, ordinal: ia, args: la },
-                PNode::Closure { owner: ob, ordinal: ib, args: lb },
-            )
-            | (
-                PNode::Coroutine { owner: oa, ordinal: ia, args: la },
-                PNode::Coroutine { owner: ob, ordinal: ib, args: lb },
-            ) if oa == ob && ia == ib => {
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                (PNode::Record(sa, la), PNode::Record(sb, lb)) if sa == sb => {
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
                 }
-            }
-            (
-                PNode::Alias { trait_: ta, name: na, args: la },
-                PNode::Alias { trait_: tb, name: nb, args: lb },
-            ) if ta == tb && na == nb => {
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                (PNode::Pat(ba, la), PNode::Pat(bb, lb)) => {
+                    stack.push((ba, bb));
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
                 }
-            }
-            (PNode::Dynamic(la), PNode::Dynamic(lb)) => {
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                (PNode::Adt(ka, la), PNode::Adt(kb, lb))
+                | (PNode::FnDef(ka, la), PNode::FnDef(kb, lb))
+                | (PNode::Opaque(ka, la), PNode::Opaque(kb, lb))
+                | (PNode::ExTrait(ka, la), PNode::ExTrait(kb, lb))
+                    if ka == kb =>
+                {
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
                 }
-            }
-            (
-                PNode::ExProj { trait_: ta, name: na, args: la, term: xa },
-                PNode::ExProj { trait_: tb, name: nb, args: lb, term: xb },
-            ) if ta == tb && na == nb => {
-                stack.push((xa, xb));
-                if !push_lists(la, lb, &mut stack) {
-                    return false;
+                (PNode::FnPtr(la, ha), PNode::FnPtr(lb, hb)) if ha == hb => {
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
                 }
+                (
+                    PNode::Closure { owner: oa, ordinal: ia, args: la },
+                    PNode::Closure { owner: ob, ordinal: ib, args: lb },
+                )
+                | (
+                    PNode::Coroutine { owner: oa, ordinal: ia, args: la },
+                    PNode::Coroutine { owner: ob, ordinal: ib, args: lb },
+                ) if oa == ob && ia == ib => {
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
+                }
+                (
+                    PNode::Alias { trait_: ta, name: na, args: la },
+                    PNode::Alias { trait_: tb, name: nb, args: lb },
+                ) if ta == tb && na == nb => {
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
+                }
+                (PNode::Dynamic(la), PNode::Dynamic(lb)) => {
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
+                }
+                (
+                    PNode::ExProj { trait_: ta, name: na, args: la, term: xa },
+                    PNode::ExProj { trait_: tb, name: nb, args: lb, term: xb },
+                ) if ta == tb && na == nb => {
+                    stack.push((xa, xb));
+                    if !push_lists(la, lb, &mut stack) {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
-            _ => return false,
         }
+        true
     }
-    true
 }
 
 /// Checks whether `root` in `tys` contains no generic parameters, inference holes, or errors.
 pub fn is_ground_ty(tys: PTys<'_>, root: PTy, alloc: Alloc<'_>) -> bool {
-    let mut stack: AVec<'_, PTy> = OwnVec::with_capacity_in(16, alloc);
-    let mut kids: AVec<'_, PTy> = OwnVec::new_in(alloc);
-    stack.push(root);
-    let mut steps = 0usize;
-    while let Some(at) = stack.pop() {
-        steps += 1;
-        if steps > MAX_TY_WALK {
-            return false;
+    with alloc = alloc {
+        let mut stack = Covariant::new(Vec::with_capacity(16), alloc);
+        let mut kids = Covariant::new(Vec::new(), alloc);
+        stack.push(root);
+        let mut steps = 0usize;
+        while let Some(at) = stack.pop() {
+            steps += 1;
+            if steps > MAX_TY_WALK {
+                return false;
+            }
+            let Ok(node) = tys.node(at) else { return false };
+            if matches!(
+                node,
+                PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::Future(..)
+            ) {
+                return false;
+            }
+            kids.clear();
+            if tys.children_of(node, &mut TypeChildren { out: &mut kids, alloc }).is_err() {
+                return false;
+            }
+            for &c in kids.iter() {
+                stack.push(c);
+            }
         }
-        let Ok(node) = tys.node(at) else { return false };
-        if matches!(
-            node,
-            PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::Future(..)
-        ) {
-            return false;
-        }
-        kids.clear();
-        if tys.children_of(node, &mut kids).is_err() {
-            return false;
-        }
-        for &c in kids.iter() {
-            stack.push(c);
+        true
+    }
+}
+
+struct TypeChildren<'s, 'a> {
+    out: &'s mut Vec<PTy>,
+    alloc: Alloc<'a>,
+}
+
+impl Extend<PTy> for TypeChildren<'_, '_> {
+    fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
+        with alloc = self.alloc {
+            self.out.extend_from_iter(iter);
         }
     }
-    true
 }
 
 /// Copies `root` from `from` into `into`, optionally substituting `Param(i)` / `ConstParam(i)`
@@ -283,125 +306,189 @@ pub fn copy_ty_into(
     subst: Option<&[PTy]>,
     alloc: Alloc<'_>,
 ) -> Option<PTy> {
-    let total = from.len();
-    let mut need: AVec<'_, bool> = OwnVec::with_capacity_in(total, alloc);
-    need.resize(total, false);
-    let mut stack: AVec<'_, PTy> = OwnVec::with_capacity_in(16, alloc);
-    let mut kids: AVec<'_, PTy> = OwnVec::new_in(alloc);
-    stack.push(root);
-    let mut steps = 0usize;
-    while let Some(at) = stack.pop() {
-        steps += 1;
-        if steps > MAX_TY_WALK {
-            return None;
-        }
-        let idx = usize::try_from(at.0).ok()?;
-        let slot = need.get_mut(idx)?;
-        if *slot {
-            continue;
-        }
-        *slot = true;
-        let node = from.node(at).ok()?;
-        kids.clear();
-        from.children_of(node, &mut kids).ok()?;
-        for &c in kids.iter() {
-            stack.push(c);
-        }
-    }
-    let mut mapped: AVec<'_, Option<PTy>> = OwnVec::with_capacity_in(total, alloc);
-    mapped.resize(total, None);
-    for i in 0..total {
-        if !need.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let idx = u32::try_from(i).ok()?;
-        let node = from.node(PTy(idx)).ok()?;
-        let m = |c: PTy, mp: &[Option<PTy>]| -> Option<PTy> {
-            usize::try_from(c.0).ok().and_then(|at| mp.get(at).copied().flatten())
-        };
-        let mut l = |list: List, mp: &[Option<PTy>], out: &mut PortableTys<'static>| -> Option<List> {
+    with alloc = alloc {
+        let total = from.len();
+        let mut need = Covariant::new(Vec::from_elem(false, total), alloc);
+        let mut stack = Covariant::new(Vec::with_capacity(16), alloc);
+        let mut kids = Covariant::new(Vec::new(), alloc);
+        stack.push(root);
+        let mut steps = 0usize;
+        while let Some(at) = stack.pop() {
+            steps += 1;
+            if steps > MAX_TY_WALK {
+                return None;
+            }
+            let idx = usize::try_from(at.0).ok()?;
+            let slot = need.as_mut_slice().get_mut(idx)?;
+            if *slot {
+                continue;
+            }
+            *slot = true;
+            let node = from.node(at).ok()?;
             kids.clear();
-            for &c in from.list(list).ok()? {
-                kids.push(m(c, mp)?);
+            from.children_of(node, &mut TypeChildren { out: &mut kids, alloc }).ok()?;
+            for &c in kids.iter() {
+                stack.push(c);
             }
-            out.intern_list(&kids).ok()
-        };
-        if let PNode::Param(pi) | PNode::ConstParam(pi) = node
-            && let Some(sub) = subst
-        {
-            let p_idx = usize::try_from(pi).ok()?;
-            let &rep = sub.get(p_idx)?;
-            if let Some(slot) = mapped.get_mut(i) {
-                *slot = Some(rep);
-            }
-            continue;
         }
-        let copied = match node {
-            PNode::Infer | PNode::Error | PNode::Future(..) => return None,
-            p @ (PNode::Bool
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Str
-            | PNode::Never
-            | PNode::Param(_)
-            | PNode::ConstParam(_)
-            | PNode::ExAuto(_)
-            | PNode::Foreign(_)) => p,
-            PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty, &mapped)?, bits },
-            PNode::Tuple(a) => PNode::Tuple(l(a, &mapped, into)?),
-            PNode::Record(s, a) => {
-                if let Some(names) = from.record_names(s) {
-                    into.register_record_schema(s, names).ok()?;
-                }
-                let tag = from.record_defaults_tag(PTy(idx));
-                if tag != 0 {
-                    let nl = l(a, &mapped, into)?;
-                    let id = into.intern_record_with_defaults(s, nl, tag).ok()?;
-                    if let Some(slot) = mapped.get_mut(i) {
-                        *slot = Some(id);
+        let mut mapped = Covariant::new(Vec::from_elem(None, total), alloc);
+        for i in 0..total {
+            if !need.as_slice().get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let idx = u32::try_from(i).ok()?;
+            let node = from.node(PTy(idx)).ok()?;
+            let m = |c: PTy, mp: &[Option<PTy>]| -> Option<PTy> {
+                usize::try_from(c.0).ok().and_then(|at| mp.get(at).copied().flatten())
+            };
+            let mut l = |list: List, mp: &[Option<PTy>], out: &mut PortableTys<'static>| -> Option<List> {
+                with alloc = alloc {
+                    kids.clear();
+                    for &c in from.list(list).ok()? {
+                        kids.push(m(c, mp)?);
                     }
-                    continue;
+                    out.intern_list(&kids).ok()
                 }
-                PNode::Record(s, l(a, &mapped, into)?)
+            };
+            if let PNode::Param(pi) | PNode::ConstParam(pi) = node
+                && let Some(sub) = subst
+            {
+                let p_idx = usize::try_from(pi).ok()?;
+                let &rep = sub.get(p_idx)?;
+                if let Some(slot) = mapped.as_mut_slice().get_mut(i) {
+                    *slot = Some(rep);
+                }
+                continue;
             }
-            PNode::Union(a) => PNode::Union(l(a, &mapped, into)?),
-            PNode::Ref(mu, a) => PNode::Ref(mu, m(a, &mapped)?),
-            PNode::Ptr(mu, a) => PNode::Ptr(mu, m(a, &mapped)?),
-            PNode::Array(a, len) => PNode::Array(m(a, &mapped)?, m(len, &mapped)?),
-            PNode::Slice(a) => PNode::Slice(m(a, &mapped)?),
-            PNode::Pat(a, r) => PNode::Pat(m(a, &mapped)?, l(r, &mapped, into)?),
-            PNode::Adt(k, a) => PNode::Adt(k, l(a, &mapped, into)?),
-            PNode::FnDef(k, a) => PNode::FnDef(k, l(a, &mapped, into)?),
-            PNode::FnPtr(a, h) => PNode::FnPtr(l(a, &mapped, into)?, h),
-            PNode::Closure { owner, ordinal, args } => {
-                PNode::Closure { owner, ordinal, args: l(args, &mapped, into)? }
+            let copied = match node {
+                PNode::Infer | PNode::Error | PNode::Future(..) => return None,
+                p @ (PNode::Bool
+                | PNode::Char
+                | PNode::Int(_)
+                | PNode::Uint(_)
+                | PNode::Float(_)
+                | PNode::Str
+                | PNode::Never
+                | PNode::Param(_)
+                | PNode::ConstParam(_)
+                | PNode::ExAuto(_)
+                | PNode::Foreign(_)) => p,
+                PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty, &mapped)?, bits },
+                PNode::Tuple(a) => PNode::Tuple(l(a, &mapped, into)?),
+                PNode::Record(s, a) => {
+                    if let Some(names) = from.record_names(s) {
+                        into.register_record_schema(s, names).ok()?;
+                    }
+                    let tag = from.record_defaults_tag(PTy(idx));
+                    if tag != 0 {
+                        let nl = l(a, &mapped, into)?;
+                        let id = into.intern_record_with_defaults(s, nl, tag).ok()?;
+                        if let Some(slot) = mapped.as_mut_slice().get_mut(i) {
+                            *slot = Some(id);
+                        }
+                        continue;
+                    }
+                    PNode::Record(s, l(a, &mapped, into)?)
+                }
+                PNode::Union(a) => PNode::Union(l(a, &mapped, into)?),
+                PNode::Ref(mu, a) => PNode::Ref(mu, m(a, &mapped)?),
+                PNode::OutRef(a) => PNode::OutRef(m(a, &mapped)?),
+                PNode::Ptr(mu, a) => PNode::Ptr(mu, m(a, &mapped)?),
+                PNode::Array(a, len) => PNode::Array(m(a, &mapped)?, m(len, &mapped)?),
+                PNode::Slice(a) => PNode::Slice(m(a, &mapped)?),
+                PNode::Pat(a, r) => PNode::Pat(m(a, &mapped)?, l(r, &mapped, into)?),
+                PNode::Adt(k, a) => PNode::Adt(k, l(a, &mapped, into)?),
+                PNode::FnDef(k, a) => PNode::FnDef(k, l(a, &mapped, into)?),
+                PNode::FnPtr(a, h) => PNode::FnPtr(l(a, &mapped, into)?, h),
+                PNode::Closure { owner, ordinal, args } => {
+                    PNode::Closure { owner, ordinal, args: l(args, &mapped, into)? }
+                }
+                PNode::Coroutine { owner, ordinal, args } => {
+                    PNode::Coroutine { owner, ordinal, args: l(args, &mapped, into)? }
+                }
+                PNode::Alias { trait_, name, args } => {
+                    PNode::Alias { trait_, name, args: l(args, &mapped, into)? }
+                }
+                PNode::Opaque(k, a) => PNode::Opaque(k, l(a, &mapped, into)?),
+                PNode::Dynamic(a) => PNode::Dynamic(l(a, &mapped, into)?),
+                PNode::ExTrait(k, a) => PNode::ExTrait(k, l(a, &mapped, into)?),
+                PNode::ExProj { trait_, name, args, term } => {
+                    PNode::ExProj { trait_, name, args: l(args, &mapped, into)?, term: m(term, &mapped)? }
+                }
+            };
+            if let Some(slot) = mapped.as_mut_slice().get_mut(i) {
+                *slot = Some(into.intern(copied).ok()?);
             }
-            PNode::Coroutine { owner, ordinal, args } => {
-                PNode::Coroutine { owner, ordinal, args: l(args, &mapped, into)? }
-            }
-            PNode::Alias { trait_, name, args } => {
-                PNode::Alias { trait_, name, args: l(args, &mapped, into)? }
-            }
-            PNode::Opaque(k, a) => PNode::Opaque(k, l(a, &mapped, into)?),
-            PNode::Dynamic(a) => PNode::Dynamic(l(a, &mapped, into)?),
-            PNode::ExTrait(k, a) => PNode::ExTrait(k, l(a, &mapped, into)?),
-            PNode::ExProj { trait_, name, args, term } => {
-                PNode::ExProj { trait_, name, args: l(args, &mapped, into)?, term: m(term, &mapped)? }
-            }
-        };
-        if let Some(slot) = mapped.get_mut(i) {
-            *slot = Some(into.intern(copied).ok()?);
         }
+        usize::try_from(root.0).ok().and_then(|at| mapped.as_slice().get(at).copied().flatten())
     }
-    usize::try_from(root.0).ok().and_then(|at| mapped.get(at).copied().flatten())
 }
 
-/// One field's display name and accessor spelling (e.g. `("hp", "hp")` or `("0", "0")`).
+/// One field's display name, accessor spelling (e.g. `("hp", "hp")` or `("0", "0")`), formatted
+/// concrete type name (e.g. `"u32"`, `"&str"`, `"Point"`), byte size, alignment, and canonical
+/// type tag (e.g. `"u32"`, `"f32"`, `"bool"`, `"str"`, `"struct"`, `"record"`).
 struct FieldSpec<'a> {
-    name: AString<'a>,
-    access: AString<'a>,
+    name: Covariant<'a, String>,
+    access: Covariant<'a, String>,
+    ty_name: Covariant<'a, String>,
+    size: u64,
+    align: u64,
+    type_tag: &'static str,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NeedMeta {
+    ty_name: bool,
+    layout: bool,
+    type_tag: bool,
+    offset: bool,
+}
+
+impl NeedMeta {
+    const ALL: Self = Self { ty_name: true, layout: true, type_tag: true, offset: true };
+
+    fn add(&mut self, kind: TypeFieldKind) {
+        match kind {
+            TypeFieldKind::TyName => self.ty_name = true,
+            TypeFieldKind::Size | TypeFieldKind::Align => self.layout = true,
+            TypeFieldKind::TypeTag => self.type_tag = true,
+            TypeFieldKind::Offset => self.offset = true,
+            TypeFieldKind::Name | TypeFieldKind::Index => {}
+        }
+    }
+
+    fn describe<'n, 'a, 's, S: NamesSource<'n>>(
+        self,
+        r: &Records<'_, 'n, S>,
+        tys: PTys<'_>,
+        ty: Option<PTy>,
+        args: MetaArgsView<'_, 'a>,
+        spelling: Option<&dyn Fn(tc::Name) -> Option<&'s str>>,
+        alloc: Alloc<'a>,
+    ) -> (Covariant<'a, String>, u64, u64, &'static str) {
+        with alloc = alloc {
+            let mut ty_name = Covariant::new(String::new(), alloc);
+            if self.ty_name {
+                if let Some(ty) = ty {
+                    format_pty_name(r, tys, ty, args.names, spelling, &mut ty_name);
+                } else {
+                    ty_name.push('_');
+                }
+            }
+            let (size, align) = ty.filter(|_| self.layout)
+                .map_or((0, 1), |ty| pty_size_align(r, tys, ty, args.layouts));
+            let type_tag = ty.filter(|_| self.type_tag)
+                .map_or("opaque", |ty| pty_type_tag(r, tys, ty, args.tags));
+            (ty_name, size, align, type_tag)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MetaArgsView<'s, 'a> {
+    names: &'s [Covariant<'a, String>],
+    layouts: &'s [(u64, u64)],
+    tags: &'s [&'static str],
 }
 
 /// Structural or nominal aggregate identity (after peeling one `&` / `&mut`).
@@ -412,20 +499,77 @@ enum AggShape {
     Struct(ItemKey),
 }
 
-/// One enum variant's declaration name, constructor shape, and field names (empty for unit,
-/// `"0"`, `"1"`, ... for tuple, declared identifier names for braced).
+/// One enum variant's declaration name, optional `#[blaze::tag("...")]` wire string, constructor
+/// shape, and field names (empty for unit, `"0"`, `"1"`, ... for tuple, declared identifier names
+/// for braced).
 struct EnumVariantSpec<'a> {
-    name: AString<'a>,
+    name: Covariant<'a, String>,
+    tag: Option<Covariant<'a, String>>,
     ctor: tc::CtorKind,
-    fields: AVec<'a, AString<'a>>,
+    fields: Covariant<'a, Vec<Covariant<'a, String>>>,
+}
+
+/// Written names and variant attributes from one head. Owned spellings let the
+/// lowered head's scratch go away.
+struct AdtSpelling {
+    names: Covariant<'static, Map<tc::Name, Covariant<'static, String>>>,
+    tags: Covariant<'static, Vec<Option<Covariant<'static, String>>>>,
+}
+
+impl AdtSpelling {
+    fn get(&self, name: tc::Name) -> Option<&str> {
+        self.names.get().0.get(&name).map(|s| s.as_str())
+    }
+}
+
+type SharedSpelling = Rc<AdtSpelling, Alloc<'static>>;
+type SpellingsByHead = Map<ItemKey, Result<SharedSpelling, EnumRenderError>>;
+
+pub(in crate::front2) struct InlineForSpellings {
+    // The first lookup binds the cache to the head store's long-lived allocator.
+    by_head: Option<Covariant<'static, SpellingsByHead>>,
+}
+
+impl InlineForSpellings {
+    pub(in crate::front2) const fn new() -> Self {
+        Self { by_head: None }
+    }
+}
+
+#[thread_local]
+static ACTIVE_SPELLINGS: core::cell::RefCell<Option<InlineForSpellings>> =
+    core::cell::RefCell::new(None);
+
+/// Lends a lazy program's spellings to the expansion calls made during one front-end request.
+/// The request owns its cache and can nest a different front end on the same thread.
+pub(in crate::front2) fn with_adt_spellings<T>(
+    cache: &mut InlineForSpellings,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore<'a> {
+        cache: &'a mut InlineForSpellings,
+        previous: Option<InlineForSpellings>,
+    }
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let active = ACTIVE_SPELLINGS.replace(self.previous.take());
+            *self.cache = active.expect("inline for spelling scope owns the active cache");
+        }
+    }
+
+    let active = core::mem::replace(cache, InlineForSpellings::new());
+    let previous = ACTIVE_SPELLINGS.replace(Some(active));
+    let _restore = Restore { cache, previous };
+    f()
 }
 
 /// How an enum type is prefixed before `::Variant` in expanded `match` arms.
 enum EnumPrefix<'a> {
     /// `<Type>` (generic param or `Self` substituted via `param_subst`, carrying its type args).
-    Anchored(AString<'a>),
+    Anchored(Covariant<'a, String>),
     /// Bare or crate/extern-qualified path `crate::mod::Enum` (generic args inferred from scrutinee).
-    Path(AString<'a>),
+    Path(Covariant<'a, String>),
 }
 
 /// Returns `true` if `s` is a Rust strict or reserved keyword that must be written `r#{s}`
@@ -488,7 +632,7 @@ fn is_rust_keyword(s: &str) -> bool {
 }
 
 /// Writes `ident` as a valid Rust identifier (`r#{ident}` when `ident` is a keyword).
-fn write_rust_ident(out: &mut AString<'_>, ident: &str) {
+fn write_rust_ident(out: &mut String, ident: &str) using alloc: Alloc<'_> {
     let bare = display_variant_name(ident);
     if is_rust_keyword(bare) {
         out.push_str("r#");
@@ -497,14 +641,14 @@ fn write_rust_ident(out: &mut AString<'_>, ident: &str) {
 }
 
 impl EnumPrefix<'_> {
-    fn write_variant(&self, out: &mut AString<'_>, variant: &str) {
+    fn write_variant(&self, out: &mut String, variant: &str) using alloc: Alloc<'_> {
         match self {
             EnumPrefix::Anchored(ty) => {
-                let _ = write!(out, "<{}>::", ty.as_str());
+                format_into(out, format_args!("<{}>::", ty.as_str()));
                 write_rust_ident(out, variant);
             }
             EnumPrefix::Path(path) => {
-                let _ = write!(out, "{}::", path.as_str());
+                format_into(out, format_args!("{}::", path.as_str()));
                 write_rust_ident(out, variant);
             }
         }
@@ -536,17 +680,22 @@ fn mentions_ident(haystack: &str, ident: &str) -> bool {
 }
 
 /// Writes `s` converted to ASCII lowercase into `out` (UTF-8 safe).
-fn write_ascii_lower(out: &mut AString<'_>, s: &str) {
+fn write_ascii_lower(out: &mut String, s: &str) using alloc: Alloc<'_> {
     for ch in s.chars() {
         out.push(ch.to_ascii_lowercase());
     }
 }
 
-/// Writes `s` converted from PascalCase / camelCase / acronym identifiers into `snake_case`
-/// (UTF-8 safe: preserves non-ASCII characters verbatim).
-/// Examples: `"Inspector"` -> `"inspector"`, `"OnDeleteCascade"` -> `"on_delete_cascade"`,
-/// `"HTTPServer"` -> `"http_server"`, `"F32"` -> `"f32"`.
-fn write_snake_case(out: &mut AString<'_>, s: &str) {
+/// Writes `s` converted from PascalCase / camelCase / acronym identifiers into separated words
+/// using separator `sep` (`'_'` or `'-'`) and ASCII case controlled by `upper` (`false` for
+/// `snake_case` / `kebab-case`, `true` for `SCREAMING_SNAKE_CASE`). Preserves non-ASCII
+/// characters verbatim.
+///
+/// Examples:
+/// - `snake`: `"OnDeleteCascade"` -> `"on_delete_cascade"`, `"HTTPServer"` -> `"http_server"`
+/// - `kebab`: `"OnDeleteCascade"` -> `"on-delete-cascade"`, `"HTTPServer"` -> `"http-server"`
+/// - `screaming`: `"OnDeleteCascade"` -> `"ON_DELETE_CASCADE"`, `"HTTPServer"` -> `"HTTP_SERVER"`
+fn write_separated_case(out: &mut String, s: &str, sep: char, upper: bool) using alloc: Alloc<'_> {
     let mut iter = s.chars().peekable();
     let mut prev: Option<char> = None;
     while let Some(ch) = iter.next() {
@@ -554,19 +703,104 @@ fn write_snake_case(out: &mut AString<'_>, s: &str) {
             if let Some(p) = prev {
                 let next = iter.peek().copied();
                 let boundary = p != '_'
+                    && p != '-'
                     && (p.is_ascii_lowercase()
                         || p.is_ascii_digit()
                         || !p.is_ascii()
                         || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase())));
                 if boundary {
-                    out.push('_');
+                    out.push(sep);
                 }
             }
-            out.push(ch.to_ascii_lowercase());
+            out.push(if upper { ch } else { ch.to_ascii_lowercase() });
+        } else if ch == '_' {
+            out.push(sep);
+        } else if upper && ch.is_ascii_lowercase() {
+            out.push(ch.to_ascii_uppercase());
         } else {
             out.push(ch);
         }
         prev = Some(ch);
+    }
+}
+
+/// Writes `s` converted into `snake_case` via [`write_separated_case`].
+fn write_snake_case(out: &mut String, s: &str) using alloc: Alloc<'_> {
+    write_separated_case(out, s, '_', false);
+}
+
+/// Writes `s` converted into `kebab-case` via [`write_separated_case`].
+fn write_kebab_case(out: &mut String, s: &str) using alloc: Alloc<'_> {
+    write_separated_case(out, s, '-', false);
+}
+
+/// Writes `s` converted into `SCREAMING_SNAKE_CASE` via [`write_separated_case`].
+fn write_screaming_case(out: &mut String, s: &str) using alloc: Alloc<'_> {
+    write_separated_case(out, s, '_', true);
+}
+
+/// Writes `s` escaped for inside a Rust double-quoted string literal (`"..."`).
+fn write_rust_str_escaped(out: &mut String, s: &str) using alloc: Alloc<'_> {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Extracts the string literal argument of `#[blaze::tag("...")]` or `#[blaze::tag = "..."]`.
+fn parse_tag_attr_str<'a>(args: &str, alloc: Alloc<'a>) -> Option<Covariant<'a, String>> {
+    with alloc = alloc {
+        let mut inner = args.trim();
+        if let Some(stripped) = inner.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            inner = stripped.trim();
+        } else if let Some(stripped) = inner.strip_prefix('=') {
+            inner = stripped.trim();
+        }
+        if let Some(body) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let mut out = Covariant::new(String::with_capacity(body.len()), alloc);
+            let mut chars = body.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next()? {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        '0' => out.push('\0'),
+                        other => out.push(other),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            return Some(out);
+        }
+        if let Some(rest) = inner.strip_prefix('r') {
+            let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+            let after_hashes = rest.get(hashes..)?;
+            let body_and_end = after_hashes.strip_prefix('"')?;
+            let end_len = 1 + hashes;
+            if body_and_end.len() < end_len {
+                return None;
+            }
+            let split = body_and_end.len() - end_len;
+            let tail = body_and_end.get(split..)?;
+            if !tail.starts_with('"') || !tail.as_bytes()[1..].iter().all(|&b| b == b'#') {
+                return None;
+            }
+            let body = body_and_end.get(..split)?;
+            let out = Covariant::new(String::from_str(body), alloc);
+            return Some(out);
+        }
+        None
     }
 }
 
@@ -619,10 +853,10 @@ impl EnumRenderError {
             EnumRenderError::ReadRecordBindRange => "could not read enum inline for record pattern binding range",
             EnumRenderError::SliceRecordBind => "could not slice enum inline for record pattern binding",
             EnumRenderError::BadEnumRecordField => {
-                "enum inline for record pattern fields must be drawn from: name, lower, snake, index, payload"
+                "enum inline for record pattern fields must be drawn from: name, lower, snake, kebab, screaming, tag, index, payload"
             }
             EnumRenderError::BadVariantsRecordField => {
-                "variants::<E>() record pattern fields must be drawn from: name, lower, snake, index, value"
+                "variants::<E>() record pattern fields must be drawn from: name, lower, snake, kebab, screaming, tag, index, value"
             }
             EnumRenderError::ReadEnumPat => "could not read enum inline for pattern",
             EnumRenderError::ReadTupleElems => "could not read enum tuple pattern elements",
@@ -638,196 +872,270 @@ impl EnumRenderError {
     }
 }
 
+/// Loads spellings once per defining item. Read the defining text even on a hit so
+/// this body's records cover the dependency.
+fn adt_spelling<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    local: &mut InlineForSpellings,
+    adt_key: ItemKey,
+    is_enum: bool,
+) -> Result<SharedSpelling, EnumRenderError> {
+    let lib = r.keys.library_in(r.names, adt_key).ok_or(EnumRenderError::NoLibraryKey)?;
+    let text = r.names.text_of(lib).ok_or(EnumRenderError::NoSourceText)?.text;
+    head_spelling(r, local, adt_key, lib, text, is_enum, r.store.tys.alloc())
+}
+
+fn head_spelling<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    local: &mut InlineForSpellings,
+    item: ItemKey,
+    lib: blaze_id::ItemKey,
+    text: &'n str,
+    is_enum: bool,
+    alloc: Alloc<'static>,
+) -> Result<SharedSpelling, EnumRenderError> {
+    let mut scoped = ACTIVE_SPELLINGS.borrow_mut();
+    let cache = scoped.as_mut().unwrap_or(local);
+    let by_head = cache.by_head.get_or_insert_with(|| with alloc = alloc {
+        Covariant::new(Map::new(), alloc)
+    });
+    let alloc = by_head.get().1;
+    with alloc = alloc {
+        match by_head.entry(item) {
+            blaze_hash::cap::Entry::Occupied(entry) => {
+                // Replay the crate-wide reads made by signature lowering for this body.
+                if let Some(krate) = r.names.crate_of(lib) {
+                    let _ = r.names.cfg_atoms(krate);
+                    let _ = r.names.has_feature(krate, "cfg_version");
+                    let _ = r.names.edition_of(krate);
+                    let _ = r.names.blaze_extensions(krate);
+                }
+                #[cfg(test)]
+                tests::count(tests::Work::HeadHit);
+                entry.get().clone()
+            }
+            blaze_hash::cap::Entry::Vacant(entry) => {
+                #[cfg(test)]
+                tests::count(tests::Work::Head);
+                let spelling = super::heads::with_lowered(r.names, lib, text, |view| {
+                    let spell = Spelling::of_in(view, r.store.work_alloc())
+                        .map_err(|_| EnumRenderError::SpellVariantNames)?;
+                    let mut names = Covariant::new(Map::with_capacity(view.names.len()), alloc);
+                    for i in 0..view.names.len() {
+                        let Ok(i) = u32::try_from(i) else { break };
+                        let name = tc::Name(view.name(blaze_lower::form::NameIdx(i))
+                            .map_err(|_| EnumRenderError::SpellVariantNames)?);
+                        if let Ok(text) = spell.get(name) {
+                            names.insert(name, Covariant::new(String::from_str(text), alloc));
+                        }
+                    }
+                    let mut tags = Covariant::new(Vec::new(), alloc);
+                    if is_enum {
+                        for &v_node in view.rows(view.list(blaze_lower::head::FIELDS)).unwrap_or(&[]) {
+                            let mut tag = None;
+                            if let Ok(variant) = blaze_lower::Variant::decode(v_node)
+                                && let Ok(attrs) = view.rows(variant.attrs)
+                            {
+                                for &attr_node in attrs {
+                                    if let Ok(attr) = view.attr(attr_node)
+                                        && let Ok(path) = view.text_at(attr.path)
+                                        && matches!(path.trim(), "blaze::tag" | "::blaze::tag")
+                                        && let Ok(args) = view.text_at(attr.args)
+                                        && let Some(parsed) = parse_tag_attr_str(args, alloc)
+                                    {
+                                        tag = Some(parsed);
+                                    }
+                                }
+                            }
+                            tags.push(tag);
+                        }
+                    }
+                    Ok(Rc::new_in(AdtSpelling { names, tags }, alloc))
+                })
+                .map_err(|_| EnumRenderError::HeadLowerFailed)
+                .and_then(|spelling| spelling);
+                entry.insert(spelling.clone());
+                spelling
+            }
+        }
+    }
+}
+
 /// Extracts all variants of an `AdtKind::Enum` in declaration order.
 fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
     adt_key: ItemKey,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, EnumVariantSpec<'a>>, EnumRenderError> {
-    if !r.store.adts.contains_key(&adt_key) {
-        if let Some(lib) = r.keys.library_in(r.names, adt_key) {
-            if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
-                return Err(EnumRenderError::AdtLoadFailed);
-            }
-        }
-    }
-    let Some(adt) = r.store.adts.get(&adt_key) else {
-        return Err(EnumRenderError::AdtUnavailable);
-    };
-    if adt.kind != tc::AdtKind::Enum {
-        return Err(EnumRenderError::NotAnEnum);
-    }
-    if adt.variants.is_empty() {
-        return Ok(OwnVec::new_in(alloc));
-    }
-    let Some(lib) = r.keys.library_in(r.names, adt_key) else {
-        return Err(EnumRenderError::NoLibraryKey);
-    };
-    let Some(it) = r.names.text_of(lib) else {
-        return Err(EnumRenderError::NoSourceText);
-    };
-    let Ok(low) = super::heads::lower_alloc(r.names, lib, it.text, r.store.work_alloc()) else {
-        return Err(EnumRenderError::HeadLowerFailed);
-    };
-    let head_view = low.view();
-    let Ok(head_spell) = Spelling::of(&head_view) else {
-        return Err(EnumRenderError::SpellVariantNames);
-    };
-    let mut variants: AVec<'a, EnumVariantSpec<'a>> =
-        OwnVec::with_capacity_in(adt.variants.len(), alloc);
-    for v in adt.variants.iter() {
-        let Ok(v_text) = head_spell.get(v.name) else {
-            return Err(EnumRenderError::UnspelledVariantName);
-        };
-        let mut name = OwnString::with_capacity_in(v_text.len(), alloc);
-        name.push_str(v_text);
-        let Some(adt_fields) = adt.fields.get(v.fields.range()) else {
-            return Err(EnumRenderError::FieldRangeOutOfBounds);
-        };
-        let mut fields: AVec<'a, AString<'a>> = OwnVec::with_capacity_in(adt_fields.len(), alloc);
-        match v.ctor {
-            tc::CtorKind::Unit => {}
-            tc::CtorKind::Tuple => {
-                for idx in 0..adt_fields.len() {
-                    let mut f_name = OwnString::new_in(alloc);
-                    let _ = write!(f_name, "{idx}");
-                    fields.push(f_name);
-                }
-            }
-            tc::CtorKind::Braces => {
-                for f in adt_fields {
-                    let Ok(f_text) = head_spell.get(f.name) else {
-                        return Err(EnumRenderError::UnspelledFieldName);
-                    };
-                    let mut f_name = OwnString::with_capacity_in(f_text.len(), alloc);
-                    f_name.push_str(f_text);
-                    fields.push(f_name);
+) -> Result<Covariant<'a, Vec<EnumVariantSpec<'a>>>, EnumRenderError> {
+    with alloc = alloc {
+        if !r.store.adts.contains_key(&adt_key) {
+            if let Some(lib) = r.keys.library_in(r.names, adt_key) {
+                if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
+                    return Err(EnumRenderError::AdtLoadFailed);
                 }
             }
         }
-        variants.push(EnumVariantSpec { name, ctor: v.ctor, fields });
+        let Some(adt) = r.store.adts.get(&adt_key) else {
+            return Err(EnumRenderError::AdtUnavailable);
+        };
+        if adt.kind != tc::AdtKind::Enum {
+            return Err(EnumRenderError::NotAnEnum);
+        }
+        if adt.variants.is_empty() {
+            return Ok(Covariant::new(Vec::new(), alloc));
+        }
+        let head_spell = adt_spelling(r, spellings, adt_key, true)?;
+        let mut variants: Covariant<'a, Vec<EnumVariantSpec<'a>>> =
+            Covariant::new(Vec::with_capacity(adt.variants.len()), alloc);
+        for (vi, v) in adt.variants.iter().enumerate() {
+            let Some(v_text) = head_spell.get(v.name) else {
+                return Err(EnumRenderError::UnspelledVariantName);
+            };
+            let name = Covariant::new(String::from_str(v_text), alloc);
+            let tag = head_spell.tags.as_slice().get(vi).and_then(Option::as_ref)
+                .map(|s| Covariant::new(String::from_str(s.as_str()), alloc));
+            let Some(adt_fields) = adt.fields.get(v.fields.range()) else {
+                return Err(EnumRenderError::FieldRangeOutOfBounds);
+            };
+            let mut fields: Covariant<'a, Vec<Covariant<'a, String>>> = Covariant::new(Vec::with_capacity(adt_fields.len()), alloc);
+            match v.ctor {
+                tc::CtorKind::Unit => {}
+                tc::CtorKind::Tuple => {
+                    for idx in 0..adt_fields.len() {
+                        let mut f_name = Covariant::new(String::new(), alloc);
+                        format_into(&mut f_name, format_args!("{idx}"));
+                        fields.push(f_name);
+                    }
+                }
+                tc::CtorKind::Braces => {
+                    for f in adt_fields {
+                        let Some(f_text) = head_spell.get(f.name) else {
+                            return Err(EnumRenderError::UnspelledFieldName);
+                        };
+                        let f_name = Covariant::new(String::from_str(f_text), alloc);
+                        fields.push(f_name);
+                    }
+                }
+            }
+            variants.push(EnumVariantSpec { name, tag, ctor: v.ctor, fields });
+        }
+        Ok(variants)
     }
-    Ok(variants)
 }
 
 /// Computes a valid path prefix (`<E>` / `<Self>` / `crate::...::Enum` / `::dep::...::Enum` / `LocalEnum`)
 /// for matching variants of `adt_key` inside `body`.
 fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
     body: &Body<'n>,
     probe_tys: PTys<'_>,
     inner_ty: PTy,
     adt_key: ItemKey,
     alloc: Alloc<'a>,
 ) -> Option<EnumPrefix<'a>> {
-    // 1. Inside a monomorphized generic body, prefer the in-scope type parameter name (or `Self`)
-    //    so private, block-local, and cross-crate enums resolve cleanly via `<E>::Variant`
-    //    without visibility or cross-crate path issues.
-    if let Some((orig_key, subst_args)) = &body.param_subst {
-        let mut self_matches = false;
-        let mut matched_param: Option<tc::Name> = None;
-        let mut orig_lib_text: Option<(blaze_id::ItemKey, &'n str)> = None;
-        if let Some(orig_head) = r.store.fns.get(orig_key) {
-            match orig_head.self_ {
-                SelfTy::None => {}
-                SelfTy::Trait(_) => {
-                    if let Some(&first) = subst_args.first()
-                        && args_equal(r.store.tys.view(), &[first], probe_tys, &[inner_ty], alloc)
-                    {
-                        self_matches = true;
+    with alloc = alloc {
+        // 1. Inside a monomorphized generic body, prefer the in-scope type parameter name (or `Self`)
+        //    so private, block-local, and cross-crate enums resolve cleanly via `<E>::Variant`
+        //    without visibility or cross-crate path issues.
+        if let Some((orig_key, subst_args)) = &body.param_subst {
+            let mut self_matches = false;
+            let mut matched_param: Option<tc::Name> = None;
+            let mut orig_lib_text: Option<(blaze_id::ItemKey, &'n str)> = None;
+            if let Some(orig_head) = r.store.fns.get(orig_key) {
+                match orig_head.self_ {
+                    SelfTy::None => {}
+                    SelfTy::Trait(_) => {
+                        if let Some(&first) = subst_args.first()
+                            && args_equal(r.store.tys.view(), &[first], probe_tys, &[inner_ty], alloc)
+                        {
+                            self_matches = true;
+                        }
+                    }
+                    SelfTy::Ty(self_ty, _) => {
+                        if let Ok(sub_self) = r.store.tys.subst(self_ty, subst_args)
+                            && args_equal(r.store.tys.view(), &[sub_self], probe_tys, &[inner_ty], alloc)
+                        {
+                            self_matches = true;
+                        }
                     }
                 }
-                SelfTy::Ty(self_ty, _) => {
-                    if let Ok(sub_self) = r.store.tys.subst(self_ty, subst_args)
-                        && args_equal(r.store.tys.view(), &[sub_self], probe_tys, &[inner_ty], alloc)
-                    {
-                        self_matches = true;
+                if !self_matches {
+                    let store_view = r.store.tys.view();
+                    for &(param_name, param_idx) in orig_head.params.iter() {
+                        if let Ok(ix) = usize::try_from(param_idx)
+                            && let Some(&sub_ty) = subst_args.get(ix)
+                            && args_equal(store_view, &[sub_ty], probe_tys, &[inner_ty], alloc)
+                        {
+                            matched_param = Some(param_name);
+                            orig_lib_text = Some((orig_head.lib, orig_head.text));
+                            break;
+                        }
                     }
                 }
             }
-            if !self_matches {
-                let store_view = r.store.tys.view();
-                for &(param_name, param_idx) in orig_head.params.iter() {
-                    if let Ok(ix) = usize::try_from(param_idx)
-                        && let Some(&sub_ty) = subst_args.get(ix)
-                        && args_equal(store_view, &[sub_ty], probe_tys, &[inner_ty], alloc)
-                    {
-                        matched_param = Some(param_name);
-                        orig_lib_text = Some((orig_head.lib, orig_head.text));
-                        break;
-                    }
-                }
-            }
-        }
-        if self_matches {
-            let mut s = OwnString::with_capacity_in(4, alloc);
-            s.push_str("Self");
-            return Some(EnumPrefix::Anchored(s));
-        }
-        if let Some(param_name) = matched_param {
-            let view = body.lowered.view();
-            if let Ok(spell) = Spelling::of(&view)
-                && let Ok(text) = spell.get(param_name)
-            {
-                let mut s = OwnString::with_capacity_in(text.len(), alloc);
-                s.push_str(text);
+            if self_matches {
+                let s = Covariant::new(String::from_str("Self"), alloc);
                 return Some(EnumPrefix::Anchored(s));
             }
-            if let Some((lib, text)) = orig_lib_text
-                && let Ok(low) = super::heads::lower_alloc(r.names, lib, text, r.store.work_alloc())
-            {
-                let head_view = low.view();
-                if let Ok(spell) = Spelling::of(&head_view)
-                    && let Ok(p_text) = spell.get(param_name)
+            if let Some(param_name) = matched_param {
+                let view = body.lowered.view();
+                if let Ok(spell) = Spelling::of(&view)
+                    && let Ok(text) = spell.get(param_name)
                 {
-                    let mut s = OwnString::with_capacity_in(p_text.len(), alloc);
-                    s.push_str(p_text);
+                    let s = Covariant::new(String::from_str(text), alloc);
+                    return Some(EnumPrefix::Anchored(s));
+                }
+                if let Some((lib, text)) = orig_lib_text
+                    && let Ok(spell) = head_spelling(r, spellings, *orig_key, lib, text, false, r.store.tys.alloc())
+                    && let Some(p_text) = spell.get(param_name)
+                {
+                    let s = Covariant::new(String::from_str(p_text), alloc);
                     return Some(EnumPrefix::Anchored(s));
                 }
             }
         }
-    }
 
-    // 2. Concrete enum: use bare name if block-local, else `crate::...::Enum` (same crate)
-    //    or `::krate::...::Enum` (external crate).
-    let lib = r.keys.library_in(r.names, adt_key)?;
-    let name = r.names.name_of(lib)?;
-    if let Some(home) = r.names.home_of(lib) {
-        if r.store.locals.block_owner(home).is_some() {
-            let mut s = OwnString::with_capacity_in(name.len(), alloc);
-            s.push_str(name);
-            return Some(EnumPrefix::Path(s));
-        }
-        if let Some(mod_path) = r.names.module_path(home) {
-            let same_crate = r.names.crate_of(lib) == r.names.crate_of(body.item);
-            let mut buf = OwnString::with_capacity_in(mod_path.len() + name.len() + 8, alloc);
-            if same_crate {
-                buf.push_str("crate");
-                for seg in mod_path
-                    .split("::")
-                    .skip(1)
-                    .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
-                {
-                    buf.push_str("::");
-                    buf.push_str(seg);
-                }
-            } else {
-                for seg in mod_path
-                    .split("::")
-                    .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
-                {
-                    buf.push_str("::");
-                    buf.push_str(seg);
-                }
+        // 2. Concrete enum: use bare name if block-local, else `crate::...::Enum` (same crate)
+        //    or `::krate::...::Enum` (external crate).
+        let lib = r.keys.library_in(r.names, adt_key)?;
+        let name = r.names.name_of(lib)?;
+        if let Some(home) = r.names.home_of(lib) {
+            if r.store.locals.block_owner(home).is_some() {
+                let s = Covariant::new(String::from_str(name), alloc);
+                return Some(EnumPrefix::Path(s));
             }
-            buf.push_str("::");
-            buf.push_str(name);
-            return Some(EnumPrefix::Path(buf));
+            if let Some(mod_path) = r.names.module_path(home) {
+                let same_crate = r.names.crate_of(lib) == r.names.crate_of(body.item);
+                let mut buf = Covariant::new(String::with_capacity(mod_path.len() + name.len() + 8), alloc);
+                if same_crate {
+                    buf.push_str("crate");
+                    for seg in mod_path
+                        .split("::")
+                        .skip(1)
+                        .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
+                    {
+                        buf.push_str("::");
+                        buf.push_str(seg);
+                    }
+                } else {
+                    for seg in mod_path
+                        .split("::")
+                        .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
+                    {
+                        buf.push_str("::");
+                        buf.push_str(seg);
+                    }
+                }
+                buf.push_str("::");
+                buf.push_str(name);
+                return Some(EnumPrefix::Path(buf));
+            }
         }
+        let s = Covariant::new(String::from_str(name), alloc);
+        Some(EnumPrefix::Path(s))
     }
-    let mut s = OwnString::with_capacity_in(name.len(), alloc);
-    s.push_str(name);
-    Some(EnumPrefix::Path(s))
 }
 
 /// Classification of an `inline for` iterable's type.
@@ -835,153 +1143,843 @@ enum IterKind<'a> {
     /// Depends on a generic type parameter (`T`, `&T`, `&mut T`): defer to monomorphic specialization.
     Generic,
     /// Concrete record, tuple, or single-variant struct (optionally behind `&` or `&mut`).
-    Concrete { shape: AggShape, ref_mutbl: Option<Mutbl>, fields: AVec<'a, FieldSpec<'a>> },
+    Concrete { shape: AggShape, ref_mutbl: Option<Mutbl>, fields: Covariant<'a, Vec<FieldSpec<'a>>> },
     /// Concrete enum (optionally behind `&` or `&mut`), unrolled as an exhaustive `match`.
-    Enum { adt: ItemKey, inner_ty: PTy, variants: AVec<'a, EnumVariantSpec<'a>> },
+    Enum { adt: ItemKey, inner_ty: PTy, variants: Covariant<'a, Vec<EnumVariantSpec<'a>>> },
     /// Not a record, tuple, struct, or enum.
     NotIterable(&'static str),
+}
+
+/// Escapes `s` for inclusion inside a Rust double-quoted string literal (without outer quotes).
+fn write_str_lit_escaped(out: &mut String, s: &str) using alloc: Alloc<'_> {
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+}
+
+/// Writes a field accessor token (`0`, `1` for tuples/tuple-structs; identifier or `r#kw` for
+/// named fields).
+fn write_field_accessor(out: &mut String, access: &str) using alloc: Alloc<'_> {
+    if access.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        out.push_str(access);
+    } else {
+        write_rust_ident(out, access);
+    }
+}
+
+/// Iteratively formats a [`PTy`] into a human-readable type name string (e.g. `"u32"`, `"&str"`,
+/// `"Point"`, `"(u32, i64)"`, `"{ a: u32, b: bool }"`), substituting `PNode::Param(i)` from
+/// `param_names` when formatting fields of an instantiated generic struct.
+fn format_pty_name<'n, 's, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    root: PTy,
+    param_names: &[Covariant<'_, String>],
+    spell: Option<&dyn Fn(tc::Name) -> Option<&'s str>>,
+    out: &mut String,
+) using alloc: Alloc<'_> {
+    #[cfg(test)]
+    tests::count(tests::Work::Name);
+    enum FmtOp<'s> {
+        Ty(PTy),
+        Text(&'s str),
+    }
+    let mut stack: Covariant<'_, Vec<FmtOp<'_>>> = Covariant::new(Vec::with_capacity(16), alloc);
+    stack.push(FmtOp::Ty(root));
+    let mut steps = 0usize;
+    while let Some(op) = stack.pop() {
+        steps += 1;
+        if steps > MAX_TY_WALK {
+            out.push_str("...");
+            break;
+        }
+        match op {
+            FmtOp::Text(s) => out.push_str(s),
+            FmtOp::Ty(ty) => match tys.get(ty) {
+                Some(PNode::Bool) => out.push_str("bool"),
+                Some(PNode::Char) => out.push_str("char"),
+                Some(PNode::Str) => out.push_str("str"),
+                Some(PNode::Never) => out.push('!'),
+                Some(PNode::Int(i)) => out.push_str(match i {
+                    tc::IntTy::Isize => "isize",
+                    tc::IntTy::I8 => "i8",
+                    tc::IntTy::I16 => "i16",
+                    tc::IntTy::I32 => "i32",
+                    tc::IntTy::I64 => "i64",
+                    tc::IntTy::I128 => "i128",
+                }),
+                Some(PNode::Uint(u)) => out.push_str(match u {
+                    tc::UintTy::Usize => "usize",
+                    tc::UintTy::U8 => "u8",
+                    tc::UintTy::U16 => "u16",
+                    tc::UintTy::U32 => "u32",
+                    tc::UintTy::U64 => "u64",
+                    tc::UintTy::U128 => "u128",
+                }),
+                Some(PNode::Float(f)) => out.push_str(match f {
+                    tc::FloatTy::F16 => "f16",
+                    tc::FloatTy::F32 => "f32",
+                    tc::FloatTy::F64 => "f64",
+                    tc::FloatTy::F128 => "f128",
+                }),
+                Some(PNode::Ref(Mutbl::Not, inner)) => {
+                    out.push('&');
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Ref(Mutbl::Mut, inner)) => {
+                    out.push_str("&mut ");
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Ptr(Mutbl::Not, inner)) => {
+                    out.push_str("*const ");
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Ptr(Mutbl::Mut, inner)) => {
+                    out.push_str("*mut ");
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Slice(inner)) => {
+                    out.push('[');
+                    stack.push(FmtOp::Text("]"));
+                    stack.push(FmtOp::Ty(*inner));
+                }
+                Some(PNode::Array(elem, len)) => {
+                    out.push('[');
+                    stack.push(FmtOp::Text("]"));
+                    stack.push(FmtOp::Ty(*len));
+                    stack.push(FmtOp::Text("; "));
+                    stack.push(FmtOp::Ty(*elem));
+                }
+                Some(PNode::ConstValue { bits, .. }) => {
+                    format_into(out, format_args!("{bits}"));
+                }
+                Some(PNode::Tuple(l)) => {
+                    let elems = tys.list(*l).unwrap_or(&[]);
+                    if elems.is_empty() {
+                        out.push_str("()");
+                    } else {
+                        out.push('(');
+                        stack.push(FmtOp::Text(")"));
+                        if elems.len() == 1 {
+                            stack.push(FmtOp::Text(","));
+                        }
+                        for (i, &e) in elems.iter().enumerate().rev() {
+                            stack.push(FmtOp::Ty(e));
+                            if i > 0 {
+                                stack.push(FmtOp::Text(", "));
+                            }
+                        }
+                    }
+                }
+                Some(PNode::Record(schema, l)) => {
+                    let elems = tys.list(*l).unwrap_or(&[]);
+                    let names = tys
+                        .record_names(*schema)
+                        .or_else(|| r.store.tys.view().record_names(*schema))
+                        .unwrap_or(&[]);
+                    if elems.is_empty() {
+                        out.push_str("{}");
+                    } else {
+                        out.push_str("{ ");
+                        stack.push(FmtOp::Text(" }"));
+                        for (i, (&nm, &e)) in names.iter().zip(elems.iter()).enumerate().rev() {
+                            stack.push(FmtOp::Ty(e));
+                            stack.push(FmtOp::Text(": "));
+                            let nm_str = r
+                                .store
+                                .maps
+                                .record_field_name(nm)
+                                .or_else(|| spell.and_then(|s| s(nm)))
+                                .unwrap_or("_");
+                            stack.push(FmtOp::Text(nm_str));
+                            if i > 0 {
+                                stack.push(FmtOp::Text(", "));
+                            }
+                        }
+                    }
+                }
+                Some(PNode::Union(l)) => {
+                    let elems = tys.list(*l).unwrap_or(&[]);
+                    for (i, &e) in elems.iter().enumerate().rev() {
+                        stack.push(FmtOp::Ty(e));
+                        if i > 0 {
+                            stack.push(FmtOp::Text(" | "));
+                        }
+                    }
+                }
+                Some(PNode::Adt(k, l)) => {
+                    let name = r
+                        .keys
+                        .library_in(r.names, *k)
+                        .and_then(|lib| r.names.name_of(lib))
+                        .unwrap_or("_");
+                    out.push_str(name);
+                    let args = tys.list(*l).unwrap_or(&[]);
+                    if !args.is_empty() {
+                        out.push('<');
+                        stack.push(FmtOp::Text(">"));
+                        for (i, &a) in args.iter().enumerate().rev() {
+                            stack.push(FmtOp::Ty(a));
+                            if i > 0 {
+                                stack.push(FmtOp::Text(", "));
+                            }
+                        }
+                    }
+                }
+                Some(PNode::Param(i)) => {
+                    if let Some(p) = usize::try_from(*i).ok().and_then(|ix| param_names.get(ix)) {
+                        out.push_str(p.as_str());
+                    } else {
+                        format_into(out, format_args!("T{i}"));
+                    }
+                }
+                _ => out.push('_'),
+            },
+        }
+    }
+}
+
+/// Returns the deterministic canonical type tag for `root` (`"bool"`, `"i32"`, `"f32"`, `"str"`,
+/// `"struct"`, `"enum"`, `"record"`, `"tuple"`, `"array"`, `"slice"`, `"ref"`, `"ptr"`, `"fn"`,
+/// `"opaque"`), substituting `PNode::Param(i)` from `param_tags`.
+fn pty_type_tag<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    mut cur: PTy,
+    param_tags: &[&'static str],
+) -> &'static str {
+    #[cfg(test)]
+    tests::count(tests::Work::Tag);
+    for _ in 0..16 {
+        match tys.get(cur) {
+            Some(PNode::Pat(base, _)) => cur = *base,
+            Some(PNode::Bool) => return "bool",
+            Some(PNode::Char) => return "char",
+            Some(PNode::Str) => return "str",
+            Some(PNode::Never) => return "never",
+            Some(PNode::Int(i)) => {
+                return match i {
+                    tc::IntTy::Isize => "isize",
+                    tc::IntTy::I8 => "i8",
+                    tc::IntTy::I16 => "i16",
+                    tc::IntTy::I32 => "i32",
+                    tc::IntTy::I64 => "i64",
+                    tc::IntTy::I128 => "i128",
+                };
+            }
+            Some(PNode::Uint(u)) => {
+                return match u {
+                    tc::UintTy::Usize => "usize",
+                    tc::UintTy::U8 => "u8",
+                    tc::UintTy::U16 => "u16",
+                    tc::UintTy::U32 => "u32",
+                    tc::UintTy::U64 => "u64",
+                    tc::UintTy::U128 => "u128",
+                };
+            }
+            Some(PNode::Float(f)) => {
+                return match f {
+                    tc::FloatTy::F16 => "f16",
+                    tc::FloatTy::F32 => "f32",
+                    tc::FloatTy::F64 => "f64",
+                    tc::FloatTy::F128 => "f128",
+                };
+            }
+            Some(PNode::Ref(_, inner)) => {
+                return if matches!(tys.get(*inner), Some(PNode::Str)) { "str" } else { "ref" };
+            }
+            Some(PNode::Ptr(..)) => return "ptr",
+            Some(PNode::FnPtr(..)) => return "fn",
+            Some(PNode::Slice(_)) => return "slice",
+            Some(PNode::Array(..)) => return "array",
+            Some(PNode::Tuple(_)) => return "tuple",
+            Some(PNode::Record(..)) => return "record",
+            Some(PNode::Union(_)) => return "union",
+            Some(PNode::Adt(k, _)) => {
+                return match r.store.adts.get(k).map(|a| a.kind) {
+                    Some(tc::AdtKind::Enum) => "enum",
+                    Some(tc::AdtKind::Union) => "union",
+                    _ => "struct",
+                };
+            }
+            Some(PNode::Param(i)) => {
+                return param_tags
+                    .get(blaze_own::blaze_int::idx(*i))
+                    .copied()
+                    .unwrap_or("opaque");
+            }
+            _ => return "opaque",
+        }
+    }
+    "opaque"
+}
+
+/// Rounds `offset` up to the next multiple of power-of-two `align`.
+#[inline]
+const fn round_up_align(offset: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return offset;
+    }
+    let rem = offset % align;
+    if rem == 0 { offset } else { offset.saturating_add(align - rem) }
+}
+
+/// Computes deterministic `(size, align)` in bytes for `root` on 64-bit targets (iterative,
+/// bounded by `MAX_TY_WALK`, zero recursion). Respects `#[repr(C)]`, `#[repr(transparent)]`,
+/// `#[repr(packed)]`, `#[repr(align(N))]`, tuples, structural records, arrays, wide pointers, and
+/// substituted generic parameter layouts (`param_layouts`).
+fn pty_size_align<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    root: PTy,
+    param_layouts: &[(u64, u64)],
+) -> (u64, u64) using alloc: Alloc<'_> {
+    #[cfg(test)]
+    tests::count(tests::Work::Layout);
+    #[derive(Clone, Copy)]
+    enum AggMode {
+        C { packed_max: Option<u64>, min_align: u64 },
+        Rust { packed_max: Option<u64>, min_align: u64 },
+        Union { packed_max: Option<u64>, min_align: u64 },
+    }
+    enum Frame {
+        Array { count: u64 },
+        Agg {
+            tys_in_store: bool,
+            mode: AggMode,
+            start: usize,
+            end: usize,
+            next: usize,
+            child_depth: u32,
+            results_start: usize,
+        },
+    }
+    let mut stack: Covariant<'_, Vec<Frame>> = Covariant::new(Vec::new(), alloc);
+    let mut pending: Covariant<'_, Vec<PTy>> = Covariant::new(Vec::new(), alloc);
+    let mut results: Covariant<'_, Vec<(u64, u64)>> = Covariant::new(Vec::new(), alloc);
+    let mut cur = (root, false, 0u32);
+    let mut resolved: Option<(u64, u64)> = None;
+    let mut steps = 0usize;
+    let store_tys = r.store.tys.view();
+
+    loop {
+        steps += 1;
+        if steps > MAX_TY_WALK {
+            return (0, 1);
+        }
+        if let Some(val) = resolved.take() {
+            let Some(top) = stack.last_mut() else {
+                return val;
+            };
+            match top {
+                Frame::Array { count } => {
+                    let count = *count;
+                    stack.pop();
+                    let (es, ea) = val;
+                    resolved = Some(if es == 0 || count == 0 {
+                        (0, ea.max(1))
+                    } else {
+                        (es.saturating_mul(count), ea.max(1))
+                    });
+                }
+                Frame::Agg { tys_in_store, mode, start, end, next, child_depth, results_start } => {
+                    results.push(val);
+                    if let Some(&child_ty) =
+                        (*next < *end).then(|| pending.as_slice().get(*next)).flatten()
+                    {
+                        *next += 1;
+                        cur = (child_ty, *tys_in_store, *child_depth);
+                    } else {
+                        let mode = *mode;
+                        let base_p = *start;
+                        let base_r = *results_start;
+                        stack.pop();
+                        let slice = results.as_slice().get(base_r..).unwrap_or(&[]);
+                        let out = match mode {
+                            AggMode::C { packed_max, min_align } => {
+                                let mut off = 0u64;
+                                let mut max_a = min_align.max(1);
+                                for &(sz, al) in slice {
+                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
+                                    if eff_a > max_a {
+                                        max_a = eff_a;
+                                    }
+                                    off = round_up_align(off, eff_a).saturating_add(sz);
+                                }
+                                (round_up_align(off, max_a), max_a)
+                            }
+                            AggMode::Rust { packed_max, min_align } => {
+                                // Match `blaze_build::layout` Rust repr: sort fields descending by
+                                // effective alignment (stable by index) and round total size to max_align.
+                                let mut order: Covariant<'_, Vec<(u64, u64, usize)>> =
+                                    Covariant::new(Vec::with_capacity(slice.len()), alloc);
+                                let mut max_a = min_align.max(1);
+                                for (i, &(sz, al)) in slice.iter().enumerate() {
+                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
+                                    if eff_a > max_a {
+                                        max_a = eff_a;
+                                    }
+                                    order.push((eff_a, sz, i));
+                                }
+                                order.as_mut_slice().sort_unstable_by(|a, b| {
+                                    b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2))
+                                });
+                                let mut off = 0u64;
+                                for &(eff_a, sz, _) in order.as_slice() {
+                                    off = round_up_align(off, eff_a).saturating_add(sz);
+                                }
+                                (round_up_align(off, max_a), max_a)
+                            }
+                            AggMode::Union { packed_max, min_align } => {
+                                let mut max_sz = 0u64;
+                                let mut max_a = min_align.max(1);
+                                for &(sz, al) in slice {
+                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
+                                    if eff_a > max_a {
+                                        max_a = eff_a;
+                                    }
+                                    if sz > max_sz {
+                                        max_sz = sz;
+                                    }
+                                }
+                                (round_up_align(max_sz, max_a), max_a)
+                            }
+                        };
+                        pending.truncate(base_p);
+                        results.truncate(base_r);
+                        resolved = Some(out);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let (mut ty, in_store, mut depth) = cur;
+        let active_tys = if in_store { store_tys } else { tys };
+        loop {
+            if depth >= 16 {
+                resolved = Some((8, 8));
+                break;
+            }
+            if let Some(PNode::Pat(base, _)) = active_tys.get(ty) {
+                ty = *base;
+                depth += 1;
+                continue;
+            }
+            break;
+        }
+        if resolved.is_some() {
+            continue;
+        }
+
+        match active_tys.get(ty) {
+            Some(PNode::Bool | PNode::Int(tc::IntTy::I8) | PNode::Uint(tc::UintTy::U8)) => {
+                resolved = Some((1, 1));
+            }
+            Some(
+                PNode::Int(tc::IntTy::I16)
+                | PNode::Uint(tc::UintTy::U16)
+                | PNode::Float(tc::FloatTy::F16),
+            ) => resolved = Some((2, 2)),
+            Some(
+                PNode::Int(tc::IntTy::I32)
+                | PNode::Uint(tc::UintTy::U32)
+                | PNode::Float(tc::FloatTy::F32)
+                | PNode::Char,
+            ) => resolved = Some((4, 4)),
+            Some(
+                PNode::Int(tc::IntTy::I64 | tc::IntTy::Isize)
+                | PNode::Uint(tc::UintTy::U64 | tc::UintTy::Usize)
+                | PNode::Float(tc::FloatTy::F64)
+                | PNode::FnPtr(..),
+            ) => resolved = Some((8, 8)),
+            Some(
+                PNode::Int(tc::IntTy::I128)
+                | PNode::Uint(tc::UintTy::U128)
+                | PNode::Float(tc::FloatTy::F128),
+            ) => resolved = Some((16, 16)),
+            Some(PNode::Never) => resolved = Some((0, 1)),
+            Some(PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner)) => {
+                let wide = matches!(
+                    active_tys.get(*inner),
+                    Some(PNode::Str | PNode::Slice(_) | PNode::Dynamic(_))
+                );
+                resolved = Some(if wide { (16, 8) } else { (8, 8) });
+            }
+            Some(PNode::Array(elem, len_ty)) => {
+                let count = match active_tys.get(*len_ty) {
+                    Some(PNode::ConstValue { bits, .. }) => {
+                        match blaze_own::blaze_int::Cast::<u128, u64>::narrow(*bits) {
+                            Ok(n) => n,
+                            Err(blaze_own::blaze_int::Narrowed { .. }) => 0,
+                        }
+                    }
+                    _ => 0,
+                };
+                stack.push(Frame::Array { count });
+                cur = (*elem, in_store, depth + 1);
+            }
+            Some(PNode::Tuple(l)) | Some(PNode::Record(_, l)) => {
+                let elems = active_tys.list(*l).unwrap_or(&[]);
+                if elems.is_empty() {
+                    resolved = Some((0, 1));
+                } else {
+                    let start = pending.len();
+                    for &e in elems {
+                        pending.push(e);
+                    }
+                    let end = pending.len();
+                    let results_start = results.len();
+                    if let Some(&first) = pending.as_slice().get(start) {
+                        stack.push(Frame::Agg {
+                            tys_in_store: in_store,
+                            mode: AggMode::Rust { packed_max: None, min_align: 1 },
+                            start,
+                            end,
+                            next: start + 1,
+                            child_depth: depth + 1,
+                            results_start,
+                        });
+                        cur = (first, in_store, depth + 1);
+                    } else {
+                        resolved = Some((0, 1));
+                    }
+                }
+            }
+            Some(PNode::Param(i)) => {
+                let val = param_layouts
+                    .get(blaze_own::blaze_int::idx(*i))
+                    .copied()
+                    .unwrap_or((0, 1));
+                resolved = Some(val);
+            }
+            Some(PNode::Adt(k, _)) => {
+                let phantom = super::langs::lang_name(tc::LangItem::PhantomData)
+                    .and_then(|n| r.index.lang(n))
+                    .map(super::keys::checker_of);
+                if phantom == Some(*k) {
+                    resolved = Some((0, 1));
+                    continue;
+                }
+                let Some(adt) = r.store.adts.get(k) else {
+                    resolved = Some((0, 1));
+                    continue;
+                };
+                let packed_max = adt.repr.packed.map(|log2| 1u64 << u32::from(log2));
+                let min_align = adt.repr.align.map_or(1u64, |log2| 1u64 << u32::from(log2));
+                match adt.kind {
+                    tc::AdtKind::Struct | tc::AdtKind::Union => {
+                        let Some(v) = adt.variants.first() else {
+                            resolved = Some((0, min_align));
+                            continue;
+                        };
+                        let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+                        if fields.is_empty() {
+                            resolved = Some((0, min_align));
+                            continue;
+                        }
+                        let start = pending.len();
+                        for f in fields {
+                            pending.push(f.ty);
+                        }
+                        let end = pending.len();
+                        let results_start = results.len();
+                        let mode = if adt.kind == tc::AdtKind::Union {
+                            AggMode::Union { packed_max, min_align }
+                        } else if adt.repr.c || adt.repr.transparent {
+                            AggMode::C { packed_max, min_align }
+                        } else {
+                            AggMode::Rust { packed_max, min_align }
+                        };
+                        if let Some(&first) = pending.as_slice().get(start) {
+                            stack.push(Frame::Agg {
+                                tys_in_store: true,
+                                mode,
+                                start,
+                                end,
+                                next: start + 1,
+                                child_depth: depth + 1,
+                                results_start,
+                            });
+                            cur = (first, true, depth + 1);
+                        } else {
+                            resolved = Some((0, min_align));
+                        }
+                    }
+                    tc::AdtKind::Enum => {
+                        if adt.variants.is_empty() {
+                            resolved = Some((0, min_align));
+                        } else {
+                            let tag_sz = match super::heads::discr_ty(adt.repr) {
+                                tc::DiscrRepr::Int(tc::IntTy::I8)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U8) => 1u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I16)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U16) => 2u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I32)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U32) => 4u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I64 | tc::IntTy::Isize)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U64 | tc::UintTy::Usize) => 8u64,
+                                tc::DiscrRepr::Int(tc::IntTy::I128)
+                                | tc::DiscrRepr::Uint(tc::UintTy::U128) => 16u64,
+                                tc::DiscrRepr::Unread => {
+                                    if adt.variants.len() <= 1 {
+                                        0
+                                    } else if adt.variants.len() <= 256 {
+                                        1
+                                    } else if adt.variants.len() <= 65536 {
+                                        2
+                                    } else {
+                                        4
+                                    }
+                                }
+                            };
+                            let al = tag_sz.max(min_align).max(1);
+                            resolved = Some((round_up_align(tag_sz, al), al));
+                        }
+                    }
+                }
+            }
+            _ => resolved = Some((0, 1)),
+        }
+    }
+}
+
+/// Intermediate step of [`extract_fields`]: either resolved without mutating `Records`, or an ADT
+/// whose definition must be ensured/inspected via `&mut Records` after dropping any `PTys` view
+/// borrowing `&r.store.tys`.
+enum FieldStep<'a> {
+    Done(IterKind<'a>),
+    Adt {
+        ref_mutbl: Option<tc::Mutbl>,
+        inner: PTy,
+        adt_key: tc::ItemKey,
+        adt_arg_names: Covariant<'a, Vec<Covariant<'a, String>>>,
+        adt_arg_layouts: Covariant<'a, Vec<(u64, u64)>>,
+        adt_arg_tags: Covariant<'a, Vec<&'static str>>,
+    },
+}
+
+/// Resolves non-ADT field metadata using only a shared `&Records` borrow so callers holding a
+/// `PTys` view over `&r.store.tys` can drop that view before calling [`extract_adt_fields`].
+fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    tys: PTys<'_>,
+    ty: PTy,
+    body_spell: &Spelling<'_>,
+    need: NeedMeta,
+    alloc: Alloc<'a>,
+) -> FieldStep<'a> {
+    with alloc = alloc {
+        let (ref_mutbl, inner) = match tys.get(ty) {
+            Some(PNode::Ref(mutbl, inner)) => (Some(*mutbl), *inner),
+            Some(_) => (None, ty),
+            None => return FieldStep::Done(IterKind::NotIterable("iterable expression has no resolved type")),
+        };
+        let Some(node) = tys.get(inner) else {
+            return FieldStep::Done(IterKind::NotIterable("iterable expression has no resolved inner type"));
+        };
+        match *node {
+            PNode::Param(_) => FieldStep::Done(IterKind::Generic),
+            PNode::Record(schema, elem_list) => {
+                let names = match tys.record_names(schema) {
+                    Some(n) => n,
+                    None => match r.store.tys.view().record_names(schema) {
+                        Some(n) => n,
+                        None => {
+                            return FieldStep::Done(IterKind::NotIterable(
+                                "structural record schema has no field names",
+                            ));
+                        }
+                    },
+                };
+                let elem_tys = tys.list(elem_list).unwrap_or(&[]);
+                let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> = Covariant::new(Vec::with_capacity(names.len()), alloc);
+                for (idx, &nm) in names.iter().enumerate() {
+                    let text = match r.store.maps.record_field_name(nm) {
+                        Some(t) => t,
+                        None => match body_spell.get(nm) {
+                            Ok(t) => t,
+                            Err(_) => {
+                                return FieldStep::Done(IterKind::NotIterable(
+                                    "structural record field name is unspelled",
+                                ));
+                            }
+                        },
+                    };
+                    let name = Covariant::new(String::from_str(text), alloc);
+                    let access = Covariant::new(String::from_str(text), alloc);
+                    let (ty_name, size, align, type_tag) = need.describe(
+                        r, tys, elem_tys.get(idx).copied(), MetaArgsView::default(),
+                        Some(&|name| body_spell.get(name).ok()), alloc,
+                    );
+                    fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
+                }
+                FieldStep::Done(IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields })
+            }
+            PNode::Tuple(elems) => {
+                let count = usize::try_from(elems.len).unwrap_or(0);
+                let elem_tys = tys.list(elems).unwrap_or(&[]);
+                let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> = Covariant::new(Vec::with_capacity(count), alloc);
+                for idx in 0..count {
+                    let mut name = Covariant::new(String::new(), alloc);
+                    format_into(&mut name, format_args!("{idx}"));
+                    let mut access = Covariant::new(String::new(), alloc);
+                    format_into(&mut access, format_args!("{idx}"));
+                    let (ty_name, size, align, type_tag) = need.describe(
+                        r, tys, elem_tys.get(idx).copied(), MetaArgsView::default(),
+                        Some(&|name| body_spell.get(name).ok()), alloc,
+                    );
+                    fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
+                }
+                FieldStep::Done(IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields })
+            }
+            PNode::Adt(adt_key, adt_args) => {
+                let mut adt_arg_names = Covariant::new(Vec::new(), alloc);
+                let mut adt_arg_layouts = Covariant::new(Vec::new(), alloc);
+                let mut adt_arg_tags = Covariant::new(Vec::new(), alloc);
+                if need.ty_name || need.layout || need.type_tag {
+                    for &arg_ty in tys.list(adt_args).unwrap_or(&[]) {
+                        if need.ty_name {
+                            let mut s = Covariant::new(String::new(), alloc);
+                            format_pty_name(r, tys, arg_ty, &[], Some(&|name| body_spell.get(name).ok()), &mut s);
+                            adt_arg_names.push(s);
+                        }
+                        if need.layout {
+                            adt_arg_layouts.push(pty_size_align(r, tys, arg_ty, &[]));
+                        }
+                        if need.type_tag {
+                            adt_arg_tags.push(pty_type_tag(r, tys, arg_ty, &[]));
+                        }
+                    }
+                }
+                FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags }
+            }
+            _ => FieldStep::Done(IterKind::NotIterable(
+                "inline for requires a structural record, tuple, struct, or enum (or a reference to one)",
+            )),
+        }
+    }
+}
+
+/// Finishes [`extract_fields_step`] for an ADT, ensuring its head in `r` if needed.
+fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
+    ref_mutbl: Option<tc::Mutbl>,
+    inner: PTy,
+    adt_key: tc::ItemKey,
+    args: MetaArgsView<'_, 'a>,
+    need: NeedMeta,
+    alloc: Alloc<'a>,
+) -> IterKind<'a> {
+    with alloc = alloc {
+        if !r.store.adts.contains_key(&adt_key) {
+            if let Some(lib) = r.keys.library_in(r.names, adt_key) {
+                if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
+                    return IterKind::NotIterable("struct definition could not be loaded");
+                }
+            }
+        }
+        let Some(adt) = r.store.adts.get(&adt_key) else {
+            return IterKind::NotIterable("struct definition is not available");
+        };
+        if adt.kind == tc::AdtKind::Enum {
+            return match extract_enum_variants(r, spellings, adt_key, alloc) {
+                Ok(variants) => IterKind::Enum { adt: adt_key, inner_ty: inner, variants },
+                Err(why) => IterKind::NotIterable(why.message()),
+            };
+        }
+        if adt.kind != tc::AdtKind::Struct {
+            return IterKind::NotIterable("inline for supports records, tuples, structs, and enums (not unions)");
+        }
+        let Some(variant) = adt.variants.first() else {
+            return IterKind::Concrete {
+                shape: AggShape::Struct(adt_key),
+                ref_mutbl,
+                fields: Covariant::new(Vec::new(), alloc),
+            };
+        };
+        let Some(adt_fields) = adt.fields.get(variant.fields.range()) else {
+            return IterKind::NotIterable("struct field range is out of bounds");
+        };
+        let store_tys = r.store.tys.view();
+        match variant.ctor {
+            tc::CtorKind::Unit => IterKind::Concrete {
+                shape: AggShape::Struct(adt_key),
+                ref_mutbl,
+                fields: Covariant::new(Vec::new(), alloc),
+            },
+            tc::CtorKind::Tuple => {
+                let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> =
+                    Covariant::new(Vec::with_capacity(adt_fields.len()), alloc);
+                for (idx, f) in adt_fields.iter().enumerate() {
+                    let mut name = Covariant::new(String::new(), alloc);
+                    format_into(&mut name, format_args!("{idx}"));
+                    let mut access = Covariant::new(String::new(), alloc);
+                    format_into(&mut access, format_args!("{idx}"));
+                    let (ty_name, size, align, type_tag) =
+                        need.describe(r, store_tys, Some(f.ty), args, None, alloc);
+                    fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
+                }
+                IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
+            }
+            tc::CtorKind::Braces => {
+                let head_spell = match adt_spelling(r, spellings, adt_key, false) {
+                    Ok(spell) => spell,
+                    Err(EnumRenderError::NoLibraryKey) => {
+                        return IterKind::NotIterable("named struct has no library key for field spellings");
+                    }
+                    Err(EnumRenderError::NoSourceText) => {
+                        return IterKind::NotIterable("named struct has no source text");
+                    }
+                    Err(EnumRenderError::HeadLowerFailed) => {
+                        return IterKind::NotIterable("named struct head did not lower");
+                    }
+                    Err(_) => return IterKind::NotIterable("named struct field names could not be spelled"),
+                };
+                let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> =
+                    Covariant::new(Vec::with_capacity(adt_fields.len()), alloc);
+                for f in adt_fields {
+                    let Some(text) = head_spell.get(f.name) else {
+                        return IterKind::NotIterable("named struct field name is unspelled");
+                    };
+                    let name = Covariant::new(String::from_str(text), alloc);
+                    let access = Covariant::new(String::from_str(text), alloc);
+                    let (ty_name, size, align, type_tag) = need.describe(
+                        r, store_tys, Some(f.ty), args, Some(&|name| head_spell.get(name)), alloc,
+                    );
+                    fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
+                }
+                IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
+            }
+        }
+    }
 }
 
 /// Extracts the concrete field list of `ty` (peeling one `&` / `&mut` if present).
 fn extract_fields<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
     tys: PTys<'_>,
     ty: PTy,
     body_spell: &Spelling<'_>,
     alloc: Alloc<'a>,
 ) -> IterKind<'a> {
-    let (ref_mutbl, inner) = match tys.get(ty) {
-        Some(PNode::Ref(mutbl, inner)) => (Some(*mutbl), *inner),
-        Some(_) => (None, ty),
-        None => return IterKind::NotIterable("iterable expression has no resolved type"),
-    };
-    let Some(node) = tys.get(inner) else {
-        return IterKind::NotIterable("iterable expression has no resolved inner type");
-    };
-    match *node {
-        PNode::Param(_) => IterKind::Generic,
-        PNode::Record(schema, _) => {
-            let names = match tys.record_names(schema) {
-                Some(n) => n,
-                None => match r.store.tys.view().record_names(schema) {
-                    Some(n) => n,
-                    None => {
-                        return IterKind::NotIterable("structural record schema has no field names");
-                    }
-                },
-            };
-            let mut fields: AVec<'a, FieldSpec<'a>> = OwnVec::with_capacity_in(names.len(), alloc);
-            for &nm in names {
-                let text = match r.store.maps.record_field_name(nm) {
-                    Some(t) => t,
-                    None => match body_spell.get(nm) {
-                        Ok(t) => t,
-                        Err(_) => {
-                            return IterKind::NotIterable("structural record field name is unspelled");
-                        }
-                    },
-                };
-                let mut name = OwnString::with_capacity_in(text.len(), alloc);
-                name.push_str(text);
-                let mut access = OwnString::with_capacity_in(text.len(), alloc);
-                access.push_str(text);
-                fields.push(FieldSpec { name, access });
-            }
-            IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields }
+    let need = NeedMeta::default();
+    match extract_fields_step(r, tys, ty, body_spell, need, alloc) {
+        FieldStep::Done(res) => res,
+        FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
+            let args = MetaArgsView { names: &adt_arg_names, layouts: &adt_arg_layouts, tags: &adt_arg_tags };
+            extract_adt_fields(r, spellings, ref_mutbl, inner, adt_key, args, need, alloc)
         }
-        PNode::Tuple(elems) => {
-            let count = usize::try_from(elems.len).unwrap_or(0);
-            let mut fields: AVec<'a, FieldSpec<'a>> = OwnVec::with_capacity_in(count, alloc);
-            for idx in 0..count {
-                let mut name = OwnString::new_in(alloc);
-                let _ = write!(name, "{idx}");
-                let mut access = OwnString::new_in(alloc);
-                let _ = write!(access, "{idx}");
-                fields.push(FieldSpec { name, access });
-            }
-            IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields }
-        }
-        PNode::Adt(adt_key, _) => {
-            if !r.store.adts.contains_key(&adt_key) {
-                if let Some(lib) = r.keys.library_in(r.names, adt_key) {
-                    if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
-                        return IterKind::NotIterable("struct definition could not be loaded");
-                    }
-                }
-            }
-            let Some(adt) = r.store.adts.get(&adt_key) else {
-                return IterKind::NotIterable("struct definition is not available");
-            };
-            if adt.kind == tc::AdtKind::Enum {
-                return match extract_enum_variants(r, adt_key, alloc) {
-                    Ok(variants) => IterKind::Enum { adt: adt_key, inner_ty: inner, variants },
-                    Err(why) => IterKind::NotIterable(why.message()),
-                };
-            }
-            if adt.kind != tc::AdtKind::Struct {
-                return IterKind::NotIterable("inline for supports records, tuples, structs, and enums (not unions)");
-            }
-            let Some(variant) = adt.variants.first() else {
-                return IterKind::Concrete {
-                    shape: AggShape::Struct(adt_key),
-                    ref_mutbl,
-                    fields: OwnVec::new_in(alloc),
-                };
-            };
-            let Some(adt_fields) = adt.fields.get(variant.fields.range()) else {
-                return IterKind::NotIterable("struct field range is out of bounds");
-            };
-            match variant.ctor {
-                tc::CtorKind::Unit => IterKind::Concrete {
-                    shape: AggShape::Struct(adt_key),
-                    ref_mutbl,
-                    fields: OwnVec::new_in(alloc),
-                },
-                tc::CtorKind::Tuple => {
-                    let mut fields: AVec<'a, FieldSpec<'a>> =
-                        OwnVec::with_capacity_in(adt_fields.len(), alloc);
-                    for idx in 0..adt_fields.len() {
-                        let mut name = OwnString::new_in(alloc);
-                        let _ = write!(name, "{idx}");
-                        let mut access = OwnString::new_in(alloc);
-                        let _ = write!(access, "{idx}");
-                        fields.push(FieldSpec { name, access });
-                    }
-                    IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
-                }
-                tc::CtorKind::Braces => {
-                    let Some(lib) = r.keys.library_in(r.names, adt_key) else {
-                        return IterKind::NotIterable("named struct has no library key for field spellings");
-                    };
-                    let Some(it) = r.names.text_of(lib) else {
-                        return IterKind::NotIterable("named struct has no source text");
-                    };
-                    let Ok(low) = super::heads::lower_alloc(r.names, lib, it.text, r.store.work_alloc()) else {
-                        return IterKind::NotIterable("named struct head did not lower");
-                    };
-                    let head_view = low.view();
-                    let Ok(head_spell) = Spelling::of(&head_view) else {
-                        return IterKind::NotIterable("named struct field names could not be spelled");
-                    };
-                    let mut fields: AVec<'a, FieldSpec<'a>> =
-                        OwnVec::with_capacity_in(adt_fields.len(), alloc);
-                    for f in adt_fields {
-                        let Ok(text) = head_spell.get(f.name) else {
-                            return IterKind::NotIterable("named struct field name is unspelled");
-                        };
-                        let mut name = OwnString::with_capacity_in(text.len(), alloc);
-                        name.push_str(text);
-                        let mut access = OwnString::with_capacity_in(text.len(), alloc);
-                        access.push_str(text);
-                        fields.push(FieldSpec { name, access });
-                    }
-                    IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
-                }
-            }
-        }
-        _ => IterKind::NotIterable(
-            "inline for requires a structural record, tuple, struct, or enum (or a reference to one)",
-        ),
     }
 }
 
@@ -1007,27 +2005,27 @@ fn zip_fields_match(
 struct Rewrite<'a> {
     start: usize,
     end: usize,
-    replacement: AString<'a>,
+    replacement: Covariant<'a, String>,
 }
 
 /// Appends one field access expression for a bound aggregate temporary (`binding_round_site`).
 fn write_field_access(
-    out: &mut AString<'_>,
+    out: &mut String,
     binding: &str,
     round: usize,
     site_idx: usize,
     ref_mutbl: Option<Mutbl>,
     access: &str,
-) {
+) using alloc: Alloc<'_> {
     match ref_mutbl {
         None => {
-            let _ = write!(out, "{binding}_{round}_{site_idx}.{access}");
+            format_into(out, format_args!("{binding}_{round}_{site_idx}.{access}"));
         }
         Some(Mutbl::Not) => {
-            let _ = write!(out, "&(*{binding}_{round}_{site_idx}).{access}");
+            format_into(out, format_args!("&(*{binding}_{round}_{site_idx}).{access}"));
         }
         Some(Mutbl::Mut) => {
-            let _ = write!(out, "&mut (*{binding}_{round}_{site_idx}).{access}");
+            format_into(out, format_args!("&mut (*{binding}_{round}_{site_idx}).{access}"));
         }
     }
 }
@@ -1041,52 +2039,56 @@ fn render_unrolled<'a>(
     round: usize,
     site_idx: usize,
     alloc: Alloc<'a>,
-) -> Option<AString<'a>> {
-    let iter_src = view.text_at(view.expr_range(site.iter).ok()?).ok()?;
-    let body_src = view.text_at(view.expr_range(site.body).ok()?).ok()?;
-    let mut out = OwnString::new_in(alloc);
-    if fields.is_empty() {
-        let _ = write!(out, "{{ let _ = ({iter_src}); }}");
-        return Some(out);
-    }
-    let two_tuple = match view.pat(site.pat).ok()? {
-        blaze_lower::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
-            let ids = view.ids(elems).ok()?;
-            let p0 = tc::PatId(*ids.first()?);
-            let p1 = tc::PatId(*ids.get(1)?);
-            let k_src = view.text_at(view.pat_range(p0).ok()?).ok()?;
-            let v_src = view.text_at(view.pat_range(p1).ok()?).ok()?;
-            Some((k_src, v_src))
+) -> Option<Covariant<'a, String>> {
+    with alloc = alloc {
+        let iter_src = view.text_at(view.expr_range(site.iter).ok()?).ok()?;
+        let body_src = view.text_at(view.expr_range(site.body).ok()?).ok()?;
+        let mut out = Covariant::new(String::new(), alloc);
+        if fields.is_empty() {
+            format_into(&mut out, format_args!("{{ let _ = ({iter_src}); }}"));
+            return Some(out);
         }
-        _ => None,
-    };
-    let pat_src = view.text_at(view.pat_range(site.pat).ok()?).ok()?;
-    let _ = write!(out, "{{ let __blaze_inline_iter_{round}_{site_idx} = ({iter_src});");
-    for field in fields {
-        match two_tuple {
-            Some((k_src, v_src)) => {
-                let _ = write!(
-                    out,
-                    " {{ let {k_src}: &'static str = \"{}\"; let {v_src} = ",
-                    field.name.as_str()
-                );
+        let two_tuple = match view.pat(site.pat).ok()? {
+            blaze_lower::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
+                let ids = view.ids(elems).ok()?;
+                let p0 = tc::PatId(*ids.first()?);
+                let p1 = tc::PatId(*ids.get(1)?);
+                let k_src = view.text_at(view.pat_range(p0).ok()?).ok()?;
+                let v_src = view.text_at(view.pat_range(p1).ok()?).ok()?;
+                Some((k_src, v_src))
             }
-            None => {
-                let _ = write!(out, " {{ let {pat_src} = ");
+            _ => None,
+        };
+        let pat_src = view.text_at(view.pat_range(site.pat).ok()?).ok()?;
+        format_into(&mut out, format_args!("{{ let __blaze_inline_iter_{round}_{site_idx} = ({iter_src});"));
+        for field in fields {
+            match two_tuple {
+                Some((k_src, v_src)) => {
+                    format_into(
+                        &mut out,
+                        format_args!(
+                            " {{ let {k_src}: &'static str = \"{}\"; let {v_src} = ",
+                            field.name.as_str()
+                        ),
+                    );
+                }
+                None => {
+                    format_into(&mut out, format_args!(" {{ let {pat_src} = "));
+                }
             }
+            write_field_access(
+                &mut out,
+                "__blaze_inline_iter",
+                round,
+                site_idx,
+                ref_mutbl,
+                field.access.as_str(),
+            );
+            format_into(&mut out, format_args!("; {body_src} }}"));
         }
-        write_field_access(
-            &mut out,
-            "__blaze_inline_iter",
-            round,
-            site_idx,
-            ref_mutbl,
-            field.access.as_str(),
-        );
-        let _ = write!(out, "; {body_src} }}");
+        out.push_str(" }");
+        Some(out)
     }
-    out.push_str(" }");
-    Some(out)
 }
 
 /// Binding form for `inline for pat in zip_fields(lhs, rhs) { body }`.
@@ -1171,6 +2173,9 @@ enum EnumFieldKind {
     Name,
     Lower,
     Snake,
+    Kebab,
+    Screaming,
+    Tag,
     Index,
     Payload,
     Value,
@@ -1192,7 +2197,7 @@ enum EnumValuePat<'s, 'a> {
     Descriptor(&'s str),
     /// `inline for (name, payload) in enum_val` / `(name, lower, payload)` /
     /// `(name, lower, snake, index, payload)` / `{ name, lower, snake, index, payload }`.
-    Fields(AVec<'a, EnumRecordBind<'s>>),
+    Fields(Covariant<'a, Vec<EnumRecordBind<'s>>>),
 }
 
 /// Pattern shape for type-level `inline for pat in variants::<E>() { body }`.
@@ -1205,7 +2210,7 @@ enum VariantsPat<'s, 'a> {
     Descriptor(&'s str),
     /// `inline for (name, v) in variants::<E>()` / `(name, lower, v)` /
     /// `(name, lower, snake, index, v)` / `{ name, lower, snake, index, value }`.
-    Fields(AVec<'a, EnumRecordBind<'s>>),
+    Fields(Covariant<'a, Vec<EnumRecordBind<'s>>>),
 }
 
 /// Checks whether a pattern node is a plain wildcard `_` (so omitted payload/value slots avoid
@@ -1235,37 +2240,42 @@ fn parse_enum_record_pat<'v, 'a>(
     fields: blaze_lower::List,
     allow_payload: bool,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, EnumRecordBind<'v>>, EnumRenderError> {
-    let rows = view.rows(fields).map_err(|_| EnumRenderError::ReadRecordPat)?;
-    let mut binds: AVec<'a, EnumRecordBind<'v>> = OwnVec::with_capacity_in(rows.len(), alloc);
-    for &row in rows {
-        let fp = blaze_lower::FieldPat::decode(row)
-            .map_err(|_| EnumRenderError::DecodeRecordField)?;
-        let field_name = view
-            .name_text(fp.name)
-            .map_err(|_| EnumRenderError::ReadRecordFieldName)?;
-        let pat_range = view
-            .pat_range(fp.pat)
-            .map_err(|_| EnumRenderError::ReadRecordBindRange)?;
-        let pat_src = view
-            .text_at(pat_range)
-            .map_err(|_| EnumRenderError::SliceRecordBind)?;
-        let kind = match field_name {
-            "name" => EnumFieldKind::Name,
-            "lower" => EnumFieldKind::Lower,
-            "snake" => EnumFieldKind::Snake,
-            "index" => EnumFieldKind::Index,
-            "payload" if allow_payload => EnumFieldKind::Payload,
-            "value" if !allow_payload => EnumFieldKind::Value,
-            _ if allow_payload => return Err(EnumRenderError::BadEnumRecordField),
-            _ => return Err(EnumRenderError::BadVariantsRecordField),
-        };
-        if matches!(kind, EnumFieldKind::Payload | EnumFieldKind::Value) && pat_is_wild(view, fp.pat) {
-            continue;
+) -> Result<Covariant<'a, Vec<EnumRecordBind<'v>>>, EnumRenderError> {
+    with alloc = alloc {
+        let rows = view.rows(fields).map_err(|_| EnumRenderError::ReadRecordPat)?;
+        let mut binds: Covariant<'a, Vec<EnumRecordBind<'v>>> = Covariant::new(Vec::with_capacity(rows.len()), alloc);
+        for &row in rows {
+            let fp = blaze_lower::FieldPat::decode(row)
+                .map_err(|_| EnumRenderError::DecodeRecordField)?;
+            let field_name = view
+                .name_text(fp.name)
+                .map_err(|_| EnumRenderError::ReadRecordFieldName)?;
+            let pat_range = view
+                .pat_range(fp.pat)
+                .map_err(|_| EnumRenderError::ReadRecordBindRange)?;
+            let pat_src = view
+                .text_at(pat_range)
+                .map_err(|_| EnumRenderError::SliceRecordBind)?;
+            let kind = match field_name {
+                "name" => EnumFieldKind::Name,
+                "lower" => EnumFieldKind::Lower,
+                "snake" => EnumFieldKind::Snake,
+                "kebab" => EnumFieldKind::Kebab,
+                "screaming" => EnumFieldKind::Screaming,
+                "tag" => EnumFieldKind::Tag,
+                "index" => EnumFieldKind::Index,
+                "payload" if allow_payload => EnumFieldKind::Payload,
+                "value" if !allow_payload => EnumFieldKind::Value,
+                _ if allow_payload => return Err(EnumRenderError::BadEnumRecordField),
+                _ => return Err(EnumRenderError::BadVariantsRecordField),
+            };
+            if matches!(kind, EnumFieldKind::Payload | EnumFieldKind::Value) && pat_is_wild(view, fp.pat) {
+                continue;
+            }
+            binds.push(EnumRecordBind { kind, pat_src });
         }
-        binds.push(EnumRecordBind { kind, pat_src });
+        Ok(binds)
     }
-    Ok(binds)
 }
 
 /// Converts a 2-, 3-, or 5-element tuple pattern `(name, last)`, `(name, lower, last)`, or
@@ -1276,28 +2286,30 @@ fn parse_enum_tuple_pat<'v, 'a>(
     ids: &[u32],
     last_kind: EnumFieldKind,
     alloc: Alloc<'a>,
-) -> Result<Option<AVec<'a, EnumRecordBind<'v>>>, EnumRenderError> {
-    let spec: &[EnumFieldKind] = match ids.len() {
-        2 => &[EnumFieldKind::Name, last_kind],
-        3 => &[EnumFieldKind::Name, EnumFieldKind::Lower, last_kind],
-        5 => &[
-            EnumFieldKind::Name,
-            EnumFieldKind::Lower,
-            EnumFieldKind::Snake,
-            EnumFieldKind::Index,
-            last_kind,
-        ],
-        _ => return Ok(None),
-    };
-    let mut binds: AVec<'a, EnumRecordBind<'v>> = OwnVec::with_capacity_in(ids.len(), alloc);
-    for (&id, &kind) in ids.iter().zip(spec.iter()) {
-        let (pid, pat_src) = slice_pat_elem(view, id)?;
-        if matches!(kind, EnumFieldKind::Payload | EnumFieldKind::Value) && pat_is_wild(view, pid) {
-            continue;
+) -> Result<Option<Covariant<'a, Vec<EnumRecordBind<'v>>>>, EnumRenderError> {
+    with alloc = alloc {
+        let spec: &[EnumFieldKind] = match ids.len() {
+            2 => &[EnumFieldKind::Name, last_kind],
+            3 => &[EnumFieldKind::Name, EnumFieldKind::Lower, last_kind],
+            5 => &[
+                EnumFieldKind::Name,
+                EnumFieldKind::Lower,
+                EnumFieldKind::Snake,
+                EnumFieldKind::Index,
+                last_kind,
+            ],
+            _ => return Ok(None),
+        };
+        let mut binds: Covariant<'a, Vec<EnumRecordBind<'v>>> = Covariant::new(Vec::with_capacity(ids.len()), alloc);
+        for (&id, &kind) in ids.iter().zip(spec.iter()) {
+            let (pid, pat_src) = slice_pat_elem(view, id)?;
+            if matches!(kind, EnumFieldKind::Payload | EnumFieldKind::Value) && pat_is_wild(view, pid) {
+                continue;
+            }
+            binds.push(EnumRecordBind { kind, pat_src });
         }
-        binds.push(EnumRecordBind { kind, pat_src });
+        Ok(Some(binds))
     }
-    Ok(Some(binds))
 }
 
 /// Parses the loop pattern of a value-level `inline for pat in enum_val { body }`.
@@ -1368,61 +2380,89 @@ fn parse_variants_pat<'v, 'a>(
     }
 }
 
-/// Emits one metadata binding (`name` / `lower` / `snake` / `index`) for `variant` at `idx`.
+/// Emits one metadata binding (`name` / `lower` / `snake` / `kebab` / `screaming` / `tag` /
+/// `index`) for `variant` at `idx`.
 fn write_enum_meta_binding(
-    out: &mut AString<'_>,
+    out: &mut String,
     kind: EnumFieldKind,
     pat_src: &str,
     raw_variant_name: &str,
+    tag: Option<&str>,
     idx: usize,
-) {
+) using alloc: Alloc<'_> {
     let disp = display_variant_name(raw_variant_name);
     match kind {
         EnumFieldKind::Name => {
-            let _ = write!(out, "let {pat_src}: &'static str = \"{disp}\"; ");
+            format_into(out, format_args!("let {pat_src}: &'static str = \"{disp}\"; "));
         }
         EnumFieldKind::Lower => {
-            let _ = write!(out, "let {pat_src}: &'static str = \"");
+            format_into(out, format_args!("let {pat_src}: &'static str = \""));
             write_ascii_lower(out, disp);
             out.push_str("\"; ");
         }
         EnumFieldKind::Snake => {
-            let _ = write!(out, "let {pat_src}: &'static str = \"");
+            format_into(out, format_args!("let {pat_src}: &'static str = \""));
             write_snake_case(out, disp);
             out.push_str("\"; ");
         }
+        EnumFieldKind::Kebab => {
+            format_into(out, format_args!("let {pat_src}: &'static str = \""));
+            write_kebab_case(out, disp);
+            out.push_str("\"; ");
+        }
+        EnumFieldKind::Screaming => {
+            format_into(out, format_args!("let {pat_src}: &'static str = \""));
+            write_screaming_case(out, disp);
+            out.push_str("\"; ");
+        }
+        EnumFieldKind::Tag => {
+            format_into(out, format_args!("let {pat_src}: &'static str = \""));
+            write_rust_str_escaped(out, tag.unwrap_or(disp));
+            out.push_str("\"; ");
+        }
         EnumFieldKind::Index => {
-            let _ = write!(out, "let {pat_src}: usize = {idx}usize; ");
+            format_into(out, format_args!("let {pat_src}: usize = {idx}usize; "));
         }
         EnumFieldKind::Payload | EnumFieldKind::Value => {}
     }
 }
 
-/// Emits the metadata fields `name: "...", lower: "...", snake: "...", index: {idx}usize`
+/// Emits the metadata fields `name`, `lower`, `snake`, `kebab`, `screaming`, `tag`, and `index`
 /// inside a typed variant descriptor record literal.
-fn write_descriptor_meta_fields(out: &mut AString<'_>, raw_variant_name: &str, idx: usize) {
+fn write_descriptor_meta_fields(
+    out: &mut String,
+    raw_variant_name: &str,
+    tag: Option<&str>,
+    idx: usize,
+) using alloc: Alloc<'_> {
     let disp = display_variant_name(raw_variant_name);
-    let _ = write!(out, "name: \"{disp}\", lower: \"");
+    format_into(out, format_args!("name: \"{disp}\", lower: \""));
     write_ascii_lower(out, disp);
     out.push_str("\", snake: \"");
     write_snake_case(out, disp);
-    let _ = write!(out, "\", index: {idx}usize");
+    out.push_str("\", kebab: \"");
+    write_kebab_case(out, disp);
+    out.push_str("\", screaming: \"");
+    write_screaming_case(out, disp);
+    out.push_str("\", tag: \"");
+    write_rust_str_escaped(out, tag.unwrap_or(disp));
+    format_into(out, format_args!("\", index: {idx}usize"));
 }
 
 /// Emits the payload aggregate expression for `variant` whose destructured fields are bound as
 /// `__blaze_ef_{round}_{site_idx}_{i}`.
 fn write_enum_payload_expr(
-    out: &mut AString<'_>,
+    out: &mut String,
     variant: &EnumVariantSpec<'_>,
     round: usize,
     site_idx: usize,
-) {
+) using alloc: Alloc<'_> {
     match variant.ctor {
         tc::CtorKind::Unit => out.push_str("()"),
         tc::CtorKind::Tuple => match variant.fields.len() {
             0 => out.push_str("()"),
             1 => {
-                let _ = write!(out, "(__blaze_ef_{round}_{site_idx}_0,)");
+                format_into(out, format_args!("(__blaze_ef_{round}_{site_idx}_0,)"));
             }
             n => {
                 out.push('(');
@@ -1430,7 +2470,7 @@ fn write_enum_payload_expr(
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    let _ = write!(out, "__blaze_ef_{round}_{site_idx}_{i}");
+                    format_into(out, format_args!("__blaze_ef_{round}_{site_idx}_{i}"));
                 }
                 out.push(')');
             }
@@ -1444,7 +2484,7 @@ fn write_enum_payload_expr(
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    let _ = write!(out, "{}: __blaze_ef_{round}_{site_idx}_{i}", fname.as_str());
+                    format_into(out, format_args!("{}: __blaze_ef_{round}_{site_idx}_{i}", fname.as_str()));
                 }
                 out.push_str(" }");
             }
@@ -1461,90 +2501,101 @@ fn render_enum_unrolled<'a>(
     round: usize,
     site_idx: usize,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, EnumRenderError> {
-    let pat = parse_enum_value_pat(view, site.pat, alloc)?;
-    let iter_src = view
-        .expr_range(site.iter)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(EnumRenderError::SliceIter)?;
-    let body_src = view
-        .expr_range(site.body)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(EnumRenderError::SliceBody)?;
-    let needs_payload = match &pat {
-        EnumValuePat::Wild => false,
-        EnumValuePat::Descriptor(_) => mentions_ident(body_src, "payload"),
-        EnumValuePat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Payload)),
-    };
-    let mut out = OwnString::new_in(alloc);
-    let _ = write!(
-        out,
-        "{{ let __blaze_inline_iter_{round}_{site_idx} = ({iter_src}); match __blaze_inline_iter_{round}_{site_idx} {{"
-    );
-    for (v_idx, variant) in variants.iter().enumerate() {
-        out.push(' ');
-        prefix.write_variant(&mut out, variant.name.as_str());
-        match variant.ctor {
-            tc::CtorKind::Unit => {}
-            tc::CtorKind::Tuple => {
-                if !needs_payload {
-                    out.push_str("(..)");
-                } else {
-                    out.push('(');
-                    for i in 0..variant.fields.len() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        let _ = write!(out, "__blaze_ef_{round}_{site_idx}_{i}");
-                    }
-                    out.push(')');
-                }
-            }
-            tc::CtorKind::Braces => {
-                if !needs_payload {
-                    out.push_str(" { .. }");
-                } else {
-                    out.push_str(" { ");
-                    for (i, fname) in variant.fields.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        let _ = write!(out, "{}: __blaze_ef_{round}_{site_idx}_{i}", fname.as_str());
-                    }
-                    out.push_str(" }");
-                }
-            }
-        }
-        out.push_str(" => { ");
-        match &pat {
-            EnumValuePat::Wild => {}
-            EnumValuePat::Descriptor(pat_src) => {
-                let _ = write!(out, "let {pat_src} = {{ ");
-                write_descriptor_meta_fields(&mut out, variant.name.as_str(), v_idx);
-                if needs_payload {
-                    out.push_str(", payload: ");
-                    write_enum_payload_expr(&mut out, variant, round, site_idx);
-                }
-                out.push_str(" }; ");
-            }
-            EnumValuePat::Fields(binds) => {
-                for b in binds.iter() {
-                    if matches!(b.kind, EnumFieldKind::Payload) {
-                        let _ = write!(out, "let {} = ", b.pat_src);
-                        write_enum_payload_expr(&mut out, variant, round, site_idx);
-                        out.push_str("; ");
+) -> Result<Covariant<'a, String>, EnumRenderError> {
+    with alloc = alloc {
+        let pat = parse_enum_value_pat(view, site.pat, alloc)?;
+        let iter_src = view
+            .expr_range(site.iter)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(EnumRenderError::SliceIter)?;
+        let body_src = view
+            .expr_range(site.body)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(EnumRenderError::SliceBody)?;
+        let needs_payload = match &pat {
+            EnumValuePat::Wild => false,
+            EnumValuePat::Descriptor(_) => mentions_ident(body_src, "payload"),
+            EnumValuePat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Payload)),
+        };
+        let mut out = Covariant::new(String::new(), alloc);
+        format_into(
+            &mut out,
+            format_args!(
+                "{{ let __blaze_inline_iter_{round}_{site_idx} = ({iter_src}); match __blaze_inline_iter_{round}_{site_idx} {{"
+            ),
+        );
+        for (v_idx, variant) in variants.iter().enumerate() {
+            out.push(' ');
+            prefix.write_variant(&mut out, variant.name.as_str());
+            match variant.ctor {
+                tc::CtorKind::Unit => {}
+                tc::CtorKind::Tuple => {
+                    if !needs_payload {
+                        out.push_str("(..)");
                     } else {
-                        write_enum_meta_binding(&mut out, b.kind, b.pat_src, variant.name.as_str(), v_idx);
+                        out.push('(');
+                        for i in 0..variant.fields.len() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            format_into(&mut out, format_args!("__blaze_ef_{round}_{site_idx}_{i}"));
+                        }
+                        out.push(')');
+                    }
+                }
+                tc::CtorKind::Braces => {
+                    if !needs_payload {
+                        out.push_str(" { .. }");
+                    } else {
+                        out.push_str(" { ");
+                        for (i, fname) in variant.fields.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            format_into(&mut out, format_args!("{}: __blaze_ef_{round}_{site_idx}_{i}", fname.as_str()));
+                        }
+                        out.push_str(" }");
                     }
                 }
             }
+            out.push_str(" => { ");
+            match &pat {
+                EnumValuePat::Wild => {}
+                EnumValuePat::Descriptor(pat_src) => {
+                    format_into(&mut out, format_args!("let {pat_src} = {{ "));
+                    write_descriptor_meta_fields(&mut out, variant.name.as_str(), variant.tag.as_ref().map(|tag| tag.as_str()), v_idx);
+                    if needs_payload {
+                        out.push_str(", payload: ");
+                        write_enum_payload_expr(&mut out, variant, round, site_idx);
+                    }
+                    out.push_str(" }; ");
+                }
+                EnumValuePat::Fields(binds) => {
+                    for b in binds.iter() {
+                        if matches!(b.kind, EnumFieldKind::Payload) {
+                            format_into(&mut out, format_args!("let {} = ", b.pat_src));
+                            write_enum_payload_expr(&mut out, variant, round, site_idx);
+                            out.push_str("; ");
+                        } else {
+                            write_enum_meta_binding(
+                                &mut out,
+                                b.kind,
+                                b.pat_src,
+                                variant.name.as_str(),
+                                variant.tag.as_ref().map(|tag| tag.as_str()),
+                                v_idx,
+                            );
+                        }
+                    }
+                }
+            }
+            format_into(&mut out, format_args!("{body_src} }}"));
         }
-        let _ = write!(out, "{body_src} }}");
+        out.push_str(" } }");
+        Ok(out)
     }
-    out.push_str(" } }");
-    Ok(out)
 }
 
 /// Formats one type-level `inline for pat in variants::<E>() { body }` into straight-line blocks.
@@ -1554,62 +2605,502 @@ fn render_variants_unrolled<'a>(
     ty_arg: blaze_lower::TypeId,
     variants: &[EnumVariantSpec<'a>],
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, EnumRenderError> {
-    let pat = parse_variants_pat(view, site.pat, alloc)?;
-    let ty_src = view
-        .type_range(ty_arg)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(EnumRenderError::SliceTyArg)?;
-    let body_src = view
-        .expr_range(site.body)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(EnumRenderError::SliceBody)?;
-    let is_unit = variants.iter().all(|v| v.ctor == tc::CtorKind::Unit);
-    let needs_value = match &pat {
-        VariantsPat::Wild => false,
-        VariantsPat::Descriptor(_) => mentions_ident(body_src, "value"),
-        VariantsPat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Value)),
-    };
-    if needs_value && !is_unit {
-        return Err(EnumRenderError::VariantsValueNeedsUnitEnum);
-    }
-    let mut out = OwnString::new_in(alloc);
-    if variants.is_empty() {
-        out.push_str("{}");
-        return Ok(out);
-    }
-    out.push('{');
-    for (v_idx, variant) in variants.iter().enumerate() {
-        out.push_str(" { ");
-        match &pat {
-            VariantsPat::Wild => {}
-            VariantsPat::Descriptor(pat_src) => {
-                let _ = write!(out, "let {pat_src} = {{ ");
-                write_descriptor_meta_fields(&mut out, variant.name.as_str(), v_idx);
-                if is_unit {
-                    let _ = write!(out, ", value: <{ty_src}>::");
-                    write_rust_ident(&mut out, variant.name.as_str());
-                }
-                out.push_str(" }; ");
-            }
-            VariantsPat::Fields(binds) => {
-                for b in binds.iter() {
-                    if matches!(b.kind, EnumFieldKind::Value) {
-                        let _ = write!(out, "let {} = <{ty_src}>::", b.pat_src);
+) -> Result<Covariant<'a, String>, EnumRenderError> {
+    with alloc = alloc {
+        let pat = parse_variants_pat(view, site.pat, alloc)?;
+        let ty_src = view
+            .type_range(ty_arg)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(EnumRenderError::SliceTyArg)?;
+        let body_src = view
+            .expr_range(site.body)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(EnumRenderError::SliceBody)?;
+        let is_unit = variants.iter().all(|v| v.ctor == tc::CtorKind::Unit);
+        let needs_value = match &pat {
+            VariantsPat::Wild => false,
+            VariantsPat::Descriptor(_) => mentions_ident(body_src, "value"),
+            VariantsPat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Value)),
+        };
+        if needs_value && !is_unit {
+            return Err(EnumRenderError::VariantsValueNeedsUnitEnum);
+        }
+        let mut out = Covariant::new(String::new(), alloc);
+        if variants.is_empty() {
+            out.push_str("{}");
+            return Ok(out);
+        }
+        out.push('{');
+        for (v_idx, variant) in variants.iter().enumerate() {
+            out.push_str(" { ");
+            match &pat {
+                VariantsPat::Wild => {}
+                VariantsPat::Descriptor(pat_src) => {
+                    format_into(&mut out, format_args!("let {pat_src} = {{ "));
+                    write_descriptor_meta_fields(&mut out, variant.name.as_str(), variant.tag.as_ref().map(|tag| tag.as_str()), v_idx);
+                    if is_unit {
+                        format_into(&mut out, format_args!(", value: <{ty_src}>::"));
                         write_rust_ident(&mut out, variant.name.as_str());
-                        out.push_str("; ");
-                    } else {
-                        write_enum_meta_binding(&mut out, b.kind, b.pat_src, variant.name.as_str(), v_idx);
+                    }
+                    out.push_str(" }; ");
+                }
+                VariantsPat::Fields(binds) => {
+                    for b in binds.iter() {
+                        if matches!(b.kind, EnumFieldKind::Value) {
+                            format_into(&mut out, format_args!("let {} = <{ty_src}>::", b.pat_src));
+                            write_rust_ident(&mut out, variant.name.as_str());
+                            out.push_str("; ");
+                        } else {
+                            write_enum_meta_binding(
+                                &mut out,
+                                b.kind,
+                                b.pat_src,
+                                variant.name.as_str(),
+                                variant.tag.as_ref().map(|tag| tag.as_str()),
+                                v_idx,
+                            );
+                        }
                     }
                 }
             }
+            format_into(&mut out, format_args!("{body_src} }}"));
         }
-        let _ = write!(out, "{body_src} }}");
+        out.push_str(" }");
+        Ok(out)
     }
-    out.push_str(" }");
-    Ok(out)
+}
+
+/// Which field metadata slot a `fields::<T>()` / `fields_of::<T>()` pattern binds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeFieldKind {
+    Name,
+    Index,
+    Offset,
+    Size,
+    Align,
+    TyName,
+    TypeTag,
+}
+
+impl TypeFieldKind {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name.strip_prefix("r#").unwrap_or(name) {
+            "name" => Self::Name,
+            "index" => Self::Index,
+            "offset" => Self::Offset,
+            "size" => Self::Size,
+            "align" => Self::Align,
+            "ty_name" => Self::TyName,
+            "type_tag" => Self::TypeTag,
+            _ => return None,
+        })
+    }
+}
+
+/// One parsed binding from a `fields::<T>()` / `fields_of::<T>()` pattern.
+struct TypeFieldBind<'v> {
+    kind: TypeFieldKind,
+    pat_src: &'v str,
+}
+
+/// Parsed loop pattern of `for const pat in fields_of::<T>() { body }` /
+/// `inline for pat in fields::<T>() { body }`.
+enum FieldsMetaPat<'v, 'a> {
+    Wild,
+    Descriptor { pat_src: &'v str, bound_pat: Option<tc::PatId> },
+    Fields(Covariant<'a, Vec<TypeFieldBind<'v>>>),
+}
+
+#[derive(Debug)]
+enum FieldsMetaError {
+    ReadPattern(blaze_lower::BadRow),
+    PatternRange(blaze_lower::BadRow),
+    PatternText(blaze_lower::TextAt),
+    RecordRows(blaze_lower::BadRow),
+    DecodeField(blaze_lower::BadRow),
+    FieldName(blaze_lower::TextAt),
+    BindingRange(blaze_lower::BadRow),
+    BindingText(blaze_lower::TextAt),
+    UnknownField,
+    TupleElements(blaze_lower::BadRow),
+    TupleElement(EnumRenderError),
+    BodyRange(blaze_lower::BadRow),
+    BodySite(blaze_lower::TextAt),
+    BodyText(blaze_lower::TextAt),
+}
+
+impl FieldsMetaError {
+    const fn message(&self) -> &'static str {
+        match self {
+            Self::ReadPattern(_) => "could not read `fields_of::<T>()` pattern",
+            Self::PatternRange(_) | Self::PatternText(_) => "could not slice `fields_of::<T>()` pattern",
+            Self::RecordRows(_) => "could not read record pattern in `fields_of::<T>()`",
+            Self::DecodeField(_) => "could not decode field pattern in `fields_of::<T>()`",
+            Self::FieldName(_) => "could not read field pattern name in `fields_of::<T>()`",
+            Self::BindingRange(_) => "could not read field binding range in `fields_of::<T>()`",
+            Self::BindingText(_) => "could not slice field binding in `fields_of::<T>()`",
+            Self::UnknownField => "`fields_of::<T>()` record patterns only support `name`, `index`, `offset`, `size`, `align`, `ty_name`, and `type_tag`",
+            Self::TupleElements(_) => "could not read tuple pattern in `fields_of::<T>()`",
+            Self::TupleElement(_) => "could not slice tuple element in `fields_of::<T>()` pattern",
+            Self::BodyRange(_) => "could not read body range of `for const .. in fields_of::<T>()`",
+            Self::BodySite(_) => "could not resolve body site of `for const .. in fields_of::<T>()`",
+            Self::BodyText(_) => "could not slice body of `for const .. in fields_of::<T>()`",
+        }
+    }
+}
+
+/// Parses the loop pattern of `for const pat in fields_of::<T>() { body }` /
+/// `inline for pat in fields::<T>() { body }`.
+fn parse_fields_meta_pat<'v, 'a>(
+    view: &blaze_lower::View<'v>,
+    pat: tc::PatId,
+    alloc: Alloc<'a>,
+) -> Result<FieldsMetaPat<'v, 'a>, FieldsMetaError> {
+    with alloc = alloc {
+        let pattern_text = || {
+            let range = view.pat_range(pat).map_err(FieldsMetaError::PatternRange)?;
+            view.text_at(range).map_err(FieldsMetaError::PatternText)
+        };
+        match view.pat(pat).map_err(FieldsMetaError::ReadPattern)? {
+            blaze_lower::Pat::Wild => Ok(FieldsMetaPat::Wild),
+            blaze_lower::Pat::Bind { .. } => {
+                let pat_src = pattern_text()?;
+                Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: Some(pat) })
+            }
+            blaze_lower::Pat::Record { fields, .. } => {
+                let rows = view.rows(fields).map_err(FieldsMetaError::RecordRows)?;
+                let mut binds: Covariant<'a, Vec<TypeFieldBind<'v>>> = Covariant::new(Vec::with_capacity(rows.len()), alloc);
+                for &row in rows {
+                    let fp = blaze_lower::FieldPat::decode(row)
+                        .map_err(FieldsMetaError::DecodeField)?;
+                    let field_key = view
+                        .name_text(fp.name)
+                        .map_err(FieldsMetaError::FieldName)?;
+                    let pat_range = view
+                        .pat_range(fp.pat)
+                        .map_err(FieldsMetaError::BindingRange)?;
+                    let pat_src = view
+                        .text_at(pat_range)
+                        .map_err(FieldsMetaError::BindingText)?;
+                    let kind = TypeFieldKind::of(field_key).ok_or(FieldsMetaError::UnknownField)?;
+                    if !pat_is_wild(view, fp.pat) {
+                        binds.push(TypeFieldBind { kind, pat_src });
+                    }
+                }
+                Ok(FieldsMetaPat::Fields(binds))
+            }
+            blaze_lower::Pat::Tuple { elems, rest: None } => {
+                let ids = view.ids(elems).map_err(FieldsMetaError::TupleElements)?;
+                let spec: &[TypeFieldKind] = match ids.len() {
+                    2 => &[TypeFieldKind::Name, TypeFieldKind::Offset],
+                    3 => &[TypeFieldKind::Name, TypeFieldKind::Index, TypeFieldKind::Offset],
+                    4 => &[TypeFieldKind::Name, TypeFieldKind::Index, TypeFieldKind::Offset, TypeFieldKind::TyName],
+                    _ => {
+                        let pat_src = pattern_text()?;
+                        return Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: None });
+                    }
+                };
+                let mut binds: Covariant<'a, Vec<TypeFieldBind<'v>>> = Covariant::new(Vec::with_capacity(ids.len()), alloc);
+                for (&id, &kind) in ids.iter().zip(spec.iter()) {
+                    let (_, pat_src) = slice_pat_elem(view, id)
+                        .map_err(FieldsMetaError::TupleElement)?;
+                    if !pat_is_wild(view, tc::PatId(id)) {
+                        binds.push(TypeFieldBind { kind, pat_src });
+                    }
+                }
+                Ok(FieldsMetaPat::Fields(binds))
+            }
+            _ => {
+                let pat_src = pattern_text()?;
+                Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: None })
+            }
+        }
+    }
+}
+
+fn refers_to_pat(view: &blaze_lower::View<'_>, mut expr: tc::ExprId, expected: tc::PatId) -> bool {
+    loop {
+        match view.expr(expr) {
+            Ok(blaze_lower::Expr::Paren(inner)) => expr = inner,
+            Ok(blaze_lower::Expr::Local { pat, .. }) => return pat == expected,
+            _ => return false,
+        }
+    }
+}
+
+/// A descriptor that escapes a projection or a reflected access can be observed through
+/// another binding, a call, or a destructuring pattern. Keep all its metadata in that case.
+/// For direct uses, also collect the suffix spans that need rewriting to concrete fields.
+fn descriptor_uses<'a>(
+    view: &blaze_lower::View<'_>,
+    body_sr: blaze_lower::Range,
+    bound_pat: tc::PatId,
+    alloc: Alloc<'a>,
+) -> (NeedMeta, Covariant<'a, Vec<(usize, usize)>>) {
+    with alloc = alloc {
+        let mut spans: Covariant<'a, Vec<(usize, usize)>> = Covariant::new(Vec::new(), alloc);
+        let mut need = NeedMeta::default();
+        let mut uses = 0;
+        let mut direct_uses = 0;
+        for raw_id in 0..view.exprs.len() {
+            let Ok(id_u32) = u32::try_from(raw_id) else { break };
+            let expr_id = tc::ExprId(id_u32);
+            let (base, field) = match view.expr(expr_id) {
+                Ok(blaze_lower::Expr::Local { pat, .. }) if pat == bound_pat => {
+                    uses += 1;
+                    continue;
+                }
+                Ok(blaze_lower::Expr::Field { base, name }) if refers_to_pat(view, base, bound_pat) => {
+                    if let Ok(text) = view.name_text(name)
+                        && let Some(kind) = TypeFieldKind::of(text)
+                    {
+                        need.add(kind);
+                        direct_uses += 1;
+                    }
+                    continue;
+                }
+                Ok(blaze_lower::Expr::ReflectedField { base, field }) => (base, field),
+                _ => continue,
+            };
+            if !refers_to_pat(view, field, bound_pat) {
+                continue;
+            }
+            let Ok(expr_sr) = view.expr_range(expr_id).ok().and_then(|r| view.site(r).ok()).ok_or(()) else {
+                continue;
+            };
+            let Ok(base_sr) = view.expr_range(base).ok().and_then(|r| view.site(r).ok()).ok_or(()) else {
+                continue;
+            };
+            if expr_sr.start >= body_sr.start
+                && expr_sr.end <= body_sr.end
+                && base_sr.end >= body_sr.start
+                && base_sr.end <= expr_sr.end
+            {
+                direct_uses += 1;
+                let rel_start = usize::try_from(base_sr.end - body_sr.start).unwrap_or(0);
+                let rel_end = usize::try_from(expr_sr.end - body_sr.start).unwrap_or(0);
+                spans.push((rel_start, rel_end));
+            }
+        }
+        spans.sort_unstable_by_key(|&(s, _)| s);
+        if uses != direct_uses {
+            need = NeedMeta::ALL;
+        }
+        (need, spans)
+    }
+}
+
+/// Appends `body_src` to `out`, rewriting every recorded `.[f]` suffix span to direct field access
+/// `.access` (inserting a space before `.` if a tuple index immediately follows a digit so
+/// `x.0.[f]` -> `x.0 .1` never fuses into a float literal).
+fn write_body_with_reflected_fields(
+    out: &mut String,
+    body_src: &str,
+    reflected_spans: &[(usize, usize)],
+    access: &str,
+) using alloc: Alloc<'_> {
+    if reflected_spans.is_empty() {
+        out.push_str(body_src);
+        return;
+    }
+    let is_tuple_index = access.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    let mut cursor = 0usize;
+    for &(rel_start, rel_end) in reflected_spans {
+        if rel_start < cursor || rel_start > rel_end || rel_end > body_src.len() {
+            continue;
+        }
+        if let Some(prefix) = body_src.get(cursor..rel_start) {
+            out.push_str(prefix);
+        }
+        if is_tuple_index
+            && body_src
+                .get(..rel_start)
+                .and_then(|s| s.as_bytes().last())
+                .is_some_and(u8::is_ascii_digit)
+        {
+            out.push(' ');
+        }
+        out.push('.');
+        write_field_accessor(out, access);
+        cursor = rel_end;
+    }
+    if let Some(tail) = body_src.get(cursor..) {
+        out.push_str(tail);
+    }
+}
+
+/// Pushes the decimal representation of `n` onto `out` without `core::fmt`.
+fn push_u64_decimal(out: &mut String, mut n: u64) using alloc: Alloc<'_> {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    while n != 0 {
+        let d = blaze_own::blaze_int::Cast::<u64, u8>::truncate(n % 10);
+        if let Some(slot) = digits.get_mut(len) {
+            *slot = b'0' + d;
+            len += 1;
+        }
+        n /= 10;
+    }
+    let mut i = len;
+    while i > 0 {
+        i -= 1;
+        if let Some(&b) = digits.get(i) {
+            out.push(char::from(b));
+        }
+    }
+}
+
+/// Formats one type-level `for const pat in fields_of::<T>() { body }` /
+/// `inline for pat in fields::<T>() { body }` into straight-line blocks binding
+/// `{ name, index, offset, ty_name }` (using `builtin # offset_of(T, field)`) and rewriting
+/// `x.[f]` (including `&x.[f]`, `&mut x.[f]`, `x.[f] = ...`, `x.0.[f]`) to direct field access
+/// `x.<field>`.
+struct FieldsMetaSite<'v, 'a> {
+    pat: FieldsMetaPat<'v, 'a>,
+    need: NeedMeta,
+    body_src: &'v str,
+    reflected_spans: Covariant<'a, Vec<(usize, usize)>>,
+}
+
+fn fields_meta_site<'v, 'a>(
+    view: &blaze_lower::View<'v>,
+    site: InlineForSite,
+    alloc: Alloc<'a>,
+) -> Result<FieldsMetaSite<'v, 'a>, FieldsMetaError> {
+    let pat = parse_fields_meta_pat(view, site.pat, alloc)?;
+    let body_br = view.expr_range(site.body)
+        .map_err(FieldsMetaError::BodyRange)?;
+    let body_sr = view.site(body_br)
+        .map_err(FieldsMetaError::BodySite)?;
+    let body_src = view.text_at(body_br)
+        .map_err(FieldsMetaError::BodyText)?;
+    let (need, reflected_spans) = match &pat {
+        FieldsMetaPat::Descriptor { bound_pat: Some(bound_pat), .. } => {
+            let (mut need, spans) = descriptor_uses(view, body_sr, *bound_pat, alloc);
+            if matches!(view.pat(*bound_pat), Ok(blaze_lower::Pat::Bind { sub: Some(_), .. })) {
+                need = NeedMeta::ALL;
+            }
+            (need, spans)
+        }
+        _ => {
+            let mut need = NeedMeta::default();
+            match &pat {
+                FieldsMetaPat::Wild => {}
+                FieldsMetaPat::Descriptor { .. } => need = NeedMeta::ALL,
+                FieldsMetaPat::Fields(binds) => {
+                    for bind in binds.iter() {
+                        need.add(bind.kind);
+                    }
+                }
+            }
+            (need, Covariant::new(Vec::new(), alloc))
+        }
+    };
+    Ok(FieldsMetaSite { pat, need, body_src, reflected_spans })
+}
+
+fn render_fields_unrolled<'a>(
+    view: &blaze_lower::View<'_>,
+    meta: &FieldsMetaSite<'_, 'a>,
+    ty_arg: blaze_lower::TypeId,
+    fields: &[FieldSpec<'a>],
+    alloc: Alloc<'a>,
+) -> Result<Covariant<'a, String>, &'static str> {
+    with alloc = alloc {
+        let ty_src = view
+            .type_range(ty_arg)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or("could not slice type argument of `fields_of::<T>()`")?;
+        let mut out = Covariant::new(String::new(), alloc);
+        if fields.is_empty() {
+            out.push_str("{}");
+            return Ok(out);
+        }
+        out.push('{');
+        for (idx, field) in fields.iter().enumerate() {
+            out.push_str(" { ");
+            match &meta.pat {
+                FieldsMetaPat::Wild => {}
+                FieldsMetaPat::Descriptor { pat_src, .. } => {
+                    format_into(&mut out, format_args!("let {pat_src} = {{ name: \""));
+                    write_str_lit_escaped(&mut out, field.name.as_str());
+                    format_into(&mut out, format_args!("\", index: {idx}usize, offset: "));
+                    if meta.need.offset {
+                        format_into(&mut out, format_args!("builtin # offset_of({ty_src}, "));
+                        write_field_accessor(&mut out, field.access.as_str());
+                        out.push(')');
+                    } else {
+                        out.push_str("0usize");
+                    }
+                    out.push_str(", size: ");
+                    push_u64_decimal(&mut out, field.size);
+                    out.push_str("usize, align: ");
+                    push_u64_decimal(&mut out, field.align);
+                    out.push_str("usize, ty_name: \"");
+                    write_str_lit_escaped(&mut out, field.ty_name.as_str());
+                    out.push_str("\", type_tag: \"");
+                    write_str_lit_escaped(&mut out, field.type_tag);
+                    out.push_str("\" }; ");
+                }
+                FieldsMetaPat::Fields(binds) => {
+                    for b in binds.iter() {
+                        match b.kind {
+                            TypeFieldKind::Name => {
+                                format_into(&mut out, format_args!("let {}: &'static str = \"", b.pat_src));
+                                write_str_lit_escaped(&mut out, field.name.as_str());
+                                out.push_str("\"; ");
+                            }
+                            TypeFieldKind::Index => {
+                                format_into(&mut out, format_args!("let {}: usize = {idx}usize; ", b.pat_src));
+                            }
+                            TypeFieldKind::Offset => {
+                                format_into(&mut out, format_args!("let {}: usize = builtin # offset_of({ty_src}, ", b.pat_src));
+                                write_field_accessor(&mut out, field.access.as_str());
+                                out.push_str("); ");
+                            }
+                            TypeFieldKind::Size => {
+                                out.push_str("let ");
+                                out.push_str(b.pat_src);
+                                out.push_str(": usize = ");
+                                push_u64_decimal(&mut out, field.size);
+                                out.push_str("usize; ");
+                            }
+                            TypeFieldKind::Align => {
+                                out.push_str("let ");
+                                out.push_str(b.pat_src);
+                                out.push_str(": usize = ");
+                                push_u64_decimal(&mut out, field.align);
+                                out.push_str("usize; ");
+                            }
+                            TypeFieldKind::TyName => {
+                                format_into(&mut out, format_args!("let {}: &'static str = \"", b.pat_src));
+                                write_str_lit_escaped(&mut out, field.ty_name.as_str());
+                                out.push_str("\"; ");
+                            }
+                            TypeFieldKind::TypeTag => {
+                                out.push_str("let ");
+                                out.push_str(b.pat_src);
+                                out.push_str(": &'static str = \"");
+                                write_str_lit_escaped(&mut out, field.type_tag);
+                                out.push_str("\"; ");
+                            }
+                        }
+                    }
+                }
+            }
+            write_body_with_reflected_fields(&mut out, meta.body_src, &meta.reflected_spans, field.access.as_str());
+            out.push_str(" }");
+        }
+        out.push_str(" }");
+        Ok(out)
+    }
 }
 
 /// Formats one unrolled `inline for pat in zip_fields(lhs, rhs) { body }` expansion into `out`.
@@ -1624,393 +3115,490 @@ fn render_zip_unrolled<'a>(
     round: usize,
     site_idx: usize,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, ZipRenderError> {
-    let zip_pat = parse_zip_pat(view, site.pat)?;
-    let lhs_src = view
-        .expr_range(lhs)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(ZipRenderError::SliceLhs)?;
-    let rhs_src = view
-        .expr_range(rhs)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(ZipRenderError::SliceRhs)?;
-    let body_src = view
-        .expr_range(site.body)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(ZipRenderError::SliceBody)?;
-    let mut out = OwnString::new_in(alloc);
-    if fields.is_empty() {
-        let _ = write!(out, "{{ let _ = ({lhs_src}); let _ = ({rhs_src}); }}");
-        return Ok(out);
-    }
-    let _ = write!(
-        out,
-        "{{ let __blaze_inline_lhs_{round}_{site_idx} = ({lhs_src}); let __blaze_inline_rhs_{round}_{site_idx} = ({rhs_src});"
-    );
-    for field in fields {
-        match zip_pat {
-            ZipPat::Pair(a_src, b_src) => {
-                let _ = write!(out, " {{ let {a_src} = ");
-                write_field_access(
-                    &mut out,
-                    "__blaze_inline_lhs",
-                    round,
-                    site_idx,
-                    lhs_mutbl,
-                    field.access.as_str(),
-                );
-                let _ = write!(out, "; let {b_src} = ");
-                write_field_access(
-                    &mut out,
-                    "__blaze_inline_rhs",
-                    round,
-                    site_idx,
-                    rhs_mutbl,
-                    field.access.as_str(),
-                );
-                let _ = write!(out, "; {body_src} }}");
-            }
-            ZipPat::Named(name_src, a_src, b_src) => {
-                let _ = write!(
-                    out,
-                    " {{ let {name_src}: &'static str = \"{}\"; let {a_src} = ",
-                    field.name.as_str()
-                );
-                write_field_access(
-                    &mut out,
-                    "__blaze_inline_lhs",
-                    round,
-                    site_idx,
-                    lhs_mutbl,
-                    field.access.as_str(),
-                );
-                let _ = write!(out, "; let {b_src} = ");
-                write_field_access(
-                    &mut out,
-                    "__blaze_inline_rhs",
-                    round,
-                    site_idx,
-                    rhs_mutbl,
-                    field.access.as_str(),
-                );
-                let _ = write!(out, "; {body_src} }}");
+) -> Result<Covariant<'a, String>, ZipRenderError> {
+    with alloc = alloc {
+        let zip_pat = parse_zip_pat(view, site.pat)?;
+        let lhs_src = view
+            .expr_range(lhs)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(ZipRenderError::SliceLhs)?;
+        let rhs_src = view
+            .expr_range(rhs)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(ZipRenderError::SliceRhs)?;
+        let body_src = view
+            .expr_range(site.body)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(ZipRenderError::SliceBody)?;
+        let mut out = Covariant::new(String::new(), alloc);
+        if fields.is_empty() {
+            format_into(&mut out, format_args!("{{ let _ = ({lhs_src}); let _ = ({rhs_src}); }}"));
+            return Ok(out);
+        }
+        format_into(
+            &mut out,
+            format_args!(
+                "{{ let __blaze_inline_lhs_{round}_{site_idx} = ({lhs_src}); let __blaze_inline_rhs_{round}_{site_idx} = ({rhs_src});"
+            ),
+        );
+        for field in fields {
+            match zip_pat {
+                ZipPat::Pair(a_src, b_src) => {
+                    format_into(&mut out, format_args!(" {{ let {a_src} = "));
+                    write_field_access(
+                        &mut out,
+                        "__blaze_inline_lhs",
+                        round,
+                        site_idx,
+                        lhs_mutbl,
+                        field.access.as_str(),
+                    );
+                    format_into(&mut out, format_args!("; let {b_src} = "));
+                    write_field_access(
+                        &mut out,
+                        "__blaze_inline_rhs",
+                        round,
+                        site_idx,
+                        rhs_mutbl,
+                        field.access.as_str(),
+                    );
+                    format_into(&mut out, format_args!("; {body_src} }}"));
+                }
+                ZipPat::Named(name_src, a_src, b_src) => {
+                    format_into(
+                        &mut out,
+                        format_args!(
+                            " {{ let {name_src}: &'static str = \"{}\"; let {a_src} = ",
+                            field.name.as_str()
+                        ),
+                    );
+                    write_field_access(
+                        &mut out,
+                        "__blaze_inline_lhs",
+                        round,
+                        site_idx,
+                        lhs_mutbl,
+                        field.access.as_str(),
+                    );
+                    format_into(&mut out, format_args!("; let {b_src} = "));
+                    write_field_access(
+                        &mut out,
+                        "__blaze_inline_rhs",
+                        round,
+                        site_idx,
+                        rhs_mutbl,
+                        field.access.as_str(),
+                    );
+                    format_into(&mut out, format_args!("; {body_src} }}"));
+                }
             }
         }
+        out.push_str(" }");
+        Ok(out)
     }
-    out.push_str(" }");
-    Ok(out)
 }
 
-/// Iteratively unrolls all concrete `inline for` loops in `body` in place, without running the
-/// final `check_body`. Generic `inline for` loops whose iterable depends on a type parameter are
-/// left intact for later monomorphic specialization.
+/// Keeps maximal intervals in their original site order.
+fn retain_outermost_sites<T: Copy>(sites: &mut Vec<(T, usize, usize)>) using alloc: Alloc<'_> {
+    let mut order = Covariant::new(Vec::with_capacity(sites.len()), alloc);
+    let mut keep = Covariant::new(Vec::with_capacity(sites.len()), alloc);
+    for (index, &(_, start, end)) in sites.iter().enumerate() {
+        order.push((start, core::cmp::Reverse(end), index));
+        keep.push(true);
+    }
+    order.sort_unstable();
+    // The active stack reduces to its longest-reaching interval: a later start can
+    // never fall before it, and any shorter interval can add no new containment.
+    let mut outer: Option<(usize, usize)> = None;
+    for &(start, core::cmp::Reverse(end), index) in order.iter() {
+        match outer {
+            Some((os, oe)) if end <= oe => {
+                if os < start || end < oe {
+                    keep[index] = false;
+                }
+            }
+            _ => outer = Some((start, end)),
+        }
+    }
+    let mut write = 0;
+    for read in 0..sites.len() {
+        if keep[read] {
+            sites[write] = sites[read];
+            write += 1;
+        }
+    }
+    sites.truncate(write);
+}
+
+/// Iteratively unrolls concrete loops in place. Generic loops remain for specialization.
 pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     prepared: &Prepares<'n>,
     body: &mut Body<'n>,
 ) -> Result<(), CheckFail> {
     let alloc = r.store.work_alloc();
-    for round in 0..MAX_UNROLL_ROUNDS {
-        if body.typeck.inline_fors.is_empty() {
-            break;
-        }
-        r.store.inline_for_ran = true;
-        let probe = {
-            let view = body.lowered.view();
-            let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                owner: body.owner,
-                at: tc::Range { start: 0, end: 0 },
-                why: "could not spell names in body containing inline for",
-            })?;
-            let scope = body.scope(&spell);
-            check_rounds_probe(r, body, &scope)?
-        };
-        let mut raw_sites: AVec<'_, (InlineForSite, usize, usize)> =
-            OwnVec::with_capacity_in(body.typeck.inline_fors.len(), alloc);
-        {
-            let view = body.lowered.view();
-            for &site in body.typeck.inline_fors.iter() {
-                let Ok(br) = view.expr_range(site.expr) else { continue };
-                let Ok(sr) = view.site(br) else { continue };
-                let (Ok(start), Ok(end)) = (usize::try_from(sr.start), usize::try_from(sr.end)) else {
-                    continue;
-                };
-                raw_sites.push((site, start, end));
+    with alloc = alloc {
+        let mut spellings = InlineForSpellings::new();
+        for round in 0..MAX_UNROLL_ROUNDS {
+            if body.typeck.inline_fors.is_empty() {
+                break;
             }
-        }
-        // Only expand outermost (non-nested) `inline for` sites on this round.
-        let mut top_sites: AVec<'_, (InlineForSite, usize, usize)> =
-            OwnVec::with_capacity_in(raw_sites.len(), alloc);
-        for &(site, start, end) in raw_sites.iter() {
-            let nested = raw_sites.iter().any(|&(_, os, oe)| {
-                os <= start && end <= oe && (os < start || end < oe)
-            });
-            if !nested {
-                top_sites.push((site, start, end));
-            }
-        }
-        let mut rewrites: AVec<'_, Rewrite<'static>> =
-            OwnVec::with_capacity_in(top_sites.len(), alloc);
-        let mut any_generic = false;
-        let probe_tys = probe.types.view();
-        for (site_idx, &(site, start, end)) in top_sites.iter().enumerate() {
-            match site.kind {
-                InlineForKind::Single { iter } => {
-                    let iter_ty = probe
-                        .expr_ty
-                        .get(iter.ix())
-                        .copied()
-                        .ok_or(CheckFail::InlineFor {
-                            owner: body.owner,
-                            at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                            why: "inline for iterable expression has no recorded type",
-                        })?;
-                    let field_res = {
-                        let view = body.lowered.view();
-                        let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                            owner: body.owner,
-                            at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                            why: "could not spell names for inline for expansion",
-                        })?;
-                        extract_fields(r, probe_tys, iter_ty, &spell, alloc)
+            r.store.inline_for_ran = true;
+            let probe = {
+                let view = body.lowered.view();
+                let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
+                    owner: body.owner,
+                    at: tc::Range { start: 0, end: 0 },
+                    why: "could not spell names in body containing inline for",
+                })?;
+                let scope = body.scope(&spell);
+                check_rounds_probe(r, body, &scope)?
+            };
+            let mut top_sites: Covariant<'_, Vec<(InlineForSite, usize, usize)>> =
+                Covariant::new(Vec::with_capacity(body.typeck.inline_fors.len()), alloc);
+            {
+                let view = body.lowered.view();
+                for &site in body.typeck.inline_fors.iter() {
+                    let Ok(br) = view.expr_range(site.expr) else { continue };
+                    let Ok(sr) = view.site(br) else { continue };
+                    let (Ok(start), Ok(end)) = (usize::try_from(sr.start), usize::try_from(sr.end)) else {
+                        continue;
                     };
-                    match field_res {
-                        IterKind::Generic => {
-                            any_generic = true;
-                        }
-                        IterKind::NotIterable(why) => {
-                            let at = body.typeck.expr_ranges.get(iter.ix()).copied().unwrap_or_default();
-                            return Err(CheckFail::InlineFor { owner: body.owner, at, why });
-                        }
-                        IterKind::Enum { adt, inner_ty, variants } => {
-                            let Some(prefix) =
-                                spell_enum_prefix(r, body, probe_tys, inner_ty, adt, alloc)
-                            else {
-                                let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
-                                return Err(CheckFail::InlineFor {
-                                    owner: body.owner,
-                                    at,
-                                    why: "could not spell enum path for inline for expansion",
-                                });
-                            };
-                            let view = body.lowered.view();
-                            let replacement = render_enum_unrolled(
-                                &view,
-                                site,
-                                &prefix,
-                                &variants,
-                                round,
-                                site_idx,
-                                alloc,
-                            )
-                            .map_err(|why| CheckFail::InlineFor {
+                    top_sites.push((site, start, end));
+                }
+            }
+            // Only expand outermost (non-nested) `inline for` sites on this round.
+            retain_outermost_sites(&mut top_sites);
+            let mut rewrites: Covariant<'_, Vec<Rewrite<'static>>> =
+                Covariant::new(Vec::with_capacity(top_sites.len()), alloc);
+            let mut any_generic = false;
+            let probe_tys = probe.types.view();
+            for (site_idx, &(site, start, end)) in top_sites.iter().enumerate() {
+                match site.kind {
+                    InlineForKind::Single { iter } => {
+                        let iter_ty = probe
+                            .expr_ty
+                            .get(iter.ix())
+                            .copied()
+                            .ok_or(CheckFail::InlineFor {
                                 owner: body.owner,
                                 at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                                why: why.message(),
+                                why: "inline for iterable expression has no recorded type",
                             })?;
-                            rewrites.push(Rewrite { start, end, replacement });
-                        }
-                        IterKind::Concrete { ref_mutbl, fields, .. } => {
+                        let field_res = {
                             let view = body.lowered.view();
-                            let Some(replacement) =
-                                render_unrolled(&view, site, ref_mutbl, &fields, round, site_idx, alloc)
-                            else {
-                                let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
-                                return Err(CheckFail::InlineFor {
+                            let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
+                                owner: body.owner,
+                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                why: "could not spell names for inline for expansion",
+                            })?;
+                            extract_fields(r, &mut spellings, probe_tys, iter_ty, &spell, alloc)
+                        };
+                        match field_res {
+                            IterKind::Generic => {
+                                any_generic = true;
+                            }
+                            IterKind::NotIterable(why) => {
+                                let at = body.typeck.expr_ranges.get(iter.ix()).copied().unwrap_or_default();
+                                return Err(CheckFail::InlineFor { owner: body.owner, at, why });
+                            }
+                            IterKind::Enum { adt, inner_ty, variants } => {
+                                let Some(prefix) =
+                                    spell_enum_prefix(r, &mut spellings, body, probe_tys, inner_ty, adt, alloc)
+                                else {
+                                    let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
+                                    return Err(CheckFail::InlineFor {
+                                        owner: body.owner,
+                                        at,
+                                        why: "could not spell enum path for inline for expansion",
+                                    });
+                                };
+                                let view = body.lowered.view();
+                                let replacement = render_enum_unrolled(
+                                    &view,
+                                    site,
+                                    &prefix,
+                                    &variants,
+                                    round,
+                                    site_idx,
+                                    alloc,
+                                )
+                                .map_err(|why| CheckFail::InlineFor {
                                     owner: body.owner,
-                                    at,
-                                    why: "could not slice source text for inline for expansion",
-                                });
-                            };
-                            rewrites.push(Rewrite { start, end, replacement });
+                                    at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                    why: why.message(),
+                                })?;
+                                rewrites.push(Rewrite { start, end, replacement });
+                            }
+                            IterKind::Concrete { ref_mutbl, fields, .. } => {
+                                let view = body.lowered.view();
+                                let Some(replacement) =
+                                    render_unrolled(&view, site, ref_mutbl, &fields, round, site_idx, alloc)
+                                else {
+                                    let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
+                                    return Err(CheckFail::InlineFor {
+                                        owner: body.owner,
+                                        at,
+                                        why: "could not slice source text for inline for expansion",
+                                    });
+                                };
+                                rewrites.push(Rewrite { start, end, replacement });
+                            }
                         }
                     }
-                }
-                InlineForKind::Zip { lhs, rhs } => {
-                    let lhs_ty = probe
-                        .expr_ty
-                        .get(lhs.ix())
-                        .copied()
-                        .ok_or(CheckFail::InlineFor {
-                            owner: body.owner,
-                            at: body.typeck.expr_ranges.get(lhs.ix()).copied().unwrap_or_default(),
-                            why: "zip_fields left expression has no recorded type",
-                        })?;
-                    let rhs_ty = probe
-                        .expr_ty
-                        .get(rhs.ix())
-                        .copied()
-                        .ok_or(CheckFail::InlineFor {
-                            owner: body.owner,
-                            at: body.typeck.expr_ranges.get(rhs.ix()).copied().unwrap_or_default(),
-                            why: "zip_fields right expression has no recorded type",
-                        })?;
-                    let (lhs_res, rhs_res) = {
-                        let view = body.lowered.view();
-                        let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                            owner: body.owner,
-                            at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                            why: "could not spell names for zip_fields expansion",
-                        })?;
-                        (
-                            extract_fields(r, probe_tys, lhs_ty, &spell, alloc),
-                            extract_fields(r, probe_tys, rhs_ty, &spell, alloc),
-                        )
-                    };
-                    match (lhs_res, rhs_res) {
-                        (IterKind::NotIterable(why), _) => {
-                            let at = body.typeck.expr_ranges.get(lhs.ix()).copied().unwrap_or_default();
-                            return Err(CheckFail::InlineFor { owner: body.owner, at, why });
-                        }
-                        (_, IterKind::NotIterable(why)) => {
-                            let at = body.typeck.expr_ranges.get(rhs.ix()).copied().unwrap_or_default();
-                            return Err(CheckFail::InlineFor { owner: body.owner, at, why });
-                        }
-                        (IterKind::Enum { .. }, _) | (_, IterKind::Enum { .. }) => {
-                            let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
-                            return Err(CheckFail::InlineFor {
+                    InlineForKind::Zip { lhs, rhs } => {
+                        let lhs_ty = probe
+                            .expr_ty
+                            .get(lhs.ix())
+                            .copied()
+                            .ok_or(CheckFail::InlineFor {
                                 owner: body.owner,
-                                at,
-                                why: "zip_fields supports records, tuples, and structs (not enums)",
-                            });
-                        }
-                        (IterKind::Generic, _) | (_, IterKind::Generic) => {
-                            any_generic = true;
-                        }
-                        (
-                            IterKind::Concrete { shape: lhs_shape, ref_mutbl: lhs_mutbl, fields: lhs_fields },
-                            IterKind::Concrete { shape: rhs_shape, ref_mutbl: rhs_mutbl, fields: rhs_fields },
-                        ) => {
-                            if !zip_fields_match(lhs_shape, &lhs_fields, rhs_shape, &rhs_fields) {
+                                at: body.typeck.expr_ranges.get(lhs.ix()).copied().unwrap_or_default(),
+                                why: "zip_fields left expression has no recorded type",
+                            })?;
+                        let rhs_ty = probe
+                            .expr_ty
+                            .get(rhs.ix())
+                            .copied()
+                            .ok_or(CheckFail::InlineFor {
+                                owner: body.owner,
+                                at: body.typeck.expr_ranges.get(rhs.ix()).copied().unwrap_or_default(),
+                                why: "zip_fields right expression has no recorded type",
+                            })?;
+                        let (lhs_res, rhs_res) = {
+                            let view = body.lowered.view();
+                            let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
+                                owner: body.owner,
+                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                why: "could not spell names for zip_fields expansion",
+                            })?;
+                            (
+                                extract_fields(r, &mut spellings, probe_tys, lhs_ty, &spell, alloc),
+                                extract_fields(r, &mut spellings, probe_tys, rhs_ty, &spell, alloc),
+                            )
+                        };
+                        match (lhs_res, rhs_res) {
+                            (IterKind::NotIterable(why), _) => {
+                                let at = body.typeck.expr_ranges.get(lhs.ix()).copied().unwrap_or_default();
+                                return Err(CheckFail::InlineFor { owner: body.owner, at, why });
+                            }
+                            (_, IterKind::NotIterable(why)) => {
+                                let at = body.typeck.expr_ranges.get(rhs.ix()).copied().unwrap_or_default();
+                                return Err(CheckFail::InlineFor { owner: body.owner, at, why });
+                            }
+                            (IterKind::Enum { .. }, _) | (_, IterKind::Enum { .. }) => {
                                 let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
                                 return Err(CheckFail::InlineFor {
                                     owner: body.owner,
                                     at,
-                                    why: "zip_fields requires two values of the same record, tuple, or struct type",
+                                    why: "zip_fields supports records, tuples, and structs (not enums)",
                                 });
                             }
-                            let view = body.lowered.view();
-                            let replacement = render_zip_unrolled(
-                                &view,
-                                site,
-                                lhs,
-                                rhs,
-                                lhs_mutbl,
-                                rhs_mutbl,
-                                &lhs_fields,
-                                round,
-                                site_idx,
-                                alloc,
-                            )
-                            .map_err(|why| CheckFail::InlineFor {
-                                owner: body.owner,
-                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                                why: why.message(),
-                            })?;
-                            rewrites.push(Rewrite { start, end, replacement });
+                            (IterKind::Generic, _) | (_, IterKind::Generic) => {
+                                any_generic = true;
+                            }
+                            (
+                                IterKind::Concrete { shape: lhs_shape, ref_mutbl: lhs_mutbl, fields: lhs_fields },
+                                IterKind::Concrete { shape: rhs_shape, ref_mutbl: rhs_mutbl, fields: rhs_fields },
+                            ) => {
+                                if !zip_fields_match(lhs_shape, &lhs_fields, rhs_shape, &rhs_fields) {
+                                    let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
+                                    return Err(CheckFail::InlineFor {
+                                        owner: body.owner,
+                                        at,
+                                        why: "zip_fields requires two values of the same record, tuple, or struct type",
+                                    });
+                                }
+                                let view = body.lowered.view();
+                                let replacement = render_zip_unrolled(
+                                    &view,
+                                    site,
+                                    lhs,
+                                    rhs,
+                                    lhs_mutbl,
+                                    rhs_mutbl,
+                                    &lhs_fields,
+                                    round,
+                                    site_idx,
+                                    alloc,
+                                )
+                                .map_err(|why| CheckFail::InlineFor {
+                                    owner: body.owner,
+                                    at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                    why: why.message(),
+                                })?;
+                                rewrites.push(Rewrite { start, end, replacement });
+                            }
                         }
                     }
-                }
-                InlineForKind::Variants { ty, ty_arg } => {
-                    let node = {
-                        let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
-                            CheckFail::Check { owner: body.owner, error }
-                        })?;
-                        body_tys.get(ty).copied()
-                    };
-                    match node {
-                        Some(PNode::Param(_)) => {
-                            any_generic = true;
-                        }
-                        Some(PNode::Adt(adt_key, _)) => {
-                            let variants = extract_enum_variants(r, adt_key, alloc).map_err(|why| {
-                                CheckFail::InlineFor {
-                                    owner: body.owner,
-                                    at: body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default(),
-                                    why: why.message(),
-                                }
+                    InlineForKind::Variants { ty, ty_arg } => {
+                        let node = {
+                            let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
+                                CheckFail::Check { owner: body.owner, error }
                             })?;
-                            let view = body.lowered.view();
-                            let replacement =
-                                render_variants_unrolled(&view, site, ty_arg, &variants, alloc).map_err(
-                                    |why| CheckFail::InlineFor {
+                            body_tys.get(ty).copied()
+                        };
+                        match node {
+                            Some(PNode::Param(_)) => {
+                                any_generic = true;
+                            }
+                            Some(PNode::Adt(adt_key, _)) => {
+                                let variants = extract_enum_variants(r, &mut spellings, adt_key, alloc).map_err(|why| {
+                                    CheckFail::InlineFor {
                                         owner: body.owner,
-                                        at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                        at: body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default(),
                                         why: why.message(),
-                                    },
-                                )?;
-                            rewrites.push(Rewrite { start, end, replacement });
+                                    }
+                                })?;
+                                let view = body.lowered.view();
+                                let replacement =
+                                    render_variants_unrolled(&view, site, ty_arg, &variants, alloc).map_err(
+                                        |why| CheckFail::InlineFor {
+                                            owner: body.owner,
+                                            at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                            why: why.message(),
+                                        },
+                                    )?;
+                                rewrites.push(Rewrite { start, end, replacement });
+                            }
+                            _ => {
+                                let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
+                                return Err(CheckFail::InlineFor {
+                                    owner: body.owner,
+                                    at,
+                                    why: "variants::<T>() requires an enum type",
+                                });
+                            }
                         }
-                        _ => {
+                    }
+                    InlineForKind::Fields { ty, ty_arg } => {
+                        let is_ref = {
+                            let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
+                                CheckFail::Check { owner: body.owner, error }
+                            })?;
+                            matches!(body_tys.get(ty), Some(PNode::Ref(..)))
+                        };
+                        if is_ref {
                             let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
                             return Err(CheckFail::InlineFor {
                                 owner: body.owner,
                                 at,
-                                why: "variants::<T>() requires an enum type",
+                                why: "fields::<T>() requires a struct, tuple, or record type (not a reference)",
                             });
+                        }
+                        let (meta, field_step) = {
+                            let view = body.lowered.view();
+                            let meta = fields_meta_site(&view, site, alloc).map_err(|why| CheckFail::InlineFor {
+                                owner: body.owner,
+                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                why: why.message(),
+                            })?;
+                            let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
+                                owner: body.owner,
+                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                why: "could not spell names for fields::<T>() expansion",
+                            })?;
+                            let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
+                                CheckFail::Check { owner: body.owner, error }
+                            })?;
+                            let step = extract_fields_step(r, body_tys, ty, &spell, meta.need, alloc);
+                            (meta, step)
+                        };
+                        let field_res = match field_step {
+                            FieldStep::Done(res) => res,
+                            FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
+                                let args = MetaArgsView { names: &adt_arg_names, layouts: &adt_arg_layouts, tags: &adt_arg_tags };
+                                extract_adt_fields(r, &mut spellings, ref_mutbl, inner, adt_key, args, meta.need, alloc)
+                            }
+                        };
+                        match field_res {
+                            IterKind::Generic => {
+                                any_generic = true;
+                            }
+                            IterKind::Enum { .. } => {
+                                let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
+                                return Err(CheckFail::InlineFor {
+                                    owner: body.owner,
+                                    at,
+                                    why: "fields::<T>() requires a struct, tuple, or record type (not an enum)",
+                                });
+                            }
+                            IterKind::NotIterable(why) => {
+                                let at = body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default();
+                                return Err(CheckFail::InlineFor { owner: body.owner, at, why });
+                            }
+                            IterKind::Concrete { fields, .. } => {
+                                let view = body.lowered.view();
+                                let replacement =
+                                    render_fields_unrolled(&view, &meta, ty_arg, &fields, alloc).map_err(|why| {
+                                        CheckFail::InlineFor {
+                                            owner: body.owner,
+                                            at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                            why,
+                                        }
+                                    })?;
+                                rewrites.push(Rewrite { start, end, replacement });
+                            }
                         }
                     }
                 }
             }
-        }
-        if rewrites.is_empty() {
-            if any_generic {
-                check_for_fields_generic_bodies(r, prepared, body, &probe, &top_sites)?;
-                check_enum_generic_bodies(r, prepared, body, &probe, &top_sites)?;
+            if rewrites.is_empty() {
+                if any_generic {
+                    check_for_fields_generic_bodies(r, prepared, body, &probe, &top_sites)?;
+                    check_enum_generic_bodies(r, prepared, body, &probe, &top_sites)?;
+                    break;
+                }
                 break;
             }
-            break;
-        }
-        // Splice replacements in one forward pass by ascending byte offset.
-        rewrites.sort_unstable_by_key(|rw| rw.start);
-        let expanded: &'n str = {
-            let view = body.lowered.view();
-            let orig_text = view.item();
-            let mut buf = OwnString::with_capacity_in(orig_text.len() + 128, alloc);
-            let mut cursor = 0usize;
-            for rw in rewrites.iter() {
-                if rw.start >= cursor && rw.start <= rw.end && rw.end <= orig_text.len() {
-                    if let Some(prefix) = orig_text.get(cursor..rw.start) {
-                        buf.push_str(prefix);
+            // Splice replacements in one forward pass by ascending byte offset.
+            rewrites.sort_unstable_by_key(|rw| rw.start);
+            let expanded: &'n str = {
+                let view = body.lowered.view();
+                let orig_text = view.item();
+                let mut buf = Covariant::new(String::with_capacity(orig_text.len() + 128), alloc);
+                let mut cursor = 0usize;
+                for rw in rewrites.iter() {
+                    if rw.start >= cursor && rw.start <= rw.end && rw.end <= orig_text.len() {
+                        if let Some(prefix) = orig_text.get(cursor..rw.start) {
+                            buf.push_str(prefix);
+                        }
+                        buf.push_str(rw.replacement.as_str());
+                        cursor = rw.end;
                     }
-                    buf.push_str(rw.replacement.as_str());
-                    cursor = rw.end;
                 }
-            }
-            if let Some(tail) = orig_text.get(cursor..) {
-                buf.push_str(tail);
-            }
-            r.store.locals.keep_text(buf.as_str())
-        };
-        let subst_owned: Option<(ItemKey, OwnVec<PTy, Alloc<'static>>)> =
-            body.param_subst.as_ref().map(|(orig, args)| {
-                let mut v = OwnVec::with_capacity_in(args.len(), alloc);
-                v.extend_from_slice(args);
-                (*orig, v)
+                if let Some(tail) = orig_text.get(cursor..) {
+                    buf.push_str(tail);
+                }
+                r.store.locals.keep_text(buf.as_str())
+            };
+            let subst_owned = body.param_subst.as_ref().map(|(orig, args)| with alloc = alloc {
+                (*orig, Covariant::new(Vec::from_slice(args), alloc))
             });
-        let subst_ref = subst_owned.as_ref().map(|(orig, v)| (*orig, v.as_slice()));
-        let new_body = lower_body_with_text(
-            r.names,
-            prepared,
-            r.keys,
-            r.store,
-            body.item,
-            body.owner,
-            expanded,
-            subst_ref,
-            None,
-        )
-        .map_err(|_| CheckFail::InlineFor {
-            owner: body.owner,
-            at: tc::Range { start: 0, end: 0 },
-            why: "re-lowering expanded inline for body failed",
-        })?;
-        *body = new_body;
+            let subst_ref = subst_owned.as_ref().map(|(orig, v)| (*orig, v.as_slice()));
+            let new_body = lower_body_with_text(
+                r.names,
+                prepared,
+                r.keys,
+                r.store,
+                body.item,
+                body.owner,
+                expanded,
+                subst_ref,
+                None,
+            )
+            .map_err(|_| CheckFail::InlineFor {
+                owner: body.owner,
+                at: tc::Range { start: 0, end: 0 },
+                why: "re-lowering expanded inline for body failed",
+            })?;
+            *body = new_body;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Checks `body`, iteratively unrolling any concrete `inline for` loops before running the final
@@ -2057,40 +3645,46 @@ fn render_for_fields_single<'a>(
     ref_mutbl: Option<Mutbl>,
     synth_idx: usize,
     alloc: Alloc<'a>,
-) -> Option<AString<'a>> {
-    let iter_src = view.text_at(view.expr_range(site.iter).ok()?).ok()?;
-    let body_src = view.text_at(view.expr_range(site.body).ok()?).ok()?;
-    let two_tuple = match view.pat(site.pat).ok()? {
-        blaze_lower::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
-            let ids = view.ids(elems).ok()?;
-            let p0 = tc::PatId(*ids.first()?);
-            let p1 = tc::PatId(*ids.get(1)?);
-            let k_src = view.text_at(view.pat_range(p0).ok()?).ok()?;
-            let v_src = view.text_at(view.pat_range(p1).ok()?).ok()?;
-            Some((k_src, v_src))
+) -> Option<Covariant<'a, String>> {
+    with alloc = alloc {
+        let iter_src = view.text_at(view.expr_range(site.iter).ok()?).ok()?;
+        let body_src = view.text_at(view.expr_range(site.body).ok()?).ok()?;
+        let two_tuple = match view.pat(site.pat).ok()? {
+            blaze_lower::Pat::Tuple { elems, rest: None } if elems.len == 2 => {
+                let ids = view.ids(elems).ok()?;
+                let p0 = tc::PatId(*ids.first()?);
+                let p1 = tc::PatId(*ids.get(1)?);
+                let k_src = view.text_at(view.pat_range(p0).ok()?).ok()?;
+                let v_src = view.text_at(view.pat_range(p1).ok()?).ok()?;
+                Some((k_src, v_src))
+            }
+            _ => None,
+        };
+        let pat_src = view.text_at(view.pat_range(site.pat).ok()?).ok()?;
+        let prefix = ref_prefix(ref_mutbl);
+        let mut out = Covariant::new(String::new(), alloc);
+        format_into(&mut out, format_args!("{{ let _ = ({iter_src}); while false {{ "));
+        match two_tuple {
+            Some((k_src, v_src)) => {
+                format_into(
+                    &mut out,
+                    format_args!(
+                        "let {k_src}: &'static str = \"\"; let {v_src}: {prefix}__BlazeForField{synth_idx} = loop {{}}; "
+                    ),
+                );
+            }
+            None => {
+                format_into(
+                    &mut out,
+                    format_args!(
+                        "let {pat_src}: {prefix}__BlazeForField{synth_idx} = loop {{}}; "
+                    ),
+                );
+            }
         }
-        _ => None,
-    };
-    let pat_src = view.text_at(view.pat_range(site.pat).ok()?).ok()?;
-    let prefix = ref_prefix(ref_mutbl);
-    let mut out = OwnString::new_in(alloc);
-    let _ = write!(out, "{{ let _ = ({iter_src}); while false {{ ");
-    match two_tuple {
-        Some((k_src, v_src)) => {
-            let _ = write!(
-                out,
-                "let {k_src}: &'static str = \"\"; let {v_src}: {prefix}__BlazeForField{synth_idx} = loop {{}}; "
-            );
-        }
-        None => {
-            let _ = write!(
-                out,
-                "let {pat_src}: {prefix}__BlazeForField{synth_idx} = loop {{}}; "
-            );
-        }
+        format_into(&mut out, format_args!("{body_src} }} }}"));
+        Some(out)
     }
-    let _ = write!(out, "{body_src} }} }}");
-    Some(out)
 }
 
 /// Formats a `zip_fields(lhs, rhs)` `inline for` as a strict definition-time type-check block
@@ -2106,43 +3700,55 @@ fn render_for_fields_zip<'a>(
     rhs_mutbl: Option<Mutbl>,
     synth_idx: usize,
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, ZipRenderError> {
-    let zip_pat = parse_zip_pat(view, site.pat)?;
-    let lhs_src = view
-        .expr_range(lhs)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(ZipRenderError::SliceLhs)?;
-    let rhs_src = view
-        .expr_range(rhs)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(ZipRenderError::SliceRhs)?;
-    let body_src = view
-        .expr_range(site.body)
-        .ok()
-        .and_then(|r| view.text_at(r).ok())
-        .ok_or(ZipRenderError::SliceBody)?;
-    let lpre = ref_prefix(lhs_mutbl);
-    let rpre = ref_prefix(rhs_mutbl);
-    let mut out = OwnString::new_in(alloc);
-    let _ = write!(out, "{{ let _ = ({lhs_src}); let _ = ({rhs_src}); while false {{ ");
-    match zip_pat {
-        ZipPat::Pair(a_src, b_src) => {
-            let _ = write!(
-                out,
-                "let {a_src}: {lpre}__BlazeForField{synth_idx} = loop {{}}; let {b_src}: {rpre}__BlazeForField{synth_idx} = loop {{}}; "
-            );
+) -> Result<Covariant<'a, String>, ZipRenderError> {
+    with alloc = alloc {
+        let zip_pat = parse_zip_pat(view, site.pat)?;
+        let lhs_src = view
+            .expr_range(lhs)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(ZipRenderError::SliceLhs)?;
+        let rhs_src = view
+            .expr_range(rhs)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(ZipRenderError::SliceRhs)?;
+        let body_src = view
+            .expr_range(site.body)
+            .ok()
+            .and_then(|r| view.text_at(r).ok())
+            .ok_or(ZipRenderError::SliceBody)?;
+        let lpre = ref_prefix(lhs_mutbl);
+        let rpre = ref_prefix(rhs_mutbl);
+        let mut out = Covariant::new(String::new(), alloc);
+        format_into(&mut out, format_args!("{{ let _ = ({lhs_src}); let _ = ({rhs_src}); while false {{ "));
+        match zip_pat {
+            ZipPat::Pair(a_src, b_src) => {
+                format_into(
+                    &mut out,
+                    format_args!(
+                        "let {a_src}: {lpre}__BlazeForField{synth_idx} = loop {{}}; let {b_src}: {rpre}__BlazeForField{synth_idx} = loop {{}}; "
+                    ),
+                );
+            }
+            ZipPat::Named(name_src, a_src, b_src) => {
+                format_into(
+                    &mut out,
+                    format_args!(
+                        "let {name_src}: &'static str = \"\"; let {a_src}: {lpre}__BlazeForField{synth_idx} = loop {{}}; let {b_src}: {rpre}__BlazeForField{synth_idx} = loop {{}}; "
+                    ),
+                );
+            }
         }
-        ZipPat::Named(name_src, a_src, b_src) => {
-            let _ = write!(
-                out,
-                "let {name_src}: &'static str = \"\"; let {a_src}: {lpre}__BlazeForField{synth_idx} = loop {{}}; let {b_src}: {rpre}__BlazeForField{synth_idx} = loop {{}}; "
-            );
-        }
+        format_into(&mut out, format_args!("{body_src} }} }}"));
+        Ok(out)
     }
-    let _ = write!(out, "{body_src} }} }}");
-    Ok(out)
+}
+
+struct SynthField<'a> {
+    param_idx: u32,
+    bounds: Covariant<'a, Vec<(ItemKey, List)>>,
+    sized: Option<ItemKey>,
 }
 
 /// Checks generic `inline for` bodies strictly at definition time whenever their container type
@@ -2157,266 +3763,288 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
     top_sites: &[(InlineForSite, usize, usize)],
 ) -> Result<(), CheckFail> {
     let alloc = r.store.work_alloc();
-    let owner = body.owner;
-    let mut ff_clauses: AVec<'_, (PTy, ItemKey, List)> = OwnVec::new_in(alloc);
-    let mut sized_for_container: AVec<'_, (PTy, ItemKey)> = OwnVec::new_in(alloc);
-    let sized_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::Sized)
-        .ok()
-        .flatten()
-        .and_then(|lib| r.keys.item(lib).ok());
-    if let Some(preds) = r.store.preds.get(&owner) {
-        let store_tys = r.store.tys.view();
-        for &c in preds.clauses.iter() {
-            match c {
-                tc::PClause::ForFields { container, trait_, args } => {
-                    ff_clauses.push((container, trait_, args));
-                }
-                tc::PClause::Trait { trait_, args } => {
-                    if sized_trait == Some(trait_)
-                        && let Ok([only]) = store_tys.list(args)
-                    {
-                        sized_for_container.push((*only, trait_));
+    with alloc = alloc {
+        let owner = body.owner;
+        let mut ff_clauses: Covariant<'_, Vec<(PTy, ItemKey, List)>> = Covariant::new(Vec::new(), alloc);
+        let mut sized_for_container: Covariant<'_, Vec<(PTy, ItemKey)>> = Covariant::new(Vec::new(), alloc);
+        let sized_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::Sized)
+            .ok()
+            .flatten()
+            .and_then(|lib| r.keys.item(lib).ok());
+        if let Some(preds) = r.store.preds.get(&owner) {
+            let store_tys = r.store.tys.view();
+            for &c in preds.clauses.iter() {
+                match c {
+                    tc::PClause::ForFields { container, trait_, args } => {
+                        ff_clauses.push((container, trait_, args));
                     }
+                    tc::PClause::Trait { trait_, args } => {
+                        if sized_trait == Some(trait_)
+                            && let Ok([only]) = store_tys.list(args)
+                        {
+                            sized_for_container.push((*only, trait_));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
-    if ff_clauses.is_empty() {
-        return Ok(());
-    }
+        if ff_clauses.is_empty() {
+            return Ok(());
+        }
 
-    struct SynthField<'a> {
-        param_idx: u32,
-        bounds: AVec<'a, (ItemKey, List)>,
-        sized: Option<ItemKey>,
-    }
+        let Some(base_generics) = r.store.fns.get(&owner).map(|h| h.parent.saturating_add(h.own)) else {
+            return Ok(());
+        };
+        let probe_tys = probe.types.view();
+        let store_tys = r.store.tys.view();
+        let mut synth_fields: Covariant<'_, Vec<SynthField<'_>>> = Covariant::new(Vec::new(), alloc);
+        let mut rewrites: Covariant<'_, Vec<Rewrite<'static>>> = Covariant::new(Vec::new(), alloc);
+        let view = body.lowered.view();
 
-    let Some(base_generics) = r.store.fns.get(&owner).map(|h| h.parent.saturating_add(h.own)) else {
-        return Ok(());
-    };
-    let probe_tys = probe.types.view();
-    let store_tys = r.store.tys.view();
-    let mut synth_fields: AVec<'_, SynthField<'_>> = OwnVec::new_in(alloc);
-    let mut rewrites: AVec<'_, Rewrite<'static>> = OwnVec::new_in(alloc);
-    let view = body.lowered.view();
-
-    for &(site, start, end) in top_sites.iter() {
-        let collect_bounds = |inner_ty: PTy| -> Option<(AVec<'_, (ItemKey, List)>, Option<ItemKey>)> {
-            let mut matched: AVec<'_, (ItemKey, List)> = OwnVec::new_in(alloc);
-            let mut sized = None;
-            for &(container, trait_, args) in ff_clauses.iter() {
-                if args_equal(store_tys, &[container], probe_tys, &[inner_ty], alloc) {
-                    matched.push((trait_, args));
-                    if sized.is_none() {
-                        for &(sc, st) in sized_for_container.iter() {
-                            if sc == container {
-                                sized = Some(st);
-                                break;
+        for &(site, start, end) in top_sites.iter() {
+            let collect_bounds = |inner_ty: PTy| -> Option<(Covariant<'_, Vec<(ItemKey, List)>>, Option<ItemKey>)> {
+                with alloc = alloc {
+                    let mut matched: Covariant<'_, Vec<(ItemKey, List)>> = Covariant::new(Vec::new(), alloc);
+                    let mut sized = None;
+                    for &(container, trait_, args) in ff_clauses.iter() {
+                        if args_equal(store_tys, &[container], probe_tys, &[inner_ty], alloc) {
+                            matched.push((trait_, args));
+                            if sized.is_none() {
+                                for &(sc, st) in sized_for_container.iter() {
+                                    if sc == container {
+                                        sized = Some(st);
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
+                    if matched.is_empty() { None } else { Some((matched, sized)) }
                 }
-            }
-            if matched.is_empty() { None } else { Some((matched, sized)) }
-        };
+            };
 
-        match site.kind {
-            InlineForKind::Single { iter } => {
-                let Some(&iter_ty) = probe.expr_ty.get(iter.ix()) else { continue };
-                let (ref_mutbl, inner_ty) = peel_ref_ty(probe_tys, iter_ty);
-                let Some((bounds, sized)) = collect_bounds(inner_ty) else { continue };
-                let synth_idx = synth_fields.len();
-                let Ok(offset) = u32::try_from(synth_idx) else { continue };
-                let Some(replacement) = render_for_fields_single(&view, site, ref_mutbl, synth_idx, alloc) else {
-                    let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
-                    return Err(CheckFail::InlineFor {
-                        owner,
-                        at,
-                        why: "could not slice source text for for-fields body check",
-                    });
-                };
-                synth_fields.push(SynthField {
-                    param_idx: base_generics.saturating_add(offset),
-                    bounds,
-                    sized,
-                });
-                rewrites.push(Rewrite { start, end, replacement });
-            }
-            InlineForKind::Zip { lhs, rhs } => {
-                let Some(&lhs_ty) = probe.expr_ty.get(lhs.ix()) else { continue };
-                let Some(&rhs_ty) = probe.expr_ty.get(rhs.ix()) else { continue };
-                let (lhs_mutbl, lhs_inner) = peel_ref_ty(probe_tys, lhs_ty);
-                let (rhs_mutbl, rhs_inner) = peel_ref_ty(probe_tys, rhs_ty);
-                if !args_equal(probe_tys, &[lhs_inner], probe_tys, &[rhs_inner], alloc) {
-                    continue;
-                }
-                let Some((bounds, sized)) = collect_bounds(lhs_inner) else { continue };
-                let synth_idx = synth_fields.len();
-                let Ok(offset) = u32::try_from(synth_idx) else { continue };
-                let replacement =
-                    render_for_fields_zip(&view, site, lhs, rhs, lhs_mutbl, rhs_mutbl, synth_idx, alloc).map_err(
-                        |why| CheckFail::InlineFor {
+            match site.kind {
+                InlineForKind::Single { iter } => {
+                    let Some(&iter_ty) = probe.expr_ty.get(iter.ix()) else { continue };
+                    let (ref_mutbl, inner_ty) = peel_ref_ty(probe_tys, iter_ty);
+                    let Some((bounds, sized)) = collect_bounds(inner_ty) else { continue };
+                    let synth_idx = synth_fields.len();
+                    let Ok(offset) = u32::try_from(synth_idx) else { continue };
+                    let Some(replacement) = render_for_fields_single(&view, site, ref_mutbl, synth_idx, alloc) else {
+                        let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
+                        return Err(CheckFail::InlineFor {
                             owner,
-                            at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
-                            why: why.message(),
-                        },
-                    )?;
-                synth_fields.push(SynthField {
-                    param_idx: base_generics.saturating_add(offset),
-                    bounds,
-                    sized,
-                });
-                rewrites.push(Rewrite { start, end, replacement });
-            }
-            InlineForKind::Variants { .. } => {}
-        }
-    }
-
-    if synth_fields.is_empty() {
-        return Ok(());
-    }
-
-    rewrites.sort_unstable_by_key(|rw| rw.start);
-    let check_text: &'n str = {
-        let orig_text = view.item();
-        let mut buf = OwnString::with_capacity_in(orig_text.len() + 128, alloc);
-        let mut cursor = 0usize;
-        for rw in rewrites.iter() {
-            if rw.start >= cursor && rw.start <= rw.end && rw.end <= orig_text.len() {
-                if let Some(prefix) = orig_text.get(cursor..rw.start) {
-                    buf.push_str(prefix);
+                            at,
+                            why: "could not slice source text for for-fields body check",
+                        });
+                    };
+                    synth_fields.push(SynthField {
+                        param_idx: base_generics.saturating_add(offset),
+                        bounds,
+                        sized,
+                    });
+                    rewrites.push(Rewrite { start, end, replacement });
                 }
-                buf.push_str(rw.replacement.as_str());
-                cursor = rw.end;
+                InlineForKind::Zip { lhs, rhs } => {
+                    let Some(&lhs_ty) = probe.expr_ty.get(lhs.ix()) else { continue };
+                    let Some(&rhs_ty) = probe.expr_ty.get(rhs.ix()) else { continue };
+                    let (lhs_mutbl, lhs_inner) = peel_ref_ty(probe_tys, lhs_ty);
+                    let (rhs_mutbl, rhs_inner) = peel_ref_ty(probe_tys, rhs_ty);
+                    if !args_equal(probe_tys, &[lhs_inner], probe_tys, &[rhs_inner], alloc) {
+                        continue;
+                    }
+                    let Some((bounds, sized)) = collect_bounds(lhs_inner) else { continue };
+                    let synth_idx = synth_fields.len();
+                    let Ok(offset) = u32::try_from(synth_idx) else { continue };
+                    let replacement =
+                        render_for_fields_zip(&view, site, lhs, rhs, lhs_mutbl, rhs_mutbl, synth_idx, alloc).map_err(
+                            |why| CheckFail::InlineFor {
+                                owner,
+                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                why: why.message(),
+                            },
+                        )?;
+                    synth_fields.push(SynthField {
+                        param_idx: base_generics.saturating_add(offset),
+                        bounds,
+                        sized,
+                    });
+                    rewrites.push(Rewrite { start, end, replacement });
+                }
+                InlineForKind::Variants { .. } | InlineForKind::Fields { .. } => {}
             }
         }
-        if let Some(tail) = orig_text.get(cursor..) {
-            buf.push_str(tail);
-        }
-        r.store.locals.keep_text(buf.as_str())
-    };
 
-    let Ok(synth_count) = u32::try_from(synth_fields.len()) else {
-        return Ok(());
-    };
-    let (lib, head) = {
-        let Some(orig_head) = r.store.fns.get(&owner) else {
+        if synth_fields.is_empty() {
+            return Ok(());
+        }
+
+        rewrites.sort_unstable_by_key(|rw| rw.start);
+        let check_text: &'n str = {
+            let orig_text = view.item();
+            let mut buf = Covariant::new(String::with_capacity(orig_text.len() + 128), alloc);
+            let mut cursor = 0usize;
+            for rw in rewrites.iter() {
+                if rw.start >= cursor && rw.start <= rw.end && rw.end <= orig_text.len() {
+                    if let Some(prefix) = orig_text.get(cursor..rw.start) {
+                        buf.push_str(prefix);
+                    }
+                    buf.push_str(rw.replacement.as_str());
+                    cursor = rw.end;
+                }
+            }
+            if let Some(tail) = orig_text.get(cursor..) {
+                buf.push_str(tail);
+            }
+            r.store.locals.keep_text(buf.as_str())
+        };
+
+        let Ok(synth_count) = u32::try_from(synth_fields.len()) else {
             return Ok(());
         };
-        let head_alloc = r.store.tys.alloc();
-        let lib = orig_head.lib;
-        let mut head = FnHead {
+        let (lib, head) = {
+            let Some(orig_head) = r.store.fns.get(&owner) else {
+                return Ok(());
+            };
+            let head_alloc = r.store.tys.alloc();
+            let lib = orig_head.lib;
+            let mut head = FnHead {
+                lib,
+                text: check_text,
+                text_prefix: orig_head.text_prefix,
+                text_inline: true,
+                container: orig_head.container,
+                parent: orig_head.parent,
+                own: orig_head.own.saturating_add(synth_count),
+                declared: orig_head.declared,
+                self_param: orig_head.self_param,
+                header: orig_head.header,
+                c_variadic: orig_head.c_variadic,
+                qualifiers: orig_head.qualifiers,
+                const_unstable: orig_head.const_unstable.as_ref().map(super::heads::Unstable::copy_owned),
+                allow_const_fn_unstable: OwnVec::with_capacity_in(orig_head.allow_const_fn_unstable.len(), head_alloc),
+                cost: orig_head.cost,
+                effects: orig_head.effects,
+                linear_type_params: orig_head.linear_type_params,
+                consumes_params: orig_head.consumes_params,
+                param_views: blaze_own::Vec::new_in(alloc),
+                effect_type_params: OwnVec::with_capacity_in(orig_head.effect_type_params.len(), head_alloc),
+                legacy_const_generics: OwnVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
+                inputs: OwnVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
+                output: orig_head.output,
+                using_params: OwnVec::with_capacity_in(orig_head.using_params.len(), head_alloc),
+                explicit_empty_using: orig_head.explicit_empty_using,
+                return_regions: OwnVec::with_capacity_in(orig_head.return_regions.len(), head_alloc),
+                param_regions: OwnVec::with_capacity_in(orig_head.param_regions.len(), head_alloc),
+                has_body: true,
+                module: orig_head.module,
+                params: OwnVec::with_capacity_in(orig_head.params.len() + synth_fields.len(), head_alloc),
+                consts: OwnVec::with_capacity_in(orig_head.consts.len(), head_alloc),
+                bounds: OwnVec::with_capacity_in(orig_head.bounds.len(), head_alloc),
+                self_: orig_head.self_,
+                self_assoc: OwnVec::with_capacity_in(orig_head.self_assoc.len(), head_alloc),
+            };
+            head.allow_const_fn_unstable.extend_from_slice(&orig_head.allow_const_fn_unstable);
+            head.effect_type_params.extend_from_slice(&orig_head.effect_type_params);
+            head.legacy_const_generics.extend_from_slice(&orig_head.legacy_const_generics);
+            head.inputs.extend_from_slice(&orig_head.inputs);
+            head.using_params.extend_from_slice(&orig_head.using_params);
+            head.return_regions.extend_from_slice(&orig_head.return_regions);
+            head.param_regions.extend_from_slice(&orig_head.param_regions);
+            head.params.extend_from_slice(&orig_head.params);
+            head.consts.extend_from_slice(&orig_head.consts);
+            head.bounds.extend_from_slice(&orig_head.bounds);
+            head.self_assoc.extend_from_slice(&orig_head.self_assoc);
+            let mut name_buf = Covariant::new(String::new(), alloc);
+            for (idx, sf) in synth_fields.iter().enumerate() {
+                name_buf.clear();
+                format_into(&mut name_buf, format_args!("__BlazeForField{idx}"));
+                head.params.push((tc::Name::of(name_buf.as_str()), sf.param_idx));
+            }
+            (lib, head)
+        };
+
+        let mut shadow_preds = Preds::new_in(RegionScope::new_in(alloc));
+        if let Some(op) = r.store.preds.get(&owner) {
+            for &c in op.clauses.iter() {
+                shadow_preds.push(c, Src::Derived);
+            }
+        }
+        let mut arg_buf: Covariant<'_, Vec<PTy>> = Covariant::new(Vec::new(), alloc);
+        for sf in synth_fields.iter() {
+            let Ok(field_param) = r.store.tys.intern(PNode::Param(sf.param_idx)) else {
+                return Ok(());
+            };
+            for &(trait_, args_after_self) in sf.bounds.iter() {
+                arg_buf.clear();
+                arg_buf.push(field_param);
+                if let Ok(rest) = r.store.tys.view().list(args_after_self) {
+                    arg_buf.extend_from_slice(rest);
+                }
+                if let Ok(full_args) = r.store.tys.intern_list(&arg_buf) {
+                    shadow_preds.push(tc::PClause::Trait { trait_, args: full_args }, Src::Derived);
+                }
+            }
+            if let Some(sized_key) = sf.sized
+                && let Ok(sized_args) = r.store.tys.intern_list(&[field_param])
+            {
+                shadow_preds.push(tc::PClause::Trait { trait_: sized_key, args: sized_args }, Src::Derived);
+            }
+        }
+        // The extra field parameters belong only to the definition-time check.
+        // Give that body its own key so it cannot be mistaken for a trait member
+        // with a different signature from the declared one.
+        let digest = Hasher::new("blaze-ladder inline-for field check")
+            .part(&owner.0.to_le_bytes())
+            .finish();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest.0[..16]);
+        let shadow = ItemKey(u128::from_le_bytes(bytes));
+        let prev_fn = r.store.fns.push_override(shadow, head);
+        let prev_preds = r.store.preds.push_override(shadow, shadow_preds);
+
+        let shadow_lower = lower_body_with_text(
+            r.names,
+            prepared,
+            r.keys,
+            r.store,
             lib,
-            text: check_text,
-            text_prefix: orig_head.text_prefix,
-            text_inline: true,
-            container: orig_head.container,
-            parent: orig_head.parent,
-            own: orig_head.own.saturating_add(synth_count),
-            declared: orig_head.declared,
-            self_param: orig_head.self_param,
-            header: orig_head.header,
-            c_variadic: orig_head.c_variadic,
-            qualifiers: orig_head.qualifiers,
-            cost: orig_head.cost,
-            effects: orig_head.effects,
-            legacy_const_generics: OwnVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
-            inputs: OwnVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
-            output: orig_head.output,
-            has_body: true,
-            module: orig_head.module,
-            params: OwnVec::with_capacity_in(orig_head.params.len() + synth_fields.len(), head_alloc),
-            consts: OwnVec::with_capacity_in(orig_head.consts.len(), head_alloc),
-            bounds: OwnVec::with_capacity_in(orig_head.bounds.len(), head_alloc),
-            self_: orig_head.self_,
-            self_assoc: OwnVec::with_capacity_in(orig_head.self_assoc.len(), head_alloc),
-        };
-        head.legacy_const_generics.extend_from_slice(&orig_head.legacy_const_generics);
-        head.inputs.extend_from_slice(&orig_head.inputs);
-        head.params.extend_from_slice(&orig_head.params);
-        head.consts.extend_from_slice(&orig_head.consts);
-        head.bounds.extend_from_slice(&orig_head.bounds);
-        head.self_assoc.extend_from_slice(&orig_head.self_assoc);
-        let mut name_buf = OwnString::new_in(alloc);
-        for (idx, sf) in synth_fields.iter().enumerate() {
-            name_buf.clear();
-            let _ = write!(name_buf, "__BlazeForField{idx}");
-            head.params.push((tc::Name::of(name_buf.as_str()), sf.param_idx));
-        }
-        (lib, head)
-    };
-
-    let mut shadow_preds = Preds::new_in(RegionScope::new_in(alloc));
-    if let Some(op) = r.store.preds.get(&owner) {
-        for &c in op.clauses.iter() {
-            shadow_preds.push(c, Src::Derived);
-        }
-    }
-    let mut arg_buf: AVec<'_, PTy> = OwnVec::new_in(alloc);
-    for sf in synth_fields.iter() {
-        let Ok(field_param) = r.store.tys.intern(PNode::Param(sf.param_idx)) else {
-            return Ok(());
-        };
-        for &(trait_, args_after_self) in sf.bounds.iter() {
-            arg_buf.clear();
-            arg_buf.push(field_param);
-            if let Ok(rest) = r.store.tys.view().list(args_after_self) {
-                arg_buf.extend_from_slice(rest);
-            }
-            if let Ok(full_args) = r.store.tys.intern_list(&arg_buf) {
-                shadow_preds.push(tc::PClause::Trait { trait_, args: full_args }, Src::Derived);
-            }
-        }
-        if let Some(sized_key) = sf.sized
-            && let Ok(sized_args) = r.store.tys.intern_list(&[field_param])
-        {
-            shadow_preds.push(tc::PClause::Trait { trait_: sized_key, args: sized_args }, Src::Derived);
-        }
-    }
-    let prev_fn = r.store.fns.push_override(owner, head);
-    let prev_preds = r.store.preds.push_override(owner, shadow_preds);
-
-    let shadow_lower = lower_body_with_text(
-        r.names,
-        prepared,
-        r.keys,
-        r.store,
-        lib,
-        owner,
-        check_text,
-        None,
-        None,
-    );
-    let res = match shadow_lower {
-        Ok(shadow_body) => {
-            let shadow_view = shadow_body.lowered.view();
-            match Spelling::of(&shadow_view) {
-                Ok(spell) => {
-                    let shadow_scope = shadow_body.scope(&spell);
-                    check_rounds_strict(r, &shadow_body, &shadow_scope).map(|_| ())
+            shadow,
+            check_text,
+            None,
+            None,
+        );
+        let res = match shadow_lower {
+            Ok(shadow_body) => {
+                let shadow_view = shadow_body.lowered.view();
+                match Spelling::of(&shadow_view) {
+                    Ok(spell) => {
+                        let shadow_scope = shadow_body.scope(&spell);
+                        check_rounds_strict(r, &shadow_body, &shadow_scope).map(|_| ())
+                    }
+                    Err(_) => Err(CheckFail::InlineFor {
+                        owner,
+                        at: tc::Range { start: 0, end: 0 },
+                        why: "could not spell names in for-fields checked body",
+                    }),
                 }
-                Err(_) => Err(CheckFail::InlineFor {
-                    owner,
-                    at: tc::Range { start: 0, end: 0 },
-                    why: "could not spell names in for-fields checked body",
-                }),
             }
+            Err(_) => Err(CheckFail::InlineFor {
+                owner,
+                at: tc::Range { start: 0, end: 0 },
+                why: "lowering for-fields definition-checked body failed",
+            }),
+        };
+
+        r.store.fns.restore_override(shadow, prev_fn);
+        r.store.preds.restore_override(shadow, prev_preds);
+
+        match res {
+            Ok(()) => Ok(()),
+            Err(CheckFail::Diags { diags, filed, .. }) => Err(CheckFail::Diags { owner, diags, filed }),
+            Err(other) => Err(other),
         }
-        Err(_) => Err(CheckFail::InlineFor {
-            owner,
-            at: tc::Range { start: 0, end: 0 },
-            why: "lowering for-fields definition-checked body failed",
-        }),
-    };
-
-    r.store.fns.restore_override(owner, prev_fn);
-    r.store.preds.restore_override(owner, prev_preds);
-
-    match res {
-        Ok(()) => Ok(()),
-        Err(CheckFail::Diags { diags, filed, .. }) => Err(CheckFail::Diags { owner, diags, filed }),
-        Err(other) => Err(other),
     }
 }
 
@@ -2438,8 +4066,7 @@ fn enum_bound_of_param<'n, S: NamesSource<'n>>(
     target_ty: PTy,
     enum_trait: Option<ItemKey>,
     unit_enum_trait: Option<ItemKey>,
-    alloc: Alloc<'_>,
-) -> EnumBound {
+) -> EnumBound using alloc: Alloc<'_> {
     if enum_trait.is_none() && unit_enum_trait.is_none() {
         return EnumBound::None;
     }
@@ -2447,7 +4074,7 @@ fn enum_bound_of_param<'n, S: NamesSource<'n>>(
         return EnumBound::None;
     };
     let store_tys = r.store.tys.view();
-    let mut queue: AVec<'_, ItemKey> = OwnVec::new_in(alloc);
+    let mut queue: Covariant<'_, Vec<ItemKey>> = Covariant::new(Vec::new(), alloc);
     for &c in preds.clauses.iter() {
         let tc::PClause::Trait { trait_, args } = c else { continue };
         let Ok(list) = store_tys.list(args) else { continue };
@@ -2457,11 +4084,11 @@ fn enum_bound_of_param<'n, S: NamesSource<'n>>(
         }
     }
     let mut best = EnumBound::None;
-    let mut seen: AVec<'_, ItemKey> = OwnVec::new_in(alloc);
+    let mut seen: Covariant<'_, Vec<ItemKey>> = Covariant::new(Vec::new(), alloc);
     let mut steps = 0usize;
     while let Some(tr) = queue.pop() {
         steps += 1;
-        if steps > 32 || seen.scan_for(&tr).is_some() {
+        if steps > 32 || seen.contains(&tr) {
             continue;
         }
         seen.push(tr);
@@ -2497,333 +4124,335 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
     top_sites: &[(InlineForSite, usize, usize)],
 ) -> Result<(), CheckFail> {
     let alloc = r.store.work_alloc();
-    let owner = body.owner;
-    let enum_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::Enum)
-        .ok()
-        .flatten()
-        .and_then(|lib| r.keys.item(lib).ok());
-    let unit_enum_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::UnitEnum)
-        .ok()
-        .flatten()
-        .and_then(|lib| r.keys.item(lib).ok());
-    if enum_trait.is_none() && unit_enum_trait.is_none() {
-        return Ok(());
-    }
-    let body_tys = body
-        .tys
-        .view(&r.store.tys)
-        .map_err(|error| CheckFail::Check { owner, error })?;
-    let probe_tys = probe.types.view();
-    let view = body.lowered.view();
-    let mut rewrites: AVec<'_, Rewrite<'static>> = OwnVec::new_in(alloc);
+    with alloc = alloc {
+        let owner = body.owner;
+        let enum_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::Enum)
+            .ok()
+            .flatten()
+            .and_then(|lib| r.keys.item(lib).ok());
+        let unit_enum_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::UnitEnum)
+            .ok()
+            .flatten()
+            .and_then(|lib| r.keys.item(lib).ok());
+        if enum_trait.is_none() && unit_enum_trait.is_none() {
+            return Ok(());
+        }
+        let body_tys = body
+            .tys
+            .view(&r.store.tys)
+            .map_err(|error| CheckFail::Check { owner, error })?;
+        let probe_tys = probe.types.view();
+        let view = body.lowered.view();
+        let mut rewrites: Covariant<'_, Vec<Rewrite<'static>>> = Covariant::new(Vec::new(), alloc);
 
-    for &(site, start, end) in top_sites.iter() {
-        let site_at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
-        match site.kind {
-            InlineForKind::Variants { ty, ty_arg } => {
-                if !matches!(body_tys.get(ty), Some(PNode::Param(_))) {
-                    continue;
-                }
-                let bound = enum_bound_of_param(r, owner, body_tys, ty, enum_trait, unit_enum_trait, alloc);
-                if enum_trait.is_some() && bound == EnumBound::None {
-                    return Err(CheckFail::InlineFor {
-                        owner,
-                        at: site_at,
-                        why: "generic `variants::<E>()` requires `E: Enum` (or `E: UnitEnum` to construct variant values)",
-                    });
-                }
-                let pat = parse_variants_pat(&view, site.pat, alloc).map_err(|why| CheckFail::InlineFor {
-                    owner,
-                    at: site_at,
-                    why: why.message(),
-                })?;
-                let ty_src = view
-                    .type_range(ty_arg)
-                    .ok()
-                    .and_then(|rg| view.text_at(rg).ok())
-                    .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceTyArg.message() })?;
-                let body_src = view
-                    .expr_range(site.body)
-                    .ok()
-                    .and_then(|rg| view.text_at(rg).ok())
-                    .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceBody.message() })?;
-                let needs_value = match &pat {
-                    VariantsPat::Wild => false,
-                    VariantsPat::Descriptor(_) => mentions_ident(body_src, "value"),
-                    VariantsPat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Value)),
-                };
-                if needs_value && unit_enum_trait.is_some() && bound != EnumBound::UnitEnum {
-                    return Err(CheckFail::InlineFor {
-                        owner,
-                        at: site_at,
-                        why: "constructing variant values in generic `variants::<E>()` requires `E: UnitEnum`",
-                    });
-                }
-                if bound == EnumBound::None {
-                    continue;
-                }
-                let mut out = OwnString::new_in(alloc);
-                out.push_str("{ while false { ");
-                match &pat {
-                    VariantsPat::Wild => {}
-                    VariantsPat::Descriptor(pat_src) => {
-                        let _ = write!(
-                            out,
-                            "let {pat_src} = {{ name: \"\", lower: \"\", snake: \"\", index: 0usize"
-                        );
-                        if bound == EnumBound::UnitEnum {
-                            let _ = write!(out, ", value: {{ let __blaze_v: {ty_src} = loop {{}}; __blaze_v }}");
-                        }
-                        out.push_str(" }; ");
+        for &(site, start, end) in top_sites.iter() {
+            let site_at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
+            match site.kind {
+                InlineForKind::Variants { ty, ty_arg } => {
+                    if !matches!(body_tys.get(ty), Some(PNode::Param(_))) {
+                        continue;
                     }
-                    VariantsPat::Fields(binds) => {
-                        for b in binds.iter() {
-                            if matches!(b.kind, EnumFieldKind::Value) {
-                                let _ = write!(out, "let {}: {ty_src} = loop {{}}; ", b.pat_src);
-                            } else {
-                                write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", 0);
+                    let bound = enum_bound_of_param(r, owner, body_tys, ty, enum_trait, unit_enum_trait);
+                    if enum_trait.is_some() && bound == EnumBound::None {
+                        return Err(CheckFail::InlineFor {
+                            owner,
+                            at: site_at,
+                            why: "generic `variants::<E>()` requires `E: Enum` (or `E: UnitEnum` to construct variant values)",
+                        });
+                    }
+                    let pat = parse_variants_pat(&view, site.pat, alloc).map_err(|why| CheckFail::InlineFor {
+                        owner,
+                        at: site_at,
+                        why: why.message(),
+                    })?;
+                    let ty_src = view
+                        .type_range(ty_arg)
+                        .ok()
+                        .and_then(|rg| view.text_at(rg).ok())
+                        .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceTyArg.message() })?;
+                    let body_src = view
+                        .expr_range(site.body)
+                        .ok()
+                        .and_then(|rg| view.text_at(rg).ok())
+                        .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceBody.message() })?;
+                    let needs_value = match &pat {
+                        VariantsPat::Wild => false,
+                        VariantsPat::Descriptor(_) => mentions_ident(body_src, "value"),
+                        VariantsPat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Value)),
+                    };
+                    if needs_value && unit_enum_trait.is_some() && bound != EnumBound::UnitEnum {
+                        return Err(CheckFail::InlineFor {
+                            owner,
+                            at: site_at,
+                            why: "constructing variant values in generic `variants::<E>()` requires `E: UnitEnum`",
+                        });
+                    }
+                    if bound == EnumBound::None {
+                        continue;
+                    }
+                    let mut out = Covariant::new(String::new(), alloc);
+                    out.push_str("{ while false { ");
+                    match &pat {
+                        VariantsPat::Wild => {}
+                        VariantsPat::Descriptor(pat_src) => {
+                            format_into(&mut out, format_args!("let {pat_src} = {{ "));
+                            write_descriptor_meta_fields(&mut out, "", None, 0);
+                            if bound == EnumBound::UnitEnum {
+                                format_into(&mut out, format_args!(", value: {{ let __blaze_v: {ty_src} = loop {{}}; __blaze_v }}"));
+                            }
+                            out.push_str(" }; ");
+                        }
+                        VariantsPat::Fields(binds) => {
+                            for b in binds.iter() {
+                                if matches!(b.kind, EnumFieldKind::Value) {
+                                    format_into(&mut out, format_args!("let {}: {ty_src} = loop {{}}; ", b.pat_src));
+                                } else {
+                                    write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", None, 0);
+                                }
                             }
                         }
                     }
+                    format_into(&mut out, format_args!("{body_src} }} }}"));
+                    rewrites.push(Rewrite { start, end, replacement: out });
                 }
-                let _ = write!(out, "{body_src} }} }}");
-                rewrites.push(Rewrite { start, end, replacement: out });
-            }
-            InlineForKind::Single { iter } => {
-                let Some(&iter_ty) = probe.expr_ty.get(iter.ix()) else { continue };
-                let (_, inner_ty) = peel_ref_ty(probe_tys, iter_ty);
-                if !matches!(probe_tys.get(inner_ty), Some(PNode::Param(_))) {
-                    continue;
-                }
-                let bound = enum_bound_of_param(r, owner, probe_tys, inner_ty, enum_trait, unit_enum_trait, alloc);
-                if bound == EnumBound::None {
-                    continue;
-                }
-                let pat = parse_enum_value_pat(&view, site.pat, alloc).map_err(|why| CheckFail::InlineFor {
-                    owner,
-                    at: site_at,
-                    why: why.message(),
-                })?;
-                let iter_src = view
-                    .expr_range(site.iter)
-                    .ok()
-                    .and_then(|rg| view.text_at(rg).ok())
-                    .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceIter.message() })?;
-                let body_src = view
-                    .expr_range(site.body)
-                    .ok()
-                    .and_then(|rg| view.text_at(rg).ok())
-                    .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceBody.message() })?;
-                let needs_payload = match &pat {
-                    EnumValuePat::Wild => false,
-                    EnumValuePat::Descriptor(_) => mentions_ident(body_src, "payload"),
-                    EnumValuePat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Payload)),
-                };
-                if needs_payload {
-                    continue;
-                }
-                let mut out = OwnString::new_in(alloc);
-                let _ = write!(out, "{{ let _ = ({iter_src}); ");
-                match &pat {
-                    EnumValuePat::Wild => {}
-                    EnumValuePat::Descriptor(pat_src) => {
-                        let _ = write!(
-                            out,
-                            "let {pat_src} = {{ name: \"\", lower: \"\", snake: \"\", index: 0usize }}; "
-                        );
+                InlineForKind::Single { iter } => {
+                    let Some(&iter_ty) = probe.expr_ty.get(iter.ix()) else { continue };
+                    let (_, inner_ty) = peel_ref_ty(probe_tys, iter_ty);
+                    if !matches!(probe_tys.get(inner_ty), Some(PNode::Param(_))) {
+                        continue;
                     }
-                    EnumValuePat::Fields(binds) => {
-                        for b in binds.iter() {
-                            write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", 0);
+                    let bound = enum_bound_of_param(r, owner, probe_tys, inner_ty, enum_trait, unit_enum_trait);
+                    if bound == EnumBound::None {
+                        continue;
+                    }
+                    let pat = parse_enum_value_pat(&view, site.pat, alloc).map_err(|why| CheckFail::InlineFor {
+                        owner,
+                        at: site_at,
+                        why: why.message(),
+                    })?;
+                    let iter_src = view
+                        .expr_range(site.iter)
+                        .ok()
+                        .and_then(|rg| view.text_at(rg).ok())
+                        .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceIter.message() })?;
+                    let body_src = view
+                        .expr_range(site.body)
+                        .ok()
+                        .and_then(|rg| view.text_at(rg).ok())
+                        .ok_or(CheckFail::InlineFor { owner, at: site_at, why: EnumRenderError::SliceBody.message() })?;
+                    let needs_payload = match &pat {
+                        EnumValuePat::Wild => false,
+                        EnumValuePat::Descriptor(_) => mentions_ident(body_src, "payload"),
+                        EnumValuePat::Fields(binds) => binds.iter().any(|b| matches!(b.kind, EnumFieldKind::Payload)),
+                    };
+                    if needs_payload {
+                        continue;
+                    }
+                    let mut out = Covariant::new(String::new(), alloc);
+                    format_into(&mut out, format_args!("{{ let _ = ({iter_src}); "));
+                    match &pat {
+                        EnumValuePat::Wild => {}
+                        EnumValuePat::Descriptor(pat_src) => {
+                            format_into(&mut out, format_args!("let {pat_src} = {{ "));
+                            write_descriptor_meta_fields(&mut out, "", None, 0);
+                            out.push_str(" }; ");
+                        }
+                        EnumValuePat::Fields(binds) => {
+                            for b in binds.iter() {
+                                write_enum_meta_binding(&mut out, b.kind, b.pat_src, "", None, 0);
+                            }
                         }
                     }
+                    format_into(&mut out, format_args!("{body_src} }}"));
+                    rewrites.push(Rewrite { start, end, replacement: out });
                 }
-                let _ = write!(out, "{body_src} }}");
-                rewrites.push(Rewrite { start, end, replacement: out });
-            }
-            InlineForKind::Zip { .. } => {}
-        }
-    }
-
-    if rewrites.is_empty() {
-        return Ok(());
-    }
-
-    rewrites.sort_unstable_by_key(|rw| rw.start);
-    let check_text: &'n str = {
-        let orig_text = view.item();
-        let mut buf = OwnString::with_capacity_in(orig_text.len() + 128, alloc);
-        let mut cursor = 0usize;
-        for rw in rewrites.iter() {
-            if rw.start >= cursor && rw.start <= rw.end && rw.end <= orig_text.len() {
-                if let Some(prefix) = orig_text.get(cursor..rw.start) {
-                    buf.push_str(prefix);
-                }
-                buf.push_str(rw.replacement.as_str());
-                cursor = rw.end;
+                InlineForKind::Zip { .. } | InlineForKind::Fields { .. } => {}
             }
         }
-        if let Some(tail) = orig_text.get(cursor..) {
-            buf.push_str(tail);
+
+        if rewrites.is_empty() {
+            return Ok(());
         }
-        r.store.locals.keep_text(buf.as_str())
-    };
-    let Some(lib) = r.store.fns.get(&owner).map(|h| h.lib) else {
-        return Ok(());
-    };
-    let shadow_body = lower_body_with_text(
-        r.names,
-        prepared,
-        r.keys,
-        r.store,
-        lib,
-        owner,
-        check_text,
-        None,
-        None,
-    )
-    .map_err(|_| CheckFail::InlineFor {
-        owner,
-        at: tc::Range { start: 0, end: 0 },
-        why: "lowering enum definition-checked body failed",
-    })?;
-    // If other non-enum generic `inline for` loops remain in the same function, defer strict check.
-    if !shadow_body.typeck.inline_fors.is_empty() {
-        return Ok(());
-    }
-    let shadow_view = shadow_body.lowered.view();
-    let spell = Spelling::of(&shadow_view).map_err(|_| CheckFail::InlineFor {
-        owner,
-        at: tc::Range { start: 0, end: 0 },
-        why: "could not spell names in enum definition-checked body",
-    })?;
-    let shadow_scope = shadow_body.scope(&spell);
-    match check_rounds_strict(r, &shadow_body, &shadow_scope) {
-        Ok(_) => Ok(()),
-        Err(CheckFail::Diags { diags, filed, .. }) => Err(CheckFail::Diags { owner, diags, filed }),
-        Err(other) => Err(other),
+
+        rewrites.sort_unstable_by_key(|rw| rw.start);
+        let check_text: &'n str = {
+            let orig_text = view.item();
+            let mut buf = Covariant::new(String::with_capacity(orig_text.len() + 128), alloc);
+            let mut cursor = 0usize;
+            for rw in rewrites.iter() {
+                if rw.start >= cursor && rw.start <= rw.end && rw.end <= orig_text.len() {
+                    if let Some(prefix) = orig_text.get(cursor..rw.start) {
+                        buf.push_str(prefix);
+                    }
+                    buf.push_str(rw.replacement.as_str());
+                    cursor = rw.end;
+                }
+            }
+            if let Some(tail) = orig_text.get(cursor..) {
+                buf.push_str(tail);
+            }
+            r.store.locals.keep_text(buf.as_str())
+        };
+        let Some(lib) = r.store.fns.get(&owner).map(|h| h.lib) else {
+            return Ok(());
+        };
+        let shadow_body = lower_body_with_text(
+            r.names,
+            prepared,
+            r.keys,
+            r.store,
+            lib,
+            owner,
+            check_text,
+            None,
+            None,
+        )
+        .map_err(|_| CheckFail::InlineFor {
+            owner,
+            at: tc::Range { start: 0, end: 0 },
+            why: "lowering enum definition-checked body failed",
+        })?;
+        // If other non-enum generic `inline for` loops remain in the same function, defer strict check.
+        if !shadow_body.typeck.inline_fors.is_empty() {
+            return Ok(());
+        }
+        let shadow_view = shadow_body.lowered.view();
+        let spell = Spelling::of(&shadow_view).map_err(|_| CheckFail::InlineFor {
+            owner,
+            at: tc::Range { start: 0, end: 0 },
+            why: "could not spell names in enum definition-checked body",
+        })?;
+        let shadow_scope = shadow_body.scope(&spell);
+        match check_rounds_strict(r, &shadow_body, &shadow_scope) {
+            Ok(_) => Ok(()),
+            Err(CheckFail::Diags { diags, filed, .. }) => Err(CheckFail::Diags { owner, diags, filed }),
+            Err(other) => Err(other),
+        }
     }
 }
 
 /// Deterministic synthetic checker key for a monomorphized `inline for` specialization.
 fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) -> ItemKey {
-    let mut h = Hasher::new("blaze-ladder inline-for specialization 1");
-    h.update(&orig.0.to_le_bytes());
-    let arg_len = u64::try_from(args.len()).unwrap_or(0);
-    h.update(&arg_len.to_le_bytes());
-    let mut stack: AVec<'_, PTy> = OwnVec::with_capacity_in(args.len(), alloc);
-    let mut kids: AVec<'_, PTy> = OwnVec::new_in(alloc);
-    for &a in args.iter().rev() {
-        stack.push(a);
+    with alloc = alloc {
+        let mut h = Hasher::new("blaze-ladder inline-for specialization 1");
+        h.update(&orig.0.to_le_bytes());
+        let arg_len = u64::try_from(args.len()).unwrap_or(0);
+        h.update(&arg_len.to_le_bytes());
+        let mut stack = Covariant::new(Vec::with_capacity(args.len()), alloc);
+        let mut kids = Covariant::new(Vec::new(), alloc);
+        for &a in args.iter().rev() {
+            stack.push(a);
+        }
+        let mut steps = 0usize;
+        while let Some(at) = stack.pop() {
+            steps += 1;
+            if steps > MAX_TY_WALK {
+                break;
+            }
+            let Ok(node) = tys.node(at) else { break };
+            match node {
+                PNode::Bool => { h.update(&[1]); }
+                PNode::Char => { h.update(&[2]); }
+                PNode::Int(i) => {
+                    let tag = match i {
+                        tc::IntTy::Isize => 0u8,
+                        tc::IntTy::I8 => 1,
+                        tc::IntTy::I16 => 2,
+                        tc::IntTy::I32 => 3,
+                        tc::IntTy::I64 => 4,
+                        tc::IntTy::I128 => 5,
+                    };
+                    h.update(&[3, tag]);
+                }
+                PNode::Uint(u) => {
+                    let tag = match u {
+                        tc::UintTy::Usize => 0u8,
+                        tc::UintTy::U8 => 1,
+                        tc::UintTy::U16 => 2,
+                        tc::UintTy::U32 => 3,
+                        tc::UintTy::U64 => 4,
+                        tc::UintTy::U128 => 5,
+                    };
+                    h.update(&[4, tag]);
+                }
+                PNode::Float(f) => {
+                    let tag = match f {
+                        tc::FloatTy::F16 => 0u8,
+                        tc::FloatTy::F32 => 1,
+                        tc::FloatTy::F64 => 2,
+                        tc::FloatTy::F128 => 3,
+                    };
+                    h.update(&[5, tag]);
+                }
+                PNode::Str => { h.update(&[6]); }
+                PNode::Never => { h.update(&[7]); }
+                PNode::Tuple(l) => {
+                    h.update(&[8]);
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::Record(s, l) => {
+                    h.update(&[9]);
+                    h.update(&s.0.to_le_bytes());
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::Union(l) => {
+                    h.update(&[10]);
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::Ref(m, _) => { h.update(&[11, u8::from(matches!(m, Mutbl::Mut))]); }
+                PNode::OutRef(_) => { h.update(&[28]); }
+                PNode::Ptr(m, _) => { h.update(&[12, u8::from(matches!(m, Mutbl::Mut))]); }
+                PNode::Array(_, _) => { h.update(&[13]); }
+                PNode::Slice(_) => { h.update(&[14]); }
+                PNode::Adt(k, l) => {
+                    h.update(&[15]);
+                    h.update(&k.0.to_le_bytes());
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::FnDef(k, l) => {
+                    h.update(&[16]);
+                    h.update(&k.0.to_le_bytes());
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::FnPtr(l, _) => {
+                    h.update(&[17]);
+                    h.update(&l.len.to_le_bytes());
+                }
+                PNode::ConstValue { bits, .. } => {
+                    h.update(&[18]);
+                    h.update(&bits.to_le_bytes());
+                }
+                PNode::Opaque(k, _) | PNode::ExAuto(k) | PNode::Foreign(k) | PNode::ExTrait(k, _) => {
+                    h.update(&[19]);
+                    h.update(&k.0.to_le_bytes());
+                }
+                PNode::Closure { owner, ordinal, .. } | PNode::Coroutine { owner, ordinal, .. } => {
+                    h.update(&[20]);
+                    h.update(&owner.0.to_le_bytes());
+                    h.update(&ordinal.to_le_bytes());
+                }
+                PNode::Alias { trait_, name, .. } | PNode::ExProj { trait_, name, .. } => {
+                    h.update(&[21]);
+                    h.update(&trait_.0.to_le_bytes());
+                    h.update(&name.0.to_le_bytes());
+                }
+                PNode::Pat(_, _) | PNode::Dynamic(_) | PNode::Param(_) | PNode::ConstParam(_)
+                | PNode::Infer | PNode::Error | PNode::Future(..) => {
+                    h.update(&[22]);
+                }
+            }
+            kids.clear();
+            if tys.children_of(node, &mut TypeChildren { out: &mut kids, alloc }).is_ok() {
+                for &c in kids.iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        let id = h.finish();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&id.0[..16]);
+        ItemKey(u128::from_le_bytes(bytes))
     }
-    let mut steps = 0usize;
-    while let Some(at) = stack.pop() {
-        steps += 1;
-        if steps > MAX_TY_WALK {
-            break;
-        }
-        let Ok(node) = tys.node(at) else { break };
-        match node {
-            PNode::Bool => { h.update(&[1]); }
-            PNode::Char => { h.update(&[2]); }
-            PNode::Int(i) => {
-                let tag = match i {
-                    tc::IntTy::Isize => 0u8,
-                    tc::IntTy::I8 => 1,
-                    tc::IntTy::I16 => 2,
-                    tc::IntTy::I32 => 3,
-                    tc::IntTy::I64 => 4,
-                    tc::IntTy::I128 => 5,
-                };
-                h.update(&[3, tag]);
-            }
-            PNode::Uint(u) => {
-                let tag = match u {
-                    tc::UintTy::Usize => 0u8,
-                    tc::UintTy::U8 => 1,
-                    tc::UintTy::U16 => 2,
-                    tc::UintTy::U32 => 3,
-                    tc::UintTy::U64 => 4,
-                    tc::UintTy::U128 => 5,
-                };
-                h.update(&[4, tag]);
-            }
-            PNode::Float(f) => {
-                let tag = match f {
-                    tc::FloatTy::F16 => 0u8,
-                    tc::FloatTy::F32 => 1,
-                    tc::FloatTy::F64 => 2,
-                    tc::FloatTy::F128 => 3,
-                };
-                h.update(&[5, tag]);
-            }
-            PNode::Str => { h.update(&[6]); }
-            PNode::Never => { h.update(&[7]); }
-            PNode::Tuple(l) => {
-                h.update(&[8]);
-                h.update(&l.len.to_le_bytes());
-            }
-            PNode::Record(s, l) => {
-                h.update(&[9]);
-                h.update(&s.0.to_le_bytes());
-                h.update(&l.len.to_le_bytes());
-            }
-            PNode::Union(l) => {
-                h.update(&[10]);
-                h.update(&l.len.to_le_bytes());
-            }
-            PNode::Ref(m, _) => { h.update(&[11, u8::from(matches!(m, Mutbl::Mut))]); }
-            PNode::Ptr(m, _) => { h.update(&[12, u8::from(matches!(m, Mutbl::Mut))]); }
-            PNode::Array(_, _) => { h.update(&[13]); }
-            PNode::Slice(_) => { h.update(&[14]); }
-            PNode::Adt(k, l) => {
-                h.update(&[15]);
-                h.update(&k.0.to_le_bytes());
-                h.update(&l.len.to_le_bytes());
-            }
-            PNode::FnDef(k, l) => {
-                h.update(&[16]);
-                h.update(&k.0.to_le_bytes());
-                h.update(&l.len.to_le_bytes());
-            }
-            PNode::FnPtr(l, _) => {
-                h.update(&[17]);
-                h.update(&l.len.to_le_bytes());
-            }
-            PNode::ConstValue { bits, .. } => {
-                h.update(&[18]);
-                h.update(&bits.to_le_bytes());
-            }
-            PNode::Opaque(k, _) | PNode::ExAuto(k) | PNode::Foreign(k) | PNode::ExTrait(k, _) => {
-                h.update(&[19]);
-                h.update(&k.0.to_le_bytes());
-            }
-            PNode::Closure { owner, ordinal, .. } | PNode::Coroutine { owner, ordinal, .. } => {
-                h.update(&[20]);
-                h.update(&owner.0.to_le_bytes());
-                h.update(&ordinal.to_le_bytes());
-            }
-            PNode::Alias { trait_, name, .. } | PNode::ExProj { trait_, name, .. } => {
-                h.update(&[21]);
-                h.update(&trait_.0.to_le_bytes());
-                h.update(&name.0.to_le_bytes());
-            }
-            PNode::Pat(_, _) | PNode::Dynamic(_) | PNode::Param(_) | PNode::ConstParam(_)
-            | PNode::Infer | PNode::Error | PNode::Future(..) => {
-                h.update(&[22]);
-            }
-        }
-        kids.clear();
-        if tys.children_of(node, &mut kids).is_ok() {
-            for &c in kids.iter().rev() {
-                stack.push(c);
-            }
-        }
-    }
-    let id = h.finish();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&id.0[..16]);
-    ItemKey(u128::from_le_bytes(bytes))
 }
 
 /// Inserts a monomorphized `FnHead` + empty `Preds` into `r.store` under `spec_key`.
@@ -2857,9 +4486,9 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
                 why: "generic inline for function has no head in store",
             });
         };
-        let mut raw_inputs: OwnVec<PTy, Alloc<'static>> =
-            OwnVec::with_capacity_in(orig.inputs.len(), alloc);
-        raw_inputs.extend_from_slice(&orig.inputs);
+        let raw_inputs = with alloc = alloc {
+            Covariant::new(Vec::from_slice(&orig.inputs), alloc)
+        };
         (
             orig.lib,
             override_text.unwrap_or(orig.text),
@@ -2890,11 +4519,21 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         header,
         c_variadic,
         qualifiers,
+        const_unstable: None,
+        allow_const_fn_unstable: OwnVec::new_in(alloc),
         cost,
         effects,
+        linear_type_params: 0,
+        consumes_params: 0,
+        param_views: OwnVec::new_in(alloc),
+        effect_type_params: OwnVec::new_in(alloc),
         legacy_const_generics: OwnVec::new_in(alloc),
         inputs: OwnVec::with_capacity_in(raw_inputs.len(), alloc),
         output: raw_output,
+        using_params: OwnVec::new_in(alloc),
+        explicit_empty_using: false,
+        return_regions: OwnVec::new_in(alloc),
+        param_regions: OwnVec::new_in(alloc),
         has_body: true,
         module,
         params: OwnVec::new_in(alloc),
@@ -2930,19 +4569,22 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             let sub_tr = match tr {
                 None => None,
                 Some((k, list)) => {
-                    let mut raw_tr: OwnVec<PTy, Alloc<'static>> = OwnVec::new_in(alloc);
-                    if let Ok(slice) = r.store.tys.view().list(list) {
-                        raw_tr.extend_from_slice(slice);
-                    }
-                    let mut out_tr: OwnVec<PTy, Alloc<'static>> =
-                        OwnVec::with_capacity_in(raw_tr.len(), alloc);
+                    let raw_tr = with alloc = alloc {
+                        let args = r.store.tys.view().list(list).unwrap_or(&[]);
+                        Covariant::new(Vec::from_slice(args), alloc)
+                    };
+                    let mut out_tr = with alloc = alloc {
+                        Covariant::new(Vec::with_capacity(raw_tr.len()), alloc)
+                    };
                     for &item_ty in raw_tr.iter() {
                         let s = r
                             .store
                             .tys
                             .subst(item_ty, concrete_args)
                             .map_err(|error| CheckFail::Check { owner: orig_key, error })?;
-                        out_tr.push(s);
+                        with alloc = alloc {
+                            out_tr.push(s);
+                        }
                     }
                     let interned = r
                         .store
@@ -2961,16 +4603,16 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
 }
 
 /// Specializes a single generic `inline for` function `orig_key` at already-imported
-/// `args_copy` (interned in `r.store.tys`), unrolling and checking its monomorphized body.
+/// `args` (interned in `r.store.tys`), unrolling and checking its monomorphized body.
 fn specialize_one_imported<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     prepared: &Prepares<'n>,
     orig_key: ItemKey,
-    args_copy: OwnVec<PTy, Alloc<'static>>,
+    args: &[PTy],
 ) -> Result<SpecializedBody<'n>, CheckFail> {
     let alloc = r.store.work_alloc();
-    let spec_key = synth_spec_key(orig_key, &args_copy, r.store.tys.view(), alloc);
-    let lib = install_spec_head(r, orig_key, spec_key, &args_copy, None)?;
+    let spec_key = synth_spec_key(orig_key, args, r.store.tys.view(), alloc);
+    let lib = install_spec_head(r, orig_key, spec_key, args, None)?;
     let orig_text = r
         .store
         .fns
@@ -2989,7 +4631,7 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
         lib,
         spec_key,
         orig_text,
-        Some((orig_key, &args_copy)),
+        Some((orig_key, args)),
         None,
     )
     .map_err(|_| CheckFail::InlineFor {
@@ -3001,11 +4643,11 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
     // Update `spec_head.text` so `FnFacts::text` and `symbols_of` see the expanded text.
     if let Some(exp) = spec_body.expanded_text {
         // Its failure stops the body: a head left with the unexpanded text is another fn's.
-        install_spec_head(r, orig_key, spec_key, &args_copy, Some(exp))?;
+        install_spec_head(r, orig_key, spec_key, args, Some(exp))?;
     }
     Ok(SpecializedBody {
         orig: orig_key,
-        args: args_copy,
+        args: OwnVec::from_slice_in(args, alloc),
         spec_key,
         body: spec_body,
         checked: spec_checked,
@@ -3028,18 +4670,22 @@ pub fn specialize_one_generic_inline_for<'n, S: NamesSource<'n>>(
     }
     r.store.inline_for_ran = true;
     let alloc = r.store.work_alloc();
-    let mut args_copy: OwnVec<PTy, Alloc<'static>> = OwnVec::with_capacity_in(ground_args.len(), alloc);
-    for &raw in ground_args {
-        let Some(copied) = copy_ty_into(ground_tys, raw, &mut r.store.tys, None, alloc) else {
-            return Ok(None);
-        };
-        if !is_ground_ty(r.store.tys.view(), copied, alloc) {
-            return Ok(None);
+    with alloc = alloc {
+        let mut args = Covariant::new(Vec::with_capacity(ground_args.len()), alloc);
+        for &raw in ground_args {
+            let Some(copied) = copy_ty_into(ground_tys, raw, &mut r.store.tys, None, alloc) else {
+                return Ok(None);
+            };
+            if !is_ground_ty(r.store.tys.view(), copied, alloc) {
+                return Ok(None);
+            }
+            args.push(copied);
         }
-        args_copy.push(copied);
+        specialize_one_imported(r, prepared, orig_key, &args).map(Some)
     }
-    specialize_one_imported(r, prepared, orig_key, args_copy).map(Some)
 }
+
+type ConcreteCall = (ItemKey, Covariant<'static, Vec<PTy>>);
 
 /// Discovers every concrete call `(callee, concrete_args)` targeting any reached generic
 /// `inline for` function, specializes & unrolls each concrete instance, and reaches all newly
@@ -3052,200 +4698,202 @@ pub fn specialize_generic_inline_fors<'n>(
     census: &mut Census<'n>,
 ) -> Result<OwnVec<SpecializedBody<'n>, Alloc<'static>>, CheckFail> {
     let alloc = r.store.work_alloc();
-    let mut generic_inline: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(alloc);
-    for m in mains.iter() {
-        if !m.typeck.inline_fors.is_empty() {
-            generic_inline.insert(m.owner, ());
+    with alloc = alloc {
+        let mut generic_inline = Covariant::new(Set::new(), alloc);
+        for m in mains.iter() {
+            if !m.typeck.inline_fors.is_empty() {
+                generic_inline.insert(m.owner);
+            }
         }
-    }
-    for (b, _) in census.bodies.iter() {
-        if !b.typeck.inline_fors.is_empty() {
-            generic_inline.insert(b.owner, ());
+        for (b, _) in census.bodies.iter() {
+            if !b.typeck.inline_fors.is_empty() {
+                generic_inline.insert(b.owner);
+            }
         }
-    }
-    let mut out: OwnVec<SpecializedBody<'n>, Alloc<'static>> = OwnVec::new_in(alloc);
-    if generic_inline.is_empty() {
-        return Ok(out);
-    }
+        let mut out: OwnVec<SpecializedBody<'n>, Alloc<'static>> = OwnVec::new_in(alloc);
+        if generic_inline.is_empty() {
+            return Ok(out);
+        }
 
-    // Track already-seen reached fns & bodies so merging sub-censuses never duplicates rows.
-    let mut seen_fns: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(alloc);
-    let mut seen_bodies: HashMap<ItemKey, (), Alloc<'static>> = HashMap::new_in(alloc);
-    for m in mains.iter() {
-        seen_fns.insert(m.owner, ());
-        seen_bodies.insert(m.owner, ());
-    }
-    for (k, _) in census.fns.iter() {
-        seen_fns.insert(*k, ());
-    }
-    for (b, _) in census.bodies.iter() {
-        seen_bodies.insert(b.owner, ());
-    }
+        // Track already-seen reached fns & bodies so merging sub-censuses never duplicates rows.
+        let mut seen_fns = Covariant::new(Set::new(), alloc);
+        let mut seen_bodies = Covariant::new(Set::new(), alloc);
+        for m in mains.iter() {
+            seen_fns.insert(m.owner);
+            seen_bodies.insert(m.owner);
+        }
+        for (k, _) in census.fns.iter() {
+            seen_fns.insert(*k);
+        }
+        for (b, _) in census.bodies.iter() {
+            seen_bodies.insert(b.owner);
+        }
 
-    // Concrete instances of generic functions already queued/processed (including transitive wrappers).
-    let mut concrete_calls: OwnVec<(ItemKey, OwnVec<PTy, Alloc<'static>>), Alloc<'static>> =
-        OwnVec::new_in(alloc);
+        // Concrete instances of generic functions already queued/processed (including transitive wrappers).
+        let mut concrete_calls = Covariant::new(Vec::new(), alloc);
 
-    let add_call = |calls: &mut OwnVec<(ItemKey, OwnVec<PTy, Alloc<'static>>), Alloc<'static>>,
+        let add_call = |calls: &mut Vec<ConcreteCall>,
                         tys: PTys<'_>,
                         callee: ItemKey,
-                        args: OwnVec<PTy, Alloc<'static>>| {
-        if args.is_empty() {
-            return;
-        }
-        for &(k, ref existing) in calls.iter() {
-            if k == callee && args_equal(tys, &args, tys, existing, alloc) {
+                        args: Covariant<'static, Vec<PTy>>| {
+            if args.is_empty() {
                 return;
             }
-        }
-        calls.push((callee, args));
-    };
-
-    // Helper: extract all ground calls from one checked body (optionally substituting caller_args).
-    let collect_calls = |store_tys: &mut PortableTys<'static>,
-                         checked: &Checked<'static>,
-                         caller_args: Option<&[PTy]>,
-                         calls: &mut OwnVec<(ItemKey, OwnVec<PTy, Alloc<'static>>), Alloc<'static>>| {
-        let items = checked.callees.column::<1>();
-        let arg_lists = checked.callees.column::<2>();
-        let from_tys = checked.types.view();
-        for (&callee, &list) in items.iter().zip(arg_lists.iter()) {
-            let Ok(raw_args) = from_tys.list(list) else { continue };
-            if raw_args.is_empty() {
-                continue;
-            }
-            let mut imported: OwnVec<PTy, Alloc<'static>> =
-                OwnVec::with_capacity_in(raw_args.len(), alloc);
-            let mut all_ground = true;
-            for &raw in raw_args {
-                let Some(copied) = copy_ty_into(from_tys, raw, store_tys, caller_args, alloc) else {
-                    all_ground = false;
-                    break;
-                };
-                if !is_ground_ty(store_tys.view(), copied, alloc) {
-                    all_ground = false;
-                    break;
+            for &(k, ref existing) in calls.iter() {
+                if k == callee && args_equal(tys, &args, tys, existing, alloc) {
+                    return;
                 }
-                imported.push(copied);
             }
-            if all_ground {
-                add_call(calls, store_tys.view(), callee, imported);
+            with alloc = alloc {
+                calls.push((callee, args));
+            }
+        };
+
+        // Helper: extract all ground calls from one checked body (optionally substituting caller_args).
+        let collect_calls = |store_tys: &mut PortableTys<'static>,
+                             checked: &Checked<'static>,
+                             caller_args: Option<&[PTy]>,
+                             calls: &mut Vec<ConcreteCall>| {
+            with alloc = alloc {
+                let items = checked.callees.column::<1>();
+                let arg_lists = checked.callees.column::<2>();
+                let from_tys = checked.types.view();
+                for (&callee, &list) in items.iter().zip(arg_lists.iter()) {
+                    let Ok(raw_args) = from_tys.list(list) else { continue };
+                    if raw_args.is_empty() {
+                        continue;
+                    }
+                    let mut imported = Covariant::new(Vec::with_capacity(raw_args.len()), alloc);
+                    let mut all_ground = true;
+                    for &raw in raw_args {
+                        let Some(copied) = copy_ty_into(from_tys, raw, store_tys, caller_args, alloc) else {
+                            all_ground = false;
+                            break;
+                        };
+                        if !is_ground_ty(store_tys.view(), copied, alloc) {
+                            all_ground = false;
+                            break;
+                        }
+                        imported.push(copied);
+                    }
+                    if all_ground {
+                        add_call(calls, store_tys.view(), callee, imported);
+                    }
+                }
+            }
+        };
+
+        // Seed from concrete roots and concrete reached bodies.
+        for (m, c) in mains.iter().zip(main_checked.iter()) {
+            if let Some(c) = c {
+                let is_generic = r.store.fns.get(&m.owner).is_some_and(|h| h.parent + h.own > 0);
+                if !is_generic {
+                    collect_calls(&mut r.store.tys, c, None, &mut concrete_calls);
+                }
             }
         }
-    };
-
-    // Seed from concrete roots and concrete reached bodies.
-    for (m, c) in mains.iter().zip(main_checked.iter()) {
-        if let Some(c) = c {
-            let is_generic = r.store.fns.get(&m.owner).is_some_and(|h| h.parent + h.own > 0);
+        for (b, c) in census.bodies.iter() {
+            let is_generic = r.store.fns.get(&b.owner).is_some_and(|h| h.parent + h.own > 0);
             if !is_generic {
                 collect_calls(&mut r.store.tys, c, None, &mut concrete_calls);
             }
         }
-    }
-    for (b, c) in census.bodies.iter() {
-        let is_generic = r.store.fns.get(&b.owner).is_some_and(|h| h.parent + h.own > 0);
-        if !is_generic {
-            collect_calls(&mut r.store.tys, c, None, &mut concrete_calls);
-        }
-    }
 
-    let mut processed = 0usize;
-    for _round in 0..MAX_SPEC_ROUNDS {
-        if processed >= concrete_calls.len() {
-            break;
-        }
-        let batch_end = concrete_calls.len();
-        for idx in processed..batch_end {
-            let (callee, args_copy): (ItemKey, OwnVec<PTy, Alloc<'static>>) = {
-                let Some((k, args)) = concrete_calls.get(idx) else { continue };
-                let mut v = OwnVec::with_capacity_in(args.len(), alloc);
-                v.extend_from_slice(args);
-                (*k, v)
-            };
-            if generic_inline.contains_key(&callee) {
-                let already = out.iter().any(|s| {
-                    s.orig == callee
-                        && args_equal(r.store.tys.view(), &s.args, r.store.tys.view(), &args_copy, alloc)
-                });
-                if already {
-                    continue;
-                }
-                let SpecializedBody { orig: _, args: args_copy, spec_key, body: spec_body, checked: mut spec_checked } =
-                    specialize_one_imported(r, prepared, callee, args_copy)?;
-                // Reach every newly discovered callee from the specialized unrolled body.
-                let sub_census = {
-                    let view = spec_body.lowered.view();
-                    let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
-                        owner: callee,
-                        at: tc::Range { start: 0, end: 0 },
-                        why: "spelling specialized inline for body failed",
-                    })?;
-                    let scope = spec_body.scope(&spell);
-                    reach(
-                        r,
-                        prepared,
-                        spec_body.owner,
-                        First::CheckedBody(&spec_body, &mut spec_checked),
-                        &scope,
-                    )
-                };
-                collect_calls(&mut r.store.tys, &spec_checked, None, &mut concrete_calls);
-                for (k, outcome) in sub_census.fns {
-                    if k == spec_key {
+        let mut processed = 0usize;
+        for _round in 0..MAX_SPEC_ROUNDS {
+            if processed >= concrete_calls.len() {
+                break;
+            }
+            let batch_end = concrete_calls.len();
+            for idx in processed..batch_end {
+                let Some((callee, args)) = concrete_calls.as_slice().get(idx) else { continue };
+                let callee = *callee;
+                if generic_inline.contains(&callee) {
+                    let already = out.iter().any(|s| {
+                        s.orig == callee
+                            && args_equal(r.store.tys.view(), &s.args, r.store.tys.view(), args, alloc)
+                    });
+                    if already {
                         continue;
                     }
-                    if seen_fns.insert(k, ()).is_none() {
-                        census.fns.push((k, outcome));
+                    let SpecializedBody { orig: _, args: args_copy, spec_key, body: spec_body, checked: mut spec_checked } =
+                        specialize_one_imported(r, prepared, callee, args)?;
+                    // Reach every newly discovered callee from the specialized unrolled body.
+                    let sub_census = {
+                        let view = spec_body.lowered.view();
+                        let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
+                            owner: callee,
+                            at: tc::Range { start: 0, end: 0 },
+                            why: "spelling specialized inline for body failed",
+                        })?;
+                        let scope = spec_body.scope(&spell);
+                        reach(
+                            r,
+                            prepared,
+                            spec_body.owner,
+                            First::CheckedBody(&spec_body, &mut spec_checked),
+                            &scope,
+                        )
+                    };
+                    collect_calls(&mut r.store.tys, &spec_checked, None, &mut concrete_calls);
+                    for (k, outcome) in sub_census.fns {
+                        if k == spec_key {
+                            continue;
+                        }
+                        if seen_fns.insert(k) {
+                            census.fns.push((k, outcome));
+                        }
                     }
-                }
-                for (b, c) in sub_census.bodies {
-                    if b.owner == spec_key {
-                        continue;
+                    for (b, c) in sub_census.bodies {
+                        if b.owner == spec_key {
+                            continue;
+                        }
+                        if !b.typeck.inline_fors.is_empty() {
+                            generic_inline.insert(b.owner);
+                        }
+                        let is_generic = r.store.fns.get(&b.owner).is_some_and(|h| h.parent + h.own > 0);
+                        if !is_generic {
+                            collect_calls(&mut r.store.tys, &c, None, &mut concrete_calls);
+                        }
+                        if seen_bodies.insert(b.owner) {
+                            census.bodies.push((b, c));
+                        }
                     }
-                    if !b.typeck.inline_fors.is_empty() {
-                        generic_inline.insert(b.owner, ());
+                    census.recipes.extend(sub_census.recipes);
+                    census.edges.extend(sub_census.edges);
+                    out.push(SpecializedBody {
+                        orig: callee,
+                        args: args_copy,
+                        spec_key,
+                        body: spec_body,
+                        checked: spec_checked,
+                    });
+                } else {
+                    let args = Covariant::new(Vec::from_slice(args), alloc);
+                    // If `callee` is a trait method at concrete ground args, resolve it to its
+                    // selected impl method so blanket impls with `inline for` specialize cleanly.
+                    if let Some((impl_item, impl_args)) = resolve_instance_full(r, callee, &args)? {
+                        if !impl_args.is_empty() {
+                            let imported = Covariant::new(Vec::from_slice(&impl_args), alloc);
+                            add_call(&mut concrete_calls, r.store.tys.view(), impl_item, imported);
+                        }
                     }
-                    let is_generic = r.store.fns.get(&b.owner).is_some_and(|h| h.parent + h.own > 0);
-                    if !is_generic {
-                        collect_calls(&mut r.store.tys, &c, None, &mut concrete_calls);
+                    // Propagate concrete args through generic wrapper functions (e.g. `wrapper<U>` -> `score_all<U>`).
+                    let found_checked = census
+                        .bodies
+                        .iter()
+                        .find(|(b, _)| b.owner == callee)
+                        .map(|(_, c)| c);
+                    if let Some(c) = found_checked {
+                        collect_calls(&mut r.store.tys, c, Some(&args), &mut concrete_calls);
                     }
-                    if seen_bodies.insert(b.owner, ()).is_none() {
-                        census.bodies.push((b, c));
-                    }
-                }
-                census.recipes.extend(sub_census.recipes);
-                census.edges.extend(sub_census.edges);
-                out.push(SpecializedBody {
-                    orig: callee,
-                    args: args_copy,
-                    spec_key,
-                    body: spec_body,
-                    checked: spec_checked,
-                });
-            } else {
-                // If `callee` is a trait method at concrete ground args, resolve it to its
-                // selected impl method so blanket impls with `inline for` specialize cleanly.
-                if let Some((impl_item, impl_args)) = resolve_instance_full(r, callee, &args_copy)? {
-                    if !impl_args.is_empty() {
-                        add_call(&mut concrete_calls, r.store.tys.view(), impl_item, impl_args);
-                    }
-                }
-                // Propagate concrete args through generic wrapper functions (e.g. `wrapper<U>` -> `score_all<U>`).
-                let found_checked = census
-                    .bodies
-                    .iter()
-                    .find(|(b, _)| b.owner == callee)
-                    .map(|(_, c)| c);
-                if let Some(c) = found_checked {
-                    collect_calls(&mut r.store.tys, c, Some(&args_copy), &mut concrete_calls);
                 }
             }
+            processed = batch_end;
         }
-        processed = batch_end;
-    }
 
-    Ok(out)
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -3257,6 +4905,23 @@ mod tests {
     use blaze_lower::{
         Cfg, CfgAnswer, ConstIdx, Edition, ExprId, NoModule, TypeId, View, lower_body,
     };
+
+    pub(super) enum Work {
+        Head,
+        HeadHit,
+        Name,
+        Layout,
+        Tag,
+    }
+
+    #[thread_local]
+    static WORK: core::cell::Cell<[usize; 5]> = core::cell::Cell::new([0; 5]);
+
+    pub(super) fn count(kind: Work) {
+        let mut work = WORK.get();
+        work[kind as usize] += 1;
+        WORK.set(work);
+    }
 
     struct NoCfg;
 
@@ -3287,11 +4952,16 @@ mod tests {
     }
 
     fn make_field<'a>(name: &str, alloc: Alloc<'a>) -> FieldSpec<'a> {
-        let mut n = OwnString::with_capacity_in(name.len(), alloc);
-        n.push_str(name);
-        let mut a = OwnString::with_capacity_in(name.len(), alloc);
-        a.push_str(name);
-        FieldSpec { name: n, access: a }
+        with alloc = alloc {
+            FieldSpec {
+                name: Covariant::new(String::from_str(name), alloc),
+                access: Covariant::new(String::from_str(name), alloc),
+                ty_name: Covariant::new(String::from_str("u32"), alloc),
+                size: 4,
+                align: 4,
+                type_tag: "u32",
+            }
+        }
     }
 
     const NEW_FRONT: NewFront<'static> = NewFront {
@@ -3327,11 +4997,102 @@ impl Copy for bool {}
     fn run_zip(body: &str) -> Result<u8, RunError> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mut src = OwnString::with_capacity_in(ZIP_HEAD.len() + body.len(), alloc);
-        src.push_str(ZIP_HEAD);
-        src.push_str(body);
+        let src = with alloc = alloc {
+            let mut out = Covariant::new(String::with_capacity(ZIP_HEAD.len() + body.len()), alloc);
+            out.push_str(ZIP_HEAD);
+            out.push_str(body);
+            out
+        };
         let files = [SourceFile { path: "src/main.rs", text: src.as_str() }];
         run(&files, "src/main.rs", None, NEW_FRONT, heap.shared())
+    }
+
+    #[test]
+    fn inline_for_reuses_named_fields_and_enum_heads_without_unused_metadata() {
+        WORK.set([0; 5]);
+        let mut spellings = InlineForSpellings::new();
+        let got = with_adt_spellings(&mut spellings, || run_zip(
+            r#"
+struct Point<T> { x: T }
+enum Mode { A, B }
+
+fn count(p: &Point<u32>) -> u32 {
+    let mut total = 0u32;
+    inline for (_, value) in p { total = total + *value; }
+    inline for { index } in variants::<Mode>() { total = total + index as u32; }
+    total
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let p = Point { x: 7 };
+    let mut total = count(&p);
+    inline for (_, value) in &p { total = total + *value; }
+    inline for { index } in variants::<Mode>() { total = total + index as u32; }
+    total as i32
+}
+"#,
+        ));
+        assert!(matches!(got, Ok(16)), "unexpected result: {got:?}");
+        assert_eq!(WORK.get(), [2, 2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn inline_for_computes_only_the_requested_field_metadata() {
+        let cases = [
+            ("f.index", [1, 0, 0, 0, 0]),
+            ("f.ty_name", [1, 0, 2, 0, 0]),
+            ("f.size", [1, 0, 0, 2, 0]),
+            ("f.align", [1, 0, 0, 2, 0]),
+            ("f.type_tag", [1, 0, 0, 0, 2]),
+        ];
+        let alloc = blaze_own::testing::heap().alloc();
+        for (expr, expected) in cases {
+            let src = with alloc = alloc {
+                let mut src = Covariant::new(String::new(), alloc);
+                format_into(&mut src, format_args!(
+                    "struct Point<T> {{ x: T }}
+                    #[unsafe(no_mangle)]
+                    pub extern \"C\" fn main() -> i32 {{
+                        inline for f in fields::<Point<u32>>() {{ let _ = {expr}; }}
+                        0
+                    }}"
+                ));
+                src
+            };
+            WORK.set([0; 5]);
+            let got = run_zip(src.as_str());
+            assert!(matches!(got, Ok(0)), "{expr}: {got:?}");
+            assert_eq!(WORK.get(), expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn inline_for_outermost_preserves_strict_containment_and_site_order() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let spans = [
+                (0, 8, 11),   // Crosses the end of the interval starting at 2.
+                (1, 3, 5),    // Nested.
+                (2, 2, 10),   // Outermost, despite appearing after its child.
+                (3, 2, 8),    // Same start as its parent.
+                (4, 9, 11),   // Same end as its parent.
+                (5, 2, 10),   // Equal intervals both survive.
+                (6, 11, 12),  // Touches the end of another interval.
+                (7, 14, 14),  // Empty interval outside all others.
+                (8, 15, 17),  // Disjoint.
+            ];
+            let mut sites = Covariant::new(Vec::new(), alloc);
+            sites.extend_from_iter(spans);
+            retain_outermost_sites(&mut sites);
+            let expected = spans.iter().copied().filter(|&(_, start, end)| {
+                !spans.iter().any(|&(_, other_start, other_end)| {
+                    other_start <= start && end <= other_end
+                        && (other_start < start || end < other_end)
+                })
+            });
+            assert!(sites.iter().copied().eq(expected));
+        }
     }
 
     #[test]
@@ -3374,9 +5135,7 @@ impl Copy for bool {}
         };
         assert_eq!(stmts.len, 2);
 
-        let mut fields = OwnVec::with_capacity_in(2, alloc);
-        fields.push(make_field("x", alloc));
-        fields.push(make_field("y", alloc));
+        let fields = [make_field("x", alloc), make_field("y", alloc)];
 
         // `&T` + `&T`
         let rendered_ref = render_zip_unrolled(
@@ -3652,17 +5411,27 @@ pub extern \"C\" fn main() -> i32 {
     }
 
     #[test]
-    fn enum_case_helpers_format_lower_and_snake() {
+    fn enum_case_helpers_format_lower_snake_kebab_and_screaming() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let lower_of = |s: &str| {
-            let mut out = OwnString::new_in(alloc);
+        let lower_of = |s: &str| with alloc = alloc {
+            let mut out = Covariant::new(String::new(), alloc);
             write_ascii_lower(&mut out, s);
             out
         };
-        let snake_of = |s: &str| {
-            let mut out = OwnString::new_in(alloc);
+        let snake_of = |s: &str| with alloc = alloc {
+            let mut out = Covariant::new(String::new(), alloc);
             write_snake_case(&mut out, s);
+            out
+        };
+        let kebab_of = |s: &str| with alloc = alloc {
+            let mut out = Covariant::new(String::new(), alloc);
+            write_kebab_case(&mut out, s);
+            out
+        };
+        let screaming_of = |s: &str| with alloc = alloc {
+            let mut out = Covariant::new(String::new(), alloc);
+            write_screaming_case(&mut out, s);
             out
         };
         assert_eq!(lower_of("Inspector").as_str(), "inspector");
@@ -3673,6 +5442,106 @@ pub extern \"C\" fn main() -> i32 {
         assert_eq!(snake_of("HTTPServer").as_str(), "http_server");
         assert_eq!(snake_of("F32").as_str(), "f32");
         assert_eq!(snake_of("Vec2D").as_str(), "vec2_d");
+        assert_eq!(kebab_of("Inspector").as_str(), "inspector");
+        assert_eq!(kebab_of("ViewKind").as_str(), "view-kind");
+        assert_eq!(kebab_of("OnDeleteCascade").as_str(), "on-delete-cascade");
+        assert_eq!(kebab_of("HTTPServer").as_str(), "http-server");
+        assert_eq!(kebab_of("A_B").as_str(), "a-b");
+        assert_eq!(screaming_of("Inspector").as_str(), "INSPECTOR");
+        assert_eq!(screaming_of("ViewKind").as_str(), "VIEW_KIND");
+        assert_eq!(screaming_of("OnDeleteCascade").as_str(), "ON_DELETE_CASCADE");
+        assert_eq!(screaming_of("HTTPServer").as_str(), "HTTP_SERVER");
+        assert_eq!(screaming_of("F32").as_str(), "F32");
+        assert_eq!(
+            parse_tag_attr_str("(\"--emit-mir\")", alloc).as_ref().map(|tag| tag.as_str()),
+            Some("--emit-mir")
+        );
+        assert_eq!(
+            parse_tag_attr_str("= \"aarch64-apple-darwin\"", alloc).as_ref().map(|tag| tag.as_str()),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(
+            parse_tag_attr_str("(r#\"BLAZE_HOME\"#)", alloc).as_ref().map(|tag| tag.as_str()),
+            Some("BLAZE_HOME")
+        );
+    }
+
+    #[test]
+    fn enum_reflection_kebab_screaming_and_blaze_tag_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_eq(a: &'static str, b: &'static str) -> bool {
+    let pa = unsafe { StrWide { s: a }.parts };
+    let pb = unsafe { StrWide { s: b }.parts };
+    if pa.len != pb.len { return false; }
+    let mut i: usize = 0;
+    while i < pa.len {
+        let ba = unsafe { *((pa.ptr as usize + i) as *const u8) };
+        let bb = unsafe { *((pb.ptr as usize + i) as *const u8) };
+        if ba != bb { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+enum MyOpt<T> { None, Some(T) }
+
+enum WireVocab {
+    #[blaze::tag(\"--emit-mir\")]
+    EmitMir,
+    #[blaze::tag(\"aarch64-apple-darwin\")]
+    MacArm64,
+    #[blaze::tag(\"BLAZE_HOME\")]
+    BlazeHome,
+    PlainItem,
+}
+impl Copy for WireVocab {}
+
+fn as_kebab<E>(v: E) -> &'static str {
+    inline for arm in v { arm.kebab }
+}
+
+fn as_screaming<E>(v: E) -> &'static str {
+    inline for arm in v { arm.screaming }
+}
+
+fn as_tag<E>(v: E) -> &'static str {
+    inline for arm in v { arm.tag }
+}
+
+fn from_tag<E>(s: &'static str) -> MyOpt<E> {
+    inline for { tag, value } in variants::<E>() {
+        if str_eq(s, tag) {
+            return MyOpt::Some(value);
+        }
+    }
+    MyOpt::None
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+    if str_eq(as_kebab(WireVocab::EmitMir), \"emit-mir\") { score = score + 1; }
+    if str_eq(as_screaming(WireVocab::BlazeHome), \"BLAZE_HOME\") { score = score + 2; }
+    if str_eq(as_tag(WireVocab::EmitMir), \"--emit-mir\") { score = score + 4; }
+    if str_eq(as_tag(WireVocab::MacArm64), \"aarch64-apple-darwin\") { score = score + 8; }
+    if str_eq(as_tag(WireVocab::PlainItem), \"PlainItem\") { score = score + 16; }
+    if let MyOpt::Some(WireVocab::MacArm64) = from_tag::<WireVocab>(\"aarch64-apple-darwin\") {
+        score = score + 32;
+    }
+    if let MyOpt::None = from_tag::<WireVocab>(\"unknown\") {
+        score = score + 64;
+    }
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(127)), "unexpected result: {got:?}");
     }
 
     #[test]
@@ -4112,5 +5981,488 @@ pub extern \"C\" fn main() -> i32 {
         for src in cases {
             assert!(run_zip(src).is_err(), "expected enum reflection error for:\n{src}");
         }
+    }
+
+    #[test]
+    fn fields_of_lowers_and_renders_with_reflected_field_rewrites() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let src = "fn demo<T>(x: &mut T, p: &(T, u32), arr: &[u32; 2]) {
+    for const f in fields_of::<T>() {
+        let _ = (f.name, f.index, f.offset, f.ty_name);
+        let _ = &x.[f];
+        let _ = &mut x.[f];
+        x.[f] = arr[0];
+        let _ = p.0.[f];
+    }
+    for const { name, index, offset, ty_name } in bstd::reflect::fields_of::<T>() {
+        let _ = (name, index, offset, ty_name);
+    }
+}";
+        let mut cfg = NoCfg;
+        let mut values = NoModule;
+        let Ok(lowered) = blaze_lower::lower_body_with_extensions(
+            src,
+            Edition::E2024,
+            parser::Extensions::RECORDS,
+            &mut cfg,
+            &mut values,
+            alloc,
+        ) else {
+            assert!(false, "lower_body_with_extensions failed");
+            return;
+        };
+        let view = lowered.view();
+        let mut tys = PortableTys::new_in(alloc);
+        let mut dt = DummyTypes;
+        let Ok(tb) = to_typeck(&view, ItemKey(1), &mut tys, &mut dt, alloc) else {
+            assert!(false, "to_typeck failed");
+            return;
+        };
+        assert_eq!(tb.inline_fors.len(), 2);
+
+        let mk = |name: &str, access: &str, ty_name: &'static str| with alloc = alloc {
+            let (size, align, type_tag) = match ty_name {
+                "bool" | "u8" | "i8" => (1, 1, ty_name),
+                "u16" | "i16" => (2, 2, ty_name),
+                "u32" | "i32" | "f32" => (4, 4, ty_name),
+                "u64" | "i64" | "f64" | "usize" | "isize" => (8, 8, ty_name),
+                _ => (0, 1, "opaque"),
+            };
+            FieldSpec {
+                name: Covariant::new(String::from_str(name), alloc),
+                access: Covariant::new(String::from_str(access), alloc),
+                ty_name: Covariant::new(String::from_str(ty_name), alloc),
+                size,
+                align,
+                type_tag,
+            }
+        };
+
+        // 1. Named struct fields: `x.[f]` -> `x.hp`, `p.0.[f]` -> `p.0.hp`, `arr[0]` untouched.
+        let named_fields = [mk("hp", "hp", "u32"), mk("mp", "mp", "i64")];
+        let site0 = tb.inline_fors[0];
+        let InlineForKind::Fields { ty_arg: ty0, .. } = site0.kind else {
+            assert!(false, "expected InlineForKind::Fields for site 0");
+            return;
+        };
+        let meta0 = fields_meta_site(&view, site0, alloc).expect("analyze descriptor");
+        let rendered_named = render_fields_unrolled(&view, &meta0, ty0, &named_fields, alloc)
+            .expect("render named fields_of");
+        assert!(rendered_named.as_str().contains("ty_name: \"u32\""), "{}", rendered_named.as_str());
+        assert!(rendered_named.as_str().contains("ty_name: \"i64\""), "{}", rendered_named.as_str());
+        assert!(rendered_named.as_str().contains("&x.hp;"), "{}", rendered_named.as_str());
+        assert!(rendered_named.as_str().contains("&mut x.hp;"), "{}", rendered_named.as_str());
+        assert!(rendered_named.as_str().contains("x.hp = arr[0];"), "{}", rendered_named.as_str());
+        assert!(rendered_named.as_str().contains("p.0.hp;"), "{}", rendered_named.as_str());
+        assert!(rendered_named.as_str().contains("&mut x.mp;"), "{}", rendered_named.as_str());
+        assert!(!rendered_named.as_str().contains(".["), "no leftover `.[`: {}", rendered_named.as_str());
+
+        // 2. Tuple struct fields: `p.0.[f]` -> `p.0 .1` (space prevents float-token merge!).
+        let tuple_fields = [mk("0", "0", "u32"), mk("1", "1", "bool")];
+        let rendered_tuple = render_fields_unrolled(&view, &meta0, ty0, &tuple_fields, alloc)
+            .expect("render tuple fields_of");
+        assert!(rendered_tuple.as_str().contains("offset_of(T, 0)"), "{}", rendered_tuple.as_str());
+        assert!(rendered_tuple.as_str().contains("offset_of(T, 1)"), "{}", rendered_tuple.as_str());
+        assert!(rendered_tuple.as_str().contains("x.0 = arr[0];"), "{}", rendered_tuple.as_str());
+        assert!(rendered_tuple.as_str().contains("p.0 .1;"), "{}", rendered_tuple.as_str());
+
+        // 3. Record pattern destructuring `{ name, index, offset, ty_name }` on `bstd::reflect::fields_of::<T>()`
+        let site1 = tb.inline_fors[1];
+        let InlineForKind::Fields { ty_arg: ty1, .. } = site1.kind else {
+            assert!(false, "expected InlineForKind::Fields for site 1");
+            return;
+        };
+        let meta1 = fields_meta_site(&view, site1, alloc).expect("analyze record pattern");
+        let rendered_pat = render_fields_unrolled(&view, &meta1, ty1, &named_fields, alloc)
+            .expect("render destructured fields_of");
+        assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"u32\";"), "{}", rendered_pat.as_str());
+        assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"i64\";"), "{}", rendered_pat.as_str());
+    }
+
+    #[test]
+    fn for_const_fields_of_concrete_structs_tuples_and_records_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_eq(a: &'static str, b: &'static str) -> bool {
+    let pa = unsafe { StrWide { s: a }.parts };
+    let pb = unsafe { StrWide { s: b }.parts };
+    if pa.len != pb.len { return false; }
+    let mut i: usize = 0;
+    while i < pa.len {
+        let ba = unsafe { *((pa.ptr as usize + i) as *const u8) };
+        let bb = unsafe { *((pb.ptr as usize + i) as *const u8) };
+        if ba != bb { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+mod bstd {
+    pub mod reflect {
+        pub struct FieldsOf<T: ?Sized>(*const T);
+        pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
+            FieldsOf(0 as *const T)
+        }
+    }
+}
+
+#[repr(C)]
+struct Point {
+    x: u32,
+    y: u32,
+}
+
+#[repr(C)]
+struct Pair(u32, u32);
+
+struct Unit;
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+
+    // 1. Concrete named struct: read `f.name`, `f.index`, `f.offset`, `f.ty_name`, read `s.[f]`, mutate `&mut s.[f]` & `s.[f] = ...`
+    let mut p = Point { x: 10, y: 20 };
+    let mut idx_sum: usize = 0;
+    let mut off_sum: usize = 0;
+    for const f in fields_of::<Point>() {
+        idx_sum = idx_sum + f.index;
+        off_sum = off_sum + f.offset;
+        if f.index == 0 && str_eq(f.name, \"x\") && str_eq(f.ty_name, \"u32\") {
+            score = score + 1;
+        }
+        if f.index == 1 && str_eq(f.name, \"y\") && str_eq(f.ty_name, \"u32\") {
+            score = score + 2;
+        }
+        let r: &mut u32 = &mut p.[f];
+        *r = *r + 5;
+    }
+    // idx_sum = 0+1 = 1, off_sum = 0+4 = 4, p = {15, 25}
+    if idx_sum == 1 { score = score + 4; }
+    if off_sum == 4 { score = score + 8; }
+    // Read via `p.[f]`: 15 + 25 = 40
+    let mut p_sum: u32 = 0;
+    for const f in bstd::reflect::fields_of::<Point>() {
+        p_sum = p_sum + p.[f];
+    }
+    if p_sum == 40 { score = score + 16; }
+
+    // 2. Concrete tuple struct: direct assignment `pair.[f] = ...` and reading `f.name` (\"0\", \"1\")
+    let mut pair = Pair(3, 7);
+    for const f in fields_of::<Pair>() {
+        if f.index == 0 && str_eq(f.name, \"0\") {
+            score = score + 1;
+        }
+        if f.index == 1 && str_eq(f.name, \"1\") {
+            score = score + 2;
+        }
+        pair.[f] = pair.[f] * 2;
+    }
+    // pair = (6, 14) -> sum = 20
+    if pair.0 + pair.1 == 20 { score = score + 4; }
+
+    // 3. Concrete structural record `{ a: u32, b: u32 }`
+    let mut rec = { a: 4u32, b: 9u32 };
+    let mut rec_sum: u32 = 0;
+    for const f in fields_of::<{ a: u32, b: u32 }>() {
+        rec.[f] = rec.[f] + 1;
+        rec_sum = rec_sum + rec.[f];
+    }
+    // (5 + 10) = 15
+    if rec_sum == 15 { score = score + 8; }
+
+    // 4. Zero-field unit struct loops 0 times cleanly
+    let mut unit_iters: u32 = 0;
+    for const _f in fields_of::<Unit>() {
+        unit_iters = unit_iters + 1;
+    }
+    if unit_iters == 0 { score = score + 16; }
+
+    // Total: (1+2+4+8+16) + (1+2+4) + 8 + 16 = 31 + 7 + 8 + 16 = 62
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(62)), "unexpected result: {got:?}");
+    }
+
+    #[test]
+    fn for_const_fields_of_generic_codec_and_drop_with_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_len(s: &'static str) -> u32 {
+    unsafe { StrWide { s }.parts.len as u32 }
+}
+
+trait Encode {
+    fn encode(&self, acc: &mut u32);
+}
+
+impl Encode for u32 {
+    fn encode(&self, acc: &mut u32) {
+        *acc = *acc + *self;
+    }
+}
+
+struct Tag(u32);
+
+impl Encode for Tag {
+    fn encode(&self, acc: &mut u32) {
+        *acc = *acc + self.0 * 10;
+    }
+}
+
+trait DropWith {
+    fn drop_with(&mut self, freed: &mut u32);
+}
+
+// Non-Copy owned handle proving `for const f in fields_of::<T>()` works for generic `DropWith`!
+struct Handle(u32);
+
+impl DropWith for Handle {
+    fn drop_with(&mut self, freed: &mut u32) {
+        *freed = *freed + self.0;
+        self.0 = 0;
+    }
+}
+
+struct Header {
+    magic: u32,
+    tag: Tag,
+}
+
+struct Packet(u32, Tag, u32);
+
+struct Wrap<U> {
+    inner: U,
+    extra: u32,
+}
+
+struct Session {
+    rx: Handle,
+    tx: Handle,
+}
+
+struct PairHandles(Handle, Handle);
+
+struct Inner {
+    a: u32,
+    b: u32,
+}
+
+struct Outer {
+    left: Inner,
+    right: Inner,
+}
+
+// Generic struct encoder using `for const f in fields_of::<T>()` + `f.name` + `f.index` + `&x.[f]`!
+fn generic_encode<T>(x: &T) -> u32 {
+    let mut acc: u32 = 0;
+    for const f in fields_of::<T>() {
+        acc = acc + str_len(f.name) + (f.index as u32);
+        (&x.[f]).encode(&mut acc);
+    }
+    acc
+}
+
+// Generic `DropWith` over arbitrary structs via `for const f in fields_of::<T>()` + `x.[f]`!
+fn generic_drop_with<T>(x: &mut T, freed: &mut u32) {
+    for const f in fields_of::<T>() {
+        x.[f].drop_with(freed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+
+    // 1. Generic encode over named struct `Header`:
+    //    field 0 \"magic\" (len 5, idx 0, val 3) -> 8
+    //    field 1 \"tag\"   (len 3, idx 1, val 2*10=20) -> 24
+    //    total = 32
+    let h = Header { magic: 3, tag: Tag(2) };
+    if generic_encode(&h) == 32 { score = score + 10; }
+
+    // 2. Generic encode over tuple struct `Packet`:
+    //    field 0 \"0\" (len 1, idx 0, val 4) -> 5
+    //    field 1 \"1\" (len 1, idx 1, val 1*10=10) -> 12
+    //    field 2 \"2\" (len 1, idx 2, val 6) -> 9
+    //    total = 26
+    let pkt = Packet(4, Tag(1), 6);
+    if generic_encode(&pkt) == 26 { score = score + 20; }
+
+    // 3. Generic encode over instantiated generic struct `Wrap<u32>`:
+    //    field 0 \"inner\" (len 5, idx 0, val 7) -> 12
+    //    field 1 \"extra\" (len 5, idx 1, val 8) -> 14
+    //    total = 26
+    let w = Wrap { inner: 7u32, extra: 8u32 };
+    if generic_encode(&w) == 26 { score = score + 30; }
+
+    // 4. Generic encode over structural record `{ hp: u32, mp: u32 }`:
+    //    field 0 \"hp\" (len 2, idx 0, val 5) -> 7
+    //    field 1 \"mp\" (len 2, idx 1, val 9) -> 12
+    //    total = 19
+    let rec = { hp: 5u32, mp: 9u32 };
+    if generic_encode(&rec) == 19 { score = score + 15; }
+
+    // 5. Generic `DropWith` over two distinct non-Copy struct types (named & tuple):
+    let mut freed: u32 = 0;
+    let mut sess = Session { rx: Handle(11), tx: Handle(13) };
+    let mut ph = PairHandles(Handle(5), Handle(7));
+    generic_drop_with(&mut sess, &mut freed);
+    generic_drop_with(&mut ph, &mut freed);
+    // freed = 11+13+5+7 = 36, all handles zeroed
+    if freed == 36 && sess.rx.0 == 0 && sess.tx.0 == 0 && ph.0.0 == 0 && ph.1.0 == 0 {
+        score = score + 25;
+    }
+
+    // 6. Nested `for const` loops with chained `outer.[f].[g]`:
+    let outer = Outer { left: Inner { a: 1, b: 2 }, right: Inner { a: 3, b: 4 } };
+    let mut nested_sum: u32 = 0;
+    for const f in fields_of::<Outer>() {
+        for const g in fields_of::<Inner>() {
+            nested_sum = nested_sum + outer.[f].[g];
+        }
+    }
+    if nested_sum == 10 { score = score + 12; }
+
+    // Total: 10 + 20 + 30 + 15 + 25 + 12 = 112
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(112)), "unexpected result: {got:?}");
+    }
+
+    #[test]
+    fn reflect_attr_inline_for_descriptors_size_align_tag_and_offsets_run() {
+        let got = run_zip(
+            "
+#[repr(C)]
+struct StrParts { ptr: *const u8, len: usize }
+impl Copy for StrParts {}
+union StrWide { s: &'static str, parts: StrParts }
+
+fn str_eq(a: &'static str, b: &'static str) -> bool {
+    let pa = unsafe { StrWide { s: a }.parts };
+    let pb = unsafe { StrWide { s: b }.parts };
+    if pa.len != pb.len { return false; }
+    let mut i: usize = 0;
+    while i < pa.len {
+        let ba = unsafe { *((pa.ptr as usize + i) as *const u8) };
+        let bb = unsafe { *((pb.ptr as usize + i) as *const u8) };
+        if ba != bb { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+mod bstd {
+    pub mod reflect {
+        pub struct FieldsOf<T: ?Sized>(*const T);
+        impl<T: ?Sized> Copy for FieldsOf<T> {}
+        pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
+            FieldsOf(0usize as *const T)
+        }
+    }
+}
+use bstd::reflect::fields_of;
+
+#[blaze::reflect]
+#[repr(C)]
+struct Particle {
+    pub x: u32,
+    pub y: u32,
+    pub active: bool,
+    pub id: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let mut score: u32 = 0;
+
+    // 1. `#[blaze::reflect]` struct iterated strictly via `inline for f in fields_of::<Particle>()`
+    //    verifying exact deterministic offsets (C layout: 0, 4, 8, 16), sizes (4, 4, 1, 8),
+    //    alignments (4, 4, 1, 8), ty_name, and type_tag!
+    let mut offset_sum: usize = 0;
+    let mut size_sum: usize = 0;
+    let mut align_sum: usize = 0;
+    inline for f in fields_of::<Particle>() {
+        offset_sum = offset_sum + f.offset;
+        size_sum = size_sum + f.size;
+        align_sum = align_sum + f.align;
+        if f.index == 0
+            && str_eq(f.name, \"x\")
+            && f.offset == builtin # offset_of(Particle, x)
+            && f.size == 4
+            && f.align == 4
+            && str_eq(f.ty_name, \"u32\")
+            && str_eq(f.type_tag, \"u32\")
+        {
+            score = score + 1;
+        }
+        if f.index == 1
+            && str_eq(f.name, \"y\")
+            && f.offset == builtin # offset_of(Particle, y)
+            && f.size == 4
+            && f.align == 4
+            && str_eq(f.type_tag, \"u32\")
+        {
+            score = score + 2;
+        }
+        if f.index == 2
+            && str_eq(f.name, \"active\")
+            && f.offset == builtin # offset_of(Particle, active)
+            && f.size == 1
+            && f.align == 1
+            && str_eq(f.type_tag, \"bool\")
+        {
+            score = score + 4;
+        }
+        if f.index == 3
+            && str_eq(f.name, \"id\")
+            && f.offset == builtin # offset_of(Particle, id)
+            && f.size == 8
+            && f.align == 8
+            && str_eq(f.type_tag, \"u64\")
+        {
+            score = score + 8;
+        }
+    }
+    // offsets = 0 + 4 + 8 + 16 = 28; sizes = 4 + 4 + 1 + 8 = 17; aligns = 4 + 4 + 1 + 8 = 17
+    if offset_sum == 28 && size_sum == 17 && align_sum == 17 {
+        score = score + 16;
+    }
+
+    // 2. Destructuring `{ name, offset, size, align, type_tag }` directly via `inline for`
+    let mut rec_bytes: usize = 0;
+    inline for { name, offset, size, align, type_tag } in fields_of::<{ a: u16, b: u64, c: bool }>() {
+        let _ = (name, offset, align);
+        rec_bytes = rec_bytes + size;
+        if str_eq(type_tag, \"u64\") && size == 8 && align == 8 {
+            score = score + 32;
+        }
+    }
+    if rec_bytes == 11 {
+        score = score + 64;
+    }
+
+    // Total: 1 + 2 + 4 + 8 + 16 + 32 + 64 = 127
+    score as i32
+}
+",
+        );
+        assert!(matches!(got, Ok(127)), "unexpected result: {got:?}");
     }
 }

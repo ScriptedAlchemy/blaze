@@ -1,4 +1,4 @@
-//! A key-value store (docs/v2/plan/design/std.md, "The rest of the set", `Kv`): get, put,
+//! A key-value store (docs/plan/design/std.md, "The rest of the set", `Kv`): get, put,
 //! delete and list by a typed [`Key`], values as bytes in the caller's allocator. Made from a
 //! [`Dir`] ([`Kv::beneath`]) and never reaching further than it: a lower capability makes the
 //! higher one. It is what a host with no files may offer in their place.
@@ -62,17 +62,19 @@ pub struct KeyError {
 impl KeyError {
     /// `raw` refused for `why`, its start kept inline: no allocation.
     #[blaze::pure]
-    #[blaze::nopanic]
+    #[blaze::nopanic(trusted = "str::get(..cut) returns Option and core::str::is_char_boundary's internal check never panics")]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     fn of(raw: &str, why: KeyWhy) -> KeyError {
         let mut cut = raw.len().min(KEY_MOST);
-        while !raw.is_char_boundary(cut) {
-            cut -= 1;
+        while raw.as_bytes().get(cut).is_some_and(|&b| (b as i8) < -0x40) {
+            cut = cut.saturating_sub(1);
         }
         let mut key = FixedString::new();
         // It fits: `cut` is at most `KEY_MOST`, the string's room.
-        let _fits = key.try_push_str(&raw[..cut]);
+        if let Some(prefix) = raw.get(..cut) {
+            let _fits = key.try_push_str(prefix);
+        }
         KeyError { key, len: raw.len(), why }
     }
 }
@@ -307,12 +309,18 @@ impl<#[blaze::linear] P: Rights> Kv<P> {
 }
 
 impl Kv<ReadWrite> {
-    /// `key` made to hold `value`, as durably as `durable` says: [`Kv::put_unsynced`] or
-    /// [`Kv::put_synced`], chosen at run time.
+    /// `key` made to hold `value`, as durably as `durable` says: [`Kv::put_unsynced`],
+    /// ordering barrier ([`Durable::Barrier`]), or [`Kv::put_synced`], chosen at run time.
     pub fn put(&self, cx: &Cx, key: &Key, value: &[u8], durable: Durable) -> Result<(), KvError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.put_unsynced(cx, key, value, unsynced),
-            None => self.put_synced(cx, key, value),
+        match durable {
+            Durable::No => self.put_unsynced(cx, key, value, Unsynced::No),
+            Durable::Started => self.put_unsynced(cx, key, value, Unsynced::Started),
+            Durable::Barrier => self
+                .dir
+                .publish_barrier(cx, key.path(), Content::bytes(value))
+                .map(|_| ())
+                .map_err(|error| Self::refuse(KvOp::Put, Some(key), error)),
+            Durable::Yes => self.put_synced(cx, key, value),
         }
     }
 
@@ -332,7 +340,7 @@ impl Kv<ReadWrite> {
     pub fn put_synced(&self, cx: &Cx, key: &Key, value: &[u8]) -> Result<(), KvError> {
         let put = match cx.plant() {
             Plant::KvPutUnsynced => self.dir.publish_unsynced(cx, key.path(), Content::bytes(value), Unsynced::No).map(|_| ()),
-            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded => self.dir.publish_synced(cx, key.path(), Content::bytes(value)).map(|_| ()),
+            Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::ChanPassesCapacity | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => self.dir.publish_synced(cx, key.path(), Content::bytes(value)).map(|_| ()),
         };
         put.map_err(|error| Self::refuse(KvOp::Put, Some(key), error))
     }
@@ -340,9 +348,10 @@ impl Kv<ReadWrite> {
     /// `key` gone from the store, as durably as `durable` says; gone already is done.
     /// [`Kv::delete_unsynced`] or [`Kv::delete_synced`], chosen at run time.
     pub fn delete(&self, cx: &Cx, key: &Key, durable: Durable) -> Result<(), KvError> {
-        match durable.unsynced() {
-            Some(unsynced) => self.delete_unsynced(cx, key, unsynced),
-            None => self.delete_synced(cx, key),
+        match durable {
+            Durable::No | Durable::Barrier => self.delete_unsynced(cx, key, Unsynced::No),
+            Durable::Started => self.delete_unsynced(cx, key, Unsynced::Started),
+            Durable::Yes => self.delete_synced(cx, key),
         }
     }
 

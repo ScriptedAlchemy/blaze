@@ -1,5 +1,5 @@
-//! A trait goal's check result as a checkable certificate (docs/v2/plan/design/certificates.md;
-//! plan rows V1 and X2 of docs/v2/plan/design/runtime.md).
+//! A trait goal's check result as a checkable certificate (docs/plan/design/certificates.md;
+//! plan rows V1 and X2 of docs/plan/design/runtime.md).
 //!
 //! | module | what |
 //! |---|---|
@@ -22,12 +22,26 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod backend_and_runtime_proofs;
+pub mod bv_lrat;
 pub mod check;
+pub mod cic_ir;
+pub mod cic_prelude;
+pub mod cic_solver;
+pub mod cic_world;
+pub mod coind_cegis;
 pub mod derivation;
 pub mod emit;
+pub mod flow_soundness_proofs;
+pub(crate) mod guarded;
+pub mod lang_safety;
 pub mod lean_auto;
 pub mod lean_kernel;
+pub mod memory_and_array_proofs;
+pub mod opt_gate;
+pub mod pcc;
 pub mod questions;
+mod report;
 
 #[cfg(test)]
 mod emit_tests;

@@ -32,7 +32,8 @@
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 use crate::linux::auxv::{
-    AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_PAGESZ, AT_PHDR, AT_PHNUM, AT_RANDOM, AT_SYSINFO_EHDR, Auxv, AuxvError,
+    AT_CLKTCK, AT_HWCAP, AT_HWCAP2, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SYSINFO_EHDR, Auxv,
+    AuxvError,
 };
 /// The encoding's version: the first byte of [`Aux::to_bytes`]'s output.
 const VERSION: u8 = 1;
@@ -157,7 +158,12 @@ impl Aux {
         let clock_ticks = table.get(AT_CLKTCK).ok_or(AuxError::Missing { key: "AT_CLKTCK" })?;
         let (page_size, clock_ticks) = checked(page_size, clock_ticks)?;
         let address = |key| table.get(key).filter(|it| *it != 0).and_then(|it| usize::try_from(it).ok());
-        let phdr = address(AT_PHDR).zip(table.get(AT_PHNUM).and_then(|it| usize::try_from(it).ok()));
+        let phent_ok = table.get(AT_PHENT).is_none_or(|e| e == 56);
+        let phdr = if phent_ok {
+            address(AT_PHDR).zip(table.get(AT_PHNUM).and_then(|it| usize::try_from(it).ok()))
+        } else {
+            None
+        };
         let random = address(AT_RANDOM).map(|at| {
             // SAFETY: the caller's contract: `AT_RANDOM` is the address of the 16 bytes the
             // kernel wrote above this process's start block, readable for its life; a byte
@@ -202,7 +208,7 @@ impl Aux {
             // SAFETY: the kernel's layout: the words from `argc` to the vector's end are the
             // start block, readable; the loop stops at `envp`'s null.
             let word = unsafe { stack.add(at).read() };
-            at += 1;
+            at = at.wrapping_add(1);
             if word == 0 {
                 // SAFETY: `at` is the vector's first word, by the layout above; the caller's
                 // contract makes it this process's own and unchanged.
@@ -243,7 +249,7 @@ impl Aux {
                     // saved it at exec.
                     return unsafe { Aux::from_own_table(&table) };
                 }
-                got => filled += got,
+                got => filled = filled.saturating_add(got),
             }
         }
         Err(AuxError::TooLong)
@@ -313,14 +319,21 @@ impl Aux {
         if *version != VERSION {
             return Err(AuxError::Version { found: *version });
         }
-        let (words, _) = words.as_chunks::<8>();
-        let [page_size, clock_ticks, hwcap, hwcap2] = words else { return Err(AuxError::Length { found: bytes.len() }) };
-        let (page_size, clock_ticks) = checked(u64::from_le_bytes(*page_size), u64::from_le_bytes(*clock_ticks))?;
+        let [
+            a0, a1, a2, a3, a4, a5, a6, a7,
+            b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7,
+            d0, d1, d2, d3, d4, d5, d6, d7,
+        ] = *words;
+        let (page_size, clock_ticks) = checked(
+            u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+            u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]),
+        )?;
         Ok(Aux {
             page_size,
             clock_ticks,
-            hwcap: u64::from_le_bytes(*hwcap),
-            hwcap2: u64::from_le_bytes(*hwcap2),
+            hwcap: u64::from_le_bytes([c0, c1, c2, c3, c4, c5, c6, c7]),
+            hwcap2: u64::from_le_bytes([d0, d1, d2, d3, d4, d5, d6, d7]),
             vdso: None,
             phdr: None,
             random: None,
@@ -333,13 +346,17 @@ impl Aux {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn to_bytes(&self, out: &mut [u8; ENCODED]) {
-        let words = [self.page_size as u64, self.clock_ticks, self.hwcap, self.hwcap2];
-        let [version, rest @ ..] = out;
-        *version = VERSION;
-        let (slots, _) = rest.as_chunks_mut::<8>();
-        for (slot, word) in slots.iter_mut().zip(words) {
-            *slot = word.to_le_bytes();
-        }
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = (self.page_size as u64).to_le_bytes();
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = self.clock_ticks.to_le_bytes();
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = self.hwcap.to_le_bytes();
+        let [d0, d1, d2, d3, d4, d5, d6, d7] = self.hwcap2.to_le_bytes();
+        *out = [
+            VERSION,
+            a0, a1, a2, a3, a4, a5, a6, a7,
+            b0, b1, b2, b3, b4, b5, b6, b7,
+            c0, c1, c2, c3, c4, c5, c6, c7,
+            d0, d1, d2, d3, d4, d5, d6, d7,
+        ];
     }
 
     /// The size of a page in bytes, a power of two.
@@ -397,6 +414,26 @@ impl Aux {
         self.phdr
     }
 
+    /// `(p_memsz, p_align)` of this process's `PT_TLS` (`p_type == 7`) program header, read from
+    /// [`Aux::program_headers`]; `None` when not from this process's own ELF auxiliary vector or
+    /// when the executable has no `PT_TLS` segment.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn pt_tls(&self) -> Option<(u64, u64)> {
+        const ELF64_PHDR_SIZE: usize = 56;
+        const MAX_PHNUM: usize = 4096;
+        let (addr, phnum) = self.phdr?;
+        if addr == 0 || phnum == 0 || phnum > MAX_PHNUM {
+            return None;
+        }
+        let bytes = phnum.checked_mul(ELF64_PHDR_SIZE)?;
+        // SAFETY: `self.phdr` is populated only by `Aux::from_own_table` from this process's
+        // kernel-written `AT_PHDR`/`AT_PHNUM` (with `AT_PHENT == 56`), pointing to the read-only
+        // mapped program header table valid for the process's lifetime.
+        let slice = unsafe { core::slice::from_raw_parts(addr as *const u8, bytes) };
+        parse_elf64_pt_tls(slice)
+    }
+
     /// The 16 random bytes the kernel wrote at `AT_RANDOM`, copied; `None` likewise.
     /// replaces libc::getauxval(libc::AT_RANDOM) (and the read of its bytes)
     #[blaze::noalloc]
@@ -404,6 +441,26 @@ impl Aux {
     pub const fn random(&self) -> Option<[u8; 16]> {
         self.random
     }
+}
+
+/// Parses little-endian 64-bit ELF program headers (`Elf64_Phdr`, 56 bytes each) and returns
+/// `(p_memsz, p_align)` of the first `PT_TLS` (`p_type == 7`) entry, if present.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn parse_elf64_pt_tls(phdrs: &[u8]) -> Option<(u64, u64)> {
+    const ELF64_PHDR_SIZE: usize = 56;
+    const PT_TLS: u32 = 7;
+    let mut rest = phdrs;
+    while let Some((entry, tail)) = rest.split_first_chunk::<ELF64_PHDR_SIZE>() {
+        let p_type = u32::from_le_bytes(*entry.first_chunk::<4>()?);
+        if p_type == PT_TLS {
+            let p_memsz = u64::from_le_bytes(*entry.get(40..)?.first_chunk::<8>()?);
+            let p_align = u64::from_le_bytes(*entry.get(48..)?.first_chunk::<8>()?);
+            return Some((p_memsz, p_align));
+        }
+        rest = tail;
+    }
+    None
 }
 
 /// Each constructor against libc's `sysconf` and `getauxval`, and the parent's encoding round
@@ -511,5 +568,20 @@ mod tests {
         let aux = unsafe { Aux::from_entry(block.as_ptr()) }.unwrap();
         assert_eq!((aux.page_size(), aux.clock_ticks(), aux.random()), (4096, 100, Some(random)));
         assert_eq!((aux.vdso(), aux.hwcap()), (None, 0));
+    }
+
+    #[test]
+    fn parse_elf64_pt_tls_finds_memsz_and_align() {
+        let mut table = [0u8; 56 * 2];
+        // Entry 0: PT_LOAD (p_type = 1)
+        table[0..4].copy_from_slice(&1u32.to_le_bytes());
+        // Entry 1: PT_TLS (p_type = 7), p_memsz = 32, p_align = 16
+        let tls = &mut table[56..112];
+        tls[0..4].copy_from_slice(&7u32.to_le_bytes());
+        tls[40..48].copy_from_slice(&32u64.to_le_bytes());
+        tls[48..56].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(parse_elf64_pt_tls(&table), Some((32, 16)));
+        assert_eq!(parse_elf64_pt_tls(&table[..56]), None);
+        assert_eq!(parse_elf64_pt_tls(&table[..20]), None);
     }
 }

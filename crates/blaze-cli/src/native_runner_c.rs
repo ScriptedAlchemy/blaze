@@ -28,6 +28,9 @@
 //! bytes named by the digest, and the compiler reads that immutable directory. The check's
 //! layout does not read this snapshot, and objects keep their own source and header keys.
 //!
+//! The capture uses the same package exclusions and content digest as the check's leaf table; a
+//! miss lays those exact captured bytes under `<work>/pkg/<hex>`.
+//!
 //! Not yet, each refused by name ([`CTaskWhy`]):
 //! - a toolchain crate with deferred C requests (`Place::Toolchain`).
 //!
@@ -45,7 +48,7 @@
 //! FLOOR (rule 67): a hit costs one hash of the key's inputs and one get; the floor of a miss
 //! is clang's own time on the misses spread over the workers, plus laying the package once.
 
-use core::fmt;
+use core::fmt::{self, Display};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_build_script::c_tasks::{self, CStore, CompilerKind, GuestRoots, StoreFailed, Toolchain};
@@ -55,9 +58,16 @@ use blaze_build_script::outputs::OutputsRef;
 use blaze_drive::Key;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc, BTreeMap, String, Vec};
+use blaze_proc_macro::clang_shelf::{
+    EnsureClangShelfOpts, ShelfMode, TlsCertPlaces, ensure_clang_shelf, resolve_shelf_paths,
+};
 use blaze_proc_macro::native_c::Laid;
 use blaze_proc_macro::native_c_tasks::{self, COMPILE_DEADLINE, CTasksSetting};
-use blaze_proc_macro::native_setting::{LinuxLinkInputs, OwnedNativeSetting, command_native_setting, command_native_setting_for_sysroot};
+use blaze_proc_macro::native_setting::{
+    LinuxLinkInputs, OwnedNativeSetting, command_native_setting_for_linux_pinned,
+    command_native_setting_with_link,
+};
+use blaze_text::{PutDisplay as _, Writes as _};
 use blaze_text::Code;
 use blaze_world::crate_list::CrateList;
 use bstd::cx::Cx;
@@ -75,6 +85,49 @@ const WORK: &str = "c-tasks";
 
 /// Per-process sequence number so concurrent snapshot staging directories never collide.
 static SNAPSHOT_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Derives the pinned clang shelf's **verified installed tree identity v2** for arms that only
+/// have the archive identity (`archive_compiler`) in hand (PinnedCross, PinnedDarwin).
+///
+/// Strategy, because the shelf's pinned v1 digest only covers the Linux shelf today
+/// (`pins/clang.json.shelf_trees.aarch64-unknown-linux-gnu`):
+/// - On a Linux host with a pinned sysroot for `host`, we verify the shelf by v1 pin first, then
+///   derive v2 from the confirmed on-disk tree (strongest integrity, matches Pinned arm).
+/// - On any other host (macOS for PinnedDarwin, or Linux with no pinned sysroot row), `ensure_clang_shelf`
+///   has already unpacked the shelf from a SHA-256-verified archive (archive_compiler is that
+///   SHA-256); we derive v2 directly from that on-disk tree as its post-unpack identity. A
+///   second caller unpacking a different archive to the same folder name under a different
+///   archive hash produces a different v2 here because the bytes differ. The archive_compiler
+///   still folds into the key as an extra layer (item 7's "changed install" cannot reuse
+///   records).
+fn verify_shelf_v2_on_demand<'a>(
+    home: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<[u8; 32], blaze_proc_macro::native_setting::NativeSettingError<'a>> {
+    let shelf_path = blaze_proc_macro::native_setting::resolve_shelf_path(home, host, alloc)?;
+    if let Ok(roots) = blaze_proc_macro::native_setting::verify_linux_pinned_roots(home, host, alloc) {
+        return Ok(roots.shelf_v2());
+    }
+    // Fallback (on macOS Apple host or Linux host without a pinned sysroot row): derive v2 from
+    // the archive-verified on-disk shelf directly.
+    let v2 = blaze_proc_macro::native_setting::tree_digest_v2_of(&shelf_path, alloc)
+        .map_err(|error| blaze_proc_macro::native_setting::NativeSettingError::PinnedTree {
+            path: blaze_own::String::from_str_in(&shelf_path, alloc),
+            error,
+        })?;
+    Ok(v2)
+}
+
+/// The exact compiler identity folded into every pinned C-task key: the archive digest and the
+/// complete installed-tree v2 digest. Keeping this composition in one tested function proves
+/// the three pinned arms key the same two inputs rather than duplicating a hash order.
+pub(crate) fn pinned_compiler_identity(archive_compiler: [u8; 32], installed_tree_v2: [u8; 32]) -> [u8; 32] {
+    let mut compiler = Hasher::new("blaze-cli pinned native compiler tree 2");
+    compiler.update(&archive_compiler);
+    compiler.update(&installed_tree_v2);
+    compiler.finish().0
+}
 
 /// The guest spellings of the folders no request names: the SDK (a wasm script is given no
 /// `SDKROOT`) and the shelf. They show only in the prefix maps, so in no output of two
@@ -154,11 +207,15 @@ pub(crate) type LinuxSysrootResolver<'e> = &'e (dyn Fn() -> Result<Option<crate:
 
 /// Target C library sysroot for [`CTasks`]: the pinned Linux profile by default, an Apple SDK,
 /// or an explicitly selected Linux host profile resolved only on first C-task demand.
+/// Target C library sysroot for [`CTasks`]: native macOS Apple SDK, pinned Darwin cross-sysroot,
+/// lazy Linux host sysroot resolver, or a pinned non-Darwin cross-sysroot.
 #[derive(Clone, Copy)]
 pub(crate) enum TargetSdk<'e> {
     Pinned,
     Macos(blaze_apple_sdk::Sdk<'e>),
+    PinnedDarwin(blaze_apple_sdk::Sdk<'e>),
     LinuxHost(LinuxSysrootResolver<'e>),
+    PinnedCross { env_override: Option<&'e str> },
 }
 
 /// Target sysroot identity bytes hashed into `Toolchain::sdk` and `Setup::sdk_digest`.
@@ -179,6 +236,43 @@ impl SdkKey {
     }
 }
 
+/// Retained Linux host sysroot resolution inputs + initial 32-byte content digest so deferred C
+/// compilation and process-tree execution revalidate that the live host sysroot did not mutate
+/// before committing any records under the keyed `Setup::sdk_digest` (Rule 21, Rule 25).
+struct LinuxSysrootPin {
+    dir: AString<'static>,
+    lib_dir: Option<AString<'static>>,
+    dynamic_linker: Option<AString<'static>>,
+    rpaths: AVec<'static, AString<'static>>,
+    expected_digest: [u8; 32],
+}
+
+impl LinuxSysrootPin {
+    fn verify_unchanged<'a>(
+        &self,
+        host: &str,
+        alloc: Alloc<'a>,
+    ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
+        let rpaths = with alloc = alloc {
+            let mut rpaths = crate::guarded::Scratch::with_capacity(self.rpaths.len());
+            rpaths.extend_from_iter(self.rpaths.iter().map(|rpath| rpath.as_str()));
+            rpaths
+        };
+        let link = LinuxLinkInputs {
+            lib_dir: self.lib_dir.as_deref(),
+            dynamic_linker: self.dynamic_linker.as_deref(),
+            rpaths: rpaths.as_slice(),
+        };
+        blaze_proc_macro::native_setting::verify_linux_sysroot_unchanged(
+            self.dir.as_str(),
+            link,
+            host,
+            self.expected_digest,
+            alloc,
+        )
+    }
+}
+
 /// The C toolchain of one command's image, set up at the first crate that has requests.
 struct Setup {
     setting: OwnedNativeSetting<'static>,
@@ -191,6 +285,8 @@ struct Setup {
     sysroot: blaze_build_script::toolchain::Sysroot,
     sdk_key: SdkKey,
     sdk_digest: [u8; 32],
+    linux_pin: Option<LinuxSysrootPin>,
+    fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
 }
 
 /// What [`built_for`] reads beyond one crate: handed by engine_native.rs `image_for`, for the
@@ -198,6 +294,10 @@ struct Setup {
 /// compile results cross worker threads there, native_c_tasks.rs `CTasksSetting::heap`).
 pub(crate) struct CTasks<'e, 'f> {
     home: Option<&'e str>,
+    /// The checkout's canonical root directory resolved once at the command's edge
+    /// (`Served::root_text`), used to locate `Place::Checkout | Place::CheckoutDep` packages.
+    checkout_root: Option<&'e str>,
+    target: crate::graph::TargetTriple,
     sdk: TargetSdk<'e>,
     fs: &'f bstd::fs::Fs,
     checkout: CheckedCheckout<'e>,
@@ -205,6 +305,8 @@ pub(crate) struct CTasks<'e, 'f> {
     checkout_digests: BTreeMap<AString<'static>, ContentId, Alloc<'static>>,
     workers: u32,
     heap: &'static blaze_own::Heap,
+    shelf_mode: ShelfMode,
+    tls: TlsCertPlaces<'e>,
     setup: Option<Setup>,
     dirs: PackDirs,
 }
@@ -217,21 +319,40 @@ pub(crate) struct CheckedCheckout<'e> {
 }
 
 impl<'e, 'f> CTasks<'e, 'f> {
+    #[expect(clippy::too_many_arguments, reason = "command-edge capability bundle for deferred C/asm tasks")]
     pub(crate) fn new(
         home: Option<&'e str>,
+        checkout_root: Option<&'e str>,
+        target: crate::graph::TargetTriple,
         sdk: TargetSdk<'e>,
         fs: &'f bstd::fs::Fs,
         workers: u32,
         heap: &'static blaze_own::Heap,
+        shelf_mode: ShelfMode,
+        tls: TlsCertPlaces<'e>,
         checkout: CheckedCheckout<'e>,
     ) -> CTasks<'e, 'f> {
-        CTasks { home, sdk, fs, workers, heap, checkout, checkout_digests: BTreeMap::new_in(heap.alloc()), setup: None, dirs: PackDirs::default() }
+        CTasks {
+            home,
+            checkout_root,
+            target,
+            sdk,
+            fs,
+            checkout,
+            checkout_digests: BTreeMap::new_in(heap.alloc()),
+            workers,
+            heap,
+            shelf_mode,
+            tls,
+            setup: None,
+            dirs: PackDirs::default(),
+        }
     }
 
     /// The toolchain, set up once.
-    fn setup<'w>(&mut self, scratch: &'w Frame) -> Result<&Setup, CTaskWhy<'w>> {
+    fn setup<'w>(&mut self, cx: &Cx, scratch: &'w Frame) -> Result<&Setup, CTaskWhy<'w>> {
         if self.setup.is_none() {
-            self.setup = Some(set_up(self.home, self.sdk, self.heap.alloc(), scratch)?);
+            self.setup = Some(set_up(cx, self.fs, self.home, self.target, self.sdk, self.shelf_mode, self.tls, self.heap, scratch)?);
         }
         Ok(self.setup.as_ref().expect("native_runner_c: set up just above"))
     }
@@ -262,14 +383,115 @@ fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
     crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
 }
 
-fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scratch: &'w Frame) -> Result<Setup, CTaskWhy<'w>> {
-    let words = |what: fmt::Arguments<'_>| CTaskWhy::Setup { words: kept(scratch, what) };
-    let Some(home) = home else { return Err(words(format_args!("HOME is not set, and the shelf and the work folder are beneath it"))) };
-    let setting = match sdk {
-        TargetSdk::Pinned => command_native_setting(home, "", WORK, crate::graph::TRIPLE, alloc),
-        TargetSdk::Macos(sdk) => command_native_setting(home, sdk.folder(), WORK, crate::graph::TRIPLE, alloc),
+fn kept_display<'s>(scratch: &'s Frame, prefix: Option<&str>, value: &impl Display) -> &'s str {
+    let text = blaze_text::text_in(scratch, |out| {
+        if let Some(p) = prefix {
+            out.push_str(p);
+            out.push_str(": ");
+        }
+        blaze_text::PutDisplay::put_display(out, value)
+    });
+    crate::work::held_str(text.as_str(), scratch)
+}
+
+fn kept_parts<'s>(scratch: &'s Frame, parts: &[&str]) -> &'s str {
+    let text = blaze_text::text_in(scratch, |out| {
+        for part in parts {
+            out.push_str(part);
+        }
+        out
+    });
+    crate::work::held_str(text.as_str(), scratch)
+}
+
+#[expect(clippy::too_many_arguments, reason = "one-time C task toolchain and capability setup")]
+fn set_up<'w>(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    home: Option<&str>,
+    target: crate::graph::TargetTriple,
+    sdk: TargetSdk<'_>,
+    shelf_mode: ShelfMode,
+    tls: TlsCertPlaces<'_>,
+    heap: &'static blaze_own::Heap,
+    scratch: &'w Frame,
+) -> Result<Setup, CTaskWhy<'w>> {
+    let alloc: Alloc<'static> = heap.alloc();
+    let Some(home) = home else {
+        return Err(CTaskWhy::Setup { words: "HOME is not set, and the shelf and the work folder are beneath it" });
+    };
+    ensure_clang_shelf(
+        EnsureClangShelfOpts { home, host: crate::graph::TRIPLE, mode: shelf_mode, tls, heap },
+        None,
+    )
+    .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+    let archive_compiler = blaze_hex::decode_lower_array::<32>(
+        resolve_shelf_paths(home, crate::graph::TRIPLE)
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?
+            .digest
+            .as_bytes(),
+    )
+    .map_err(|_| CTaskWhy::Setup {
+        words: kept_parts(scratch, &["the pinned clang shelf is not named by its archive digest"]),
+    })?;
+    let (setting, sdk_key, linux_pin, compiler) = match sdk {
+        TargetSdk::Pinned => {
+            let (setting, roots) = command_native_setting_for_linux_pinned(home, WORK, crate::graph::TRIPLE, alloc)
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            let archive = blaze_hex::decode_lower_array::<32>(
+                setting.shelf.as_str().rsplit('/').next().unwrap_or("").as_bytes(),
+            )
+            .map_err(|_| CTaskWhy::Setup {
+                words: kept_parts(scratch, &["the shelf ", setting.shelf.as_str(), " is not named by its archive digest"]),
+            })?;
+            // The archive name identifies the downloaded input; `roots.shelf_v2()` is the
+            // complete installed compiler tree identity v2 (resources, loader/runtime, negative
+            // reads, root, and mode bits). Fold both so replacing an unpacked shelf without
+            // changing its archive name cannot reuse C records (review D1 item 7).
+            let compiler = pinned_compiler_identity(archive, roots.shelf_v2());
+            (setting, SdkKey::Pinned(roots.sysroot()), None, compiler)
+        }
+        TargetSdk::Macos(apple_sdk) => {
+            let setting = command_native_setting_with_link(
+                home,
+                apple_sdk.folder(),
+                LinuxLinkInputs::default(),
+                WORK,
+                crate::graph::TRIPLE,
+                alloc,
+            )
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            (setting, SdkKey::Macos(apple_sdk.identity().key()), None, archive_compiler)
+        }
+        TargetSdk::PinnedDarwin(apple_sdk) => {
+            let id_key = apple_sdk.identity().key();
+            let sha256 = blaze_sha256::digest(&id_key);
+            let verified = blaze_build_script::toolchain::verify_pinned_sysroot(
+                target.as_str(),
+                apple_sdk.folder(),
+                blaze_build_script::toolchain::PinnedSysrootSource::EnvVar,
+                sha256,
+                |_| Some(sha256),
+            )
+            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str(err.format_message(alloc).as_str(), scratch) })?;
+            let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
+                home,
+                &verified,
+                WORK,
+                crate::graph::TRIPLE,
+                alloc,
+            )
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            // PinnedDarwin also runs the pinned clang shelf. Fold verified installed tree v2
+            // into its compiler key so a changed install cannot reuse old C records under the
+            // same archive name (review D1 item 7).
+            let shelf_verified_v2 = verify_shelf_v2_on_demand(home, crate::graph::TRIPLE, alloc)
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            let compiler = pinned_compiler_identity(archive_compiler, shelf_verified_v2);
+            (setting, SdkKey::Macos(id_key), None, compiler)
+        }
         TargetSdk::LinuxHost(resolve) => {
-            let (sdk_folder, link) = match resolve().map_err(|e| words(format_args!("{e}")))? {
+            let (sdk_folder, link) = match resolve().map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })? {
                 Some(sysroot) => (
                     sysroot.dir,
                     LinuxLinkInputs {
@@ -280,56 +502,166 @@ fn set_up<'w>(home: Option<&str>, sdk: TargetSdk<'_>, alloc: Alloc<'static>, scr
                 ),
                 None => (blaze_build_script::toolchain::LINUX_HOST_SYSROOT_DIR, LinuxLinkInputs::default()),
             };
-            command_native_setting_for_sysroot(home, sdk_folder, link, WORK, crate::graph::TRIPLE, blaze_build_script::toolchain::Sysroot::LinuxHost, alloc)
-        },
-    }
-        .map_err(|e| words(format_args!("{e}")))?;
+            let setting = command_native_setting_with_link(home, sdk_folder, link, WORK, crate::graph::TRIPLE, alloc)
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
+                .map_err(|_| CTaskWhy::Setup {
+                    words: kept_parts(scratch, &["Linux host sysroot digest is malformed: ", setting.sdk_version.as_str()]),
+                })?;
+            let mut pin_rpaths: AVec<'static, AString<'static>> = Vec::with_capacity_in(link.rpaths.len(), alloc);
+            for rpath in link.rpaths {
+                pin_rpaths.push(String::from_str_in(rpath, alloc));
+            }
+            let pin = LinuxSysrootPin {
+                dir: String::from_str_in(sdk_folder, alloc),
+                lib_dir: link.lib_dir.map(|s| String::from_str_in(s, alloc)),
+                dynamic_linker: link.dynamic_linker.map(|s| String::from_str_in(s, alloc)),
+                rpaths: pin_rpaths,
+                expected_digest: bytes,
+            };
+            (setting, SdkKey::LinuxHost(bytes), Some(pin), archive_compiler)
+        }
+        TargetSdk::PinnedCross { env_override } => {
+            if env_override.is_none_or(|v| v.trim_end_matches('/').is_empty())
+                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, target.as_str()).is_ok()
+            {
+                blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
+                    blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
+                        home,
+                        target: target.as_str(),
+                        mode: shelf_mode,
+                        tls,
+                        heap,
+                    },
+                    None,
+                )
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            }
+            let (path, sha256, source) = blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
+                target.as_str(),
+                env_override,
+                Some(home),
+                alloc,
+            )
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            let verified = blaze_build_script::toolchain::verify_pinned_sysroot(
+                target.as_str(),
+                path.as_str(),
+                source,
+                sha256,
+                |_| Some(sha256),
+            )
+            .map_err(|err| CTaskWhy::Setup { words: crate::work::held_str(err.format_message(alloc).as_str(), scratch) })?;
+            let setting = blaze_proc_macro::native_setting::command_native_setting_for_pinned(
+                home,
+                &verified,
+                WORK,
+                crate::graph::TRIPLE,
+                alloc,
+            )
+            .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            // PinnedCross still runs a pinned clang shelf (it differs from Pinned only in its
+            // target sysroot, not in its compiler). Fold the verified installed compiler-tree
+            // identity v2 into its compiler key so a changed install cannot reuse old C records
+            // under the same archive name (review D1 item 7).
+            let shelf_verified_v2 = verify_shelf_v2_on_demand(home, crate::graph::TRIPLE, alloc)
+                .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, None, &e) })?;
+            let compiler = pinned_compiler_identity(archive_compiler, shelf_verified_v2);
+            (setting, SdkKey::Pinned(sha256), None, compiler)
+        }
+    };
     let mut clang = String::from_str_in(setting.shelf.as_str(), alloc);
     clang.push_str("/bin/clang");
-    let real = std::fs::canonicalize(clang.as_str()).map_err(|e| words(format_args!("{}: {e}", clang.as_str())))?;
-    let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", clang.as_str())))?;
+    let real = std::fs::canonicalize(clang.as_str())
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(clang.as_str()), &e) })?;
+    let real = real.to_str().ok_or_else(|| CTaskWhy::Setup {
+        words: kept_parts(scratch, &[clang.as_str(), ": its real path is not UTF-8"]),
+    })?;
     let clang = String::from_str_in(real, alloc);
-    let archive = blaze_hex::decode_lower_array::<32>(setting.shelf.as_str().rsplit('/').next().unwrap_or("").as_bytes()).ok().ok_or_else(|| words(format_args!("the shelf {} is not named by its digest", setting.shelf.as_str())))?;
-    let (compiler, sdk_key) = match (sdk, setting.sysroot, setting.pinned) {
-        (TargetSdk::Macos(sdk), blaze_build_script::toolchain::Sysroot::MacosSdk, None) => (archive, SdkKey::Macos(sdk.identity().key())),
-        (TargetSdk::Pinned, blaze_build_script::toolchain::Sysroot::Pinned { sha256 }, Some(roots)) if roots.sysroot() == sha256 => {
-            let mut digest = Hasher::new("blaze-cli pinned native compiler tree 1");
-            digest.update(&archive).update(&roots.shelf());
-            (digest.finish().0, SdkKey::Pinned(roots.sysroot()))
-        }
-        (TargetSdk::LinuxHost(_), blaze_build_script::toolchain::Sysroot::LinuxHost, None) => {
-            let bytes = blaze_hex::decode_lower_array::<32>(setting.sdk_version.as_str().as_bytes())
-                .ok()
-                .ok_or_else(|| words(format_args!("Linux host sysroot digest is malformed: {}", setting.sdk_version.as_str())))?;
-            (archive, SdkKey::LinuxHost(bytes))
-        }
-        _ => return Err(words(format_args!("the C sysroot proof does not match {}", crate::graph::TRIPLE))),
-    };
     let mut area = String::from_str_in(home, alloc);
     area.push('/');
     area.push_str(crate::scripts::STORE_UNDER_HOME);
     area.push('/');
     area.push_str(blaze_build_script::outputs::FILE_AREA);
-    std::fs::create_dir_all(area.as_str()).map_err(|e| words(format_args!("{}: {e}", area.as_str())))?;
-    let real = std::fs::canonicalize(area.as_str()).map_err(|e| words(format_args!("{}: {e}", area.as_str())))?;
-    let real = real.to_str().ok_or_else(|| words(format_args!("{}: its real path is not UTF-8", area.as_str())))?;
+    std::fs::create_dir_all(area.as_str())
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area.as_str()), &e) })?;
+    let real = std::fs::canonicalize(area.as_str())
+        .map_err(|e| CTaskWhy::Setup { words: kept_display(scratch, Some(area.as_str()), &e) })?;
+    let real = real.to_str().ok_or_else(|| CTaskWhy::Setup {
+        words: kept_parts(scratch, &[area.as_str(), ": its real path is not UTF-8"]),
+    })?;
     let area = String::from_str_in(real, alloc);
     let mut digest = Hasher::new("blaze-cli c tasks sdk root 1");
     digest.update(sdk_key.as_bytes());
     let sysroot = setting.sysroot;
-    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0 })
+    let fs_root = blaze_proc_macro::record::open_fs_root(cx, fs, setting.work.as_str()).map_err(|e| {
+        let text = blaze_text::text_in(scratch, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("opening reusable C task filesystem root: ").put_display(&e)
+        });
+        CTaskWhy::Setup { words: crate::work::held_str(text.as_str(), scratch) }
+    })?;
+    Ok(Setup { setting, clang, area, compiler, sysroot, sdk_key, sdk_digest: digest.finish().0, linux_pin, fs_root })
 }
 
 /// The command's store as c_tasks' [`CStore`]; the first refusal is kept to be named.
-struct OnCStore<'x, 'm> {
+/// When `pending` is `Some` (Linux host sysroot runs), every `put` is buffered in memory and
+/// flushed to `store` ONLY AFTER post-run sysroot revalidation succeeds (Codex #4730283373), so a
+/// mid-run host sysroot mutation can never persist intermediate object, path-set, or archive
+/// records under the earlier SDK key (Rule 21, Rule 25).
+struct OnCStore<'x, 'm, 'a> {
     store: &'x mut dyn Store<'m>,
     cx: &'x Cx,
     failed: Option<CliError>,
+    pending: Option<(Alloc<'a>, AVec<'a, (ContentId, AVec<'a, u8>)>)>,
 }
 
-impl CStore for OnCStore<'_, '_> {
+impl<'x, 'm, 'a> OnCStore<'x, 'm, 'a> {
+    fn new(store: &'x mut dyn Store<'m>, cx: &'x Cx, buffered: bool, alloc: Alloc<'a>) -> Self {
+        let pending = buffered.then(|| (alloc, Vec::new_in(alloc)));
+        Self { store, cx, failed: None, pending }
+    }
+
+    /// Commits any buffered intermediate C records to `store` after post-run sysroot revalidation.
+    fn flush(self) -> Result<&'x mut dyn Store<'m>, CliError> {
+        let OnCStore { store, cx, failed, pending } = self;
+        if let Some(store_err) = failed {
+            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+        }
+        if let Some((_, entries)) = pending {
+            for (key, bytes) in entries.iter() {
+                store.put(cx, Key(*key), bytes.as_slice())?;
+            }
+        }
+        Ok(store)
+    }
+
+    /// Drops buffered C records without flushing and explicitly records any stashed store error.
+    fn discard(self) {
+        if let Some(store_err) = self.failed {
+            bstd::error::ignored(store_err, Ignore::AfterFirstStore);
+        }
+    }
+
+    /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
+    /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
+    fn keep_failed(&mut self, error: CliError) {
+        match self.failed {
+            None => self.failed = Some(error),
+            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstStore),
+        }
+    }
+}
+
+impl CStore for OnCStore<'_, '_, '_> {
     fn get(&mut self, key: ContentId, into: &mut AVec<'_, u8>) -> Result<bool, StoreFailed> {
         into.clear();
+        if let Some((_, entries)) = &self.pending
+            && let Some((_, bytes)) = entries.iter().rev().find(|(k, _)| *k == key)
+        {
+            into.extend_from_slice(bytes.as_slice());
+            return Ok(true);
+        }
         match self.store.get(self.cx, Key(key)) {
             Ok(Some(held)) => {
                 into.extend_from_slice(held.bytes);
@@ -344,21 +676,20 @@ impl CStore for OnCStore<'_, '_> {
     }
 
     fn put(&mut self, key: ContentId, bytes: &[u8]) -> Result<(), StoreFailed> {
+        if let Some((alloc, entries)) = &mut self.pending {
+            let mut copy: AVec<'_, u8> = Vec::with_capacity_in(bytes.len(), *alloc);
+            copy.extend_from_slice(bytes);
+            if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                *existing = copy;
+            } else {
+                entries.push((key, copy));
+            }
+            return Ok(());
+        }
         self.store.put(self.cx, Key(key), bytes).map_err(|error| {
             self.keep_failed(error);
             StoreFailed
         })
-    }
-}
-
-impl OnCStore<'_, '_> {
-    /// Keeps `error` as the run's store failure ([`OnCStore::failed`]): the first one kept, a
-    /// later one ignored by name ([`Ignore::AfterFirstStore`]), never written over the first.
-    fn keep_failed(&mut self, error: CliError) {
-        match self.failed {
-            None => self.failed = Some(error),
-            Some(_) => bstd::error::ignored(error, Ignore::AfterFirstStore),
-        }
     }
 }
 
@@ -395,10 +726,10 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let mut demand_text: AVec<'_, &str> = Vec::with_capacity_in(demand.len(), alloc);
     demand_text.extend(demand.iter().map(|d| d.as_str()));
     let (compiler, sdk_key, sysroot) = {
-        let setup = c.setup(scratch)?;
+        let setup = c.setup(&cx, scratch)?;
         (setup.compiler, setup.sdk_key, setup.sysroot)
     };
-    let toolchain = Toolchain { kind: CompilerKind::ShelfClang, compiler, sdk: sdk_key.as_bytes(), target: crate::graph::TRIPLE };
+    let toolchain = Toolchain { kind: CompilerKind::ShelfClang, compiler, sdk: sdk_key.as_bytes(), target: c.target.as_str() };
     // A crate with process-tree requests (`sh configure`, `make`): the host tools the table
     // grants it and the OS build, read and keyed once (native_c_tasks.rs `tree_tools`); their
     // digest is in the built key, so a changed tool is another built record (rule 21).
@@ -410,7 +741,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     let trees = match has_tree {
         false => None,
         true => {
-            let shelf = c.setup(scratch)?.setting.shelf.as_str();
+            let shelf = c.setup(&cx, scratch)?.setting.shelf.as_str();
             // The table's `needed_by` names PACKAGES (`tikv-jemalloc-sys`), as the script
             // runner's grant does (native_unit.rs): never the crate's name (`tikv_jemalloc_sys`,
             // which `package` is here, for messages), which matched no row (the first real run:
@@ -489,40 +820,65 @@ pub(crate) fn built_for<'s, 'm: 's>(
         digest: setup.sdk_digest,
         name: "the Linux host libc libraries",
     });
-    let mut sdk_rpaths: AVec<'_, Laid<'_>> = Vec::with_capacity_in(setup.setting.sdk_rpaths.len(), alloc);
-    for host in setup.setting.sdk_rpaths.iter() {
-        sdk_rpaths.push(Laid {
+    let sdk_gcc_lib = setup.setting.sdk_gcc_lib.as_ref().map(|host| Laid {
+        guest: "/sdk-gcc",
+        host: host.as_str(),
+        digest: setup.sdk_digest,
+        name: "the Linux host GCC C++ runtime",
+    });
+    let sdk_rpaths = with alloc = alloc {
+        let mut paths = crate::guarded::Scratch::with_capacity(setup.setting.sdk_rpaths.len());
+        paths.extend_from_iter(setup.setting.sdk_rpaths.iter().map(|host| Laid {
             guest: GUEST_SDK_RPATH,
             host: host.as_str(),
             digest: setup.sdk_digest,
             name: "a Linux host libc rpath root",
-        });
-    }
+        }));
+        paths
+    };
+    let sdk_extra_reads = with alloc = alloc {
+        let mut reads = crate::guarded::Scratch::with_capacity(setup.setting.sdk_extra_reads.len());
+        reads.extend_from_iter(setup.setting.sdk_extra_reads.iter().map(|path| path.as_str()));
+        reads
+    };
     let setting = CTasksSetting {
         clang: setup.clang.as_str(),
         shelf: Laid { guest: GUEST_SHELF, host: setup_shelf, digest: setup.compiler, name: "the pinned clang's shelf" },
         sdk: Laid { guest: GUEST_SDK, host: setup.setting.sdk.as_str(), digest: setup.sdk_digest, name: sdk_name },
         sdk_extra,
         sdk_lib,
+        sdk_gcc_lib,
         sdk_dynamic_linker: setup.setting.sdk_dynamic_linker.as_deref(),
         sdk_rpaths: sdk_rpaths.as_slice(),
+        sdk_extra_reads: sdk_extra_reads.as_slice(),
         sysroot: setup.sysroot,
+        target: c.target.as_str(),
         work: setup.setting.work.as_str(),
         area: setup.area.as_str(),
         workers: c.workers,
         deadline: COMPILE_DEADLINE,
         heap: c.heap,
+        fs_root: &setup.fs_root,
     };
-    let mut on = OnCStore { store, cx: &cx, failed: None };
+    if let Some(pin) = setup.linux_pin.as_ref()
+        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        let text = blaze_text::text_in(scratch, |out| {
+            out.put_display(&why)
+        });
+        return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
+    }
+    let mut on = OnCStore::new(store, &cx, setup.linux_pin.is_some(), alloc);
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
-    let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, &demand_text, &toolchain, &trees, &mut on, alloc);
+    let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, demand_text.as_slice(), &toolchain, &trees, &mut on, alloc);
     let run = match ran_tasks {
         Ok(run) => run,
         Err(error) => {
-            let words = match on.failed.take() {
-                Some(store) => {
-                    let words = kept(scratch, format_args!("{error}: {store}"));
-                    bstd::error::ignored(store, Ignore::SaidInWords);
+            let OnCStore { failed, .. } = on;
+            let words = match failed {
+                Some(store_err) => {
+                    let words = kept(scratch, format_args!("{error}: {store_err}"));
+                    bstd::error::ignored(store_err, Ignore::SaidInWords);
                     words
                 }
                 None => kept(scratch, format_args!("{error}")),
@@ -531,6 +887,26 @@ pub(crate) fn built_for<'s, 'm: 's>(
             return Err(CTaskWhy::Tasks { words });
         }
     };
+    // Revalidate the live Linux host sysroot after deferred C/process-tree execution and BEFORE
+    // flushing buffered intermediate C records or committing the built record so mid-run sysroot
+    // edits cannot persist stale bytes under the earlier key (Codex #4730283373, Rule 21, Rule 25).
+    if let Some(pin) = setup.linux_pin.as_ref()
+        && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
+    {
+        on.discard();
+        let text = blaze_text::text_in(scratch, |out| {
+            out.put_display(&why)
+        });
+        return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
+    }
+    let store = on.flush().map_err(|e| {
+        let text = blaze_text::text_in(scratch, |out| {
+            out.str("the store: ").put_display(&e)
+        });
+        let words = crate::work::held_str(text.as_str(), scratch);
+        bstd::error::ignored(e, Ignore::BuiltInWords);
+        CTaskWhy::Built { words }
+    })?;
     let built = c_tasks::built(&outputs, &run.made, &run.tree, alloc).map_err(|e| CTaskWhy::Built { words: kept(scratch, format_args!("its archives as stored files: {e:?}")) })?;
     // The built record: the magic, then a `Script` payload (how it ran, the outputs).
     let mut body: AVec<'_, u8> = Vec::new_in(alloc);
@@ -540,7 +916,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
     body.extend_from_slice(&encoded);
     let mut bytes = Vec::new_in(alloc);
     c_tasks_built::encode_built(&body, &mut bytes);
-    on.store.put(&cx, Key(key), &bytes).map_err(|e| {
+    store.put(&cx, Key(key), &bytes).map_err(|e| {
         let words = kept(scratch, format_args!("the store: {e}"));
         bstd::error::ignored(e, Ignore::BuiltInWords);
         CTaskWhy::Built { words }
@@ -550,7 +926,7 @@ pub(crate) fn built_for<'s, 'm: 's>(
 }
 
 /// Whether every stored file referenced by a cached built-C `payload` still exists in
-/// `<home>/.blaze/v2/build-script/files/<sha256>` with its recorded length.
+/// `<home>/.blaze/build-script/files/<sha256>` with its recorded length.
 /// Auxiliary GC (`gc.rs`) evicts `v2/build-script/files` independently of the KV store, so a
 /// built record whose archive or process-tree blob was evicted must be treated as a cache miss.
 fn built_stored_files_present(home: Option<&str>, payload: &[u8], alloc: Alloc<'_>) -> bool {
@@ -1016,7 +1392,7 @@ fn validate_rel_path(path: &str) -> Result<(), &'static str> {
 }
 
 /// Extracts the validated checkout-relative package directory from a tree-0 `shown_from` spelling
-/// (`"/0/"` or `"/0"` -> `""`, `"/0/vendor/wasmtime/"` -> `"vendor/wasmtime"`).
+/// (`"/0/"` or `"/0"` -> `""`, `"/0/vendor/dep/"` -> `"vendor/dep"`).
 fn checkout_rel_dir(shown_from: &str) -> Result<&str, &'static str> {
     let rest = shown_from.strip_prefix("/0").ok_or("its shown_from does not start with `/0`")?;
     let rel = match rest {
@@ -1070,6 +1446,81 @@ mod dep_out_tests {
         let tools = Toolchain { kind: CompilerKind::ShelfClang, compiler: [4; 32], sdk: b"sdk", target: "aarch64-apple-darwin" };
         let built = |files| c_tasks_built::built_key(root, &tools, checkout_pin(files), &["smoketwo"], &[], None);
         assert_ne!(built(member), built(path_dep), "an unchanged deferred script cannot reuse an archive made from different C inputs");
+    }
+
+    #[test]
+    fn two_installed_compiler_trees_under_one_archive_name_move_each_pinned_c_key() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let first = blaze_core::temp::TempDir::for_test("blaze-c-key-tree-a-");
+        let second = blaze_core::temp::TempDir::for_test("blaze-c-key-tree-b-");
+        for root in [first.path(), second.path()] {
+            std::fs::create_dir_all(root.join("bin")).expect("compiler bin");
+            std::fs::create_dir_all(root.join("lib/clang/23/include")).expect("resource headers");
+            std::fs::write(root.join("lib/clang/23/include/stdbool.h"), b"#define bool _Bool\n").expect("header");
+        }
+        std::fs::write(first.path().join("bin/clang"), b"#!/bin/sh\necho clang-a").expect("clang a");
+        std::fs::write(second.path().join("bin/clang"), b"#!/bin/sh\necho clang-b").expect("clang b");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for root in [first.path(), second.path()] {
+                std::fs::set_permissions(root.join("bin/clang"), std::fs::Permissions::from_mode(0o755)).expect("clang exec");
+            }
+        }
+        let tree_a = blaze_proc_macro::native_setting::tree_digest_v2_of(
+            first.path().to_str().expect("UTF-8 first tree"),
+            alloc,
+        )
+        .expect("first installed tree v2");
+        let tree_b = blaze_proc_macro::native_setting::tree_digest_v2_of(
+            second.path().to_str().expect("UTF-8 second tree"),
+            alloc,
+        )
+        .expect("second installed tree v2");
+        assert_ne!(tree_a, tree_b, "different installed compiler bytes must have different v2 identities");
+
+        // The archive name is identical: both trees pretend to be the same downloaded archive.
+        let archive = [0x42; 32];
+        let compiler_a = pinned_compiler_identity(archive, tree_a);
+        let compiler_b = pinned_compiler_identity(archive, tree_b);
+        assert_ne!(compiler_a, compiler_b, "the compiler identity must move with the installed tree");
+
+        let script_out = ContentId([7; 32]);
+        let package = checkout_pin(ContentId([9; 32]));
+        let demand = ["compile"];
+        let make_toolchain = |compiler: [u8; 32], sdk: &'static [u8], target: &'static str| Toolchain {
+            kind: CompilerKind::ShelfClang,
+            compiler,
+            sdk,
+            target,
+        };
+        // Each pinned arm uses the same `pinned_compiler_identity` composition, but its SDK and
+        // target spelling are part of `Toolchain`. Compare A/B within each arm so a shared
+        // archive name cannot mask the installed-tree difference.
+        let arms = [
+            (b"pinned-linux-sysroot" as &'static [u8], "aarch64-unknown-linux-gnu"),
+            (b"pinned-cross-sysroot", "x86_64-unknown-linux-gnu"),
+            (b"pinned-darwin-sdk", "aarch64-apple-darwin"),
+        ];
+        for (sdk, target) in arms {
+            let key_a = c_tasks_built::built_key(
+                script_out,
+                &make_toolchain(compiler_a, sdk, target),
+                package,
+                &demand,
+                &[],
+                None,
+            );
+            let key_b = c_tasks_built::built_key(
+                script_out,
+                &make_toolchain(compiler_b, sdk, target),
+                package,
+                &demand,
+                &[],
+                None,
+            );
+            assert_ne!(key_a, key_b, "{target} C-task key must move when the installed compiler tree changes");
+        }
     }
 
     #[test]
@@ -1129,7 +1580,7 @@ mod dep_out_tests {
         }
         let mut record = AVec::new_in(alloc);
         outputs.encode(&mut record);
-        let mut bytes = std::vec![1u8];
+        let mut bytes = std::vec![crate::scripts::RanAs::Native as u8];
         bytes.extend_from_slice(&record);
         std::boxed::Box::leak(bytes.into_boxed_slice())
     }
@@ -1171,6 +1622,7 @@ mod dep_out_tests {
     #[test]
     fn linux_sysroot_resolution_is_deferred_until_c_task_setup() {
         use core::sync::atomic::{AtomicUsize, Ordering};
+        static FIXTURE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
         let calls = AtomicUsize::new(0);
         let resolver = || -> Result<Option<crate::sdk::LinuxHostSysroot<'_>>, crate::sdk::LinuxSysrootError<'_>> {
@@ -1183,17 +1635,45 @@ mod dep_out_tests {
 
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(17, bstd::io::Limits::USUAL));
         let fs = io.need_fs().expect("simulated fs");
+        let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("simulated cx");
         let root = fs.root();
+        // The setup checks the pinned shelf before invoking the lazy Linux-host resolver.
+        // Create the deterministic offline shelf fixture named by pins/clang.json so the test
+        // reaches the resolver rather than failing at the prerequisite shelf check.
+        let shelf_home = std::env::temp_dir().join(std::format!(
+            "blaze-c-linux-resolver-fixture-{}-{}",
+            std::process::id(),
+            FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let shelf_paths = blaze_proc_macro::clang_shelf::resolve_shelf_paths(
+            shelf_home.to_str().expect("UTF-8 fixture home"),
+            crate::graph::TRIPLE,
+        )
+        .expect("host clang pin");
+        std::fs::create_dir_all(&shelf_paths.dir).expect("create fixture shelf");
+        for member in blaze_build_script::toolchain::shelf_members_for(
+            blaze_proc_macro::native_setting::host_sysroot(crate::graph::TRIPLE).expect("host sysroot pin"),
+        ) {
+            let path = std::path::Path::new(&shelf_paths.dir).join(member);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("shelf member parent");
+            }
+            std::fs::write(path, b"fixture").expect("shelf member");
+        }
         let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
         let rows = crate::sweep::Rows::new_in(&scratch);
         let bytes = crate::sweep::Leaves::bytes_in(&rows, &scratch).expect("empty leaf table");
         let (leaves, _) = crate::sweep::Leaves::of(&bytes).expect("checked leaves");
         let mut tasks = CTasks::new(
-            Some("/tmp/blaze-test-unused-home"),
+            Some(shelf_home.to_str().expect("UTF-8 fixture home")),
+            None,
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
             TargetSdk::LinuxHost(&resolver),
             &fs,
             1,
             blaze_own::testing::heap(),
+            ShelfMode::Offline,
+            TlsCertPlaces::default(),
             CheckedCheckout { root: &root, leaves: Some(&leaves) },
         );
         // Pure-Rust commands construct `CTasks` without invoking the Linux sysroot resolver.
@@ -1201,11 +1681,13 @@ mod dep_out_tests {
 
         // Once a crate with deferred C requests triggers setup, the resolver runs and propagates
         // the exact Nix wrapper error through `CTaskWhy::Setup`.
-        let why = tasks.setup(&scratch).err().expect("failing Linux sysroot resolver must fail C setup");
+        let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
+        let why = tasks.setup(&cx, &scratch).err().expect("failing Linux sysroot resolver must fail C setup");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "setup must invoke Linux sysroot resolver once");
         let msg = std::format!("{why}");
         assert!(msg.contains("/nix/store/bad-wrapper/nix-support/libc-cflags"), "missing path in setup error: {msg}");
         assert!(msg.contains("invalid UTF-8"), "missing detail in setup error: {msg}");
+        let _ = std::fs::remove_dir_all(&shelf_home);
     }
 }
 
@@ -1327,7 +1809,7 @@ mod checkout_tests {
     fn checkout_paths_refuse_traversal_and_invalid_spellings() {
         assert_eq!(checkout_rel_dir("/0"), Ok(""));
         assert_eq!(checkout_rel_dir("/0/"), Ok(""));
-        assert_eq!(checkout_rel_dir("/0/vendor/wasmtime/"), Ok("vendor/wasmtime"));
+        assert_eq!(checkout_rel_dir("/0/vendor/dep/"), Ok("vendor/dep"));
         assert_eq!(checkout_rel_dir("/0/crates/foo"), Ok("crates/foo"));
         for bad in ["/1/foo/", "/01/foo/", "/0/../escape/", "/0/a/../b/", "/0/./foo/", "/0/a//b/", "/0/a\\b/", "/0/a\0b/", "0/foo/"] {
             assert!(checkout_rel_dir(bad).is_err(), "checkout path accepted: {bad:?}");
@@ -1335,5 +1817,118 @@ mod checkout_tests {
         for bad in ["", "/abs", "trail/", ".", "..", "a/./b", "a/../b", "a//b", "a\\b", "a\0b"] {
             assert!(validate_rel_path(bad).is_err(), "relative path accepted: {bad:?}");
         }
+    }
+
+    #[test]
+    fn c_tasks_set_up_offline_refuses_naming_warm_toolchain_and_exact_shelf_path() {
+        let home = TempDir::new("c-tasks-offline");
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(19, bstd::io::Limits::USUAL));
+        let fs = io.need_fs().expect("simulated fs");
+        let cx = io.cx(core::time::Duration::from_secs(30), bstd::mem::TASK_FRAME).expect("simulated cx");
+        let scratch = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("scratch frame");
+        let expected = blaze_proc_macro::clang_shelf::resolve_shelf_paths(home.path_str(), crate::graph::TRIPLE)
+            .expect("host has a clang pin");
+        let resolver = || Ok(None);
+        let sdk = TargetSdk::LinuxHost(&resolver);
+        let err = match set_up(
+            &cx,
+            &fs,
+            Some(home.path_str()),
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu),
+            sdk,
+            ShelfMode::Offline,
+            TlsCertPlaces::default(),
+            blaze_own::testing::heap(),
+            &scratch,
+        ) {
+            Ok(_) => panic!("missing shelf under --offline must fail, never fall back to host clang"),
+            Err(err) => err,
+        };
+        let msg = std::format!("{err}");
+        assert!(msg.contains("--offline"), "must mention --offline: {msg}");
+        assert!(msg.contains("blaze warm-toolchain"), "must name `blaze warm-toolchain`: {msg}");
+        assert!(msg.contains(&expected.dir), "must name exact shelf dir `{}`: {msg}", expected.dir);
+    }
+
+    /// Codex #4730283373: when `OnCStore` runs buffered (for a pinned Linux host sysroot),
+    /// intermediate object/pathset/archive writes stay in memory (visible to `get` within the run)
+    /// and are NEVER written to the underlying `Store` if post-run sysroot validation fails and
+    /// `flush()` is skipped. Control: calling `flush()` persists every buffered record.
+    #[test]
+    fn on_c_store_buffers_puts_until_flush_and_drops_on_sysroot_mutation() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        struct SpyStore {
+            puts: std::vec::Vec<(Key, std::vec::Vec<u8>)>,
+        }
+        impl<'m> Store<'m> for SpyStore {
+            fn get(&mut self, _: &Cx, _: Key) -> Result<Option<crate::store::Held<'m>>, CliError> {
+                Ok(None)
+            }
+            fn get_into(&mut self, _: &Cx, _: Key, _: &mut bstd::mem::Bytes<'_>) -> Result<bool, CliError> {
+                Ok(false)
+            }
+            fn put(&mut self, _: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
+                self.puts.push((key, bytes.to_vec()));
+                Ok(())
+            }
+            fn put_parts(&mut self, _: &Cx, _: Key, _: &[&[u8]]) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn put_record(&mut self, _: &Cx, _: Key, _: blaze_keyed::kind::Tag, _: &[&[u8]], _: &[u8]) -> Result<blaze_keyed::store::Put, CliError> {
+                unreachable!("unused in SpyStore")
+            }
+            fn index_beside(&mut self, _: &Cx, _: Key, _: &[Key]) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn map_all(&mut self, _: &Cx) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn after_answer(&mut self, _: &Cx, _: &mut blaze_drive::profile::Profile) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn public_crates(&mut self, _: &[ContentId]) {}
+            fn toolchain_crates(&mut self, _: &[ContentId]) {}
+            fn keep_with_toolchain(&mut self, _: Key) -> Result<(), CliError> {
+                Ok(())
+            }
+            fn kept(&self) -> crate::store::StoreKept {
+                crate::store::StoreKept::default()
+            }
+        }
+
+        let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
+        let cx = io.cx(core::time::Duration::from_secs(5), bstd::mem::TASK_FRAME).expect("sim cx");
+        let alloc = blaze_own::testing::heap().alloc();
+        let k1 = ContentId([0xaa; 32]);
+        let k2 = ContentId([0xbb; 32]);
+
+        // 1. Mid-run sysroot mutation drops buffered `OnCStore` without calling `flush()`:
+        //    ZERO intermediate records reach the backing `Store`.
+        let mut spy = SpyStore { puts: std::vec::Vec::new() };
+        {
+            let mut on = OnCStore::new(&mut spy, &cx, true, alloc);
+            on.put(k1, b"obj-v1").expect("buffered put k1");
+            on.put(k2, b"archive-v1").expect("buffered put k2");
+            let mut got = Vec::new_in(alloc);
+            assert!(on.get(k1, &mut got).expect("buffered get k1"), "buffered put must be readable during run");
+            assert_eq!(got.as_slice(), b"obj-v1");
+            // Drop without flushing (simulates `pin.verify_unchanged` refusing commit).
+        }
+        assert!(spy.puts.is_empty(), "aborted buffered OnCStore must write 0 records to backing store");
+
+        // 2. Control: when sysroot validation succeeds and `flush()` runs, all buffered records commit.
+        {
+            let mut on = OnCStore::new(&mut spy, &cx, true, alloc);
+            on.put(k1, b"obj-v1").expect("buffered put k1");
+            on.put(k1, b"obj-v2").expect("overwrite buffered k1");
+            on.put(k2, b"archive-v1").expect("buffered put k2");
+            if let Err(err) = on.flush() {
+                panic!("flush failed: {err}");
+            }
+        }
+        assert_eq!(spy.puts.len(), 2);
+        assert_eq!(spy.puts[0], (Key(k1), b"obj-v2".to_vec()));
+        assert_eq!(spy.puts[1], (Key(k2), b"archive-v1".to_vec()));
     }
 }

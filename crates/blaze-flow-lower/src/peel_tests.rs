@@ -101,6 +101,25 @@ impl Facts for Peel {
     fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
         Some(true)
     }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        static FALSE2: [bool; 2] = [false, false];
+        let mut n = 0usize;
+        if let Some((_, variants)) = self.enums.iter().find(|(e, _)| *e == k) {
+            for fields in variants {
+                for &lead in fields {
+                    if let FieldLead::Param(p) = lead {
+                        if let Ok(i) = usize::try_from(p) {
+                            n = n.max(i + 1);
+                        }
+                    }
+                }
+            }
+        }
+        FALSE2.get(..n)
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
     }

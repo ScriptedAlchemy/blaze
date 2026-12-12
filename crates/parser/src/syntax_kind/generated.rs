@@ -348,21 +348,21 @@ pub enum SyntaxKind {
     WRAP_BINDER_KW,
     UNSAFE_BINDER_CAST_EXPR,
     UNSAFE_BINDER_TYPE,
-    // blaze_verify's specification clauses (docs/v2/plan/design/verus.md), after the others too.
+    // blaze_verify's specification clauses (docs/plan/design/contracts.md), after the others too.
     DECREASES_KW,
     ENSURES_KW,
     INVARIANT_KW,
     RECOMMENDS_KW,
     REQUIRES_KW,
     SPEC_CLAUSE,
-    // `#![blaze::uniq]`'s `uniq` (docs/v2/plan/design/edition.md, change 10), after the others
+    // `#![blaze::uniq]`'s `uniq` (docs/plan/design/edition.md, change 10), after the others
     // too. Only ever a contextual kind: where the grammar takes it as the keyword it goes in
     // the tree as a `MUT_KW` token, so no tree holds this kind.
     UNIQ_KW,
-    // blaze's error unions (`#![blaze::error_unions]`, docs/v2/plan/design/edition.md), after
+    // blaze's error unions (`#![blaze::error_unions]`, docs/plan/design/edition.md), after
     // the others too.
     UNION_TYPE,
-    // blaze's record types (`#![blaze::records]`, docs/v2/plan/design/records.md), after the
+    // blaze's record types (`#![blaze::records]`, docs/plan/design/records.md), after the
     // others too.
     RECORD_TYPE,
     // An outline lexer's token for a whole `fn` body (`LexedStr::new_outline`), after the
@@ -372,14 +372,37 @@ pub enum SyntaxKind {
     // Contextual `inline` keyword before `for` (`inline for x in expr { ... }`), after the
     // others too so every earlier kind keeps its discriminant.
     INLINE_KW,
-    // Postfix `.do` suspension expression (`expr.do`, docs/v2/plan/design/sans-io-machines.md),
+    // Postfix `.do` suspension expression (`expr.do`, docs/plan/design/sans-io-machines.md),
     // after the others too so every earlier kind keeps its discriminant.
     DO_EXPR,
-    // Lexical `defer { ... }` cleanup expression (`docs/v2/plan/design/sans-io-machines.md`),
+    // Lexical `defer { ... }` cleanup expression (`docs/plan/design/sans-io-machines.md`),
     // after the others too so every earlier kind keeps its discriminant.
     DEFER_EXPR,
     // Contextual `defer` keyword before `{` (`defer { ... }`), after the others too.
     DEFER_KW,
+    // `using` capability clause on functions (`fn f() -> R using alloc: Alloc` or `using {}`),
+    // `with` scoped capability block (`with alloc = &a { ... }`), lexical `region tmp = ...;`,
+    // and region-qualified types (`T in r`).
+    USING_CLAUSE,
+    USING_PARAM,
+    WITH_EXPR,
+    WITH_BINDING,
+    REGION_STMT,
+    IN_REGION_TYPE,
+    USING_KW,
+    WITH_KW,
+    REGION_KW,
+    // Blaze 2040 Wave 1 contextual keywords and AST node kinds, after the others so every
+    // earlier kind keeps its discriminant.
+    COMPTIME_KW,
+    MACHINE_KW,
+    STATE_KW,
+    ON_KW,
+    EFFECT_ROW,
+    REFINED_TYPE,
+    MACHINE_DEF,
+    MACHINE_STATE,
+    MACHINE_TRANSITION,
     #[doc(hidden)]
     __LAST,
 }
@@ -504,6 +527,17 @@ impl SyntaxKind {
             | LAZY_BODY
             | DO_EXPR
             | DEFER_EXPR
+            | USING_CLAUSE
+            | USING_PARAM
+            | WITH_EXPR
+            | WITH_BINDING
+            | REGION_STMT
+            | IN_REGION_TYPE
+            | EFFECT_ROW
+            | REFINED_TYPE
+            | MACHINE_DEF
+            | MACHINE_STATE
+            | MACHINE_TRANSITION
             | OR_PAT
             | PARAM
             | PARAM_LIST
@@ -736,6 +770,13 @@ impl SyntaxKind {
             UNIQ_KW => Some("uniq"),
             INLINE_KW => Some("inline"),
             DEFER_KW => Some("defer"),
+            USING_KW => Some("using"),
+            WITH_KW => Some("with"),
+            REGION_KW => Some("region"),
+            COMPTIME_KW => Some("comptime"),
+            MACHINE_KW => Some("machine"),
+            STATE_KW => Some("state"),
+            ON_KW => Some("on"),
             YEET_KW => Some("yeet"),
             ASYNC_KW => Some("async"),
             AWAIT_KW => Some("await"),
@@ -857,6 +898,13 @@ impl SyntaxKind {
             UNIQ_KW => true,
             INLINE_KW => true,
             DEFER_KW => true,
+            USING_KW => true,
+            WITH_KW => true,
+            REGION_KW => true,
+            COMPTIME_KW => true,
+            MACHINE_KW => true,
+            STATE_KW => true,
+            ON_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -966,6 +1014,13 @@ impl SyntaxKind {
             UNIQ_KW => true,
             INLINE_KW => true,
             DEFER_KW => true,
+            USING_KW => true,
+            WITH_KW => true,
+            REGION_KW => true,
+            COMPTIME_KW => true,
+            MACHINE_KW => true,
+            STATE_KW => true,
+            ON_KW => true,
             YEET_KW => true,
             _ => false,
         }
@@ -1236,6 +1291,13 @@ macro_rules ! T_ {
     [uniq] => { $ crate :: SyntaxKind :: UNIQ_KW };
     [inline] => { $ crate :: SyntaxKind :: INLINE_KW };
     [defer] => { $ crate :: SyntaxKind :: DEFER_KW };
+    [using] => { $ crate :: SyntaxKind :: USING_KW };
+    [with] => { $ crate :: SyntaxKind :: WITH_KW };
+    [region] => { $ crate :: SyntaxKind :: REGION_KW };
+    [comptime] => { $ crate :: SyntaxKind :: COMPTIME_KW };
+    [machine] => { $ crate :: SyntaxKind :: MACHINE_KW };
+    [state] => { $ crate :: SyntaxKind :: STATE_KW };
+    [on] => { $ crate :: SyntaxKind :: ON_KW };
     [yeet] => { $ crate :: SyntaxKind :: YEET_KW };
     [async] => { $ crate :: SyntaxKind :: ASYNC_KW };
     [await] => { $ crate :: SyntaxKind :: AWAIT_KW };

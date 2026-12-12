@@ -1,4 +1,4 @@
-//! Random numbers (docs/v2/plan/design/std.md, `Rng`): blaze's one SplitMix64, forked from
+//! Random numbers (docs/plan/design/std.md, `Rng`): blaze's one SplitMix64, forked from
 //! the world's generator. Seeded in the simulation; on a real driver by one `Effect::Random`
 //! of the system's secure source at the first ask ([`crate::io::Io::rng`]). Not for keys or
 //! anything an attacker may predict: every output inverts to the generator's state, and every
@@ -15,6 +15,7 @@ pub mod req;
 
 /// A generator of its own. Not `Clone`: a copy would draw the same numbers; [`Rng::fork`]
 /// makes another that draws others.
+#[blaze::capability]
 pub struct Rng {
     draws: SplitMix64,
 }
@@ -52,9 +53,9 @@ impl Rng {
         self.draws.below(n.get())
     }
 
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
+    #[blaze::pure(trusted = "SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state")]
+    #[blaze::noalloc(trusted = "SplitMix64::fill writes directly into out and never allocates")]
+    #[blaze::nonblocking(trusted = "SplitMix64::fill is in-memory PRNG arithmetic and never blocks")]
     pub fn fill(&mut self, out: &mut [u8]) {
         self.draws.fill(out);
     }

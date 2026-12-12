@@ -51,15 +51,19 @@ pub(super) fn item_or_macro<S: Sink>(
     is_in_extern: bool,
     is_in_trait: bool,
 ) {
-    stdx::ensure_sufficient_stack(|| {
-        item_or_macro_here(p, stop_on_r_curly, is_in_extern, is_in_trait, true)
-    })
+    if p.with_depth(|p| item_or_macro_here(p, stop_on_r_curly, is_in_extern, is_in_trait, true))
+        .is_none()
+    {
+        depth_limit_error(p);
+    }
 }
 
 /// One item and no more, as a macro's `$i:item` takes it: a `;` after the item is the
 /// macro's next token (`($i:item ; $l:lifetime)`), not a stray one of a list of items.
 pub(super) fn item_fragment<S: Sink>(p: &mut Parser<'_, S>) {
-    stdx::ensure_sufficient_stack(|| item_or_macro_here(p, true, true, false, false))
+    if p.with_depth(|p| item_or_macro_here(p, true, true, false, false)).is_none() {
+        depth_limit_error(p);
+    }
 }
 
 fn item_or_macro_here<S: Sink>(
@@ -178,6 +182,9 @@ pub(super) fn opt_item<S: Sink>(
         has_mods = true;
     }
 
+    // Blaze 2040 contextual `fn` modifiers (`pure fn`, `comptime fn`, `pure comptime fn`).
+    eat_fn_contextual_mods(p, &mut has_mods);
+
     // modifiers
     if p.at(T![const]) && p.nth(1) != T!['{'] && !at_comptime_block(p) {
         p.eat(T![const]);
@@ -267,9 +274,20 @@ pub(super) fn opt_item<S: Sink>(
 
                 has_mods = true;
             }
+            IDENT
+                if (p.nth_at_contextual_kw(1, T![pure])
+                    || p.nth_at_contextual_kw(1, T![comptime]))
+                    && p.is_fn_after_modifiers(2) =>
+            {
+                p.bump_remap(T![default]);
+                has_mods = true;
+            }
             _ => (),
         }
     }
+
+    // Allow `const pure fn`, `unsafe pure fn`, `default pure fn`, `default comptime fn`, etc.
+    eat_fn_contextual_mods(p, &mut has_mods);
 
     // items
     match p.current() {
@@ -336,6 +354,13 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
         T![struct] => adt::strukt(p, m),
         T![enum] => adt::enum_(p, m),
         IDENT if p.at_contextual_kw(T![union]) && p.nth(1) == IDENT => adt::union(p, m),
+        IDENT
+            if p.at_contextual_kw(T![machine])
+                && p.nth(1) == IDENT
+                && matches!(p.nth(2), T!['{'] | T![<]) =>
+        {
+            machine_def(p, m)
+        }
 
         T![macro] => macro_def(p, m),
         // check if current token is "macro_rules" followed by "!" followed by an identifier
@@ -343,7 +368,13 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
             macro_rules(p, m)
         }
 
-        T![const] if (la == IDENT || la == T![_] || la == T![mut]) => consts::konst(p, m),
+        T![const]
+            if (la == IDENT || la == T![_] || la == T![mut])
+                && !((p.nth_at_contextual_kw(1, T![pure]) || p.nth_at_contextual_kw(1, T![comptime]))
+                    && p.is_fn_after_modifiers(2)) =>
+        {
+            consts::konst(p, m)
+        }
         T![static] if (la == IDENT || la == T![_] || la == T![mut]) => consts::static_(p, m),
 
         IDENT
@@ -507,9 +538,9 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     // test function_ret_type
     // fn foo() {}
     // fn bar() -> () {}
-    // With no return type, a clause's keyword (`fn f(x: u32) requires x < 10 {}`) is the
-    // clause, not a return type missing its `->`.
-    if !verify::fn_ret_type(p) && !verify::at_clause_kw(p, 0) {
+    // With no return type, a clause's keyword (`fn f(x: u32) requires x < 10 {}`,
+    // `fn f(x: u32) using alloc: Alloc {}`) is the clause, not a return type missing its `->`.
+    if !verify::fn_ret_type(p) && !verify::at_clause_kw(p, 0) && !at_using_clause(p) {
         // test_err function_ret_type_missing_arrow
         // fn foo() usize {}
         // fn bar() super::Foo {}
@@ -524,9 +555,21 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         p.err_and_bump("expected a curly brace");
     }
 
+    // Optional Blaze 2040 effect row: `! {Alloc, Fs, Net, Panic}` or `! E`.
+    let had_effects = types::opt_effect_row(p);
+
+    // `using alloc: Alloc, ...` or `using {}` capability clause (before or after `where`).
+    let had_using = opt_using_clause(p);
+
     // test function_where_clause
     // fn foo<T>() where T: Copy {}
     generic_params::opt_where_clause(p);
+    if !had_effects {
+        types::opt_effect_row(p);
+    }
+    if !had_using {
+        opt_using_clause(p);
+    }
     // blaze_verify: `requires`, `recommends`, `ensures`, `decreases` (grammar/verify.rs).
     verify::fn_clauses(p);
 
@@ -541,6 +584,172 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         }
     }
     m.complete(p, FN);
+}
+
+/// Consumes contextual `pure` and/or `comptime` modifiers when followed by a `fn` item.
+fn eat_fn_contextual_mods<S: Sink>(p: &mut Parser<'_, S>, has_mods: &mut bool) {
+    for _ in 0..2 {
+        if p.at_contextual_kw(T![pure]) && p.is_fn_after_modifiers(1) {
+            p.bump_remap(T![pure]);
+            *has_mods = true;
+        } else if p.at_contextual_kw(T![comptime]) && p.is_fn_after_modifiers(1) {
+            p.bump_remap(T![comptime]);
+            *has_mods = true;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Verified state-machine item (`machine Name { state Idle { on Ev => Next, } state Done; }`).
+fn machine_def<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    assert!(p.at_contextual_kw(T![machine]));
+    p.bump_remap(T![machine]);
+    name_r(p, ITEM_RECOVERY_SET);
+    generic_params::opt_generic_param_list(p);
+    generic_params::opt_where_clause(p);
+    if p.at(T!['{']) {
+        machine_body(p);
+    } else {
+        p.error("expected `{`");
+    }
+    m.complete(p, MACHINE_DEF);
+}
+
+fn machine_body<S: Sink>(p: &mut Parser<'_, S>) {
+    assert!(p.at(T!['{']));
+    p.bump(T!['{']);
+    attributes::inner_attrs(p);
+    while !p.at(EOF) && !p.at(T!['}']) {
+        let im = p.start();
+        attributes::outer_attrs(p);
+        if p.at_contextual_kw(T![state]) {
+            machine_state(p, im);
+            continue;
+        }
+        match opt_item(p, im, false, false) {
+            Ok(()) => {}
+            Err(im) => {
+                im.abandon(p);
+                p.err_and_bump("expected `state` or item inside `machine`");
+            }
+        }
+    }
+    p.expect(T!['}']);
+}
+
+fn machine_state<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
+    assert!(p.at_contextual_kw(T![state]));
+    p.bump_remap(T![state]);
+    name(p);
+    if p.at(T!['(']) {
+        token_tree(p);
+    }
+    if p.eat(T![;]) {
+        // Terminal / unit state declaration (`state Closed;`).
+    } else if p.at(T!['{']) {
+        p.bump(T!['{']);
+        while !p.at(EOF) && !p.at(T!['}']) {
+            machine_transition(p);
+        }
+        p.expect(T!['}']);
+    } else {
+        p.error("expected `;` or `{`");
+    }
+    m.complete(p, MACHINE_STATE);
+}
+
+fn machine_transition<S: Sink>(p: &mut Parser<'_, S>) {
+    let m = p.start();
+    attributes::outer_attrs(p);
+    let ate_on = p.eat_contextual_kw(T![on]);
+    if !p.at(IDENT) {
+        if ate_on {
+            p.error("expected transition event name");
+            m.complete(p, MACHINE_TRANSITION);
+        } else {
+            m.abandon(p);
+            p.err_and_bump("expected state transition");
+        }
+        return;
+    }
+    name(p);
+    if p.at(T!['(']) {
+        token_tree(p);
+    }
+    if p.eat(T![if]) {
+        p.in_full(expressions::expr_no_struct);
+    }
+    if !p.eat(T![=>]) && !p.eat(T![->]) {
+        p.error("expected `=>` or `->` in state transition");
+    }
+    if p.at(IDENT) {
+        name_ref(p);
+    } else {
+        p.error("expected target state name");
+    }
+    if p.at(T!['{']) {
+        p.in_full(expressions::block_expr);
+    }
+    let _ = p.eat(T![,]) || p.eat(T![;]);
+    m.complete(p, MACHINE_TRANSITION);
+}
+
+fn at_using_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at_contextual_kw(T![using])
+}
+
+/// Optional `using` capability clause on a function signature:
+/// - `using alloc: Alloc, mut clock: &mut Clock`
+/// - `using (alloc: Alloc, mut clock: &mut Clock)`
+/// - `using {}` or `using ()` (explicitly empty / pure / sans-IO capability set)
+fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    if !at_using_clause(p) {
+        return false;
+    }
+    let m = p.start();
+    p.bump_remap(T![using]);
+    p.in_full(|p| {
+        if p.at(T!['{']) && p.nth_at(1, T!['}']) {
+            p.bump(T!['{']);
+            p.bump(T!['}']);
+        } else if p.eat(T!['(']) {
+            while !matches!(p.current(), EOF | T![')'] | T!['{'] | T![;] | T![where])
+                && !verify::at_clause_kw(p, 0)
+            {
+                let pm = p.start();
+                p.eat(T![mut]);
+                name(p);
+                if !p.eat(T![:]) {
+                    p.error("expected `:`");
+                }
+                types::type_no_bounds(p);
+                pm.complete(p, USING_PARAM);
+                if !p.eat(T![,]) {
+                    break;
+                }
+            }
+            if !p.eat(T![')']) {
+                p.error("expected `)`");
+            }
+        } else {
+            while !matches!(p.current(), EOF | T!['{'] | T![;] | T![where])
+                && !verify::at_clause_kw(p, 0)
+            {
+                let pm = p.start();
+                p.eat(T![mut]);
+                name(p);
+                p.expect(T![:]);
+                types::type_no_bounds(p);
+                pm.complete(p, USING_PARAM);
+                if !p.eat(T![,]) {
+                    break;
+                }
+            }
+        }
+    });
+    m.complete(p, USING_CLAUSE);
+    true
 }
 
 fn macro_call<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
@@ -574,21 +783,20 @@ pub(super) fn macro_call_after_excl<S: Sink>(p: &mut Parser<'_, S>) -> BlockLike
 }
 
 pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
-    stdx::ensure_sufficient_stack(|| token_tree_here(p))
-}
-
-fn token_tree_here<S: Sink>(p: &mut Parser<'_, S>) {
-    let closing_paren_kind = match p.current() {
+    let closing = |kind| match kind {
         T!['{'] => T!['}'],
         T!['('] => T![')'],
         T!['['] => T![']'],
         _ => unreachable!(),
     };
+    let mut closing_paren_kind = closing(p.current());
     let m = p.start();
     p.bump_any();
+
+    // Fast path: flat token tree (no nested delimiters) avoids touching the scratch shelf.
     while !p.at(EOF) && !p.at(closing_paren_kind) {
         match p.current() {
-            T!['{'] | T!['('] | T!['['] => token_tree(p),
+            T!['{'] | T!['('] | T!['['] => break,
             T!['}'] => {
                 p.error("unmatched `}`");
                 m.complete(p, TOKEN_TREE);
@@ -598,6 +806,49 @@ fn token_tree_here<S: Sink>(p: &mut Parser<'_, S>) {
             _ => p.bump_any(),
         }
     }
-    p.expect(closing_paren_kind);
-    m.complete(p, TOKEN_TREE);
+    if !matches!(p.current(), T!['{'] | T!['('] | T!['[']) {
+        p.expect(closing_paren_kind);
+        m.complete(p, TOKEN_TREE);
+        return;
+    }
+
+    let mut current_marker = m.into_raw();
+    blaze_mem::scratch::with_u32s(|stack| {
+        loop {
+            while !p.at(EOF) && !p.at(closing_paren_kind) {
+                match p.current() {
+                    T!['{'] | T!['('] | T!['['] => {
+                        stack.push(current_marker);
+                        stack.push(u32::from(u16::from(closing_paren_kind)));
+                        closing_paren_kind = closing(p.current());
+                        current_marker = p.start().into_raw();
+                        p.bump_any();
+                    }
+                    T!['}'] => {
+                        p.error("unmatched `}`");
+                        Marker::from_raw(current_marker).complete(p, TOKEN_TREE);
+                        match (stack.pop(), stack.pop()) {
+                            (Some(close_raw), Some(marker_raw)) => {
+                                closing_paren_kind = SyntaxKind::from(close_raw as u16);
+                                current_marker = marker_raw;
+                                continue;
+                            }
+                            _ => return,
+                        }
+                    }
+                    T![')'] | T![']'] => p.err_and_bump("unmatched brace"),
+                    _ => p.bump_any(),
+                }
+            }
+            p.expect(closing_paren_kind);
+            Marker::from_raw(current_marker).complete(p, TOKEN_TREE);
+            match (stack.pop(), stack.pop()) {
+                (Some(close_raw), Some(marker_raw)) => {
+                    closing_paren_kind = SyntaxKind::from(close_raw as u16);
+                    current_marker = marker_raw;
+                }
+                _ => return,
+            }
+        }
+    });
 }

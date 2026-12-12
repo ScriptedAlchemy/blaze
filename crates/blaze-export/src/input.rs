@@ -3,8 +3,9 @@
 //! runs left. Everything here is borrowed: the caller holds the records (read in place from the
 //! store) and the export keeps nothing.
 
-use blaze_code::record::{CodeView, Symbol, Target};
+use blaze_code::record::{Symbol, Target};
 use blaze_native::image::Image;
+use blaze_tier::record::RecordView;
 
 /// The tier a function's record was made at. The frame (bottom.md, section 11) says an export is
 /// "at the optimized tier"; until that tier makes records on the new layer the export takes the
@@ -17,12 +18,12 @@ pub enum Tier {
     Optimized,
 }
 
-/// One reached function instance: its symbol (blaze-program's, by item and type arguments), its
-/// sealed record read in place, and the tier that record was made at.
+/// One reached function instance (`bzcode10` [`RecordView`]): its symbol, its sealed record read
+/// in place (checked once by `blaze_tier::record::read`), and the tier that made the record.
 #[derive(Clone, Copy)]
-pub struct Function<'r> {
+pub struct RecordFunction<'r> {
     pub symbol: Symbol,
-    pub record: CodeView<'r>,
+    pub record: RecordView<'r>,
     pub tier: Tier,
 }
 
@@ -113,22 +114,33 @@ pub struct Profile<'p> {
 /// The file form written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
-    /// Mach-O `MH_EXECUTE`, position-independent, arm64, ad-hoc signed.
+    /// Mach-O `MH_EXECUTE` / `MH_DYLIB`, position-independent, arm64, ad-hoc signed.
     MacosArm64,
-    /// ELF `ET_DYN` (PIE), AArch64, glibc's dynamic loader.
+    /// ELF `ET_DYN` (PIE / shared library), AArch64, glibc's dynamic loader.
     LinuxArm64,
-    /// WebAssembly 64-bit linear memory (`memory64`, Wasmtime 64) over Blaze's sans-IO ring ABI.
-    Wasm64,
+    /// ELF `ET_DYN` (PIE / shared library), x86-64 (System V AMD64), glibc's dynamic loader.
+    LinuxX86_64,
 }
 
 impl Platform {
-    /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux and Wasm64
-    /// 64 KiB (arm64 max kernel page / WebAssembly page size).
+    /// The page a layout aligns its regions to: 16 KiB on macOS on arm64; on Linux arm64
+    /// 64 KiB (arm64 max kernel page); on Linux x86-64 4 KiB.
     pub fn page(self) -> u64 {
         match self {
             Platform::MacosArm64 => 0x4000,
-            Platform::LinuxArm64 | Platform::Wasm64 => 0x1_0000,
+            Platform::LinuxArm64 => 0x1_0000,
+            Platform::LinuxX86_64 => 0x1000,
         }
+    }
+
+    /// Whether this platform writes a Linux ELF64 image.
+    pub const fn is_linux(self) -> bool {
+        matches!(self, Platform::LinuxArm64 | Platform::LinuxX86_64)
+    }
+
+    /// Whether this platform targets System V AMD64 (`x86_64`).
+    pub const fn is_x86_64(self) -> bool {
+        matches!(self, Platform::LinuxX86_64)
     }
 }
 
@@ -155,6 +167,20 @@ pub struct InitStatic {
     pub priority: Option<u32>,
 }
 
+/// A Rust static placed in a custom `#[link_section = "..."]` section (e.g. ELF `"linkme_ITEMS"`
+/// or Mach-O `"__DATA,__linkme"` / `"__DATA,__linkme,regular,no_dead_strip"`).
+///
+/// All statics naming the same `(segment, section)` are laid out contiguously in deterministic
+/// symbol order so linker-synthesized section boundary symbols (`__start_<sec>` / `__stop_<sec>`
+/// on ELF; `section$start$<SEG>$<SEC>` / `section$end$<SEG>$<SEC>` with optional leading `\x01`
+/// or `_` on Mach-O) bracket the exact merged element array.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SectionStatic<'r> {
+    pub symbol: Symbol,
+    /// Raw `#[link_section = "..."]` attribute value.
+    pub section: &'r str,
+}
+
 /// The program's thread-local runtime symbols (`blaze_code::tls`, THREADS.md D2), when the
 /// program has Rust thread-locals ([`Space::Tls`]): `descriptor` is the `Space::Static` symbol
 /// the code records name for the program-wide 40-byte `Desc` (which `blaze-export` synthesizes
@@ -168,47 +194,31 @@ pub struct TlsRuntime {
     pub ender: Symbol,
 }
 
-/// One export's whole input.
+/// Default compiler provenance stamp embedded in exported Mach-O (`__TEXT,__blaze_ver`) and ELF
+/// (`.comment`) images when [`ProgramIn::producer`] is `None`. Contains no host paths or
+/// timestamps so output bytes stay bit-for-bit deterministic across machines.
+pub const DEFAULT_PRODUCER: &str = "blaze 0.0.0";
+
+/// One export's whole input over unified `bzcode10` ([`RecordView`]) records: supports both
+/// ARM64 (macOS Mach-O / Linux ELF) and x86-64 (Linux ELF), direct `Branch26` / `Pc32` calls,
+/// GOT call-triple and `GOTPCRELX` relaxation, loop poll NOP-ing, native C archive merging,
+/// custom sections, `.init_array`, symbol tables, and parallel linking.
 #[derive(Clone, Copy)]
-pub struct ProgramIn<'r> {
-    /// The program's name: the code signature's identifier on macOS. Text from the manifest,
-    /// never a path, so the bytes do not depend on where the project is.
+pub struct RecordsProgramIn<'r> {
     pub name: &'r str,
-    /// Every function the program reaches, each once, in any order.
-    pub functions: &'r [Function<'r>],
-    /// Every static, vtable, and thread-local template a record or a datum names, each once, in
-    /// any order.
+    pub functions: &'r [RecordFunction<'r>],
     pub data: &'r [Data<'r>],
     pub entry: Entry,
     pub panic: Panic,
-    /// The program's personality routine (its `eh_personality` lang item: std's
-    /// `rust_eh_personality`), one of `functions`: named by the unwind tables' CIE when a row
-    /// lands. `None` refuses any landing row by name (`ExportError::NoPersonality`).
     pub personality: Option<Symbol>,
-    /// The program's thread-local runtime (`descriptor` and `ender`), when any function or datum
-    /// names a Rust thread-local (`Space::Tls`). `None` refuses any `Space::Tls` target or datum
-    /// by name (`ExportError::NoTlsRuntime`).
     pub tls: Option<TlsRuntime>,
     pub profile: Option<Profile<'r>>,
-    /// The program's native library image (blaze-native `layout::lay`: the archive members its
-    /// `#[link]` libraries and build scripts pull), merged into the file (native_merge.rs);
-    /// `None`: the program links no C.
     pub natives: Option<&'r Image<'r>>,
     /// Every C name the program exports, sorted by name, each once. These are the public
     /// loader symbols for Cdylib and also resolve native words calling Rust.
     pub exports: &'r [CExport<'r>],
-    /// Rust statics placed in `.init_array` / `.init_array.<prio>` (ELF) or
-    /// `__DATA,__mod_init_func` (Mach-O), each naming a `Space::Static` datum in `data`.
     pub inits: &'r [InitStatic],
-    /// Optional exporter-reserved bootstrap initializer function among `functions`, placed in
-    /// ELF `DT_INIT_ARRAY` / Mach-O `__DATA_CONST,__mod_init_func` strictly ahead of EVERY user
-    /// `InitStatic` (including `.init_array.00000` regardless of symbol ordering) and ahead of all
-    /// native C archive initializers (running immediately after `blaze-export`'s synthesized macOS
-    /// TLS setup when `tls` is `Some`). User code cannot express or tie this slot via
-    /// `#[link_section]`.
     pub bootstrap_init: Option<Symbol>,
-    /// Optional human-readable names for reached functions (emitted as local Mach-O `N_SECT`
-    /// symbols so `nm`, `lldb`, `sample`, `xctrace`, and `otool`/`llvm-objdump` resolve addresses
-    /// to Rust function names). Any order; empty leaves the symbol table with imports only.
     pub symbol_names: &'r [(Symbol, &'r str)],
+    pub producer: Option<&'r str>,
 }

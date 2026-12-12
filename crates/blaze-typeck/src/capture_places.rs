@@ -205,8 +205,8 @@ impl fmt::Display for CaptureGap {
 /// auto-trait witness and every reader of the filed places see the widened capture alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaptureWiden {
-    /// A pattern's scrutinee or a struct update's base is a place strictly above a captured
-    /// place (not the shared reference whose target it holds): only parts of it are held.
+    /// A pattern's scrutinee is a place strictly above a captured place (not the shared reference
+    /// whose target it holds): only parts of it are held.
     Above,
     /// A by-value use strictly below a by-value captured place: a move of a part of the field.
     MoveBelow,
@@ -300,7 +300,7 @@ pub(crate) struct CapturePlaces<'a> {
     /// The scrutinee expression currently being matched by [`Machine::walk_pat`], if any.
     pat_ctx: Option<ExprId>,
     uses: Vec<(PlaceRef, PlaceMode, Option<ExprId>), Alloc<'a>>,
-    /// The owner's places a pattern is matched against or a struct update takes fields of.
+    /// The owner's places a pattern is matched against.
     scrutinees: Vec<PlaceRef, Alloc<'a>>,
     /// The owner's places a pattern binding moves out (not a plain `let x = place;`).
     pat_moves: Vec<PlaceRef, Alloc<'a>>,
@@ -785,6 +785,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 cp.tasks.push(Task::Borrow(lhs, PlaceMode::MutBorrow));
             }
             Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::of(mutbl))),
+            Expr::OutRef { operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::MutBorrow)),
             Expr::Tuple { elems } | Expr::Array { elems } => {
                 for &x in b.expr_list(elems)?.iter().rev() {
                     cp.tasks.push(Task::Consume(x));
@@ -810,6 +811,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
             Expr::Call { callee, args } => {
+                self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
                     cp.tasks.push(Task::Consume(x));
                 }
@@ -828,6 +830,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 cp.tasks.push(task);
             }
             Expr::MethodCall { receiver, args, .. } => {
+                self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
                     cp.tasks.push(Task::Consume(x));
                 }
@@ -888,6 +891,38 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
             Expr::Closure { .. } | Expr::AsyncBlock { .. } => self.replay_child(cp, e)?,
+        }
+        Ok(())
+    }
+
+    /// Records RFC 2229 capture places for outer `using` capability bindings implicitly threaded
+    /// into call or method-call expression `call`.
+    fn capture_using_args_places(&mut self, cp: &mut CapturePlaces<'a>, call: ExprId) -> Result<(), Halt> {
+        let n = self.call_using_args.len();
+        for i in 0..n {
+            let (c, _, binding, pass, _) = self.call_using_args[i];
+            if c != call {
+                continue;
+            }
+            if cp.bound.get(binding.ix()).copied().unwrap_or(true) {
+                continue;
+            }
+            let base_ty = self.ty.resolve(self.local_ty[binding.ix()])?;
+            let place = PlaceRef { base: binding, base_ty, start: cp.arena.len() as u32, len: 0 };
+            match pass {
+                crate::columns::UsingPassMode::CopyLocal => {
+                    self.consume_or_copy(cp, Some(place), At::Expr(call))?;
+                }
+                crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Mut }
+                | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => {
+                    self.borrow(cp, place, PlaceMode::MutBorrow);
+                }
+                crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Not }
+                | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Not }
+                | crate::columns::UsingPassMode::Convert { .. } => {
+                    self.borrow(cp, place, PlaceMode::ImmBorrow);
+                }
+            }
         }
         Ok(())
     }
@@ -1020,7 +1055,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 AdjustKind::Deref { overloaded } => match (self.view(before), self.view(target), overloaded) {
                     // The slice step of an array (rules/field.rs): the same place, unsized.
                     (TyView::Array(..), TyView::Slice(_), None) => {}
-                    (TyView::Ref(..) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit)?,
+                    (TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit)?,
                     // `Box`'s deref is builtin (the place `*b`), whatever the row says.
                     (TyView::Adt(k, _), _, Some(_)) if Some(k) == cp.owned_box => {
                         place = cp.extend(place, ProjKind::Deref, target, limit)?;
@@ -1070,7 +1105,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 | AdjustKind::Unsize
                 | AdjustKind::UnionInject { .. }
                 | AdjustKind::UnionWiden
-                | AdjustKind::RecordProject => {
+                | AdjustKind::RecordProject
+                | AdjustKind::UniformityWiden => {
                     // Creating a fn pointer or unsizing consumes the value into an rvalue.
                     self.consume_or_copy(cp, place, At::Expr(e))?;
                     place = None;
@@ -1184,9 +1220,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     }
 
     /// The struct update's taken fields, each `base.f` consumed (`walk_struct_expr`).
+    ///
+    /// Unlike a pattern scrutinee, `base` is NOT pushed onto `cp.scrutinees`: RFC 2229 captures
+    /// only the taken fields `base.f` (not `base` or its root binding), and `blaze-flow-lower`,
+    /// `blaze-build`, and `blaze-body-lower` read each taken field directly from the closure's
+    /// captured places when `base` itself is `Cover::Above`.
     fn fru(&mut self, cp: &mut CapturePlaces<'a>, expr: ExprId, base: ExprId) -> Result<(), Halt> {
         let Some(place) = self.cat(cp, base, true)? else { return Ok(()) };
-        cp.scrutinees.push(place);
         let start = cp.fru_ix.partition_point(|r| r.0 < expr);
         let end = cp.fru_ix.partition_point(|r| r.0 <= expr);
         let limit = self.arena_cap();

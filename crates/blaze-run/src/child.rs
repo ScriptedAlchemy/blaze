@@ -1,4 +1,4 @@
-//! [`Child`]: one forked test process, from the fork to its one report (docs/v2/plan/design/test.md,
+//! [`Child`]: one forked test process, from the fork to its one report (docs/plan/design/test.md,
 //! "End state", "One process per test"; piece 9). The zygote forks; the child takes its
 //! [`Step`]s in order from [`Child::next`] (its driver makes the system call each names), calls
 //! the test's row, and ends with ONE report on descriptor 3 ([`Child::report`]) and `_exit(0)`.
@@ -205,7 +205,7 @@ pub fn read_name(asked: &Asked<'_>) -> ReadName {
         Asked::OutsideListing(path) => (5, path),
         Asked::Var(name) => (6, name),
     };
-    let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze 2026-11-16 test outside read");
+    let mut hasher = blaze_blake3::Hasher::new_derive_key(crate::oscall::READ_NAME_DOMAIN);
     hasher.update(&[tag]);
     hasher.update(text.as_bytes());
     ReadName(hasher.finalize())

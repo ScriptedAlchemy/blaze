@@ -1,7 +1,10 @@
-//! An independent Rust CodeRecord exported through the actual host dynamic loader.
-use blaze_code::record::{CodeRecord, CodeView, Site, SiteKind, Space, Symbol, Target};
-use blaze_export::{CExport, Data, DataPlace, DataWord, Entry, Function, Panic, Platform, ProgramIn, Tier, TlsRuntime, export};
+//! Independent Rust `bzcode10` records exported through the actual host dynamic loader.
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_export::{CExport, Data, DataPlace, DataWord, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, TlsRuntime, export_records};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_tier::record::{
+    BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, read, seal,
+};
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 #[path = "load.rs"]
@@ -9,21 +12,51 @@ mod load;
 
 const PLATFORM: Platform = if cfg!(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64")) { Platform::LinuxArm64 } else { Platform::MacosArm64 };
 
-fn record<'a>(code: &[u32], target: Option<(Space, Symbol)>, outside: Option<&str>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut r = CodeRecord::new_in(alloc);
+fn record<'a>(
+    code: &[u32],
+    static_target: Option<(Space, Symbol)>,
+    outside: Option<&str>,
+    alloc: Alloc<'a>,
+) -> AVec<'a, u8> {
+    let mut e = Emitted::new_in(alloc);
     for word in code {
-        r.code.extend_from_slice(&word.to_le_bytes());
+        e.code.extend_from_slice(&word.to_le_bytes());
     }
-    if let Some((space, symbol)) = target {
-        let target = r.target(Target { space, symbol });
-        r.sites.push(Site { at: 0, kind: SiteKind::Load, target, addend: 0 });
+    // SiteKind::Load on bzcode09 at `at: 0` with a `Space::Static` target means `adrp xN, cell@page; ldr xN, [xN]`.
+    if let Some((space, symbol)) = static_target {
+        let idx = e.target(Target { space, symbol });
+        e.relocs.push(Reloc {
+            at: 0,
+            in_relro: false,
+            kind: RelocKind::Page21,
+            target: idx,
+            addend: 0,
+        });
+        e.relocs.push(Reloc {
+            at: 4,
+            in_relro: false,
+            kind: RelocKind::PageOff12 { scale: 3 },
+            target: idx,
+            addend: 0,
+        });
     }
+    // SiteKind::Call at `at: 12` with an outside name means a `bl`. The record ends at offset
+    // 16, so one branch reloc covers the call; it does not need to be a GOT pair.
     if let Some(name) = outside {
-        let target = r.outside(name);
-        r.sites.push(Site { at: 12, kind: SiteKind::Call, target, addend: 0 });
+        let idx = e.outside(name);
+        e.relocs.push(Reloc {
+            at: 12,
+            in_relro: false,
+            kind: RelocKind::Branch26,
+            target: idx,
+            addend: 0,
+        });
     }
+    e.relocs.sort_by_key(|r| (r.in_relro, r.at));
+    declare(&mut e, &BasicDeclares).expect("test record declares its targets");
+    let sealed = seal(e).expect("test record seals");
     let mut bytes = Vec::new_in(alloc);
-    r.seal().unwrap().encode(&mut bytes);
+    encode(&sealed, &mut bytes);
     bytes
 }
 
@@ -36,8 +69,8 @@ fn cdylib_has_no_entry_and_exports_reached_rust_records() {
     let dso = Symbol::of_name("__dso_handle");
     let accessor = record(&[0x90000000, 0xf9400000, 0xf9400000, 0xd65f03c0], Some((Space::Static, cell)), None, a);
     let functions = [
-        Function { symbol, record: CodeView::read(&answer).unwrap(), tier: Tier::Fast },
-        Function { symbol: cell, record: CodeView::read(&accessor).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol, record: read(&answer).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: cell, record: read(&accessor).unwrap(), tier: Tier::Fast },
     ];
     let exports = [CExport { name: b"answer", symbol }, CExport { name: b"identity", symbol: cell }];
     let data = [Data {
@@ -48,7 +81,7 @@ fn cdylib_has_no_entry_and_exports_reached_rust_records() {
         words: &[DataWord { at: 0, target: Some(Target { space: Space::Outside, symbol: dso }), addend: 0 }],
         outside: &[(dso, "__dso_handle")],
     }];
-    let program = ProgramIn {
+    let program = RecordsProgramIn {
         name: "rust_record",
         functions: &functions,
         data: &data,
@@ -62,9 +95,10 @@ fn cdylib_has_no_entry_and_exports_reached_rust_records() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut out = Vec::new_in(a);
-    let report = export(&program, PLATFORM, &mut out, a).unwrap();
+    let report = export_records(&program, PLATFORM, &mut out, a).unwrap();
     assert_eq!(report.made, 0);
     assert_eq!(report.imports, 0, "the image supplies its own __dso_handle");
     if PLATFORM == Platform::MacosArm64 {
@@ -111,11 +145,11 @@ fn cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls() {
     let descriptor = record(&[0x90000000, 0xf9400000, 0xd65f03c0], Some((Space::Static, desc)), None, a);
     let thread_pointer = record(&[0xd53b_d040, 0xd65f_03c0], None, None, a); // mrs x0,tpidr_el0; ret
     let functions = [
-        Function { symbol: datum, record: CodeView::read(&stat).unwrap(), tier: Tier::Fast },
-        Function { symbol: Symbol::of_name("allocator"), record: CodeView::read(&alloc).unwrap(), tier: Tier::Fast },
-        Function { symbol: ender, record: CodeView::read(&ret).unwrap(), tier: Tier::Fast },
-        Function { symbol: Symbol::of_name("descriptor_accessor"), record: CodeView::read(&descriptor).unwrap(), tier: Tier::Fast },
-        Function { symbol: Symbol::of_name("thread_pointer"), record: CodeView::read(&thread_pointer).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: datum, record: read(&stat).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("allocator"), record: read(&alloc).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: ender, record: read(&ret).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("descriptor_accessor"), record: read(&descriptor).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("thread_pointer"), record: read(&thread_pointer).unwrap(), tier: Tier::Fast },
     ];
     let data = [Data { target: Target { space: Space::Static, symbol: datum }, place: DataPlace::Writable, align: 4, bytes: &42u32.to_le_bytes(), words: &[], outside: &[] }];
     let exports = [
@@ -124,7 +158,7 @@ fn cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls() {
         CExport { name: b"descriptor", symbol: functions[3].symbol },
         CExport { name: b"thread_pointer", symbol: functions[4].symbol },
     ];
-    let program = ProgramIn {
+    let program = RecordsProgramIn {
         name: "rust_data_tls",
         functions: &functions,
         data: &data,
@@ -138,9 +172,10 @@ fn cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut out = Vec::new_in(a);
-    let report = export(&program, PLATFORM, &mut out, a).unwrap();
+    let report = export_records(&program, PLATFORM, &mut out, a).unwrap();
     assert_eq!(report.made, 1, "only the TLS initializer, never a fake main");
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
     load::run(&out, program.name, "rust_cdylib::cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls");
@@ -151,9 +186,9 @@ fn library_refuses_missing_and_duplicate_public_symbols() {
     let a = blaze_own::testing::heap().alloc();
     let symbol = Symbol::of_name("present");
     let bytes = record(&[0xd65f03c0], None, None, a);
-    let functions = [Function { symbol, record: CodeView::read(&bytes).unwrap(), tier: Tier::Fast }];
+    let functions = [RecordFunction { symbol, record: read(&bytes).unwrap(), tier: Tier::Fast }];
     let missing = [CExport { name: b"missing", symbol: Symbol::of_name("missing") }];
-    let mut program = ProgramIn {
+    let mut program = RecordsProgramIn {
         name: "refusals",
         functions: &functions,
         data: &[],
@@ -167,15 +202,16 @@ fn library_refuses_missing_and_duplicate_public_symbols() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut out = Vec::new_in(a);
-    assert!(matches!(export(&program, Platform::MacosArm64, &mut out, a), Err(blaze_export::ExportError::ExportNotPlaced { .. })));
+    assert!(matches!(export_records(&program, Platform::MacosArm64, &mut out, a), Err(blaze_export::ExportError::ExportNotPlaced { .. })));
     let duplicates = [CExport { name: b"same", symbol }, CExport { name: b"same", symbol }];
     program.exports = &duplicates;
-    assert!(export(&program, Platform::MacosArm64, &mut out, a).is_err());
+    assert!(export_records(&program, Platform::MacosArm64, &mut out, a).is_err());
     let bad = [CExport { name: b"bad\0name", symbol }];
     program.exports = &bad;
-    assert!(export(&program, Platform::MacosArm64, &mut out, a).is_err());
+    assert!(export_records(&program, Platform::MacosArm64, &mut out, a).is_err());
 }
 
 #[test]
@@ -185,7 +221,7 @@ fn linux_library_tls_initializer_marks_loader_relocated_root_owned() {
     let start = blaze_export::start::start(Entry::Cdylib, Some(tls), Platform::LinuxArm64, a).unwrap();
     assert!(start.entry.is_none());
     assert_eq!(start.records.len(), 1);
-    let r = CodeView::read(&start.records[0].1).unwrap();
+    let r = read(&start.records[0].1).unwrap();
     assert_eq!(&r.code()[56..60], &0xB2410021u32.to_le_bytes());
     assert_eq!(start.tls_init, Some(start.records[0].0));
 }
@@ -193,7 +229,7 @@ fn linux_library_tls_initializer_marks_loader_relocated_root_owned() {
 #[test]
 fn cdylib_can_be_empty_without_a_manufactured_function() {
     let a = blaze_own::testing::heap().alloc();
-    let program = ProgramIn {
+    let program = RecordsProgramIn {
         name: "empty_library",
         functions: &[],
         data: &[],
@@ -207,9 +243,10 @@ fn cdylib_can_be_empty_without_a_manufactured_function() {
         inits: &[],
         bootstrap_init: None,
         symbol_names: &[],
+        producer: None,
     };
     let mut out = Vec::new_in(a);
-    let report = export(&program, PLATFORM, &mut out, a).unwrap();
+    let report = export_records(&program, PLATFORM, &mut out, a).unwrap();
     assert_eq!((report.functions, report.made), (0, 0));
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
     load::run(&out, program.name, "rust_cdylib::cdylib_can_be_empty_without_a_manufactured_function");

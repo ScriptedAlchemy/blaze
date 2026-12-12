@@ -259,7 +259,7 @@ same place (`blaze_units::lock::after_resolve`), so the same table holds for the
 
 `BLAZE_LOCK=write` is `--no-locked` said once for everything a harness starts: blaze's harnesses,
 e2e tests and release checks make throwaway workspaces with no committed lock, and set it where
-they start their children (`harness/smoke.py`, the repro
+they start their children (`harness/forkfixes.py`, `harness/distributed.py`, and the repro
 tests) instead of passing `--no-locked` to each command. A typed `--locked` or `--frozen` still
 wins over it; any value but `write` is an error.
 

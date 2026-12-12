@@ -38,22 +38,23 @@ use blaze_core::{
     wait::{Clock as _, Deadline},
 };
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, Alloc, String, Vec, cap::String as CapString};
 use blaze_spawn::{Executor, Files, Malformed, NoSandbox, SpawnAnswer, SpawnRefused, SpawnRequest};
 use bstd::{
     fs::{Content, Durable},
     mem::{Bytes, TASK_FRAME},
     path::Path as BPath,
 };
-
-use crate::record::native_world;
+use crate::guarded::{Guarded, guard};
 
 /// The runner's hvbox executor: the helper's absolute path (the command's setting, never
 /// `PATH`), the command's scratch folder (absolute) where the request and answer files are
-/// written, and how long one spawn may take.
+/// written, the caller's already-open directory capability over that scratch folder, and how long
+/// one spawn may take.
 pub struct HvboxExecutor<'s> {
     pub helper: &'s str,
     pub scratch: &'s str,
+    pub scratch_dir: &'s bstd::fs::Dir<bstd::fs::ReadWrite>,
     pub deadline: Duration,
 }
 
@@ -295,20 +296,23 @@ impl StatusMeaning {
 
 /// A signal's name, for the words of a refusal.
 fn signal_name(signal: i32) -> &'static str {
+    use blaze_sys::posix::signal::{
+        SIGABRT, SIGBUS, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSYS, SIGTERM, SIGTRAP,
+    };
     match signal {
-        libc::SIGHUP => "SIGHUP",
-        libc::SIGINT => "SIGINT",
-        libc::SIGQUIT => "SIGQUIT",
-        libc::SIGILL => "SIGILL",
-        libc::SIGTRAP => "SIGTRAP",
-        libc::SIGABRT => "SIGABRT, a panic in the helper",
-        libc::SIGBUS => "SIGBUS",
-        libc::SIGFPE => "SIGFPE",
-        libc::SIGKILL => "SIGKILL",
-        libc::SIGSEGV => "SIGSEGV",
-        libc::SIGPIPE => "SIGPIPE",
-        libc::SIGTERM => "SIGTERM",
-        libc::SIGSYS => "SIGSYS",
+        SIGHUP => "SIGHUP",
+        SIGINT => "SIGINT",
+        SIGQUIT => "SIGQUIT",
+        SIGILL => "SIGILL",
+        SIGTRAP => "SIGTRAP",
+        SIGABRT => "SIGABRT, a panic in the helper",
+        SIGBUS => "SIGBUS",
+        SIGFPE => "SIGFPE",
+        SIGKILL => "SIGKILL",
+        SIGSEGV => "SIGSEGV",
+        SIGPIPE => "SIGPIPE",
+        SIGTERM => "SIGTERM",
+        SIGSYS => "SIGSYS",
         _ => "a signal blaze does not name",
     }
 }
@@ -347,45 +351,23 @@ enum Drained {
     More,
 }
 
-/// The calling thread's last system error number.
-fn last_errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
 /// `fd` made non-blocking, so a drain never waits.
-#[allow(unsafe_code)]
 fn non_blocking(fd: &OwnedFd) -> Result<(), i32> {
-    // SAFETY: `fcntl` with `F_GETFL`/`F_SETFL` takes integers only, on a descriptor this
-    // process owns (`fd` is borrowed for the call).
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(last_errno());
-    }
-    // SAFETY: as above.
-    let set = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-    match set < 0 {
-        true => Err(last_errno()),
-        false => Ok(()),
-    }
+    blaze_sys::posix::io::set_nonblocking(blaze_sys::Fd::new(fd.as_raw_fd())).map_err(|errno| i32::from(errno.raw()))
 }
 
 /// Reads what the non-blocking pipe `fd` holds now, each piece to `take`, at most
 /// [`MOST_READS_PER_DRAIN`] reads; an interrupted read counts as one.
-#[allow(unsafe_code)]
 fn drain(fd: &OwnedFd, mut take: impl FnMut(&[u8])) -> Result<Drained, i32> {
     let mut buffer = [0u8; 4096];
+    let raw = blaze_sys::Fd::new(fd.as_raw_fd());
     for _ in 0..MOST_READS_PER_DRAIN {
-        // SAFETY: `buffer` is writable for its whole length for the call, and `fd` is a
-        // descriptor this process owns, borrowed for the call.
-        let read = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
-        match usize::try_from(read) {
+        match blaze_sys::posix::io::read(raw, &mut buffer) {
             Ok(0) => return Ok(Drained::Ended),
             Ok(count) => take(&buffer[..count]),
-            Err(_) => match last_errno() {
-                libc::EINTR => {}
-                os if os == libc::EAGAIN || os == libc::EWOULDBLOCK => return Ok(Drained::Empty),
-                os => return Err(os),
-            },
+            Err(blaze_sys::Errno::Intr) => {}
+            Err(blaze_sys::Errno::Again) => return Ok(Drained::Empty),
+            Err(errno) => return Err(i32::from(errno.raw())),
         }
     }
     Ok(Drained::More)
@@ -417,11 +399,11 @@ impl HvboxExecutor<'_> {
     }
 
     /// `<scratch>/<name>`, in `alloc`.
-    fn under_scratch<'a>(&self, name: &KeyFile, alloc: Alloc<'a>) -> AString<'a> {
-        let mut at = String::with_capacity_in(self.scratch.len() + 1 + 68, alloc);
-        at.push_str(self.scratch.trim_end_matches('/'));
-        at.push('/');
-        at.push_str(name.as_str());
+    fn under_scratch<'a>(&self, name: &KeyFile) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+        let mut at = guard(CapString::with_capacity(self.scratch.len() + 1 + 68), alloc);
+        at.0.push_str(self.scratch.trim_end_matches('/'));
+        at.0.push('/');
+        at.0.push_str(name.as_str());
         at
     }
 
@@ -492,12 +474,12 @@ impl Executor for HvboxExecutor<'_> {
         let key = request.key(alloc);
         let request_name = key_file(key, KeyFileEnd::Request);
         let answer_name = key_file(key, KeyFileEnd::Answer);
-        let mut encoded: AVec<'a, u8> = Vec::new_in(alloc);
+        let mut encoded = Vec::new_in(alloc);
         request.encode(&mut encoded);
 
         // The request file written, and an answer left by an earlier spawn of this key removed.
-        let (io, dir) = native_world(std::path::Path::new(scratch))
-            .map_err(|e| Self::refused(program, alloc, format_args!("{scratch}: the sandbox's scratch folder: {e}")))?;
+        let dir = self.scratch_dir;
+        let io = dir.world();
         let request_path = BPath::new(request_name.as_str())
             .map_err(|_| Self::refused(program, alloc, format_args!("{request_name:?}: not a relative path")))?;
         let answer_path = BPath::new(answer_name.as_str())
@@ -522,16 +504,16 @@ impl Executor for HvboxExecutor<'_> {
         // The helper: absolute path, empty environment, its own process group (killed whole at
         // the deadline). `Sandbox::Off` because the helper IS the sandbox: it runs no user code
         // on the host, only inside its VM.
-        let request_at = self.under_scratch(&request_name, alloc);
-        let answer_at = self.under_scratch(&answer_name, alloc);
+        let request_at = with alloc = alloc { self.under_scratch(&request_name) };
+        let answer_at = with alloc = alloc { self.under_scratch(&answer_name) };
         let command = Command {
             program: PathBuf::from(helper),
             args: vec![
                 OsString::from("spawn"),
                 OsString::from("--request"),
-                OsString::from(request_at.as_str()),
+                OsString::from(request_at.0.as_str()),
                 OsString::from("--answer"),
-                OsString::from(answer_at.as_str()),
+                OsString::from(answer_at.0.as_str()),
             ],
             env: Default::default(),
             dir: PathBuf::from(scratch),
@@ -540,7 +522,7 @@ impl Executor for HvboxExecutor<'_> {
             memory: None,
         };
 
-        let span = tracing::info_span!("wait: sandbox spawn", program = %program).entered();
+        let span = blaze_trace::info_span!("wait: sandbox spawn", program = %program).entered();
         let Piped { child, stdout: out, stderr: err } =
             start_linked(&command, &Link { inherit: &[], own_group: true }).map_err(|e| {
                 Self::refused(program, alloc, format_args!("starting the hvbox helper {helper}: {e}"))
@@ -648,7 +630,7 @@ impl Executor for HvboxExecutor<'_> {
                 status: 0,
                 last_line: words(
                     alloc,
-                    format_args!("the hvbox helper exited 0 and its answer {} could not be read: {e}", answer_at.as_str()),
+                    format_args!("the hvbox helper exited 0 and its answer {} could not be read: {e}", answer_at.0.as_str()),
                 ),
             });
         }
@@ -657,7 +639,7 @@ impl Executor for HvboxExecutor<'_> {
             Self::refused(
                 program,
                 alloc,
-                format_args!("{}: the hvbox helper's answer is malformed: {}", answer_at.as_str(), what.as_str()),
+                format_args!("{}: the hvbox helper's answer is malformed: {}", answer_at.0.as_str(), what.as_str()),
             )
         })
     }

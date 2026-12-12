@@ -91,7 +91,7 @@ pub fn build_coroutine<A: Allocator + Copy>(
     let (func, shape, panics, slot_names, refs, statics, thread_locals, vtables) = {
         let mut cx = Cx {
             v: body,
-            from,
+            from: crate::TySource::Borrowed(from),
             item: owner,
             abi: Abi::Rust,
             track: Track::No,
@@ -111,6 +111,7 @@ pub fn build_coroutine<A: Allocator + Copy>(
             ret: Pass::Ref,
             sret: None,
             ref_params: Vec::new_in(alloc),
+            elided_out_moves: Vec::new_in(alloc),
             refs: AllocVec::new_in(alloc),
             ref_ids: Vec::new_in(alloc),
             statics: AllocVec::new_in(alloc),
@@ -315,7 +316,7 @@ fn build_poll_entry<A: Allocator + Copy>(
             let bval = b.load(metadata, Flags::NONE, result, sec, MemAttrs::aligned(sb.prim.align()));
             b.ret(&[a, bval]);
         }
-        Pass::Memory { .. } | Pass::Words { .. } => {
+        Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
             return Err(BuildError::Malformed {
                 stmt: None,
                 what: "a C ABI pass returned for Rust `Future::poll`",

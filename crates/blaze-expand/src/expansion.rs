@@ -3,6 +3,7 @@
 use core::fmt;
 
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 
 use blaze_id::{ContentId, Portable};
 
@@ -10,7 +11,8 @@ use crate::{
     cx::{ExpandCx, HostAsk, HostError, HostWhy, Place, PlaceOf, Recorder},
     error::{ExpandError, StreamError, Table},
     literal::{Buf, escape_str},
-    tokens::{Edition, Mark, LitKind, Sink, Spacing, Text, TokenHygiene, TokenKind, TokenStream, Transparency, lex, push_text},
+    guarded::{Guarded, guard},
+    tokens::{Edition, Mark, LitKind, Sink, Spacing, Text, TokenHygiene, TokenKind, TokenStream, Transparency, lex, push_text, text_range},
 };
 
 /// Where a token of an expansion came from: an index into one of the call's or the
@@ -212,15 +214,32 @@ pub struct Read {
 }
 
 /// An expansion's reads, in the order they were made, with the text of their subjects.
-#[derive(Clone, Debug)]
 pub struct Reads<'a> {
-    list: AVec<'a, Read>,
-    text: AVec<'a, u8>,
+    list: Guarded<'a, CapVec<Read>>,
+    text: Guarded<'a, CapVec<u8>>,
+}
+
+impl Clone for Reads<'_> {
+    fn clone(&self) -> Self {
+        let alloc = self.list.1;
+        with alloc = alloc {
+            Reads {
+                list: guard(CapVec::from_slice(self.list()), alloc),
+                text: guard(CapVec::from_slice(&self.text.0), alloc),
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Reads<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reads").field("list", &self.list()).field("text", &self.text.0.as_slice()).finish()
+    }
 }
 
 impl<'a> Reads<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Reads<'a> {
-        Reads { list: Vec::new_in(alloc), text: Vec::new_in(alloc) }
+        Reads { list: guard(CapVec::new(), alloc), text: guard(CapVec::new(), alloc) }
     }
 
     pub fn push(
@@ -229,10 +248,13 @@ impl<'a> Reads<'a> {
         subject: &str,
         answer: ReadAnswer,
     ) -> Result<(), StreamError> {
-        u32::try_from(self.list.len() + 1)
+        u32::try_from(self.list.0.len() + 1)
             .map_err(|_| StreamError::TooLarge { table: Table::Reads })?;
-        let subject = push_text(&mut self.text, subject, Table::Reads)?;
-        self.list.push(Read { kind, subject, answer });
+        let range = text_range(self.text.0.len(), subject.len(), Table::Reads)?;
+        with alloc = self.list.1 {
+            self.text.0.extend_from_slice(subject.as_bytes());
+            self.list.0.push(Read { kind, subject: range, answer });
+        }
         Ok(())
     }
 
@@ -245,17 +267,17 @@ impl<'a> Reads<'a> {
     }
 
     pub fn list(&self) -> &[Read] {
-        &self.list
+        &self.list.0
     }
 
     pub fn subject(&self, read: &Read) -> &str {
-        read.subject.of(&self.text)
+        read.subject.of(&self.text.0)
     }
 
     /// The reads' canonical bytes.
     pub fn encode<S: Sink>(&self, out: &mut S) {
-        out.put(&crate::tokens::index(self.list.len()).to_be_bytes());
-        for read in &self.list {
+        out.put(&crate::tokens::index(self.list().len()).to_be_bytes());
+        for read in self.list() {
             let kind = match read.kind {
                 ReadKind::Env => 0,
                 ReadKind::Cfg => 1,
@@ -326,7 +348,7 @@ pub enum Held {
 impl Reads<'_> {
     /// Whether every read can be asked again by [`Reads::hold`]: else the first that cannot.
     pub fn askable(&self) -> Result<(), (usize, ReadKind)> {
-        for (read, it) in self.list.iter().enumerate() {
+        for (read, it) in self.list().iter().enumerate() {
             match it.kind {
                 ReadKind::Env | ReadKind::Cfg | ReadKind::Line | ReadKind::Column | ReadKind::File | ReadKind::ModulePath | ReadKind::CrateFeature => {}
                 kind @ (ReadKind::IncludeStr | ReadKind::IncludeBytes | ReadKind::ProcMacro) => return Err((read, kind)),
@@ -339,7 +361,7 @@ impl Reads<'_> {
     /// answered otherwise: a kept expansion is today's only when this says [`Held::Holds`]. A
     /// cfg read's subject is its predicate's text, lexed again in `edition` (the call's).
     pub fn hold(&self, cx: &impl ExpandCx, edition: Edition, alloc: Alloc<'_>) -> Result<Held, HostError> {
-        for (read, it) in self.list.iter().enumerate() {
+        for (read, it) in self.list().iter().enumerate() {
             let subject = self.subject(it);
             let place = |what: PlaceOf| cx.place(what).map(ReadAnswer::of_place);
             let today = match it.kind {
@@ -370,7 +392,7 @@ impl Reads<'_> {
 
 impl<'b> PartialEq<Reads<'b>> for Reads<'_> {
     fn eq(&self, other: &Reads<'b>) -> bool {
-        self.list[..] == other.list[..] && self.text[..] == other.text[..]
+        self.list() == other.list() && self.text.0[..] == other.text.0[..]
     }
 }
 

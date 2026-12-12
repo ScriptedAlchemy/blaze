@@ -233,12 +233,14 @@ pub fn background(colorfgbg: Option<&str>) -> Background {
 }
 
 /// A file a finding names: how it is shown (from the workspace), its absolute path (for a
-/// link) and its bytes.
+/// link), its bytes, and the 0-based line number of its first line (0 for a whole file, or
+/// the line offset for a self-contained snippet).
 #[derive(Clone, Copy, Debug)]
 pub struct Source<'a> {
     pub shown: &'a str,
     pub absolute: &'a str,
     pub text: &'a [u8],
+    pub first_line: u32,
 }
 
 /// A range of a file's bytes, `start..end` (file-relative: the printer adds the item's place
@@ -395,13 +397,22 @@ pub(crate) fn render_planted(
     match caps.form {
         Form::Lines => {
             for &at in order.iter() {
-                lines_into(out, input, &input.findings[at as usize]);
+                let Ok(finding_idx) = usize::try_from(at) else {
+                    continue;
+                };
+                let Some(finding) = input.findings.get(finding_idx) else {
+                    continue;
+                };
+                lines_into(out, input, finding);
                 // The id where a fix can be applied by it (D70), on its own line.
                 if input.fixes == Fixes::Command
-                    && !input.findings[at as usize].fix.is_empty()
-                    && let Some(id) = input.ids.get(at as usize).filter(|id| !id.is_empty())
+                    && !finding.fix.is_empty()
+                    && let Some(id) = input.ids.get(finding_idx).filter(|id| !id.is_empty())
                 {
                     out.str("  fix: blaze check --fix ").str(id).str("\n");
+                }
+                if let Some(callout) = lint_fix_box(finding.rule) {
+                    fix_box(out, &callout, Caps::LINES);
                 }
             }
             return Ok(());
@@ -443,6 +454,7 @@ pub(crate) fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
 fn lines_into(out: &mut AString<'_>, input: &Input<'_>, finding: &Finding<'_>) {
     let source = &input.sources[finding.file as usize];
     let (line, col) = line_col(source.text, finding.primary.start);
+    let line = line.saturating_add(source.first_line);
     let mut pen = Pen::new(out, Caps::LINES);
     pen.safe(Style::PLAIN, source.shown);
     pen.out.str(":").int(line).str(":").int(col).str(": ").str(finding.severity.label());
@@ -621,8 +633,43 @@ pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
     let mut pen = Pen::new(out, caps);
     pen.put(Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } }, "note", 4);
     pen.put(Style::DIM, ": ", 2);
-    pen.put(Style::DIM, words, words.chars().count() as u32);
+    pen.inline_rich(words, Style::DIM, Style::BOLD);
     pen.end();
+}
+
+/// A message about the command, not about a place in a file (a prebuilt refused, a fetch that
+/// failed): `level: headline` with the level word in its colour and the headline bold, then each
+/// of `details` on its own indented dim line. `` `code` `` spans in either are drawn bold (with
+/// the backticks kept only where there is no colour). Pair it with [`fix_box`] for the remedy.
+/// No escapes in the [`Form::Lines`] form.
+///
+/// ```text
+/// warning: no attested prebuilt of `ripgrep`; building it from source
+///   github-release: no release attested by GitHub Actions for this commit
+/// ```
+pub fn message(out: &mut AString<'_>, severity: Severity, headline: &str, details: &[&str], caps: Caps) {
+    let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
+    let ink = match severity {
+        Severity::Error => Ink::Error,
+        Severity::Warning => Ink::Warning,
+        Severity::Note => Ink::Note,
+    };
+    let label = severity.label();
+    let label_width = match severity {
+        Severity::Error => 5,
+        Severity::Warning => 7,
+        Severity::Note => 4,
+    };
+    let mut pen = Pen::new(out, caps);
+    pen.put(Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } }, label, label_width);
+    pen.put(Style::BOLD, ": ", 2);
+    pen.inline_rich(headline, Style::BOLD, Style::BOLD);
+    pen.end();
+    for &detail in details {
+        pen.spaces(2);
+        pen.inline_rich(detail, Style::DIM, Style::PLAIN);
+        pen.end();
+    }
 }
 
 /// Why [`help`] drew nothing: the caller's fix does not fit its text.
@@ -666,7 +713,7 @@ pub fn help(out: &mut AString<'_>, words: &str, text: &[u8], fix: Option<Edit<'_
     let mut pen = Pen::new(out, caps);
     pen.put(Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } }, "help", 4);
     pen.put(Style::PLAIN, ": ", 2);
-    pen.put(Style::PLAIN, words, words.chars().count() as u32);
+    pen.inline_rich(words, Style::PLAIN, Style::BOLD);
     pen.end();
     if let Some((number, line, before, after, insert)) = lines {
         let mut digits = [0u8; 10];
@@ -735,4 +782,154 @@ fn duration(buf: &mut [u8; 24], nanos: u64) -> &str {
 
 pub(crate) fn digits(n: u32) -> u32 {
     n.checked_ilog10().unwrap_or(0) + 1
+}
+
+/// One actionable remedy option inside a [`FixBox`].
+///
+/// Purely borrowed (`#![no_std]` / zero stored allocators). Supply either a copy-pasteable shell
+/// `command`, one or more literal `code_lines` (e.g. a `Cargo.toml` block), or both, optionally
+/// paired with a `file_hint` (such as `"Cargo.toml"`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FixOption<'a> {
+    /// Short muted option heading (for example `"Run once"` or `"Allow in workspace"`).
+    pub label: &'a str,
+    /// Optional target file or section hint shown beside `label` in accent colour.
+    pub file_hint: &'a str,
+    /// Copy-pasteable single-line shell command drawn in high-contrast bold. Empty when unused.
+    pub command: &'a str,
+    /// Multi-line config or code snippet drawn inside the callout. Empty when unused.
+    pub code_lines: &'a [&'a str],
+}
+
+/// Reusable prominent callout box for actionable diagnostic fixes ([`fix_box`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FixBox<'a> {
+    /// Callout title in the top border (defaults to `"fix"` when empty).
+    pub title: &'a str,
+    /// Ordered actionable remedies to render inside the box.
+    pub options: &'a [FixOption<'a>],
+}
+
+/// Returns the canonical actionable [`FixBox`] callout for a Blaze lint rule name, when that rule
+/// ships a structured guidance box (rendered below its diagnostic frame in human views and as
+/// escape-free plain `fix:` lines in `Form::Lines`).
+pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
+    const SHARED_LOCK_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Replace with share-nothing concurrency",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "actor Inbox<M> (bstd::actors), per-worker local buffer merged at end,",
+                "immutable snapshot + atomic swap, or SPSC/MPSC ring",
+            ],
+        },
+        FixOption {
+            label: "Silence genuinely cold OS/init seam",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::shared_lock, reason = \"cold OS/init seam\")]"],
+        },
+    ];
+    const PREFER_EXPECT_OPTIONS: [FixOption<'static>; 1] = [FixOption {
+        label: "Replace with documented #[expect] (self-deletes once lint stops firing)",
+        file_hint: "",
+        command: "",
+        code_lines: &["#[expect(<lint>, reason = \"why this suppression is needed\")]"],
+    }];
+    const COLLECT_THEN_ITER_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Remove intermediate .collect() so stream_fusion + inline + SROA fuse into one zero-alloc loop",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "for x in xs.iter().map(f).filter(p) { ... }",
+                "// eliminates temporary Vec alloc + copy; keeps the pipeline lazy in registers",
+            ],
+        },
+        FixOption {
+            label: "Silence intentional materialization (e.g. borrow-release snapshot)",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::collect_then_iter, reason = \"borrow release\")]"],
+        },
+    ];
+    const ALLOC_IN_LOOP_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Hoist buffer above the loop and .clear() each turn, or use a loop-scoped region",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "let mut buf = Vec::new(); // or region scratch = Arena::new();",
+                "for x in xs { buf.clear(); ... }",
+            ],
+        },
+        FixOption {
+            label: "Silence genuinely cold loop allocation",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::alloc_in_loop, reason = \"cold path\")]"],
+        },
+    ];
+    match rule.as_bytes() {
+        b"shared-lock" => Some(FixBox { title: "fix", options: &SHARED_LOCK_OPTIONS }),
+        b"prefer-expect-over-allow" => Some(FixBox { title: "fix", options: &PREFER_EXPECT_OPTIONS }),
+        b"collect-then-iter" => Some(FixBox { title: "fix", options: &COLLECT_THEN_ITER_OPTIONS }),
+        b"alloc-in-loop" => Some(FixBox { title: "fix", options: &ALLOC_IN_LOOP_OPTIONS }),
+        _ => None,
+    }
+}
+
+/// Draws a prominent rounded green/teal-accented `fix` callout box (`╭─ fix ───...─╮`) in
+/// `Form::Frames` (with crisp ASCII fallback when `!caps.unicode`), or clean escape-free plain
+/// `fix:` lines in `Form::Lines`.
+pub fn fix_box(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
+    if fix.options.is_empty() {
+        return;
+    }
+    if caps.form == Form::Lines {
+        let mut pen = Pen::new(out, Caps::LINES);
+        let title = if fix.title.is_empty() { "fix" } else { fix.title };
+        for opt in fix.options {
+            pen.out.str("  ");
+            pen.safe(Style::PLAIN, title);
+            if !opt.label.is_empty() || !opt.file_hint.is_empty() {
+                pen.out.str(" (");
+                if !opt.label.is_empty() {
+                    pen.safe(Style::PLAIN, opt.label);
+                }
+                if !opt.label.is_empty() && !opt.file_hint.is_empty() {
+                    pen.out.str(", ");
+                }
+                if !opt.file_hint.is_empty() {
+                    pen.safe(Style::PLAIN, opt.file_hint);
+                }
+                pen.out.str(")");
+            }
+            if !opt.command.is_empty() {
+                pen.out.str(": ");
+                pen.safe(Style::PLAIN, opt.command);
+                pen.end();
+                for &line in opt.code_lines {
+                    pen.out.str("    ");
+                    pen.safe(Style::PLAIN, line);
+                    pen.end();
+                }
+            } else if opt.code_lines.len() == 1 {
+                pen.out.str(": ");
+                pen.safe(Style::PLAIN, opt.code_lines[0]);
+                pen.end();
+            } else {
+                pen.out.str(":");
+                pen.end();
+                for &line in opt.code_lines {
+                    pen.out.str("    ");
+                    pen.safe(Style::PLAIN, line);
+                    pen.end();
+                }
+            }
+        }
+        return;
+    }
+    draw::fix_callout(out, fix, caps);
 }

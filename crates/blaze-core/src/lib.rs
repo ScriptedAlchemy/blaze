@@ -1,4 +1,4 @@
-//! blaze's sans-IO core (docs/v2/plan.md section 3, docs/v2/plan.md).
+//! blaze's sans-IO core (docs/plan.md section 3, docs/plan.md).
 //!
 //! A state machine of blaze's (the build's plane, a journal, the store's index) does no IO,
 //! reads no clock and starts no thread. It asks for IO by pushing [`Effect`]s, each with a
@@ -15,11 +15,9 @@
 //! driver does. A process of [`Effect::Spawn`] in a sandbox is made
 //! by the [`Confine`] a driver is given; a driver given none refuses it.
 //!
-//! On Windows [`iocp::Iocp`]. On WASI (the wasm32-wasip1 seed, docs/future/bootstrap.md)
-//! [`threads::Threads`], which starts no thread there and makes each file call as it is
-//! submitted. Each target's is its [`Native`] driver.
+//! On Windows [`iocp::Iocp`]. Each target's is its [`Native`] driver.
 //!
-//! Unsafe code is the kernel's and the mappings' only (docs/v2/plan/design/unsafe.md): each
+//! Unsafe code is the kernel's and the mappings' only (docs/plan/design/unsafe.md): each
 //! driver of a kernel interface is one module allowed it below, as are `fs::mapped`,
 //! `process::spawn` and `raw`'s single calls; the rest of the crate, the threads driver and
 //! the simulation with it, is safe Rust.
@@ -41,11 +39,8 @@
 // `#![blaze::sans_io]` marks a sans-IO core for `blaze::sans_io_core`; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// The system's random source (`std::random`): [`Effect::Random`] on every target, and on the
-// seed's target (docs/future/bootstrap.md) temporary names where there is no process id.
+// The system's random source (`std::random`): [`Effect::Random`] on every target.
 #![feature(random)]
-// The seed's: WASI's positional reads and writes (`std::os::wasi::fs::FileExt`).
-#![cfg_attr(target_os = "wasi", feature(wasi_ext))]
 
 pub mod atomic;
 pub mod boot;
@@ -56,6 +51,7 @@ pub mod chan;
 /// read/wait driver stack reached by hermetic verification, hashed into content-addressed runner
 /// keys (AGENTS.md rule 69).
 pub const SPAWN_SOURCE: &[&[u8]] = &[
+    include_bytes!("linked_types.rs"),
     include_bytes!("process.rs"),
     include_bytes!("process/linked.rs"),
     include_bytes!("process/linked/channel.rs"),
@@ -124,12 +120,50 @@ mod locks;
 #[cfg(unix)]
 #[allow(unsafe_code, reason = "sockets: descriptors owned from raw and the calls std lacks")]
 mod net;
+mod linked_types;
 #[cfg(unix)]
 mod process;
+#[cfg(windows)]
+#[path = "process/win_linked.rs"]
+mod win_linked;
 /// A process started linked to its parent: descriptors given, a group of its own, a wait by a
 /// deadline and a kill of the whole group ([`linked::start_linked`]).
 #[cfg(unix)]
 pub use crate::process::linked;
+/// Native Windows linked and detached child processes (`CreateProcessW` + `CreatePipe` +
+/// `JobObject(KILL_ON_JOB_CLOSE)`), sharing the cross-platform value/error types from
+/// `linked_types.rs`.
+#[cfg(windows)]
+pub mod linked {
+    pub use crate::linked_types::{Exit, LinkError, LinkOp, OsError, Waited};
+    pub use crate::win_linked::{LinkedChild, Started};
+    pub mod channel {
+        pub use crate::linked_types::{
+            CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read,
+            WakePipe, Write, whole_messages,
+        };
+        pub use crate::win_linked::DeadlinePipe;
+    }
+    pub mod run {
+        pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
+        pub use crate::win_linked::{RunLink, start_detached, start_run};
+    }
+}
+/// Platform-independent linked-child and channel types on non-Unix, non-Windows targets (one home:
+/// `linked_types.rs`).
+#[cfg(not(any(unix, windows)))]
+pub mod linked {
+    pub use crate::linked_types::{Exit, LinkError, LinkOp, OsError, Waited};
+    pub mod channel {
+        pub use crate::linked_types::{
+            CHILD_FD, ChannelError, ChannelOp, ChannelReady, Message, PREFIX, PollReady, Read, WakePipe, Write,
+            whole_messages,
+        };
+    }
+    pub mod run {
+        pub use crate::linked_types::{Input, Output, ParentDeath, Streams};
+    }
+}
 /// The children the drivers started and have not reaped, for a stall report to name
 /// ([`children::unreaped`]).
 #[cfg(unix)]
@@ -151,6 +185,8 @@ pub mod shared;
 pub mod reserve;
 #[allow(unsafe_code, reason = "sigaction of SIGINT, SIGQUIT and SIGTERM in the run parent, and of the stop and status signals of a command that answers, each call behind a safe function")]
 pub mod run_signals;
+#[allow(unsafe_code, reason = "unified process-wide CommandInterrupt: sigaction, self-pipe wake_fd, and async-signal-safe kill/write/raise behind safe functions")]
+pub mod interrupt;
 pub mod signal;
 pub mod sim;
 pub mod site;
@@ -185,6 +221,7 @@ pub use crate::journal::{
     Cursor, Journaled, Lost, Names, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, STAMP_MOST, Stamp,
 };
 pub use crate::descriptors::Opens;
+pub use crate::fs::Advice as MapAdvice;
 pub use crate::spans::{DIRECT_ALIGN, Memory, Registered, Span, SpanRegion, Spans};
 pub use crate::tags::Tags;
 pub use crate::lock::{SharedByHash, SharedMap, SharedMapBy, SharedSet, SharedSetBy};
@@ -1040,8 +1077,8 @@ pub enum Effect {
     /// `file` made (or cut, or grown) to exactly `len` zero bytes and mapped read-write and
     /// shared: completes with [`Done::MappedWrite`], whose [`MappingWrite::bytes_mut`] are the
     /// file's bytes. How a task writes a large record once, straight into the file that will
-    /// hold it (docs/v2/plan/design/fetch.md, "Writing a record in place"; [`reserve`] is the
-    /// protocol over it).
+    /// hold it (docs/plan/design/fetch.md, "Writing a record in place"; [`reserve`] is the
+        /// protocol over it).
     ///
     /// What is written through it is the file's, but durable only once a [`Effect::Sync`] of
     /// the file asked after the mapping is dropped completes; at a crash before that, any of
@@ -1250,6 +1287,53 @@ pub enum Effect {
     Above {
         op: AboveOp,
         name: Above,
+        tag: Tag,
+    },
+    /// Preallocate disk space for `file` to at least `len` bytes without zero-filling through
+    /// user memory (`F_PREALLOCATE` + `ftruncate` on macOS, `fallocate(0)` on Linux). Creates
+    /// `file` and missing parent directories (unsynced) if missing; never shrinks an existing
+    /// file. Completes with [`Done::Allocated`].
+    Allocate {
+        file: FileName,
+        len: u64,
+        tag: Tag,
+    },
+    /// Punch a hole of `len` bytes starting at `offset` in `file` (`F_PUNCHHOLE` on macOS,
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` on Linux): frees the backing
+    /// blocks so the range reads back as zeros without changing the file's length. Fails if
+    /// `file` does not exist or the range is unaligned / unsupported by the file system.
+    /// Completes with [`Done::Discarded`].
+    Discard {
+        file: FileName,
+        offset: u64,
+        len: u64,
+        tag: Tag,
+    },
+    /// Advise the kernel to read ahead `len` bytes of `file` starting at `offset`
+    /// (`F_RDADVISE` on macOS, `fadvise64(POSIX_FADV_WILLNEED)` on Linux): non-blocking async
+    /// kernel read-ahead. Fails if `file` does not exist. Completes with [`Done::Advised`].
+    ReadAdvise {
+        file: FileName,
+        offset: u64,
+        len: u64,
+        tag: Tag,
+    },
+    /// Atomically exchange the two names `a` and `b` (`renameatx_np(RENAME_SWAP)` on macOS,
+    /// `renameat2(RENAME_EXCHANGE)` on Linux). Both must exist; fails if either is missing.
+    /// Unsynced until a later [`Effect::SyncDir`]. Completes with [`Done::Swapped`].
+    Swap {
+        a: FileName,
+        b: FileName,
+        tag: Tag,
+    },
+    /// Gather-write `chunks` sequentially to `file` starting at `at` through the page cache
+    /// (`pwritev` on Unix, using kept writable descriptors on macOS). `file` must exist;
+    /// writing past its end extends it, as [`Effect::WriteAt`] does. Unsynced until a later
+    /// [`Effect::Sync`]. Completes with [`Done::WrittenMany`].
+    WriteMany {
+        file: FileName,
+        at: u64,
+        chunks: Vec<Vec<u8>>,
         tag: Tag,
     },
 }
@@ -1486,7 +1570,12 @@ impl Effect {
             | Effect::MakeDir { tag, .. }
             | Effect::RemoveDir { tag, .. }
             | Effect::Ancestors { tag, .. }
-            | Effect::Above { tag, .. } => *tag,
+            | Effect::Above { tag, .. }
+            | Effect::Allocate { tag, .. }
+            | Effect::Discard { tag, .. }
+            | Effect::ReadAdvise { tag, .. }
+            | Effect::Swap { tag, .. }
+            | Effect::WriteMany { tag, .. } => *tag,
         }
     }
 
@@ -1556,7 +1645,12 @@ impl Effect {
             | Effect::MakeDir { tag, .. }
             | Effect::RemoveDir { tag, .. }
             | Effect::Ancestors { tag, .. }
-            | Effect::Above { tag, .. } => tag,
+            | Effect::Above { tag, .. }
+            | Effect::Allocate { tag, .. }
+            | Effect::Discard { tag, .. }
+            | Effect::ReadAdvise { tag, .. }
+            | Effect::Swap { tag, .. }
+            | Effect::WriteMany { tag, .. } => tag,
         }
     }
 }
@@ -1709,7 +1803,7 @@ pub enum Sandbox {
 }
 
 /// What a sandboxed process read, recorded by its sandbox: its result is keyed by exactly
-/// these (docs/v2/plan.md section 6.5), so the paths are as the process named them.
+/// these (docs/plan.md section 6.5), so the paths are as the process named them.
 #[derive(Clone, Default, PartialEq, Eq, Debug)] // clone: kept with a run's record (blaze-usercode, blaze-testsel, blaze-api), once per run
 pub struct Traced {
     /// Each file it opened to read, and the BLAKE3 hash of its bytes then; `None` for a file
@@ -1808,6 +1902,15 @@ impl Mapping {
     /// Whether `other` is a clone of this mapping, not just the same bytes.
     pub fn same(&self, other: &Mapping) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Advise the kernel about how this mapping will be accessed (`madvise` on Unix).
+    /// On in-memory / simulated mappings, returns `Ok(())`.
+    pub fn advise(&self, advice: MapAdvice) -> std::io::Result<()> {
+        match &*self.0 {
+            Held::File(mapped) => mapped.advise(advice),
+            Held::Copied(_) => Ok(()),
+        }
     }
 }
 
@@ -1951,6 +2054,9 @@ pub enum Access {
     /// The user's, and someone else may write it: a group or others write bit, or on Windows
     /// an entry of its access list that lets someone else write.
     OthersWrite,
+    /// Has a macOS extended ACL (`ACL_TYPE_EXTENDED`) that can grant access beyond owner-only
+    /// POSIX mode bits (`0700`).
+    ExtendedAcl,
     /// Who owns it, or who may write it, could not be read: it is not known to be the user's
     /// alone.
     Unknown,
@@ -1962,6 +2068,7 @@ impl fmt::Display for Access {
             Access::Alone => "is the user's alone",
             Access::OtherUser => "belongs to another user",
             Access::OthersWrite => "can be written to by other users",
+            Access::ExtendedAcl => "has an extended ACL that may grant access beyond owner-only permissions",
             Access::Unknown => "has an owner or access that could not be read",
         })
     }
@@ -1975,7 +2082,7 @@ impl fmt::Display for Access {
 /// The effects themselves still say it in their names ([`Effect::Write`] and
 /// [`Effect::Rename`] are `Yes`, [`Effect::WriteUnsynced`] and [`Effect::RenameUnsynced`]
 /// `No`, [`Effect::WriteBack`] after either `Started`); one argument on each is bstd's shape
-/// (docs/v2/plan/design/std.md, "Files: whether bytes reached the disk is in the type"), and
+/// (docs/plan/design/std.md, "Files: whether bytes reached the disk is in the type"), and
 /// folding the variants is a port of every constructor in the workspace of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Durable {
@@ -2124,6 +2231,18 @@ pub enum Done {
     RemovedDir,
     /// Of an [`Effect::Ancestors`]: the folders above the root it may read.
     Ancestors(Ancestors),
+    /// Of an [`Effect::Allocate`]: space preallocated to at least the requested length.
+    Allocated,
+    /// Of an [`Effect::Discard`]: the requested hole was punched.
+    Discarded,
+    /// Of an [`Effect::ReadAdvise`]: the kernel read-ahead was initiated.
+    Advised,
+    /// Of an [`Effect::Swap`]: the two names were atomically exchanged.
+    Swapped,
+    /// Of an [`Effect::WriteMany`]: total bytes written across all chunks.
+    WrittenMany {
+        bytes: u64,
+    },
     /// It did not happen. For an append, none of its bytes are durable unless a later sync
     /// says so; for a sync, nothing appended since the last successful one is known durable;
     /// for a write, the file is as it was.
@@ -2168,7 +2287,8 @@ done_kinds!(
     Contended, Unlocked, Changed, Journaled, Stamped, Entries, Unwatched, Pressed, Flushed, Fired,
     Mapped, MappedWrite, Exited, Accepted, Connected, Unlistened, Sent, HungUp, Broken, Bound,
     Datagrams, SentDatagrams, DatagramsFailed, Unbound, Resolved, Unresolved, Wall, Random, Roots,
-    Untrusted, MadeDir, RemovedDir, Ancestors, Failed,
+    Untrusted, MadeDir, RemovedDir, Ancestors, Allocated, Discarded, Advised, Swapped, WrittenMany,
+    Failed,
 );
 
 impl fmt::Display for DoneKind {
@@ -2245,7 +2365,8 @@ effect_kinds!(
     Private, Times, Clone, CopyData, Prewarm, Link, Stat, Lstat, Remove, Lock, Unlock, Watch,
     Journal, Unwatch, Stamp, Entries, Flush, Timer, Map, MapWrite, Spawn, Kill, Listen, Unlisten,
     Connect, Recv, Send, Hangup, Pressure, Bind, SendTo, RecvFrom, Unbind, Resolve, ReadStdin,
-    WriteOut, Now, Random, Roots, MakeDir, RemoveDir, Ancestors, Above,
+    WriteOut, Now, Random, Roots, MakeDir, RemoveDir, Ancestors, Above, Allocate, Discard,
+    ReadAdvise, Swap, WriteMany,
 );
 
 impl fmt::Display for EffectKind {
@@ -2505,8 +2626,6 @@ pub type Native = uring::Uring;
 pub type Native = kqueue::Kqueue;
 #[cfg(windows)]
 pub type Native = iocp::Iocp;
-#[cfg(target_os = "wasi")]
-pub type Native = threads::Threads;
 
 /// This target's [`Native`] driver over `root`. `threads` sizes the pool kqueue and IOCP run
 /// file calls on; io_uring's off-ring errands start their own.
@@ -2537,7 +2656,7 @@ pub fn own_footprint() -> Option<(u64, u64)> {
 mod tests;
 
 /// Counts each test thread's allocations, for the allocation-budget tests
-/// (docs/v2/plan.md).
+/// (docs/plan.md).
 #[cfg(test)]
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;

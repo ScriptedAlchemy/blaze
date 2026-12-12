@@ -50,7 +50,7 @@ use super::super::{Shape, V, Walk, malformed};
 use super::At;
 use crate::BuildError;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Binds `v`, the binder's own value of pattern `root`'s type, to irrefutable pattern
     /// `root`, by a work list. Every form outside "Refutability"'s irrefutable ones, and every
     /// irrefutable one not built here, is refused by name.
@@ -67,12 +67,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// is the reference (`let Ending { fw, stream } = unsafe { &*p };`) names `g` itself:
     /// `bind_pattern_at` then follows the references (matches.rs `peel`).
     pub(in crate::walk) fn bind_irrefutable_at(&mut self, root: PatId, v: V, g: PTy) -> Result<(), BuildError> {
+        if let V::Unsized(p, off) = v {
+            return self.bind_pattern_at(root, At { at: (p, off), g, by_ref: false, copy: false, tbi: false, no_read: false }, false);
+        }
         let repr = self.repr(g).map_err(|error| Self::pat_ty_err(root, error))?;
         let place = match v {
             V::Place(p, off) => (p, off),
-            V::Unsized(..) => {
-                return Err(BuildError::UnsupportedPat { pat: root, what: "an irrefutable pattern over an unsized value" });
-            }
             // A scalar (a reference, an integer) or no value: put in a place of its own, so the
             // projection reads it like any other.
             v => {
@@ -81,7 +81,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 at
             }
         };
-        self.bind_pattern_at(root, At { at: place, g, by_ref: false, copy: false, no_read: false }, true)
+        self.bind_pattern_at(root, At { at: place, g, by_ref: false, copy: false, tbi: false, no_read: false }, true)
     }
 
     /// Binds irrefutable pattern `root` at `at`, by a work list. `owned`: the place is the
@@ -91,10 +91,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     pub(super) fn bind_pattern_at(&mut self, root: PatId, at: At, owned: bool) -> Result<(), BuildError> {
         // (pattern, its part's place, whether the part is the binder's own: not behind a
         // reference the pattern followed).
-        let mut todo: Vec<(PatId, At, bool), A> = Vec::new_in(self.alloc);
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         let mut parts: Vec<(PatId, At), A> = Vec::new_in(self.alloc);
-        todo.push((root, at, owned));
-        while let Some((p, at, owned)) = todo.pop() {
+        with alloc = self.cap_alloc {
+            todo.0.push((root, at, owned));
+        }
+        while let Some((p, at, owned)) = todo.0.pop() {
             let pat = self.pat(p)?;
             match pat {
                 Pat::Wild => {
@@ -114,10 +116,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                                 what: "a `ref` binding over a `let`'s or parameter's own value (it borrows the initializer's place, which the binder is not given)",
                             });
                         }
-                        match self.ground_node(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
+                        if self.is_unsized_ground(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
                             // The wide pointer itself.
-                            PNode::Slice(_) | PNode::Str => V::Place(at.at.0, at.at.1),
-                            _ => V::Scalar(self.address(at.at)),
+                            V::Place(at.at.0, at.at.1)
+                        } else {
+                            V::Scalar(self.address(at.at))
                         }
                     } else {
                         if drops && !owned {
@@ -137,7 +140,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     };
                     self.bind_slot(p, bound)?;
                     if let Some(s) = sub {
-                        todo.push((s, at, owned));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((s, at, owned));
+                        }
                     }
                 }
                 Pat::Ref { inner, .. } => {
@@ -146,7 +151,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     };
                     let mut a = self.deref_at(p, at, to)?;
                     a.by_ref = false;
-                    todo.push((inner, a, false));
+                    with alloc = self.cap_alloc {
+                        todo.0.push((inner, a, false));
+                    }
                 }
                 Pat::Tuple { .. } | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Record { .. } | Pat::Slice { .. } | Pat::Path(_) => {
                     let behind = matches!(self.ground_node(at.g).map_err(|error| Self::pat_ty_err(p, error))?, PNode::Ref(..));
@@ -180,7 +187,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     parts.clear();
                     self.parts(p, a, &mut parts)?;
                     for &(s, sa) in parts.iter().rev() {
-                        todo.push((s, sa, owned));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((s, sa, owned));
+                        }
                     }
                 }
                 Pat::Or { .. } => {
@@ -233,14 +242,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// has no value (`ls`'s `uninhabited`, which a struct, tuple or array of one inherits).
     fn others_uninhabited(&mut self, p: PatId, g: PTy, variant: u32) -> Result<bool, BuildError> {
         let l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
-        let Shape::Enum { first, len, .. } = self.layouts[l as usize].shape else {
+        if self.layouts.0[l as usize].shape.witness_enum() {
+            return Ok(false);
+        }
+        let Shape::Enum { first, len, .. } = self.layouts.0[l as usize].shape else {
             return Err(malformed("a variant pattern of an enum over a value not laid out as an enum"));
         };
         for v in (0..len).filter(|&v| v != variant) {
-            let (ff, fl) = self.layout_variants[(first + v) as usize];
+            let (ff, fl) = self.layout_variants.0[(first + v) as usize];
             let mut empty = false;
             for row in ff..ff + fl {
-                let ft = self.layout_field_tys[row as usize];
+                let ft = self.layout_field_tys.0[row as usize];
                 let id = self.ls_of(ft).map_err(|error| Self::pat_ty_err(p, error))?;
                 if self.ls.get(id).uninhabited {
                     empty = true;
@@ -268,17 +280,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// (`only_variant`), a slice pattern over a slice `[T]` (its length untested). The same
     /// refusals `bind_pattern_at` makes on its way.
     pub(super) fn refuse_refutable(&mut self, root: PatId) -> Result<(), BuildError> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(root);
-        while let Some(p) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(root);
+        }
+        while let Some(p) = todo.0.pop() {
             let elems = match self.pat(p)? {
                 Pat::Wild => continue,
                 Pat::Bind { sub, .. } => {
-                    todo.extend(sub);
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(sub);
+                    }
                     continue;
                 }
                 Pat::Ref { inner, .. } => {
-                    todo.push(inner);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(inner);
+                    }
                     continue;
                 }
                 Pat::Tuple { elems, .. } => elems,
@@ -301,7 +319,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let g = self.pat_ground(p)?;
                     self.only_variant(p, g)?;
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().map(|fp| fp.pat));
+                    }
                     continue;
                 }
                 Pat::Path(_) => {
@@ -311,7 +331,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 }
                 Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a record pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().map(|fp| fp.pat));
+                    }
                     continue;
                 }
                 Pat::Or { .. } => {
@@ -326,7 +348,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 Pat::Missing => return Err(malformed("a missing pattern in a built body")),
             };
             let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-            todo.extend(subs.iter().copied());
+            with alloc = self.cap_alloc {
+                todo.0.extend_from_iter(subs.iter().copied());
+            }
         }
         Ok(())
     }
@@ -341,9 +365,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// (each binds from a value there is none of) are refused by name.
     pub(in crate::walk) fn declare_let(&mut self, pat: PatId) -> Result<(), BuildError> {
         self.refuse_refutable(pat)?;
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(pat);
-        while let Some(p) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(pat);
+        }
+        while let Some(p) = todo.0.pop() {
             let elems = match self.pat(p)? {
                 Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none() => {
                     self.bind(p)?;
@@ -361,7 +387,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().rev().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().rev().map(|fp| fp.pat));
+                    }
                     continue;
                 }
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => elems,
@@ -369,7 +397,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 _ => continue,
             };
             let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-            todo.extend(subs.iter().rev().copied());
+            with alloc = self.cap_alloc {
+                todo.0.extend_from_iter(subs.iter().rev().copied());
+            }
         }
         Ok(())
     }
@@ -414,12 +444,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             _ => return Err(malformed("a parameter that needs drop not held in memory")),
         };
-        let m = self.matches.len() as u32;
+        let m = self.matches.0.len() as u32;
         if drops {
             self.own_param(m, (base, off), g);
             self.move_arm(m, p, false);
         }
-        let bound = self.bind_tested(p, At { at: (base, off), g, by_ref: false, copy: false, no_read: false });
+        let bound = self.bind_tested(p, At { at: (base, off), g, by_ref: false, copy: false, tbi: false, no_read: false });
         if drops {
             self.move_arm_end();
         }
@@ -440,9 +470,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             _ => return Ok(false),
         };
         let l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
-        let (first, len, _) = match self.layouts[l as usize].shape {
-            Shape::Fields { .. } | Shape::Enum { .. } => self.variant_rows(l, variant)?,
-            Shape::Array { .. } => return Err(malformed("a tuple or variant pattern over an array")),
+        let (first, len, _) = match self.layouts.0[l as usize].shape {
+            Shape::Fields { .. } | Shape::Enum { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. } => self.variant_rows(l, variant)?,
+            Shape::Array { .. } | Shape::WitnessByVal { .. } => {
+                return Err(malformed("a tuple or variant pattern over an array or witness type"))
+            }
         };
         match pat {
             Pat::Tuple { elems, rest: Some(r) } | Pat::TupleStruct { elems, rest: Some(r), .. } => {
@@ -452,7 +484,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     return Err(malformed("a tuple or variant pattern of another arity than its type"));
                 }
                 for k in r as usize..r as usize + (n - subs) {
-                    let g = self.layout_field_tys[first as usize + k];
+                    let g = self.layout_field_tys.0[first as usize + k];
                     if self.needs_drop(g).map_err(|error| Self::pat_ty_err(p, error))? {
                         return Ok(true);
                     }
@@ -460,7 +492,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                 for row in first..first + len {
-                    let name = self.layout_fields[row as usize].0;
+                    let name = self.layout_fields.0[row as usize].0;
                     let named = self
                         .body
                         .field_pats
@@ -468,7 +500,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         .ok_or(malformed("a struct pattern's fields past `field_pats`"))?
                         .iter()
                         .any(|fp| fp.name == name);
-                    let g = self.layout_field_tys[row as usize];
+                    let g = self.layout_field_tys.0[row as usize];
                     if !named && self.needs_drop(g).map_err(|error| Self::pat_ty_err(p, error))? {
                         return Ok(true);
                     }
@@ -482,20 +514,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// Whether pattern `root` contains an or-pattern (`Pat::Or`), e.g. an exhaustive
     /// `let (A { x } | B { x }) = v;` destructuring (built by tests + unreachable miss).
     pub(in crate::walk) fn pat_has_or(&self, root: PatId) -> Result<bool, BuildError> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(root);
-        while let Some(p) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(root);
+        }
+        while let Some(p) = todo.0.pop() {
             match self.pat(p)? {
                 Pat::Or { .. } => return Ok(true),
-                Pat::Bind { sub, .. } => todo.extend(sub),
-                Pat::Ref { inner, .. } => todo.push(inner),
+                Pat::Bind { sub, .. } => with alloc = self.cap_alloc { todo.0.extend_from_iter(sub) },
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-                    todo.extend(subs.iter().copied());
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(subs.iter().copied());
+                    }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
-                    todo.extend(fps.iter().map(|fp| fp.pat));
+                    with alloc = self.cap_alloc {
+                        todo.0.extend_from_iter(fps.iter().map(|fp| fp.pat));
+                    }
                 }
                 _ => {}
             }
@@ -536,9 +574,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// already peeled on non-reference patterns) so a nested peeled reference (`let (D { .. }, x)
     /// = (&d, s);`) stops at `PNode::Ref`.
     fn let_leaves_drops(&mut self, root: PatId, root_g: PTy) -> Result<bool, BuildError> {
-        let mut todo: Vec<(PatId, PTy), A> = Vec::new_in(self.alloc);
-        todo.push((root, root_g));
-        while let Some((p, g)) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push((root, root_g));
+        }
+        while let Some((p, g)) = todo.0.pop() {
             if let PNode::Ref(..) = self.ground_node(g).map_err(|error| Self::pat_ty_err(p, error))? {
                 continue;
             }
@@ -576,10 +616,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                             _ => j,
                         };
                         let fg = *self
-                            .layout_field_tys
+                            .layout_field_tys.0
                             .get(first + k)
                             .ok_or(malformed("a tuple or variant pattern's field past `layout_field_tys`"))?;
-                        todo.push((sub, fg));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((sub, fg));
+                        }
                     }
                 }
                 Pat::Slice { elems, rest } => {
@@ -596,7 +638,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                             Some(r) if j == r => self.pat_ground(sub)?,
                             _ => elem,
                         };
-                        todo.push((sub, sg));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((sub, sg));
+                        }
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
@@ -617,11 +661,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     let first = usize::try_from(first).map_err(|_| malformed("a variant's first field past `usize`"))?;
                     let len = usize::try_from(len).map_err(|_| malformed("a variant's field count past `usize`"))?;
                     let names = self
-                        .layout_fields
+                        .layout_fields.0
                         .get(first..first + len)
                         .ok_or(malformed("a variant's fields past `layout_fields`"))?;
                     let tys = self
-                        .layout_field_tys
+                        .layout_field_tys.0
                         .get(first..first + len)
                         .ok_or(malformed("a variant's field types past `layout_field_tys`"))?;
                     for fp in fps {
@@ -630,7 +674,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                             .position(|row| row.0 == fp.name)
                             .ok_or(malformed("a struct pattern naming a field its variant lacks"))?;
                         let fg = *tys.get(at).ok_or(malformed("a struct pattern's field past `layout_field_tys`"))?;
-                        todo.push((fp.pat, fg));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((fp.pat, fg));
+                        }
                     }
                 }
                 // A binding takes or borrows its whole part; `&p` is behind a reference; a
@@ -657,9 +703,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             self.refuse_refutable(pat)?;
         }
         let srepr = if matches!(v, V::Unsized(..)) { crate::walk::Repr::None } else { self.adjusted_repr(init)? };
-        let m = self.matches.len() as u32;
+        let m = self.matches.0.len() as u32;
         let at = self.owned_place(m, init, init, v, srepr)?;
-        let from = self.scope_pats.len();
+        let from = self.scope_pats.0.len();
         if has_or {
             let pass = self.create();
             let fail = self.create();

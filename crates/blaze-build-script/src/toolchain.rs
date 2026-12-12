@@ -4,7 +4,7 @@
 //!
 //! The pin's one home is `pins/clang.json`, beside llvm.json (read by blaze-pins): per host target
 //! the LLVM project's release archive (23.1.4, the LLVM the pinned nightly reports), its size
-//! and SHA-256. The archive is fetched once to `<home>/.blaze/v2/toolchain/clang/` (by
+//! and SHA-256. The archive is fetched once to `<home>/.blaze/toolchain/clang/` (by
 //! blaze-proc-macro's `clang_shelf` example: blaze-http, the digest checked before anything is
 //! unpacked) and the part a script needs is unpacked into the folder named by that digest.
 //! Sans-IO: text in, text and lists out.
@@ -12,7 +12,10 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::String as CapString;
+use blaze_own::{AString, AVec, Alloc, CloneIn as _, String, Vec};
+
+use crate::guarded::{Guarded, guard};
 
 use crate::native::Runner;
 
@@ -446,6 +449,319 @@ pub fn sysroot<'t>(text: &'t str, target: &'t str) -> Result<Sysroot, PinError<'
     }
 }
 
+/// Environment variable prefix for explicit pinned cross-sysroot overrides:
+/// `BLAZE_SYSROOT_<UPPER_TRIPLE>` (with `-` replaced by `_`).
+pub const PINNED_SYSROOT_ENV_PREFIX: &str = "BLAZE_SYSROOT_";
+
+/// Default home-relative folder holding installed pinned cross-sysroots (`~/.blaze/sysroots/<triple>`).
+pub const PINNED_SYSROOT_HOME_SUBDIR: &str = ".blaze/sysroots";
+
+/// One target's cross-compilation sysroot schema entry in `pins/clang.json` (`"cross_sysroots"`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CrossSysrootPin<'t> {
+    pub target: &'t str,
+    pub env_var: &'t str,
+    pub rel_dir: &'t str,
+    pub format: &'t str,
+    pub marker: &'t str,
+    /// Public HTTPS URL of the redistributable `.tar.xz` sysroot archive, when pinned.
+    pub url: Option<&'t str>,
+    /// Exact byte size of the `.tar.xz` sysroot archive, when pinned.
+    pub size: Option<u64>,
+    /// SHA-256 digest of the pinned sysroot archive, when pinned.
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// Reads `target`'s `"cross_sysroots"` row from `text` ([`blaze_pins::CLANG_JSON`]).
+pub fn cross_sysroot_pin<'t>(text: &'t str, target: &'t str) -> Result<CrossSysrootPin<'t>, PinError<'t>> {
+    let malformed = |field| PinError::Malformed { target, field };
+    let (rows, _) = object(text, "cross_sysroots", 0).ok_or(PinError::NoSysroot { target })?;
+    let (row, _) = object(rows, target, 0).ok_or(PinError::NoSysroot { target })?;
+    if !row.starts_with('{') {
+        return Err(PinError::NoSysroot { target });
+    }
+    let env_var = scalar(row, "env_var").ok_or(malformed("env_var"))?;
+    let rel_dir = scalar(row, "rel_dir").ok_or(malformed("rel_dir"))?;
+    let format = scalar(row, "format").ok_or(malformed("format"))?;
+    let marker = scalar(row, "marker").ok_or(malformed("marker"))?;
+    let url = match scalar(row, "url") {
+        None | Some("null") => None,
+        Some(u) if u.starts_with("https://") => Some(u),
+        Some(_) => return Err(malformed("url")),
+    };
+    let size = match scalar(row, "size") {
+        None | Some("null") => None,
+        Some(s) => Some(s.parse::<u64>().map_err(|_| malformed("size"))?),
+    };
+    let sha256 = match scalar(row, "sha256") {
+        None | Some("null") => None,
+        Some(hex) => Some(
+            blaze_hex::decode_array::<32>(hex.as_bytes())
+                .map_err(|_| malformed("sha256"))?,
+        ),
+    };
+    Ok(CrossSysrootPin { target, env_var, rel_dir, format, marker, url, size, sha256 })
+}
+
+/// Computes the canonical environment variable name `BLAZE_SYSROOT_<TRIPLE>` for `target`
+/// (ASCII upper-cased with `-` mapped to `_`). Sans-IO.
+pub fn pinned_sysroot_env_var<'a>(target: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let mut out: AString<'a> = String::with_capacity_in(
+        PINNED_SYSROOT_ENV_PREFIX.len().saturating_add(target.len()),
+        alloc,
+    );
+    out.extend(pinned_sysroot_env_chars(target));
+    out
+}
+
+fn pinned_sysroot_env_chars(target: &str) -> impl Iterator<Item = char> + '_ {
+    PINNED_SYSROOT_ENV_PREFIX.chars().chain(target.chars().map(|ch| if ch == '-' { '_' } else { ch.to_ascii_uppercase() }))
+}
+
+/// Computes the default pinned sysroot path `<home>/.blaze/sysroots/<target>`. Sans-IO.
+pub fn default_pinned_sysroot_dir<'a>(home: &str, target: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let base = home.trim_end_matches('/');
+    let mut out: AString<'a> = String::with_capacity_in(
+        base.len()
+            .saturating_add(PINNED_SYSROOT_HOME_SUBDIR.len())
+            .saturating_add(target.len())
+            .saturating_add(2),
+        alloc,
+    );
+    out.push_str(base);
+    out.push('/');
+    out.push_str(PINNED_SYSROOT_HOME_SUBDIR);
+    out.push('/');
+    out.push_str(target);
+    out
+}
+
+/// Where a [`Sysroot::Pinned`] directory candidate was resolved from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PinnedSysrootSource {
+    /// Explicit `BLAZE_SYSROOT_<TRIPLE>` environment override.
+    EnvVar,
+    /// Default `~/.blaze/sysroots/<triple>` location.
+    HomeDefault,
+}
+
+impl PinnedSysrootSource {
+    /// Short human-readable description of the lookup source.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PinnedSysrootSource::EnvVar => "from BLAZE_SYSROOT_<TRIPLE>",
+            PinnedSysrootSource::HomeDefault => "default ~/.blaze/sysroots/<triple>",
+        }
+    }
+}
+
+/// Proof (Rule 74) that a [`Sysroot::Pinned`] directory exists and matches its pinned SHA-256.
+/// Constructed ONLY by [`verify_pinned_sysroot`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedPinnedSysroot<'a> {
+    target: &'a str,
+    path: &'a str,
+    source: PinnedSysrootSource,
+    sha256: [u8; 32],
+}
+
+impl<'a> VerifiedPinnedSysroot<'a> {
+    pub const fn target(&self) -> &'a str {
+        self.target
+    }
+
+    pub const fn path(&self) -> &'a str {
+        self.path
+    }
+
+    pub const fn source(&self) -> PinnedSysrootSource {
+        self.source
+    }
+
+    pub const fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    pub const fn as_sysroot(&self) -> Sysroot {
+        Sysroot::Pinned { sha256: self.sha256 }
+    }
+}
+
+/// Typed refusal when resolving or verifying a [`Sysroot::Pinned`] (Rule 3: never fall back silently).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PinnedSysrootError<'a> {
+    /// Neither `BLAZE_SYSROOT_<TRIPLE>` nor `HOME` was set.
+    NoLocation { target: &'a str },
+    /// The resolved sysroot path does not exist or lacks its expected marker.
+    Missing { target: &'a str, path: &'a str, source: PinnedSysrootSource },
+    /// The sysroot exists at `path`, but its computed SHA-256 differs from the pinned digest.
+    DigestMismatch { target: &'a str, path: &'a str, want: [u8; 32], got: [u8; 32] },
+    /// `pins/clang.json` has no pinned SHA-256 digest yet for `target`.
+    Unpinned { target: &'a str },
+}
+
+impl PinnedSysrootError<'_> {
+    /// Formats an exact, actionable error message naming the missing/mismatched sysroot,
+    /// `BLAZE_SYSROOT_<TRIPLE>`, and `~/.blaze/sysroots/<triple>` without `core::fmt` (Rule 3, Rule 19).
+    pub fn format_message<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
+        let mut out: AString<'a> = String::new_in(alloc);
+        match *self {
+            PinnedSysrootError::NoLocation { target } => {
+                out.push_str("missing pinned sysroot for `");
+                out.push_str(target);
+                out.push_str("`: neither `");
+                out.extend(pinned_sysroot_env_chars(target));
+                out.push_str("` nor `HOME` is set; install the verified sysroot at `~/.blaze/sysroots/");
+                out.push_str(target);
+                out.push_str("` or set `");
+                out.extend(pinned_sysroot_env_chars(target));
+                out.push_str("` (");
+                out.push_str(CLANG_PATH);
+                out.push(')');
+            }
+            PinnedSysrootError::Missing { target, path, source } => {
+                out.push_str("missing pinned sysroot for `");
+                out.push_str(target);
+                out.push_str("` at `");
+                out.push_str(path);
+                out.push_str("` (");
+                out.push_str(source.as_str());
+                out.push_str("): install the verified sysroot at `~/.blaze/sysroots/");
+                out.push_str(target);
+                out.push_str("` or set `");
+                out.extend(pinned_sysroot_env_chars(target));
+                out.push_str("` (");
+                out.push_str(CLANG_PATH);
+                out.push(')');
+            }
+            PinnedSysrootError::DigestMismatch { target, path, want, got } => {
+                let mut got_buf = [0u8; 64];
+                let mut want_buf = [0u8; 64];
+                let got_hex = blaze_hex::encode_array_str::<32, 64>(&got, &mut got_buf);
+                let want_hex = blaze_hex::encode_array_str::<32, 64>(&want, &mut want_buf);
+                out.push_str("pinned sysroot SHA-256 mismatch for `");
+                out.push_str(target);
+                out.push_str("` at `");
+                out.push_str(path);
+                out.push_str("`: got ");
+                out.push_str(got_hex);
+                out.push_str(", expected ");
+                out.push_str(want_hex);
+                out.push_str(" (");
+                out.push_str(CLANG_PATH);
+                out.push_str("); reinstall the verified sysroot");
+            }
+            PinnedSysrootError::Unpinned { target } => {
+                out.push_str("no pinned sysroot SHA-256 in ");
+                out.push_str(CLANG_PATH);
+                out.push_str(" for `");
+                out.push_str(target);
+                out.push_str("`: pin its `sha256` under `cross_sysroots` and install the sysroot at `~/.blaze/sysroots/");
+                out.push_str(target);
+                out.push_str("` (or point `");
+                out.extend(pinned_sysroot_env_chars(target));
+                out.push_str("` at it)");
+            }
+        }
+        out
+    }
+}
+
+/// Resolves the candidate path for a [`Sysroot::Pinned`] target without performing IO:
+/// prefers a non-empty `env_override` (`BLAZE_SYSROOT_<TRIPLE>`), otherwise
+/// `<home>/.blaze/sysroots/<target>`. Refuses loudly with [`PinnedSysrootError::NoLocation`] when
+/// neither is provided.
+pub fn resolve_pinned_sysroot_path<'t, 'a>(
+    target: &'t str,
+    env_override: Option<&str>,
+    home: Option<&str>,
+    alloc: Alloc<'a>,
+) -> Result<(AString<'a>, PinnedSysrootSource), PinnedSysrootError<'t>> {
+    if let Some(dir) = env_override {
+        let trimmed = dir.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Ok((String::from_str_in(trimmed, alloc), PinnedSysrootSource::EnvVar));
+        }
+    }
+    let Some(home) = home else {
+        return Err(PinnedSysrootError::NoLocation { target });
+    };
+    let trimmed_home = home.trim_end_matches('/');
+    if trimmed_home.is_empty() {
+        return Err(PinnedSysrootError::NoLocation { target });
+    }
+    Ok((default_pinned_sysroot_dir(trimmed_home, target, alloc), PinnedSysrootSource::HomeDefault))
+}
+
+/// Verifies a resolved [`Sysroot::Pinned`] directory once against `expected_sha256` (Rule 74),
+/// returning a [`VerifiedPinnedSysroot`] proof token or a loud [`PinnedSysrootError`].
+///
+/// Sans-IO: `probe_sha256(path)` returns `Some([u8; 32])` when the directory exists and has been
+/// digested by the caller, or `None` when absent.
+pub fn verify_pinned_sysroot<'a>(
+    target: &'a str,
+    path: &'a str,
+    source: PinnedSysrootSource,
+    expected_sha256: [u8; 32],
+    mut probe_sha256: impl FnMut(&str) -> Option<[u8; 32]>,
+) -> Result<VerifiedPinnedSysroot<'a>, PinnedSysrootError<'a>> {
+    let Some(got) = probe_sha256(path) else {
+        return Err(PinnedSysrootError::Missing { target, path, source });
+    };
+    if got != expected_sha256 {
+        return Err(PinnedSysrootError::DigestMismatch { target, path, want: expected_sha256, got });
+    }
+    Ok(VerifiedPinnedSysroot { target, path, source, sha256: expected_sha256 })
+}
+
+/// Minimum macOS deployment version passed to `clang-23` when cross-compiling for Darwin targets
+/// via [`Sysroot::Pinned`].
+pub const DARWIN_CROSS_MIN: &str = "13.0";
+
+/// Formats a Clang `--config=<path>` file for cross-compilation using a verified
+/// [`VerifiedPinnedSysroot`] proof token (Rule 74: cannot emit cross-compile flags without prior
+/// SHA-256 verification). Sans-IO.
+pub fn format_pinned_cross_clang_cfg<'a>(
+    verified: &VerifiedPinnedSysroot<'_>,
+    shown: &[(&str, &str)],
+    shelf: Shelf<'_>,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    let cfg = with alloc = alloc { pinned_cross_clang_cfg(verified, shown, shelf) };
+    String::from_str_in(cfg.0.as_str(), alloc)
+}
+
+fn pinned_cross_clang_cfg<'a>(
+    verified: &VerifiedPinnedSysroot<'_>,
+    shown: &[(&str, &str)],
+    shelf: Shelf<'_>,
+) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut cfg = guard(CapString::new(), alloc);
+
+    push_cfg_quoted(&mut cfg.0, &["--target=", verified.target()]);
+
+    if verified.target().contains("-apple-darwin") {
+        push_cfg_quoted(&mut cfg.0, &["-mmacosx-version-min=", DARWIN_CROSS_MIN]);
+    }
+
+    cfg.0.push_str("-resource-dir\n");
+    push_cfg_quoted(&mut cfg.0, &[shelf.dir, "/lib/clang/", shelf.clang_major]);
+
+    push_cfg_quoted(&mut cfg.0, &["--sysroot=", linux_sysroot_prefix(verified.path())]);
+
+    if verified.target().contains("-linux-") {
+        cfg.0.push_str("-idirafter\n");
+        push_cfg_quoted(&mut cfg.0, &[verified.path().trim_end_matches('/'), "/include"]);
+    }
+
+    for (guest, host) in shown.iter() {
+        push_cfg_quoted(&mut cfg.0, &["-ffile-prefix-map=", host, "=", guest]);
+    }
+
+    cfg.0.push_str("-Wno-unused-command-line-argument\n");
+    cfg
+}
+
 /// The major of the pinned clang (`version` in the table `text`, [`blaze_pins::CLANG_JSON`]): the name of its
 /// resource dir under the shelf's `lib/clang/`. Refused by name when absent or not numeric.
 pub fn clang_major<'t>(text: &'t str) -> Result<&'t str, PinError<'t>> {
@@ -457,7 +773,7 @@ pub fn clang_major<'t>(text: &'t str) -> Result<&'t str, PinError<'t>> {
     Ok(major)
 }
 
-/// The unpacked toolchain on the shelf: `<home>/.blaze/v2/toolchain/clang/<sha256 hex>`.
+/// The unpacked toolchain on the shelf: `<home>/.blaze/toolchain/clang/<sha256 hex>`.
 #[derive(Clone, Copy, Debug)]
 pub struct Shelf<'s> {
     pub dir: &'s str,
@@ -467,24 +783,15 @@ pub struct Shelf<'s> {
 }
 
 impl<'s> Shelf<'s> {
-    fn path<'a>(&self, rest: &str, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out: AString<'a> = String::new_in(alloc);
-        out.push_str(self.dir);
-        out.push('/');
-        out.push_str(rest);
-        out
-    }
     /// The programs a native script may start: `clang` (also as `clang++`) and `llvm-ar`.
     pub fn programs<'a>(&self, alloc: Alloc<'a>) -> [AString<'a>; 3] {
-        [self.path("bin/clang", alloc), self.path("bin/clang++", alloc), self.path("bin/llvm-ar", alloc)]
+        ["bin/clang", "bin/clang++", "bin/llvm-ar"].map(|program| join_output(&[self.dir, "/", program], alloc))
     }
     /// clang's resource dir (builtin headers such as `stdarg.h`): `<dir>/lib/clang/<major>`,
     /// what the shelf's `clang -print-resource-dir` prints. The shelf's clang binary finds it
     /// itself; libclang loaded in a script's process (bindgen) does not, so it is named.
     pub fn resource_dir<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out = self.path("lib/clang/", alloc);
-        out.push_str(self.clang_major);
-        out
+        join_output(&[self.dir, "/lib/clang/", self.clang_major], alloc)
     }
 }
 
@@ -512,10 +819,11 @@ pub fn shelf_tree<'t>(text: &'t str, target: &'t str) -> Result<[u8; 32], PinErr
 }
 
 /// What a Linux shelf holds of the pinned archive (`LLVM-23.1.4-Linux-ARM64/`), sorted: the
-/// compilers, `lld`, `llvm-ar`, `llvm-nm`, and clang's builtin headers (`lib/clang`). Linux
-/// shelves carry no macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
-pub const SHELF_MEMBERS_LINUX: [&str; 7] =
-    ["bin/clang", "bin/clang++", "bin/clang-23", "bin/lld", "bin/llvm-ar", "bin/llvm-nm", "lib/clang"];
+/// compilers, `lld`, `llvm-ar`, `llvm-nm`, clang's builtin headers (`lib/clang`), and
+/// `lib/libclang.so` (required by `bindgen` / `clang-sys` via `LIBCLANG_PATH`). Linux shelves
+/// carry no macOS-only `bin/ld64.lld` or `lib/libclang.dylib`.
+pub const SHELF_MEMBERS_LINUX: [&str; 8] =
+    ["bin/clang", "bin/clang++", "bin/clang-23", "bin/lld", "bin/llvm-ar", "bin/llvm-nm", "lib/clang", "lib/libclang.so"];
 
 /// The shelf members required for `sysroot`.
 pub const fn shelf_members_for(sysroot: Sysroot) -> &'static [&'static str] {
@@ -538,19 +846,161 @@ pub fn shelf_missing_for(sysroot: Sysroot, mut present: impl FnMut(&str) -> bool
     shelf_members_for(sysroot).iter().copied().find(|member| !present(*member))
 }
 
+/// Link inputs written into a Linux Clang config file (`--config=<path>`) by
+/// [`format_linux_clang_cfg`] for Linux native scripts and process trees.
+#[derive(Clone, Copy, Default)]
+pub struct LinuxClangLink<'s> {
+    pub lib_dir: Option<&'s str>,
+    /// Optional host-architecture GCC runtime directory on FHS Linux (e.g.
+    /// `/usr/lib/gcc/aarch64-linux-gnu/13`, holding `crtbeginS.o`, `libgcc.a`, `libstdc++.so`).
+    /// Passed via `--gcc-install-dir`, `-B`, and `-L` so `clang++` finds the host C++ runtime
+    /// without probing ungranted parent directories under Landlock.
+    pub gcc_lib_dir: Option<&'s str>,
+    pub dynamic_linker: Option<&'s str>,
+    pub rpaths: &'s [&'s str],
+    pub ld_lld: Option<&'s str>,
+    /// When `true` (e.g. a granted host tool with `runs_out_dir = true` executing temporary
+    /// `configure` probes under Landlock on NixOS), emits `-Wl,-rpath,...` and
+    /// `-Wl,--dynamic-linker=...` so temporary probe executables can execute against split Nix
+    /// glibc; callers MUST reject any kept output file containing those host paths (Rule 25).
+    /// When `false`, omits `-Wl,-rpath` and `-Wl,--dynamic-linker` so linked outputs keep the
+    /// path-independent ELF interpreter and embed zero host store paths.
+    pub embed_runtime_paths: bool,
+}
+
+/// The `--sysroot=` prefix for a `Sysroot::LinuxHost` header root: strips trailing `/usr` for
+/// FHS roots so `/usr` -> `/` and `/some/root/usr` -> `/some/root`, while keeping flat NixOS
+/// roots (`/nix/store/...-glibc-dev`) intact so Clang searches `<sdk>/include`.
+pub fn linux_sysroot_prefix(sdk: &str) -> &str {
+    match sdk.strip_suffix("/usr") {
+        Some("") => "/",
+        Some(parent) => parent,
+        None => sdk,
+    }
+}
+
+/// Appends `text` as a double-quoted Clang config-file token (escaping `\` and `"`), followed by
+/// a newline.
+fn push_cfg_quoted(out: &mut CapString, parts: &[&str]) using alloc: Alloc<'_> {
+    out.push('"');
+    for ch in parts.iter().flat_map(|part| part.chars()) {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out.push('\n');
+}
+
+/// Formats a Clang config file (`--config=<path>`) for `Sysroot::LinuxHost` (shared by both
+/// native build scripts and deferred C process trees, Rule 30):
+/// - `-resource-dir <shelf>/lib/clang/<major>` (required under Linux Landlock where
+///   `/proc/self/exe` is outside the roots);
+/// - `--sysroot=<prefix>` (via [`linux_sysroot_prefix`]);
+/// - `-ffile-prefix-map=<host>=<guest>` for every `(guest, host)` pair in `shown` so debug info
+///   stays free of host folders (rule 25, rule 54);
+/// - When `link.gcc_lib_dir` is `Some(gcc_dir)`, `--gcc-install-dir`, `-B`, `-L`;
+/// - When `link.lib_dir` is `Some(lib_dir)`, link flags (`-B`, `-L`, optional `-Wl,-rpath` and
+///   `-Wl,--dynamic-linker` when `embed_runtime_paths` is set, `-rtlib=compiler-rt` /
+///   `--unwindlib=none` when no GCC runtime is present);
+/// - When `link.ld_lld` is `Some(ld_lld)`, `-fuse-ld=<ld_lld>`;
+/// - `-Wno-unused-command-line-argument` so link-only options in the config never warn on `-c`.
+pub fn format_linux_clang_cfg<'a>(
+    sdk: &str,
+    link: LinuxClangLink<'_>,
+    shown: &[(&str, &str)],
+    shelf: Shelf<'_>,
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    let cfg = with alloc = alloc { linux_clang_cfg(sdk, link, shown, shelf) };
+    String::from_str_in(cfg.0.as_str(), alloc)
+}
+
+fn linux_clang_cfg<'a>(
+    sdk: &str,
+    link: LinuxClangLink<'_>,
+    shown: &[(&str, &str)],
+    shelf: Shelf<'_>,
+) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut cfg = guard(CapString::new(), alloc);
+
+    cfg.0.push_str("-resource-dir\n");
+    push_cfg_quoted(&mut cfg.0, &[shelf.dir, "/lib/clang/", shelf.clang_major]);
+
+    push_cfg_quoted(&mut cfg.0, &["--sysroot=", linux_sysroot_prefix(sdk)]);
+
+    for (guest, host) in shown.iter() {
+        push_cfg_quoted(&mut cfg.0, &["-ffile-prefix-map=", host, "=", guest]);
+    }
+
+    if let Some(gcc_dir) = link.gcc_lib_dir {
+        push_cfg_quoted(&mut cfg.0, &["--gcc-install-dir=", gcc_dir]);
+        push_cfg_quoted(&mut cfg.0, &["-B", gcc_dir]);
+        push_cfg_quoted(&mut cfg.0, &["-L", gcc_dir]);
+    }
+
+    if let Some(lib_dir) = link.lib_dir {
+        push_cfg_quoted(&mut cfg.0, &["-B", lib_dir]);
+        push_cfg_quoted(&mut cfg.0, &["-L", lib_dir]);
+
+        if link.embed_runtime_paths {
+            push_cfg_quoted(&mut cfg.0, &["-Wl,-rpath,", lib_dir]);
+
+            for extra_rpath in link.rpaths {
+                if *extra_rpath != lib_dir {
+                    push_cfg_quoted(&mut cfg.0, &["-Wl,-rpath,", extra_rpath]);
+                }
+            }
+            if let Some(dyn_linker) = link.dynamic_linker {
+                push_cfg_quoted(&mut cfg.0, &["-Wl,--dynamic-linker=", dyn_linker]);
+            }
+        }
+        if link.gcc_lib_dir.is_none() {
+            cfg.0.push_str("-rtlib=compiler-rt\n");
+            cfg.0.push_str("--unwindlib=none\n");
+        }
+    }
+
+    if let Some(ld_lld) = link.ld_lld {
+        push_cfg_quoted(&mut cfg.0, &["-fuse-ld=", ld_lld]);
+    }
+
+    cfg.0.push_str("-Wno-unused-command-line-argument\n");
+    cfg
+}
+
+/// Formats the base `CCC_OVERRIDE_OPTIONS` value for loading a staged Linux Clang config file
+/// (`--config=<cfg_path>`) before per-invocation flags and rewriting any per-invocation
+/// `-isysroot` to `--sysroot` (Rule 30: shared by native scripts and process trees).
+pub fn linux_clang_override_options<'a>(cfg_path: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let mut override_val = String::from_str_in("#^--config=", alloc);
+    override_val.push_str(cfg_path);
+    override_val.push_str(" s/^-isysroot$/--sysroot/ s/^-isysroot(.+)/--sysroot=\\1/");
+    override_val
+}
+
 /// What a native script's C environment is made from.
 #[derive(Clone, Copy, Debug)]
 pub struct CInputs<'c> {
     pub shelf: Shelf<'c>,
-    /// The macOS SDK folder (resolved once outside the sandbox), or a pinned sysroot's.
+    /// Which sysroot model clang uses (`MacosSdk` vs `LinuxHost`).
+    pub sysroot_kind: Sysroot,
+    /// The macOS SDK folder (resolved once outside the sandbox), or a Linux host/pinned sysroot.
     pub sysroot: &'c str,
+    /// Optional extra read-only Linux sysroot roots (`sdk_extra`, `sdk_lib`, `sdk_rpaths`,
+    /// dynamic-linker parent dir) mounted read-only alongside `sysroot` under Landlock.
+    pub sysroot_extra_reads: &'c [&'c str],
+    /// Optional Linux Clang config file (`--config=<path>`) staged outside `OUT_DIR` and applied
+    /// via `CCC_OVERRIDE_OPTIONS` when `sysroot_kind == Sysroot::LinuxHost`.
+    pub linux_clang_cfg: Option<&'c str>,
     /// The script's `OUT_DIR` and package folder, as the process sees them.
     pub out_dir: &'c str,
     pub package: &'c str,
     /// What the script sees as its root: `package` (the served tree's real folder) is mapped to
     /// its `mount()`, the same path the script was told (D96).
     pub seen: SeenRoot<'c>,
-    /// The deployment target the record is keyed by.
+    /// The deployment target the record is keyed by (macOS only).
     pub macos_min: &'c str,
 }
 
@@ -560,48 +1010,92 @@ pub struct CInputs<'c> {
 /// tool in a wasm run, and compiles with an empty `-mmacosx-version-min=`.
 pub const MACOS_MIN: &str = "11.0";
 
+/// Step-A build-script determinism variables, sorted by name (Rule 25, Rule 30):
+/// - `LANG=C` and `LC_ALL=C`: locale-independent collation, diagnostics, and tool output;
+/// - `SOURCE_DATE_EPOCH=0`: deterministic clock for clang (`__DATE__`/`__TIME__`) and tools;
+/// - `TZ=UTC0`: unambiguous POSIX UTC timezone (matches `blaze-spawn`'s fixed environment);
+/// - `ZERO_AR_DATE=1`: zero timestamps in Apple `ar`/`ranlib` archives.
+pub const DETERMINISTIC_SCRIPT_ENV: [(&str, &str); 5] = [
+    ("LANG", "C"),
+    ("LC_ALL", "C"),
+    ("SOURCE_DATE_EPOCH", "0"),
+    ("TZ", "UTC0"),
+    ("ZERO_AR_DATE", "1"),
+];
+
 /// The variables a native script runs with so that `cc` and `bindgen` find only the pinned
 /// toolchain and the granted headers, never by searching the machine's `PATH` (which is empty):
-/// `CC`, `CXX`, `AR`, `CFLAGS`, `CXXFLAGS`, `SDKROOT` (so `cc` asks no `xcrun`),
-/// `LIBCLANG_PATH`, `BINDGEN_EXTRA_CLANG_ARGS`, `MACOSX_DEPLOYMENT_TARGET`, `SOURCE_DATE_EPOCH`.
+/// - On [`Sysroot::MacosSdk`]: `AR`, `BINDGEN_EXTRA_CLANG_ARGS`, `CC`, `CFLAGS`, `CXX`,
+///   `CXXFLAGS`, `LIBCLANG_PATH`, `MACOSX_DEPLOYMENT_TARGET`, `SDKROOT` (so `cc` asks no `xcrun`),
+///   plus [`DETERMINISTIC_SCRIPT_ENV`] (`LANG`, `LC_ALL`, `SOURCE_DATE_EPOCH`, `TZ`, `ZERO_AR_DATE`).
+/// - On [`Sysroot::LinuxHost`] / [`Sysroot::Pinned`]: omits macOS-only `SDKROOT`,
+///   `MACOSX_DEPLOYMENT_TARGET`, and `-isysroot`; sets `CCC_OVERRIDE_OPTIONS` when
+///   `c.linux_clang_cfg` is provided so `CFLAGS`/`CXXFLAGS`/`LDFLAGS` stay free of host paths;
+///   plus [`DETERMINISTIC_SCRIPT_ENV`].
 /// The flags make the outputs the same bytes from any folder (rule 25): `OUT_DIR` and the
 /// package are mapped, the debug folder is `.`; `-MD` leaves each object's header list beside
-/// it ([`depfile_reads`]), which the runner reads into the read list and removes. Sorted.
+/// it ([`depfile_reads`]), which the runner reads into the read list and removes. Sorted by name.
 pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AString<'a>)> {
-    let text = |parts: &[&str]| {
-        let mut out: AString<'a> = String::new_in(alloc);
-        for part in parts {
-            out.push_str(part);
-        }
-        out
-    };
+    let text = |parts: &[&str]| join_output(parts, alloc);
     let [clang, clangxx, ar] = c.shelf.programs(alloc);
-    let flags = text(&[
-        "-isysroot ",
-        c.sysroot,
-        " -ffile-prefix-map=",
-        c.out_dir,
-        "=/out -ffile-prefix-map=",
-        c.package,
-        "=",
-        c.seen.mount(),
-        " -fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument",
-    ]);
     let mut env: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
     let mut put = |k: &str, v: AString<'a>| env.push((text(&[k]), v));
-    put("AR", ar);
-    // D112 N5: libclang in the script's process finds no builtin headers by itself.
-    let resource_dir = c.shelf.resource_dir(alloc);
-    put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", c.sysroot, " -resource-dir ", resource_dir.as_str()]));
-    put("CC", clang);
-    put("CFLAGS", flags.clone());
-    put("CXX", clangxx);
-    put("CXXFLAGS", flags);
-    put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
-    put("MACOSX_DEPLOYMENT_TARGET", text(&[c.macos_min]));
-    put("SDKROOT", text(&[c.sysroot]));
-    put("SOURCE_DATE_EPOCH", text(&["0"]));
+    match c.sysroot_kind {
+        Sysroot::MacosSdk => {
+            let flags = text(&[
+                "-isysroot ",
+                c.sysroot,
+                " -ffile-prefix-map=",
+                c.out_dir,
+                "=/out -ffile-prefix-map=",
+                c.package,
+                "=",
+                c.seen.mount(),
+                " -fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument",
+            ]);
+            put("AR", ar);
+            // D112 N5: libclang in the script's process finds no builtin headers by itself.
+            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", c.sysroot, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
+            put("CC", clang);
+            put("CFLAGS", flags.clone_in(alloc));
+            put("CXX", clangxx);
+            put("CXXFLAGS", flags);
+            put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
+            put("MACOSX_DEPLOYMENT_TARGET", text(&[c.macos_min]));
+            put("SDKROOT", text(&[c.sysroot]));
+        }
+        Sysroot::LinuxHost | Sysroot::Pinned { .. } => {
+            // Keep `CFLAGS`/`CXXFLAGS` 100% host-path-free on Linux: sysroot, `-resource-dir`,
+            // `-ffile-prefix-map`, and split NixOS link flags live in `c.linux_clang_cfg` applied
+            // via `CCC_OVERRIDE_OPTIONS` (Rule 25, Rule 30).
+            let flags = text(&["-fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument"]);
+            let sysroot_prefix = linux_sysroot_prefix(c.sysroot);
+            put("AR", ar);
+            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["--sysroot=", sysroot_prefix, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
+            put("CC", clang);
+            if let Some(cfg_path) = c.linux_clang_cfg {
+                put("CCC_OVERRIDE_OPTIONS", linux_clang_override_options(cfg_path, alloc));
+            }
+            put("CFLAGS", flags.clone_in(alloc));
+            put("CXX", clangxx);
+            put("CXXFLAGS", flags);
+            put("LIBCLANG_PATH", text(&[c.shelf.dir, "/lib"]));
+        }
+    }
+    for (k, v) in DETERMINISTIC_SCRIPT_ENV {
+        put(k, text(&[v]));
+    }
+    env.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     env
+}
+
+// Assemble strings directly in the representation the public toolchain APIs return.
+fn join_output<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
+    let mut out = String::with_capacity_in(parts.iter().map(|part| part.len()).sum(), alloc);
+    for part in parts {
+        out.push_str(part);
+    }
+    out
 }
 
 /// The files a Makefile-form dependency file (clang's `-MD`) names as read, in order, into
@@ -611,28 +1105,31 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
 /// the key.
 pub fn depfile_reads<'a>(text: &str, out: &mut AVec<'a, AString<'a>>, alloc: Alloc<'a>) {
     let Some(colon) = text.find(": ") else { return };
-    let mut word: AString<'a> = String::new_in(alloc);
-    let mut chars = text[colon + 1..].chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('\n') => {}
-                Some('\r') => {
-                    chars.next_if_eq(&'\n');
+    let mut word = guard(CapString::new(), alloc);
+    with alloc = alloc {
+        let mut chars = text[colon + 1..].chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some('\n') => {}
+                    Some('\r') => {
+                        chars.next_if_eq(&'\n');
+                    }
+                    Some(other) => word.0.push(other),
+                    None => {}
+                },
+                ' ' | '\t' | '\n' | '\r' => {
+                    if !word.0.is_empty() {
+                        out.push(String::from_str_in(word.0.as_str(), alloc));
+                        word.0.clear();
+                    }
                 }
-                Some(other) => word.push(other),
-                None => {}
-            },
-            ' ' | '\t' | '\n' | '\r' => {
-                if !word.is_empty() {
-                    out.push(core::mem::replace(&mut word, String::new_in(alloc)));
-                }
+                other => word.0.push(other),
             }
-            other => word.push(other),
         }
     }
-    if !word.is_empty() {
-        out.push(word);
+    if !word.0.is_empty() {
+        out.push(String::from_str_in(word.0.as_str(), alloc));
     }
 }
 
@@ -706,39 +1203,19 @@ pub enum ComptimePolicy {
     NativeOnly,
 }
 
-/// Where a script runs in `mode` under `policy`.
-///
-/// Under [`ComptimePolicy::NativeOnly`], every script is placed natively (`Runner::Native`),
-/// completely bypassing `wasm32-wasip1` so workspaces like `tempo` never stall on Wasm module
-/// bootstraps.
+/// Where a script runs in `mode` under `policy`: every build script runs natively
+/// (`Runner::Native`) under `bstd::procs::hermetic`.
 pub fn placement_with_policy(
     closure: crate::native::Closure,
     mode: Mode,
     package: &str,
-    script: blaze_unit_graph::UnitId,
-    policy: ComptimePolicy,
+    _script: blaze_unit_graph::UnitId,
+    _policy: ComptimePolicy,
 ) -> Runner {
-    match policy {
-        ComptimePolicy::NativeOnly => match closure.runner {
-            Runner::Native { .. } => closure.runner,
-            Runner::Wasm => Runner::Native { because: script },
-        },
-        ComptimePolicy::Hybrid => placement(closure, mode, package),
-    }
+    placement(closure, mode, package)
 }
 
-/// Where a script runs in `mode` (D69 (3)), and so its key: a script whose closure
-/// [`crate::native::closure`] calls native runs native for `build` and `run`; for `check` it
-/// runs as wasm with its C requests deferred, unless its closure holds a crate that does not
-/// compile for wasm ([`crate::native::NO_WASM_CLASS`]) or it is in [`NATIVE_EVERY_MODE`]. A
-/// wasm script is wasm in every mode. Decided before the run; a failure is never tried again
-/// the other way (rule 3).
-pub fn placement(closure: crate::native::Closure, mode: Mode, package: &str) -> Runner {
-    match (closure.runner, mode) {
-        (Runner::Wasm, _) => Runner::Wasm,
-        (native, Mode::Build | Mode::Run) => native,
-        (native, Mode::Check) if closure.no_wasm.is_some() => native,
-        (native, Mode::Check) if NATIVE_EVERY_MODE.binary_search(&package).is_ok() => native,
-        (Runner::Native { .. }, Mode::Check) => Runner::Wasm,
-    }
+/// Where a script runs in `mode`: every build script runs natively (`Runner::Native`).
+pub fn placement(closure: crate::native::Closure, _mode: Mode, _package: &str) -> Runner {
+    closure.runner
 }

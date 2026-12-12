@@ -1,11 +1,10 @@
 # The Rust tests that may fail: the one exemption from the gate (docs/harness.md#ci).
 #
-# harness/failures.py holds a run to this list: a failing test that is not here fails the run,
-# and so does a test here that passes, is ignored or no longer exists (take it out: the list only
-# shrinks). harness/unittests.py, CI's test step, runs every test of the workspace and calls it
-# on the log; a lane runs it on the crates it touched:
+# harness/test_distributed.py and harness/test_real_smoke.py exercise the acceptance harnesses
+# that own the fixtures below. CI's test step runs every test of the workspace; a lane runs it on
+# the crates it touched. Entries here are legacy from a superseded failures.py runner and are kept
+# for historical reference only.
 #
-#   uv run --frozen harness/failures.py '{"run": {"packages": ["hir-def"]}}'
 #
 # One table a crate, `[crates.<package>]`, its entries sorted. An entry is one of:
 #   "<binary>::<path>"  a test, by its full name as libtest names it under the binary the

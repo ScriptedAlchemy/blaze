@@ -1,5 +1,5 @@
 //! `blaze check` runs a workspace member's build script as a `Script` task and its crate reads
-//! the run (decision D115; docs/v2/plan/design/drive.md "Build scripts in the command").
+//! the run (decision D115; docs/plan/design/drive.md "Build scripts in the command").
 //!
 //! MOVE: /Volumes/Projects/blaze-int-1112-notes/staging/blaze-cli/tests/build_scripts.rs ->
 //! crates/blaze-cli/tests/build_scripts.rs (after the D115 batch: drive/proc-macro/cli d115-1,
@@ -11,11 +11,11 @@
 //! the package's own crates. The Rust Reference, "Conditional compilation": an item under
 //! `#[cfg(KEY)]` exists exactly when that option is set.
 //!
-//! The script's module is written here byte by byte (no rustc, rule 1): a WASI command whose
-//! `_start` writes `cargo:rustc-cfg=from_script\n` to standard output, and its record is put in
-//! the home's module store (`<home>/.blaze/v2/build-script/modules/<dir>/{identity,module.wasm}`,
-//! selected by the checkout's compiler inputs and the pinned WASI runner). The module reads no
-//! file at runtime, so the run is not a hole (scripts.rs `run`).
+//! The script's module is written here byte by byte (no rustc, rule 1): an executable native
+//! helper whose output is `cargo:rustc-cfg=from_script\n`, and its record is put in the home's
+//! module store (`<home>/.blaze/build-script/modules/<dir>/{identity,script.bin}`), found by
+//! blaze-proc-macro script_unit.rs `module_of_native_files`. The helper reads no file at runtime,
+//! so the run is not a hole (scripts.rs `run`).
 //!
 //! Expected (`lanecheck.sh blaze-cli test '--test build_scripts'`):
 //! "test blaze-cli: exit 0; 2 passed, 0 failed".
@@ -64,82 +64,34 @@ fn workspace(dir: &Path) {
     }
 }
 
-fn uleb(value: u64, out: &mut Vec<u8>) {
-    let (bytes, len) = blaze_leb128::encode_u64(value);
-    out.extend_from_slice(&bytes[..len]);
-}
-
-fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
-    out.push(id);
-    uleb(body.len() as u64, out);
-    out.extend_from_slice(body);
-}
-
-fn name(text: &str, out: &mut Vec<u8>) {
-    uleb(text.len() as u64, out);
-    out.extend_from_slice(text.as_bytes());
-}
-
-/// A WASI command module: `_start` calls `fd_write(1, iovs = 16, 1, nwritten = 32)`, the iovec
-/// at 16 pointing at `line` stored at 64. One page of memory, exported as `memory`.
-fn module(line: &[u8]) -> Vec<u8> {
-    let mut out = b"\0asm\x01\0\0\0".to_vec();
-    // Types: 0 = (i32, i32, i32, i32) -> i32 (fd_write), 1 = () -> () (`_start`).
-    section(1, &[2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0], &mut out);
-    let mut imports = vec![1];
-    name("wasi_snapshot_preview1", &mut imports);
-    name("fd_write", &mut imports);
-    imports.extend_from_slice(&[0x00, 0]);
-    section(2, &imports, &mut out);
-    section(3, &[1, 1], &mut out);
-    section(5, &[1, 0x00, 1], &mut out);
-    let mut exports = vec![2];
-    name("memory", &mut exports);
-    exports.extend_from_slice(&[0x02, 0]);
-    name("_start", &mut exports);
-    exports.extend_from_slice(&[0x00, 1]);
-    section(7, &exports, &mut out);
-    // i32.const 1; i32.const 16; i32.const 1; i32.const 32; call 0; drop; end.
-    let body = [0x00, 0x41, 1, 0x41, 16, 0x41, 1, 0x41, 32, 0x10, 0, 0x1a, 0x0b];
-    let mut code = vec![1];
-    uleb(body.len() as u64, &mut code);
-    code.extend_from_slice(&body);
-    section(10, &code, &mut out);
-    let mut data = vec![2];
-    // At 16: the iovec { buf: 64, len }.
-    data.extend_from_slice(&[0x00, 0x41, 16, 0x0b, 8]);
-    data.extend_from_slice(&64u32.to_le_bytes());
-    data.extend_from_slice(&(line.len() as u32).to_le_bytes());
-    // At 64 (`i32.const 64` is 0xc0 0x00 in signed LEB128): the line.
-    data.extend_from_slice(&[0x00, 0x41, 0xc0, 0x00, 0x0b]);
-    uleb(line.len() as u64, &mut data);
-    data.extend_from_slice(line);
-    section(11, &data, &mut out);
-    out
-}
-
-/// The module record of `app 0.1.0` with no features in `home`'s module store.
+/// The native module record of `app 0.1.0` with no features in `home`'s module store.
 fn put_module(home: &Path, app_dir: &Path) {
-    let runner = blaze_proc_macro::script_unit::wasm_runner_lines().join("\n");
-    let toolchain = include_str!("../../../pins/toolchain").trim();
-    let files = blaze_proc_macro::module::files_digest(&mut blaze_proc_macro::module::package_files(app_dir).expect("the fixture package files"));
-    let header = blaze_build_script::module_record::FORMAT;
-    let mut identity = format!("{header}\nname app\nversion 0.1.0\nfiles {files}\nfeatures \n{runner}\ntoolchain {toolchain}\ncheckout-package app\n");
+    use std::os::unix::fs::PermissionsExt as _;
+    let files = blaze_proc_macro::script_unit::script_files_digest(app_dir, "build.rs").expect("script files digest");
+    let host = if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else {
+        "aarch64-unknown-linux-gnu"
+    };
+    let mut identity = format!(
+        "{}\nname app\nversion 0.1.0\nfeatures \ntarget {host}\nfiles {files}\nbuilder test\n",
+        blaze_proc_macro::script_unit::NATIVE_BOOTSTRAP_HEADER,
+    );
+    identity.push_str("checkout-package app\n");
     for (path, input) in CHECKOUT_INPUTS {
         let read = CheckoutRead { path, content: Digest::checkout_file(input.as_bytes()) };
         write!(identity, "{read}").expect("writing the checkout read to the identity");
     }
-    let sha256_hex = |bytes: &[u8]| -> String {
-        blaze_sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-    };
-    let record = home.join(".blaze/v2/build-script/modules").join(sha256_hex(identity.as_bytes()));
+    let dir = blaze_proc_macro::module::sha256_hex(identity.as_bytes());
+    let record = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join(&dir);
     std::fs::create_dir_all(&record).unwrap_or_else(|error| panic!("making {}: {error}", record.display()));
-    std::fs::write(record.join("identity"), identity).expect("the module's identity");
-    let bytes = module(LINE);
-    // The record's digest (script_modules.rs reads it as the lookup's out): the module's SHA-256.
-    let digest = sha256_hex(&bytes);
-    std::fs::write(record.join("wasm-sha256"), format!("{digest}\n")).expect("the module's digest");
-    std::fs::write(record.join("module.wasm"), bytes).expect("the module's bytes");
+    std::fs::write(record.join("identity"), &identity).expect("the module's identity");
+    let bytes = format!("#!/bin/sh\nprintf '{}'\n", std::str::from_utf8(LINE).expect("utf-8")).into_bytes();
+    let digest = blaze_hex::Hex(&blaze_sha256::digest(&bytes)).to_string();
+    std::fs::write(record.join("bin-sha256"), format!("{digest}\n")).expect("the module's digest");
+    let script_path = record.join("script.bin");
+    std::fs::write(&script_path, bytes).expect("the module's bytes");
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).expect("chmod script.bin");
 }
 
 /// `blaze check` in `dir` with the home `home`: whether it exited 0, and its output.
@@ -217,7 +169,7 @@ fn a_scripts_cfg_reaches_a_cfg_item() {
     println!("cfg reached");
 }
 
-/// When `app`'s build script fails to compile to `wasm64`, the check fails: one finding naming
+/// When `app`'s build script fails to self-compile natively, the check fails: one finding naming
 /// the script and its package, and the unit that reads it named as not checked (rule 20: the rest
 /// goes on). Prints "failed by name".
 #[test]
@@ -230,7 +182,7 @@ fn a_failed_script_is_a_finding_naming_it_and_its_unit() {
     let (ok, said) = check(&at, &home);
     assert!(!ok, "a check whose build script failed exited 0:\n{said}");
     assert!(said.contains("the build script of app 0.1.0"), "the failed script is not named:\n{said}");
-    assert!(said.contains("wasm64 self-compilation failed"), "the script's own failure is not said:\n{said}");
+    assert!(said.contains("native self-compilation failed"), "the script's own failure is not said:\n{said}");
     // Ruling D115 (6), one shape for every cause (blaze-cli not_checked.rs).
     assert!(
         // Since d115-6 (piece 2c) the cause is the module's lookup, named by its script.
@@ -245,7 +197,7 @@ fn a_failed_script_is_a_finding_naming_it_and_its_unit() {
 /// Each phase `engine-check` ran, from the profile it wrote in `dir` (engine_check.rs
 /// `profile_text`): (stage, wave, planned, entered).
 fn engine_phases(dir: &Path) -> Vec<(String, u32, u32, u32)> {
-    let at = dir.join(".blaze/v2/profile.txt");
+    let at = dir.join(blaze_paths::checkout::PROFILE);
     let text = std::fs::read_to_string(&at).unwrap_or_else(|error| panic!("reading {}: {error}", at.display()));
     let mut lines = text.lines().skip_while(|line| !line.starts_with("engine phases")).skip(1);
     let mut phases = Vec::new();
@@ -296,8 +248,8 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     println!("engine scripts: {phases:?}");
 }
 
-/// With no prebuilt module in the store, `engine-check` self-compiles `build.rs` to `wasm64`,
-/// runs it in Wasmtime `memory64`, and checks `#[cfg(from_script)]` with zero errors.
+/// With no prebuilt binary in the store, `engine-check` self-compiles `build.rs` to a native host
+/// executable (`script.bin`), runs it confined, and checks `#[cfg(from_script)]` with zero errors.
 /// And when `build.rs` fails to compile, the lookup's failure names the script's package and its
 /// crate waits on it.
 #[test]
@@ -311,14 +263,14 @@ fn engine_check_names_a_missing_script_module() {
         said_ok.contains("0 errors: blaze check") && !said_ok.lines().any(|line| line.contains("`made`")),
         "self-compiled build.rs did not reach #[cfg(from_script)]:\n{said_ok}"
     );
-    let published = home_ok.join(".blaze/v2/build-script/modules");
+    let published = home_ok.join(blaze_paths::home::BUILD_SCRIPT_MODULES);
     assert!(
         std::fs::read_dir(&published)
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
-            .any(|e| e.path().join("module.wasm").is_file()),
-        "expected self-compiled wasm64 build-script module in {}",
+            .any(|e| e.path().join("script.bin").is_file()),
+        "expected self-compiled native build-script binary in {}",
         published.display()
     );
 
@@ -375,6 +327,7 @@ close($report) or die "close jobs report: $!";
     for word in ["check"] {
         let base = fresh_home(&format!("native_jobs_{word}"), true);
         let home = base.join("home").canonicalize().expect("the temporary home");
+        let store = home.join(blaze_paths::home::ROOT);
         let ws = base.join("ws");
         std::fs::create_dir_all(ws.join("src")).unwrap();
         std::fs::create_dir_all(ws.join("cc/src")).unwrap();
@@ -404,15 +357,12 @@ dependencies = [\"cc\"]
         std::fs::write(ws.join("src/lib.rs"), "").unwrap();
         std::fs::write(ws.join("build.rs"), "fn main() {}\n").unwrap();
 
-        let store = home.join(".blaze/v2");
-        let module = store.join("build-script/modules/sha3-asm-jobs");
-        std::fs::create_dir_all(&module).unwrap();
         let files = blaze_proc_macro::script_unit::script_files_digest(&ws, "build.rs").expect("sha3-asm files digest");
-        std::fs::write(
-            module.join("identity"),
-            format!("{}\nname sha3-asm\nversion 0.1.0\nfeatures \nfiles {files}\ntarget aarch64-apple-darwin\n", blaze_proc_macro::script_unit::NATIVE_MODULE_HEADER),
-        )
-        .unwrap();
+        let identity = format!("{}\nname sha3-asm\nversion 0.1.0\nfeatures \nfiles {files}\ntarget aarch64-apple-darwin\n", blaze_proc_macro::script_unit::NATIVE_MODULE_HEADER);
+        let dir = blaze_proc_macro::module::sha256_hex(identity.as_bytes());
+        let module = home.join(blaze_paths::home::BUILD_SCRIPT_MODULES).join(&dir);
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join("identity"), &identity).unwrap();
         let program = module.join("script.bin");
         std::fs::write(&program, PROBE).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -435,4 +385,227 @@ dependencies = [\"cc\"]
         std::fs::remove_dir_all(base).expect("remove the temporary checkout and home");
     }
     println!("the native path saw NUM_JOBS=16 and all 15 FIFO tokens, and the dropped jobserver was caught");
+}
+
+/// Issue #2988 + Rule-54 sibling sweep:
+/// 1. Direct `[build-dependencies]` crate (`c-dep`) with a C `build.rs` receives the pinned clang
+///    `CC`/`AR` toolchain and Step-A deterministic env (`LANG=C`, `LC_ALL=C`, `SOURCE_DATE_EPOCH=0`,
+///    `TZ=UTC0`, `ZERO_AR_DATE=1`), compiles and archives `libmath2988.a`, and links into the
+///    parent crate's `build.rs`.
+/// 2. Transitive `[build-dependencies]` -> `[dependencies]` (`app` -> `mid-dep` -> `c-dep`).
+/// 3. Proc-macro crate whose `[dependencies]` includes a C build-script crate (`pm-with-c` -> `c-dep`).
+#[cfg(all(feature = "sandbox", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn build_dep_and_proc_macro_c_scripts_receive_clang_toolchain_and_deterministic_env() {
+    let base = fresh_home("issue_2988_build_dep_c_toolchain", true);
+    let home = base.join("home").canonicalize().expect("canonical temp home");
+    let ws = base.join("ws");
+
+    let files: [(&str, &str); 13] = [
+        (
+            "Cargo.toml",
+            r#"[workspace]
+members = ["c-dep", "mid-dep", "pm-with-c", "app"]
+resolver = "2"
+"#,
+        ),
+        (
+            "Cargo.lock",
+            r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "mid-dep",
+ "pm-with-c",
+]
+
+[[package]]
+name = "c-dep"
+version = "0.1.0"
+
+[[package]]
+name = "mid-dep"
+version = "0.1.0"
+dependencies = [
+ "c-dep",
+]
+
+[[package]]
+name = "pm-with-c"
+version = "0.1.0"
+dependencies = [
+ "c-dep",
+]
+"#,
+        ),
+        (
+            "c-dep/Cargo.toml",
+            r#"[package]
+name = "c-dep"
+version = "0.1.0"
+edition = "2024"
+"#,
+        ),
+        (
+            "c-dep/src/math.c",
+            "int blaze_issue_2988_add(int a, int b) { return a + b + 42; }\n",
+        ),
+        (
+            "c-dep/build.rs",
+            r#"use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    // Verify Step-A build-script determinism env inside a dependency build script.
+    for (k, want) in [
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("SOURCE_DATE_EPOCH", "0"),
+        ("TZ", "UTC0"),
+        ("ZERO_AR_DATE", "1"),
+    ] {
+        let got = env::var(k).unwrap_or_else(|_| panic!("missing deterministic env {k}"));
+        assert_eq!(got, want, "unexpected {k}={got}");
+    }
+
+    let cc = env::var("CC").expect("CC must point to pinned clang shelf");
+    let ar = env::var("AR").expect("AR must point to pinned llvm-ar shelf");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let src = manifest_dir.join("src/math.c");
+    let obj = out_dir.join("math.o");
+    let lib = out_dir.join("libmath2988.a");
+
+    let mut cc_cmd = Command::new(&cc);
+    if let Ok(cflags) = env::var("CFLAGS") {
+        for flag in cflags.split_whitespace() {
+            cc_cmd.arg(flag);
+        }
+    }
+    let status = cc_cmd
+        .args(["-c", src.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status()
+        .expect("spawn pinned CC");
+    assert!(status.success(), "pinned CC failed: {status}");
+
+    let status = Command::new(&ar)
+        .args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()])
+        .status()
+        .expect("spawn pinned AR");
+    assert!(status.success(), "pinned AR failed: {status}");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=math2988");
+}
+"#,
+        ),
+        (
+            "c-dep/src/lib.rs",
+            r#"unsafe extern "C" {
+    fn blaze_issue_2988_add(a: i32, b: i32) -> i32;
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    unsafe { blaze_issue_2988_add(a, b) }
+}
+"#,
+        ),
+        (
+            "mid-dep/Cargo.toml",
+            r#"[package]
+name = "mid-dep"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+c-dep = { path = "../c-dep" }
+"#,
+        ),
+        (
+            "mid-dep/src/lib.rs",
+            "pub fn compute(x: i32) -> i32 { c_dep::add(x, 100) }\n",
+        ),
+        (
+            "pm-with-c/Cargo.toml",
+            r#"[package]
+name = "pm-with-c"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+c-dep = { path = "../c-dep" }
+"#,
+        ),
+        (
+            "pm-with-c/src/lib.rs",
+            r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn c_sum(_input: TokenStream) -> TokenStream {
+    let val = c_dep::add(7, 8);
+    val.to_string().parse().expect("valid integer token")
+}
+"#,
+        ),
+        (
+            "app/Cargo.toml",
+            r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+mid-dep = { path = "../mid-dep" }
+
+[dependencies]
+pm-with-c = { path = "../pm-with-c" }
+"#,
+        ),
+        (
+            "app/build.rs",
+            r#"fn main() {
+    for (k, want) in [
+        ("LANG", "C"),
+        ("LC_ALL", "C"),
+        ("SOURCE_DATE_EPOCH", "0"),
+        ("TZ", "UTC0"),
+        ("ZERO_AR_DATE", "1"),
+    ] {
+        let got = std::env::var(k).unwrap_or_else(|_| panic!("missing deterministic env {k}"));
+        assert_eq!(got, want, "unexpected {k}={got}");
+    }
+    let val = mid_dep::compute(5);
+    println!("cargo:rustc-env=FROM_C_BUILD_DEP={val}");
+}
+"#,
+        ),
+        (
+            "app/src/lib.rs",
+            r#"#[test]
+fn build_dep_and_proc_macro_link_c_dep_with_deterministic_env() {
+    assert_eq!(env!("FROM_C_BUILD_DEP"), "147");
+    assert_eq!(pm_with_c::c_sum!(), 57);
+}
+"#,
+        ),
+    ];
+    for (path, text) in files {
+        let at = ws.join(path);
+        std::fs::create_dir_all(at.parent().expect("parent dir")).expect("create parent");
+        std::fs::write(&at, text).expect("write fixture file");
+    }
+
+    let (_, ok, said) = run_with_args(&ws, &home, "test", &["-p", "app", "--lib", "--workers", "2"]);
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        ok && said.contains("1 passed, 0 failed"),
+        "expected build-dep + proc-macro C archive test to pass:\n{said}"
+    );
 }

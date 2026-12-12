@@ -1,4 +1,4 @@
-//! The result record and the `Flaky` finding (docs/v2/plan/design/test.md, "End state", piece
+//! The result record and the `Flaky` finding (docs/plan/design/test.md, "End state", piece
 //! 4; rules 25, 26 and 3): every value round-trips to equal bytes; every cut of a record is a
 //! typed refusal; a failure is filed beside a pass at one address, both stay readable, and the
 //! pair is exactly one `Flaky` finding, never a retry.
@@ -7,14 +7,12 @@
 //! `test sim::result::every_result_round_trips ... ok`,
 //! `test sim::result::every_cut_of_a_record_is_refused ... ok`,
 //! `test sim::result::a_failure_beside_a_pass_is_one_flaky_finding ... ok`.
-
-
 use super::key;
 use crate::plan::{Address, Failure, NotKept};
 use crate::postings::FnName;
 use crate::result::{
-    AtAddress, Captured, Ended, FLAKY_RULE, FileError, Filing, Finding, Flaky, OUTPUT_CAP, Passed, Place, Refusal,
-    ResultError, Slot, TEXT_CAP, Verdict, file, flaky, open,
+    AtAddress, Captured, Ended, FLAKY_RULE, FileError, Filing, Finding, Flaky, OUTPUT_CAP, PASS_LEN, Passed, Place,
+    Refusal, ResultError, Slot, TEXT_CAP, VERSION, Verdict, file, flaky, open,
 };
 use crate::{CheckoutKey, Nanos, TestId};
 
@@ -29,7 +27,7 @@ const fn key_const(n: u8) -> [u8; 32] {
 }
 
 fn pass(run: u64, kept: Result<(), NotKept>) -> Passed {
-    Passed { run: CheckoutKey(key(run)), micros: 1_234, kept }
+    Passed { run: CheckoutKey(key(run)), micros: 1_234, kept, output: None }
 }
 
 fn failed<'r>(run: u64, ended: Ended<'r>, output: Captured<'r>) -> Verdict<'r> {
@@ -40,6 +38,7 @@ fn failed<'r>(run: u64, ended: Ended<'r>, output: Captured<'r>) -> Verdict<'r> {
 /// with no output, a short output and an output over the cap.
 fn table<'r>(short: &'r [u8], long: &'r [u8], refused: &'r str) -> Vec<Verdict<'r>> {
     let mut out = vec![Verdict::Pass(pass(1, Ok(())))];
+    out.push(Verdict::Pass(Passed { output: Some(key(5)), ..pass(1, Ok(())) }));
     for why in [
         NotKept::Clock,
         NotKept::Network,
@@ -77,15 +76,28 @@ fn table<'r>(short: &'r [u8], long: &'r [u8], refused: &'r str) -> Vec<Verdict<'
     out
 }
 
-/// A record is read back as the value written, and writes the same bytes again (rule 26).
+/// A pass keeps its optional capture and a failure keeps its local metadata. Reopening and
+/// writing either record again gives the same bytes (rule 26).
 #[test]
 fn every_result_round_trips() {
+    assert_eq!(VERSION, 3);
+    assert_eq!(PASS_LEN, 16);
     let long = vec![b'y'; OUTPUT_CAP + 1_000];
     let refused = "/Users/someone/.ssh/known_hosts";
     for value in table(b"hello\n\xff", &long, refused) {
         let bytes = value.encode(blaze_own::testing::heap().alloc()).expect("a table value encodes");
         let opened = open(bytes.as_slice()).expect("written bytes open");
-        assert_eq!(opened, value);
+        match value {
+            Verdict::Pass(p) => {
+                if p.output.is_none() {
+                    assert_eq!(bytes.len(), PASS_LEN);
+                }
+                assert_eq!(opened, Verdict::Pass(Passed { output: p.output, ..Passed::canonical(p.kept) }));
+            }
+            Verdict::Fail(_) => {
+                assert_eq!(opened, value);
+            }
+        }
         let again = opened.encode(blaze_own::testing::heap().alloc()).expect("an opened value encodes");
         assert_eq!(again.as_slice(), bytes.as_slice());
     }
@@ -102,8 +114,8 @@ fn every_result_round_trips() {
     assert_eq!(crate::result::capped(&huge).len(), TEXT_CAP);
 }
 
-/// Every prefix of every record is refused as too short or of the wrong length, never read as
-/// another value; a byte its form does not allow is refused by its place.
+/// Every prefix and suffix extension of every record is refused, and a byte its form does
+/// not allow is refused by its place.
 #[test]
 fn every_cut_of_a_record_is_refused() {
     let long = vec![b'y'; OUTPUT_CAP + 10];
@@ -118,23 +130,26 @@ fn every_cut_of_a_record_is_refused() {
                 bytes.len()
             );
         }
-        // One more byte is the wrong length too.
         let mut more = bytes.to_vec();
         more.push(0);
         assert!(matches!(open(&more), Err(ResultError::Length { .. })));
     }
-    // Padding that is not zero, an unknown kind, an unknown reason: each named by its byte.
+    // Unknown kind, kept reason, or output tag, and nonzero padding are named by byte.
     let pass = Verdict::Pass(pass(1, Ok(()))).encode(blaze_own::testing::heap().alloc()).expect("a pass encodes");
+    assert_eq!(pass.len(), PASS_LEN);
     let mut bad = pass.as_slice().to_vec();
-    bad[60] = 1;
-    assert_eq!(open(&bad), Err(ResultError::NotZero { at: 60 }));
+    bad[10] = 2;
+    assert_eq!(open(&bad), Err(ResultError::Tag { at: 10, byte: 2 }));
+    let mut bad = pass.as_slice().to_vec();
+    bad[15] = 1;
+    assert_eq!(open(&bad), Err(ResultError::NotZero { at: 15 }));
     let mut bad = pass.as_slice().to_vec();
     bad[8] = 2;
     assert_eq!(open(&bad), Err(ResultError::Tag { at: 8, byte: 2 }));
     let mut bad = pass.as_slice().to_vec();
     // 9: one past the last reason (`NotKept::Untraced` is 8).
-    bad[56] = 9;
-    assert_eq!(open(&bad), Err(ResultError::Tag { at: 56, byte: 9 }));
+    bad[9] = 9;
+    assert_eq!(open(&bad), Err(ResultError::Tag { at: 9, byte: 9 }));
     // A signal number on a panic is a field its ending does not use.
     let panic = failed(3, Ended::DidNotPanic, Captured::NONE).encode(blaze_own::testing::heap().alloc()).expect("a failure encodes");
     let mut bad = panic.as_slice().to_vec();
@@ -185,7 +200,7 @@ impl Store {
 /// `Flaky` finding naming the two runs"; rule 3: nothing is retried.
 #[test]
 fn a_failure_beside_a_pass_is_one_flaky_finding() {
-    let passed = pass(1, Ok(()));
+    let passed = Passed::KEPT;
     let first = failed(2, Ended::Panicked { message: "boom", at: None }, Captured::of([1; 32], b"first\n"));
     let second = failed(3, Ended::Signal { number: 11 }, Captured::of([2; 32], b"second\n"));
     let expected = Finding {
@@ -195,7 +210,7 @@ fn a_failure_beside_a_pass_is_one_flaky_finding() {
         flaky: Flaky {
             test: TEST,
             address: ADDRESS,
-            passed: CheckoutKey(key(1)),
+            passed: CheckoutKey([0; 32]),
             failed: CheckoutKey(key(2)),
             why: Failure::Panicked,
         },
@@ -237,7 +252,7 @@ fn a_failure_beside_a_pass_is_one_flaky_finding() {
     assert_eq!(
         words,
         "test 0b00000000000000 passed and failed at address 2a00000000000000: it passed on checkout \
-         0100000000000000 and panicked on checkout 0200000000000000, so its result rests on something its \
+         0000000000000000 and panicked on checkout 0200000000000000, so its result rests on something its \
          asks do not name"
     );
 }

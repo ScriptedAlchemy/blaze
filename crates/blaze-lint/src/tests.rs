@@ -1,46 +1,109 @@
 //! The rules on written cases and their look-alikes, the fix round trip, the item-alone
 //! property over generated files, and planted bugs those checks must catch.
 
-use alloc::collections::BTreeSet;
-use alloc::format;
-use alloc::string::{String as StdString, ToString};
-use alloc::vec;
-use alloc::vec::Vec as StdVec;
+use core::fmt::{Arguments, Write};
 
 use blaze_file_items::outline;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{String as OwnString};
+use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard};
+use blaze_own::cap::{BTreeSet, String, Vec};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_surface::Edition;
 
-use crate::matcher::{LIVE, Live, NO_SEQ, Pattern, Trie, nodes_for};
-use crate::sequences::{OTHER, PATTERNS, TRIE};
+use bstd::automaton::{TokenDfa, TokenDfaDims, TokenPattern, compile_token_dfa, token_dfa_dims};
+use crate::rules::tests::{Rows, message};
+use crate::dup::{CloneKind, HealthKind, HealthLimits, analyze_health, find_duplicates, fingerprint_file};
+use crate::pgo::{
+    AdviceKind, EffectiveLevel, FnSpan, Heat, HotSite, JitObservation, JitTelemetryKind, PgoHints,
+    PgoPolicy, rank_findings, suggest_from_jit, suggest_from_pgo,
+};
+use crate::sequences::{DFA_STATES, LIVE, OTHER, PATTERNS, SEQ_DFA};
 use crate::{
-    ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
+    ALLOWED_STATICS, CrateMarks, FileMarks, FixError, Findings, Levels, LevelSet, Level, OwnHeads, RootMarks, Rule, RuleSet, Scope, Span, Step, Template, TestBits, Unit, Units, Variants, apply,
     apply_all, is_hermetic_path, lint, lint_in, show_message, statics_of_path,
 };
 
 const FILE: Scope = Scope::file(TestBits::NONE, false, false);
 
 /// What `rules` finds in `text` linted as one unit: each finding's kind and range text.
-fn found<'t>(rules: &RuleSet, text: &'t str, scope: Scope) -> StdVec<(&'static str, &'t str)> {
+fn found<'t>(rules: &RuleSet, text: &'t str, scope: Scope) -> Rows<(&'static str, &'t str)> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope };
     match lint(rules, &unit, alloc, &mut out) {
-        Ok(_) => out.list.iter().map(|f| (f.template.kind(), f.range.of(text))).collect(),
+        Ok(_) => Rows::from_iter(out.list.iter().map(|f| (f.template.kind(), f.range.of(text)))),
         Err(error) => panic!("lint refused {text:?}: {error:?}"),
     }
 }
 
 /// The kinds `rule` finds in `text`, in order.
-fn kinds(rule: Rule, text: &str) -> StdVec<&'static str> {
-    found(&RuleSet::only(&[rule]), text, FILE).into_iter().map(|(kind, _)| kind).collect()
+fn kinds(rule: Rule, text: &str) -> Rows<&'static str> {
+    Rows::from_iter(found(&RuleSet::only(&[rule]), text, FILE).iter().map(|&(kind, _)| kind))
 }
 
 fn none(rule: Rule, texts: &[&str]) {
     for text in texts {
-        assert_eq!(kinds(rule, text), StdVec::<&str>::new(), "{} fired on {text:?}", rule.name());
+        assert_eq!(kinds(rule, text), [], "{} fired on {text:?}", rule.name());
+    }
+}
+
+fn fixture_text(args: Arguments<'_>) -> FixedString<4096> {
+    let mut text = FixedString::new();
+    text.write_fmt(args).expect("fixture text fits its buffer");
+    text
+}
+
+#[test]
+fn walk_visits_every_token_once() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scratch = crate::Scratch::new_in(alloc);
+    let mut out = Findings::new_in(alloc);
+    let text = concat!(
+        "use api::{Used, Unused};\n",
+        "mod m {\n",
+        "    use api::{Thing, Missing};\n",
+        "    fn cached_child() {}\n",
+        "    fn demo(io: &Io, thing: Thing) {\n",
+        "        let mut n = 0; bump(&uniq n);\n",
+        "        let a = Vec::new(); let b = Vec::new(); let c = Vec::new();\n",
+        "        for x in thing { if a.contains(x) { handle.send(x); } }\n",
+        "        Used::call();\n",
+        "    }\n",
+        "    fn kernel(t: Thread, w: u32) { let i = t.global().y * w + t.global().x; }\n",
+        "}\n",
+    );
+    let child = "fn cached_child() {}";
+    let start = text.find(child).unwrap() as u32;
+    let holes = [Span::new(start, start + child.len() as u32)];
+    let unit = Unit { text, holes: &holes, scope: FILE };
+    let variants = Variants::new_in(alloc);
+    let item = crate::lint_in_scratch(&RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut out).unwrap();
+    assert!(item.tokens > 0);
+    assert_eq!(item.walk_visits, item.tokens as usize + holes.len());
+    for rule in [Rule::MutForUniqBorrow, Rule::IoRef, Rule::ParallelVecs, Rule::LinearInLoop, Rule::RawThreadMath] {
+        assert!(out.list.iter().any(|finding| finding.template.rule() == rule), "missing {}", rule.name());
+    }
+
+    let file = with alloc = alloc {
+        crate::engine::run_file_imports(text, FILE, &mut scratch, &mut out).unwrap()
+    };
+    assert!(file.tokens > item.tokens);
+    assert_eq!(file.walk_visits, file.tokens as usize);
+    assert!(out.list[file.findings.from as usize..file.findings.to as usize]
+        .iter().any(|finding| finding.template.rule() == Rule::UnusedImport));
+
+    // Keep both entry points free of the retired full-stream dispatch paths.
+    let engine = include_str!("engine.rs");
+    let rules = include_str!("rules.rs");
+    for retired in [
+        "mut_for_uniq_borrow_pass(",
+        "io_ref_pass(",
+        "unused_import_pass(",
+        "parallel_vecs_pass(",
+        "linear_in_loop_pass(",
+        "run_residual(",
+    ] {
+        assert!(!engine.contains(retired) && !rules.contains(retired), "legacy scan: {retired}");
     }
 }
 
@@ -331,9 +394,9 @@ fn fix_count(rule: Rule, text: &str) -> usize {
 
 #[test]
 fn dbg_fix_keeps_the_value() {
-    assert_eq!(fixed("fn f() { let a = dbg!(g(1)); }"), "fn f() { let a = g(1); }");
-    assert_eq!(fixed("fn f() { let n = dbg!(a.len()?); }"), "fn f() { let n = a.len()?; }");
-    assert_eq!(fixed("fn f() { let v = dbg!(vec_in![al; 1]); }"), "fn f() { let v = vec_in![al; 1]; }");
+    assert_eq!(fixed("fn f() { let a = dbg!(g(1)); }").as_str(), "fn f() { let a = g(1); }");
+    assert_eq!(fixed("fn f() { let n = dbg!(a.len()?); }").as_str(), "fn f() { let n = a.len()?; }");
+    assert_eq!(fixed("fn f() { let v = dbg!(vec_in![al; 1]); }").as_str(), "fn f() { let v = vec_in![al; 1]; }");
     // A place would be moved by the macro and borrowed without it; an operator would bind to
     // its neighbours; a turbofish is not read: each is found, none fixed.
     for text in [
@@ -398,11 +461,11 @@ fn ambient_hasher() {
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&only, &unit, alloc, &mut out).is_ok());
-    let mut said = StdVec::new();
+    let mut said = Rows::new();
     for finding in out.list.iter() {
-        let mut line = OwnString::new_in(alloc);
+        let mut line = FixedString::<2048>::new();
         show_message(&only, text, &out, finding, &mut line);
-        said.push(line.as_str().to_string());
+        said.push(line);
     }
     assert!(said.iter().any(|s| s.contains("Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(n) })")), "{said:?}");
 }
@@ -439,7 +502,7 @@ fn a_std_table_path_is_one_finding() {
 
 /// `variant-count`'s findings in `text` (one unit, its whole file): kind, range text, and the
 /// text after its fixes are applied.
-fn counted(text: &str) -> (StdVec<(&'static str, &str)>, StdString) {
+fn counted(text: &str) -> (Rows<(&'static str, &str)>, FixedString<4096>) {
     let only = RuleSet::only(&[Rule::VariantCount]);
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
@@ -447,28 +510,21 @@ fn counted(text: &str) -> (StdVec<(&'static str, &str)>, StdString) {
     if let Err(error) = lint(&only, &unit, alloc, &mut out) {
         panic!("lint refused {text:?}: {error:?}");
     }
-    let found = out.list.iter().map(|f| (f.template.kind(), f.range.of(text))).collect();
+    let found = Rows::from_iter(out.list.iter().map(|f| (f.template.kind(), f.range.of(text))));
     match apply_all(text, &out, alloc) {
-        Ok(new) => (found, new.as_str().to_string()),
+        Ok(new) => (found, copy_fixed_text(new, alloc)),
         Err(error) => panic!("fixes refused on {text:?}: {error:?}"),
     }
 }
 
 /// `variant-count`'s messages in `text`.
-fn count_messages(text: &str) -> StdVec<StdString> {
+fn count_messages(text: &str) -> Rows<FixedString<1024>> {
     let only = RuleSet::only(&[Rule::VariantCount]);
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&only, &unit, alloc, &mut out).is_ok());
-    out.list
-        .iter()
-        .map(|finding| {
-            let mut line = OwnString::new_in(alloc);
-            show_message(&only, text, &out, finding, &mut line);
-            line.as_str().to_string()
-        })
-        .collect()
+    Rows::from_iter(out.list.iter().map(|finding| message(&only, text, &out, finding)))
 }
 
 const KIND: &str = "enum Kind {\n    A,\n    B(u8),\n    #[default]\n    C { x: u8 } ,\n}\n";
@@ -476,32 +532,32 @@ const KIND: &str = "enum Kind {\n    A,\n    B(u8),\n    #[default]\n    C { x: 
 #[test]
 fn variant_count_finds_the_three_positions() {
     // (a) a `const`'s whole initializer, fixed.
-    let text = format!("{KIND}pub const KINDS: usize = 3;\n");
+    let text = fixture_text(format_args!("{KIND}pub const KINDS: usize = 3;\n"));
     let (found, fixed) = counted(&text);
     assert_eq!(found, [("count", "3")]);
-    assert_eq!(fixed, format!("{KIND}pub const KINDS: usize = core::mem::variant_count::<Kind>();\n"));
-    let text = format!("{KIND}static S: usize = 0x3;\n");
+    assert_eq!(fixed, fixture_text(format_args!("{KIND}pub const KINDS: usize = core::mem::variant_count::<Kind>();\n")));
+    let text = fixture_text(format_args!("{KIND}static S: usize = 0x3;\n"));
     assert_eq!(counted(&text).0, [("count", "0x3")]);
     // (b) an array type's and a repeat's length, both `usize`, both fixed.
-    let text = format!("{KIND}fn f() -> [u8; 3] {{\n    [0; 3_usize]\n}}\n");
+    let text = fixture_text(format_args!("{KIND}fn f() -> [u8; 3] {{\n    [0; 3_usize]\n}}\n"));
     let (found, fixed) = counted(&text);
     assert_eq!(found, [("count", "3"), ("count", "3_usize")]);
     assert_eq!(
         fixed,
-        format!("{KIND}fn f() -> [u8; core::mem::variant_count::<Kind>()] {{\n    [0; core::mem::variant_count::<Kind>()]\n}}\n")
+        fixture_text(format_args!("{KIND}fn f() -> [u8; core::mem::variant_count::<Kind>()] {{\n    [0; core::mem::variant_count::<Kind>()]\n}}\n"))
     );
     // (c) a range's end: found, not fixed (its type is not known from text).
-    let text = format!("{KIND}fn f() {{\n    for i in 0..3 {{}}\n    let s = &v[..0b11];\n}}\n");
+    let text = fixture_text(format_args!("{KIND}fn f() {{\n    for i in 0..3 {{}}\n    let s = &v[..0b11];\n}}\n"));
     let (found, fixed) = counted(&text);
     assert_eq!(found, [("count", "3"), ("count", "0b11")]);
     assert_eq!(fixed, text);
     // A `u32` constant and a suffixed literal are found, not fixed: the call is a `usize`.
-    let text = format!("{KIND}const N: u32 = 3;\nconst M: usize = 3u8;\n");
+    let text = fixture_text(format_args!("{KIND}const N: u32 = 3;\nconst M: usize = 3u8;\n"));
     let (found, fixed) = counted(&text);
     assert_eq!(found, [("count", "3"), ("count", "3u8")]);
     assert_eq!(fixed, text);
     // Test code is not exempt: a stale count is stale there too.
-    let text = format!("{KIND}#[cfg(test)]\nmod t {{\n    use super::*;\n    #[test]\n    fn t() {{ let a = [0; 3]; }}\n}}\n");
+    let text = fixture_text(format_args!("{KIND}#[cfg(test)]\nmod t {{\n    use super::*;\n    #[test]\n    fn t() {{ let a = [0; 3]; }}\n}}\n"));
     assert_eq!(counted(&text).0, [("count", "3")]);
 }
 
@@ -527,7 +583,7 @@ fn variant_count_is_silent_off_its_positions() {
         // An enum inside an attribute or a macro body is no fact.
         "macro_rules! m { () => { enum K { A, B, C } } }\nconst N: usize = 3;",
     ] {
-        assert_eq!(counted(case).0, StdVec::<(&str, &str)>::new(), "variant-count fired on {case:?}");
+        assert_eq!(counted(case).0, [], "variant-count fired on {case:?}");
     }
 }
 
@@ -537,12 +593,12 @@ fn variant_count_names_each_enum_and_fixes_only_by_a_bare_name() {
     let text = "enum A { X, Y, Z }\nenum B { P, Q, R }\nconst N: usize = 3;\n";
     let (found, fixed) = counted(text);
     assert_eq!(found, [("count-many", "3")]);
-    assert_eq!(fixed, text);
+    assert_eq!(fixed.as_str(), text);
     let said = count_messages(text);
     assert!(said[0].starts_with("`3` is the number of variants of `A`, `B`: if it counts one of them"), "{said:?}");
     // The one enum of the count, its message and fix.
-    let said = count_messages(&format!("{KIND}pub const KINDS: usize = 3;\n"));
-    assert_eq!(said, [
+    let said = count_messages(&fixture_text(format_args!("{KIND}pub const KINDS: usize = 3;\n")));
+    assert_eq!(Rows::from_iter(said.iter().map(FixedString::as_str)), [
         "`3` is the number of variants of `Kind`: write `core::mem::variant_count::<Kind>()` (feature `variant_count`) so a \
          new variant cannot leave it stale"
     ]);
@@ -550,17 +606,21 @@ fn variant_count_names_each_enum_and_fixes_only_by_a_bare_name() {
     let text = "mod m {\n    pub enum K { A, B, C }\n}\nconst N: usize = 3;\n";
     let (found, fixed) = counted(text);
     assert_eq!(found, [("count", "3")]);
-    assert_eq!(fixed, text);
+    assert_eq!(fixed.as_str(), text);
     assert!(count_messages(text)[0].contains("not fixed: `K` is in another module"), "{:?}", count_messages(text));
     // In the same module, nested: fixed.
     let text = "mod m {\n    pub enum K { A, B, C }\n    fn f() -> [u8; 3] { g() }\n}\n";
-    assert_eq!(counted(text).1, "mod m {\n    pub enum K { A, B, C }\n    fn f() -> [u8; core::mem::variant_count::<K>()] { g() }\n}\n");
+    assert_eq!(counted(text).1.as_str(), "mod m {\n    pub enum K { A, B, C }\n    fn f() -> [u8; core::mem::variant_count::<K>()] { g() }\n}\n");
     // In a function body: not reached by a bare name from the module.
     let text = "fn f() {\n    enum K { A, B, C }\n}\nconst N: usize = 3;\n";
-    assert_eq!(counted(text), (vec![("count", "3")], text.to_string()));
+    let (found, fixed) = counted(text);
+    assert_eq!(found, [("count", "3")]);
+    assert_eq!(fixed.as_str(), text);
     // Generic: not fixed.
     let text = "enum K<T> { A(T), B, C }\nconst N: usize = 3;\n";
-    assert_eq!(counted(text), (vec![("count", "3")], text.to_string()));
+    let (found, fixed) = counted(text);
+    assert_eq!(found, [("count", "3")]);
+    assert_eq!(fixed.as_str(), text);
 }
 
 /// The enum and the literal are different units: the file's fact joins them, and the literal's
@@ -576,9 +636,10 @@ fn variant_count_reads_the_file_and_keys_the_unit() {
             Err(error) => panic!("{error:?}"),
         };
         let mut out = Findings::new_in(alloc);
-        let mut scratch = blaze_own::AVec::new_in(alloc);
-        let mut by_unit = StdVec::new();
+        let mut scratch = Vec::new();
+        let mut by_unit = Rows::new();
         let linted = units.lint_all(&rules, text, FILE, alloc, &mut out, &mut scratch, |done| by_unit.push(done.findings.len()));
+        with alloc = alloc { scratch.free(); }
         assert!(linted.is_ok(), "{linted:?}");
         let variants = match Variants::gather(text, alloc) {
             Ok(variants) => variants,
@@ -593,7 +654,7 @@ fn variant_count_reads_the_file_and_keys_the_unit() {
             variants.unit_key(plan.base, plan.end - plan.base, units.holes_of(u))
         };
         let others_none = (0..units.list.len()).filter(|u| *u != at).all(|u| key(u).is_none());
-        let found: StdVec<&'static str> = out.list.iter().map(|f| f.template.kind()).collect();
+        let found = Rows::from_iter(out.list.iter().map(|f| f.template.kind()));
         (found, by_unit[at], key(at), others_none)
     };
     let three = "enum Kind { A, B, C }\npub const KINDS: usize = 3;\n";
@@ -626,10 +687,16 @@ fn variant_count_runs_from_suggest_up() {
     assert_eq!(Template::HasherDefault.rule(), Rule::AmbientHasher);
 }
 
-/// The trie's size as the matcher's module doc states it: change both together.
+/// The compiled `bstd::automaton::TokenDfa` preserves the exact 292-state automaton while
+/// compressing the legacy 103.6 KB trie well inside the 16 KB L1 cache budget.
 #[test]
 fn the_rule_trie_has_the_nodes_its_doc_says() {
-    assert_eq!(nodes_for(&PATTERNS), 292);
+    assert_eq!(DFA_STATES, 292);
+    assert!(
+        core::mem::size_of_val(&SEQ_DFA) <= 16_384,
+        "SEQ_DFA footprint {} bytes exceeds 16 KB L1 cache budget",
+        core::mem::size_of_val(&SEQ_DFA)
+    );
 }
 
 #[test]
@@ -657,6 +724,8 @@ fn new_rules_are_off_until_named() {
         Rule::UnusedMut,
         Rule::HeapLeak,
         Rule::ParallelVecs,
+        Rule::ConstantTime,
+        Rule::UnprovenUnsafe,
     ] {
         assert!(!Step::Strict.rules().runs(rule), "{} runs in strict", rule.name());
         assert!(Step::Strict.rules().with(rule).runs(rule));
@@ -706,11 +775,11 @@ fn process_static() {
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&only, &unit, alloc, &mut out).is_ok());
-    let mut said = StdVec::new();
+    let mut said = Rows::new();
     for finding in out.list.iter() {
-        let mut line = OwnString::new_in(alloc);
+        let mut line = FixedString::<2048>::new();
         show_message(&only, text, &out, finding, &mut line);
-        said.push(line.as_str().to_string());
+        said.push(line);
     }
     assert!(said.len() == 1 && said[0].contains("holds `AtomicU64`") && said[0].contains("C3"), "{said:?}");
 }
@@ -724,7 +793,7 @@ fn allowed_statics_by_crate_and_name() {
     let core = FILE.with_file_facts(OwnHeads::NONE, statics_of_path("crates/blaze-core/src/run_signals.rs"));
     let trace = FILE.with_file_facts(OwnHeads::NONE, statics_of_path("crates/blaze-trace/src/record.rs"));
     let cli = FILE.with_file_facts(OwnHeads::NONE, statics_of_path("crates/blaze-cli/src/main.rs"));
-    let none = StdVec::<(&str, &str)>::new();
+    let none = [];
     // One of the three, in its crate: no finding.
     assert_eq!(found(&only, "static ASKED: Requests = Requests::new();\nstatic HELD: AtomicBool = AtomicBool::new(false);", core), none);
     assert_eq!(found(&only, "pub static PROFILE: Profile = Profile::new();", trace), none);
@@ -753,7 +822,7 @@ fn allowed_statics_by_crate_and_name() {
 fn own_module_heads_are_not_std() {
     let only = RuleSet::only(&[Rule::SansIoCore]);
     let in_file = |text: &'static str| found(&only, text, CORE.with_file_facts(OwnHeads::read(text), 0));
-    let none = StdVec::<(&str, &str)>::new();
+    let none = [];
     // Declared or imported from the crate: the head is the crate's module.
     assert_eq!(in_file("mod io;\nfn f() { let p = io::Plan::new(); }"), none);
     assert_eq!(in_file("use crate::machine::{fs, other};\nfn f() { fs::step(); }"), none);
@@ -811,11 +880,11 @@ fn sans_io_core() {
         "#[test]\nfn t() { std::fs::read(p); }",
         "#[cfg(test)]\nmod t {\n    fn t() { println!(\"x\"); }\n}",
     ] {
-        assert_eq!(core(text), StdVec::<(&str, &str)>::new(), "sans-io-core fired on {text:?}");
+        assert_eq!(core(text), [], "sans-io-core fired on {text:?}");
     }
     // Outside a core the same code is no finding: the rule reads the scope's mark.
     for text in ["use std::fs;", "fn f() { rx.recv(); println!(\"x\"); let t = Instant::now(); }"] {
-        assert_eq!(found(&only, text, FILE), StdVec::<(&str, &str)>::new(), "fired outside a core on {text:?}");
+        assert_eq!(found(&only, text, FILE), [], "fired outside a core on {text:?}");
     }
     // A child item of a core is in the core too.
     let text = "mod m {\n    fn g() {}\n}";
@@ -841,7 +910,7 @@ fn sans_io_core() {
 fn sans_io_use_groups() {
     let only = RuleSet::only(&[Rule::SansIoCore]);
     let core = |text| found(&only, text, CORE);
-    let none = StdVec::<(&str, &str)>::new();
+    let none = [];
     // Rooted in `core`, at any depth: no finding.
     assert_eq!(core("use core::{fmt, net::IpAddr};"), none);
     assert_eq!(core("use core::{alloc::Layout, net::{IpAddr, SocketAddr}};"), none);
@@ -872,7 +941,7 @@ fn sans_io_use_groups() {
 fn sans_io_core_rooted_bare_heads() {
     let only = RuleSet::only(&[Rule::SansIoCore]);
     let in_file = |text: &'static str| found(&only, text, CORE.with_file_facts(OwnHeads::read(text), 0));
-    let none = StdVec::<(&str, &str)>::new();
+    let none = [];
     assert_eq!(in_file("use core::net;\nfn f() { let a = net::IpAddr::V4(x); }"), none);
     assert_eq!(in_file("use core::{fmt, net};\nfn f() { let a = net::Ipv4Addr::LOCALHOST; }"), none);
     // From std, by a group too: reported at the import and at the head.
@@ -885,7 +954,7 @@ fn sans_io_core_rooted_bare_heads() {
 fn sans_io_core_os_ffi_exemption_and_blaze_sys_detection() {
     let only = RuleSet::only(&[Rule::SansIoCore]);
     let core = |text| found(&only, text, CORE);
-    let empty = StdVec::<(&str, &str)>::new();
+    let empty = [];
 
     // Regression: `crates/blaze-data/src/std_types.rs:52` imports `os::unix::ffi::OsStrExt`
     // inside `use super::std::{ .. }` for pure byte-slice conversion (zero syscalls / zero IO).
@@ -1002,25 +1071,25 @@ fn crate_levels_reach_every_file() {
     assert!(marks.no_std, "no_std is the crate root's");
     // Control: no deny at the root, the file is the step's (strict: advice; rust: not run).
     let plain = in_crate("#![no_std]\n\nmod fs_glue;\n", module);
-    assert_eq!(linted(plain, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_eq!(linted(plain, module, TestBits::NONE), []);
     assert_ne!(ambient(plain), Level::Error);
     // Test code is exempt under the deny: a `#![cfg(test)]` file, a file the driver scopes as
     // test (`tests/`, `tests.rs`, or declared by `#[cfg(test)] mod x;`), a `#[cfg(test)]` module.
-    assert_eq!(linted(marks, "#![cfg(test)]\nuse std::fs;\n", TestBits::NONE), StdVec::<(&str, &str)>::new());
-    assert_eq!(linted(marks, module, TestBits::CFG), StdVec::<(&str, &str)>::new());
-    assert_eq!(linted(marks, "#[cfg(test)]\nmod t {\n    use std::fs;\n}\n", TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_eq!(linted(marks, "#![cfg(test)]\nuse std::fs;\n", TestBits::NONE), []);
+    assert_eq!(linted(marks, module, TestBits::CFG), []);
+    assert_eq!(linted(marks, "#[cfg(test)]\nmod t {\n    use std::fs;\n}\n", TestBits::NONE), []);
     // A file its parent declares by `#[cfg(test)] mod x;` is test code with no attribute of its
     // own, and so is every file under it (removing `declared_test`'s arm of `RootMarks::scope`
     // flips both).
     let declared = RootMarks::read(root).inherited().in_test().under(RootMarks::read(module));
-    assert_eq!(linted(declared, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_eq!(linted(declared, module, TestBits::NONE), []);
     let below = declared.inherited().under(RootMarks::read(module));
-    assert_eq!(linted(below, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_eq!(linted(below, module, TestBits::NONE), []);
     assert_ne!(declared.key(), marks.key());
     // An integration test (`tests/it.rs`) is its own crate root: its marks are its own top's
     // (`RootMarks::read`), never the library's, so the library's deny does not reach it.
     let it = RootMarks::read(module);
-    assert_eq!(linted(it, module, TestBits::NONE), StdVec::<(&str, &str)>::new());
+    assert_eq!(linted(it, module, TestBits::NONE), []);
     assert_ne!(ambient(it), Level::Error);
     // The file's own level overrides the root's...
     let allowed = in_crate(root, "#![allow(blaze::std_use)]\nuse std::fs;\n");
@@ -1062,7 +1131,7 @@ fn crate_levels_reach_every_file() {
 fn lock_without_reason() {
     let rule = Rule::LockWithoutReason;
     let only = RuleSet::only(&[rule]);
-    let nothing = StdVec::<(&str, &str)>::new();
+    let nothing = [];
     // Each of D179's constructors, with no reason, is one finding over its path.
     assert_eq!(found(&only, "fn f() { let l = Lock::new(\"jobs\", 0); }", FILE), [("no-reason", "Lock::new")]);
     assert_eq!(kinds(rule, "fn f() { let a = Lock::unrecorded(0); let b = Lock::probed(p, 0); }"), ["no-reason", "no-reason"]);
@@ -1089,14 +1158,14 @@ fn lock_without_reason() {
     // The reason on the statement, the `static`, a struct literal's field, or the expression
     // statement: that construction has it, and the next one does not.
     let reason = "#[blaze::lock_exception(tried = \"published\", why = \"the queue is written by every worker\")]";
-    let stmt = format!("fn f() {{\n    {reason}\n    let l = Lock::new(\"q\", 0);\n    let m = Lock::new(\"m\", 0);\n}}");
+    let stmt = fixture_text(format_args!("fn f() {{\n    {reason}\n    let l = Lock::new(\"q\", 0);\n    let m = Lock::new(\"m\", 0);\n}}"));
     assert_eq!(found(&only, &stmt, FILE), [("no-reason", "Lock::new")]);
     assert_eq!(found(&only, &stmt, FILE).len(), 1);
-    let stat = format!("{reason}\nstatic L: Lock<u8> = Lock::new(\"l\", 0);");
+    let stat = fixture_text(format_args!("{reason}\nstatic L: Lock<u8> = Lock::new(\"l\", 0);"));
     assert_eq!(found(&only, &stat, FILE), nothing);
-    let field = format!("fn f() -> S {{\n    S {{\n        {reason}\n        jobs: RwLock::new(0),\n        done: RwLock::new(0),\n    }}\n}}");
+    let field = fixture_text(format_args!("fn f() -> S {{\n    S {{\n        {reason}\n        jobs: RwLock::new(0),\n        done: RwLock::new(0),\n    }}\n}}"));
     assert_eq!(kinds(rule, &field), ["no-reason"]);
-    let branch = format!("fn f() {{\n    {reason}\n    if c {{ a = Lock::new(\"a\", 0); }} else {{ a = Lock::new(\"b\", 0); }}\n    b = Lock::new(\"c\", 0);\n}}");
+    let branch = fixture_text(format_args!("fn f() {{\n    {reason}\n    if c {{ a = Lock::new(\"a\", 0); }} else {{ a = Lock::new(\"b\", 0); }}\n    b = Lock::new(\"c\", 0);\n}}"));
     assert_eq!(kinds(rule, &branch), ["no-reason"]);
     // Each shape, either order, a trailing comma, a raw string: well formed.
     for attr in [
@@ -1104,7 +1173,7 @@ fn lock_without_reason() {
         "#[blaze::lock_exception(why = \"x\", tried = \"claimed\",)]",
         "#[blaze::lock_exception(tried = \"published\", why = r#\"the \"why\"\"#)]",
     ] {
-        let text = format!("fn f() {{\n    {attr}\n    let l = Lock::new(\"l\", 0);\n}}");
+        let text = fixture_text(format_args!("fn f() {{\n    {attr}\n    let l = Lock::new(\"l\", 0);\n}}"));
         assert_eq!(found(&only, &text, FILE), nothing, "{attr}");
     }
     // A shape that is not one of the three, a `why` missing or empty, a key twice or another
@@ -1118,7 +1187,7 @@ fn lock_without_reason() {
         "#[blaze::lock_exception(tried = published, why = \"x\")]",
         "#[blaze::lock_exception]",
     ] {
-        let text = format!("fn f() {{\n    {attr}\n    let l = Lock::new(\"l\", 0);\n}}");
+        let text = fixture_text(format_args!("fn f() {{\n    {attr}\n    let l = Lock::new(\"l\", 0);\n}}"));
         assert_eq!(found(&only, &text, FILE), [("bad-reason", attr)], "{attr}");
     }
     // Another `blaze::` attribute, or the same name under another tool, is no reason.
@@ -1126,7 +1195,7 @@ fn lock_without_reason() {
     assert_eq!(kinds(rule, other), ["no-reason"]);
     // On an item: its child items have the reason too (the scope's `lock_reason`, in the key),
     // and a sibling after it does not.
-    let text = format!("{reason}\nfn new() {{}}\nfn other() {{}}");
+    let text = fixture_text(format_args!("{reason}\nfn new() {{}}\nfn other() {{}}"));
     let first = text.find("fn new").map_or(0, |at| at as u32);
     let second = text.find("fn other").map_or(0, |at| at as u32);
     let alloc = blaze_own::testing::heap().alloc();
@@ -1148,11 +1217,11 @@ fn lock_without_reason() {
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&only, &unit, alloc, &mut out).is_ok());
-    let mut said = StdVec::new();
+    let mut said = Rows::new();
     for finding in out.list.iter() {
-        let mut line = OwnString::new_in(alloc);
+        let mut line = FixedString::<2048>::new();
         show_message(&only, text, &out, finding, &mut line);
-        said.push(line.as_str().to_string());
+        said.push(line);
     }
     assert!(
         said.len() == 2
@@ -1163,12 +1232,12 @@ fn lock_without_reason() {
 }
 
 /// What `rules` finds in `text` with `holes` left out, as kinds and range texts.
-fn found_holed<'t>(rules: &RuleSet, text: &'t str, holes: &[Span]) -> StdVec<(&'static str, &'t str)> {
+fn found_holed<'t>(rules: &RuleSet, text: &'t str, holes: &[Span]) -> Rows<(&'static str, &'t str)> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes, scope: FILE };
     match lint(rules, &unit, alloc, &mut out) {
-        Ok(_) => out.list.iter().map(|f| (f.template.kind(), f.range.of(text))).collect(),
+        Ok(_) => Rows::from_iter(out.list.iter().map(|f| (f.template.kind(), f.range.of(text)))),
         Err(error) => panic!("lint refused {text:?}: {error:?}"),
     }
 }
@@ -1185,9 +1254,9 @@ fn sequences_skip_comments_but_not_holes() {
     let text = "fn f() {\n    todo\n    fn g() {}\n    !()\n}";
     let start = text.find("fn g").map_or(0, |at| at as u32);
     let hole = Span::new(start, start + "fn g() {}".len() as u32);
-    assert_eq!(found_holed(&undone, text, &[hole]), StdVec::<(&str, &str)>::new());
-    let blank = text.replace("fn g() {}", "         ");
-    assert_eq!(found(&undone, &blank, FILE).len(), 1);
+    assert_eq!(found_holed(&undone, text, &[hole]), []);
+    let blank = "fn f() {\n    todo\n             \n    !()\n}";
+    assert_eq!(found(&undone, blank, FILE).len(), 1);
 }
 
 // ---- the matcher against a scan per sequence ----------------------------------------------
@@ -1195,46 +1264,58 @@ fn sequences_skip_comments_but_not_holes() {
 /// Overlapping sequences over the symbols 0 to 3 (4 is in none, so it ends every match): one a
 /// prefix of another, one starting inside another, two equal, a run of one symbol, one as long
 /// as a sequence may be.
-const TEST_PATTERNS: [Pattern; 8] = [
-    Pattern::of(&[0, 1]),
-    Pattern::of(&[0, 0, 1]),
-    Pattern::of(&[0, 1, 2]),
-    Pattern::of(&[1, 0]),
-    Pattern::of(&[2]),
-    Pattern::of(&[0, 1]),
-    Pattern::of(&[3, 3, 3]),
-    Pattern::of(&[0, 1, 2, 0, 1, 2, 0, 1]),
+const TEST_PATTERNS: [TokenPattern; 8] = [
+    TokenPattern::of(&[0, 1]),
+    TokenPattern::of(&[0, 0, 1]),
+    TokenPattern::of(&[0, 1, 2]),
+    TokenPattern::of(&[1, 0]),
+    TokenPattern::of(&[2]),
+    TokenPattern::of(&[0, 1]),
+    TokenPattern::of(&[3, 3, 3]),
+    TokenPattern::of(&[0, 1, 2, 0, 1, 2, 0, 1]),
 ];
-static TEST_TRIE: Trie<{ nodes_for(&TEST_PATTERNS) }, 5, 8> = Trie::build(&TEST_PATTERNS);
+const TEST_DIMS: TokenDfaDims = token_dfa_dims::<5>(&TEST_PATTERNS);
+const TEST_CLASSES: usize = TEST_DIMS.classes;
+const TEST_STATES: usize = TEST_DIMS.states;
+const TEST_INTERIOR: usize = TEST_DIMS.interior;
+const TEST_COMB: usize = TEST_DIMS.comb;
+static TEST_DFA: TokenDfa<5, TEST_CLASSES, TEST_STATES, TEST_INTERIOR, TEST_COMB, 8> =
+    compile_token_dfa(&TEST_PATTERNS);
 
 /// A bug the matcher's control plants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MatchPlant {
     None,
-    /// The live states dropped before each symbol: only one-symbol sequences are found.
+    /// State reset to root before each symbol: only one-symbol sequences are found.
     RootOnly,
 }
 
-/// Every (sequence, first symbol, last symbol) the matcher finds in `syms`, sorted.
-fn matched<const N: usize, const S: usize, const Q: usize>(
-    trie: &Trie<N, S, Q>,
+/// Every (sequence, first symbol, last symbol) the DFA finds in `syms`, sorted.
+fn matched<
+    const A: usize,
+    const C: usize,
+    const S: usize,
+    const I: usize,
+    const B: usize,
+    const P: usize,
+>(
+    dfa: &TokenDfa<A, C, S, I, B, P>,
+    patterns: &[TokenPattern],
     syms: &[u8],
     plant: MatchPlant,
-) -> StdVec<(u16, u32, u32)> {
-    let mut live = Live::new();
-    let mut got = StdVec::new();
+) -> Vec<(u16, u32, u32)> using alloc: Alloc<'_> {
+    let mut state = 0u16;
+    let mut got = Vec::new();
     for (at, sym) in syms.iter().enumerate() {
         if plant == MatchPlant::RootOnly {
-            live = Live::new();
+            state = 0;
         }
-        live.step(trie, *sym, at as u32);
-        for state in 0..live.len() {
-            let (node, start) = live.state(state);
-            let mut seq = trie.first_end(node);
-            while seq != NO_SEQ {
-                got.push((seq, start, at as u32));
-                seq = trie.next_end(seq);
-            }
+        state = dfa.step(state, *sym);
+        if dfa.has_match(state) {
+            dfa.for_each_match(state, |seq| {
+                let len = patterns[seq as usize].len as usize;
+                got.push((seq, (at + 1 - len) as u32, at as u32));
+            });
         }
     }
     got.sort();
@@ -1242,8 +1323,8 @@ fn matched<const N: usize, const S: usize, const Q: usize>(
 }
 
 /// The oracle: each sequence compared at each position on its own.
-fn scanned(patterns: &[Pattern], syms: &[u8]) -> StdVec<(u16, u32, u32)> {
-    let mut got = StdVec::new();
+fn scanned(patterns: &[TokenPattern], syms: &[u8]) -> Vec<(u16, u32, u32)> using alloc: Alloc<'_> {
+    let mut got = Vec::new();
     for (row, pattern) in patterns.iter().enumerate() {
         let pattern = pattern.as_slice();
         for start in 0..syms.len() {
@@ -1257,12 +1338,20 @@ fn scanned(patterns: &[Pattern], syms: &[u8]) -> StdVec<(u16, u32, u32)> {
 }
 
 fn match_case(tape: &Tape, plant: MatchPlant) -> Result<(), Broke> {
-    let syms: StdVec<u8> = tape.vec(0..=48, "symbols", |t| t.int_in(0u8..=4, "symbol"));
-    let (want, got) = (scanned(&TEST_PATTERNS, &syms), matched(&TEST_TRIE, &syms, plant));
-    if want != got {
-        return Err(Broke::Oracle(format!("the matcher differs from the scan over {syms:?}:\nscan    {want:?}\nmatcher {got:?}")));
+    let syms = tape.vec(0..=48, "symbols", |t| t.int_in(0u8..=4, "symbol"));
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let want = scanned(&TEST_PATTERNS, &syms);
+        let got = matched(&TEST_DFA, &TEST_PATTERNS, &syms, plant);
+        let result = if want.as_slice() != got.as_slice() {
+            Err(blaze_sim::broke!(oracle: format_args!("the matcher differs from the scan over {syms:?}:\nscan    {:?}\nmatcher {:?}", want.as_slice(), got.as_slice())))
+        } else {
+            Ok(())
+        };
+        want.free();
+        got.free();
+        result
     }
-    Ok(())
 }
 
 /// Passes printing nothing; a failure prints the symbols and both lists.
@@ -1286,7 +1375,9 @@ fn rule_trie_equals_a_scan_per_sequence() {
         let pieces = tape.vec(0..=12, "pieces", |t| {
             (t.below(PATTERNS.len() as u64, "pattern") as usize, t.below(LIVE as u64 + 1, "cut") as usize, t.coin("other"))
         });
-        let mut syms = StdVec::new();
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+        let mut syms = Vec::new();
         for (row, cut, other) in pieces {
             let pattern = PATTERNS[row].as_slice();
             syms.extend_from_slice(&pattern[..cut.min(pattern.len())]);
@@ -1294,28 +1385,41 @@ fn rule_trie_equals_a_scan_per_sequence() {
                 syms.push(OTHER);
             }
         }
-        let (want, got) = (scanned(&PATTERNS, &syms), matched(&TRIE, &syms, MatchPlant::None));
-        if want != got {
-            return Err(Broke::Oracle(format!("the rules' trie differs from the scan over {syms:?}:\nscan    {want:?}\ntrie    {got:?}")));
+        let want = scanned(&PATTERNS, &syms);
+        let got = matched(&SEQ_DFA, &PATTERNS, &syms, MatchPlant::None);
+        let result = if want.as_slice() != got.as_slice() {
+            Err(blaze_sim::broke!(oracle: format_args!("the rules' DFA differs from the scan over {:?}:\nscan    {:?}\ndfa     {:?}", syms.as_slice(), want.as_slice(), got.as_slice())))
+        } else {
+            Ok(())
+        };
+        want.free();
+        got.free();
+        syms.free();
+        result
         }
-        Ok(())
     });
 }
 
 /// The fixes of `text`'s findings applied.
-fn fixed(text: &str) -> StdString {
+fn fixed(text: &str) -> FixedString<4096> {
     fixed_rules(&RuleSet::ALL, text)
 }
 
-fn fixed_rules(rules: &RuleSet, text: &str) -> StdString {
+fn fixed_rules(rules: &RuleSet, text: &str) -> FixedString<4096> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(rules, &unit, alloc, &mut out).is_ok());
     match apply_all(text, &out, alloc) {
-        Ok(new) => new.as_str().to_string(),
+        Ok(new) => copy_fixed_text(new, alloc),
         Err(error) => panic!("fixes refused on {text:?}: {error:?}"),
     }
+}
+
+fn copy_fixed_text(text: String, alloc: Alloc<'_>) -> FixedString<4096> {
+    let copy = fixture_text(format_args!("{}", text.as_str()));
+    text.drop_with(alloc);
+    copy
 }
 
 #[test]
@@ -1324,14 +1428,14 @@ fn renamed() {
     let only = RuleSet::only(&[rule]);
     let typed = "fn f(al: A) {\n    let mut v: AVec<'_, u8> = AVec::new_in(al);\n    v.insert(0, 1);\n}";
     assert_eq!(kinds(rule, typed), ["fixed"]);
-    assert_eq!(fixed(typed), "fn f(al: A) {\n    let mut v: AVec<'_, u8> = AVec::new_in(al);\n    v.insert_shift(0, 1);\n}");
+    assert_eq!(fixed(typed).as_str(), "fn f(al: A) {\n    let mut v: AVec<'_, u8> = AVec::new_in(al);\n    v.insert_shift(0, 1);\n}");
     let param = "fn f(v: &mut AVec<'_, u8>) -> bool {\n    v.contains(&1)\n}";
-    assert_eq!(fixed_rules(&only, param), "fn f(v: &mut AVec<'_, u8>) -> bool {\n    v.scan_for(&1).is_some()\n}");
-    assert_eq!(fixed(param), "fn f(v: &uniq AVec<'_, u8>) -> bool {\n    v.scan_for(&1).is_some()\n}");
+    assert_eq!(fixed_rules(&only, param).as_str(), "fn f(v: &mut AVec<'_, u8>) -> bool {\n    v.scan_for(&1).is_some()\n}");
+    assert_eq!(fixed(param).as_str(), "fn f(v: &uniq AVec<'_, u8>) -> bool {\n    v.scan_for(&1).is_some()\n}");
     let init = "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove(0);\n}";
-    assert_eq!(fixed(init), "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove_shift(0);\n}");
-    assert_eq!(fixed_rules(&only, "fn f() { AVec::swap_remove(&mut v, 0); }"), "fn f() { AVec::remove_swap(&mut v, 0); }");
-    assert_eq!(fixed("fn f() { AVec::swap_remove(&mut v, 0); }"), "fn f() { AVec::remove_swap(&uniq v, 0); }");
+    assert_eq!(fixed(init).as_str(), "fn f(al: A) {\n    let mut d = ADeque::new_in(al);\n    d.remove_shift(0);\n}");
+    assert_eq!(fixed_rules(&only, "fn f() { AVec::swap_remove(&mut v, 0); }").as_str(), "fn f() { AVec::remove_swap(&mut v, 0); }");
+    assert_eq!(fixed("fn f() { AVec::swap_remove(&mut v, 0); }").as_str(), "fn f() { AVec::remove_swap(&uniq v, 0); }");
     assert_eq!(kinds(rule, "fn f(x: &mut X) {\n    x.insert_many(0, &[1]);\n}"), ["for-a-person"]);
     none(rule, &[
         "fn f(m: &mut HashMap<u8, u8>) {\n    m.insert(1, 2);\n}",
@@ -1348,21 +1452,22 @@ fn apply_refuses_overlaps() {
     let text = "abcdef";
     let first = Span::new(1, 3);
     let second = Span::new(2, 4);
-    assert_eq!(apply(text, &[(second, "y"), (first, "x")], alloc).map(|s| s.as_str().to_string()), Err(FixError::Overlap {
+    assert_eq!(apply(text, &[(second, "y"), (first, "x")], alloc).map(|s| copy_fixed_text(s, alloc)), Err(FixError::Overlap {
         first,
         second
     }));
     let point = Span::new(3, 3);
-    assert_eq!(apply(text, &[(point, "x"), (point, "y")], alloc).map(|_| ()), Err(FixError::Overlap {
+    assert_eq!(apply(text, &[(point, "x"), (point, "y")], alloc).map(|s| with alloc = alloc { s.free() }), Err(FixError::Overlap {
         first: point,
         second: point
     }));
-    assert_eq!(apply(text, &[(Span::new(4, 9), "x")], alloc).map(|_| ()), Err(FixError::OutOfRange {
+    assert_eq!(apply(text, &[(Span::new(4, 9), "x")], alloc).map(|s| with alloc = alloc { s.free() }), Err(FixError::OutOfRange {
         range: Span::new(4, 9)
     }));
-    assert_eq!(apply("é", &[(Span::new(1, 2), "x")], alloc).map(|_| ()), Err(FixError::NotCharBoundary { at: 1 }));
+    assert_eq!(apply("é", &[(Span::new(1, 2), "x")], alloc).map(|s| with alloc = alloc { s.free() }), Err(FixError::NotCharBoundary { at: 1 }));
     let made = apply(text, &[(Span::new(3, 3), "-"), (Span::new(0, 1), "A"), (Span::new(5, 6), "")], alloc);
-    assert_eq!(made.map(|s| s.as_str().to_string()), Ok("Abc-de".to_string()));
+    let made = copy_fixed_text(made.unwrap(), alloc);
+    assert_eq!(made.as_str(), "Abc-de");
 }
 
 #[test]
@@ -1378,7 +1483,7 @@ fn rule_set_identity() {
     let mut deep = FILE;
     deep.context.recursion_above = u8::MAX;
     assert_ne!(deep.in_core().key(), deep.key());
-    assert_eq!(deep.in_core().key() ^ deep.key(), 1 << 35);
+    assert_eq!(deep.in_core().key().base_bits() ^ deep.key().base_bits(), 1 << 35);
 }
 
 #[test]
@@ -1388,11 +1493,11 @@ fn messages() {
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope: FILE };
     assert!(lint(&RuleSet::ALL, &unit, alloc, &mut out).is_ok());
-    let mut said = StdVec::new();
+    let mut said = Rows::new();
     for finding in out.list.iter() {
-        let mut line = OwnString::new_in(alloc);
+        let mut line = FixedString::<2048>::new();
         show_message(&RuleSet::ALL, text, &out, finding, &mut line);
-        said.push(line.as_str().to_string());
+        said.push(line);
     }
     assert!(said.iter().any(|s| s.contains("`contains` was renamed `scan_for` (then `.is_some()`)")), "{said:?}");
     assert!(said.iter().any(|s| s.contains("a bare cast to `u32`")), "{said:?}");
@@ -1404,24 +1509,27 @@ fn messages() {
 type Abs = (Template, u32, u32);
 
 /// The file linted as one unit.
-fn whole(text: &str, scope: Scope) -> StdVec<Abs> {
-    let alloc = blaze_own::testing::heap().alloc();
+fn whole(text: &str, scope: Scope) -> Vec<Abs> using alloc: Alloc<'_> {
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope };
     match lint(&RuleSet::ALL, &unit, alloc, &mut out) {
-        Ok(_) => out.list.iter().map(|f| (f.template, f.range.start, f.range.end)).collect(),
+        Ok(_) => {
+            let mut rows = Vec::with_capacity(out.list.len());
+            rows.extend_from_iter(out.list.iter().map(|f| (f.template, f.range.start, f.range.end)));
+            rows
+        }
         Err(error) => panic!("lint refused the file: {error:?}"),
     }
 }
 
 /// The file linted item by item, as a driver does: the root with its items as holes, then each
 /// item in its parent's scope for it, its own children as holes. Ranges made absolute.
-fn split(text: &str, scope: Scope) -> StdVec<Abs> {
-    let alloc = blaze_own::testing::heap().alloc();
+fn split(text: &str, scope: Scope) -> Vec<Abs> using alloc: Alloc<'_> {
     let lines = outline(text, Edition::E2024, alloc);
     let items = lines.items();
-    let mut scopes: StdVec<Option<Scope>> = vec![None; items.len()];
-    let mut got = StdVec::new();
+    let mut scopes = Vec::from_elem(None, items.len());
+    let mut got = Vec::new();
+    let mut holes = Vec::new();
     let mut out = Findings::new_in(alloc);
     // The file's one fact, gathered once, as a driver does.
     let variants = match Variants::gather(text, alloc) {
@@ -1429,9 +1537,7 @@ fn split(text: &str, scope: Scope) -> StdVec<Abs> {
         Err(error) => panic!("the file's variants were refused: {error:?}"),
     };
     // `None`: the root; then every entry in pre-order, its parent before it.
-    let mut units: StdVec<Option<usize>> = vec![None];
-    units.extend((0..items.len()).map(Some));
-    for at in units {
+    for at in core::iter::once(None).chain((0..items.len()).map(Some)) {
         let (base, end, unit_scope, parent) = match at {
             None => (0u32, text.len() as u32, scope, None),
             Some(at) => match scopes[at] {
@@ -1439,8 +1545,8 @@ fn split(text: &str, scope: Scope) -> StdVec<Abs> {
                 None => panic!("entry {at} was not reached from its parent"),
             },
         };
-        let holes: StdVec<Span> =
-            lines.children(parent).map(|(_, it)| Span::new(it.range.start - base, it.range.end - base)).collect();
+        holes.clear();
+        holes.extend_from_iter(lines.children(parent).map(|(_, it)| Span::new(it.range.start - base, it.range.end - base)));
         let unit = Unit { text: &text[base as usize..end as usize], holes: &holes, scope: unit_scope };
         out.clear();
         let linted = match lint_in(&RuleSet::ALL, &unit, &variants, base, alloc, &mut out) {
@@ -1450,8 +1556,10 @@ fn split(text: &str, scope: Scope) -> StdVec<Abs> {
         for ((child, _), child_scope) in lines.children(parent).zip(linted.children.iter()) {
             scopes[child.at()] = Some(*child_scope);
         }
-        got.extend(out.list.iter().map(|f| (f.template, base + f.range.start, base + f.range.end)));
+        got.extend_from_iter(out.list.iter().map(|f| (f.template, base + f.range.start, base + f.range.end)));
     }
+    holes.free();
+    scopes.free();
     got
 }
 
@@ -1510,7 +1618,7 @@ const SIGNATURES: [&str; 8] = [
 const BEFORE: [&str; 5] = ["", "", "// clone: arc", "// SAFETY: x", "// recursion: calls another impl"];
 const ATTRS: [&str; 5] = ["", "", "#[test]", "#[cfg(test)]", "#[inline]"];
 
-fn put_lines(out: &mut StdString, indent: &str, text: &str) {
+fn put_lines(out: &mut String, indent: &str, text: &str) using alloc: Alloc<'_> {
     for line in text.split('\n') {
         out.push_str(indent);
         out.push_str(line);
@@ -1518,8 +1626,8 @@ fn put_lines(out: &mut StdString, indent: &str, text: &str) {
     }
 }
 
-fn gen_fn(tape: &Tape, indent: &str, names: &mut u32, out: &mut StdString) {
-    let name = format!("f{names}");
+fn gen_fn(tape: &Tape, indent: &str, names: &mut u32, out: &mut String) using alloc: Alloc<'_> {
+    let name = fixture_text(format_args!("f{names}"));
     *names += 1;
     let before = *tape.one_of(&BEFORE, "before");
     if !before.is_empty() {
@@ -1530,16 +1638,25 @@ fn gen_fn(tape: &Tape, indent: &str, names: &mut u32, out: &mut StdString) {
         put_lines(out, indent, attr);
     }
     let signature = *tape.one_of(&SIGNATURES, "signature");
-    put_lines(out, indent, &format!("fn {name}{signature} {{"));
-    let body = format!("{indent}    ");
+    put_lines(out, indent, &fixture_text(format_args!("fn {name}{signature} {{")));
+    let body = fixture_text(format_args!("{indent}    "));
     let statements = tape.vec(0..=4, "statements", |t| *t.one_of(&STATEMENTS, "statement"));
     for statement in statements {
-        put_lines(out, &body, &statement.replace("NAME", &name));
+        for line in statement.split('\n') {
+            out.push_str(&body);
+            for (at, piece) in line.split("NAME").enumerate() {
+                if at != 0 {
+                    out.push_str(&name);
+                }
+                out.push_str(piece);
+            }
+            out.push('\n');
+        }
     }
     put_lines(out, indent, "}");
 }
 
-fn gen_fns(tape: &Tape, indent: &str, names: &mut u32, out: &mut StdString) {
+fn gen_fns(tape: &Tape, indent: &str, names: &mut u32, out: &mut String) using alloc: Alloc<'_> {
     let count = tape.below(3, "fns") + 1;
     for _ in 0..count {
         gen_fn(tape, indent, names, out);
@@ -1547,8 +1664,8 @@ fn gen_fns(tape: &Tape, indent: &str, names: &mut u32, out: &mut StdString) {
 }
 
 /// A file of items, each starting its own line, two or three levels deep.
-fn gen_file(tape: &Tape) -> StdString {
-    let mut out = StdString::new();
+fn gen_file(tape: &Tape) -> String using alloc: Alloc<'_> {
+    let mut out = String::new();
     let mut names = 0u32;
     let count = tape.below(4, "items") + 1;
     for _ in 0..count {
@@ -1600,7 +1717,7 @@ enum Plant {
 }
 
 /// The token boundaries of `text`: every token's start and end.
-fn boundaries(text: &str) -> BTreeSet<u32> {
+fn boundaries(text: &str) -> BTreeSet<u32> using alloc: Alloc<'_> {
     let mut at = 0u32;
     let mut set = BTreeSet::new();
     set.insert(0);
@@ -1613,9 +1730,9 @@ fn boundaries(text: &str) -> BTreeSet<u32> {
 
 /// The significant tokens of `text` (no whitespace or comment): ranges, and whether any is an
 /// error token.
-fn significant(text: &str) -> (StdVec<(u32, u32)>, bool) {
+fn significant(text: &str) -> (Vec<(u32, u32)>, bool) using alloc: Alloc<'_> {
     let mut at = 0u32;
-    let mut out = StdVec::new();
+    let mut out = Vec::new();
     let mut bad = false;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let (start, end) = (at, at + token.len);
@@ -1633,10 +1750,10 @@ fn significant(text: &str) -> (StdVec<(u32, u32)>, bool) {
 }
 
 /// The oracle over one generated file.
-fn check_file(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> {
-    let shift = |mut list: StdVec<Abs>| {
+fn check_file(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> using alloc: Alloc<'_> {
+    let shift = |mut list: Vec<Abs>| {
         if plant == Plant::RangeOffByOne {
-            for f in &mut list {
+            for f in list.iter_mut() {
                 f.1 += 1;
                 f.2 += 1;
             }
@@ -1644,32 +1761,31 @@ fn check_file(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> {
         list.sort();
         list
     };
-    let all = shift(whole(text, scope));
-    let parts = shift(split(text, scope));
-    let cut = boundaries(text);
-    for (template, start, end) in &all {
+    let all = LinearGuard::new(shift(whole(text, scope)), move |rows| rows.drop_with(alloc));
+    let parts = LinearGuard::new(shift(split(text, scope)), move |rows| rows.drop_with(alloc));
+    let cut = LinearGuard::new(boundaries(text), move |cut| with alloc = alloc { cut.free() });
+    for (template, start, end) in all.iter() {
         if !cut.contains(start) || !cut.contains(end) {
-            return Err(Broke::Oracle(format!(
+            return Err(blaze_sim::broke!(oracle: format_args!(
                 "a {template:?} range {start}..{end} is off a token boundary in\n{text}"
             )));
         }
     }
-    if all != parts {
-        return Err(Broke::Oracle(format!("the items alone differ from their file:\nfile  {all:?}\nitems {parts:?}\nin\n{text}")));
+    if all.as_slice() != parts.as_slice() {
+        return Err(blaze_sim::broke!(oracle: format_args!("the items alone differ from their file:\nfile  {:?}\nitems {:?}\nin\n{text}", all.as_slice(), parts.as_slice())));
     }
     check_fixes(text, scope, plant)
 }
 
 /// Every first fix applied: each edit is one whole token (or a point after one), the result's
 /// tokens are the old ones with those replaced, it lexes, and the fixed rule reports nothing.
-fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> {
-    let alloc = blaze_own::testing::heap().alloc();
+fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> using alloc: Alloc<'_> {
     let mut out = Findings::new_in(alloc);
     let unit = Unit { text, holes: &[], scope };
     if let Err(error) = lint(&RuleSet::ALL, &unit, alloc, &mut out) {
-        return Err(Broke::Harness(format!("lint refused: {error:?}")));
+        return Err(blaze_sim::broke!(harness: format_args!("lint refused: {error:?}")));
     }
-    let mut edits: StdVec<(Span, &str)> = StdVec::new();
+    let mut edits = LinearGuard::new(Vec::new(), move |edits: Vec<(Span, &str)>| edits.drop_with(alloc));
     for finding in out.list.iter() {
         if let Some(fix) = out.fixes_of(finding).first() {
             for edit in out.edits_of(fix) {
@@ -1682,12 +1798,13 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> {
         }
     }
     let new = match apply(text, &edits, alloc) {
-        Ok(new) => new.as_str().to_string(),
-        Err(error) => return Err(Broke::Oracle(format!("the fixes were refused: {error:?} in\n{text}"))),
+        Ok(new) => LinearGuard::new(new, move |new| new.drop_with(alloc)),
+        Err(error) => return Err(blaze_sim::broke!(oracle: format_args!("the fixes were refused: {error:?} in\n{text}"))),
     };
     let (old_tokens, _) = significant(text);
-    let mut expected: StdVec<StdString> = StdVec::new();
-    let mut used = vec![false; edits.len()];
+    let old_tokens = LinearGuard::new(old_tokens, move |tokens| tokens.drop_with(alloc));
+    let mut expected = LinearGuard::new(Vec::new(), move |tokens: Vec<&str>| tokens.drop_with(alloc));
+    let mut used = LinearGuard::new(Vec::from_elem(false, edits.len()), move |used| used.drop_with(alloc));
     // Every non-empty edit must cover one or more whole significant tokens without splitting
     // any neighbouring token (trailing/leading whitespace inside the edit is allowed so fixes
     // like removing `mut ` or a whole `use` line leave clean formatting).
@@ -1695,11 +1812,11 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> {
         if r.is_empty() {
             continue;
         }
-        for &(ts, te) in &old_tokens {
+        for &(ts, te) in old_tokens.iter() {
             let splits_start = r.start > ts && r.start < te;
             let splits_end = r.end > ts && r.end < te;
             if splits_start || splits_end {
-                return Err(Broke::Oracle(format!(
+                return Err(blaze_sim::broke!(oracle: format_args!(
                     "a fix changes a neighbouring token: edit {:?} splits token {ts}..{te} in\n{text}",
                     edits[at].0
                 )));
@@ -1720,7 +1837,7 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> {
                 Some("use" | "{" | ":")
             );
             if covered > 1 && !multi_ok {
-                return Err(Broke::Oracle(format!(
+                return Err(blaze_sim::broke!(oracle: format_args!(
                     "a fix changes a neighbouring token: edit {:?} covers {covered} tokens in\n{text}",
                     edits[at].0
                 )));
@@ -1735,45 +1852,56 @@ fn check_fixes(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> {
                 if !used[at] {
                     used[at] = true;
                     let (put, _) = significant(edits[at].1);
-                    expected.extend(put.iter().map(|(a, b)| edits[at].1[*a as usize..*b as usize].to_string()));
+                    expected.extend_from_iter(put.iter().map(|(a, b)| &edits[at].1[*a as usize..*b as usize]));
+                    put.free();
                 }
             }
-            None => expected.push(text[start as usize..end as usize].to_string()),
+            None => expected.push(&text[start as usize..end as usize]),
         }
         for (at, (r, put)) in edits.iter().enumerate() {
             if r.is_empty() && r.start == end {
                 used[at] = true;
                 let (tokens, _) = significant(put);
-                expected.extend(tokens.iter().map(|(a, b)| put[*a as usize..*b as usize].to_string()));
+                expected.extend_from_iter(tokens.iter().map(|(a, b)| &put[*a as usize..*b as usize]));
+                tokens.free();
             }
         }
         tok_idx += 1;
     }
     if let Some(at) = used.iter().position(|u| !u) {
-        return Err(Broke::Oracle(format!(
+        return Err(blaze_sim::broke!(oracle: format_args!(
             "a fix changes a neighbouring token: edit {:?} is not one whole token in\n{text}",
             edits[at].0
         )));
     }
-    let (new_tokens, bad) = significant(&new);
+    let new = new.as_str();
+    let (new_tokens, bad) = significant(new);
+    let matches = new_tokens.iter().map(|(a, b)| &new[*a as usize..*b as usize]).eq(expected.iter().copied());
+    new_tokens.free();
     if bad {
-        return Err(Broke::Oracle(format!("the fixed text does not lex:\n{new}")));
+        return Err(blaze_sim::broke!(oracle: format_args!("the fixed text does not lex:\n{new}")));
     }
-    let got: StdVec<&str> = new_tokens.iter().map(|(a, b)| &new[*a as usize..*b as usize]).collect();
-    if got != expected {
-        return Err(Broke::Oracle(format!("a fix changes a neighbouring token:\n{text}\nbecame\n{new}")));
+    if !matches {
+        return Err(blaze_sim::broke!(oracle: format_args!("a fix changes a neighbouring token:\n{text}\nbecame\n{new}")));
     }
-    let again = whole(&new, scope);
-    if again.iter().any(|f| f.0 == Template::RenamedFixed) {
-        return Err(Broke::Oracle(format!("the fixed rule still reports after its fixes:\n{new}")));
+    let again = whole(new, scope);
+    let remains = again.iter().any(|f| f.0 == Template::RenamedFixed);
+    again.free();
+    if remains {
+        return Err(blaze_sim::broke!(oracle: format_args!("the fixed rule still reports after its fixes:\n{new}")));
     }
     Ok(())
 }
 
 fn run_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let text = gen_file(tape);
-    let scope = Scope::file(TestBits::NONE, tape.coin("bin root"), false);
-    check_file(&text, scope, plant)
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let text = gen_file(tape);
+        let scope = Scope::file(TestBits::NONE, tape.coin("bin root"), false);
+        let result = check_file(&text, scope, plant);
+        text.free();
+        result
+    }
 }
 
 #[test]
@@ -1793,13 +1921,12 @@ enum OwnPlant {
 /// Lints stage does (blaze-cli lints.rs), each range given its children's lengths back by
 /// `real_range`; and every place of each unit outside its children through `own_place` and
 /// `real_place` and back to itself.
-fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<StdVec<Abs>, Broke> {
-    let alloc = blaze_own::testing::heap().alloc();
+fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Broke> using alloc: Alloc<'_> {
     let lines = outline(text, Edition::E2024, alloc);
-    let units = Units::plan(lines.items(), text.len(), alloc).map_err(|e| Broke::Harness(format!("the units were refused: {e:?}")))?;
-    let variants = Variants::gather(text, alloc).map_err(|e| Broke::Harness(format!("the file's variants were refused: {e:?}")))?;
-    let mut scopes = vec![scope; units.list.len()];
-    let mut got = StdVec::new();
+    let units = Units::plan(lines.items(), text.len(), alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("the units were refused: {e:?}")))?;
+    let variants = Variants::gather(text, alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("the file's variants were refused: {e:?}")))?;
+    let mut scopes = LinearGuard::new(Vec::from_elem(scope, units.list.len()), move |scopes| scopes.drop_with(alloc));
+    let mut got = LinearGuard::new(Vec::new(), move |rows: Vec<Abs>| rows.drop_with(alloc));
     let mut out = Findings::new_in(alloc);
     for at in 0..units.list.len() {
         let plan = units.list[at];
@@ -1810,28 +1937,28 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<StdVec<Abs>, B
             }
             let back = crate::real_place(holes.iter().copied(), crate::own_place(holes, real));
             if back != Some(real) {
-                return Err(Broke::Oracle(format!("unit {at}: place {real} came back as {back:?} through its own text\n{text}")));
+                return Err(blaze_sim::broke!(oracle: format_args!("unit {at}: place {real} came back as {back:?} through its own text\n{text}")));
             }
         }
-        let own = units.own(at, text, alloc).map_err(|e| Broke::Harness(format!("unit {at}'s own text was refused: {e:?}")))?;
+        let own = units.own(at, text, alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("unit {at}'s own text was refused: {e:?}")))?;
         out.clear();
         let geometry = crate::Geometry { base: plan.base, len: plan.end - plan.base, holes };
         let linted = crate::lint_own_in(&RuleSet::ALL, &own, scopes[at], geometry, Some(variants.view()), alloc, &mut out)
-            .map_err(|e| Broke::Harness(format!("lint refused unit {at}'s own text: {e:?}")))?;
+            .map_err(|e| blaze_sim::broke!(harness: format_args!("lint refused unit {at}'s own text: {e:?}")))?;
         for (child, given) in units.children_of(at).iter().zip(linted.children.iter()) {
             scopes[*child as usize] = *given;
         }
         for finding in out.list.iter() {
             let range = match plant {
                 OwnPlant::None => crate::real_range(holes, finding.range)
-                    .ok_or_else(|| Broke::Oracle(format!("unit {at}: own range {:?} has no place in the unit\n{text}", finding.range)))?,
+                    .ok_or_else(|| blaze_sim::broke!(oracle: format_args!("unit {at}: own range {:?} has no place in the unit\n{text}", finding.range)))?,
                 OwnPlant::Unshifted => finding.range,
             };
             got.push((finding.template, plan.base + range.start, plan.base + range.end));
         }
     }
     got.sort();
-    Ok(got)
+    Ok(LinearGuard::dismiss(got))
 }
 
 /// An impl whose own text has a finding AFTER a child: the `// alloc:` hatch (allocs' `comment`,
@@ -1842,18 +1969,26 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<StdVec<Abs>, B
 const HATCH_AFTER_CHILD: &str = "impl S {\n    fn hatch(&self) -> u8 {\n        1\n    }\n    // alloc: after a child\n}";
 
 fn run_own_case(tape: &Tape, plant: OwnPlant) -> Result<(), Broke> {
-    let mut text = gen_file(tape);
-    if tape.coin("a finding after a child") {
-        put_lines(&mut text, "", HATCH_AFTER_CHILD);
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut text = LinearGuard::new(gen_file(tape), move |text| text.drop_with(alloc));
+        if tape.coin("a finding after a child") {
+            put_lines(&mut text, "", HATCH_AFTER_CHILD);
+        }
+        let text = text.as_str();
+        let scope = Scope::file(TestBits::NONE, tape.coin("bin root"), false);
+        let mut all = LinearGuard::new(whole(text, scope), move |rows| rows.drop_with(alloc));
+        all.sort();
+        let own = split_own(text, scope, plant)?;
+        let equal = all.as_slice() == own.as_slice();
+        let result = if equal {
+            Ok(())
+        } else {
+            Err(blaze_sim::broke!(oracle: format_args!("the units' own texts differ from their file:\nfile {:?}\nown  {:?}\nin\n{text}", all.as_slice(), own.as_slice())))
+        };
+        own.free();
+        result
     }
-    let scope = Scope::file(TestBits::NONE, tape.coin("bin root"), false);
-    let mut all = whole(&text, scope);
-    all.sort();
-    let own = split_own(&text, scope, plant)?;
-    if all != own {
-        return Err(Broke::Oracle(format!("the units' own texts differ from their file:\nfile {all:?}\nown  {own:?}\nin\n{text}")));
-    }
-    Ok(())
 }
 
 /// Each unit linted over its own text, each child one mark, finds what the file finds, at the
@@ -1873,24 +2008,23 @@ fn control_own_range_unshifted() {
 #[test]
 fn units_plan_matches_outline_children() {
     blaze_sim::check(Config::cases(200), |tape| {
-        let text = gen_file(tape);
         let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+        let text = LinearGuard::new(gen_file(tape), move |text| text.drop_with(alloc));
         let made = outline(&text, Edition::E2024, alloc);
-        let units = crate::Units::plan(made.items(), text.len(), alloc).map_err(|e| Broke::Oracle(format!("{e:?}")))?;
+        let units = crate::Units::plan(made.items(), text.len(), alloc).map_err(|e| blaze_sim::broke!(oracle: format_args!("{e:?}")))?;
         for unit in 0..units.list.len() {
             let parent = unit.checked_sub(1).map(|at| blaze_surface::ItemIndex(at as u32));
             let base = units.list[unit].base;
-            let want: StdVec<(Span, u32)> = made
-                .children(parent)
-                .map(|(index, child)| (Span::new(child.range.start - base, child.range.end - base), index.at() as u32 + 1))
-                .collect();
-            let got: StdVec<(Span, u32)> =
-                units.holes_of(unit).iter().copied().zip(units.children_of(unit).iter().copied()).collect();
-            if got != want {
-                return Err(Broke::Oracle(format!("unit {unit}: planned {got:?}, the outline says {want:?}\n{text}")));
+            let want = Rows::from_iter(made.children(parent)
+                .map(|(index, child)| (Span::new(child.range.start - base, child.range.end - base), index.at() as u32 + 1)));
+            let got = Rows::from_iter(units.holes_of(unit).iter().copied().zip(units.children_of(unit).iter().copied()));
+            if &*got != &*want {
+                return Err(blaze_sim::broke!(oracle: format_args!("unit {unit}: planned {got:?}, the outline says {want:?}\n{}", text.as_str())));
             }
         }
         Ok(())
+        }
     });
 }
 
@@ -1920,7 +2054,7 @@ fn sota_new_rules_and_wired_lints() {
         (Rule::Transmute, "transmute"),
     ] {
         assert_eq!(rule.lint(), Some(name), "rule {:?} lint name", rule);
-        let root = format!("#![deny(blaze::{name})]\n");
+        let root = fixture_text(format_args!("#![deny(blaze::{name})]\n"));
         let marks = RootMarks::read(&root);
         assert!(marks.denies(rule), "RootMarks did not enable {name}");
     }
@@ -1962,23 +2096,23 @@ fn newtype_discipline_rules() {
         (Rule::PrimitiveMeaning, "primitive_meaning"),
     ] {
         assert_eq!(rule.lint(), Some(name));
-        let root = format!("#![deny(blaze::{name})]\n");
+        let root = fixture_text(format_args!("#![deny(blaze::{name})]\n"));
         assert!(RootMarks::read(&root).denies(rule));
     }
 
     // BoolParam: catches `pub fn` bool flags, ignores private fns and trivial `set_*` setters.
-    assert_eq!(kinds(Rule::BoolParam, "pub fn open(path: &Path, create: bool) {}"), vec!["bool-param"]);
+    assert_eq!(kinds(Rule::BoolParam, "pub fn open(path: &Path, create: bool) {}"), ["bool-param"]);
     assert!(kinds(Rule::BoolParam, "fn helper(create: bool) {}").is_empty());
     assert!(kinds(Rule::BoolParam, "pub fn set_enabled(&mut self, enabled: bool) {}").is_empty());
 
     // SwappableParameters: catches adjacent same-primitive params, ignores symmetric `(x, y)` / `(min, max)`.
     assert_eq!(
         kinds(Rule::SwappableParameters, "pub fn connect(host: &str, user: &str) {}"),
-        vec!["swappable-parameters"]
+        ["swappable-parameters"]
     );
     assert_eq!(
         kinds(Rule::SwappableParameters, "pub fn copy_range(src: u32, dst: u32) {}"),
-        vec!["swappable-parameters"]
+        ["swappable-parameters"]
     );
     assert!(kinds(Rule::SwappableParameters, "pub fn point(x: f32, y: f32, z: f32) {}").is_empty());
     assert!(kinds(Rule::SwappableParameters, "pub fn clamp(min: u64, max: u64) {}").is_empty());
@@ -1987,11 +2121,11 @@ fn newtype_discipline_rules() {
     // PrimitiveMeaning: catches bare numeric unit/ID params, ignores newtypes and generic counts.
     assert_eq!(
         kinds(Rule::PrimitiveMeaning, "pub fn wait_for(timeout_ms: u64, node_id: u32) {}"),
-        vec!["primitive-meaning", "primitive-meaning"]
+        ["primitive-meaning", "primitive-meaning"]
     );
     assert_eq!(
         kinds(Rule::PrimitiveMeaning, "pub fn bind(port: u16) {}"),
-        vec!["primitive-meaning"]
+        ["primitive-meaning"]
     );
     assert!(kinds(Rule::PrimitiveMeaning, "pub fn wait_for(timeout: Duration, node: NodeId) {}").is_empty());
     assert!(kinds(Rule::PrimitiveMeaning, "pub fn reserve(count: usize) {}").is_empty());
@@ -2002,19 +2136,19 @@ fn newtype_discipline_rules() {
     assert!(RootMarks::read("#![deny(blaze::anon_tuple_return)]\n").denies(Rule::AnonTupleReturn));
     assert_eq!(
         kinds(Rule::AnonTupleReturn, "fn classify(s: &str) -> (Option<PrimKind>, bool) { todo!() }"),
-        vec!["anon-tuple-return"]
+        ["anon-tuple-return"]
     );
     assert_eq!(
         kinds(Rule::AnonTupleReturn, "fn parse(x: usize) -> Option<(Span, Span, Option<PrimKind>, bool)> { None }"),
-        vec!["anon-tuple-return"]
+        ["anon-tuple-return"]
     );
     assert_eq!(
         kinds(Rule::AnonTupleReturn, "pub fn step() -> Result<(u32, bool), Err> { todo!() }"),
-        vec!["anon-tuple-return"]
+        ["anon-tuple-return"]
     );
     assert_eq!(
         kinds(Rule::AnonTupleReturn, "fn triple() -> (u32, u32, u32) { (1, 2, 3) }"),
-        vec!["anon-tuple-return"]
+        ["anon-tuple-return"]
     );
     assert!(kinds(Rule::AnonTupleReturn, "fn ok() -> () {}").is_empty());
     assert!(kinds(Rule::AnonTupleReturn, "fn pair() -> (u32, u32) { (1, 2) }").is_empty());
@@ -2023,13 +2157,6 @@ fn newtype_discipline_rules() {
 
 #[test]
 fn profile_guided_linting_and_advisor() {
-    use blaze_own::Alloc;
-    use crate::Levels;
-    use crate::pgo::{
-        AdviceKind, EffectiveLevel, FnSpan, Heat, HotSite, PgoHints, PgoPolicy, rank_findings,
-        suggest_from_pgo,
-    };
-
     let src = concat!(
         "fn cold_fn() { let _ = x.clone(); }\n",
         "fn hot_fn() {\n",
@@ -2049,21 +2176,20 @@ fn profile_guided_linting_and_advisor() {
         FnSpan::for_symbol(Span::new(cold_start, hot_start), "cold_fn"),
         FnSpan::for_symbol(Span::new(hot_start, struct_start), "hot_fn"),
     ];
-    let hints = PgoHints::from_sites(
-        &[
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+    let hints = PgoHints::from_sites(&[
             HotSite::for_symbol("hot_fn", 90_000, 90_000),
             HotSite::for_symbol("cold_fn", 10, 100),
-        ],
-        Alloc::global(),
-    );
+    ]);
 
     let rules = RuleSet::only(&[Rule::Clones]);
-    let mut findings = Findings::new_in(Alloc::global());
-    lint(&rules, &Unit { text: src, holes: &[], scope: FILE }, Alloc::global(), &mut findings).unwrap();
+    let mut findings = Findings::new_in(alloc);
+    lint(&rules, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut findings).unwrap();
     assert_eq!(findings.list.len(), 2);
 
     // Default policy: hot_fn's clone is promoted to Error and ranked first; cold_fn stays Advice.
-    let ranked = rank_findings(&findings, &Levels::ADVICE, &fn_spans, &hints, PgoPolicy::DEFAULT, Alloc::global());
+    let ranked = rank_findings(&findings, &Levels::ADVICE, &fn_spans, &hints, PgoPolicy::DEFAULT);
     assert_eq!(ranked.len(), 2);
     assert_eq!(ranked[0].heat, Heat::Critical);
     assert_eq!(ranked[0].level, EffectiveLevel::Error);
@@ -2071,33 +2197,35 @@ fn profile_guided_linting_and_advisor() {
     assert_eq!(ranked[1].level, EffectiveLevel::Advice);
 
     // HOT_ONLY policy suppresses cold perf noise while keeping hot errors.
-    let hot_only = rank_findings(&findings, &Levels::ADVICE, &fn_spans, &hints, PgoPolicy::HOT_ONLY, Alloc::global());
+    ranked.free();
+    let hot_only = rank_findings(&findings, &Levels::ADVICE, &fn_spans, &hints, PgoPolicy::HOT_ONLY);
     assert_eq!(hot_only.len(), 1);
     assert_eq!(hot_only[0].heat, Heat::Critical);
 
     // PGO-guided advisor fires on hot Vec::new, loop .clear(), .binary_search, and bare AtomicU64 —
     // and does NOT fire on CachePadded<AtomicU64>.
-    let advice = suggest_from_pgo(src, &fn_spans, &hints, Heat::Hot, Alloc::global());
-    let mut kinds_found: StdVec<AdviceKind> = advice.iter().map(|a| a.kind).collect();
+    hot_only.free();
+    let advice = suggest_from_pgo(src, &fn_spans, &hints, Heat::Hot);
+    let mut kinds_found = Vec::new();
+    kinds_found.extend_from_iter(advice.iter().map(|a| a.kind));
     kinds_found.sort();
     assert_eq!(
-        kinds_found,
-        vec![
+        kinds_found.as_slice(),
+        [
             AdviceKind::UseGenMapForHotClear,
             AdviceKind::UseSmallVecForHotLocal,
             AdviceKind::UseCachePadded,
             AdviceKind::UseInterpSearch,
         ]
     );
+    kinds_found.free();
+    advice.free();
+    hints.free();
+    }
 }
 
 #[test]
 fn dup_and_health_scanner() {
-    use blaze_own::Alloc;
-    use crate::dup::{
-        CloneKind, HealthKind, HealthLimits, analyze_health, find_duplicates, fingerprint_file,
-    };
-
     // Two alpha-equivalent functions with renamed variables -> ExactClone!
     let src = concat!(
         "fn compute_alpha(a: u64, b: u64) -> u64 {\n",
@@ -2122,16 +2250,20 @@ fn dup_and_health_scanner() {
         "}\n",
     );
 
-    let fps = fingerprint_file(0, src, 12, Alloc::global());
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+    let fps = fingerprint_file(0, src, 12, alloc);
     assert!(fps.len() >= 2);
-    let dups = find_duplicates(&fps, Alloc::global());
+    let dups = find_duplicates(&fps, alloc);
     assert_eq!(dups.len(), 1);
     assert_eq!(dups[0].kind, CloneKind::ExactClone);
     assert_eq!(dups[0].similarity_pct, 100);
 
-    let health = analyze_health(src, HealthLimits::DEFAULT, Alloc::global());
+    let health = analyze_health(src, HealthLimits::DEFAULT);
     assert!(health.iter().any(|h| h.kind == HealthKind::DeepNesting));
     assert!(health.iter().any(|h| h.kind == HealthKind::RedundantBoolIf));
+    health.free();
+    }
 
     // HandWrittenDerivable catches >= 8-arm integer discriminant tables; ProcMacroDef catches #[proc_macro*].
     let hand_table = concat!(
@@ -2140,10 +2272,10 @@ fn dup_and_health_scanner() {
         "    K::E => 5, K::F => 6, K::G => 7, K::H => 8, _ => 9,\n",
         "} }\n",
     );
-    assert_eq!(kinds(Rule::HandWrittenDerivable, hand_table), vec!["hand-written-discriminant"]);
+    assert_eq!(kinds(Rule::HandWrittenDerivable, hand_table), ["hand-written-discriminant"]);
     assert_eq!(
         kinds(Rule::ProcMacroDef, "#[proc_macro_derive(Foo)] pub fn foo(ts: TokenStream) -> TokenStream { ts }"),
-        vec!["proc-macro-def"]
+        ["proc-macro-def"]
     );
 }
 
@@ -2210,11 +2342,11 @@ fn double_indirection_arc() {
     let msg_src = "struct S { a: Arc<Vec<u8>>, b: Arc<String> }";
     let mut out = Findings::new_in(alloc);
     assert!(lint(&only, &Unit { text: msg_src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
-    let mut said = StdVec::new();
+    let mut said = Rows::new();
     for f in out.list.iter() {
-        let mut line = OwnString::new_in(alloc);
+        let mut line = FixedString::<2048>::new();
         show_message(&only, msg_src, &out, f, &mut line);
-        said.push(line.as_str().to_string());
+        said.push(line);
     }
     assert_eq!(said.len(), 2);
     assert!(said[0].contains("blaze_own::ThinArc") && said[0].contains("thin pointer"), "{said:?}");
@@ -2278,7 +2410,7 @@ fn raw_sandbox_exec() {
     let mut out = Findings::new_in(alloc);
     assert!(lint(&only, &Unit { text: msg_src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 1);
-    let mut line = OwnString::new_in(alloc);
+    let mut line = FixedString::<2048>::new();
     show_message(&only, msg_src, &out, &out.list[0], &mut line);
     assert!(
         line.as_str().contains("bstd::procs::hermetic::Hermetic") && line.as_str().contains("Plan"),
@@ -2347,8 +2479,7 @@ fn mut_ref_deprecated_with_autofix() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = Findings::new_in(alloc);
     assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
-    let matched: StdVec<(&str, &str)> =
-        out.list.iter().map(|f| (f.template.kind(), f.range.of(src))).collect();
+    let matched = Rows::from_iter(out.list.iter().map(|f| (f.template.kind(), f.range.of(src))));
     assert_eq!(
         matched,
         [
@@ -2372,13 +2503,14 @@ fn mut_ref_deprecated_with_autofix() {
     // Re-linting the fixed output produces zero findings!
     out.clear();
     assert!(lint(&only, &Unit { text: fixed.as_str(), holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+    with alloc = alloc { fixed.free(); }
     assert!(out.list.is_empty(), "fixed code must have zero mut-ref findings");
 
     // Deprecation message mentions `&uniq`.
     out.clear();
     let msg_src = "fn f(x: &mut i32) {}";
     assert!(lint(&only, &Unit { text: msg_src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
-    let mut msg = OwnString::new_in(alloc);
+    let mut msg = FixedString::<2048>::new();
     show_message(&only, msg_src, &out, &out.list[0], &mut msg);
     assert!(msg.as_str().contains("deprecated") && msg.as_str().contains("&uniq"), "{}", msg.as_str());
 
@@ -2409,6 +2541,7 @@ fn clone_handle_autofixes_rc_to_local_share_and_arc_to_share() {
     // Re-linting the fixed code produces zero CloneHandle findings!
     out.clear();
     assert!(lint(&only, &Unit { text: fixed.as_str(), holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+    with alloc = alloc { fixed.free(); }
     assert!(out.list.is_empty(), "fixed code must have zero clone findings");
 }
 
@@ -2434,7 +2567,7 @@ fn magic_slice_len_detects_and_autofixes() {
     assert!(lint(&only, &Unit { text: autofix_src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
     assert_eq!(out.list.len(), 4, "expected 4 prefix findings");
     assert!(out.list.iter().all(|f| f.template == Template::MagicSlicePrefix));
-    let mut msg = OwnString::new_in(alloc);
+    let mut msg = FixedString::<2048>::new();
     show_message(&only, autofix_src, &out, &out.list[0], &mut msg);
     assert!(msg.as_str().contains("strip_prefix(&[0xEF, 0xBB, 0xBF])"), "{}", msg.as_str());
     let fixed = apply_all(autofix_src, &out, alloc).expect("autofix applies cleanly");
@@ -2445,6 +2578,7 @@ fn magic_slice_len_detects_and_autofixes() {
     // Re-linting fixed output produces zero findings!
     out.clear();
     assert!(lint(&only, &Unit { text: fixed.as_str(), holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+    with alloc = alloc { fixed.free(); }
     assert!(out.list.is_empty(), "fixed code must have zero magic-slice-len findings");
 
     // 2. Cursor prefix (`at..at + 2 == Some(b"//")`), `&sect[..7] == b"__text\0"`, and `.is_some_and`.
@@ -2522,6 +2656,7 @@ fn bool_as_int_detects_and_autofixes() {
     );
     out.clear();
     assert!(lint(&only, &Unit { text: fixed.as_str(), holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+    with alloc = alloc { fixed.free(); }
     assert!(out.list.is_empty());
 
     none(rule, &[
@@ -2557,6 +2692,7 @@ fn manual_slice_idioms_detects_and_autofixes() {
     );
     out.clear();
     assert!(lint(&only, &Unit { text: fixed.as_str(), holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+    with alloc = alloc { fixed.free(); }
     assert!(out.list.is_empty());
 
     // 2. Index loop `for i in 0..xs.len() { let _ = xs[i]; }`.
@@ -2618,6 +2754,7 @@ fn mut_for_uniq_borrow_autofixes_non_rebound_let_mut_and_keeps_rebindings() {
     assert_eq!(out.list[0].template, Template::MutForUniqBorrow);
     let fixed = apply_all(src, &out, alloc).expect("autofix applies cleanly");
     assert_eq!(fixed.as_str(), "fn demo() -> i32 { let n = 41; bump(&uniq n); n }");
+    with alloc = alloc { fixed.free(); }
 
     // Actual local rebinding (`n = ..`, `n += ..`) keeps `let mut`.
     none(rule, &[
@@ -2670,7 +2807,7 @@ fn unused_import_minimizes_and_autofixes() {
         let mut out = Findings::new_in(alloc);
         crate::lint_file_imports(src, FILE, alloc, &mut out).unwrap();
         lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).unwrap();
-        apply_all(src, &out, alloc).unwrap()
+        copy_fixed_text(apply_all(src, &out, alloc).unwrap(), alloc)
     };
 
     // Collapse braced import down to minimal single import (`{Io, Missing}` -> `Missing`).
@@ -2733,7 +2870,7 @@ fn unused_mut_autofixes_and_preserves_mutations() {
     let fix = |src: &str| {
         let mut out = Findings::new_in(alloc);
         lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).unwrap();
-        apply_all(src, &out, alloc).unwrap()
+        copy_fixed_text(apply_all(src, &out, alloc).unwrap(), alloc)
     };
 
     // Unnecessary `mut` on `let mut` and `fn` parameter is removed cleanly.
@@ -2829,17 +2966,14 @@ struct Columns<'a> {
 
 #[test]
 fn jit_telemetry_driven_perf_lints_rank_soa_and_hot_paths() {
-    use crate::pgo::{AdviceKind, Heat, HotSite, JitObservation, JitTelemetryKind, PgoHints, suggest_from_jit};
-
     let alloc = blaze_own::testing::heap().alloc();
-    let hints = PgoHints::from_sites(
-        &[
+    let hints = with alloc = alloc {
+        PgoHints::from_sites(&[
             HotSite::for_symbol("sim::step_particles", 900_000, 120_000), // Critical (12%)
             HotSite::for_symbol("rpc::decode_frame", 200_000, 25_000),    // Hot (2.5%)
             HotSite::for_symbol("cli::rare_help", 10, 50),                // Cold (0.005%)
-        ],
-        alloc,
-    );
+        ])
+    };
 
     let obs = [
         // Critical 64B AoS loop touching only 8B (87.5% cache-line waste -> UseSoaLayout!)
@@ -2891,8 +3025,8 @@ fn jit_telemetry_driven_perf_lints_rank_soa_and_hot_paths() {
         ),
     ];
 
-    let adv = suggest_from_jit(&obs, &hints, Heat::Hot, alloc);
-    assert_eq!(adv.len(), 6, "expected exactly 6 hot JIT findings, got {adv:?}");
+    let adv = with alloc = alloc { suggest_from_jit(&obs, &hints, Heat::Hot) };
+    assert_eq!(adv.len(), 6, "expected exactly 6 hot JIT findings, got {:?}", adv.as_slice());
     // Critical findings come strictly before Hot findings.
     assert_eq!(adv[0].heat, Heat::Critical);
     assert_eq!(adv[1].heat, Heat::Critical);
@@ -2907,4 +3041,482 @@ fn jit_telemetry_driven_perf_lints_rank_soa_and_hot_paths() {
     assert!(adv.iter().any(|a| a.kind == AdviceKind::ShrinkAsyncFrame && a.waste_pct == 75));
     assert!(adv.iter().any(|a| a.kind == AdviceKind::SpecializeHotDivisor));
     assert!(adv.iter().any(|a| a.kind == AdviceKind::PrefetchHotGather));
+    with alloc = alloc {
+        adv.free();
+        hints.free();
+    }
+}
+
+#[test]
+fn linear_in_loop_runs_from_suggest_up_and_registers_metadata() {
+    let rule = Rule::LinearInLoop;
+    assert_eq!(rule.name(), "linear-in-loop");
+    assert_eq!(Rule::from_name("linear-in-loop"), Some(rule));
+    assert_eq!(rule.lint(), Some("linear_in_loop"));
+    assert_eq!(Rule::from_lint("linear_in_loop"), Some(rule));
+    assert_eq!(Template::LinearShiftInLoop.rule(), rule);
+    assert_eq!(Template::LinearScanInLoop.rule(), rule);
+    assert!(!rule.typed());
+    assert!(crate::pgo::is_perf_rule(rule));
+
+    // Default-on in every active adoption step (`Suggest`, `Edition`, `Strict`), off in `Rust`.
+    assert!(!Step::Rust.rules().runs(rule));
+    for step in [Step::Suggest, Step::Edition, Step::Strict] {
+        assert!(step.rules().runs(rule), "{} must run {}", step.name(), rule.name());
+        assert_eq!(step.levels().of(rule), Level::Advice);
+    }
+
+    // `#![deny(blaze::linear_in_loop)]` enables the rule even under `Step::Rust` as Error.
+    let deny = RootMarks::read("#![deny(blaze::linear_in_loop)]\nfn f() {}");
+    assert!(deny.denies(rule));
+    assert!(deny.rules(Step::Rust.rules()).runs(rule));
+    assert_eq!(deny.levels(Step::Rust.levels()).of(rule), Level::Error);
+}
+
+#[test]
+fn linear_in_loop_flags_shifts_and_scans_across_loop_kinds() {
+    let rule = Rule::LinearInLoop;
+    let only = RuleSet::only(&[rule]);
+
+    // 1. O(N) shifts in `for`, `while`, and `loop`.
+    assert_eq!(
+        found(&only, "fn f(v: &mut AVec<'_, u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", FILE),
+        [("linear-shift-in-loop", ".insert_shift")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut AVec<'_, u32>) { while !v.is_empty() { v.remove_shift(0); } }", FILE),
+        [("linear-shift-in-loop", ".remove_shift")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut AVec<'_, u32>, s: &[u32]) { loop { v.insert_slice_shift(0, s); break; } }", FILE),
+        [("linear-shift-in-loop", ".insert_slice_shift")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut Vec<u32>, xs: &[u32]) { for &x in xs { v.insert(0, x); } }", FILE),
+        [("linear-shift-in-loop", ".insert(0,")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut Vec<u32>) { while !v.is_empty() { let _ = v.remove(0); } }", FILE),
+        [("linear-shift-in-loop", ".remove(0)")]
+    );
+    assert_eq!(
+        found(&only, "fn f(v: &mut Vec<u32>) { loop { if v.is_empty() { break; } let _ = v.remove(0usize); } }", FILE),
+        [("linear-shift-in-loop", ".remove(0usize)")]
+    );
+
+    // 2. O(N) linear iterator scans in `for`, `while` (body and condition), and `loop`.
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().any(|y| y == x); } }", FILE),
+        [("linear-scan-in-loop", ".iter().any")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } }", FILE),
+        [("linear-scan-in-loop", ".iter().find")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { while cond() { let _ = ys.iter().position(|y| *y == 1); } }", FILE),
+        [("linear-scan-in-loop", ".iter().position")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { loop { let _ = ys.iter().rposition(|y| *y == 1); break; } }", FILE),
+        [("linear-scan-in-loop", ".iter().rposition")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().rev().find(|y| *y == x); } }", FILE),
+        [("linear-scan-in-loop", ".iter().rev().find")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], ys: &mut [u32]) { for x in xs { let _ = ys.iter_mut().find(|y| **y == *x); } }", FILE),
+        [("linear-scan-in-loop", ".iter_mut().find")]
+    );
+    // `while` condition executes on every iteration.
+    assert_eq!(
+        found(&only, "fn f(xs: &mut AVec<'_, u32>) { while let Some(i) = xs.iter().position(|x| *x == 0) { xs.remove_swap(i); } }", FILE),
+        [("linear-scan-in-loop", ".iter().position")]
+    );
+    // Explicit blaze-own `.scan_for(..)` inside loop.
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], seen: &AVec<'_, u32>) { for x in xs { if seen.scan_for(x).is_none() {} } }", FILE),
+        [("linear-scan-in-loop", ".scan_for")]
+    );
+    // `.contains(..)` on provably local slice/Vec/AVec inside loop.
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], haystack: &[u32]) { for x in xs { if haystack.contains(x) {} } }", FILE),
+        [("linear-scan-in-loop", ".contains")]
+    );
+    assert_eq!(
+        found(&only, "fn f(xs: &[u32], alloc: Alloc<'_>) { let mut seen = AVec::new_in(alloc); for &x in xs { if !seen.contains(&x) { seen.push(x); } } }", FILE),
+        [("linear-scan-in-loop", ".contains")]
+    );
+
+    // 3. Diagnostic messages explain O(N²) risk and name concrete replacements + allow hatch.
+    let alloc = blaze_own::testing::heap().alloc();
+    for (src, expected_sub) in [
+        ("fn f(v: &mut AVec<'_, u32>, xs: &[u32]) { for &x in xs { v.insert_shift(0, x); } }", "O(N²)"),
+        ("fn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } }", "O(N²)"),
+    ] {
+        let mut out = Findings::new_in(alloc);
+        assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
+        assert_eq!(out.list.len(), 1);
+        let mut msg = FixedString::<2048>::new();
+        show_message(&only, src, &out, &out.list[0], &mut msg);
+        let s = msg.as_str();
+        assert!(s.contains(expected_sub), "missing O(N²) in: {s}");
+        assert!(s.contains("Map") && s.contains("Set"), "missing Map/Set suggestion in: {s}");
+        assert!(s.contains("Id`-indexed"), "missing dense Id table suggestion in: {s}");
+        assert!(s.contains("push") && s.contains("dedup"), "missing push+sort+dedup suggestion in: {s}");
+        assert!(s.contains("#[allow(blaze::linear_in_loop)]"), "missing allow hatch in: {s}");
+    }
+}
+
+#[test]
+fn linear_in_loop_true_negatives_and_allow_attributes() {
+    let rule = Rule::LinearInLoop;
+    let only = RuleSet::only(&[rule]);
+
+    none(rule, &[
+        // Outside any loop: O(N) once is fine.
+        "fn f(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); v.remove_shift(0); v.insert(0, 1); let _ = v.remove(0); let _ = ys.iter().any(|y| *y == 1); let _ = ys.iter().find(|y| **y == 1); let _ = ys.iter().position(|y| *y == 1); let _ = ys.iter().rposition(|y| *y == 1); let _ = ys.iter().rev().find(|y| **y == 1); let _ = v.scan_for(&1); let _ = ys.contains(&1); }",
+        // `for` iterator expression runs once before the loop body.
+        "fn f(xs: &[Option<u32>]) { for x in xs.iter().find(|o| o.is_some()).into_iter() { let _ = x; } }",
+        // `impl Trait for Type` is NOT a `for` loop.
+        "impl Foo for Bar { fn f(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().find(|y| **y == 1); } }",
+        // `for<'a>` HRTB lifetime binder is NOT a `for` loop.
+        "fn f<F: for<'a> Fn(&'a u32)>(v: &mut AVec<'_, u32>, ys: &[u32]) { v.insert_shift(0, 1); let _ = ys.iter().any(|y| *y == 1); }",
+        // Comptime reflection `for const` loop is unrolled at compile time.
+        "fn f(ys: &[u32]) { for const field in fields_of::<T>() { let _ = ys.iter().any(|y| *y == 1); } }",
+        // O(1) / O(log N) Map & Set lookups inside loops must NEVER fire.
+        "fn f(xs: &[u32], set: &HashSet<u32>, bset: &BTreeSet<u32>, map: &mut HashMap<u32, u32>) { for &x in xs { let _ = set.contains(&x); let _ = bset.contains(&x); let _ = map.contains_key(&x); let _ = map.get(&x); map.insert(0, x); let _ = map.remove(&0); } }",
+        // Unknown receiver / field `.contains(..)` (could be a HashSet/BitSet/Span/Range/&str) must NOT fire.
+        "fn f(xs: &[u32], s: &str, state: &State) { for x in xs { let _ = state.seen.contains(x); let _ = s.contains(\"abc\"); let _ = (0..10).contains(x); } }",
+        // Small fixed inline array literals and fixed-size array params are O(1).
+        "fn f(xs: &[u32], fixed: &[u32; 4]) { for x in xs { let _ = [1, 2, 3].iter().any(|y| y == x); let _ = fixed.contains(x); } }",
+        // O(1) collection operations inside loops.
+        "fn f(xs: &[u32], v: &mut AVec<'_, u32>, d: &mut VecDeque<u32>) { for &x in xs { v.push(x); let _ = v.pop(); let _ = v.remove_swap(0); d.push_front(x); let _ = d.pop_front(); } }",
+        // Nested `fn` inside a loop does not inherit the outer loop (`whole == split` invariant).
+        "fn f(xs: &[u32]) { for _ in xs { fn inner(ys: &[u32]) { let _ = ys.iter().find(|y| **y == 1); } inner(xs); } }",
+        // Test code is exempt.
+        "#[test]\nfn t() { let mut v = Vec::new(); for i in 0..10 { v.insert(0, i); let _ = v.iter().any(|x| *x == i); } }",
+        "#[cfg(test)]\nmod t { fn helper(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().find(|y| *y == x); } } }",
+        // `#[allow(blaze::linear_in_loop)]` on enclosing `fn`.
+        "#[allow(blaze::linear_in_loop)]\nfn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().any(|y| y == x); } }",
+        // `#[allow(blaze::linear_in_loop)]` on `for` / `while` / labeled `loop`.
+        "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { #[allow(blaze::linear_in_loop)] for &x in xs { v.insert_shift(0, x); } }",
+        "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { #[expect(blaze::linear_in_loop, reason = \"N <= 8\")] 'outer: loop { v.remove_shift(0); break 'outer; } }",
+        // `#[allow(blaze::linear_in_loop)]` on an `if` / `let` statement inside a loop.
+        "fn f(xs: &[u32], ys: &[u32]) { for x in xs { #[allow(blaze::linear_in_loop)] if ys.iter().any(|y| y == x) { break; } } }",
+        // Inner `#![allow(blaze::linear_in_loop)]` inside a function or at unit top.
+        "fn f(xs: &[u32], ys: &[u32]) { #![allow(blaze::linear_in_loop)] for x in xs { let _ = ys.iter().position(|y| y == x); } }",
+        "#![allow(blaze::linear_in_loop)]\nfn f(xs: &[u32], ys: &[u32]) { for x in xs { let _ = ys.iter().rposition(|y| y == x); } }",
+    ]);
+
+    // Statement-scoped `#[allow(blaze::linear_in_loop)]` suppresses only the annotated statement,
+    // leaving a sibling linear call in the same loop flagged.
+    let partial = "fn f(xs: &[u32], v: &mut AVec<'_, u32>) { for &x in xs { #[allow(blaze::linear_in_loop)] v.insert_shift(0, x); v.remove_shift(0); } }";
+    assert_eq!(found(&only, partial, FILE), [("linear-shift-in-loop", ".remove_shift")]);
+}
+
+#[test]
+fn seq_dfa_fits_l1_budget_and_swar_gap_skips_cleanly() {
+    // Compiled bstd::automaton::TokenDfa must stay <= 16 KB (down from legacy 103.6 KB trie).
+    let dfa_bytes = core::mem::size_of_val(&SEQ_DFA);
+    assert!(dfa_bytes <= 16_384, "SEQ_DFA is {dfa_bytes} bytes (> 16 KB L1 budget)");
+    assert!(dfa_bytes < 8_192, "expected < 8 KB L1-resident comb DFA, got {dfa_bytes} bytes");
+
+    // Exercise SWAR 8-byte whitespace/comment gap skipping on inter-hole spans.
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let spaced = "        \n\t\r        // gap comment 1\n                // gap comment 2\n        fn f() {}\n        ";
+    let hole = Span::new(spaced.find("fn f()").unwrap() as u32, spaced.find("fn f()").unwrap() as u32 + 9);
+    let unit = Unit { text: spaced, holes: &[hole], scope: FILE };
+    assert!(lint(&RuleSet::ALL, &unit, alloc, &mut out).is_ok());
+    assert!(out.list.is_empty());
+}
+
+#[test]
+fn word_phf_matches_every_word_and_rejects_near_misses() {
+    use crate::sequences::{NO_WORD, WORDS, lookup_word_in};
+
+    for (idx, &w) in WORDS.iter().enumerate() {
+        let bytes = w.as_bytes();
+        // Exact end-of-buffer (exercises `window_short` fallback for len < 8).
+        assert_eq!(lookup_word_in(bytes, 0, bytes.len()), idx as u16, "eof lookup failed for {w}");
+        // Mid-buffer with 16 trailing bytes (exercises branchless 2-word fast path).
+        let mut padded = FixedVec::<u8, 128>::new();
+        padded.try_extend(b"____".iter().chain(bytes).chain(b"___trailing_pad!").copied()).unwrap();
+        assert_eq!(lookup_word_in(padded.as_slice(), 4, bytes.len()), idx as u16, "padded lookup failed for {w}");
+
+        // Single-byte mutation at every position (especially middle bytes 8..16 for len > 16!)
+        // must never false-match `idx`.
+        for pos in 0..bytes.len() {
+            let mut mutated = FixedVec::<u8, 128>::new();
+            mutated.try_extend(bytes.iter().copied()).unwrap();
+            let byte = &mut mutated.as_mut_slice()[pos];
+            *byte = if *byte == b'z' { b'q' } else { b'z' };
+            let got = lookup_word_in(mutated.as_slice(), 0, mutated.len());
+            if got != NO_WORD {
+                assert_eq!(WORDS[got as usize].as_bytes(), mutated.as_slice(), "false match for mutated {w} at {pos}");
+            }
+            let mut padded_mut = FixedVec::<u8, 128>::new();
+            padded_mut.try_extend(b"__".iter().chain(mutated.as_slice()).chain(b"__pad_extra_bytes").copied()).unwrap();
+            let got_padded = lookup_word_in(padded_mut.as_slice(), 2, mutated.len());
+            if got_padded != NO_WORD {
+                assert_eq!(
+                    WORDS[got_padded as usize].as_bytes(),
+                    mutated.as_slice(),
+                    "false padded match for mutated {w} at {pos}"
+                );
+            }
+        }
+    }
+
+    // Empty, > MAX_WORD_LEN, and common non-keyword identifiers must return NO_WORD.
+    for miss in ["", "x", "foo", "bar_baz", "is_ascii_graphic", "try_insert_slice_shift_extra", "aaaaaaaaaa"] {
+        let b = miss.as_bytes();
+        assert_eq!(lookup_word_in(b, 0, b.len()), NO_WORD, "unexpected hit for {miss}");
+        let mut padded = FixedVec::<u8, 128>::new();
+        padded.try_extend(b.iter().chain(b"________padding_").copied()).unwrap();
+        assert_eq!(lookup_word_in(padded.as_slice(), 0, b.len()), NO_WORD, "unexpected padded hit for {miss}");
+    }
+}
+
+#[test]
+fn constant_time_scope_and_div_lint() {
+    let rule = Rule::ConstantTime;
+    let only = RuleSet::only(&[rule]);
+    assert_eq!(rule.name(), "constant-time");
+    assert_eq!(Rule::from_name("constant-time"), Some(rule));
+    assert_eq!(rule.lint(), Some("constant_time"));
+    assert_eq!(Rule::from_lint("constant_time"), Some(rule));
+    assert_eq!(Template::ConstantTimeDiv.rule(), rule);
+
+    // 1. `#![blaze::constant_time]` parses in RootMarks, joins, activates the rule, and updates keys.
+    let marks = RootMarks::read("// header\n#![no_std]\n#![blaze::constant_time]\n");
+    assert!(marks.no_std && marks.constant_time && !marks.sans_io);
+    assert_ne!(marks.key(), RootMarks::read("#![no_std]\n").key());
+    assert!(marks.rules(Step::Rust.rules()).runs(Rule::ConstantTime));
+    assert!(RootMarks::NONE.inherited().under(marks).constant_time);
+    let ct_scope = marks.scope(FILE);
+    assert!(ct_scope.constant_time);
+    assert_ne!(ct_scope.key(), FILE.key());
+    assert_eq!(ct_scope.key().base_bits() ^ FILE.key().base_bits(), 1 << 43);
+
+    // 2. Flags `/`, `/=`, `%`, `%=` inside a constant-time scope.
+    assert_eq!(found(&only, "fn f(a: u32, b: u32) -> u32 { a / b }", ct_scope), [("constant-time-div", "/")]);
+    assert_eq!(found(&only, "fn f(a: u32, b: u32) -> u32 { a % b }", ct_scope), [("constant-time-div", "%")]);
+    assert_eq!(
+        found(&only, "fn f(mut a: u32, b: u32) -> u32 { a /= b; a %= b; a }", ct_scope),
+        [("constant-time-div", "/="), ("constant-time-div", "%=")]
+    );
+
+    // 3. Item-level `#[blaze::constant_time]` enables the rule on that item only.
+    assert_eq!(
+        found(&only, "#[blaze::constant_time]\nfn f(a: u32) -> u32 { a / 3329 }\nfn g(a: u32) -> u32 { a / 3329 }", FILE),
+        [("constant-time-div", "/")]
+    );
+    // Inline `#![blaze::constant_time]` inside a module covers that module only.
+    assert_eq!(
+        found(&only, "mod ct {\n    #![blaze::constant_time]\n    fn f(a: u32) -> u32 { a % 3329 }\n}\nfn pub_fn(a: u32) -> u32 { a % 3329 }", FILE),
+        [("constant-time-div", "%")]
+    );
+
+    // 4. Explicit `#[expect(blaze::constant_time, reason = "..")]` suppresses, bare `#[expect]` does not.
+    let none_vec = [];
+    assert_eq!(
+        found(&only, "fn f(n: usize) -> usize {\n    #[expect(blaze::constant_time, reason = \"public slice len\")]\n    let q = n / 8;\n    q\n}", ct_scope),
+        none_vec
+    );
+    assert_eq!(
+        found(&only, "fn f(n: usize) -> usize {\n    #[expect(blaze::constant_time)]\n    let q = n / 8;\n    q\n}", ct_scope),
+        [("constant-time-div", "/")]
+    );
+
+    // 5. Branchless bitwise/mul/Barrett arithmetic, comments, string literals, and outside-CT division stay silent.
+    for clean in [
+        "fn barrett(a: u32) -> u32 { let t = ((a as u64).wrapping_mul(20_159) >> 26) as u32; a.wrapping_sub(t.wrapping_mul(3329)) }",
+        "fn ct_select(mask: u64, a: u64, b: u64) -> u64 { (a & mask) | (b & !mask) }",
+        "fn with_comment(a: u32) -> u32 {\n    // a / 3329 and a % 3329 are avoided via Barrett\n    a ^ 1\n}",
+        "fn with_str() -> &'static str { \"a / b % c\" }",
+    ] {
+        assert_eq!(found(&only, clean, ct_scope), none_vec, "constant-time fired on {clean:?}");
+    }
+    assert_eq!(found(&only, "fn f(a: u32, b: u32) -> u32 { (a / b) + (a % b) }", FILE), none_vec);
+
+    // 6. Child scopes inherit `constant_time` from `#![blaze::constant_time]` and `#[blaze::constant_time]`.
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "mod m {\n    fn g() {}\n}";
+    let start = text.find("fn g").map_or(0, |at| at as u32);
+    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let mut out = Findings::new_in(alloc);
+    let linted = lint(&only, &Unit { text, holes: &holes, scope: ct_scope }, alloc, &mut out)
+        .expect("lint ct_scope parent");
+    assert_eq!(linted.children.len(), 1);
+    assert!(linted.children[0].constant_time, "child scope must inherit constant_time");
+
+    // 7. Diagnostic message mentions KyberSlash and Barrett multiplication.
+    out.clear();
+    let div_src = "fn f(a: u32) -> u32 { a / 3329 }";
+    let _ = lint(&only, &Unit { text: div_src, holes: &[], scope: ct_scope }, alloc, &mut out)
+        .expect("lint div_src");
+    assert_eq!(out.list.len(), 1);
+    let mut msg = FixedString::<2048>::new();
+    show_message(&only, div_src, &out, &out.list[0], &mut msg);
+    assert!(msg.as_str().contains("KyberSlash"), "unexpected message: {}", msg.as_str());
+    assert!(msg.as_str().contains("Barrett"), "unexpected message: {}", msg.as_str());
+}
+
+#[test]
+fn tok_size_and_word_table_invariants() {
+    use crate::sequences::{NO_WORD, SEQ_WORD_COUNT, SYMS, WORDS};
+    assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
+    assert!(WORDS.len() < NO_WORD as usize, "WORDS must fit in 10-bit word id");
+    assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
+    assert!(SEQ_WORD_COUNT < WORDS.len());
+    // Every word in WORDS is unique.
+    for (i, a) in WORDS.iter().enumerate() {
+        for (j, b) in WORDS.iter().enumerate().skip(i + 1) {
+            assert_ne!(a, b, "duplicate word in WORDS at {i} and {j}: {a}");
+        }
+    }
+}
+
+#[test]
+fn unproven_unsafe_warns_even_with_safety_comment() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+    assert_eq!(rule.name(), "unproven-unsafe");
+    assert_eq!(Rule::from_name("unproven-unsafe"), Some(rule));
+    assert_eq!(rule.lint(), Some("unproven_unsafe"));
+    assert_eq!(Rule::from_lint("unproven_unsafe"), Some(rule));
+    assert_eq!(Template::UnprovenUnsafe.rule(), rule);
+    assert_eq!(Template::UnprovenUnsafe.kind(), "unproven-unsafe");
+
+    // Default severity is warning (`Level::Advice`), never a hard error; `#![deny(blaze::unproven_unsafe)]`
+    // escalates it to `Level::Error`, and `Step::Edition` enables it at warning level.
+    assert!(Step::Edition.rules().runs(rule), "Step::Edition runs unproven-unsafe");
+    assert!(!Step::Rust.rules().runs(rule));
+    for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+        assert_eq!(step.levels().of(rule), Level::Advice, "{} must default unproven-unsafe to warning", step.name());
+    }
+    let denied = RootMarks::read("#![deny(blaze::unproven_unsafe)]\n");
+    assert!(denied.denies(rule));
+    assert!(denied.rules(Step::Rust.rules()).runs(rule));
+    assert_eq!(denied.levels(Step::Rust.levels()).of(rule), Level::Error);
+
+    // Prose `// SAFETY:` comment satisfies `UnsafeComment` but still triggers `UnprovenUnsafe`.
+    let src = "fn f() {\n    // SAFETY: trust me\n    unsafe { g() }\n}";
+    assert_eq!(found(&only, src, FILE), [("unproven-unsafe", "unsafe")]);
+    assert_eq!(found(&RuleSet::only(&[Rule::UnsafeComment]), src, FILE), []);
+
+    // Crate-wide `#![blaze::trust(unsafe, reason = "..")]` silences `WorkspaceUnsafe`, NOT `UnprovenUnsafe`.
+    let crate_trust = "#![blaze::trust(unsafe, reason = \"low-level crate\")]\nfn f() {\n    // SAFETY: trust me\n    unsafe { g() }\n}";
+    let crate_marks = RootMarks::read(crate_trust);
+    assert!(crate_marks.trust_unsafe);
+    let crate_scope = crate_marks.scope(FILE);
+    assert!(found(&RuleSet::only(&[Rule::WorkspaceUnsafe]), crate_trust, crate_scope).is_empty());
+    assert_eq!(found(&only, crate_trust, crate_scope), [("unproven-unsafe", "unsafe")]);
+
+    // Plain Rust `where T: Copy` trait bounds are NOT refinement contracts and still warn.
+    assert_eq!(
+        found(&only, "fn f<T>(x: T) where T: Copy + Send {\n    // SAFETY: prose\n    unsafe { g(x) }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f<T>() where Vec<T>: Clone, for<'a> &'a T: Send { unsafe { g() } }", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+
+    // Does NOT fire on `unsafe extern`, `#[unsafe(no_mangle)]`, `unsafe fn` signatures, or `unsafe impl`.
+    none(rule, &[
+        "unsafe fn f() {}",
+        "unsafe impl Send for S {}",
+        "unsafe trait T {}",
+        "unsafe extern \"C\" { fn c_call(); }",
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn exported() {}",
+        "fn f() { let s = \"unsafe { g() }\"; }",
+        "#[test]\nfn t() { unsafe { g() } }",
+    ]);
+
+    // Exact actionable diagnostic message.
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let _ = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).expect("lint src");
+    assert_eq!(out.list.len(), 1);
+    let mut msg = FixedString::<2048>::new();
+    show_message(&only, src, &out, &out.list[0], &mut msg);
+    assert_eq!(
+        msg.as_str(),
+        "`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary"
+    );
+}
+
+#[test]
+fn proven_unsafe_with_blaze_proof_silences_warning() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+
+    // 1. Direct `#[blaze::proof(..)]` on the `unsafe` block, enclosing statement, or enclosing item.
+    none(rule, &[
+        "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    unsafe { g() }\n}",
+        "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    let x = unsafe { g() };\n}",
+        "#[blaze::proof(x != 0)]\nfn f(x: u32) {\n    unsafe { g() }\n}",
+        "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    #[allow(unused_unsafe)]\n    unsafe { g() }\n}",
+        // 2. Enclosing function carrying `requires` / `ensures` / `where` refinement contracts.
+        "fn f(x: u32) requires x != 0 {\n    unsafe { g() }\n}",
+        "fn f(s: &[u8], i: usize) -> u8 requires i < s.len() {\n    unsafe { *s.get_unchecked(i) }\n}",
+        "fn f(x: u32) -> (r: u32) ensures r >= x {\n    unsafe { g() }\n}",
+        "fn f<const N: usize>() where const { N > 0 } {\n    unsafe { g() }\n}",
+        "fn f<T>(x: u32) where T: Copy, x != 0 {\n    unsafe { g() }\n}",
+    ]);
+
+    // Empty `#[blaze::proof()]` is rejected; sibling `unsafe` after a proved block still warns.
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::proof()]\n    unsafe { g() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f(i: usize, len: usize) {\n    #[blaze::proof(i < len)]\n    unsafe { g() }\n    unsafe { h() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+
+    // Child scopes inherit `unsafe_proven` from an enclosing `#[blaze::proof(..)]` item and update `Scope::key()`.
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "#[blaze::proof(x != 0)]\nmod m {\n    fn g() {}\n}";
+    let start = text.find("fn g").map_or(0, |at| at as u32);
+    let holes = [Span::new(start, start + "fn g() {}".len() as u32)];
+    let mut out = Findings::new_in(alloc);
+    let linted = lint(&only, &Unit { text, holes: &holes, scope: FILE }, alloc, &mut out).expect("lint proof parent");
+    assert_eq!(linted.children.len(), 1);
+    assert!(linted.children[0].unsafe_proven, "child scope must inherit unsafe_proven");
+    assert_ne!(linted.children[0].key(), FILE.key());
+    let proven_scope = Scope { unsafe_proven: true, ..FILE };
+    assert_eq!(proven_scope.key().base_bits() ^ FILE.key().base_bits(), 1u128 << 82);
+}
+
+#[test]
+fn local_blaze_trust_boundary_silences_unproven_unsafe() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+
+    // Local `#[blaze::trust(unsafe, reason = "..")]` on block, statement, or item silences `UnprovenUnsafe`.
+    none(rule, &[
+        "fn f() {\n    #[blaze::trust(unsafe, reason = \"raw syscall\")]\n    unsafe { g() }\n}",
+        "fn f() {\n    #[blaze::trust(unsafe, reason = \"MMIO register write\")]\n    let r = unsafe { g() };\n}",
+        "#[blaze::trust(unsafe, reason = \"FFI boundary\")]\nfn f() {\n    unsafe { g() }\n}",
+        "fn f() {\n    #[blaze::trust(reason = \"raw syscall\", unsafe)]\n    unsafe { g() }\n}",
+    ]);
+
+    // Missing or empty `reason`, or sibling `unsafe` outside the local trust boundary, still warns.
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::trust(unsafe, reason = \"\")]\n    unsafe { g() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::trust(unsafe)]\n    unsafe { g() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
+    assert_eq!(
+        found(&only, "fn f() {\n    #[blaze::trust(unsafe, reason = \"raw syscall\")]\n    unsafe { g() }\n    unsafe { h() }\n}", FILE),
+        [("unproven-unsafe", "unsafe")]
+    );
 }

@@ -23,7 +23,7 @@ use blaze_ids::ContentId;
 use blaze_manifest::layout;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AVec, Alloc, Vec};
-use blaze_unit_graph::{Ask, CfgAtom, NoResolver, Package, Records, Resolver, TargetDesc};
+use blaze_unit_graph::{Ask, CfgAtom, NoResolver, OutsidePatch, Package, Records, Resolver, TargetDesc};
 use bstd::cx::Cx;
 use bstd::mem::Frame;
 
@@ -38,15 +38,278 @@ const GRAPH_OUT_DOMAIN: &str = "blaze-cli unit graph out 1";
 /// Its one argument is the whole sentence, naming the target and the features that are off.
 pub(crate) const TARGET_SKIPPED: u16 = 46;
 
-/// This build's own target: the one its checks are for.
-pub(crate) const TRIPLE: &str = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-    "aarch64-apple-darwin"
-} else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-    "aarch64-unknown-linux-gnu"
-} else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-    "x86_64-unknown-linux-gnu"
-} else {
-    ""
+/// Native calling convention / ABI for a [`TargetTriple`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TargetAbi {
+    DarwinArm64,
+    SysVArm64,
+    SysVX86_64,
+    Win64Arm64,
+    Win64X86_64,
+}
+
+impl TargetAbi {
+    /// Human-readable ABI identifier.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            TargetAbi::DarwinArm64 => "darwin-arm64",
+            TargetAbi::SysVArm64 => "sysv-arm64",
+            TargetAbi::SysVX86_64 => "sysv-x86_64",
+            TargetAbi::Win64Arm64 => "win64-arm64",
+            TargetAbi::Win64X86_64 => "win64-x86_64",
+        }
+    }
+}
+
+/// Object / executable file format for a [`TargetTriple`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ObjectFormat {
+    MachO,
+    Elf64,
+    CoffPe32Plus,
+}
+
+impl ObjectFormat {
+    /// Human-readable object format identifier.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            ObjectFormat::MachO => "mach-o",
+            ObjectFormat::Elf64 => "elf64",
+            ObjectFormat::CoffPe32Plus => "coff-pe32+",
+        }
+    }
+}
+
+/// Runtime compilation target (`--target <TRIPLE>`), defaulting to [`TargetTriple::host`] when
+/// omitted. Replaces compile-time `cfg!` hardcoding so every target triple, ABI, object format
+/// (Mach-O / ELF64 / COFF-PE32+), and `cfg(target_arch / target_os)` set is selected purely from
+/// this runtime value (Rule 30).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TargetTriple {
+    Aarch64AppleDarwin,
+    Aarch64UnknownLinuxGnu,
+    X86_64UnknownLinuxGnu,
+    Aarch64PcWindowsMsvc,
+    X86_64PcWindowsMsvc,
+}
+
+blaze_text::debug_variants!(TargetTriple {
+    Aarch64AppleDarwin,
+    Aarch64UnknownLinuxGnu,
+    X86_64UnknownLinuxGnu,
+    Aarch64PcWindowsMsvc,
+    X86_64PcWindowsMsvc
+});
+
+impl TargetTriple {
+    /// Every supported target triple in canonical order.
+    pub(crate) const ALL: [TargetTriple; 5] = [
+        TargetTriple::Aarch64AppleDarwin,
+        TargetTriple::Aarch64UnknownLinuxGnu,
+        TargetTriple::X86_64UnknownLinuxGnu,
+        TargetTriple::Aarch64PcWindowsMsvc,
+        TargetTriple::X86_64PcWindowsMsvc,
+    ];
+
+    /// The running host's target triple, or `None` on an unsupported host architecture/OS.
+    pub(crate) const fn host() -> Option<TargetTriple> {
+        if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            Some(TargetTriple::Aarch64AppleDarwin)
+        } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            Some(TargetTriple::Aarch64UnknownLinuxGnu)
+        } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            Some(TargetTriple::X86_64UnknownLinuxGnu)
+        } else if cfg!(all(target_arch = "aarch64", target_os = "windows", target_env = "msvc")) {
+            Some(TargetTriple::Aarch64PcWindowsMsvc)
+        } else if cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc")) {
+            Some(TargetTriple::X86_64PcWindowsMsvc)
+        } else {
+            None
+        }
+    }
+
+    /// Parses an exact canonical target triple string.
+    pub(crate) fn parse(raw: &str) -> Option<TargetTriple> {
+        TargetTriple::ALL.into_iter().find(|t| t.as_str() == raw)
+    }
+
+    /// Resolves an optional `--target <TRIPLE>` flag (`None` or `Some("native")` selects
+    /// [`TargetTriple::host`]; any unknown triple is refused loudly, Rule 3).
+    pub(crate) fn resolve(flag: Option<&str>) -> Result<TargetTriple, CliError> {
+        match flag {
+            None | Some("native") => match TargetTriple::host() {
+                Some(t) => Ok(t),
+                None => Err(CliError::Text {
+                    what: "this build's machine has no default target triple; pass `--target <TRIPLE>`",
+                }),
+            },
+            Some(raw) => match TargetTriple::parse(raw) {
+                Some(t) => Ok(t),
+                None => Err(CliError::Usage(
+                    "unsupported `--target` triple (supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc, x86_64-pc-windows-msvc)",
+                )),
+            },
+        }
+    }
+
+    /// Canonical LLVM/Rust target triple string.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "aarch64-apple-darwin",
+            TargetTriple::Aarch64UnknownLinuxGnu => "aarch64-unknown-linux-gnu",
+            TargetTriple::X86_64UnknownLinuxGnu => "x86_64-unknown-linux-gnu",
+            TargetTriple::Aarch64PcWindowsMsvc => "aarch64-pc-windows-msvc",
+            TargetTriple::X86_64PcWindowsMsvc => "x86_64-pc-windows-msvc",
+        }
+    }
+
+    /// `cfg(target_arch = "...")` value for this target.
+    pub(crate) const fn target_arch(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin
+            | TargetTriple::Aarch64UnknownLinuxGnu
+            | TargetTriple::Aarch64PcWindowsMsvc => "aarch64",
+            TargetTriple::X86_64UnknownLinuxGnu | TargetTriple::X86_64PcWindowsMsvc => "x86_64",
+        }
+    }
+
+    /// `cfg(target_os = "...")` value for this target.
+    pub(crate) const fn target_os(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "macos",
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => "linux",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "windows",
+        }
+    }
+
+    /// `cfg(target_env = "...")` value for this target.
+    pub(crate) const fn target_env(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "",
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => "gnu",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "msvc",
+        }
+    }
+
+    /// `cfg(target_vendor = "...")` value for this target.
+    pub(crate) const fn target_vendor(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => "apple",
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => "unknown",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "pc",
+        }
+    }
+
+    /// `cfg(target_family = "...")` value for this target.
+    pub(crate) const fn target_family(self) -> &'static str {
+        match self {
+            TargetTriple::Aarch64AppleDarwin
+            | TargetTriple::Aarch64UnknownLinuxGnu
+            | TargetTriple::X86_64UnknownLinuxGnu => "unix",
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => "windows",
+        }
+    }
+
+    /// Native ABI for this target.
+    pub(crate) const fn abi(self) -> TargetAbi {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => TargetAbi::DarwinArm64,
+            TargetTriple::Aarch64UnknownLinuxGnu => TargetAbi::SysVArm64,
+            TargetTriple::X86_64UnknownLinuxGnu => TargetAbi::SysVX86_64,
+            TargetTriple::Aarch64PcWindowsMsvc => TargetAbi::Win64Arm64,
+            TargetTriple::X86_64PcWindowsMsvc => TargetAbi::Win64X86_64,
+        }
+    }
+
+    /// Native object / executable format for this target.
+    pub(crate) const fn object_format(self) -> ObjectFormat {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => ObjectFormat::MachO,
+            TargetTriple::Aarch64UnknownLinuxGnu | TargetTriple::X86_64UnknownLinuxGnu => {
+                ObjectFormat::Elf64
+            }
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => {
+                ObjectFormat::CoffPe32Plus
+            }
+        }
+    }
+
+    /// Code-emitter [`blaze_emit::Isa`] for this target when supported by the native emitter
+    /// (`None` for Windows MSVC targets until their COFF/Win64 emitter path is wired in `build/`).
+    pub(crate) const fn emit_isa(self) -> Option<blaze_emit::Isa> {
+        match self {
+            TargetTriple::Aarch64AppleDarwin => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::MacOs,
+            }),
+            TargetTriple::Aarch64UnknownLinuxGnu => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: true,
+                os: blaze_emit::Os::Linux,
+            }),
+            TargetTriple::X86_64UnknownLinuxGnu => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::X86_64,
+                lse: false,
+                os: blaze_emit::Os::Linux,
+            }),
+            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => None,
+        }
+    }
+
+    /// Const equality comparison without `as` casts.
+    pub(crate) const fn eq_const(self, other: TargetTriple) -> bool {
+        matches!(
+            (self, other),
+            (TargetTriple::Aarch64AppleDarwin, TargetTriple::Aarch64AppleDarwin)
+                | (TargetTriple::Aarch64UnknownLinuxGnu, TargetTriple::Aarch64UnknownLinuxGnu)
+                | (TargetTriple::X86_64UnknownLinuxGnu, TargetTriple::X86_64UnknownLinuxGnu)
+                | (TargetTriple::Aarch64PcWindowsMsvc, TargetTriple::Aarch64PcWindowsMsvc)
+                | (TargetTriple::X86_64PcWindowsMsvc, TargetTriple::X86_64PcWindowsMsvc)
+        )
+    }
+
+    /// Whether this target matches the running host machine.
+    pub(crate) const fn is_host(self) -> bool {
+        match TargetTriple::host() {
+            Some(host) => self.eq_const(host),
+            None => false,
+        }
+    }
+}
+
+/// Builds a [`TargetDesc`] purely from a runtime [`TargetTriple`], panic strategy cfg value,
+/// and any extra `--cfg` / toolchain atoms — independent of the running host's `cfg!`.
+pub(crate) fn target_desc_for<'a>(
+    target: TargetTriple,
+    panic_cfg: &str,
+    extra_cfg: &[(&str, Option<&str>)],
+    alloc: Alloc<'a>,
+) -> TargetDesc<'a> {
+    let mut cfg = Vec::with_capacity_in(extra_cfg.len().saturating_add(10), alloc);
+    cfg.push(CfgAtom::pair("target_abi", "", alloc));
+    cfg.push(CfgAtom::pair("target_arch", target.target_arch(), alloc));
+    cfg.push(CfgAtom::pair("target_endian", "little", alloc));
+    cfg.push(CfgAtom::pair("target_env", target.target_env(), alloc));
+    cfg.push(CfgAtom::pair("target_family", target.target_family(), alloc));
+    cfg.push(CfgAtom::pair("target_os", target.target_os(), alloc));
+    cfg.push(CfgAtom::pair("target_pointer_width", "64", alloc));
+    cfg.push(CfgAtom::pair("target_vendor", target.target_vendor(), alloc));
+    cfg.push(CfgAtom::flag(target.target_family(), alloc));
+    cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, panic_cfg, alloc));
+    for &(name, value) in extra_cfg {
+        cfg.push(match value {
+            Some(v) => CfgAtom::pair(name, v, alloc),
+            None => CfgAtom::flag(name, alloc),
+        });
+    }
+    TargetDesc::new(target.as_str(), cfg, alloc)
+}
+
+/// This build's own host target triple string, derived from [`TargetTriple::host`].
+pub(crate) const TRIPLE: &str = match TargetTriple::host() {
+    Some(triple) => triple.as_str(),
+    None => "",
 };
 
 /// Whether a member's dependency line names the toolchain's crate, which blaze gives with no
@@ -122,6 +385,8 @@ pub struct Members {
     /// Non-member checkout path packages (`[patch.*]`, excluded/transitive path deps): each with
     /// its package facts, written version (if any), and checkout-relative directory.
     path_packages: Vec<(Package<'static>, Option<blaze_unit_graph::Text<'static>>, blaze_unit_graph::Text<'static>), Alloc<'static>>,
+    /// Root `[patch.*]` entries whose `path` left the layout's anchor.
+    outside_patches: Vec<OutsidePatch<'static>, Alloc<'static>>,
     resolver: Result<Resolver, NoResolver>,
     written: Option<std::string::String>,
 }
@@ -148,8 +413,12 @@ impl Members {
             let dir = blaze_unit_graph::Text::from_str_in(pkg.dir.as_str(), heap.alloc());
             path_packages.push((package, version, dir));
         }
+        let mut outside_patches = Vec::with_capacity_in(units.outside_patches.len(), heap.alloc());
+        for patch in units.outside_patches.iter() {
+            outside_patches.push(OutsidePatch::from_layout(patch, heap.alloc()));
+        }
         let written = units.resolver.as_ref().map(|(text, _)| text.as_str());
-        Members { packages, dirs, path_packages, resolver: Resolver::of(written, units.root_edition), written: written.map(std::string::String::from) }
+        Members { packages, dirs, path_packages, outside_patches, resolver: Resolver::of(written, units.root_edition), written: written.map(std::string::String::from) }
     }
 
     /// Each member matched to its lock entry (a path entry of its name), and each non-member
@@ -162,14 +431,16 @@ impl Members {
         let mut path_packages = Vec::with_capacity_in(self.path_packages.len(), alloc);
         // On the allocator the members' directories were made on (`Members::of`'s heap).
         let mut dirs = Vec::with_capacity_in(self.packages.len() + self.path_packages.len(), alloc);
-        let mut used: Vec<LockId, Alloc<'static>> = Vec::with_capacity_in(self.packages.len() + self.path_packages.len(), alloc);
+        let mut used = with alloc = alloc {
+            crate::guarded::Scratch::with_capacity(self.packages.len() + self.path_packages.len())
+        };
         for (package, dir) in self.packages.into_iter().zip(self.dirs) {
             let mut ids = lock.named(package.name.as_str()).filter(|id| matches!(lock.package(*id).source, LockSource::Path));
             let found = (ids.next(), ids.next());
             drop(ids);
             match found {
                 (Some(id), None) => {
-                    used.push(id);
+                    with alloc = alloc { used.push(id); }
                     members.push((id, package));
                     dirs.push(CheckoutDir { id, dir, kind: blaze_world::PathKind::Member });
                 }
@@ -203,12 +474,12 @@ impl Members {
                 }
             }
             if let (Some(id), 1) = (matched, count) {
-                used.push(id);
+                with alloc = alloc { used.push(id); }
                 path_packages.push((id, package));
                 dirs.push(CheckoutDir { id, dir, kind: blaze_world::PathKind::External });
             }
         }
-        Ok(Parts { members, path_packages, dirs, resolver })
+        Ok(Parts { members, path_packages, outside_patches: self.outside_patches, dirs, resolver })
     }
 }
 
@@ -235,6 +506,7 @@ impl core::fmt::Display for Unlocked {
 pub struct Parts {
     members: std::vec::Vec<(LockId, Package<'static>), std::alloc::Global>,
     path_packages: Vec<(LockId, Package<'static>), Alloc<'static>>,
+    outside_patches: Vec<OutsidePatch<'static>, Alloc<'static>>,
     /// Each checkout path package's lock entry, directory (anchor-relative), and kind
     /// (workspace member or external path package).
     dirs: Vec<CheckoutDir, Alloc<'static>>,
@@ -278,24 +550,19 @@ pub struct Graph<'f> {
     dirs: Vec<CheckoutDir, Alloc<'static>>,
     /// The rustflags blaze does not apply, said on the graph's record ([`RUSTFLAGS_NOT_APPLIED`]).
     told: Option<&'f str>,
-    /// Optional encoded `wasm64-blaze-wasip1` host-unit graph produced alongside the host graph
-    /// during discovery, sealed into `graph_payload` so every downstream reader shares one
-    /// resolved WASI-side feature set (Rule 21, Rule 30).
-    wasm_record: Option<AVec<'static, u8>>,
 }
 
 impl<'f> Graph<'f> {
     /// [`Graph::new`] for the targets [`target_of`] made: what of their rustflags blaze does not
     /// apply is said on the graph's record, never dropped (rule 3). Under no `--target` the host
     /// takes the target's flags, so the target's are said.
-    #[expect(clippy::too_many_arguments, reason = "unit-graph job edge: target descriptions, feature selection, and command ownership are distinct inputs")]
+    #[expect(clippy::too_many_arguments, reason = "graph task constructor taking target and host descriptions")]
     pub fn of(
         parts: Parts,
         lockfile: &Lockfile<'f>,
         workspace_read: ContentId,
         target: Targeted,
         host: Targeted,
-        wasm_host: Option<TargetDesc<'static>>,
         features: FeatureAsk<'_>,
         tests: bool,
         heap: &'static blaze_own::Heap,
@@ -303,31 +570,46 @@ impl<'f> Graph<'f> {
     ) -> Graph<'f> {
         let told = RustflagsTold(&target.flags);
         let told = told.any().then(|| held_str(bstd::mem::format_in!(frame, "{told}").as_str(), frame));
-        let mut graph = Graph::new(parts, lockfile, workspace_read, target.desc, host.desc, wasm_host, features, tests, heap, frame);
+        let mut graph = Graph::new(parts, lockfile, workspace_read, target.desc, host.desc, features, tests, heap, frame);
         graph.told = told;
         graph
     }
 
     /// The job of `parts` over `lockfile`, for `target` and, for the host's units (build
-    /// scripts), `host` (both from [`target_of`], each asked for its unit's kind), plus optional
-    /// `wasm_host` (`wasm64-blaze-wasip1`, from [`wasm_host_of`]) so wasm64-only locked deps of
-    /// build scripts and proc macros are fetched during discovery; `workspace_read` is the units'
-    /// source. The explicit feature selection is part of the graph's ask and source identity.
-    #[expect(clippy::too_many_arguments, reason = "unit-graph job edge: target descriptions, feature selection, and command ownership are distinct inputs")]
+    /// scripts), `host` (both from [`target_of`], each asked for its unit's kind);
+    /// `workspace_read` is the units' source.
+    #[expect(clippy::too_many_arguments, reason = "graph task constructor taking target and host descriptions")]
     pub fn new(
         parts: Parts,
         lockfile: &Lockfile<'f>,
         workspace_read: ContentId,
         target: TargetDesc<'static>,
         host: TargetDesc<'static>,
-        wasm_host: Option<TargetDesc<'static>>,
         features: FeatureAsk<'_>,
         tests: bool,
         heap: &'static blaze_own::Heap,
         frame: &'f Frame,
     ) -> Graph<'f> {
+        let selected = crate::units::active_packages(frame);
         let mut roots = Vec::with_capacity_in(parts.members.len(), heap.alloc());
-        roots.extend(parts.members.iter().map(|(id, _)| *id));
+        if !selected.is_empty() && crate::units::all_selectors_simple(&selected) {
+            let all_matched = selected.iter().all(|sel| {
+                parts.members.iter().any(|(_, pkg)| crate::units::package_selector_matches(sel, pkg.name.as_str()))
+            });
+            if all_matched {
+                // Preserve canonical `parts.members` order so `-p a -p b` and `-p b -p a` yield
+                // identical `Ask::roots` and `UnitGraph` keys (Rule 25), and selecting every
+                // member matches `CheckScope::Whole` identically.
+                for (id, pkg) in parts.members.iter() {
+                    if selected.iter().any(|sel| crate::units::package_selector_matches(sel, pkg.name.as_str())) {
+                        roots.push(*id);
+                    }
+                }
+            }
+        }
+        if roots.is_empty() {
+            roots.extend(parts.members.iter().map(|(id, _)| *id));
+        }
         let mut ask_features = Vec::new_in(heap.alloc());
         for raw in features.features.iter() {
             for item in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|item| !item.is_empty()) {
@@ -343,19 +625,12 @@ impl<'f> Graph<'f> {
         };
         let members: &'f [(LockId, Package<'static>)] = std::boxed::Box::leak(std::boxed::Box::new_in(parts.members, frame));
         let path_packages: &'f [(LockId, Package<'static>)] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.path_packages, frame));
+        let outside_patches: &'f [OutsidePatch<'static>] = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(parts.outside_patches, frame));
         let target: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(target, frame));
         let host: &'f TargetDesc<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(host, frame));
-        let wasm_host: Option<&'f TargetDesc<'static>> =
-            wasm_host.map(|desc| &*blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(desc, frame)));
         let ask: &'f Ask<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(ask, frame));
-        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, resolver: parts.resolver, target, host, wasm_host, ask };
-        Graph { source: unit_graph_task::source(&inputs), inputs, mapped: Vec::new_in(frame), dirs: parts.dirs, told: None, wasm_record: None }
-    }
-
-    /// Encoded `wasm64-blaze-wasip1` host-unit graph bytes produced during discovery (empty when
-    /// none was built).
-    pub(crate) fn wasm_record_bytes(&self) -> &[u8] {
-        self.wasm_record.as_deref().unwrap_or(&[])
+        let inputs = UnitGraphInputs { lock: lockfile.text, workspace_read, members, path_packages, outside_patches, resolver: parts.resolver, target, host, ask };
+        Graph { source: unit_graph_task::source(&inputs), inputs, mapped: Vec::new_in(frame), dirs: parts.dirs, told: None }
     }
 
     /// Each checkout path package's lock entry, directory (anchor-relative), and kind.
@@ -419,34 +694,54 @@ pub struct Targeted {
 
 /// The `rustflags` of the checkout's cargo config (blaze-manifest rustflags.rs), each file read
 /// a row of the layout (`rows`: the units' source, so an edit to one, or one made or removed,
-/// lays the graph again): the config file cargo reads ([`CARGO_CONFIG`]), and its `include`s
-/// (relative to `.cargo/`, merged under it in order; an absent one that is not `optional` is
-/// refused). Not read yet, and so not applied: the config files of the folders above the
-/// checkout and `$CARGO_HOME/config.toml`.
+/// lays the graph again): the config file cargo reads ([`CARGO_CONFIG`]) at `workspace_dir` (and
+/// falling back to the anchor root when `workspace_dir` is nested beneath it), and its `include`s
+/// (relative to its `.cargo/`, merged under it in order; an absent one that is not `optional` is
+/// refused). Not read yet, and so not applied: the config files of folders above the anchor and
+/// `$CARGO_HOME/config.toml`.
 pub fn rustflags_config(
-    cx: &Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, stamps: &impl crate::sweep::Stamps, rows: &mut crate::sweep::Rows<'_>, heap: &'static blaze_own::Heap, frame: &Frame,
+    cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    workspace_dir: &str,
+    stamps: &impl crate::sweep::Stamps,
+    rows: &mut crate::sweep::Rows<'_>,
+    heap: &'static blaze_own::Heap,
+    frame: &Frame,
 ) -> Result<blaze_manifest::rustflags::RustflagsConfig<'static>, CliError> {
     use blaze_manifest::rustflags::{RustflagsConfig, RustflagsError};
     // Kept for the command (the graph's inputs are made from it): on the process's heap.
     let alloc = heap.alloc();
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
     let mut config = RustflagsConfig::new(alloc);
-    let mut file = None;
+    let mut found: Option<(&str, &str)> = None;
     let mut text = bstd::mem::Bytes::new_in(frame, "a cargo config file");
-    for path in CARGO_CONFIG {
-        if crate::sweep::read_manifest(cx, root, stamps, path, rows, &mut text)? {
-            file = Some(path);
-            break;
+    if !workspace_dir.is_empty() {
+        for path in CARGO_CONFIG {
+            let candidate = bstd::mem::format_in!(frame, "{workspace_dir}/{path}");
+            let candidate = candidate.into_bump_str();
+            if crate::sweep::read_manifest(cx, root, stamps, candidate, rows, &mut text)? {
+                let cargo_dir = bstd::mem::format_in!(frame, "{workspace_dir}/.cargo").into_bump_str();
+                found = Some((candidate, cargo_dir));
+                break;
+            }
         }
     }
-    let Some(file) = file else { return Ok(config) };
+    if found.is_none() {
+        for path in CARGO_CONFIG {
+            if crate::sweep::read_manifest(cx, root, stamps, path, rows, &mut text)? {
+                found = Some((path, ".cargo"));
+                break;
+            }
+        }
+    }
+    let Some((file, cargo_dir)) = found else { return Ok(config) };
     let text = core::str::from_utf8(text.as_slice()).map_err(|_| refused(&format_args!("{file}: not UTF-8")))?;
     for include in RustflagsConfig::includes(file, text, alloc).map_err(|error| refused(&error))?.iter() {
         let path = include.path.as_str();
         if path.starts_with('/') || path.split('/').any(|part| part == "..") {
-            return Err(refused(&format_args!("{file}: its `include` of `{path}` leaves `.cargo/`, which blaze does not read")));
+            return Err(refused(&format_args!("{file}: its `include` of `{path}` leaves `{cargo_dir}/`, which blaze does not read")));
         }
-        let joined = bstd::mem::format_in!(frame, ".cargo/{path}");
+        let joined = bstd::mem::format_in!(frame, "{cargo_dir}/{path}");
         let mut included = bstd::mem::Bytes::new_in(frame, "an included cargo config file");
         if !crate::sweep::read_manifest(cx, root, stamps, joined.as_str(), rows, &mut included)? {
             match include.optional {
@@ -464,20 +759,34 @@ pub fn rustflags_config(
     Ok(config)
 }
 
-/// This build's target as the pinned toolchain states it, for a unit of `kind`, with the
-/// rustflags cargo gives that unit. The toolchain's cfg atoms are read from its manifest on the
-/// shelf under `env.home`; the unit's `cfg(panic)` is derived from the program's profile fact
-/// `program` by blaze-world `panic::unit_panic` in place of the toolchain list's atom; and each
-/// `--cfg` of the rustflags (blaze-manifest rustflags.rs `choose`, over the checkout's `config`
-/// and the command's variables, `env.rustflags`) is an atom of the unit's cfg. blaze takes no
-/// `--target`, so a build script's unit takes the flags as a library's does (cargo's rule
-/// without `--target`; the rule's twin is tested in blaze-manifest rustflags_tests.rs).
+/// This build's host target as the pinned toolchain states it, for a unit of `kind`, with the
+/// rustflags cargo gives that unit (no `--target`). Delegates to [`target_of_for`].
 pub fn target_of(
     cx: &Cx, env: &crate::fetch::FetchEnv<'_>, config: &blaze_manifest::rustflags::RustflagsConfig<'_>, program: blaze_manifest::layout::panic::ProfilePanic, kind: &blaze_unit_graph::UnitKind<'_>, frame: &Frame,
 ) -> Result<Targeted, CliError> {
-    if TRIPLE.is_empty() {
+    let Some(host) = TargetTriple::host() else {
         return Err(CliError::Text { what: "this build's machine has no target triple the toolchain is cut for" });
-    }
+    };
+    target_of_for(cx, env, config, program, kind, host, false, frame)
+}
+
+/// Target `target` as the pinned toolchain states it, for a unit of `kind`, with the rustflags
+/// cargo gives that unit (`target_given` reflects whether `--target <TRIPLE>` was passed).
+/// The toolchain's cfg atoms are read from its manifest on the shelf under `env.home`; the unit's
+/// `cfg(panic)` is derived from `program` by `blaze_world::panic::unit_panic` in place of the
+/// toolchain list's atom; and each `--cfg` of the rustflags is added to the unit's cfg.
+#[expect(clippy::too_many_arguments, reason = "target resolution taking capabilities, config, panic profile, unit kind, runtime target triple, and frame")]
+pub(crate) fn target_of_for(
+    cx: &Cx,
+    env: &crate::fetch::FetchEnv<'_>,
+    config: &blaze_manifest::rustflags::RustflagsConfig<'_>,
+    program: blaze_manifest::layout::panic::ProfilePanic,
+    kind: &blaze_unit_graph::UnitKind<'_>,
+    target: TargetTriple,
+    target_given: bool,
+    frame: &Frame,
+) -> Result<Targeted, CliError> {
+    let triple = target.as_str();
     let Some(home) = env.home else {
         return Err(CliError::Text { what: "`HOME` is not set: the toolchain's shelf, which states the target's cfg, cannot be found" });
     };
@@ -487,55 +796,57 @@ pub fn target_of(
     let view = blaze_toolchain::ToolchainView::open(manifest.as_ref(), id)
         .map_err(|_| CliError::Text { what: "the pinned toolchain's manifest is refused by its reader" })?;
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
-    // The build script's run target is this machine's (the unit graph's host today).
-    let cuts = blaze_world::panic::Cuts::read(view, TRIPLE).map_err(|e| refused(&e))?;
+    let cuts = blaze_world::panic::Cuts::read(view, triple).map_err(|e| refused(&e))?;
     let panic = blaze_world::panic::unit_panic(program, blaze_world::Side::Target, kind, &cuts).map_err(|e| refused(&e))?;
-    let atoms = view.cfg(TRIPLE).ok_or(CliError::Text { what: "the pinned toolchain was not cut for this machine's target" })?;
+    let atoms = view.cfg(triple).ok_or_else(|| CliError::Text { what: "the pinned toolchain was not cut for the requested target triple" })?;
     let mut listed = Vec::new_in(frame);
     listed.extend(atoms);
     // What `rustc --print cfg` says for the target, which cargo matches `target.'cfg(..)'` against.
-    let unit = blaze_manifest::rustflags::Unit { target_given: false, host_unit: matches!(kind, blaze_unit_graph::UnitKind::BuildScript | blaze_unit_graph::UnitKind::ProcMacro) };
+    let unit = blaze_manifest::rustflags::Unit {
+        target_given,
+        host_unit: matches!(kind, blaze_unit_graph::UnitKind::BuildScript | blaze_unit_graph::UnitKind::ProcMacro),
+    };
     // Kept for the command (the graph's inputs): on the process's heap.
     let heap = env.heap.alloc();
-    let flags = blaze_manifest::rustflags::choose(config, env.rustflags, TRIPLE, &listed, unit, heap).map_err(|error| refused(&error))?;
-    let mut cfg = Vec::new_in(heap);
-    for &(name, value) in listed.iter() {
-        if name == blaze_world::panic::CFG_KEY {
-            continue;
+    let flags = blaze_manifest::rustflags::choose(config, env.rustflags, triple, &listed, unit, heap).map_err(|error| refused(&error))?;
+    let panic_cfg = blaze_world::panic::cfg_value(panic);
+    // Use `target_desc_for` as the canonical runtime target cfg builder whenever `--target` is
+    // active or the toolchain manifest's `target_os` agrees with `target` (preserving synthetic
+    // fixture shelves in tests that hardcode `SHELF_CFG` with a different OS on host runs).
+    let manifest_os_matches = !listed.iter().any(|&(name, val)| name == "target_os" && val != Some(target.target_os()));
+    let desc = if target_given || manifest_os_matches {
+        let mut extra: Vec<(&str, Option<&str>), &Frame> = Vec::with_capacity_in(listed.len().saturating_add(flags.cfg.len()), frame);
+        for &(name, value) in listed.iter() {
+            if name == blaze_world::panic::CFG_KEY {
+                continue;
+            }
+            extra.push((name, value));
         }
-        cfg.push(match value {
-            Some(value) => CfgAtom::pair(name, value, heap),
-            None => CfgAtom::flag(name, heap),
-        });
-    }
-    cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, blaze_world::panic::cfg_value(panic), heap));
-    for (name, value) in flags.cfg.iter() {
-        cfg.push(match value {
-            Some(value) => CfgAtom::pair(name.as_str(), value.as_str(), heap),
-            None => CfgAtom::flag(name.as_str(), heap),
-        });
-    }
-    Ok(Targeted { desc: TargetDesc::new(TRIPLE, cfg, heap), flags })
-}
-
-/// The `wasm64-blaze-wasip1` target description from the pinned toolchain manifest, when cut for
-/// it (`None` for minimal test toolchains without a `wasm64-blaze-wasip1` target). Used during
-/// unit-graph discovery so wasm64-only locked dependencies of build scripts and proc macros (e.g.
-/// `errno` under `rustix` on Linux) are fetched into `<store>/sources/` alongside host deps.
-pub fn wasm_host_of(
-    cx: &Cx,
-    env: &crate::fetch::FetchEnv<'_>,
-    frame: &Frame,
-) -> Result<Option<TargetDesc<'static>>, CliError> {
-    let Some(home) = env.home else {
-        return Ok(None);
+        for (name, value) in flags.cfg.iter() {
+            extra.push((name.as_str(), value.as_deref()));
+        }
+        target_desc_for(target, panic_cfg, extra.as_slice(), heap)
+    } else {
+        let mut cfg = Vec::new_in(heap);
+        for &(name, value) in listed.iter() {
+            if name == blaze_world::panic::CFG_KEY {
+                continue;
+            }
+            cfg.push(match value {
+                Some(value) => CfgAtom::pair(name, value, heap),
+                None => CfgAtom::flag(name, heap),
+            });
+        }
+        cfg.push(CfgAtom::pair(blaze_world::panic::CFG_KEY, panic_cfg, heap));
+        for (name, value) in flags.cfg.iter() {
+            cfg.push(match value {
+                Some(value) => CfgAtom::pair(name.as_str(), value.as_str(), heap),
+                None => CfgAtom::flag(name.as_str(), heap),
+            });
+        }
+        TargetDesc::new(triple, cfg, heap)
     };
-    let mut shelf = crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(CliError::Shelf)?;
-    let id = env.toolchain;
-    let manifest = blaze_toolchain::shelf::open_manifest(&mut shelf, id).map_err(CliError::Toolchain)?;
-    let view = blaze_toolchain::ToolchainView::open(manifest.as_ref(), id)
-        .map_err(|_| CliError::Text { what: "the pinned toolchain's manifest is refused by its reader" })?;
-    Ok(blaze_toolchain::target_desc(&view, crate::wasm64_compile::WASM64_TARGET, env.heap.alloc()))
+    Ok(Targeted { desc, flags })
 }
 
 /// The note of the rustflags a unit takes that blaze does not apply ([`RUSTFLAGS_NOT_APPLIED`]),
@@ -582,7 +893,7 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// The records of the `Fetch` jobs the task was handed, mapped from `<home>/.blaze/v2/sources/` once a
+/// The records of the `Fetch` jobs the task was handed, mapped from `<home>/.blaze/sources/` once a
 /// command and read in place (never read whole).
 struct Mapped<'s, 'f> {
     /// The subjects of the handed `Fetch` jobs that hold their sources, sorted.
@@ -699,7 +1010,6 @@ pub(crate) fn run_session<'s, 'f: 's, 'b>(
             Ok(Did::Hole(TaskFailure { name, why: Why::Refused { what: "the dependency graph: sources not fetched", rule: "unit_graph_task" } }, held_str(words.as_str(), held)))
         }
         Ok(SessionEntry::Made(made)) => {
-            graph.wasm_record = made.wasm_record;
             let mut record = Made::new_in(name, held);
             hand_graph(&mut record, made.record)?;
             record.out = ContentId::of(GRAPH_OUT_DOMAIN, record.payload_bytes()?);
@@ -792,5 +1102,151 @@ mod tests {
         assert_eq!(made.release_handed(), freed, "the release frees the handed bytes");
         assert!(made.payload_bytes().is_err(), "a released payload is refused");
         assert_eq!(made.release_handed(), 0, "a second release frees nothing");
+    }
+
+    /// All 5 supported target triples round-trip through `TargetTriple::parse` / `resolve`,
+    /// derive exact ABI + object format (Mach-O / ELF64 / COFF-PE32+), and evaluate
+    /// `cfg(target_arch / target_os / target_env / unix / windows)` purely from the runtime
+    /// `TargetTriple` — completely independent of host `cfg!`.
+    #[test]
+    fn target_triple_parses_all_five_and_derives_cfg_and_formats_independent_of_host() {
+        use super::{ObjectFormat, TargetAbi, TargetTriple, target_desc_for};
+        use blaze_unit_graph::Platform;
+
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let cases = [
+            (
+                "aarch64-apple-darwin",
+                TargetTriple::Aarch64AppleDarwin,
+                "aarch64",
+                "macos",
+                "",
+                "unix",
+                TargetAbi::DarwinArm64,
+                ObjectFormat::MachO,
+                true,
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                TargetTriple::Aarch64UnknownLinuxGnu,
+                "aarch64",
+                "linux",
+                "gnu",
+                "unix",
+                TargetAbi::SysVArm64,
+                ObjectFormat::Elf64,
+                true,
+            ),
+            (
+                "x86_64-unknown-linux-gnu",
+                TargetTriple::X86_64UnknownLinuxGnu,
+                "x86_64",
+                "linux",
+                "gnu",
+                "unix",
+                TargetAbi::SysVX86_64,
+                ObjectFormat::Elf64,
+                true,
+            ),
+            (
+                "aarch64-pc-windows-msvc",
+                TargetTriple::Aarch64PcWindowsMsvc,
+                "aarch64",
+                "windows",
+                "msvc",
+                "windows",
+                TargetAbi::Win64Arm64,
+                ObjectFormat::CoffPe32Plus,
+                false,
+            ),
+            (
+                "x86_64-pc-windows-msvc",
+                TargetTriple::X86_64PcWindowsMsvc,
+                "x86_64",
+                "windows",
+                "msvc",
+                "windows",
+                TargetAbi::Win64X86_64,
+                ObjectFormat::CoffPe32Plus,
+                false,
+            ),
+        ];
+
+        assert_eq!(TargetTriple::ALL.len(), cases.len());
+        for (raw, expected, arch, os, env, family, abi, format, is_unix) in cases {
+            let parsed = TargetTriple::parse(raw).expect("supported triple must parse");
+            assert!(parsed == expected, "parsed triple mismatch for {raw}");
+            assert_eq!(parsed.as_str(), raw);
+            assert_eq!(parsed.target_arch(), arch);
+            assert_eq!(parsed.target_os(), os);
+            assert_eq!(parsed.target_env(), env);
+            assert_eq!(parsed.target_family(), family);
+            assert!(parsed.abi() == abi, "ABI mismatch for {raw}");
+            assert!(parsed.object_format() == format, "object format mismatch for {raw}");
+
+            let resolved = match TargetTriple::resolve(Some(raw)) {
+                Ok(t) => t,
+                Err(e) => panic!("resolve explicit triple {raw}: {e}"),
+            };
+            assert!(resolved == expected, "resolved triple mismatch for {raw}");
+
+            let desc = target_desc_for(parsed, "unwind", &[("feature", Some("cross"))], alloc);
+            assert_eq!(desc.triple.as_str(), raw);
+
+            let exact_triple = Platform::parse(raw, alloc);
+            assert!(desc.holds(&exact_triple).expect("triple holds"), "{raw} must match itself");
+
+            let arch_os_pred = std::format!("cfg(all(target_arch = \"{arch}\", target_os = \"{os}\"))");
+            assert!(
+                desc.holds(&Platform::parse(&arch_os_pred, alloc)).expect("arch+os cfg"),
+                "{raw} must satisfy {arch_os_pred}"
+            );
+
+            let other_os = if os == "macos" { "linux" } else { "macos" };
+            let wrong_os_pred = std::format!("cfg(target_os = \"{other_os}\")");
+            assert!(
+                !desc.holds(&Platform::parse(&wrong_os_pred, alloc)).expect("wrong os cfg"),
+                "{raw} must not satisfy {wrong_os_pred}"
+            );
+
+            assert_eq!(desc.holds(&Platform::parse("cfg(unix)", alloc)).expect("unix"), is_unix);
+            assert_eq!(desc.holds(&Platform::parse("cfg(windows)", alloc)).expect("windows"), !is_unix);
+            assert!(desc.holds(&Platform::parse("cfg(feature = \"cross\")", alloc)).expect("extra cfg"));
+        }
+
+        // Default (`None`) and `"native"` resolve to host triple; unknown triple fails loudly.
+        if let Some(host) = TargetTriple::host() {
+            let def = match TargetTriple::resolve(None) {
+                Ok(t) => t,
+                Err(e) => panic!("default host: {e}"),
+            };
+            let nat = match TargetTriple::resolve(Some("native")) {
+                Ok(t) => t,
+                Err(e) => panic!("native alias: {e}"),
+            };
+            assert!(def == host);
+            assert!(nat == host);
+            assert!(host.is_host());
+            assert_eq!(super::TRIPLE, host.as_str());
+        }
+        #[derive(Clone, Copy)]
+        enum TestIgnore {
+            ExpectedUnknownTripleRefusal,
+        }
+        impl bstd::error::Why for TestIgnore {
+            fn id(self) -> &'static str {
+                match self {
+                    TestIgnore::ExpectedUnknownTripleRefusal => {
+                        "expected-unknown-triple-refusal: test asserts unsupported --target triple is refused"
+                    }
+                }
+            }
+        }
+        assert!(TargetTriple::parse("riscv64-unknown-linux-gnu").is_none());
+        match TargetTriple::resolve(Some("riscv64-unknown-linux-gnu")) {
+            Ok(unexpected) => panic!("expected unknown triple refusal, got {}", unexpected.as_str()),
+            Err(e) => bstd::error::ignored(e, TestIgnore::ExpectedUnknownTripleRefusal),
+        }
     }
 }

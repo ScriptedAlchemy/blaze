@@ -18,7 +18,9 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AString, Alloc, String, Vec};
+use blaze_own::{AString, Alloc, String};
+
+use crate::guarded::Scratch;
 
 use crate::probe;
 
@@ -36,6 +38,12 @@ pub enum Fact<'s> {
     /// pins/answers/clang.json by the caller (it needs `OUT_DIR`'s files and the spawn's
     /// environment), never from [`Pins`].
     CcProbe { program: &'s str, args: &'s [&'s str] },
+    /// `rustc` version query (`-V`, `--version`, `-vV`, `--version --verbose`, ...): answered
+    /// from [`crate::probe::version`], never by running host `rustc` (rule 1).
+    RustcVersion { verbose: bool },
+    /// `cargo` version query (`-V`, `--version`, `version`): answered from
+    /// [`crate::probe::cargo_version`], never by running host `cargo`.
+    CargoVersion,
 }
 
 /// The pinned values a fact is answered from; the caller passes them (the clang pin row and
@@ -74,6 +82,8 @@ pub enum FactRefused<'a> {
     CompilerArgs { program: AString<'a>, arg: AString<'a> },
     /// A compiler probe asked of [`answer`]: its answer is the table's (`c_tasks_probe`).
     TableProbe,
+    /// `rustc -vV` asked with pins whose `clang_version_text` declares no `Target:` triple.
+    RustcNoHost,
 }
 
 impl core::fmt::Display for FactRefused<'_> {
@@ -92,6 +102,7 @@ impl core::fmt::Display for FactRefused<'_> {
                 write!(f, "`{} {}`: only --version, -dumpversion, -dumpfullversion are answered for a compiler (READINESS 1f)", program.as_str(), arg.as_str())
             }
             FactRefused::TableProbe => f.write_str("a compiler probe is answered from pins/answers/clang.json (c_tasks_probe), not from the fact pins"),
+            FactRefused::RustcNoHost => f.write_str("rustc --version --verbose: the fact pins declare no `Target:` host triple (rule 75)"),
         }
     }
 }
@@ -122,6 +133,52 @@ fn name_of(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
 
+/// Recognizes pure `rustc` version queries (`-V`, `--version`, `-vV`, `-Vv`, `--version --verbose`,
+/// etc.); returns `Some(verbose)` for version queries and `None` for any try-compile, `--print`,
+/// or unknown invocation so the fact shim refuses them loudly (rule 1, rule 3).
+fn rustc_version_args(args: &[&str]) -> Option<bool> {
+    match args {
+        ["-V"] | ["--version"] => Some(false),
+        ["-vV"]
+        | ["-Vv"]
+        | ["--version", "--verbose"]
+        | ["--verbose", "--version"]
+        | ["-V", "-v"]
+        | ["-v", "-V"]
+        | ["-V", "--verbose"]
+        | ["--verbose", "-V"]
+        | ["--version", "-v"]
+        | ["-v", "--version"] => Some(true),
+        _ => None,
+    }
+}
+
+/// Derives the Rust host triple for `rustc -vV`'s `host:` line strictly from
+/// `pins.clang_version_text`'s `Target:` line (zero ambient `#[cfg]` fallback, rule 75).
+fn rustc_host_from_pins<'p>(pins: &'p Pins<'p>) -> Option<&'p str> {
+    for line in pins.clang_version_text.lines() {
+        if let Some(target) = line.strip_prefix("Target:") {
+            let trimmed = target.trim();
+            if trimmed.starts_with("arm64-apple-darwin") || trimmed.starts_with("aarch64-apple-darwin") {
+                return Some("aarch64-apple-darwin");
+            }
+            if trimmed.starts_with("x86_64-apple-darwin") {
+                return Some("x86_64-apple-darwin");
+            }
+            if trimmed.starts_with("aarch64-unknown-linux-gnu") {
+                return Some("aarch64-unknown-linux-gnu");
+            }
+            if trimmed.starts_with("x86_64-unknown-linux-gnu") {
+                return Some("x86_64-unknown-linux-gnu");
+            }
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
 /// Reads a spawn as a derived fact, or `None` when it is not one.
 pub fn question<'s>(program: &'s str, args: &'s [&'s str]) -> Option<Fact<'s>> {
     let name = name_of(program);
@@ -133,6 +190,12 @@ pub fn question<'s>(program: &'s str, args: &'s [&'s str]) -> Option<Fact<'s>> {
             [one] if SW_VERS_OPTIONS.contains(one) => Some(Fact::SwVers { args }),
             _ => None,
         };
+    }
+    if name == "rustc" {
+        return rustc_version_args(args).map(|verbose| Fact::RustcVersion { verbose });
+    }
+    if probe::is_cargo_version(name, args) {
+        return Some(Fact::CargoVersion);
     }
     if crate::c_tasks_probe::is_probe(program, args) {
         return Some(Fact::CcProbe { program, args });
@@ -173,27 +236,15 @@ enum ModuleParse {
     AfterVersion,
 }
 
-/// pkg-config 0.29.2's message for a module it cannot find: pkg.c's `internal_get_package`
-/// (the first three lines) and the `virtual:world` package's requirement check (the last).
-fn not_found(module: &str, out: &mut AString<'_>) {
-    out.push_str("Package ");
-    out.push_str(module);
-    out.push_str(" was not found in the pkg-config search path.\nPerhaps you should add the directory containing `");
-    out.push_str(module);
-    out.push_str(".pc'\nto the PKG_CONFIG_PATH environment variable\nPackage '");
-    out.push_str(module);
-    out.push_str("', required by 'virtual:world', not found\n");
-}
-
 /// `pkg-config` with `args`. The flags known: `--version`, `--exists`, `--libs`, `--cflags`,
 /// `--modversion`, `--static`, `--print-errors`, none taking a value; any other is refused.
 /// Positional arguments carry module names with optional version constraints (`=`, `<`, `<=`,
 /// `>`, `>=`, `!=`), comma- or space-separated, in single-arg (`"glib-2.0 >= 2.56"`) or
 /// split-arg (`"glib-2.0"`, `">="`, `"2.56"`) form. Newlines and malformed constraints are
 /// refused by name.
-fn pkg_config<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<FactAnswer<'a>, FactRefused<'a>> {
+fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> using alloc: Alloc<'a> {
     let (mut version, mut exists, mut output, mut print_errors) = (false, false, false, false);
-    let mut modules = Vec::new_in(alloc);
+    let mut modules = Scratch::new();
     let mut state = ModuleParse::Ready;
     let mut last_arg = "";
 
@@ -282,8 +333,16 @@ fn pkg_config<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<FactAnswer<'a>, Fac
     let loud = print_errors || (output && !exists);
     let mut stderr = String::new_in(alloc);
     if loud {
-        for module in modules {
-            not_found(module, &mut stderr);
+        for &module in modules.iter() {
+            // pkg-config 0.29.2 prints the internal_get_package diagnostic followed by
+            // the virtual:world package's requirement check.
+            blaze_own::format_into!(
+                &mut stderr,
+                "Package {module} was not found in the pkg-config search path.\n\
+                 Perhaps you should add the directory containing `{module}.pc'\n\
+                 to the PKG_CONFIG_PATH environment variable\n\
+                 Package '{module}', required by 'virtual:world', not found\n",
+            );
         }
     }
     Ok(FactAnswer { code: 1, stdout: String::new_in(alloc), stderr })
@@ -303,7 +362,7 @@ fn joined<'a>(args: &[&str], by: char, alloc: Alloc<'a>) -> AString<'a> {
 /// Answers a derived fact from the pins.
 pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<FactAnswer<'a>, FactRefused<'a>> {
     match *fact {
-        Fact::PkgConfig { args } => pkg_config(args, alloc),
+        Fact::PkgConfig { args } => with alloc = alloc { pkg_config(args) },
         Fact::SwVers { args } => {
             if pins.macos_product_version.is_empty() || pins.macos_build_version.is_empty() {
                 return Err(FactRefused::NoAppleUserland);
@@ -336,6 +395,23 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
             Ok(FactAnswer { code: 0, stdout, stderr: String::new_in(alloc) })
         }
         Fact::CcProbe { .. } => Err(FactRefused::TableProbe),
+        Fact::RustcVersion { verbose } => {
+            let host = if verbose {
+                rustc_host_from_pins(pins).ok_or(FactRefused::RustcNoHost)?
+            } else {
+                ""
+            };
+            Ok(FactAnswer {
+                code: 0,
+                stdout: probe::version(verbose, host, alloc),
+                stderr: String::new_in(alloc),
+            })
+        }
+        Fact::CargoVersion => Ok(FactAnswer {
+            code: 0,
+            stdout: probe::cargo_version(alloc),
+            stderr: String::new_in(alloc),
+        }),
     }
 }
 
@@ -431,6 +507,12 @@ pub fn subject<'a>(fact: &Fact<'_>, alloc: Alloc<'a>) -> AString<'a> {
                 out.push('\n');
                 out.push_str(arg);
             }
+        }
+        Fact::RustcVersion { verbose } => {
+            out.push_str(if verbose { "rustc\n--version\n--verbose" } else { "rustc\n--version" });
+        }
+        Fact::CargoVersion => {
+            out.push_str("cargo\n--version");
         }
     }
     out

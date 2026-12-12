@@ -6,6 +6,8 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 
+use crate::view_borrows::FieldMask;
+
 #[inline]
 fn to_usize(n: u32) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
@@ -89,6 +91,10 @@ pub struct Span {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Proj {
     Field(u32),
+    /// Partial-borrow view projection covering a set of struct fields (`&S.{a, b}`), indexed
+    /// into [`Flow::field_masks`]. Disjoint from any `Proj::Field(i)` or `Proj::Fields(j)` whose
+    /// bitmask does not intersect; an empty mask overlaps nothing.
+    Fields(u32),
     /// Through a reference or a raw pointer: not owned.
     Deref,
     /// Through a `Box`: owned, so moves through it are allowed (the Reference).
@@ -151,6 +157,8 @@ pub enum BorrowKind {
     TwoPhase,
     /// A guard's fake borrow: shallow, conflicts only with writes.
     Shallow,
+    /// Write-only definite-initialization borrow (`&out place`).
+    Out,
 }
 
 /// A range of the operand array.
@@ -288,12 +296,22 @@ pub struct Flow<A: Allocator> {
     pub local_no_drop_origins: Vec<(Local, Origin), A>,
     /// Known `from: into` between placeholders (the signature's bounds).
     pub known: Vec<(Origin, Origin), A>,
+    /// Parameters of type `&out T`: the pointer local itself starts initialized, while its
+    /// dereferenced pointee `(*arg)` starts uninitialized at function entry.
+    pub out_params: Vec<Local, A>,
     /// Each local's own place: `Place(l)` for the locals the builder was made with, a later row
     /// for a local added while lowering ([`FlowBuilder::add_local`]).
     pub local_places: Vec<Place, A>,
+    /// Field bitmasks for [`Proj::Fields`] projections (empty for bodies without view borrows).
+    pub field_masks: Vec<FieldMask, A>,
 }
 
 impl<A: Allocator> Flow<A> {
+    /// Returns the 256-bit [`FieldMask`] for `Proj::Fields(idx)` (or [`FieldMask::ALL`] if out of range).
+    #[inline]
+    pub fn field_mask(&self, idx: u32) -> FieldMask {
+        self.field_masks.get(idx as usize).copied().unwrap_or(FieldMask::ALL)
+    }
     pub fn place(&self, p: Place) -> PlaceRow {
         self.places[p.index()]
     }
@@ -301,6 +319,12 @@ impl<A: Allocator> Flow<A> {
     /// The place that is local `l` itself.
     pub fn local_place(&self, l: Local) -> Place {
         self.local_places[l.index()]
+    }
+
+    /// Whether `l` is an `&out T` parameter whose pointee `(*l)` starts uninitialized.
+    #[inline]
+    pub fn is_out_param(&self, l: Local) -> bool {
+        self.out_params.iter().any(|&x| x == l)
     }
 
     pub fn stmt(&self, s: Stmt) -> StmtRow {
@@ -433,6 +457,7 @@ impl<A: Allocator> Flow<A> {
         for d in 1..=row.depth {
             match self.place(self.ancestor(p, d)).proj {
                 Some(Proj::Field(i)) => write!(f, ".{i}")?,
+                Some(Proj::Fields(m)) => write!(f, ".{{{:#x}}}", self.field_mask(m).words()[0])?,
                 Some(Proj::Deref) => write!(f, ".*")?,
                 Some(Proj::DerefBox) => write!(f, ".box")?,
                 Some(Proj::Index) => write!(f, "[_]")?,
@@ -489,6 +514,7 @@ impl<A: Allocator> Flow<A> {
                                     BorrowKind::Mut => "&mut ",
                                     BorrowKind::TwoPhase => "&2ph ",
                                     BorrowKind::Shallow => "&shallow ",
+                                    BorrowKind::Out => "&out ",
                                 };
                                 f.write_str(k)?;
                                 self.write_place(place, f)?;
@@ -598,7 +624,9 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 local_origins: Vec::new_in(alloc),
                 local_no_drop_origins: Vec::new_in(alloc),
                 known: Vec::new_in(alloc),
+                out_params: Vec::new_in(alloc),
                 local_places,
+                field_masks: Vec::new_in(alloc),
             },
             filled: Vec::new_in(alloc),
             first_child,
@@ -611,6 +639,13 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
 
     pub fn local(&self, l: u32) -> Place {
         self.flow.local_places[to_usize(l)]
+    }
+
+    /// Marks parameter `l` as an `&out T` reference whose pointee `(*l)` starts uninitialized.
+    pub fn mark_out_param(&mut self, l: Local) {
+        if !self.flow.out_params.iter().any(|&x| x == l) {
+            self.flow.out_params.push(l);
+        }
     }
 
     /// The projection that made `p` from its parent; `None` for a local's own place (or a
@@ -633,6 +668,20 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     /// The place `parent` projected by `proj`, interned: one id per distinct place.
     pub fn project(&mut self, parent: Place, proj: Proj) -> Place {
         self.project_marked(parent, proj, false)
+    }
+
+    /// The place `parent` projected onto the partial-borrow field bitmask `mask` (`Proj::Fields`),
+    /// interning `mask` in [`Flow::field_masks`].
+    pub fn project_fields(&mut self, parent: Place, mask: FieldMask) -> Place {
+        let idx = match self.flow.field_masks.iter().position(|&m| m == mask) {
+            Some(i) => i as u32,
+            None => {
+                let i = self.flow.field_masks.len() as u32;
+                self.flow.field_masks.push(mask);
+                i
+            }
+        };
+        self.project(parent, Proj::Fields(idx))
     }
 
     /// As [`Self::project`], marking a field of a type that implements `Drop`.
@@ -698,6 +747,26 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     /// The signature says `from: into` between two placeholders.
     pub fn known(&mut self, from: Origin, into: Origin) {
         self.flow.known.push((from, into));
+    }
+
+    /// Known outlives relations `(long, short)` recorded so far in this flow.
+    pub fn known_edges(&self) -> &[(Origin, Origin)] {
+        &self.flow.known
+    }
+
+    /// Subset constraints `(at, long, short)` recorded so far in this flow.
+    pub fn subset_edges(&self) -> &[(Stmt, Origin, Origin)] {
+        &self.flow.subsets
+    }
+
+    /// Whether `o` was created as a universal placeholder origin.
+    pub fn is_placeholder(&self, o: Origin) -> bool {
+        self.flow.placeholder.get(o.index()).copied().unwrap_or(false)
+    }
+
+    /// Number of origins created in this flow so far.
+    pub fn origins_len(&self) -> u32 {
+        self.flow.origins
     }
 
     pub fn block(&mut self) -> Block {

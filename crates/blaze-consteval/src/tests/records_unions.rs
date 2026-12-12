@@ -65,6 +65,16 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         let_regions: &[],
         let_region_ties: &[],
         loop_marks: &[],
+        for_indices_loops: &[],
+        mut_method_bases: &[],
+        requires: &[],
+        ensures: &[],
+        ensures_ret: None,
+        region_stmts: &[],
+        with_stmts: &[],
+        with_blocks: &[],
+        pat_regions: &[],
+        expr_regions: &[],
     }
 }
 

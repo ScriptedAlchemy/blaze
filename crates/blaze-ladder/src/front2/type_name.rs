@@ -18,11 +18,11 @@
 //! Deterministic, non-recursive (one bounded work stack), and atomic: `out` is called once on
 //! success and never called when returning `false`.
 
-use core::fmt::Write as _;
+use core::fmt;
 
 use blaze_build::type_name::MAX_TEXT;
 use blaze_lower::{form as lf, head};
-use blaze_own::{AVec, String as OwnString};
+use blaze_own::{Alloc, cap::{String, Vec}};
 use blaze_surface::ItemKind;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
@@ -30,7 +30,19 @@ use super::heads::Store;
 use super::item_shown::write_impl_shown;
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::locals::LocalKind;
-use super::source::NamesSource;
+use super::source::{MemberWant, NamesSource};
+use crate::guarded::{format_into, guard};
+
+struct ImplWriter<'s, 'a>(&'s mut String, Alloc<'a>);
+
+impl fmt::Write for ImplWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = self.1 {
+            self.0.push_str(text);
+        }
+        Ok(())
+    }
+}
 
 /// The most work-stack pops one item path may perform (rule 18: bounded, never recursive).
 const MAX_STEPS: usize = 4096;
@@ -75,10 +87,10 @@ pub(crate) fn variant_name<'n, S: NamesSource<'n>>(
 }
 
 /// Writes the identifier of field `field` of variant `variant` (a struct's or union's one
-/// variant is 0) of `adt` into `out` (leading `r#` stripped) and returns `true`; returns `false`
-/// without calling `out` when `adt` has no text, an index is out of range or the field has no
-/// name (a tuple field). The ADT's own written text, lowered (the rows `heads.rs` `adt` reads):
-/// typeck's `Field::name` is a hash, which holds no text.
+/// variant is 0) of `adt` into `out` (leading `r#` stripped for braced fields; `"0"`, `"1"`, ...
+/// for tuple fields) and returns `true`; returns `false` without calling `out` when `adt` has no
+/// text or an index is out of range. The ADT's own written text, lowered (the rows `heads.rs`
+/// `adt` reads): typeck's `Field::name` is a hash, which holds no text.
 pub(crate) fn field_name<'n, S: NamesSource<'n>>(
     names: S,
     keys: &Keys,
@@ -105,8 +117,28 @@ pub(crate) fn field_name<'n, S: NamesSource<'n>>(
             v.list(head::FIELDS)
         };
         let row = *v.rows(rows).ok()?.get(usize::try_from(field).ok()?)?;
-        let text = v.name_text(lf::Field::decode(row).ok()?.name?).ok()?;
-        out(text.strip_prefix("r#").unwrap_or(text));
+        let f = lf::Field::decode(row).ok()?;
+        match f.name {
+            Some(nm) => {
+                let text = v.name_text(nm).ok()?;
+                out(text.strip_prefix("r#").unwrap_or(text));
+            }
+            None => {
+                let mut buf = [0u8; 10];
+                let mut n = field;
+                let mut pos = buf.len();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let s = core::str::from_utf8(&buf[pos..]).ok()?;
+                out(s);
+            }
+        }
         Some(())
     });
     matches!(found, Ok(Some(())))
@@ -121,11 +153,25 @@ pub(crate) fn item_path<'a, 'n: 'a, S: NamesSource<'n>>(
     item: ItemKey,
     out: &mut dyn FnMut(&str),
 ) -> bool {
-    let alloc = store.work_alloc();
+    with alloc = store.work_alloc() {
+        write_item_path(names, keys, store, item, out)
+    }
+}
+
+fn write_item_path<'a, 'n: 'a, S: NamesSource<'n>>(
+    names: S,
+    keys: &'a Keys,
+    store: &'a Store<'n>,
+    item: ItemKey,
+    out: &mut dyn FnMut(&str),
+) -> bool using alloc: Alloc<'_> {
     let tys = store.tys.view();
-    let mut buf = OwnString::new_in(alloc);
-    let mut stack: AVec<'_, Piece<'a>> = AVec::new_in(alloc);
-    let mut seq: AVec<'_, Piece<'a>> = AVec::new_in(alloc);
+    let mut buf = guard(String::new(), alloc);
+    let mut stack = guard(Vec::new(), alloc);
+    let mut seq = guard(Vec::new(), alloc);
+    let buf = &mut buf.0;
+    let stack = &mut stack.0;
+    let seq = &mut seq.0;
     stack.push(Piece::Path(item));
 
     let mut steps = 0usize;
@@ -149,15 +195,15 @@ pub(crate) fn item_path<'a, 'n: 'a, S: NamesSource<'n>>(
                     buf.push_str("::");
                 }
             }
-            Piece::ImplHeader(header) => write_impl_shown(header, &mut buf),
+            Piece::ImplHeader(header) => write_impl_shown(header, &mut ImplWriter(buf, alloc)),
             Piece::Path(at) => {
-                if !expand_path(names, keys, store, tys, at, &mut stack) {
+                if !expand_path(names, keys, store, tys, at, stack) {
                     return false;
                 }
             }
             Piece::Ty(t) => {
                 seq.clear();
-                if !expand_ty(names, keys, tys, t, &mut buf, &mut seq) {
+                if !expand_ty(names, keys, tys, t, buf, seq) {
                     return false;
                 }
                 for &p in seq.iter().rev() {
@@ -183,8 +229,8 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
     store: &'a Store<'n>,
     tys: PTys<'_>,
     at: ItemKey,
-    stack: &mut AVec<'_, Piece<'a>>,
-) -> bool {
+    stack: &mut Vec<Piece<'a>>,
+) -> bool using alloc: Alloc<'_> {
     // 1. A member filed in `keys` (associated fn/const/type, struct ctor, anonymous const).
     if let Some(Origin::Member { container, kind, name }) = keys.origin(at) {
         match kind {
@@ -317,8 +363,8 @@ fn push_in_home<'a, 'n: 'a, S: NamesSource<'n>>(
     at: ItemKey,
     home: blaze_id::ItemKey,
     leaf: Piece<'a>,
-    stack: &mut AVec<'_, Piece<'a>>,
-) -> bool {
+    stack: &mut Vec<Piece<'a>>,
+) -> bool using alloc: Alloc<'_> {
     if let Some(owner) = store.locals.block_owner(home)
         && owner != at
     {
@@ -336,7 +382,7 @@ fn push_in_home<'a, 'n: 'a, S: NamesSource<'n>>(
 }
 
 /// Pushes `<a, b>` onto `stack` in reverse reading order (nothing when `list` is empty).
-fn push_ty_args_rev<'a>(stack: &mut AVec<'_, Piece<'a>>, list: &[PTy]) {
+fn push_ty_args_rev<'a>(stack: &mut Vec<Piece<'a>>, list: &[PTy]) using alloc: Alloc<'_> {
     if list.is_empty() {
         return;
     }
@@ -351,7 +397,7 @@ fn push_ty_args_rev<'a>(stack: &mut AVec<'_, Piece<'a>>, list: &[PTy]) {
 }
 
 /// Pushes `<a, b>` in reading order onto `seq` (nothing when `list` is empty).
-fn push_ty_args_seq<'a>(seq: &mut AVec<'_, Piece<'a>>, list: &[PTy]) {
+fn push_ty_args_seq<'a>(seq: &mut Vec<Piece<'a>>, list: &[PTy]) using alloc: Alloc<'_> {
     if list.is_empty() {
         return;
     }
@@ -372,9 +418,9 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
     keys: &'a Keys,
     tys: PTys<'_>,
     t: PTy,
-    out: &mut OwnString<blaze_own::Alloc<'static>>,
-    seq: &mut AVec<'_, Piece<'a>>,
-) -> bool {
+    out: &mut String,
+    seq: &mut Vec<Piece<'a>>,
+) -> bool using alloc: Alloc<'_> {
     let Some(&node) = tys.get(t) else {
         return false;
     };
@@ -421,6 +467,10 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
         }
         PNode::Ref(m, p) => {
             seq.push(Piece::Text(if m == Mutbl::Mut { "&mut " } else { "&" }));
+            seq.push(Piece::Ty(p));
+        }
+        PNode::OutRef(p) => {
+            seq.push(Piece::Text("&out "));
             seq.push(Piece::Ty(p));
         }
         PNode::Ptr(m, p) => {
@@ -502,11 +552,13 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                             }
                             let mut k = a.len();
                             for &q in preds.iter().skip(1) {
-                                if let Some(PNode::ExProj { name, term, .. }) = tys.get(q) {
+                                if let Some(PNode::ExProj { trait_, name, term, .. }) = tys.get(q) {
                                     if k > 0 {
                                         seq.push(Piece::Text(", "));
                                     }
-                                    let assoc = assoc_type_name(names, keys, item, *name).unwrap_or("_");
+                                    let Some(assoc) = assoc_type_name_str(names, keys, *trait_, *name) else {
+                                        return false;
+                                    };
                                     seq.push(Piece::Text(assoc));
                                     seq.push(Piece::Text(" = "));
                                     seq.push(Piece::Ty(*term));
@@ -536,32 +588,32 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
         PNode::ConstValue { ty, bits } => match tys.get(ty) {
             Some(PNode::Bool) => out.push_str(if bits != 0 { "true" } else { "false" }),
             Some(PNode::Uint(_)) => {
-                let _ = write!(out, "{bits}");
+                format_into(out, format_args!("{bits}"));
             }
             Some(PNode::Int(i)) => {
                 let b = bits.to_le_bytes();
                 let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = b;
                 match i {
                     IntTy::I8 => {
-                        let _ = write!(out, "{}", i8::from_le_bytes([b0]));
+                        format_into(out, format_args!("{}", i8::from_le_bytes([b0])));
                     }
                     IntTy::I16 => {
-                        let _ = write!(out, "{}", i16::from_le_bytes([b0, b1]));
+                        format_into(out, format_args!("{}", i16::from_le_bytes([b0, b1])));
                     }
                     IntTy::I32 => {
-                        let _ = write!(out, "{}", i32::from_le_bytes([b0, b1, b2, b3]));
+                        format_into(out, format_args!("{}", i32::from_le_bytes([b0, b1, b2, b3])));
                     }
                     IntTy::Isize | IntTy::I64 => {
-                        let _ = write!(out, "{}", i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]));
+                        format_into(out, format_args!("{}", i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])));
                     }
                     IntTy::I128 => {
-                        let _ = write!(out, "{}", i128::from_le_bytes(b));
+                        format_into(out, format_args!("{}", i128::from_le_bytes(b)));
                     }
                 }
             }
             Some(PNode::Char) => match u32::try_from(bits).ok().and_then(char::from_u32) {
                 Some(c) => {
-                    let _ = write!(out, "'{}'", c.escape_debug());
+                    format_into(out, format_args!("'{}'", c.escape_debug()));
                 }
                 None => out.push_str("_"),
             },
@@ -583,24 +635,46 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
     true
 }
 
-/// Finds the written name of associated type `name` declared by `trait_`.
-fn assoc_type_name<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: ItemKey, name: Name) -> Option<&'n str> {
+/// Writes the written name of associated type `name` declared by `trait_` into `out` and
+/// returns `true`; returns `false` without calling `out` when `trait_` has no matching
+/// associated type member.
+pub(crate) fn assoc_type_name<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    trait_: ItemKey,
+    name: Name,
+    out: &mut dyn FnMut(&str),
+) -> bool {
+    let Some(text) = assoc_type_name_str(names, keys, trait_, name) else {
+        return false;
+    };
+    out(text);
+    true
+}
+
+/// Finds the written name of associated type `name` declared by `trait_` without opening any
+/// member text (records `NameCell::Members { owner }` over records).
+fn assoc_type_name_str<'n, S: NamesSource<'n>>(names: S, keys: &Keys, trait_: ItemKey, name: Name) -> Option<&'n str> {
     let lib = keys.library_in(names, trait_)?;
     let mut found = None;
-    names.each_member(lib, &mut |m| {
-        if found.is_none()
-            && m.kind == ItemKind::TypeAlias
-            && let Some(n) = m.name
-            && Name::of(n) == name
-        {
-            found = Some(n);
-        }
-    });
+    names.each_member_matching(
+        lib,
+        &mut |kind, m_name| {
+            if found.is_none()
+                && kind == ItemKind::TypeAlias
+                && m_name.is_some_and(|n| Name::of(n) == name)
+            {
+                found = m_name;
+            }
+            MemberWant::Skip
+        },
+        &mut |_| {},
+    );
     found
 }
 
 /// Extracts the `impl ...` header before `{` from a body-local `impl`'s text.
-fn local_impl_header(text: &str) -> Option<&str> {
+pub(crate) fn local_impl_header(text: &str) -> Option<&str> {
     let head = text.split('{').next()?;
     let at = head.match_indices("impl").map(|(i, _)| i).find(|&i| {
         let before = head.get(..i).and_then(|s| s.chars().next_back());

@@ -21,7 +21,7 @@
 //! handed to the driver by its edge (rule 75); no core reads a global.
 
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use blaze_core::lock::{Lock, Signal};
@@ -60,10 +60,14 @@ pub(crate) const SLOTS: usize = 256;
 const LABEL: usize = 96;
 /// How many running tasks the status names, the longest first.
 pub(crate) const LONGEST: usize = 10;
+/// Maximum completed slow items kept on [`Board`] for the dashboard's bottom strip.
+pub(crate) const TOP_SLOWEST: usize = blaze_screen::MAX_SLOWEST;
+/// Minimum completed task duration (200 ms, in ns) before updating the cold-path slowest ring.
+pub(crate) const SLOW_ITEM_MIN_NS: u64 = 200_000_000;
 /// From a stop asked to the process ended, at most (the brief's 2 s).
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(2);
-/// The watcher's wake: a tenth of [`STOP_BOUND`].
-const TICK: Duration = Duration::from_millis(100);
+/// The watcher's wake: responsive enough for live TUI updates and prompt signal observation.
+const TICK: Duration = Duration::from_millis(25);
 /// The status text's most bytes, on the watcher's stack.
 const TEXT: usize = 32 << 10;
 /// The watcher's context's scratch.
@@ -144,6 +148,8 @@ struct Counts {
     known: CachePadded<AtomicU64>,
     started: CachePadded<AtomicU64>,
     done: CachePadded<AtomicU64>,
+    /// Completed items satisfied from the cache/store.
+    cached: CachePadded<AtomicU64>,
     /// Starts refused by a stop.
     refused: CachePadded<AtomicU64>,
     /// Its tasks' time summed (ns).
@@ -164,6 +170,12 @@ struct Slot {
     from_ns: u64,
     /// Its frame's bytes used when it began (a worker's frame is not read from another thread).
     frame: u64,
+    /// Optional structured sub-task progress (`done / total`, e.g. compiled native closure items).
+    done: u32,
+    total: u32,
+    /// Unique claim ticket from `Board::cursor` so a stale [`SlotHandle`] cannot overwrite a
+    /// reused slot.
+    ticket: usize,
 }
 
 /// Default [`blaze_screen::WorkKind`] for an engine [`Stage`].
@@ -189,12 +201,55 @@ const fn stage_hint_name(stage: Stage) -> &'static str {
     }
 }
 
-/// Snapshot of active tasks grouped by [`blaze_screen::WorkKind`], slowest-first per group.
+/// Snapshot of active tasks grouped by [`blaze_screen::WorkKind`], slowest-first per group
+/// (used by periodic `--status-every` plain log lines).
 struct Grouped {
     top: [[Option<Slot>; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS],
     counts: [u32; blaze_screen::WORK_KINDS],
-    active: u32,
-    blaze_stages: u8,
+}
+
+/// Fixed-capacity top-[`TOP_SLOWEST`] completed slow items (descending by `elapsed_ms`),
+/// updated only on the cold path when a watched task finishes with `elapsed_ns >= SLOW_ITEM_MIN_NS`.
+#[derive(Clone, Copy)]
+struct SlowestRing {
+    items: [blaze_screen::SlowItem; TOP_SLOWEST],
+    len: u8,
+}
+
+impl SlowestRing {
+    const EMPTY: Self = Self { items: [blaze_screen::SlowItem::EMPTY; TOP_SLOWEST], len: 0 };
+
+    fn record(&mut self, kind: blaze_screen::WorkKind, label: &str, elapsed_ms: u64) {
+        if label.is_empty() {
+            return;
+        }
+        let count = usize::from(self.len).min(TOP_SLOWEST);
+        if count == TOP_SLOWEST && elapsed_ms <= self.items[TOP_SLOWEST - 1].elapsed_ms {
+            return;
+        }
+        let mut pos = count;
+        for (i, existing) in self.items.iter().take(count).enumerate() {
+            if elapsed_ms > existing.elapsed_ms {
+                pos = i;
+                break;
+            }
+        }
+        if pos >= TOP_SLOWEST {
+            return;
+        }
+        if count < TOP_SLOWEST {
+            self.items.copy_within(pos..count, pos + 1);
+            self.len = u8::try_from(count + 1).unwrap_or(TOP_SLOWEST as u8);
+        } else {
+            self.items.copy_within(pos..TOP_SLOWEST - 1, pos + 1);
+        }
+        self.items[pos] = blaze_screen::SlowItem::new(kind, label, elapsed_ms);
+    }
+
+    fn as_slice(&self) -> &[blaze_screen::SlowItem] {
+        let len = usize::from(self.len).min(TOP_SLOWEST);
+        &self.items[..len]
+    }
 }
 
 /// Who writes the stopped status: the first to claim it.
@@ -205,6 +260,75 @@ pub(crate) enum Claim {
     Watcher = 2,
 }
 
+/// Work on the coordinator thread, including gaps between worker phases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CoordinatorOp {
+    Idle = 0,
+    Planning,
+    AdmitPipeline,
+    Dispatch,
+    CollectWait,
+    Merge,
+    PutPhase,
+    FlushStore,
+    ServeFound,
+    NextPhase,
+    PhaseArena,
+}
+
+impl CoordinatorOp {
+    /// Four low bits hold the operation; the remaining bits hold exact nanoseconds for
+    /// commands lasting up to ~36 years. Saturate rather than wrap beyond that range.
+    fn pack(self, now_ns: u64) -> u64 {
+        (now_ns.min(u64::MAX >> 4) << 4) | u64::from(self as u8)
+    }
+
+    fn unpack(packed: u64) -> (Self, u64) {
+        let op = match packed & 15 {
+            0 => Self::Idle,
+            1 => Self::Planning,
+            2 => Self::AdmitPipeline,
+            3 => Self::Dispatch,
+            4 => Self::CollectWait,
+            5 => Self::Merge,
+            6 => Self::PutPhase,
+            7 => Self::FlushStore,
+            8 => Self::ServeFound,
+            9 => Self::NextPhase,
+            10 => Self::PhaseArena,
+            _ => Self::Idle,
+        };
+        (op, packed >> 4)
+    }
+}
+
+/// Stage-end memory and phase-arena recordings kept under one lock on [`Board`].
+#[derive(Clone, Copy)]
+struct StageStats {
+    at_end: [AtEnd; STAGES],
+    phase_mem: [crate::engine_phase_mem::StageMem; STAGES],
+}
+
+/// Cold-path sliding-window worker-slot duty cycle state held on [`Board`].
+#[derive(Clone, Copy)]
+struct WorkerDutyState {
+    tracker: blaze_screen::WorkerDutyTracker,
+    last_sample_ms: u64,
+    initialized: bool,
+}
+
+impl WorkerDutyState {
+    const EMPTY: Self = Self {
+        tracker: blaze_screen::WorkerDutyTracker::EMPTY,
+        last_sample_ms: 0,
+        initialized: false,
+    };
+}
+
+/// Minimum interval (ms) between sliding-window shifts in [`WorkerDutyState`].
+const WORKER_DUTY_SAMPLE_MS: u64 = 200;
+
 /// What the workers and the driver say as they go (the module's doc). Times are ns since the
 /// command's start, as [`Board::now`] reads them.
 pub(crate) struct Board<'r> {
@@ -213,11 +337,20 @@ pub(crate) struct Board<'r> {
     own: Requests,
     plant: Plant,
     began: Duration,
+    /// Total worker pool size / core count (`0` when unset).
+    workers: AtomicU16,
     counts: [Counts; STAGES],
-    at_end: Lock<[AtEnd; STAGES]>,
-    /// Each stage's phases' arenas and the heap kept past them, as of its last phase's end
-    /// (engine_phase_mem.rs).
-    phase_mem: Lock<[crate::engine_phase_mem::StageMem; STAGES]>,
+    /// Diagnostic error count emitted so far.
+    errors: CachePadded<AtomicU32>,
+    /// Diagnostic warning count emitted so far.
+    warnings: CachePadded<AtomicU32>,
+    /// Top-[`TOP_SLOWEST`] completed slow items (`>= SLOW_ITEM_MIN_NS`, cold path only).
+    slowest: Lock<SlowestRing>,
+    /// Sliding-window per-worker-slot busy percentage (cold path only, updated on snapshot ticks).
+    worker_duty: Lock<WorkerDutyState>,
+    /// Each stage's end-of-stage memory (`at_end`) and ended phases' arenas (`phase_mem`,
+    /// engine_phase_mem.rs).
+    stage_stats: Lock<StageStats>,
     /// What each checked body left past its task and what it took in its scratch, summed and
     /// at its most (engine_bodies.rs `BodyMemLive`, lane BD3): the `bodies memory:` line.
     pub(crate) bodies_mem: crate::engine_bodies::BodyMemLive,
@@ -230,9 +363,61 @@ pub(crate) struct Board<'r> {
     unslotted: CachePadded<AtomicU64>,
     /// The stage whose phase began last, plus 1 (0: none yet).
     stage: AtomicU8,
+    /// Coordinator start time and operation in one atomic word (see `CoordinatorOp::pack`).
+    coordinator: AtomicU64,
     claimed: AtomicU8,
     /// The work is over: the watcher ends.
     over: AtomicBool,
+}
+
+/// Cheap `Copy + Send + Sync` handle for updating an active [`Board`] slot's label in place
+/// without altering its `from_ns` start time. Zero-alloc and zero-lock when unwatched
+/// (`SlotHandle::NONE` or a task started while `slots_active` is false).
+#[derive(Clone, Copy)]
+pub(crate) struct SlotHandle<'b> {
+    board: Option<&'b Board<'b>>,
+    slot: Option<usize>,
+    ticket: usize,
+}
+
+impl<'b> SlotHandle<'b> {
+    /// Inert handle: `is_watched()` is `false` and `set_label` is a zero-cost no-op.
+    pub(crate) const NONE: SlotHandle<'static> = SlotHandle { board: None, slot: None, ticket: 0 };
+
+    /// Whether this handle points to a live watched slot.
+    #[inline]
+    pub(crate) fn is_watched(self) -> bool {
+        self.slot.is_some()
+    }
+
+    /// Zero-alloc, zero-lock no-op when unwatched (`self.slot.is_none()`).
+    /// Formats into a stack [`Label`] before locking the 128B-padded slot for a 96-byte copy.
+    #[inline]
+    pub(crate) fn set_label(self, make: impl FnOnce(&mut Label)) {
+        self.set_label_and_progress(make, 0, 0);
+    }
+
+    /// Updates both this slot's label and its structured `(done, total)` sub-task progress in one
+    /// lock acquisition so the live dashboard's `CRATES & FRONTIER` row shows real completion `%`.
+    #[inline]
+    pub(crate) fn set_label_and_progress(self, make: impl FnOnce(&mut Label), done: u32, total: u32) {
+        let (Some(board), Some(at)) = (self.board, self.slot) else {
+            return;
+        };
+        let Some(slot) = board.slots.get(at) else {
+            return;
+        };
+        let mut label = Label::EMPTY;
+        make(&mut label);
+        let mut held = slot.lock();
+        if let Some(entry) = held.as_mut()
+            && entry.ticket == self.ticket
+        {
+            entry.label = label;
+            entry.done = done;
+            entry.total = total;
+        }
+    }
 }
 
 /// A task started on the board: [`Running::end`] when it ends; dropped without it (a panic),
@@ -241,14 +426,48 @@ pub(crate) struct Running<'b> {
     board: &'b Board<'b>,
     stage: Stage,
     slot: Option<usize>,
+    ticket: usize,
     from_ns: u64,
 }
 
-/// A live sub-activity on the board (such as a Wasmtime proc-macro expansion running inside a
+/// A live sub-activity on the board (such as a proc-macro expansion running inside a
 /// `Names` or `Bodies` task): frees its slot on drop without altering stage task counts.
 pub(crate) struct ActivityGuard<'b> {
     board: &'b Board<'b>,
     slot: Option<usize>,
+    ticket: usize,
+}
+
+/// A lexically nested operation on the single coordinator thread. Restores both the outer
+/// operation and its original start time, so inner work does not reset its elapsed time.
+#[must_use = "keep the guard alive while the coordinator operation runs"]
+pub(crate) struct CoordinatorGuard<'b> {
+    state: &'b AtomicU64,
+    previous: u64,
+}
+
+impl Drop for CoordinatorGuard<'_> {
+    fn drop(&mut self) {
+        self.state.store(self.previous, Ordering::Release);
+    }
+}
+
+impl<'b> ActivityGuard<'b> {
+    /// Handle for updating this live sub-activity's label in place while it runs.
+    #[inline]
+    pub(crate) fn handle(&self) -> SlotHandle<'b> {
+        match self.slot {
+            Some(at) => SlotHandle { board: Some(self.board), slot: Some(at), ticket: self.ticket },
+            None => SlotHandle::NONE,
+        }
+    }
+
+    /// Updates this live sub-activity's label in place without altering its start time.
+    /// Zero-alloc, zero-lock no-op when unwatched.
+    #[inline]
+    pub(crate) fn set_label(&self, make: impl FnOnce(&mut Label)) {
+        self.handle().set_label(make);
+    }
 }
 
 impl Drop for ActivityGuard<'_> {
@@ -276,18 +495,71 @@ impl<'r> Board<'r> {
             own: Requests::new(),
             plant: asking.plant,
             began,
+            workers: AtomicU16::new(0),
             counts: core::array::from_fn(|_| Counts::default()),
-            at_end: Lock::new("engine.status.at_end", [AtEnd::default(); STAGES]),
-            phase_mem: Lock::new("engine.status.phase_mem", [crate::engine_phase_mem::StageMem::default(); STAGES]),
+            errors: CachePadded::new(AtomicU32::new(0)),
+            warnings: CachePadded::new(AtomicU32::new(0)),
+            slowest: Lock::new("engine.status.slowest", SlowestRing::EMPTY),
+            worker_duty: Lock::new("engine.status.worker_duty", WorkerDutyState::EMPTY),
+            stage_stats: Lock::new(
+                "engine.status.stage_stats",
+                StageStats {
+                    at_end: [AtEnd::default(); STAGES],
+                    phase_mem: [crate::engine_phase_mem::StageMem::default(); STAGES],
+                },
+            ),
             bodies_mem: crate::engine_bodies::BodyMemLive::new(),
             slots_active: CachePadded::new(AtomicBool::new(true)),
             slots: [const { Lock::new("engine.status.slot", None) }; SLOTS],
             cursor: CachePadded::new(AtomicUsize::new(0)),
             unslotted: CachePadded::new(AtomicU64::new(0)),
             stage: AtomicU8::new(0),
+            coordinator: AtomicU64::new(0),
             claimed: AtomicU8::new(0),
             over: AtomicBool::new(false),
         }
+    }
+
+    /// Sets the total worker pool size / core count reported in [`blaze_screen::DashboardSnapshot`].
+    pub(crate) fn set_workers(&self, workers: u16) {
+        self.workers.store(workers, Ordering::Relaxed);
+    }
+
+    /// Total worker pool size / core count (`0` when unset).
+    pub(crate) fn workers(&self) -> u16 {
+        self.workers.load(Ordering::Relaxed)
+    }
+
+    /// Enters an operation on the single coordinator thread; drop guards in nesting order.
+    pub(crate) fn enter_coordinator(&self, op: CoordinatorOp, now_ns: u64) -> CoordinatorGuard<'_> {
+        let previous = self.coordinator.swap(op.pack(now_ns), Ordering::AcqRel);
+        CoordinatorGuard { state: &self.coordinator, previous }
+    }
+
+    /// One bounded atomic load: a watcher cannot see a mixed operation and timestamp or
+    /// spin waiting for a stalled coordinator to finish publishing its status.
+    fn coordinator(&self) -> (CoordinatorOp, u64) {
+        CoordinatorOp::unpack(self.coordinator.load(Ordering::Acquire))
+    }
+
+    /// Records `count` completed items satisfied from cache/store for `stage`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine stages in follow-up lane; read by fill_dashboard_snapshot"))]
+    pub(crate) fn record_cached(&self, stage: Stage, count: u64) {
+        if let Some(counts) = self.counts.get(stage.index()) {
+            counts.cached.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` diagnostic errors emitted so far.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine stages in follow-up lane; read by fill_dashboard_snapshot"))]
+    pub(crate) fn record_errors(&self, count: u32) {
+        self.errors.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Records `count` diagnostic warnings emitted so far.
+    #[cfg_attr(not(test), expect(dead_code, reason = "wired by engine stages in follow-up lane; read by fill_dashboard_snapshot"))]
+    pub(crate) fn record_warnings(&self, count: u32) {
+        self.warnings.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Sets whether live task slots are tracked on `show*`/`start` calls, returning the prior value.
@@ -352,13 +624,13 @@ impl<'r> Board<'r> {
 
     /// A stage's memory at its end (engine_memory.rs `Memory::merged`'s row), for the status.
     pub(crate) fn merged(&self, stage: Stage, at: AtEnd) {
-        self.at_end.lock()[stage.index()] = at;
+        self.stage_stats.lock().at_end[stage.index()] = at;
     }
 
     /// A stage's phases' memory after one of its phases ended (engine_phase_mem.rs
     /// `PhaseLedger::add`), for the status.
     pub(crate) fn phase_mem(&self, stage: Stage, at: crate::engine_phase_mem::StageMem) {
-        self.phase_mem.lock()[stage.index()] = at;
+        self.stage_stats.lock().phase_mem[stage.index()] = at;
     }
 
     /// A task of `stage` starts now, its frame at `frame` bytes: the workers' scheduling
@@ -385,7 +657,7 @@ impl<'r> Board<'r> {
         if let Some(counts) = self.counts.get(stage.index()) {
             counts.started.fetch_add(1, Ordering::AcqRel);
         }
-        Running { board: self, stage, slot: None, from_ns: now }
+        Running { board: self, stage, slot: None, ticket: 0, from_ns: now }
     }
 
     /// A task of `stage` starts now, deferring `label` construction so unwatched runs skip both
@@ -418,14 +690,18 @@ impl<'r> Board<'r> {
         if let Some(counts) = self.counts.get(stage.index()) {
             counts.started.fetch_add(1, Ordering::AcqRel);
         }
-        let slot = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame });
-        if slot.is_none() {
-            self.unslotted.fetch_add(1, Ordering::AcqRel);
-        }
-        Running { board: self, stage, slot, from_ns: now }
+        let claimed = self.claim_slot(Slot { stage: Some(stage), kind, label, from_ns: now, frame, done: 0, total: 0, ticket: 0 });
+        let (slot, ticket) = match claimed {
+            Some((at, ticket)) => (Some(at), ticket),
+            None => {
+                self.unslotted.fetch_add(1, Ordering::AcqRel);
+                (None, 0)
+            }
+        };
+        Running { board: self, stage, slot, ticket, from_ns: now }
     }
 
-    /// A live sub-activity (e.g. Wasmtime proc-macro expansion) starts now: shown in the live TUI
+    /// A live sub-activity (e.g. proc-macro expansion) starts now: shown in the live TUI
     /// and status dumps without modifying stage task counters.
     pub(crate) fn show_activity(
         &self,
@@ -433,50 +709,44 @@ impl<'r> Board<'r> {
         label: Label,
         now: u64,
     ) -> ActivityGuard<'_> {
-        let slot = if self.slots_active.load(Ordering::Relaxed) {
-            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0 })
+        let claimed = if self.slots_active.load(Ordering::Relaxed) {
+            self.claim_slot(Slot { stage: None, kind, label, from_ns: now, frame: 0, done: 0, total: 0, ticket: 0 })
         } else {
             None
         };
-        ActivityGuard { board: self, slot }
+        let (slot, ticket) = match claimed {
+            Some((at, ticket)) => (Some(at), ticket),
+            None => (None, 0),
+        };
+        ActivityGuard { board: self, slot, ticket }
     }
 
-    fn claim_slot(&self, entry: Slot) -> Option<usize> {
+    fn claim_slot(&self, mut entry: Slot) -> Option<(usize, usize)> {
         let first = self.cursor.fetch_add(1, Ordering::Relaxed);
+        entry.ticket = first;
         for step in 0..SLOTS {
             let at = (first + step) % SLOTS;
             let Some(slot) = self.slots.get(at) else { continue };
             let mut held = slot.lock();
             if held.is_none() {
                 *held = Some(entry);
-                return Some(at);
+                return Some((at, first));
             }
         }
         None
     }
 
     /// Active tasks grouped by [`blaze_screen::WorkKind`], slowest-first (up to
-    /// [`blaze_screen::MAX_GROUP_ITEMS`] per category), plus active Blaze stage bitmask.
+    /// [`blaze_screen::MAX_GROUP_ITEMS`] per category), for `--status-every` plain log lines.
     fn grouped(&self) -> Grouped {
         let mut top: [[Option<Slot>; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS] =
             [[None; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS];
         let mut counts = [0u32; blaze_screen::WORK_KINDS];
-        let mut active = u32::try_from(self.unslotted.load(Ordering::Acquire)).unwrap_or(u32::MAX);
-        let mut blaze_stages = 0u8;
         for slot in self.slots.iter() {
-            let Some(one) = *slot.lock() else { continue };
-            active = active.saturating_add(1);
+            let Some(one) = slot.try_lock().and_then(|slot| *slot) else { continue };
             let k = one.kind.index();
             if let Some(count) = counts.get_mut(k) {
                 *count = count.saturating_add(1);
-            }
-            if one.kind == blaze_screen::WorkKind::Blaze
-                && let Some(stage) = one.stage
-            {
-                let bit = u8::try_from(stage.index()).unwrap_or(7);
-                if bit < 8 {
-                    blaze_stages |= 1u8 << bit;
-                }
             }
             if let Some(row) = top.get_mut(k)
                 && let Some(at) = row.iter().position(|existing| existing.is_none_or(|e| one.from_ns < e.from_ns))
@@ -487,22 +757,27 @@ impl<'r> Board<'r> {
                 }
             }
         }
-        Grouped { top, counts, active, blaze_stages }
+        Grouped { top, counts }
     }
 
     /// Each running task, the longest first (ties by slot), at most [`LONGEST`]; and how many
-    /// run, named or not.
-    fn longest(&self) -> ([Option<Slot>; LONGEST], u64) {
+    /// run, named or not. A busy slot is reported separately so status never waits for it.
+    fn longest(&self) -> ([Option<Slot>; LONGEST], u64, usize) {
         let mut kept: [Option<Slot>; LONGEST] = [None; LONGEST];
         let mut running = self.unslotted.load(Ordering::Acquire);
+        let mut busy = 0;
         for slot in self.slots.iter() {
-            let Some(one) = *slot.lock() else { continue };
+            let Some(slot) = slot.try_lock() else {
+                busy += 1;
+                continue;
+            };
+            let Some(one) = *slot else { continue };
             running += 1;
             let Some(at) = kept.iter().position(|k| k.is_none_or(|k| one.from_ns < k.from_ns)) else { continue };
             kept.copy_within(at..LONGEST - 1, at + 1);
             kept[at] = Some(one);
         }
-        (kept, running)
+        (kept, running, busy)
     }
 
     /// The work is over: the watcher ends at its next wake.
@@ -511,17 +786,50 @@ impl<'r> Board<'r> {
     }
 }
 
-impl Running<'_> {
+impl<'b> Running<'b> {
+    /// Handle for updating this task's live status label in place while it runs.
+    #[inline]
+    pub(crate) fn handle(&self) -> SlotHandle<'b> {
+        match self.slot {
+            Some(at) => SlotHandle { board: Some(self.board), slot: Some(at), ticket: self.ticket },
+            None => SlotHandle::NONE,
+        }
+    }
+
+    /// Updates this task's live status label in place without altering its start time.
+    /// Zero-alloc, zero-lock no-op when unwatched.
+    #[inline]
+    pub(crate) fn set_label(&self, make: impl FnOnce(&mut Label)) {
+        self.handle().set_label(make);
+    }
+
     /// The task ended now.
-    pub(crate) fn end(self, now: u64) {
+    pub(crate) fn end(mut self, now: u64) {
         let board = self.board;
+        let elapsed_ns = now.saturating_sub(self.from_ns);
         if let Some(counts) = board.counts.get(self.stage.index()) {
-            counts.cpu_ns.fetch_add(now.saturating_sub(self.from_ns), Ordering::AcqRel);
+            counts.cpu_ns.fetch_add(elapsed_ns, Ordering::AcqRel);
             let done = counts.done.fetch_add(1, Ordering::AcqRel) + 1;
             match board.plant {
                 Plant::StopAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_stop(by),
                 Plant::StatusAfter { stage, done: at, by } if stage == self.stage && done == at => board.own.ask_status(by),
                 _ => {}
+            }
+        }
+        // Cold path only: when a watched task finishes in >= SLOW_ITEM_MIN_NS (200 ms), pop its
+        // slot once (so `Drop` skips a second lock) and record it in the `TOP_SLOWEST` ring.
+        if elapsed_ns >= SLOW_ITEM_MIN_NS
+            && let Some(slot_idx) = self.slot.take()
+            && let Some(slot) = board.slots.get(slot_idx)
+        {
+            let popped = slot.lock().take();
+            if let Some(one) = popped
+                && one.ticket == self.ticket
+            {
+                let label = one.label.as_str();
+                if !label.is_empty() {
+                    board.slowest.lock().record(one.kind, label, elapsed_ns / 1_000_000);
+                }
             }
         }
     }
@@ -557,6 +865,12 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
         },
         Heading::End => writeln!(into, "stages at the end, {at} s:")?,
     }
+    // Diagnose the coordinator before taking any board locks: it may be stalled holding
+    // stage_stats or a worker slot, even after the last stage ended with no running tasks.
+    let (op, since_ns) = board.coordinator();
+    if op != CoordinatorOp::Idle {
+        writeln!(into, "coordinator: {op:?} ({} s)", Secs(now.saturating_sub(since_ns)))?;
+    }
     let running = board.stage();
     for stage in Stage::ALL {
         let c = &board.counts[stage.index()];
@@ -573,21 +887,21 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
             Secs(c.cpu_ns.load(Ordering::Acquire))
         )?;
     }
-    let at_end = *board.at_end.lock();
-    for stage in Stage::ALL {
-        if at_end[stage.index()].seen {
-            crate::engine_memory::at_end_row(stage, &at_end[stage.index()], into)?;
-            writeln!(into)?;
+    if let Some(stats) = board.stage_stats.try_lock().map(|stats| *stats) {
+        for stage in Stage::ALL {
+            if stats.at_end[stage.index()].seen {
+                crate::engine_memory::at_end_row(stage, &stats.at_end[stage.index()], into)?;
+                writeln!(into)?;
+            }
         }
-    }
-    // A stage's phases' arenas and what the heap kept past them: one line a stage that ran a
-    // phase (engine_phase_mem.rs `row`).
-    let phase_mem = *board.phase_mem.lock();
-    for stage in Stage::ALL {
-        if phase_mem[stage.index()].phases > 0 {
-            crate::engine_phase_mem::row(stage, &phase_mem[stage.index()], into)?;
-            writeln!(into)?;
+        for stage in Stage::ALL {
+            if stats.phase_mem[stage.index()].phases > 0 {
+                crate::engine_phase_mem::row(stage, &stats.phase_mem[stage.index()], into)?;
+                writeln!(into)?;
+            }
         }
+    } else {
+        writeln!(into, "stage memory: snapshot busy")?;
     }
     // What a checked body leaves past its task, by part, and its scratch (engine_bodies.rs
     // `BodyMemLive`): nothing when no body was checked.
@@ -609,8 +923,11 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
         write!(into, " · {tag:?} live {live} (most {}, reserved {}, regions {}, heap {})", c.high_water, c.reserved, c.regions, c.heap)?;
     }
     writeln!(into)?;
-    let (longest, count) = board.longest();
+    let (longest, count, busy) = board.longest();
     write!(into, "running: {count} task(s)")?;
+    if busy > 0 {
+        write!(into, " · {busy} worker slot(s) busy during snapshot")?;
+    }
     for one in longest.iter().flatten() {
         match one.stage {
             Some(stage) => write!(into, " · `{}` ({stage:?}) {} s, frame {} bytes", one.label.as_str(), Secs(now.saturating_sub(one.from_ns)), one.frame)?,
@@ -638,6 +955,10 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
         let c = &board.counts[stage.index()];
         write!(into, " · {stage:?} {}/{} tasks", c.done.load(Ordering::Acquire), c.known.load(Ordering::Acquire))?;
     }
+    let (op, since_ns) = board.coordinator();
+    if op != CoordinatorOp::Idle {
+        write!(into, " · coordinator: {op:?} ({} s)", Secs(now.saturating_sub(since_ns)))?;
+    }
     match blaze_core::own_footprint() {
         Some((now_bytes, most)) => write!(into, " · footprint {} GB (most {})", Gb(now_bytes), Gb(most))?,
         None => write!(into, " · footprint unknown")?,
@@ -646,11 +967,12 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     write!(into, " · frames {} GB · heap {} GB", Gb(s.get(blaze_mem::Tag::Frames).live), Gb(s.heap_outside.saturating_add(s.heap())))?;
     // The stage whose ended phases kept the most on the heap (engine_phase_mem.rs): the debt
     // named as it grows; the whole row a stage is the status's.
-    let phase_mem = *board.phase_mem.lock();
-    let most = Stage::ALL.into_iter().filter(|stage| phase_mem[stage.index()].phases > 0).max_by_key(|stage| phase_mem[stage.index()].kept_on_heap);
-    if let Some(stage) = most {
-        let kept = u64::try_from(phase_mem[stage.index()].kept_on_heap.max(0)).unwrap_or(0);
-        write!(into, " · kept past its phases: {stage:?} {} GB", Gb(kept))?;
+    if let Some(phase_mem) = board.stage_stats.try_lock().map(|stats| stats.phase_mem) {
+        let most = Stage::ALL.into_iter().filter(|stage| phase_mem[stage.index()].phases > 0).max_by_key(|stage| phase_mem[stage.index()].kept_on_heap);
+        if let Some(stage) = most {
+            let kept = u64::try_from(phase_mem[stage.index()].kept_on_heap.max(0)).unwrap_or(0);
+            write!(into, " · kept past its phases: {stage:?} {} GB", Gb(kept))?;
+        }
     }
     let grouped = board.grouped();
     // Explicitly attribute slow external work (`build.rs`, `fetch`, `proc-macro`) on periodic
@@ -682,7 +1004,7 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
             write!(into, " +{extra}")?;
         }
     }
-    let (longest, _) = board.longest();
+    let (longest, _, _) = board.longest();
     if let Some(one) = longest[0] {
         write!(into, " · longest: {} {} s", one.label.as_str(), now.saturating_sub(one.from_ns) / 1_000_000_000)?;
     }
@@ -771,95 +1093,251 @@ pub(crate) fn put(cx: &Cx, root: &Dir<ReadWrite>, err: &Out, text: &[u8]) -> Res
     Ok(())
 }
 
-/// Publish the board's live grouped activity (`build.rs`, `fetch`, `proc-macro`, Blaze checking)
-/// and aggregate progress counts to `live`.
-pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen::Watch + Sync)) {
+/// Computes the phase-aware upper bound (`0..=10` bar segments) for `blaze check` so the live
+/// progress bar never prematurely hits `[██████████]` (100%) before `Bodies` and `Lints` are
+/// planned.
+fn check_progress_cap(board: &Board<'_>) -> u8 {
+    let bodies_known = board.counts.get(Stage::Bodies.index()).map_or(0, |c| c.known.load(Ordering::Acquire));
+    let lints_known = board.counts.get(Stage::Lints.index()).map_or(0, |c| c.known.load(Ordering::Acquire));
+    if bodies_known == 0 {
+        let mut highest = board.stage().map_or(0, Stage::index);
+        for stage in Stage::ALL {
+            if board.counts.get(stage.index()).is_some_and(|c| c.known.load(Ordering::Acquire) > 0) {
+                highest = highest.max(stage.index());
+            }
+        }
+        return match highest {
+            0 => 1, // Units
+            1 => 3, // Scripts
+            2 => 5, // Outlines
+            3 => 6, // Names
+            _ => 7, // Heads (before Bodies is planned)
+        };
+    }
+    if lints_known == 0 {
+        return 9; // Bodies planned/running; Lints not yet planned
+    }
+    10
+}
+
+/// Extracts the leading crate/package name from a slot label (`"foo · bar"` -> `"foo"`,
+/// `"foo::bar"` -> `"foo"`).
+fn crate_prefix(label: &str) -> &str {
+    let head = label.split(" · ").next().unwrap_or(label);
+    let head = head.split("::").next().unwrap_or(head);
+    head.trim()
+}
+
+/// Fills `out` with a complete [`blaze_screen::DashboardSnapshot`] from `board` at `now` (ns
+/// since `board.began`): up to [`blaze_screen::MAX_WORKERS`] (64) active worker lanes, all 7
+/// [`Stage`] [`blaze_screen::PhaseProgress`] entries, active crate summary rows, completed
+/// slowest items (`>= 200 ms`), `blaze_core::own_footprint()` `(rss_bytes, peak_rss_bytes)`, and
+/// diagnostic error/warning counts.
+///
+/// Returns `false` when the board has nothing known, nothing active, and no stage begun yet.
+pub(crate) fn fill_dashboard_snapshot(
+    board: &Board<'_>,
+    now: u64,
+    out: &mut blaze_screen::DashboardSnapshot,
+) -> bool {
+    *out = blaze_screen::DashboardSnapshot::EMPTY;
+    out.verb = "checking";
+    out.elapsed_ms = now / 1_000_000;
+
     let mut done_sum = 0u64;
     let mut known_sum = 0u64;
+    let mut cached_sum = 0u64;
     for counts in board.counts.iter() {
         let done = counts.done.load(Ordering::Acquire);
         let known = counts.known.load(Ordering::Acquire).max(done);
+        let cached = counts.cached.load(Ordering::Acquire).min(done);
         done_sum = done_sum.saturating_add(done);
         known_sum = known_sum.saturating_add(known);
+        cached_sum = cached_sum.saturating_add(cached);
     }
-    let grouped = board.grouped();
-    if known_sum == 0 && grouped.active == 0 && board.stage().is_none() {
-        return;
-    }
-    let progress = (known_sum > 0).then(|| {
-        let done = u32::try_from(done_sum).unwrap_or(u32::MAX);
-        let total = u32::try_from(known_sum).unwrap_or(u32::MAX);
-        (done, total)
-    });
 
-    // Build concise Blaze sub-stage hint (e.g. `names / bodies`).
+    let mut total_active = u32::try_from(board.unslotted.load(Ordering::Acquire)).unwrap_or(u32::MAX);
+    let mut blaze_stages = 0u8;
+    let mut stage_active_slots = [0u16; STAGES];
+    let mut worker_len = 0usize;
+
+    for slot in board.slots.iter() {
+        let Some(one) = slot.try_lock().and_then(|slot| *slot) else { continue };
+        total_active = total_active.saturating_add(1);
+        if let Some(stage) = one.stage {
+            if let Some(cnt) = stage_active_slots.get_mut(stage.index()) {
+                *cnt = cnt.saturating_add(1);
+            }
+            if one.kind == blaze_screen::WorkKind::Blaze {
+                let bit = u8::try_from(stage.index()).unwrap_or(7);
+                if bit < 8 {
+                    blaze_stages |= 1u8 << bit;
+                }
+            }
+        }
+        let label = one.label.as_str();
+        if label.is_empty() {
+            continue;
+        }
+        let elapsed_ms = now.saturating_sub(one.from_ns) / 1_000_000;
+        let lane = blaze_screen::WorkerLane::new(one.kind, "", label, elapsed_ms);
+        // Capture up to MAX_WORKERS (64) active workers ordered external-work-first, slowest-first
+        // within each WorkKind.
+        let pos = out.workers[..worker_len].iter().position(|existing| {
+            let k_new = lane.kind.index();
+            let k_old = existing.kind.index();
+            k_new < k_old || (k_new == k_old && lane.elapsed_ms > existing.elapsed_ms)
+        });
+        match pos {
+            Some(at) => {
+                if worker_len < blaze_screen::MAX_WORKERS {
+                    out.workers.copy_within(at..worker_len, at + 1);
+                    out.workers[at] = lane;
+                    worker_len += 1;
+                } else {
+                    out.workers.copy_within(at..blaze_screen::MAX_WORKERS - 1, at + 1);
+                    out.workers[at] = lane;
+                }
+            }
+            None if worker_len < blaze_screen::MAX_WORKERS => {
+                out.workers[worker_len] = lane;
+                worker_len += 1;
+            }
+            None => {}
+        }
+
+        // Aggregate active crate progress rows (up to MAX_CRATES = 24).
+        let cname = crate_prefix(label);
+        if !cname.is_empty() {
+            let crate_len = usize::from(out.crate_count).min(blaze_screen::MAX_CRATES);
+            if let Some(existing) = out.crates[..crate_len].iter_mut().find(|c| c.name.as_str() == cname) {
+                existing.active_workers = existing.active_workers.saturating_add(1);
+                existing.done = existing.done.saturating_add(one.done);
+                existing.total = existing.total.saturating_add(one.total);
+                if elapsed_ms > existing.elapsed_ms {
+                    existing.elapsed_ms = elapsed_ms;
+                }
+            } else {
+                _ = out.push_crate(blaze_screen::CrateProgress::active(
+                    cname,
+                    one.done,
+                    one.total,
+                    elapsed_ms,
+                    1,
+                ));
+            }
+        }
+    }
+    out.worker_count = u8::try_from(worker_len).unwrap_or(blaze_screen::MAX_WORKERS as u8);
+
+    if known_sum == 0 && total_active == 0 && board.stage().is_none() {
+        *out = blaze_screen::DashboardSnapshot::EMPTY;
+        return false;
+    }
+
+    out.done = u32::try_from(done_sum).unwrap_or(u32::MAX);
+    out.total = u32::try_from(known_sum).unwrap_or(u32::MAX);
+    out.cached_count = u32::try_from(cached_sum).unwrap_or(u32::MAX);
+    out.progress_cap = check_progress_cap(board).min(10).saturating_mul(10);
+    out.active_workers = u16::try_from(total_active).unwrap_or(u16::MAX);
+    out.total_workers = board.workers();
+    // Update Blaze's own per-worker-slot sliding-window busy % on the cold snapshot path so
+    // live saturation is always tracked even when OS CPU sampling is unavailable.
+    let pool_slots = usize::from(out.total_workers.max(out.active_workers)).min(blaze_screen::MAX_WORKERS);
+    if pool_slots > 0 && let Some(mut duty) = board.worker_duty.try_lock() {
+        if !duty.initialized || out.elapsed_ms.saturating_sub(duty.last_sample_ms) >= WORKER_DUTY_SAMPLE_MS {
+            duty.tracker.record_active_count(usize::from(out.active_workers), pool_slots);
+            duty.last_sample_ms = out.elapsed_ms;
+            duty.initialized = true;
+        }
+        let mut wpcts = [0u8; blaze_screen::MAX_WORKERS];
+        let wn = usize::from(duty.tracker.write_pct(&mut wpcts)).min(blaze_screen::MAX_WORKERS);
+        if wn > 0 {
+            out.core_util.set_worker_busy_pct(&wpcts[..wn]);
+        }
+    }
+    if let Some((rss, peak)) = blaze_core::own_footprint() {
+        out.rss_bytes = rss;
+        out.peak_rss_bytes = peak;
+    }
+    out.errors = board.errors.load(Ordering::Relaxed);
+    out.warnings = board.warnings.load(Ordering::Relaxed);
+
+    // Populate all 7 engine stages in canonical pipeline order.
+    for stage in Stage::ALL {
+        let c = &board.counts[stage.index()];
+        let done = c.done.load(Ordering::Acquire);
+        let started = c.started.load(Ordering::Acquire);
+        let known = c.known.load(Ordering::Acquire).max(done);
+        let from = c.phase_from.load(Ordering::Acquire);
+        let wall_ns = c.wall_ns.load(Ordering::Acquire).saturating_add(if from > 0 {
+            now.saturating_sub(from.saturating_sub(1))
+        } else {
+            0
+        });
+        let has_active = stage_active_slots.get(stage.index()).copied().unwrap_or(0) > 0;
+        let state = if from > 0 || has_active {
+            blaze_screen::PhaseState::Active
+        } else if known > 0 || done > 0 || started > 0 || wall_ns > 0 {
+            blaze_screen::PhaseState::Done
+        } else {
+            blaze_screen::PhaseState::Pending
+        };
+        _ = out.push_phase(blaze_screen::PhaseProgress::new(
+            stage_hint_name(stage),
+            state,
+            u32::try_from(done).unwrap_or(u32::MAX),
+            u32::try_from(known).unwrap_or(u32::MAX),
+            wall_ns / 1_000_000,
+        ));
+    }
+
+    // Copy completed slow items (>= 200 ms) from the cold-path TOP_SLOWEST ring.
+    if let Some(slowest) = board.slowest.try_lock().map(|slowest| *slowest) {
+        for item in slowest.as_slice() {
+            _ = out.push_slowest(*item);
+        }
+    }
+
+    // Build concise Blaze sub-stage hint (e.g. `names / bodies`), falling back to the latest
+    // phase's stage name between phases so transitions before `Bodies`/`Lints` stay informative.
     let mut hint_buf = FixedString::<{ blaze_screen::HINT_BYTES }>::new();
     let mut hint_parts = 0u8;
     for stage in Stage::ALL {
         let bit = u8::try_from(stage.index()).unwrap_or(7);
-        if bit < 8 && (grouped.blaze_stages & (1u8 << bit)) != 0 {
+        if bit < 8 && (blaze_stages & (1u8 << bit)) != 0 {
             if hint_parts > 0 {
-                let _ = hint_buf.write_str(" / ");
+                _ = hint_buf.write_str(" / ");
             }
-            let _ = hint_buf.write_str(stage_hint_name(stage));
+            _ = hint_buf.write_str(stage_hint_name(stage));
             hint_parts += 1;
         }
     }
-    let hint = (!hint_buf.as_str().is_empty()).then_some(hint_buf.as_str());
-
-    // Build per-category active item slices on the stack (zero heap allocation).
-    const EMPTY_ITEM: blaze_screen::ActiveItemRef<'static> =
-        blaze_screen::ActiveItemRef { label: "", elapsed_ms: 0 };
-    let mut item_storage = [[EMPTY_ITEM; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS];
-    let mut item_lens = [0usize; blaze_screen::WORK_KINDS];
-    for ((dst_row, dst_len), src_row) in item_storage.iter_mut().zip(item_lens.iter_mut()).zip(grouped.top.iter()) {
-        let mut len = 0usize;
-        for slot in src_row.iter().flatten() {
-            let label = slot.label.as_str();
-            if label.is_empty() {
-                continue;
-            }
-            if let Some(cell) = dst_row.get_mut(len) {
-                *cell = blaze_screen::ActiveItemRef {
-                    label,
-                    elapsed_ms: now.saturating_sub(slot.from_ns) / 1_000_000,
-                };
-                len += 1;
-            }
-        }
-        *dst_len = len;
-    }
-
-    let mut groups_buf = [blaze_screen::ActiveGroupRef {
-        kind: blaze_screen::WorkKind::Blaze,
-        items: &[],
-        extra: 0,
-    }; blaze_screen::WORK_KINDS];
-    let mut group_count = 0usize;
-    for (((kind, row), &len), &total) in blaze_screen::WorkKind::ALL
-        .into_iter()
-        .zip(item_storage.iter())
-        .zip(item_lens.iter())
-        .zip(grouped.counts.iter())
+    if hint_parts == 0
+        && let Some(stage) = board.stage()
     {
-        if len == 0 {
-            continue;
-        }
-        let Some(items) = row.get(..len) else { continue };
-        let Some(dst) = groups_buf.get_mut(group_count) else { break };
-        let extra = u16::try_from(total.saturating_sub(u32::try_from(len).unwrap_or(0))).unwrap_or(u16::MAX);
-        *dst = blaze_screen::ActiveGroupRef { kind, items, extra };
-        group_count += 1;
+        _ = hint_buf.write_str(stage_hint_name(stage));
     }
+    if !hint_buf.as_str().is_empty() {
+        out.set_top_root_cause(hint_buf.as_str());
+    }
+    true
+}
 
-    let groups = groups_buf.get(..group_count).unwrap_or(&[]);
-    live.see(blaze_screen::Step::Activity(blaze_screen::Activity {
-        verb: "checking",
-        progress,
-        active: grouped.active,
-        hint,
-        groups,
-    }));
+/// Publish the board's live full-screen adaptive [`blaze_screen::DashboardSnapshot`] (all 7
+/// phases, up to 64 active worker lanes, active crates, slowest completed items, process
+/// footprint, and diagnostic counts) to `live`.
+pub(crate) fn report_live(board: &Board<'_>, now: u64, live: &(dyn blaze_screen::Watch + Sync)) {
+    let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+    if !fill_dashboard_snapshot(board, now, &mut snap) {
+        return;
+    }
+    let progress_cap = check_progress_cap(board);
+    live.see(blaze_screen::Step::ProgressCap(progress_cap));
+    if snap.total_workers > 0 {
+        live.see(blaze_screen::Step::Workers(snap.total_workers));
+    }
+    live.see(blaze_screen::Step::Dashboard(&snap));
 }
 
 /// Restores `Board::slots_active` on scope exit (including unwinds).
@@ -1015,6 +1493,13 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
     if text.is_refused() {
         let _ = writeln!(text, "(the status passed {TEXT} bytes: cut here)");
     }
+    if let Heading::Stopped { .. } = heading
+        && err.is_terminal()
+    {
+        // Leave alternate screen before writing the stopped status so the report lands on the
+        // primary screen and remains visible after exit.
+        _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
+    }
     if let Err(why) = put(cx, root, err, text.as_str().as_bytes()) {
         let mut said = FixedString::<512>::new();
         let _ = writeln!(said, "engine-check: the status was not written: {why}");
@@ -1022,6 +1507,9 @@ fn act_on(cx: &Cx, host: Option<&Host>, root: &Dir<ReadWrite>, err: &Out, board:
         let _ = err.write_all(cx, said.as_str().as_bytes());
     }
     if let Heading::Stopped { .. } = heading {
+        // Emergency restore immediately before StopStalled exit so the terminal is NEVER left
+        // stuck in alt-screen even if the ticker raced between `put` and `host.exit`.
+        _ = err.write_all(cx, blaze_screen::LEAVE_ALT_EMERGENCY).and_then(|()| err.flush(cx));
         match host {
             Some(host) => host.exit(blaze_core::exit::Exit::StopStalled.code()),
             None => {
@@ -1061,6 +1549,46 @@ impl fmt::Display for Gb {
 #[cfg(test)]
 mod board_fast_path_tests {
     use super::*;
+
+    #[test]
+    fn coordinator_status_after_names_ended_restores_nested_operation_and_timestamp() {
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+        let names = board.phase_began(Stage::Names, 1, 0);
+        board.phase_ended(names, 1, 1_000_000_000);
+        assert_eq!(board.stage(), Some(Stage::Names));
+        assert_eq!(board.counts[Stage::Names.index()].phase_from.load(Ordering::Acquire), 0);
+        assert_eq!(board.longest().1, 0);
+        assert_eq!(board.coordinator(), (CoordinatorOp::Idle, 0));
+
+        // Nonzero low timestamp bits must survive packing and restoration exactly.
+        let outer_since = 2_000_000_003;
+        let outer = board.enter_coordinator(CoordinatorOp::NextPhase, outer_since);
+        let inner_since = 3_000_000_007;
+        let inner = board.enter_coordinator(CoordinatorOp::FlushStore, inner_since);
+        assert_eq!(board.coordinator(), (CoordinatorOp::FlushStore, inner_since));
+
+        let now = inner_since + 12_300_000_000;
+        let mut text = FixedString::<TEXT>::new();
+        write_status(&board, Heading::Asked { by: By::Info }, now, &mut text).expect("it fits");
+        assert!(text.as_str().contains("coordinator: FlushStore (12.3 s)\n"), "{}", text.as_str());
+        assert!(text.as_str().contains("stage Names: tasks 1 done / 1 started / 1 known"), "{}", text.as_str());
+        assert!(text.as_str().contains("running: 0 task(s)\n"), "{}", text.as_str());
+
+        drop(inner);
+        assert_eq!(board.coordinator(), (CoordinatorOp::NextPhase, outer_since));
+        let mut restored = FixedString::<TEXT>::new();
+        let held = board.stage_stats.lock();
+        write_status(&board, Heading::Stopped { by: By::Terminate, stuck: true }, now, &mut restored).expect("it fits");
+        drop(held);
+        assert!(restored.as_str().contains("coordinator: NextPhase (13.3 s)\n"), "{}", restored.as_str());
+        assert!(restored.as_str().contains("stage memory: snapshot busy\n"), "{}", restored.as_str());
+
+        drop(outer);
+        assert_eq!(board.coordinator(), (CoordinatorOp::Idle, 0));
+        let mut idle = FixedString::<TEXT>::new();
+        write_status(&board, Heading::Asked { by: By::Info }, now, &mut idle).expect("it fits");
+        assert!(!idle.as_str().contains("coordinator:"), "{}", idle.as_str());
+    }
 
     #[test]
     fn board_counters_and_slots_are_128_byte_cache_padded() {
@@ -1162,5 +1690,179 @@ mod board_fast_path_tests {
         assert!(board.slots.get(slot_idx).expect("slot").lock().is_some());
         active.end(2100);
         assert!(board.slots.get(slot_idx).expect("slot").lock().is_none(), "Drop frees claimed slot");
+    }
+
+    #[test]
+    fn slot_handle_updates_live_label_preserving_from_ns_and_is_noop_when_unwatched_or_stale() {
+        fn assert_copy_send_sync<T: Copy + Send + Sync>() {}
+        assert_copy_send_sync::<SlotHandle<'_>>();
+
+        // 1. SlotHandle::NONE is unwatched and never invokes the formatting closure.
+        let mut called = false;
+        assert!(!SlotHandle::NONE.is_watched());
+        SlotHandle::NONE.set_label(|label| {
+            called = true;
+            let _ = label.write_str("never");
+        });
+        assert!(!called, "SlotHandle::NONE must skip label formatting");
+
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+
+        // 2. Unwatched Running and ActivityGuard produce unwatched handles that skip both
+        //    formatting and slot locks.
+        {
+            let _unwatched = SlotsActiveGuard::new(&board, false);
+            let run = board.show(Stage::Scripts, Label::of("serde_derive"), 0, 1_000);
+            let act = board.show_activity(blaze_screen::WorkKind::ProcMacro, Label::of("quote"), 2_000);
+            assert!(!run.handle().is_watched());
+            assert!(!act.handle().is_watched());
+            let mut ran_closure = false;
+            run.set_label(|_| ran_closure = true);
+            act.set_label(|_| ran_closure = true);
+            assert!(!ran_closure, "unwatched guards must skip label formatting");
+            run.end(1_500);
+            drop(act);
+        }
+
+        // 3. Watched Running updates label in place while preserving from_ns, stage, kind, frame.
+        let run = board.show_kind(
+            Stage::Scripts,
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("serde_derive"),
+            4096,
+            5_000_000_000,
+        );
+        let handle = run.handle();
+        assert!(handle.is_watched());
+        let slot_idx = run.slot.expect("watched Running claims a slot");
+        handle.set_label(|label| {
+            let _ = write!(label, "serde_derive · compiling 42/318 · deserialize_struct");
+        });
+        {
+            let entry = board.slots.get(slot_idx).expect("slot").lock().expect("occupied");
+            assert_eq!(entry.label.as_str(), "serde_derive · compiling 42/318 · deserialize_struct");
+            assert_eq!(entry.from_ns, 5_000_000_000, "set_label must preserve from_ns");
+            assert_eq!(entry.stage, Some(Stage::Scripts));
+            assert_eq!(entry.kind, blaze_screen::WorkKind::ProcMacro);
+            assert_eq!(entry.frame, 4096);
+        }
+
+        // Direct `Running::set_label` also updates the same live slot.
+        run.set_label(|label| {
+            let _ = label.write_str("serde_derive · linking");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "serde_derive · linking"
+        );
+
+        // 4. Stale SlotHandle after guard drop is a no-op (both when empty and if slot is reused).
+        run.end(6_000_000_000);
+        handle.set_label(|label| {
+            let _ = label.write_str("stale_after_drop");
+        });
+        assert!(board.slots.get(slot_idx).expect("slot").lock().is_none(), "stale handle must not re-populate empty slot");
+
+        // Force slot reuse at the same index after wrap-around (`SLOTS`), giving a distinct ticket.
+        board.cursor.store(slot_idx + SLOTS, Ordering::Relaxed);
+        let reused = board.show_activity(
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("tokio_macros"),
+            7_000_000_000,
+        );
+        assert_eq!(reused.slot, Some(slot_idx));
+        handle.set_label(|label| {
+            let _ = label.write_str("stale_clobber");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "tokio_macros",
+            "stale SlotHandle must not clobber a reused slot"
+        );
+
+        // 5. Watched ActivityGuard::handle() and ActivityGuard::set_label() update cleanly.
+        let act_handle = reused.handle();
+        assert!(act_handle.is_watched());
+        act_handle.set_label(|label| {
+            let _ = write!(label, "tokio_macros · compiling 7/19 · expand_main");
+        });
+        {
+            let entry = board.slots.get(slot_idx).expect("slot").lock().expect("occupied");
+            assert_eq!(entry.label.as_str(), "tokio_macros · compiling 7/19 · expand_main");
+            assert_eq!(entry.from_ns, 7_000_000_000);
+            assert_eq!(entry.stage, None);
+        }
+        reused.set_label(|label| {
+            let _ = label.write_str("tokio_macros · linking");
+        });
+        assert_eq!(
+            board.slots.get(slot_idx).expect("slot").lock().expect("occupied").label.as_str(),
+            "tokio_macros · linking"
+        );
+        drop(reused);
+    }
+
+    #[test]
+    fn check_progress_cap_stays_below_full_until_bodies_and_lints_are_planned() {
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+
+        // Units + Scripts + Outlines + Names + Heads all finish (`174332/174332`),
+        // while `Bodies` and `Lints` are still unplanned (`known == 0`).
+        let heads_mark = board.phase_began(Stage::Heads, 174_332, 1_000_000_000);
+        board.phase_ended(heads_mark, 174_332, 2_000_000_000);
+        assert!(
+            check_progress_cap(&board) < 10,
+            "bar cap must stay below 100% before Bodies/Lints are planned, got {}",
+            check_progress_cap(&board)
+        );
+        assert_eq!(check_progress_cap(&board), 7);
+
+        // Once Bodies is planned (even if all bodies finish), Lints is still unplanned -> cap at 9.
+        let bodies_mark = board.phase_began(Stage::Bodies, 500, 3_000_000_000);
+        board.phase_ended(bodies_mark, 500, 4_000_000_000);
+        assert_eq!(check_progress_cap(&board), 9);
+
+        // Once Lints is planned too, cap lifts to 10 (100% allowed when finished).
+        let lints_mark = board.phase_began(Stage::Lints, 100, 5_000_000_000);
+        assert_eq!(check_progress_cap(&board), 10);
+        board.phase_ended(lints_mark, 100, 6_000_000_000);
+        assert_eq!(check_progress_cap(&board), 10);
+    }
+
+    #[test]
+    fn slot_progress_flows_into_dashboard_crate_row_and_workers_count() {
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+        board.set_workers(18);
+        let running = board.show_kind(
+            Stage::Scripts,
+            blaze_screen::WorkKind::ProcMacro,
+            Label::of("serde_derive"),
+            0,
+            1_000_000_000,
+        );
+        running.handle().set_label_and_progress(
+            |label| {
+                let _ = write!(label, "serde_derive · compiling 1200/2400");
+            },
+            1200,
+            2400,
+        );
+        let mut snap = blaze_screen::DashboardSnapshot::EMPTY;
+        assert!(fill_dashboard_snapshot(&board, 3_000_000_000, &mut snap));
+        assert_eq!(snap.total_workers, 18);
+        assert_eq!(snap.active_workers, 1);
+        assert_eq!(snap.crate_count, 1);
+        assert_eq!(snap.crates[0].name.as_str(), "serde_derive");
+        assert_eq!(snap.crates[0].done, 1200);
+        assert_eq!(snap.crates[0].total, 2400);
+
+        // Plain `set_label` (phase transition to linking) clears stale `(done, total)`.
+        running.set_label(|label| {
+            let _ = write!(label, "serde_derive · linking");
+        });
+        assert!(fill_dashboard_snapshot(&board, 4_000_000_000, &mut snap));
+        assert_eq!(snap.crates[0].done, 0);
+        assert_eq!(snap.crates[0].total, 0);
+        drop(running);
     }
 }

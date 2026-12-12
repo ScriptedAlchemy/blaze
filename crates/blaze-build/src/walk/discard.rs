@@ -22,7 +22,7 @@ use blaze_typeck::{Expr, ExprId};
 use super::{Task, Walk};
 use crate::BuildError;
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether assignment `lhs = ..` is `_ = ..`: its left side a bare `_`, as the check
     /// decides it (rules/op.rs `expr_assign`).
     pub(super) fn assigns_to_underscore(&self, lhs: ExprId) -> Result<bool, BuildError> {
@@ -37,11 +37,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             if self.is_uncaptured_outer_place(init)? {
                 return self.discard_uncaptured_place_effects(init);
             }
-            self.work.push(Task::Discard);
-            self.work.push(Task::Place(init));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Discard);
+                self.work.0.push(Task::Place(init));
+            }
         } else {
-            self.work.push(Task::DropValue(init));
-            self.work.push(Task::Eval(init));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::DropValue(init));
+                self.work.0.push(Task::Eval(init));
+            }
         }
         Ok(())
     }

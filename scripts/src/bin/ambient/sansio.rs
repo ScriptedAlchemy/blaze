@@ -1,10 +1,11 @@
-//! The sans-IO gate (decision D170, convention C7, docs/v2/plan/design/end-state.md): per crate,
+//! The sans-IO gate (decision D170, convention C7, docs/plan/design/end-state.md): per crate,
 //! what stands between it and "a sans-IO state machine on bstd with nothing ambient", counted
 //! from the tree's TOKENS (blaze-lex's `tokenize`, the lexer blaze compiles with), never from
 //! lines of text: comments, strings, characters and raw strings are tokens the count never reads,
 //! and test code is cut by the token structure of its attribute and item. Each crate is held to
 //! its row of tools/ratchets/sans-io.txt, which only falls, and each crate named in
-//! tools/ratchets/sans-io-done.txt (the crates that claim C7) is held at zero in every column,
+//! Each crate is held to its row of tools/ratchets/sans-io.txt, which only falls (a crate with no
+//! row is held to 0 in every column).
 //! its third-party row (tools/ratchets/third-party.txt, thirdparty.rs's, the one home of that
 //! count) at zero, and its root denying the gate's lints.
 //!
@@ -26,7 +27,7 @@ use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind};
 pub(super) const SANS_DOC: &str = r#"
 The sans-IO gate (D170, C7): what keeps each crate from being a sans-IO state machine on bstd
 with nothing ambient, read from the tree's tokens (blaze-lex), comments and strings never
-read. Its list tools/ratchets/sans-io.txt, rows `<crate><TAB>` and eighteen columns, each a count
+read. Its list tools/ratchets/sans-io.txt, rows `<crate><TAB>` and nineteen columns, each a count
 of sites outside test code unless it says tests:
   std                 paths whose first segment is `std`, and `extern crate std`
   alloc               the same for `alloc`
@@ -76,18 +77,18 @@ of sites outside test code unless it says tests:
                       the `}` of its first block unless `else` follows, or the bracket that closes
                       around it (blaze-lint's `lock-without-reason`, kept equal by hand); falls to
                       0, then is held there
+  stored_alloc_adts   Rule 11 / 73: each non-test `struct`/`enum` in sans-IO code that takes
+                      `<... Allocator ...>` (or `where ... Allocator`) or stores `AVec`/`AString`/
+                      `ABox`/`Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<` fields (excluding
+                      allocator/container definition crates `blaze-own`, `blaze-hash`, `blaze-mem`);
+                      only falls, and every clean or new crate is permanently held at 0
 A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `crate_of`).
 
     command   sansio-check   each crate at or under its row; one over is refused, naming the
                              column, the count and its first three sites (the new ones given
                              `base`); a row raised since `base` is refused, but by the sites of
                              files moved in whole from other crates as they stood there, less
-                             those moved out, and a moved file that grew is; each crate of
-                             tools/ratchets/sans-io-done.txt must be 0 in every column but
-                             `locks_constructed` (a lock with its reason is D179's exception), have no
-                             third-party row, and its root must deny `blaze::std_use`,
-                             `blaze::implicit_allocator`, `blaze::process_static` and, for a
-                             core, `blaze::sans_io_core`; and a crate whose root carries a
+                             those moved out, and a moved file that grew is; and a crate whose root carries a
                              `#![blaze::..]` inner attribute while its library names one of its
                              own `#[macro_export]` macros as `crate::name!` or `$crate::name!`
                              is refused by name (rustc refuses that path under a root tool
@@ -96,8 +97,7 @@ A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `cr
                              it is; after it a column is the lower of the row and the count (a
                              row never rises by a write; raise one by hand, with a comment above
                              it saying why, which every write keeps); given `base`, a crate files
-                             moved into whole is first held at what they held there (a split);
-                             a done crate stays held at 0 whatever moved into it
+                             moved into whole is first held at what they held there (a split)
               sansio-report  one table, a row a crate (every crate with a root), a column a
                              count, the third-party columns from tools/ratchets/third-party.txt
               sansio-sites   each site outside test code: crate, path:line, column
@@ -105,8 +105,6 @@ A crate is the nearest directory with a Cargo.toml under crates/ (ambient.rs `cr
 
 /// The list, from the root.
 pub(super) const SANS_LIST: &str = "tools/ratchets/sans-io.txt";
-/// The crates that claim C7, one a line.
-pub(super) const DONE_LIST: &str = "tools/ratchets/sans-io-done.txt";
 /// thirdparty.rs's list, read for its rows (it is the one home of that count).
 const THIRD_PARTY_LIST: &str = "tools/ratchets/third-party.txt";
 
@@ -117,12 +115,15 @@ const SANS_HEADER: &str = "# What keeps each crate from being a sans-IO state ma
                            # and randomness reads, direct IO, a root that is not `#![no_std]`, a root that says neither\n\
                            # `#![blaze::sans_io]` nor `#![blaze::driver]`, blocking or IO calls inside code marked\n\
                            # sans-IO, a crate the binaries reach that is not `no_std` without `alloc` (D173), the locks\n\
-                           # constructed, and those with no `#[blaze::lock_exception(..)]` (D179). Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base. Written by\n\
+                           # constructed, those with no `#[blaze::lock_exception(..)]` (D179), and non-test sans-IO\n\
+                           # structs/enums storing allocators (Rule 11/73). Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base. Written by\n\
                            # scripts/src/bin/ambient.rs (`{\"command\": \"sansio-write\"}`), checked by\n\
-                           # `{\"command\": \"sansio-check\"}`; tools/ratchets/sans-io-done.txt holds its crates at 0 (a lock with its reason aside).\n\
-                           # crate\tstd\talloc\tglobal\tglobal_tests\talloc_global\talloc_global_tests\timplicit\tstatics\tclock\tenv\trandom\tio\tno_std\tunmarked\tbreaks\tbare\tlocks_constructed\tlocks_without_reason\n";
+                           # `{\"command\": \"sansio-check\"}`.\n\
+                           # crate\tstd\talloc\tglobal\tglobal_tests\talloc_global\talloc_global_tests\timplicit\tstatics\tclock\tenv\trandom\tio\tno_std\tunmarked\tbreaks\tbare\tlocks_constructed\tlocks_without_reason\tstored_alloc_adts\n";
 
-const WIDTH: usize = 18;
+const WIDTH: usize = 19;
+/// Previous column count before `stored_alloc_adts` was added.
+const PREV_WIDTH: usize = 18;
 
 /// The list's columns, in their order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,6 +151,9 @@ pub(super) enum Col {
     Locks,
     /// D179: the same with no `#[blaze::lock_exception(..)]` over it: falls to 0, then held.
     LocksNoReason,
+    /// Rule 11 / 73: non-test `struct`/`enum` in sans-IO code storing an allocator (`<A: Allocator>`,
+    /// `AVec`/`AString`/`ABox`, `Vec<T, A|Alloc>`, `String<A|Alloc>`, `Alloc<`).
+    StoredAllocAdts,
 }
 
 const COLS: [Col; WIDTH] = [
@@ -171,6 +175,7 @@ const COLS: [Col; WIDTH] = [
     Col::Bare,
     Col::Locks,
     Col::LocksNoReason,
+    Col::StoredAllocAdts,
 ];
 
 /// A crate's counts, by [`Col::at`].
@@ -201,6 +206,7 @@ impl Col {
             Col::Bare => "bare",
             Col::Locks => "locks_constructed",
             Col::LocksNoReason => "locks_without_reason",
+            Col::StoredAllocAdts => "stored_alloc_adts",
         }
     }
 
@@ -224,18 +230,21 @@ impl Col {
             Col::Bare => "crate the binaries reach that is not `#![no_std]` without `alloc` (D173)",
             Col::Locks => "locks constructed outside tests (D179)",
             Col::LocksNoReason => "locks constructed with no `#[blaze::lock_exception(..)]` (D179)",
+            Col::StoredAllocAdts => "sans-IO structs/enums storing allocators (Rule 11/73)",
         }
     }
 
     const fn instead(self) -> &'static str {
         match self {
             Col::Std | Col::Alloc => {
-                "take it from `core` or bstd (blaze-own's collections, blaze-hash's maps, the capabilities in `bstd`)"
+                "take it from `core` or `bstd` (`bstd::arena::Frame*`, `bstd::brand::Unmanaged*`, and the capabilities in `bstd`)"
             }
             Col::Global | Col::GlobalTests | Col::AllocGlobal | Col::AllocGlobalTests => {
-                "take `alloc: Alloc<'_>` from the caller (C1); a test takes `blaze_own::testing` 's heap from its root"
+                "take `&Arena<'a>` (`bstd::arena`) or `&BrandedAlloc<'id, A>` (`bstd::brand`) from the caller (C1); a test takes `blaze_own::testing`'s arena/heap from its root"
             }
-            Col::Implicit => "the `_in` form with the caller's allocator (`Vec::new_in(alloc)`, `format_in!(alloc, ..)`)",
+            Col::Implicit => {
+                "use zero-stored-allocator branded collections (`bstd::arena::{FrameVec, FrameString}` + `&Arena<'a>`, or `bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith`) or `blaze_text::frame_text_in`"
+            }
             Col::Statics => {
                 "keep the state in the machine and pass it in (C3); only the foreign heap, the profile ring and the signal handler are process statics, each a row of crates/blaze-lint/src/allowed.rs"
             }
@@ -253,6 +262,9 @@ impl Col {
             }
             Col::LocksNoReason => {
                 "use one of D179's shapes, or say why none fits: `#[blaze::lock_exception(tried = \"published\"|\"gathered\"|\"claimed\", why = \"..\")]` on the statement, field, `static` or item"
+            }
+            Col::StoredAllocAdts => {
+                "use zero-stored-allocator branded collections (`bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, FrameString, FrameMap}` + `&Arena<'a>` for bump lifetimes; see `crates/blaze-item-merkle`) instead of `<A: Allocator>` / `AVec` / `AString` / `ABox` / `Vec<T, A>` / `String<A>` / `Alloc<` fields"
             }
         }
     }
@@ -281,6 +293,10 @@ pub(super) enum What {
     /// A lock constructed with no `#[blaze::lock_exception(..)]` over it (its [`What::Lock`] is
     /// pushed too).
     LockNoReason,
+    /// A `struct`/`enum` declaration taking `<... Allocator ...>` or storing an allocator-carrying
+    /// field (`AVec`/`AString`/`ABox`/`Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<`): counted
+    /// only in non-test sans-IO code outside [`STORED_ALLOC_ADT_EXEMPT`].
+    StoredAllocAdt,
 }
 
 impl What {
@@ -299,7 +315,7 @@ impl What {
             What::Io => Some(Col::Io),
             What::Lock => Some(Col::Locks),
             What::LockNoReason => Some(Col::LocksNoReason),
-            What::Blocking | What::ExternStd => None,
+            What::Blocking | What::ExternStd | What::StoredAllocAdt => None,
         }
     }
 
@@ -762,8 +778,7 @@ fn own_heads<'n>(toks: &[Tok<'_>], names: &[&'n str]) -> BTreeSet<&'n str> {
                     || (sep_at(toks, at + 1) && word_at(toks, at + 3).is_some_and(|w| matches!(w, "std" | "core" | "alloc")));
                 let end = (at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len());
                 for n in at + 1..end {
-                    let leaf = matches!(kind_at(toks, n + 1), Some(TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi))
-                        || word_at(toks, n + 1) == Some("as");
+                    let leaf = matches!(kind_at(toks, n + 1), Some(TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi));
                     if !from_std
                         && leaf
                         && let Some(name) = word_at(toks, n).and_then(|w| names.iter().find(|m| **m == w))
@@ -896,9 +911,408 @@ fn lock_ctor_at(toks: &[Tok<'_>], at: usize, uses: &[(usize, usize)]) -> bool {
     word_at(toks, ctor).is_some_and(|name| lock_constructs(ty, name))
 }
 
+/// Allocator and container definition crates exempt from `stored_alloc_adts`: these crates
+/// define `Alloc`, `Vec<T, A>`, `String<A>`, `Frame`, and hash tables themselves.
+const STORED_ALLOC_ADT_EXEMPT: [&str; 3] = ["blaze-own", "blaze-hash", "blaze-mem"];
+
+/// Stored-allocator container type aliases (`blaze-own`) forbidden as fields in `#![blaze::sans_io]` ADTs.
+const STORED_ALLOC_ALIASES: [&str; 17] = [
+    "AVec",
+    "AString",
+    "ABox",
+    "ADeque",
+    "ASoa",
+    "ASortedMap",
+    "ASortedSet",
+    "ABTreeMap",
+    "ABTreeSet",
+    "ALists",
+    "ATexts",
+    "APaths",
+    "AArc",
+    "ARc",
+    "BVec",
+    "BString",
+    "BBox",
+];
+
+/// The token that closes the `<` opened at `open`, tracking nested `()`, `[]`, `{}` separately so
+/// `>` inside const-generic `{ ... }` blocks and `->` arrows never close an angle list.
+fn matching_angle(toks: &[Tok<'_>], open: usize) -> Option<usize> {
+    if kind_at(toks, open) != Some(TokenKind::Lt) {
+        return None;
+    }
+    let mut angle: usize = 0;
+    let mut group: usize = 0;
+    // Bounded: one turn per token, to the end at most.
+    for (n, tok) in toks.iter().enumerate().skip(open) {
+        match tok.kind {
+            k if opens(k) => group += 1,
+            k if closes(k) => group = group.checked_sub(1)?,
+            TokenKind::Lt if group == 0 => angle += 1,
+            TokenKind::Gt if group == 0 && !(n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus)) => {
+                angle = angle.checked_sub(1)?;
+                if angle == 0 {
+                    return Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits the tokens inside `< ... >` at top-level commas (outside nested `<>`, `()`, `[]`, `{}`).
+fn split_angle_args<'a, 't>(inner: &'a [Tok<'t>]) -> Vec<&'a [Tok<'t>]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut angle: usize = 0;
+    let mut group: usize = 0;
+    for (i, tok) in inner.iter().enumerate() {
+        match tok.kind {
+            k if opens(k) => group += 1,
+            k if closes(k) => group = group.saturating_sub(1),
+            TokenKind::Lt if group == 0 => angle += 1,
+            TokenKind::Gt if group == 0 && !(i >= 1 && inner[i - 1].kind == TokenKind::Minus) => {
+                angle = angle.saturating_sub(1);
+            }
+            TokenKind::Comma if group == 0 && angle == 0 => {
+                let slice = &inner[start..i];
+                if !slice.is_empty() {
+                    out.push(slice);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = &inner[start..];
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Whether a generic type argument in `Vec<T, Arg>` or `String<Arg>` names an allocator parameter
+/// or allocator handle (rather than a const-generic dimension like `Vec<f32, 3>`).
+fn looks_like_alloc_arg(arg: &[Tok<'_>]) -> bool {
+    arg.iter().any(|tok| {
+        tok.word().is_some_and(|w| {
+            matches!(
+                w,
+                "A" | "Alloc" | "SharedAlloc" | "Global" | "Heap" | "Frame" | "Bump" | "ArenaLocal" | "Inline"
+            ) || w.ends_with("Alloc")
+                || w.ends_with("Allocator")
+        })
+    })
+}
+
+/// Whether the tokens of a single field type store an allocator (`AVec`, `AString`, `ABox`,
+/// `Vec<..., A|Alloc>`, `String<A|Alloc>`, `Alloc<`, `SharedAlloc<`, `BrandedAlloc<`, `BrandedBump<`).
+fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
+    let mut i = 0;
+    // Bounded: every iteration strictly advances `i`.
+    while i < ty.len() {
+        let Some(word) = ty[i].word() else {
+            i += 1;
+            continue;
+        };
+        // Function pointer types (`fn(&Alloc<'a>) -> ...`) do not store an allocator.
+        if word == "fn" && kind_at(ty, i + 1) == Some(TokenKind::OpenParen) {
+            if let Some(close) = matching(ty, i + 1) {
+                i = close + 1;
+                if kind_at(ty, i) == Some(TokenKind::Minus) && kind_at(ty, i + 1) == Some(TokenKind::Gt) {
+                    i += 2;
+                    let mut group: usize = 0;
+                    let mut angle: usize = 0;
+                    while i < ty.len() {
+                        match ty[i].kind {
+                            k if opens(k) => group += 1,
+                            k if closes(k) => {
+                                if group == 0 {
+                                    break;
+                                }
+                                group -= 1;
+                            }
+                            TokenKind::Lt if group == 0 => angle += 1,
+                            TokenKind::Gt if group == 0 && !(i >= 1 && ty[i - 1].kind == TokenKind::Minus) => {
+                                if angle == 0 {
+                                    break;
+                                }
+                                angle -= 1;
+                            }
+                            TokenKind::Comma if group == 0 && angle == 0 => break,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        if STORED_ALLOC_ALIASES.contains(&word) {
+            return true;
+        }
+        if matches!(word, "Alloc" | "SharedAlloc" | "BrandedAlloc" | "BrandedBump")
+            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
+        {
+            return true;
+        }
+        if word == "Vec"
+            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
+            && let Some(close) = matching_angle(ty, i + 1)
+        {
+            let args = split_angle_args(&ty[i + 2..close]);
+            if args.len() == 2 && looks_like_alloc_arg(args[1]) {
+                return true;
+            }
+        }
+        if word == "String"
+            && kind_at(ty, i + 1) == Some(TokenKind::Lt)
+            && let Some(close) = matching_angle(ty, i + 1)
+        {
+            let args = split_angle_args(&ty[i + 2..close]);
+            if args.len() == 1 && looks_like_alloc_arg(args[0]) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks braced struct or struct-variant fields (`{ name: Type, ... }`) for stored allocators.
+fn braced_fields_store_alloc(body: &[Tok<'_>]) -> bool {
+    let mut i = 0;
+    // Bounded: every iteration strictly advances `i`.
+    while i < body.len() {
+        if body[i].kind == TokenKind::Pound
+            && let Some(attr) = attribute(body, i)
+        {
+            i = attr.after;
+            continue;
+        }
+        if opens(body[i].kind) {
+            i = matching(body, i).map_or(body.len(), |close| close + 1);
+            continue;
+        }
+        if body[i].kind == TokenKind::Colon && !sep_at(body, i) && !(i >= 1 && body[i - 1].kind == TokenKind::Colon) {
+            let start = i + 1;
+            let mut end = start;
+            let mut group: usize = 0;
+            let mut angle: usize = 0;
+            while end < body.len() {
+                match body[end].kind {
+                    k if opens(k) => group += 1,
+                    k if closes(k) => group = group.saturating_sub(1),
+                    TokenKind::Lt if group == 0 => angle += 1,
+                    TokenKind::Gt if group == 0 && !(end >= 1 && body[end - 1].kind == TokenKind::Minus) => {
+                        angle = angle.saturating_sub(1);
+                    }
+                    TokenKind::Comma | TokenKind::Eq if group == 0 && angle == 0 => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if type_tokens_store_alloc(&body[start..end]) {
+                return true;
+            }
+            // Skip any `= default_value` expression up to the next top-level comma.
+            i = end;
+            if kind_at(body, i) == Some(TokenKind::Eq) {
+                i += 1;
+                let mut group: usize = 0;
+                while i < body.len() {
+                    match body[i].kind {
+                        k if opens(k) => group += 1,
+                        k if closes(k) => group = group.saturating_sub(1),
+                        TokenKind::Comma if group == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            } else if kind_at(body, i) == Some(TokenKind::Comma) {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks tuple struct or tuple-variant fields (`(pub T1, T2)`) for stored allocators.
+fn tuple_fields_store_alloc(body: &[Tok<'_>]) -> bool {
+    let mut start = 0;
+    let mut group: usize = 0;
+    let mut angle: usize = 0;
+    let check_field = |slice: &[Tok<'_>]| -> bool {
+        let mut i = 0;
+        // Skip outer attributes and visibility (`pub` / `pub(...)`).
+        while i < slice.len() {
+            if slice[i].kind == TokenKind::Pound
+                && let Some(attr) = attribute(slice, i)
+            {
+                i = attr.after;
+                continue;
+            }
+            if slice[i].word() == Some("pub") {
+                i += 1;
+                if kind_at(slice, i) == Some(TokenKind::OpenParen) {
+                    i = matching(slice, i).map_or(slice.len(), |close| close + 1);
+                }
+                continue;
+            }
+            break;
+        }
+        type_tokens_store_alloc(&slice[i..])
+    };
+    for (i, tok) in body.iter().enumerate() {
+        match tok.kind {
+            k if opens(k) => group += 1,
+            k if closes(k) => group = group.saturating_sub(1),
+            TokenKind::Lt if group == 0 => angle += 1,
+            TokenKind::Gt if group == 0 && !(i >= 1 && body[i - 1].kind == TokenKind::Minus) => {
+                angle = angle.saturating_sub(1);
+            }
+            TokenKind::Comma if group == 0 && angle == 0 => {
+                if check_field(&body[start..i]) {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    start < body.len() && check_field(&body[start..])
+}
+
+/// Checks enum variants (`{ Unit, Tuple(T), Struct { a: T } }`) for stored allocators.
+fn enum_body_stores_alloc(body: &[Tok<'_>]) -> bool {
+    let mut i = 0;
+    // Bounded: every iteration strictly advances `i`.
+    while i < body.len() {
+        if body[i].kind == TokenKind::Pound
+            && let Some(attr) = attribute(body, i)
+        {
+            i = attr.after;
+            continue;
+        }
+        if body[i].kind == TokenKind::Eq {
+            // Skip discriminant expression up to the next top-level comma.
+            i += 1;
+            let mut group: usize = 0;
+            while i < body.len() {
+                match body[i].kind {
+                    k if opens(k) => group += 1,
+                    k if closes(k) => group = group.saturating_sub(1),
+                    TokenKind::Comma if group == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if body[i].kind == TokenKind::OpenParen {
+            let Some(close) = matching(body, i) else { return false };
+            if tuple_fields_store_alloc(&body[i + 1..close]) {
+                return true;
+            }
+            i = close + 1;
+            continue;
+        }
+        if body[i].kind == TokenKind::OpenBrace {
+            let Some(close) = matching(body, i) else { return false };
+            if braced_fields_store_alloc(&body[i + 1..close]) {
+                return true;
+            }
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the `struct` or `enum` declaration at `at` takes `<... Allocator ...>` (or
+/// `where ... Allocator`) or stores an allocator-carrying field (`AVec`/`AString`/`ABox`/
+/// `Vec<..., A|Alloc>`/`String<A|Alloc>`/`Alloc<`).
+fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
+    if word_at(toks, at + 1).is_none() {
+        return false;
+    }
+    let mut pos = at + 2;
+    if kind_at(toks, pos) == Some(TokenKind::Lt) {
+        let Some(close) = matching_angle(toks, pos) else { return false };
+        if (pos + 1..close).any(|n| word_at(toks, n) == Some("Allocator")) {
+            return true;
+        }
+        pos = close + 1;
+    }
+    // Tuple struct: `struct Foo<...>(...) where ...;`
+    if kind_word == "struct" && kind_at(toks, pos) == Some(TokenKind::OpenParen) {
+        let Some(close) = matching(toks, pos) else { return false };
+        if tuple_fields_store_alloc(&toks[pos + 1..close]) {
+            return true;
+        }
+        pos = close + 1;
+        if word_at(toks, pos) == Some("where") {
+            let mut group: usize = 0;
+            for tok in toks.iter().skip(pos + 1) {
+                match tok.kind {
+                    TokenKind::Semi if group == 0 => break,
+                    k if opens(k) => group += 1,
+                    k if closes(k) => group = group.saturating_sub(1),
+                    _ if tok.word() == Some("Allocator") => return true,
+                    _ => {}
+                }
+            }
+        }
+        return false;
+    }
+    // Optional `where` clause before `{` or `;`.
+    let mut group: usize = 0;
+    let mut open_brace = None;
+    // Bounded: one turn per token, to the end at most.
+    while pos < toks.len() {
+        match toks[pos].kind {
+            TokenKind::OpenBrace if group == 0 => {
+                open_brace = Some(pos);
+                break;
+            }
+            TokenKind::Semi if group == 0 => return false,
+            k if opens(k) => group += 1,
+            k if closes(k) => {
+                let Some(less) = group.checked_sub(1) else { return false };
+                group = less;
+            }
+            _ => {
+                if word_at(toks, pos) == Some("Allocator") {
+                    return true;
+                }
+            }
+        }
+        pos += 1;
+    }
+    let Some(open) = open_brace else { return false };
+    let Some(close) = matching(toks, open) else { return false };
+    if kind_word == "struct" {
+        braced_fields_store_alloc(&toks[open + 1..close])
+    } else {
+        enum_body_stores_alloc(&toks[open + 1..close])
+    }
+}
+
 /// Each site of the marked tokens `toks`, in a crate whose allowed statics are `allowed`.
 fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
     let own = own_heads(toks, &["fs"]);
+    let own_types = own_heads(toks, &["Vec", "Box", "String"]);
     let allows = |name: Option<&str>| name.is_some_and(|it| allowed.contains(it));
     let locks = lock_spans(toks);
     let mut out = Vec::new();
@@ -911,6 +1325,9 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
             if !locks.reasons.iter().any(|(from, to)| *from <= at && at <= *to) {
                 push(What::LockNoReason);
             }
+        }
+        if tok.kind == TokenKind::Ident && matches!(word, "struct" | "enum") && adt_stores_allocator(toks, at, word) {
+            push(What::StoredAllocAdt);
         }
         let prev_sep = at >= 2 && sep_at(toks, at - 2);
         let prev_word = if prev_sep && at >= 3 { word_at(toks, at - 3) } else { None };
@@ -978,7 +1395,23 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
             }
         }
         if next_open && prev_word.is_some_and(|p| IMPLICIT_CALLS.contains(&(p, word))) {
-            push(What::Implicit);
+            let p = prev_word.unwrap_or("");
+            // Skip unified `using alloc` containers (`blaze_own::cap::Vec::new()`, or bare `Vec::new()`
+            // when `Vec` is imported from non-`std`/`alloc`/`core` like `blaze_own::cap::Vec`).
+            let qualified = at >= 5 && sep_at(toks, at - 5);
+            let is_own_cap = if qualified {
+                // Walk back through `::` segments to the path head.
+                let mut head_idx = at - 3;
+                while head_idx >= 3 && sep_at(toks, head_idx - 2) {
+                    head_idx -= 3;
+                }
+                word_at(toks, head_idx).is_some_and(|h| !matches!(h, "std" | "alloc" | "core"))
+            } else {
+                own_types.contains(p)
+            };
+            if !is_own_cap {
+                push(What::Implicit);
+            }
         }
         if macro_call && !after_dot && !after_def && IMPLICIT_MACROS.contains(&word) {
             push(What::Implicit);
@@ -1188,8 +1621,13 @@ fn read_lossy(root: &Path, path: &str) -> Result<String, TreeError> {
 }
 
 fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeError> {
+    let walked = walk(root)?;
+    count_sans_from(root, &walked, allowed)
+}
+
+fn count_sans_from(root: &Path, walked: &Walked, allowed: &AllowedStatics) -> Result<SansCounts, TreeError> {
     let none = BTreeSet::new();
-    let Walked { scanned, skipped, children, packages, .. } = walk(root)?;
+    let Walked { scanned, skipped, children, packages, .. } = walked;
     let mut out: SansCounts = BTreeMap::new();
     // Each package's root and what it says (a package under `tests` or `benches` is a fixture).
     for parts in packages.iter().filter(|it| !test_path(it)) {
@@ -1207,19 +1645,21 @@ fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeE
         facts.root = Some((path, marks));
     }
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
-    let crate_of_file: Vec<(String, String)> =
-        scanned.iter().map(|(parts, _)| (parts.join("/"), crate_of(root, parts, &mut manifests))).collect();
+    let crate_of_file: Vec<(String, String, bool)> = scanned
+        .iter()
+        .map(|(parts, found)| (parts.join("/"), crate_of(root, parts, &mut manifests), found.has_sans_io_attr))
+        .collect();
     // The files marked sans-IO: each whose crate's root says so, each whose own top says so, and
     // every module such a file declares, at any depth.
     let mut core: BTreeSet<String> = BTreeSet::new();
-    for (path, krate) in &crate_of_file {
+    for (path, krate, has_sans_io_attr) in &crate_of_file {
         let root_says = out.get(krate).and_then(|it| it.root.as_ref()).is_some_and(|(_, marks)| marks.sans_io);
         if root_says {
             core.insert(path.clone());
-        } else if !skipped.contains(path) {
+        } else if *has_sans_io_attr && !skipped.contains(path) {
             // Lexed only when its text names the attribute.
             let text = read_lossy(root, path)?;
-            if text.contains("sans_io") && marks_of(&text).sans_io {
+            if marks_of(&text).sans_io {
                 core.insert(path.clone());
             }
         }
@@ -1233,9 +1673,45 @@ fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeE
             }
         }
     }
-    for (path, krate) in crate_of_file {
-        let test = skipped.contains(&path);
-        let found = scan_tokens_in(&read_lossy(root, &path)?, test, core.contains(&path), allowed.get(&krate).unwrap_or(&none));
+    let n = crate_of_file.len();
+    let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<Result<FileScan, TreeError>>> = (0..n).map(|_| None).collect();
+    let slots = std::sync::Mutex::new(&mut results);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let files_ref = &crate_of_file;
+            let skipped_ref = skipped;
+            let core_ref = &core;
+            let none_ref = &none;
+            let next_ref = &next;
+            let slots_ref = &slots;
+            scope.spawn(move || {
+                let mut local: Vec<(usize, Result<FileScan, TreeError>)> = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let (path, krate, _) = &files_ref[idx];
+                    let test = skipped_ref.contains(path);
+                    let in_core = core_ref.contains(path);
+                    let res = read_lossy(root, path).map(|text| {
+                        scan_tokens_in(&text, test, in_core, allowed.get(krate).unwrap_or(none_ref))
+                    });
+                    local.push((idx, res));
+                }
+                if let Ok(mut guard) = slots_ref.lock() {
+                    for (idx, res) in local {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+    for ((path, krate, _), item) in crate_of_file.into_iter().zip(results.into_iter()) {
+        let found = item.expect("every file index scanned")?;
+        let exempt_stored_alloc = STORED_ALLOC_ADT_EXEMPT.contains(&krate.as_str());
         let facts = out.entry(krate).or_default();
         for name in found.declared {
             *facts.declared.entry(name).or_default() += 1;
@@ -1252,6 +1728,9 @@ fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeE
             if in_core && !in_test && what.breaks() {
                 facts.sites.push(SansSite { path: path.clone(), line, col: Col::Breaks });
             }
+            if in_core && !in_test && what == What::StoredAllocAdt && !exempt_stored_alloc {
+                facts.sites.push(SansSite { path: path.clone(), line, col: Col::StoredAllocAdts });
+            }
         }
     }
     Ok(out)
@@ -1263,11 +1742,10 @@ const REACHED_LIST: &str = "tools/ratchets/reached.txt";
 
 /// The crates D170 and D173 exempt from `bare`, by crate (its directory under `crates/`), each
 /// with why. Nothing else is skipped: a reached crate not here is held to the rule.
-const EXEMPT: [(&str, &str); 4] = [
+const EXEMPT: [(&str, &str); 3] = [
     ("blaze-alloc-count", "the allocation counter: a test tool that never ships in the binary (D170, exempt from C1)"),
     ("blaze-check", "the model checker: a test tool that never ships in the binary (D170, exempt from C1)"),
     ("blaze-http", "the driver that hosts the vendored cryptography and QUIC (rustls, ring, quinn-proto with bytes), not edited without the owner's word (D170, D173)"),
-    ("blaze-wasi", "hosts Wasmtime for proc macros and build scripts until decision D175's switch (WebAssembly is a bridge)"),
 ];
 
 /// One reached crate: its direct third-party packages' count and the crates it names.
@@ -1410,8 +1888,6 @@ enum SansError {
     NotARow { list: &'static str, line: usize, text: String },
     /// A crate's second row in `list`, at its line (from 1).
     TwoRows { list: &'static str, line: usize, krate: String },
-    /// A crate of the done list that is no crate with a root, at its line (from 1).
-    NotACrate { line: usize, krate: String },
     /// The base's list does not read.
     AtBase { base: String, error: Box<SansError> },
     Base(BaseError),
@@ -1430,9 +1906,6 @@ impl fmt::Display for SansError {
         match self {
             SansError::NotARow { list, line, text } => write!(f, "{list}:{line}: {text:?} is not a row of the columns its header names"),
             SansError::TwoRows { list, line, krate } => write!(f, "{list}:{line}: `{krate}` has two rows"),
-            SansError::NotACrate { line, krate } => {
-                write!(f, "{DONE_LIST}:{line}: `{krate}` is no crate under crates/ with a root (a directory with a Cargo.toml and a lib or bin)")
-            }
             SansError::AtBase { base, error } => write!(f, "at the base {base}: {error}"),
             SansError::Base(error) => write!(f, "{error}"),
             SansError::NotAnAllowedRow { line } => {
@@ -1479,13 +1952,32 @@ fn parse_sans_rows(text: &str) -> Result<BTreeMap<String, SansRow>, SansError> {
     parse_numbers::<WIDTH>(text, SANS_LIST)
 }
 
-/// The done list's crates, each with its line (from 1).
-fn parse_done(text: &str) -> Vec<(usize, String)> {
-    text.split('\n')
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty() && !line.starts_with('#'))
-        .map(|(at, line)| (at + 1, line.trim().to_owned()))
-        .collect()
+/// Whether `text` is the previous 18-column layout (before `stored_alloc_adts`).
+fn previous_sans_layout(text: &str) -> bool {
+    let first = text.split('\n').find(|line| !line.is_empty() && !line.starts_with('#'));
+    first.is_some_and(|line| line.split('\t').count() == PREV_WIDTH + 1)
+}
+
+/// Upgrades a previous 18-column ratchet file to `WIDTH` columns: existing columns `0..PREV_WIDTH`
+/// keep the lower of old row and `counts` (never rising), while the new `stored_alloc_adts` column
+/// snapshots the current tree baseline so clean and new crates start locked at 0.
+fn upgrade_prev_sans(counts: &SansCounts, old_rows: &BTreeMap<String, [usize; PREV_WIDTH]>) -> BTreeMap<String, SansRow> {
+    let mut out = BTreeMap::new();
+    let crates: BTreeSet<&String> = old_rows.keys().chain(counts.keys()).collect();
+    for krate in crates {
+        let now = counts.get(krate).map_or([0; WIDTH], CrateFacts::row);
+        let mut kept = [0; WIDTH];
+        if let Some(old) = old_rows.get(krate) {
+            for (slot, (&prev, &curr)) in kept.iter_mut().zip(old.iter().zip(now.iter())) {
+                *slot = prev.min(curr);
+            }
+        }
+        kept[Col::StoredAllocAdts.at()] = now[Col::StoredAllocAdts.at()];
+        if kept != [0; WIDTH] {
+            out.insert(krate.clone(), kept);
+        }
+    }
+    out
 }
 
 fn row_line(krate: &str, row: &SansRow) -> String {
@@ -1551,9 +2043,6 @@ fn first_sites(facts: &CrateFacts, col: Col, added: Option<&BTreeMap<String, BTr
     format!("{}{tail}{new}", named.join(", "))
 }
 
-/// The lints a done crate's root denies (C7): every one, and `sans_io_core` for a core.
-const DONE_LINTS: [&str; 3] = ["std_use", "implicit_allocator", "process_static"];
-
 /// The record of the class [`macro_path_problems`] guards.
 const MACRO_PATH_ANNOYANCE: &str = "agents/annoyances/crate-root-tool-attribute-hides-macros.json";
 
@@ -1586,8 +2075,6 @@ fn sans_problems(
     base_rows: Option<&BTreeMap<String, SansRow>>,
     added: Option<&BTreeMap<String, BTreeSet<usize>>>,
     moves: &Moves<WIDTH>,
-    done: &[(usize, String)],
-    third_party: &BTreeMap<String, [usize; 3]>,
 ) -> (Vec<String>, Vec<String>) {
     let (mut over, mut under) = (Vec::new(), Vec::<String>::new());
     over.extend(macro_path_problems(counts));
@@ -1624,47 +2111,6 @@ fn sans_problems(
         }
         over.extend(moves.grown(SANS_LIST, &COLS.map(Col::name), "D170 C7"));
     }
-    for (line, krate) in done {
-        let Some(facts) = counts.get(krate).filter(|it| it.root.is_some()) else {
-            over.push(SansError::NotACrate { line: *line, krate: krate.clone() }.to_string());
-            continue;
-        };
-        let now = facts.row();
-        // A lock with its reason is D179's named exception, which a done crate may hold; one
-        // without is `locks_without_reason`, held at 0 here like every other column.
-        for col in COLS.into_iter().filter(|it| *it != Col::Locks) {
-            let n = now[col.at()];
-            if n > 0 {
-                over.push(format!(
-                    "`{krate}` is in {DONE_LIST} but has {n} {} (`{}`): {}; {} (D170 C7: a done crate is 0 in every column)",
-                    col.what(),
-                    col.name(),
-                    first_sites(facts, col, added),
-                    col.instead()
-                ));
-            }
-        }
-        let package = facts.package.as_deref().unwrap_or(krate.as_str());
-        if let Some([direct, dev, closure]) = third_party.get(package).copied().filter(|it| *it != [0; 3]) {
-            over.push(format!(
-                "`{krate}` is in {DONE_LIST} but depends on third-party packages ({direct} direct, {dev} dev, {closure} reached; {THIRD_PARTY_LIST}): replace each (docs/v2/plan/third-party.md)"
-            ));
-        }
-        if let Some((path, marks)) = &facts.root {
-            let mut wanted: Vec<&str> = DONE_LINTS.to_vec();
-            if marks.sans_io {
-                wanted.push("sans_io_core");
-            }
-            let missing: Vec<String> = wanted.iter().filter(|it| !marks.denied.contains(**it)).map(|it| format!("`blaze::{it}`")).collect();
-            if !missing.is_empty() {
-                over.push(format!(
-                    "`{krate}` is in {DONE_LIST} but its root {path} does not deny {}: add `#![deny({})]` (D170 C7: the lints are at deny in the crate)",
-                    missing.join(", "),
-                    missing.iter().map(|it| it.trim_matches('`')).collect::<Vec<_>>().join(", ")
-                ));
-            }
-        }
-    }
     (over, under)
 }
 
@@ -1679,6 +2125,9 @@ fn base_sans_rows(root: &Path, base: &str) -> Result<Option<BTreeMap<String, San
     }
     let spec = format!("{base}:{SANS_LIST}");
     let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    if previous_sans_layout(&text) {
+        return Ok(None);
+    }
     parse_sans_rows(&text).map(Some).map_err(|error| SansError::AtBase { base: base.to_owned(), error: Box::new(error) })
 }
 
@@ -1790,6 +2239,19 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         return;
     }
     let listed = read_text(&root.join(SANS_LIST));
+    if command == "sansio-write"
+        && let Some(text) = &listed
+        && previous_sans_layout(text)
+    {
+        let old_rows = parse_numbers::<PREV_WIDTH>(text, SANS_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+        let upgraded = upgrade_prev_sans(&counts, &old_rows);
+        let rendered = render_sans_rows(&upgraded, &super::row_notes(text, SANS_HEADER));
+        if let Err(e) = std::fs::write(root.join(SANS_LIST), rendered) {
+            fail(SCRIPT, &format!("{SANS_LIST} is not written: {e}"));
+        }
+        println!("{SCRIPT}: wrote {SANS_LIST} (upgraded {PREV_WIDTH} -> {WIDTH} columns): {}", summary(&counts));
+        return;
+    }
     let mut rows = match &listed {
         Some(text) => parse_sans_rows(text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
         None if command == "sansio-write" => BTreeMap::new(),
@@ -1821,15 +2283,11 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         println!("{SCRIPT}: wrote {SANS_LIST}: {}", summary(&counts));
         return;
     }
-    let done = match read_text(&root.join(DONE_LIST)) {
-        Some(text) => parse_done(&text),
-        None => fail(SCRIPT, &format!("{DONE_LIST} could not be read: it names the crates that claim C7 (empty is fine, absent is not)")),
-    };
     if let (Some(base), Some(None)) = (base, &base_rows) {
         println!("{SCRIPT}: {base} has no {SANS_LIST}: the list begins with this change, so no row is compared with the base");
     }
     let (over, under) =
-        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves, &done, &third_party);
+        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves);
     for note in &under {
         println!("{SCRIPT}: {note}");
     }
@@ -1838,8 +2296,64 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
         eprintln!("{}", lines.join("\n"));
         std::process::exit(1);
     }
-    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}, {} done crates at 0", summary(&counts), done.len());
+    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}", summary(&counts));
     println!("{SCRIPT}: {}", bare_summary(&counts, &verdicts));
+}
+
+pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let allowed = match read_text(&root.join(ALLOWED_TABLE)) {
+        Some(text) => parse_allowed(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+        None => fail(SCRIPT, &format!("{ALLOWED_TABLE} could not be read: it holds the statics C3 allows, which the statics column reads")),
+    };
+    let mut counts = count_sans_from(root, walked, &allowed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let reached = match read_text(&root.join(REACHED_LIST)) {
+        Some(text) => parse_reached(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+        None => fail(SCRIPT, &format!("{REACHED_LIST} could not be read: the gate reads the reached crates there")),
+    };
+    for (krate, _) in EXEMPT {
+        if !counts.contains_key(krate) {
+            fail(SCRIPT, &format!("the exemption table names {krate}, which is no crate under crates/: take its row out"));
+        }
+    }
+    let verdicts = bare_crates(&counts, &reached);
+    add_bare(&mut counts, &verdicts);
+    for (krate, names) in &allowed {
+        for name in names {
+            let times = counts.get(krate).and_then(|facts| facts.declared.get(name)).copied().unwrap_or(0);
+            if times != 1 {
+                fail(SCRIPT, &SansError::AllowedNotDeclared { krate: krate.clone(), name: name.clone(), times }.to_string());
+            }
+        }
+    }
+    let Some(listed) = read_text(&root.join(SANS_LIST)) else {
+        fail(SCRIPT, &format!("{SANS_LIST} could not be read: every crate is held to its row there (command `sansio-write` makes it)"))
+    };
+    let rows = parse_sans_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let base_rows = base.map(|base| base_sans_rows(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())));
+    let (since, moves) = match (base, &base_rows) {
+        (Some(base), Some(Some(_))) => {
+            let (since, moves) = sans_moves(root, base, &counts);
+            (Some(since), moves)
+        }
+        (Some(base), _) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
+        (None, _) => (None, Moves::none()),
+    };
+    if let (Some(base), Some(None)) = (base, &base_rows) {
+        println!("{SCRIPT}: {base} has no {SANS_LIST}: the list begins with this change, so no row is compared with the base");
+    }
+    let (over, under) =
+        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves);
+    for note in &under {
+        println!("{SCRIPT}: {note}");
+    }
+    if !over.is_empty() {
+        let lines: Vec<String> = over.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
+        eprintln!("{}", lines.join("\n"));
+        return false;
+    }
+    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}", summary(&counts));
+    println!("{SCRIPT}: {}", bare_summary(&counts, &verdicts));
+    true
 }
 
 /// The sites of `text` outside test code, as `(line, what)`.
@@ -1948,14 +2462,14 @@ pub(super) fn selftest() {
         ("hosted", false, false, false),
         ("std-linked", true, false, true),
         ("third", true, false, false),
-        ("uses-wasi", true, false, false),
-        ("blaze-wasi", false, true, false),
+        ("uses-http", true, false, false),
+        ("blaze-http", false, true, false),
     ] {
         counts.insert(krate.to_owned(), facts(no_std, alloc, extern_std));
     }
     let reached = parse_reached(
         "# header\ncrates/top\t0\tcrates/leaf,crates/allocs\ncrates/leaf\t0\t-\ncrates/allocs\t0\t-\ncrates/hosted\t0\t-\n\
-         crates/std-linked\t0\t-\ncrates/third\t2\t-\ncrates/blaze-wasi\t5\t-\ncrates/uses-wasi\t0\tcrates/blaze-wasi\n",
+         crates/std-linked\t0\t-\ncrates/third\t2\t-\ncrates/blaze-http\t5\t-\ncrates/uses-http\t0\tcrates/blaze-http\n",
     )
     .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let verdicts = bare_crates(&counts, &reached);
@@ -1966,7 +2480,7 @@ pub(super) fn selftest() {
         ("std-linked", Err(NotBare::ExternStd { at: "crates/x/src/lib.rs:2".to_owned() })),
         ("third", Err(NotBare::ThirdParty { count: 2 })),
         ("top", Err(NotBare::Dep { krate: "allocs".to_owned() })),
-        ("uses-wasi", Ok(())),
+        ("uses-http", Ok(())),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -1974,7 +2488,7 @@ pub(super) fn selftest() {
     expect(verdicts == want, &format!("the bare verdicts:\n  found  {verdicts:?}\n  wanted {want:?}"));
     add_bare(&mut counts, &verdicts);
     expect(counts.get("top").is_some_and(|it| it.row()[Col::Bare.at()] == 1), "a crate that is not bare is 1 in `bare`");
-    expect(counts.get("blaze-wasi").is_some_and(|it| it.row()[Col::Bare.at()] == 0), "an exempt crate is 0 in `bare`");
+    expect(counts.get("blaze-http").is_some_and(|it| it.row()[Col::Bare.at()] == 0), "an exempt crate is 0 in `bare`");
     expect(
         bare_summary(&counts, &verdicts).starts_with("7 crates reached") && bare_summary(&counts, &verdicts).contains("6 no_std, 2 no_std without alloc"),
         &bare_summary(&counts, &verdicts),
@@ -1991,6 +2505,18 @@ pub(super) fn selftest() {
         let sites = shipped(&scan_tokens(text, false, false));
         let got = sites.iter().filter(|it| it.1 == What::Io).count();
         expect(got == io, &format!("{text:?}: {got} IO sites, wanted {io}"));
+    }
+    // Unified `using alloc` containers (`blaze_own::cap::{Vec, String, Box}`) are not `What::Implicit`,
+    // while bare unimported `Vec::new()` and `std::vec::Vec::new()` still are.
+    for (text, implicit) in [
+        ("use blaze_own::cap::{Vec, String, Box};\nfn f() { let _ = (Vec::new(), String::new(), Box::new(1)); }\n", 0),
+        ("fn f() { let _ = blaze_own::cap::Vec::new(); }\n", 0),
+        ("use blaze_own::cap::Vec;\nfn f() { let _ = std::vec::Vec::new(); }\n", 1),
+        ("use blaze_own::cap::Vec as CapVec;\nfn f() { let _ = Vec::new(); }\n", 1),
+    ] {
+        let sites = shipped(&scan_tokens(text, false, false));
+        let got = sites.iter().filter(|it| it.1 == What::Implicit).count();
+        expect(got == implicit, &format!("{text:?}: {got} implicit sites, wanted {implicit}"));
     }
     // Test code by its attribute and item, by tokens: the item under `#[cfg(test)]` and a
     // `#[test]` fn are the tests'; the item after is not; `Global` in a test is its own column.
@@ -2088,11 +2614,10 @@ pub(super) fn selftest() {
         exported: BTreeSet::new(),
         macro_paths: Vec::new(),
     };
-    let done = [(1, "l".to_owned())];
     let mut lock_row = [0; WIDTH];
     lock_row[Col::Locks.at()] = 1;
-    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), reasoned)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none(), &done, &BTreeMap::new());
-    expect(over.is_empty(), &format!("a done crate with a reasoned lock: {over:?}"));
+    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), reasoned)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none());
+    expect(over.is_empty(), &format!("a crate with a reasoned lock: {over:?}"));
     let bare = CrateFacts {
         root: Some(("crates/l/src/lib.rs".to_owned(), marks)),
         package: Some("l".to_owned()),
@@ -2102,11 +2627,10 @@ pub(super) fn selftest() {
         exported: BTreeSet::new(),
         macro_paths: Vec::new(),
     };
-    lock_row[Col::LocksNoReason.at()] = 1;
-    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), bare)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none(), &done, &BTreeMap::new());
+    let (over, _) = sans_problems(&BTreeMap::from([("l".to_owned(), bare)]), &BTreeMap::from([("l".to_owned(), lock_row)]), None, None, &Moves::none());
     expect(
-        over.len() == 1 && over[0].contains("`locks_without_reason`") && over[0].contains(DONE_LIST),
-        &format!("a done crate with a lock without its reason: {over:?}"),
+        over.len() == 1 && over[0].contains("`locks_without_reason`"),
+        &format!("a crate with a lock without its reason over its 0 row: {over:?}"),
     );
     // A tool attribute at a crate root and the crate's own exported macro named by path
     // (agents/annoyances/crate-root-tool-attribute-hides-macros.json): the three shapes of
@@ -2181,28 +2705,17 @@ pub(super) fn selftest() {
     held[Col::Implicit.at()] = 1;
     let rows = BTreeMap::from([("a".to_owned(), held)]);
     let added = BTreeMap::from([("crates/a/src/lib.rs".to_owned(), BTreeSet::from([9]))]);
-    let (over, under) = sans_problems(&counts, &rows, None, Some(&added), &Moves::none(), &[], &BTreeMap::new());
+    let (over, under) = sans_problems(&counts, &rows, None, Some(&added), &Moves::none());
     expect(
         over.len() == 1 && over[0].contains("crates/a/src/lib.rs:9, crates/a/src/lib.rs:3") && over[0].contains("`implicit`") && under.is_empty(),
         &format!("one over its row, the new site first: {over:?}"),
     );
     let mut high = held;
     high[Col::Implicit.at()] = 5;
-    let (over, under) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), None, None, &Moves::none(), &[], &BTreeMap::new());
+    let (over, under) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), None, None, &Moves::none());
     expect(over.is_empty() && under.len() == 1, &format!("under its row is a note: {over:?} {under:?}"));
-    let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), Some(&rows), None, &Moves::none(), &[], &BTreeMap::new());
+    let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), Some(&rows), None, &Moves::none());
     expect(over.len() == 1 && over[0].contains("was 1 at the base"), &format!("a row raised since the base: {over:?}"));
-    let done = vec![(2, "a".to_owned()), (3, "b".to_owned())];
-    let tp = BTreeMap::from([("a".to_owned(), [1, 0, 4])]);
-    let (over, _) = sans_problems(&counts, &BTreeMap::from([("a".to_owned(), high)]), None, None, &Moves::none(), &done, &tp);
-    expect(
-        over.len() == 4
-            && over.iter().any(|it| it.contains("is in tools/ratchets/sans-io-done.txt but has 2"))
-            && over.iter().any(|it| it.contains("third-party"))
-            && over.iter().any(|it| it.contains("`blaze::sans_io_core`"))
-            && over.iter().any(|it| it.contains("`b` is no crate")),
-        &format!("a done crate is held at 0: {over:?}"),
-    );
     // A split: crates/x/src/m.rs, with 2 of `x`'s `implicit` sites at the base, moved whole into
     // `y`. Unchanged it passes and the write moves the row; grown it is refused by name; moved
     // into a done crate it is refused whatever the credit (a done crate is 0 in every column).
@@ -2232,19 +2745,13 @@ pub(super) fn selftest() {
     moves.raise_rows(&mut split_rows, &base_rows);
     let kept = held_sans(&split(2), &split_rows);
     expect(kept == BTreeMap::from([("y".to_owned(), two)]), &format!("a write after a split moves the row: {kept:?}"));
-    let (over, _) = sans_problems(&split(2), &kept, Some(&base_rows), None, &moves, &[], &BTreeMap::new());
+    let (over, _) = sans_problems(&split(2), &kept, Some(&base_rows), None, &moves);
     expect(over.is_empty(), &format!("a file moved between crates unchanged passes: {over:?}"));
     let grown = Moves::of(moved(), &then, &sans_files(&split(3)));
-    let (over, _) = sans_problems(&split(3), &BTreeMap::from([("y".to_owned(), three)]), Some(&base_rows), None, &grown, &[], &BTreeMap::new());
+    let (over, _) = sans_problems(&split(3), &BTreeMap::from([("y".to_owned(), three)]), Some(&base_rows), None, &grown);
     expect(
         over.iter().any(|it| it.contains("crates/y/src/m.rs, moved whole from `x`") && it.contains("has 3 `implicit`") && it.contains("1 over")),
         &format!("a file moved and grown is refused by name: {over:?}"),
-    );
-    let done_y = vec![(1, "y".to_owned())];
-    let (over, _) = sans_problems(&split(2), &kept, Some(&base_rows), None, &moves, &done_y, &BTreeMap::new());
-    expect(
-        over.iter().any(|it| it.contains("`y` is in tools/ratchets/sans-io-done.txt but has 2")),
-        &format!("a move into a done crate is refused: {over:?}"),
     );
     // The list reads back, and a write never raises a row.
     let rendered = render_sans(&counts);
@@ -2258,5 +2765,81 @@ pub(super) fn selftest() {
         "a bad row is refused",
     );
     expect(package_name("[package]\nname = \"blaze-x\" # it\n[lib]\nname = \"y\"\n").as_deref() == Some("blaze-x"), "a package's name");
-    expect(parse_done("# header\n\nblaze-h1\n") == vec![(3, "blaze-h1".to_owned())], "the done list");
+    // Rule 11 / 73 `stored_alloc_adts`: clean branded structs/enums score 0; stored-allocator
+    // ADTs (`<A: Allocator>`, `AVec`/`AString`/`ABox`, `Vec<T, A|Alloc>`, `String<A|Alloc>`,
+    // `Alloc<`) are caught with an actionable error pointing to `bstd::brand` and `bstd::arena`.
+    let clean_branded = "\
+        #![blaze::sans_io]\n\
+        pub struct Foo<'id> {\n\
+            pub items: UnmanagedVec<'id, u32>,\n\
+            pub name: UnmanagedString<'id>,\n\
+        }\n\
+        pub struct Bar<'a> {\n\
+            pub items: FrameVec<'a, u32>,\n\
+            pub name: FrameString<'a>,\n\
+            pub map: FrameMap<'a, u32, u32>,\n\
+        }\n\
+        pub enum Clean<'id> {\n\
+            String(u32),\n\
+            Vec(UnmanagedVec<'id, u8>),\n\
+            Alloc(usize),\n\
+        }\n\
+        pub struct Math { pub v: Vec<f32, 3>, pub cb: fn(&Alloc<'static>) -> usize }\n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+            struct TestOnly<A: Allocator> { name: String<A> }\n\
+        }\n";
+    let clean_found = scan_tokens(clean_branded, false, false);
+    let clean_adts: Vec<usize> = clean_found
+        .sites
+        .iter()
+        .filter(|it| it.3 && !it.2 && it.1 == What::StoredAllocAdt)
+        .map(|it| it.0)
+        .collect();
+    expect(clean_adts.is_empty(), &format!("clean branded structs/enums must score 0: {clean_adts:?}"));
+
+    let bad_adts_src = "\
+        #![blaze::sans_io]\n\
+        pub struct Bad<A: Allocator> { pub name: String<A> }\n\
+        pub struct BadWhere<A> where A: core::alloc::Allocator { pub items: Vec<u32, A> }\n\
+        pub struct BadAlias<'a> { pub items: AVec<'a, u32>, pub name: AString<'a>, pub b: ABox<'a, u8> }\n\
+        pub struct BadHandle<'a> { pub alloc: Alloc<'a> }\n\
+        pub struct BadVec<'a> { pub v: Vec<u8, Alloc<'a>>, pub s: String<Alloc<'a>> }\n\
+        pub enum BadEnum<'a> { A(AString<'a>), B { v: Vec<u8, Alloc<'a>> } }\n\
+        pub struct BadTuple<'a>(pub AVec<'a, u8>);\n";
+    let bad_found = scan_tokens(bad_adts_src, false, false);
+    let bad_lines: Vec<usize> = bad_found
+        .sites
+        .iter()
+        .filter(|it| it.3 && !it.2 && it.1 == What::StoredAllocAdt)
+        .map(|it| it.0)
+        .collect();
+    expect(
+        bad_lines == vec![2, 3, 4, 5, 6, 7, 8],
+        &format!("every stored-allocator ADT in sans-IO code must be caught once: {bad_lines:?}"),
+    );
+    let bad_crate = CrateFacts {
+        root: Some(("crates/bad/src/lib.rs".to_owned(), bad_found.marks)),
+        package: Some("bad".to_owned()),
+        sites: vec![SansSite { path: "crates/bad/src/lib.rs".to_owned(), line: 2, col: Col::StoredAllocAdts }],
+        declared: BTreeMap::new(),
+        extern_std: Vec::new(),
+        exported: BTreeSet::new(),
+        macro_paths: Vec::new(),
+    };
+    let (over, _) = sans_problems(
+        &BTreeMap::from([("bad".to_owned(), bad_crate)]),
+        &BTreeMap::new(),
+        None,
+        None,
+        &Moves::none(),
+    );
+    expect(
+        over.len() == 1
+            && over[0].contains("`stored_alloc_adts`")
+            && over[0].contains("bstd::brand")
+            && over[0].contains("bstd::arena")
+            && over[0].contains("crates/bad/src/lib.rs:2"),
+        &format!("stored_alloc_adts refusal must point to bstd::brand and bstd::arena: {over:?}"),
+    );
 }

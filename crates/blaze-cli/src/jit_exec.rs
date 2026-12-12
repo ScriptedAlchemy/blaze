@@ -28,7 +28,7 @@ pub(crate) fn command(
     fs: &Fs,
     env: Option<&bstd::env::Env>,
     host: &bstd::host::Host,
-    _clock: &bstd::clock::Clock,
+    clock: &bstd::clock::Clock,
     rng: &mut bstd::rng::Rng,
     out: &Out,
     err: &Out,
@@ -39,25 +39,32 @@ pub(crate) fn command(
     let mut argv: Vec<&str, _> = Vec::with_capacity_in(args.len(), frame);
     argv.extend(args.each());
     let erased = Erased::new(frame);
-    let parsed = match blaze_cli_spec::app::parse_argv(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle()) {
-        Ok(blaze_cli_spec::app::ParseOutcome::Command(parsed)) => parsed,
-        Ok(blaze_cli_spec::app::ParseOutcome::Help(_) | blaze_cli_spec::app::ParseOutcome::Version) => return Ok(Status::OK),
+    let parsed = match bstd::cli::parse_in(
+        &blaze_cli_spec::blaze_app::BLAZE_APP,
+        argv.as_slice().get(1..).unwrap_or(&[]),
+        erased.handle(),
+    ) {
+        Ok(bstd::cli::ParseOutcome::Matched(parsed)) => parsed,
+        Ok(bstd::cli::ParseOutcome::Help { .. } | bstd::cli::ParseOutcome::Version { .. }) => return Ok(Status::OK),
         Err(error) => return Err(crate::parse_error_to_cli(error)),
     };
     let exe = parsed
-        .last_value("exe")
-        .ok_or(CliError::Usage("`blaze jit-exec` requires --exe <path>"))?;
+        .opt("exe")
+        .ok_or_else(|| CliError::Usage("`blaze jit-exec` requires --exe <path>"))?;
     let arg0 = parsed
-        .last_value("arg0")
-        .ok_or(CliError::Usage("`blaze jit-exec` requires --arg0 <name>"))?;
+        .opt("arg0")
+        .ok_or_else(|| CliError::Usage("`blaze jit-exec` requires --arg0 <name>"))?;
     let manifest_hex = parsed
-        .last_value("manifest")
-        .ok_or(CliError::Usage("`blaze jit-exec` requires --manifest <hex>"))?;
+        .opt("manifest")
+        .ok_or_else(|| CliError::Usage("`blaze jit-exec` requires --manifest <hex>"))?;
+    let want_stats = parsed.flag("stats")
+        || crate::env_var(env, blaze_paths::env_vars::BLAZE_STATS)?
+            .is_some_and(|v| !v.is_empty() && v != "0");
 
     let manifest = JitBuildManifest::decode_hex(manifest_hex, erased.handle()).map_err(|why| {
         CliError::Export(blaze_own::Box::new_in(
-            crate::engine_export::ExportCliError::JitManifest {
-                shown: crate::engine_export::owned_fmt_err(format_args!("{why}"), frame, heap.alloc()),
+            crate::build::ExportCliError::JitManifest {
+                shown: crate::build::owned_fmt_err(format_args!("{why}"), frame, heap.alloc()),
             },
             heap.alloc(),
         ))
@@ -82,18 +89,26 @@ pub(crate) fn command(
         fs,
         env,
         host,
+        clock,
         out,
         err,
         select: run_package::Select::NONE,
         open: blaze_run::viewer::OpenExplore::No,
+        live: false,
         grants: &[],
-        args: parsed.passthrough.as_slice(),
+        grants_specs: &[],
+        raw_grants: &[],
+        cap_flags: crate::cap_sandbox::CapCliFlags::EMPTY,
+        pgo_profile: None,
+        args: parsed.passthrough(),
     };
     let overrides = OwnOverrides {
         launcher: Some(exe),
         arg0: Some(arg0),
         store_home: Some(manifest.store_home.as_str()),
         pgo_key: Some(pgo_key),
+        workspace_root: Some(manifest.checkout.as_str()),
+        ..OwnOverrides::default()
     };
 
     crate::engine_check::open_pinned_standing(
@@ -113,6 +128,15 @@ pub(crate) fn command(
         toolchain,
         scope,
         picked,
-        |standing, phases, _rng| crate::engine_start::run_jit_built(cx, standing, &picked, &launch, overrides, phases),
+        |standing, phases, _rng| {
+            let checkout = standing.checkout;
+            let standing_frame = standing.frame;
+            let status = crate::engine_start::run_jit_built(cx, standing, &picked, &launch, overrides, phases)?;
+            crate::engine_start::write_start_profile(cx, checkout, phases, standing_frame)?;
+            if want_stats {
+                phases.write_run_stats(cx, err)?;
+            }
+            Ok(status)
+        },
     )
 }

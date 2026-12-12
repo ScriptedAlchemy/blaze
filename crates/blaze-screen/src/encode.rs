@@ -9,7 +9,9 @@ use core::fmt::Write as _;
 
 use blaze_report::{palette::Token, terminal::Terminal};
 
+use crate::osc_progress::{OscProgress, write_osc_progress};
 use crate::run_line::{LineBuf, StatusBlock, StatusFrame, StatusGroup, StatusLine, WorkKind};
+use crate::test_tui::{TestTuiAction, encode_test_tui_action};
 
 /// The run's live line ([`crate::RunStatus`]) as the bytes a terminal takes, onto `out`.
 ///
@@ -21,24 +23,99 @@ use crate::run_line::{LineBuf, StatusBlock, StatusFrame, StatusGroup, StatusLine
 /// it is. An erase is EL from the cursor: what the draw wrote, and nothing before it.
 pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
     match frame {
-        StatusFrame::Erase => out.write_str("\x1b[K"),
+        StatusFrame::Erase => {
+            out.write_str("\x1b[K")?;
+            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
+        }
         StatusFrame::EraseLines(rows) => {
-            if *rows <= 1 {
-                return out.write_str("\x1b[K");
-            }
-            out.write_str("\x1b[?2026h\r\x1b[2K")?;
-            for _ in 1..*rows {
-                out.write_str("\r\n\x1b[2K")?;
-            }
-            write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
+            encode_erase_lines(*rows, out)?;
+            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
         }
         StatusFrame::Draw(line) => {
             out.write_str("\x1b[?2026h\x1b7\x1b[?7l")?;
             status_text(line, terminal, out)?;
-            out.write_str("\x1b[K\x1b[?7h\x1b8\x1b[?2026l")
+            out.write_str("\x1b[K\x1b[?7h\x1b8\x1b[?2026l")?;
+            write_osc_progress(out, line_osc_progress(line), terminal.progress, terminal.tmux)
         }
-        StatusFrame::DrawBlock(block) => encode_block(block, terminal, out),
+        StatusFrame::DrawBlock(block) => {
+            encode_block(block, terminal, out)?;
+            write_osc_progress(out, block_osc_progress(block), terminal.progress, terminal.tmux)
+        }
+        StatusFrame::EnterAltScreen(dash) => {
+            if dash.prev_inline_rows > 0 {
+                encode_erase_lines(dash.prev_inline_rows, out)?;
+            }
+            out.write_str("\x1b[?1049h\x1b[?25l")?;
+            crate::dashboard::encode_dashboard(dash, terminal, out)?;
+            let osc = if dash.snapshot.total == 0 {
+                OscProgress::Indeterminate
+            } else {
+                OscProgress::Normal(dash.progress_percent())
+            };
+            write_osc_progress(out, osc, terminal.progress, terminal.tmux)
+        }
+        StatusFrame::DrawDashboard(dash) => {
+            crate::dashboard::encode_dashboard(dash, terminal, out)?;
+            let osc = if dash.snapshot.total == 0 {
+                OscProgress::Indeterminate
+            } else {
+                OscProgress::Normal(dash.progress_percent())
+            };
+            write_osc_progress(out, osc, terminal.progress, terminal.tmux)
+        }
+        StatusFrame::EnterTestTui(tui) => {
+            encode_test_tui_action(&TestTuiAction::EnterAltScreen(*tui), terminal, out)
+        }
+        StatusFrame::DrawTestTui(tui) => {
+            encode_test_tui_action(&TestTuiAction::DrawAltScreen(*tui), terminal, out)
+        }
+        StatusFrame::DrawTestInline { frame, prev_rows } => {
+            encode_test_tui_action(&TestTuiAction::DrawInline { frame: *frame, prev_rows: *prev_rows }, terminal, out)
+        }
+        StatusFrame::LeaveAltScreen => {
+            out.write_str("\x1b[?25h\x1b[?7h\x1b[?1049l")?;
+            write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)
+        }
     }
+}
+
+fn line_osc_progress(line: &StatusLine<'_>) -> OscProgress {
+    match line.progress {
+        Some((done, total)) if total > 0 => {
+            let pct = u8::try_from(u64::from(done.min(total)).saturating_mul(100) / u64::from(total))
+                .unwrap_or(100)
+                .min(100);
+            OscProgress::Normal(pct)
+        }
+        _ => OscProgress::Indeterminate,
+    }
+}
+
+fn block_osc_progress(block: &StatusBlock<'_>) -> OscProgress {
+    match block.progress {
+        Some((done, total)) if total > 0 => {
+            let cap = block.progress_cap.min(10).saturating_mul(10);
+            let mut pct = u8::try_from(u64::from(done.min(total)).saturating_mul(100) / u64::from(total))
+                .unwrap_or(100)
+                .min(cap);
+            if block.active > 0 && done >= total && pct >= 100 {
+                pct = 99;
+            }
+            OscProgress::Normal(pct)
+        }
+        _ => OscProgress::Indeterminate,
+    }
+}
+
+fn encode_erase_lines(rows: u16, out: &mut dyn fmt::Write) -> fmt::Result {
+    if rows <= 1 {
+        return out.write_str("\x1b[K");
+    }
+    out.write_str("\x1b[?2026h\r\x1b[2K")?;
+    for _ in 1..rows {
+        out.write_str("\r\n\x1b[2K")?;
+    }
+    write!(out, "\r\x1b[{}A\x1b[?2026l", rows.saturating_sub(1))
 }
 
 /// Formats `ms` as a compact live timer (`0.4s`, `42.1s`, `2m05s`).
@@ -76,7 +153,7 @@ fn encode_block(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt:
     write!(out, "\r\x1b[{}A\x1b[?7h\x1b[?2026l", max_rows.saturating_sub(1))
 }
 
-/// Line 0 of [`StatusBlock`]: `⠋ blaze check  [████████░░] 482/538  14.2s  (12 active)`.
+/// Line 0 of [`StatusBlock`]: `⠋ blaze build rg (release)  [████████░░] 482/538  14.2s  (12 active)`.
 fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
     const SPINNER: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
     let budget = usize::from(block.cols).saturating_sub(1);
@@ -92,13 +169,22 @@ fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt
     let mut cmd = LineBuf::<32>::new();
     let _ = write!(cmd, "blaze {}", block.command);
 
+    let target = block.target.filter(|s| !s.is_empty());
+
     let mut mid = LineBuf::<48>::new();
     let mid_is_bar = match block.progress {
         Some((done, total)) if total > 0 => {
             let clamped = done.min(total);
-            let filled = usize::try_from(u64::from(clamped).saturating_mul(10) / u64::from(total))
+            let mut filled = usize::try_from(u64::from(clamped).saturating_mul(10) / u64::from(total))
                 .unwrap_or(0)
                 .min(10);
+            let cap = usize::from(block.progress_cap.min(10));
+            if filled > cap {
+                filled = cap;
+            }
+            if block.active > 0 && clamped >= total && filled >= 10 {
+                filled = 9;
+            }
             let (full, empty) = if block.unicode { ('█', '░') } else { ('#', '.') };
             let _ = mid.write_char('[');
             for i in 0..10 {
@@ -129,12 +215,17 @@ fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt
         return fitting(out, cmd.as_str(), budget.saturating_sub(used)).map(drop);
     }
 
+    let target_w = target.map_or(0, |t| 1 + columns(t));
     let time_w = columns(time.as_str());
     let mid_w = columns(mid.as_str());
     let active_w = columns(active.as_str());
 
     let show_time = head + 2 + time_w <= budget;
     let mut used = head + if show_time { 2 + time_w } else { 0 };
+    let show_target = target_w > 0 && used + target_w <= budget;
+    if show_target {
+        used += target_w;
+    }
     let show_mid = mid_w > 0 && used + 2 + mid_w <= budget;
     if show_mid {
         used += 2 + mid_w;
@@ -143,6 +234,10 @@ fn block_summary(block: &StatusBlock<'_>, terminal: &Terminal, out: &mut dyn fmt
 
     painted(out, terminal, Token::Running, glyph)?;
     painted(out, terminal, Token::Emphasis, cmd.as_str())?;
+    if show_target && let Some(target_str) = target {
+        out.write_char(' ')?;
+        painted(out, terminal, Token::Code, target_str)?;
+    }
     if show_mid {
         out.write_str("  ")?;
         let token = if mid_is_bar { Token::Number } else { Token::Dim };

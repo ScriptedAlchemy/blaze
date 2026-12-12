@@ -51,6 +51,7 @@ fn pop_all<const N: usize>(waiters: &Waiters) -> [Waiting; N] {
 /// Eight threads claim rows for ONE slot and wait in the kernel; a control thread pops eight
 /// indices from the ring and answers BOUND once each: every waiter returns BOUND, the eight
 /// rows are distinct and each names the slot and its thread, and the ring is then empty.
+
 /// Doc: "eight waiters on one slot, eight answers, none lost".
 /// Prints `test stub_wait::tests::eight_waiters_on_one_slot_eight_answers_none_lost ... ok`.
 #[test]

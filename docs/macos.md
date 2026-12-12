@@ -97,7 +97,6 @@ The audit used macOS 27.0.1 on Apple silicon. "In use" rows say what that tree u
 | The sampler stops each thread (`thread_suspend`, `thread_get_state`, `thread_resume`; `crates/blaze-std/src/telemetry/sampler/mac.rs`) | kperf, `kdebug_trace` | Kernel-side sampling | kperf and ktrace need root | In use; kperf not used |
 | A span's readings at `Level::Detail` are one `thread_info` a snapshot (`crates/blaze-std/src/telemetry.rs`) | `thread_selfcounts` (private) | Instructions and cycles a span beside its time | Private, its struct versioned | Measure (M8) |
 | Monotonic time is std's `Instant` (`mach_absolute_time` underneath) | `mach_continuous_time` | Counts sleep; a build's deadlines should not | none | Keep |
-| Workers run at `user-initiated`, or `default` when lowered (`crates/blaze-graph/src/pool.rs`, `worker_qos`; blaze-graph is the old scheduler layer, still used by blaze-v2-proof) | `pthread_set_qos_class_self_np` to `utility` or `background` around an idle-class job | Idle work on efficiency cores | A parked job resumes on any worker, so the class must be set and restored per job; `utility` starved on a loaded host | Measure (M9) |
 | The kqueue driver's file threads run each effect at its asker's QoS class (`crates/blaze-core/src/threads/qos.rs`) | `pthread_set_qos_class_self_np` to `utility` or `background` around an idle-class job | Idle work on efficiency cores | `utility` starved workers to about 2% of a core on a loaded host (2026-11-02) | Measure (M9) |
 | Nothing reads the CPU number | `pthread_cpu_number_np` | Nothing blaze keys on | none | Not used |
 
@@ -105,7 +104,7 @@ The audit used macOS 27.0.1 on Apple silicon. "In use" rows say what that tree u
 
 | Today | Better call | Buys | Risk | Decision |
 |---|---|---|---|---|
-| The dev run's code memory is `MAP_JIT` with `pthread_jit_write_protect_np` per thread and `sys_icache_invalidate` after a write (`crates/blaze-inproc/src/exec.rs`) | the same | The only way to write and run pages on Apple silicon without a signature | Hardened runtime needs the JIT entitlement | In use: right |
+| The dev run's code memory uses W^X `mmap`/`mprotect` and `sys_icache_invalidate` after a write (`crates/blaze-launch-rt/src/exec.rs`) | the same | The only way to write and run pages on Apple silicon without a signature | Hardened runtime needs the JIT entitlement | In use: right |
 
 ## To measure
 

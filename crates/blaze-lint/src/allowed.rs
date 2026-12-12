@@ -11,7 +11,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Allowed {
     /// The foreign heap (D173): Rust's `#[global_allocator]`, in the binary crate alone, for the
-    /// third-party code compiled into the binary (Wasmtime, the vendored cryptography), which
+    /// third-party code compiled into the binary (the vendored cryptography, etc.), which
     /// allocates through Rust's hook. It goes when the last third-party package goes.
     ForeignHeap,
     /// The profile ring below bstd (end-state.md D170: "the trace ring below bstd stays the one
@@ -52,6 +52,21 @@ pub fn is_hermetic_path(path: &str) -> bool {
         .or_else(|| path.strip_prefix("crates/bstd/src/procs/"))
         .or_else(|| path.strip_prefix("bstd/src/procs/"));
     matches!(rest, Some("hermetic.rs")) || rest.is_some_and(|r| r.starts_with("hermetic/"))
+}
+
+/// Whether `path` (relative to the workspace's root) belongs to `crates/blaze-text/**` or
+/// `crates/blaze-hex/**`, the canonical formatting/hex implementation crates exempt from
+/// `Rule::FmtIdiom`.
+pub fn is_fmt_impl_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("crates/") else { return false };
+    rest.starts_with("blaze-text/") || rest.starts_with("blaze-hex/")
+}
+
+/// Whether `path` (relative to the workspace's root) belongs to `crates/blaze-format-core/**`,
+/// the canonical wire-codec implementation crate exempt from `Rule::ManualWireCodec`.
+pub fn is_format_core_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("crates/") else { return false };
+    rest.starts_with("blaze-format-core/")
 }
 
 /// The rows of the crate the file at `path` (relative to the workspace's root,

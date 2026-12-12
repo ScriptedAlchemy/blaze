@@ -87,7 +87,8 @@ const NO_DEF_SITE: &str =
     "a `#[track_caller]` fn called through a `Fn*` shim: the world does not say where the shim's `Fn*` method is defined (`Adts::def_site`), the place the shim passes";
 const NO_DROP_DEF_SITE: &str =
     "a `#[track_caller]` `Drop::drop` called from drop glue: the world does not say where the caller is defined (`Adts::def_site`), the place the drop call passes";
-impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
+
+impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// The world's answer for the fn `instance` resolves to.
     fn tracked(&mut self, instance: Instance) -> Result<Option<bool>, BuildError> {
         let adts = self.adts;
@@ -222,7 +223,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         let needs_drop = |_: PTy| false;
         let built = {
             let mut lcx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
-            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks() };
+            let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks(), va_list: intrinsics::VaListKind::Ptr };
             intrinsics::build(&mut self.b, &call, &mut icx)
         };
         // With no expression the refusal names the tracked fn the row was for.
@@ -266,14 +267,26 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
             // E0737: "`#[track_caller]` requires Rust ABI"; a C-variadic fn is never of it.
             return Err(malformed("a C-variadic fn that is `#[track_caller]` (E0737)"));
         }
-        let mut r = Vec::with_capacity_in(reprs.len() + 1, self.alloc);
-        r.extend_from_slice(reprs);
-        r.push(Repr::Ptr);
-        let mut p = Vec::with_capacity_in(passes.len() + 1, self.alloc);
-        p.extend_from_slice(passes);
-        p.push(PASS);
+        let mut r = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(reprs.len() + 1), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            r.0.extend_from_slice(reprs);
+        }
+        with alloc = self.cap_alloc {
+            r.0.push(Repr::Ptr);
+        }
+        let mut p = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(passes.len() + 1), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            p.0.extend_from_slice(passes);
+        }
+        with alloc = self.cap_alloc {
+            p.0.push(PASS);
+        }
         self.push_val(V::Scalar(loc), None);
-        self.emit_call_from(Callee::Direct(reference), &r, &p, None, callee_nounwind, rrepr, rpass)
+        self.emit_call_from(Callee::Direct(reference), &r.0, &p.0, None, callee_nounwind, rrepr, rpass)
     }
 
     /// The signature (no results) and argument values of a call the walk makes of lang fn
@@ -287,15 +300,21 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, A> {
         values: &[Value],
     ) -> Result<(SigId, Vec<Value, A>), BuildError> {
         let loc = self.caller_arg(at, callee)?;
-        let mut ps = Vec::with_capacity_in(params.len() + 1, self.alloc);
-        ps.extend_from_slice(params);
+        let mut ps = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(params.len() + 1), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            ps.0.extend_from_slice(params);
+        }
         let mut vs = Vec::with_capacity_in(values.len() + 1, self.alloc);
         vs.extend_from_slice(values);
         if let Some(loc) = loc {
-            ps.push(Param::of(Ty::PTR));
+            with alloc = self.cap_alloc {
+                ps.0.push(Param::of(Ty::PTR));
+            }
             vs.push(loc);
         }
-        let sig = self.b.sig(Conv::C, Variadic::No, &ps, &[]);
+        let sig = self.b.sig(Conv::C, Variadic::No, &ps.0, &[]);
         Ok((sig, vs))
     }
 

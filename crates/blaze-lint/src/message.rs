@@ -205,7 +205,7 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("`): define a named struct so each field carries its meaning");
         }
         Template::HandWrittenDiscriminant => {
-            out.str("`").str(range).str("` hand-maps enum variants to integer tags: use `#[repr(u8)]`, `core::mem::discriminant`, or `bstd::comptime` derive instead");
+            out.str("`").str(range).str("` hand-maps enum variants to integer tags: use `#[repr(u8)]`, `core::mem::discriminant`, `bstd::reflect::EnumMeta`, or `bstd::comptime` derive instead");
         }
         Template::ProcMacroDef => {
             out.str("`").str(range).str("` defines a proc macro: under Blaze, prefer `bstd::comptime` reflection (`#[cfg(blaze)] comptime fn`) to avoid proc-macro build overhead");
@@ -290,11 +290,25 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
             out.str("variable `").str(span(0).unwrap_or(range)).str("` does not need to be mutable: remove `mut` (`blaze check --fix`)");
         }
         Template::HeapLeak => {
-            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `ProgramArena` for intentional `'static` state");
+            out.str("`").str(range).str("` leaks allocations: for bump arenas use `.into_bump_slice()` / `.into_bump_str()` / `frame.alloc_str()`, or `blaze_own::ArenaBase`/`Ref32` for intentional long-lived arena state");
         }
         Template::ParallelVecs => {
             out.str("3+ adjacent `Vec`/`AVec` columns in `").str(range)
-                .str("`: prefer `blaze_own::Soa` / `blaze_own::soa!` so all columns share one length, capacity and backing allocation");
+                .str("`: prefer `blaze_own::UnmanagedSoa` / `blaze_own::FrameSoa` / `blaze_own::soa!` so all columns share one length, capacity and backing allocation");
+        }
+        Template::LinearShiftInLoop => {
+            out.str("`").str(range)
+                .str("` performs an `O(N)` shift inside a loop (`O(N²)` total): prefer `push` + sort + dedup, `remove_swap`, a `VecDeque`, or a `Map`/`Set` or dense `Id`-indexed table (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+        }
+        Template::LinearScanInLoop => {
+            out.str("`").str(range)
+                .str("` performs an `O(N)` linear scan inside a loop (`O(N²)` total): replace with a `Map`/`Set`, a dense `Id`-indexed table, or `push` + sort + dedup (or `#[allow(blaze::linear_in_loop)]` if N is small and bounded)");
+        }
+        Template::ConstantTimeDiv => {
+            out.str("`").str(range).str("` performs variable-latency division/remainder in a `constant_time` scope (KyberSlash timing hazard): replace with constant-time Barrett/Montgomery multiplication, or annotate public-only divisors with `#[expect(blaze::constant_time, reason = \"..\")]`");
+        }
+        Template::UnprovenUnsafe => {
+            out.str("`unsafe` block has no machine-checked proof obligation: add `#[blaze::proof(<invariant>)]` (verified by `blaze prove`), a refinement contract, or `#[blaze::trust(unsafe, reason = \"..\")]` for an irreducible FFI/hardware boundary");
         }
         Template::VariantCount | Template::VariantCountMany => {
             let names = || {
@@ -328,6 +342,33 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
                 _ => {}
             }
         }
+        Template::PreferBstdBattery => match args.first() {
+            Some(Arg::Int(idx)) => {
+                match blaze_lint_defs::batteries::BATTERY_REPLACEMENTS.get(*idx as usize) {
+                    Some(b) => {
+                        out.str("third-party crate `")
+                            .str(b.external_crate)
+                            .str("` can be replaced with audited built-in `")
+                            .str(b.bstd_path)
+                            .str("` (leaf `")
+                            .str(b.leaf_crate)
+                            .str("`): ")
+                            .str(b.note)
+                            .str(" — drops crates.io supply-chain risk without leaving `std`");
+                    }
+                    None => {
+                        out.str("third-party crate `")
+                            .str(range)
+                            .str("` can be replaced with an audited built-in `bstd` battery");
+                    }
+                }
+            }
+            _ => {
+                out.str("third-party crate `")
+                    .str(range)
+                    .str("` can be replaced with an audited built-in `bstd` battery");
+            }
+        },
         // A module rule's (rules.rs): its kind's words.
         module => match crate::rules::by_template(module) {
             Some(module) => crate::rules::show(module, range, args, out),

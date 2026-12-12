@@ -166,6 +166,13 @@ pub enum IrExpr<'a> {
     Construct(IrTy, &'a [IrExpr<'a>]),
     Call(&'a str, &'a [IrExpr<'a>]),
     Cast(IrTy, &'a IrExpr<'a>),
+    /// Conditional value selection (`((cond) ? (then_val) : (else_val))` in MSL,
+    /// `select(else_val, then_val, cond)` in WGSL).
+    Select {
+        cond: &'a IrExpr<'a>,
+        then_val: &'a IrExpr<'a>,
+        else_val: &'a IrExpr<'a>,
+    },
     Sample2d {
         tex: &'a str,
         smp: &'a str,
@@ -176,6 +183,36 @@ pub enum IrExpr<'a> {
         tex: &'a str,
         coord: &'a IrExpr<'a>,
         level: &'a IrExpr<'a>,
+    },
+    /// Unfiltered mip-0 texel load for storage/compute 2D textures (`Texture2d::load_texel`).
+    /// Emits `tex.read(uint2(coord))` (no mip level) in MSL and `textureLoad(tex, coord, 0)` in WGSL.
+    LoadTexel2d {
+        tex: &'a str,
+        coord: &'a IrExpr<'a>,
+    },
+    /// Write a pixel into a writable 2D storage texture (`Texture2dWrite::store`).
+    Store2d {
+        tex: &'a str,
+        coord: &'a IrExpr<'a>,
+        value: &'a IrExpr<'a>,
+    },
+    /// Hardware closest-hit triangle ray query (`Tlas::trace_closest`).
+    TraceClosest {
+        tlas: &'a str,
+        origin: &'a IrExpr<'a>,
+        dir: &'a IrExpr<'a>,
+        t_min: &'a IrExpr<'a>,
+        t_max: &'a IrExpr<'a>,
+        mask: &'a IrExpr<'a>,
+    },
+    /// Hardware any-hit shadow ray query (`Tlas::trace_occluded`).
+    TraceOccluded {
+        tlas: &'a str,
+        origin: &'a IrExpr<'a>,
+        dir: &'a IrExpr<'a>,
+        t_min: &'a IrExpr<'a>,
+        t_max: &'a IrExpr<'a>,
+        mask: &'a IrExpr<'a>,
     },
     /// Element length of a storage buffer parameter (`&[T]` or `&RawOut<T>`).
     BufferLen(&'a str),
@@ -213,7 +250,17 @@ pub enum IrStmt<'a> {
         cond: IrExpr<'a>,
         body: &'a [IrStmt<'a>],
     },
+    /// Fixed-size workgroup-shared SRAM array:
+    /// - MSL: `threadgroup <elem_ty> <name>[<len>];` inside the kernel body
+    /// - WGSL: hoisted to module-scope `var<workgroup> <name>: array<<elem_ty>, <len>>;`
+    SharedArray {
+        name: &'a str,
+        elem_ty: IrTy,
+        len: u32,
+    },
     WorkgroupBarrier,
+    Break,
+    Continue,
     Discard,
     Return(Option<IrExpr<'a>>),
     Expr(IrExpr<'a>),
@@ -269,6 +316,42 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
         writeln!(out, "#include <metal_raytracing>")?;
     }
     writeln!(out, "using namespace metal;\n")?;
+    if uses_raytracing {
+        writeln!(
+            out,
+            "struct RtHit {{\n\
+             \x20   uint hit;\n\
+             \x20   float t;\n\
+             \x20   uint instance_id;\n\
+             \x20   uint primitive_id;\n\
+             \x20   float2 bary;\n\
+             }};\n\n\
+             inline RtHit _gpu_trace_closest(\n\
+             \x20   metal::raytracing::instance_acceleration_structure tlas,\n\
+             \x20   float3 origin, float3 dir, float t_min, float t_max, uint mask) {{\n\
+             \x20   metal::raytracing::ray r(origin, dir, t_min, t_max);\n\
+             \x20   metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;\n\
+             \x20   isect.assume_geometry_type(metal::raytracing::geometry_type::triangle);\n\
+             \x20   isect.force_opacity(metal::raytracing::forced_opacity::opaque);\n\
+             \x20   auto res = isect.intersect(r, tlas, mask);\n\
+             \x20   if (res.type == metal::raytracing::intersection_type::triangle) {{\n\
+             \x20       return RtHit{{ 1u, res.distance, res.instance_id, res.primitive_id, res.triangle_barycentric_coord }};\n\
+             \x20   }}\n\
+             \x20   return RtHit{{ 0u, t_max, 0u, 0u, float2(0.0f) }};\n\
+             }}\n\n\
+             inline bool _gpu_trace_occluded(\n\
+             \x20   metal::raytracing::instance_acceleration_structure tlas,\n\
+             \x20   float3 origin, float3 dir, float t_min, float t_max, uint mask) {{\n\
+             \x20   metal::raytracing::ray r(origin, dir, t_min, t_max);\n\
+             \x20   metal::raytracing::intersector<metal::raytracing::triangle_data, metal::raytracing::instancing> isect;\n\
+             \x20   isect.assume_geometry_type(metal::raytracing::geometry_type::triangle);\n\
+             \x20   isect.force_opacity(metal::raytracing::forced_opacity::opaque);\n\
+             \x20   isect.accept_any_intersection(true);\n\
+             \x20   auto res = isect.intersect(r, tlas, mask);\n\
+             \x20   return res.type != metal::raytracing::intersection_type::none;\n\
+             }}\n"
+        )?;
+    }
 
     for s in module.structs {
         writeln!(out, "struct {} {{", s.name)?;
@@ -386,6 +469,10 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
                     sep(out, &mut first)?;
                     write!(out, "texture2d<float> {} [[texture({})]]", p.name, p.slot.index)?;
                 }
+                Kind::Texture2dWrite => {
+                    sep(out, &mut first)?;
+                    write!(out, "texture2d<float, access::write> {} [[texture({})]]", p.name, p.slot.index)?;
+                }
                 Kind::Sampler => {
                     sep(out, &mut first)?;
                     write!(out, "sampler {} [[sampler({})]]", p.name, p.slot.index)?;
@@ -492,6 +579,10 @@ fn write_stmt(
     stmt: &IrStmt<'_>,
     depth: usize,
 ) -> fmt::Result {
+    // WGSL hoists `var<workgroup>` declarations to module scope before entry points.
+    if matches!((lang, stmt), (ShaderLang::Wgsl, IrStmt::SharedArray { .. })) {
+        return Ok(());
+    }
     write_indent(out, depth)?;
     match stmt {
         IrStmt::Let { name, ty, mutable, init } => {
@@ -571,10 +662,20 @@ fn write_stmt(
             write_indent(out, depth)?;
             writeln!(out, "}}")
         }
+        IrStmt::SharedArray { name, elem_ty, len } => match lang {
+            ShaderLang::Msl => {
+                write!(out, "threadgroup ")?;
+                write_msl_ty(out, *elem_ty)?;
+                writeln!(out, " {name}[{len}];")
+            }
+            ShaderLang::Wgsl => Ok(()),
+        },
         IrStmt::WorkgroupBarrier => match lang {
             ShaderLang::Msl => writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup);"),
             ShaderLang::Wgsl => writeln!(out, "workgroupBarrier();"),
         },
+        IrStmt::Break => writeln!(out, "break;"),
+        IrStmt::Continue => writeln!(out, "continue;"),
         IrStmt::Discard => match lang {
             ShaderLang::Msl => writeln!(out, "discard_fragment();"),
             ShaderLang::Wgsl => writeln!(out, "discard;"),
@@ -593,9 +694,16 @@ fn write_stmt(
 }
 
 fn write_f32_lit(out: &mut dyn Write, v: f32) -> fmt::Result {
-    // Ensure a decimal point so MSL/WGSL always parse as float.
-    let mut tmp = StackWriter::<32>::new();
-    write!(&mut tmp, "{v}")?;
+    // Ensure a decimal point or exponent so MSL/WGSL always parse as float.
+    // Use scientific notation for very small or very large finite non-zero values so
+    // `1e-31_f32`, `f32::MIN_POSITIVE`, subnormals, and `f32::MAX` never overflow or bloat.
+    let mut tmp = StackWriter::<64>::new();
+    let abs_v = crate::math::abs(v);
+    if v != 0.0 && v.is_finite() && (abs_v < 1e-6 || abs_v >= 1e9) {
+        write!(&mut tmp, "{v:e}")?;
+    } else {
+        write!(&mut tmp, "{v}")?;
+    }
     let s = tmp.as_str();
     if s.contains('.') || s.contains('e') || s.contains('E') {
         write!(out, "{s}")
@@ -611,6 +719,9 @@ fn msl_builtin_name(name: &str) -> &str {
         "dpdx" => "dfdx",
         "dpdy" => "dfdy",
         "ln" => "log",
+        "asuint" => "as_type<uint>",
+        "asfloat" => "as_type<float>",
+        "asint" => "as_type<int>",
         other => other,
     }
 }
@@ -688,21 +799,51 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
                 write!(out, ")")
             }
         }
-        IrExpr::Call(name, args) => {
-            write!(out, "{}(", msl_builtin_name(name))?;
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    write!(out, ", ")?;
-                }
-                write_msl_expr(out, desc, a)?;
+        IrExpr::Call(name, args) => match (*name, *args) {
+            ("select", [cond, then_val, else_val]) => {
+                write!(out, "((")?;
+                write_msl_expr(out, desc, cond)?;
+                write!(out, ") ? (")?;
+                write_msl_expr(out, desc, then_val)?;
+                write!(out, ") : (")?;
+                write_msl_expr(out, desc, else_val)?;
+                write!(out, "))")
             }
-            write!(out, ")")
-        }
+            ("f32tof16", [a]) => {
+                write!(out, "uint(as_type<ushort>(half(")?;
+                write_msl_expr(out, desc, a)?;
+                write!(out, ")))")
+            }
+            ("f16tof32", [a]) => {
+                write!(out, "float(as_type<half>(ushort(")?;
+                write_msl_expr(out, desc, a)?;
+                write!(out, ")))")
+            }
+            _ => {
+                write!(out, "{}(", msl_builtin_name(name))?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ")?;
+                    }
+                    write_msl_expr(out, desc, a)?;
+                }
+                write!(out, ")")
+            }
+        },
         IrExpr::Cast(ty, inner) => {
             write_msl_ty(out, *ty)?;
             write!(out, "(")?;
             write_msl_expr(out, desc, inner)?;
             write!(out, ")")
+        }
+        IrExpr::Select { cond, then_val, else_val } => {
+            write!(out, "((")?;
+            write_msl_expr(out, desc, cond)?;
+            write!(out, ") ? (")?;
+            write_msl_expr(out, desc, then_val)?;
+            write!(out, ") : (")?;
+            write_msl_expr(out, desc, else_val)?;
+            write!(out, "))")
         }
         IrExpr::Sample2d { tex, smp, uv, level } => {
             write!(out, "{tex}.sample({smp}, ")?;
@@ -719,6 +860,44 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
             write_msl_expr(out, desc, coord)?;
             write!(out, "), ")?;
             write_msl_expr(out, desc, level)?;
+            write!(out, ")")
+        }
+        IrExpr::LoadTexel2d { tex, coord } => {
+            write!(out, "{tex}.read(uint2(")?;
+            write_msl_expr(out, desc, coord)?;
+            write!(out, "))")
+        }
+        IrExpr::Store2d { tex, coord, value } => {
+            write!(out, "{tex}.write(")?;
+            write_msl_expr(out, desc, value)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, coord)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceClosest { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_closest({tlas}, ")?;
+            write_msl_expr(out, desc, origin)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, dir)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_min)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_max)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, mask)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceOccluded { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_occluded({tlas}, ")?;
+            write_msl_expr(out, desc, origin)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, dir)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_min)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, t_max)?;
+            write!(out, ", ")?;
+            write_msl_expr(out, desc, mask)?;
             write!(out, ")")
         }
         IrExpr::BufferLen(name) => {
@@ -740,6 +919,10 @@ fn write_msl_expr(out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'
 
 /// Emits `module` as **WGSL** into `out`, with exact `@group(0) @binding(N)` layout matching
 /// [`EntryDesc::wgsl_binding`] and [`EntryDesc::wgsl_sizes_binding`].
+///
+/// `_gpu_sizes` is emitted only if an entry or helper expression explicitly references
+/// [`IrExpr::Var`]`("_gpu_sizes")` (since [`IrExpr::BufferLen`] lowers directly to WGSL
+/// `arrayLength(&buf)`).
 pub fn emit_wgsl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     emit_wgsl_inner(module, out, false)
 }
@@ -750,12 +933,12 @@ pub fn emit_wgsl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result 
 /// Unlike [`emit_wgsl`], resource parameters across all entries are assigned sequential,
 /// collision-free `@group(0) @binding(0..N)` indices in order of first appearance, parameters with
 /// identical names shared across stages are emitted once, and `_gpu_sizes` is emitted only if any
-/// entry body actually reads [`IrExpr::BufferLen`].
+/// entry or helper expression explicitly references `_gpu_sizes`.
 pub fn emit_wgsl_pipeline(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     emit_wgsl_inner(module, out, true)
 }
 
-fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
+fn stmts_reference_var(stmts: &[IrStmt<'_>], var_name: &str) -> bool {
     let mut stack: [&[IrStmt<'_>]; 32] = [&[]; 32];
     let mut top: usize = 0;
     if let Some(slot) = stack.get_mut(top) {
@@ -768,17 +951,17 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
         for stmt in slice {
             match stmt {
                 IrStmt::Let { init, .. } => {
-                    if expr_uses_buffer_len(init) {
+                    if expr_references_var(init, var_name) {
                         return true;
                     }
                 }
                 IrStmt::Assign { target, value } => {
-                    if expr_uses_buffer_len(target) || expr_uses_buffer_len(value) {
+                    if expr_references_var(target, var_name) || expr_references_var(value, var_name) {
                         return true;
                     }
                 }
                 IrStmt::If { cond, then_body, else_body } => {
-                    if expr_uses_buffer_len(cond) {
+                    if expr_references_var(cond, var_name) {
                         return true;
                     }
                     if let Some(slot) = stack.get_mut(top) {
@@ -791,7 +974,7 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
                     }
                 }
                 IrStmt::ForRange { start, end, body, .. } => {
-                    if expr_uses_buffer_len(start) || expr_uses_buffer_len(end) {
+                    if expr_references_var(start, var_name) || expr_references_var(end, var_name) {
                         return true;
                     }
                     if let Some(slot) = stack.get_mut(top) {
@@ -800,7 +983,7 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
                     }
                 }
                 IrStmt::While { cond, body } => {
-                    if expr_uses_buffer_len(cond) {
+                    if expr_references_var(cond, var_name) {
                         return true;
                     }
                     if let Some(slot) = stack.get_mut(top) {
@@ -809,18 +992,23 @@ fn stmts_use_buffer_len(stmts: &[IrStmt<'_>]) -> bool {
                     }
                 }
                 IrStmt::Return(Some(e)) | IrStmt::Expr(e) => {
-                    if expr_uses_buffer_len(e) {
+                    if expr_references_var(e, var_name) {
                         return true;
                     }
                 }
-                IrStmt::WorkgroupBarrier | IrStmt::Discard | IrStmt::Return(None) => {}
+                IrStmt::SharedArray { .. }
+                | IrStmt::WorkgroupBarrier
+                | IrStmt::Break
+                | IrStmt::Continue
+                | IrStmt::Discard
+                | IrStmt::Return(None) => {}
             }
         }
     }
     false
 }
 
-fn expr_uses_buffer_len(root: &IrExpr<'_>) -> bool {
+fn expr_references_var(root: &IrExpr<'_>, var_name: &str) -> bool {
     let mut stack: [Option<&IrExpr<'_>>; 64] = [None; 64];
     let mut top: usize = 0;
     if let Some(slot) = stack.get_mut(top) {
@@ -831,7 +1019,7 @@ fn expr_uses_buffer_len(root: &IrExpr<'_>) -> bool {
         top -= 1;
         let Some(Some(expr)) = stack.get(top).copied() else { break };
         match expr {
-            IrExpr::BufferLen(_) => return true,
+            IrExpr::Var(name) if *name == var_name => return true,
             IrExpr::Unary(_, a) | IrExpr::Field(a, _) | IrExpr::Cast(_, a) => {
                 if let Some(slot) = stack.get_mut(top) {
                     *slot = Some(a);
@@ -850,6 +1038,14 @@ fn expr_uses_buffer_len(root: &IrExpr<'_>) -> bool {
             }
             IrExpr::Construct(_, args) | IrExpr::Call(_, args) => {
                 for a in *args {
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = Some(a);
+                        top += 1;
+                    }
+                }
+            }
+            IrExpr::Select { cond, then_val, else_val } => {
+                for a in [cond, then_val, else_val] {
                     if let Some(slot) = stack.get_mut(top) {
                         *slot = Some(a);
                         top += 1;
@@ -878,11 +1074,37 @@ fn expr_uses_buffer_len(root: &IrExpr<'_>) -> bool {
                     top += 1;
                 }
             }
+            IrExpr::LoadTexel2d { coord, .. } => {
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = Some(coord);
+                    top += 1;
+                }
+            }
+            IrExpr::Store2d { coord, value, .. } => {
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = Some(coord);
+                    top += 1;
+                }
+                if let Some(slot) = stack.get_mut(top) {
+                    *slot = Some(value);
+                    top += 1;
+                }
+            }
+            IrExpr::TraceClosest { origin, dir, t_min, t_max, mask, .. }
+            | IrExpr::TraceOccluded { origin, dir, t_min, t_max, mask, .. } => {
+                for a in [origin, dir, t_min, t_max, mask] {
+                    if let Some(slot) = stack.get_mut(top) {
+                        *slot = Some(a);
+                        top += 1;
+                    }
+                }
+            }
             IrExpr::LitF32(_)
             | IrExpr::LitU32(_)
             | IrExpr::LitI32(_)
             | IrExpr::LitBool(_)
             | IrExpr::Var(_)
+            | IrExpr::BufferLen(_)
             | IrExpr::ThreadGlobal(_)
             | IrExpr::ThreadLocal(_)
             | IrExpr::ThreadGroup(_) => {}
@@ -918,9 +1140,78 @@ fn write_wgsl_binding_decl(
         }
         Kind::Tlas => writeln!(out, "var {name}: acceleration_structure;"),
         Kind::Texture2d => writeln!(out, "var {name}: texture_2d<f32>;"),
+        Kind::Texture2dWrite => writeln!(out, "var {name}: texture_storage_2d<rgba8unorm, write>;"),
         Kind::Sampler => writeln!(out, "var {name}: sampler;"),
         _ => Ok(()),
     }
+}
+
+fn emit_wgsl_shared_decls(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
+    let mut emitted_names: [&str; 64] = [""; 64];
+    let mut emitted_len: usize = 0;
+    let mut any_shared = false;
+
+    for entry in module.entries {
+        let mut stack: [&[IrStmt<'_>]; 32] = [&[]; 32];
+        let mut top: usize = 0;
+        if let Some(slot) = stack.get_mut(top) {
+            *slot = entry.body;
+            top += 1;
+        }
+        while top > 0 {
+            top -= 1;
+            let Some(&slice) = stack.get(top) else { break };
+            for stmt in slice {
+                match stmt {
+                    IrStmt::SharedArray { name, elem_ty, len } => {
+                        let mut already = false;
+                        let mut k = 0usize;
+                        while k < emitted_len {
+                            if let Some(prev) = emitted_names.get(k) {
+                                if *prev == *name {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if !already {
+                            if let Some(slot) = emitted_names.get_mut(emitted_len) {
+                                *slot = *name;
+                                emitted_len += 1;
+                            }
+                            any_shared = true;
+                            write!(out, "var<workgroup> {name}: array<")?;
+                            write_wgsl_ty(out, *elem_ty)?;
+                            writeln!(out, ", {len}>;")?;
+                        }
+                    }
+                    IrStmt::If { then_body, else_body, .. } => {
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = else_body;
+                            top += 1;
+                        }
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = then_body;
+                            top += 1;
+                        }
+                    }
+                    IrStmt::ForRange { body, .. } | IrStmt::While { body, .. } => {
+                        if let Some(slot) = stack.get_mut(top) {
+                            *slot = body;
+                            top += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if any_shared {
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipeline: bool) -> fmt::Result {
@@ -944,6 +1235,11 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
             }
         }
     }
+
+    let helpers_use_sizes = module
+        .helpers
+        .iter()
+        .any(|h| stmts_reference_var(h.body, "_gpu_sizes"));
 
     if unified_pipeline {
         let mut emitted_names: [&str; 64] = [""; 64];
@@ -981,7 +1277,9 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
                 let elem_ty = entry.param_types.get(i).copied().unwrap_or(IrTy::U32);
                 write_wgsl_binding_decl(out, group, binding, p.name, p.kind, elem_ty)?;
             }
-            if d.wgsl_sizes_binding().is_some() && stmts_use_buffer_len(entry.body) {
+            if d.wgsl_sizes_binding().is_some()
+                && (helpers_use_sizes || stmts_reference_var(entry.body, "_gpu_sizes"))
+            {
                 uses_sizes = true;
             }
         }
@@ -1005,14 +1303,18 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
                 write_wgsl_binding_decl(out, group, binding, p.name, p.kind, elem_ty)?;
             }
             if let Some((group, binding)) = d.wgsl_sizes_binding() {
-                any_binding = true;
-                writeln!(out, "@group({group}) @binding({binding}) var<storage, read> _gpu_sizes: array<u32>;")?;
+                if helpers_use_sizes || stmts_reference_var(entry.body, "_gpu_sizes") {
+                    any_binding = true;
+                    writeln!(out, "@group({group}) @binding({binding}) var<storage, read> _gpu_sizes: array<u32>;")?;
+                }
             }
             if any_binding {
                 writeln!(out)?;
             }
         }
     }
+
+    emit_wgsl_shared_decls(module, out)?;
 
     for helper in module.helpers {
         write!(out, "fn {}(", helper.name)?;
@@ -1152,6 +1454,9 @@ fn wgsl_builtin_name(name: &str) -> &str {
         "frac" => "fract",
         "rsqrt" => "inverseSqrt",
         "ln" => "log",
+        "asuint" => "bitcast<u32>",
+        "asfloat" => "bitcast<f32>",
+        "asint" => "bitcast<i32>",
         other => other,
     }
 }
@@ -1201,20 +1506,50 @@ fn write_wgsl_expr(out: &mut dyn Write, expr: &IrExpr<'_>) -> fmt::Result {
             }
             write!(out, ")")
         }
-        IrExpr::Call(name, args) => {
-            write!(out, "{}(", wgsl_builtin_name(name))?;
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    write!(out, ", ")?;
-                }
-                write_wgsl_expr(out, a)?;
+        IrExpr::Call(name, args) => match (*name, *args) {
+            ("select", [cond, then_val, else_val]) => {
+                write!(out, "select(")?;
+                write_wgsl_expr(out, else_val)?;
+                write!(out, ", ")?;
+                write_wgsl_expr(out, then_val)?;
+                write!(out, ", ")?;
+                write_wgsl_expr(out, cond)?;
+                write!(out, ")")
             }
-            write!(out, ")")
-        }
+            ("f32tof16", [a]) => {
+                write!(out, "(pack2x16float(vec2<f32>(")?;
+                write_wgsl_expr(out, a)?;
+                write!(out, ", 0.0)) & 0xffffu)")
+            }
+            ("f16tof32", [a]) => {
+                write!(out, "unpack2x16float(")?;
+                write_wgsl_expr(out, a)?;
+                write!(out, ").x")
+            }
+            _ => {
+                write!(out, "{}(", wgsl_builtin_name(name))?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ")?;
+                    }
+                    write_wgsl_expr(out, a)?;
+                }
+                write!(out, ")")
+            }
+        },
         IrExpr::Cast(ty, inner) => {
             write_wgsl_ty(out, *ty)?;
             write!(out, "(")?;
             write_wgsl_expr(out, inner)?;
+            write!(out, ")")
+        }
+        IrExpr::Select { cond, then_val, else_val } => {
+            write!(out, "select(")?;
+            write_wgsl_expr(out, else_val)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, then_val)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, cond)?;
             write!(out, ")")
         }
         IrExpr::Sample2d { tex, smp, uv, level } => match level {
@@ -1236,6 +1571,44 @@ fn write_wgsl_expr(out: &mut dyn Write, expr: &IrExpr<'_>) -> fmt::Result {
             write_wgsl_expr(out, coord)?;
             write!(out, ", ")?;
             write_wgsl_expr(out, level)?;
+            write!(out, ")")
+        }
+        IrExpr::LoadTexel2d { tex, coord } => {
+            write!(out, "textureLoad({tex}, ")?;
+            write_wgsl_expr(out, coord)?;
+            write!(out, ", 0)")
+        }
+        IrExpr::Store2d { tex, coord, value } => {
+            write!(out, "textureStore({tex}, ")?;
+            write_wgsl_expr(out, coord)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, value)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceClosest { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_closest({tlas}, ")?;
+            write_wgsl_expr(out, origin)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, dir)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_min)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_max)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, mask)?;
+            write!(out, ")")
+        }
+        IrExpr::TraceOccluded { tlas, origin, dir, t_min, t_max, mask } => {
+            write!(out, "_gpu_trace_occluded({tlas}, ")?;
+            write_wgsl_expr(out, origin)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, dir)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_min)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, t_max)?;
+            write!(out, ", ")?;
+            write_wgsl_expr(out, mask)?;
             write!(out, ")")
         }
         IrExpr::BufferLen(name) => write!(out, "arrayLength(&{name})"),

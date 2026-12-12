@@ -11,7 +11,6 @@ One JSON object, inline, a file, or `-`:
     only     case names to run (empty: all 23)
     timeout  seconds bounding each source command (1800 by default)
     source   the compiler source checkout (defaults to this checkout)
-    module_builder  the D52 proc_macro_modules executable for fixtures with macros or scripts
     clang_shelf  pinned C toolchains directory for the archive fixture (defaults to shelf/clang)
     workers  worker count passed explicitly to check/run/test/export (optional)
     stall_bound  accepted for compatibility with the legacy harness input; the v2
@@ -76,7 +75,6 @@ class Input:
     source: str | None = None
     workers: int | None = None
     stall_bound: int | None = None
-    module_builder: str | None = None
     clang_shelf: str | None = None
 
     def __post_init__(self) -> None:
@@ -117,11 +115,8 @@ def validate(given: Input, harness_home: str | None) -> Input:
     for entry in shelf_path.iterdir():
         if entry.is_symlink() or (entry.is_dir() and entry.name not in ("clang", "sysroot") and any(p.is_symlink() for p in entry.rglob("*"))):
             raise Failed(f"shelf {shelf_path} contains a symlink outside the pinned C toolchain")
-    builder = Path(given.module_builder).resolve() if given.module_builder else None
-    if builder and (not builder.is_file() or not os.access(builder, os.X_OK)):
-        raise Failed(f"D52 module builder {builder} is not executable")
     return replace(given, blaze=str(blaze.absolute()), scratch=str(scratch.absolute()),
-                   shelf=str(shelf_path.resolve()), module_builder=str(builder) if builder else None)
+                   shelf=str(shelf_path.resolve()))
 
 
 def binary_digests(blaze: Path) -> dict[str, str]:
@@ -156,7 +151,6 @@ def provenance(given: Input) -> dict:
             "git_tree": git("rev-parse", "HEAD^{tree}").decode().strip(),
             "patch_sha256": hashlib.sha256(git("diff", "--no-ext-diff", "--binary", "HEAD")).hexdigest(),
             "untracked_sha256": tree_identity(untracked), "binaries": binary_digests(Path(given.blaze)),
-            "module_builder_sha256": digest(Path(given.module_builder)) if given.module_builder else None,
             "harness": {str(path.relative_to(root)): digest(path) for path in harness},
             "resources": {name: os.environ[name] for name in RESOURCE_ENV if name in os.environ},
             "workers": given.workers, "shelf": shelf_provenance(Path(given.shelf))}
@@ -966,61 +960,11 @@ def step_environment(base: dict[str, str], step: dict) -> dict[str, str]:
     return env
 
 
-def prepare_modules(root: Path, case: dict, given: Input, log: CommandLog, state: dict) -> None:
-    """Build changed fixture modules into their owning HOME before Blaze sees the edit."""
-    for field, kind in (("proc_macros", "proc-macro"), ("build_scripts", "build-script")):
-        packages = case.get(field)
-        if not packages:
-            continue
-        require(bool(given.module_builder), f"{case['name']} requires the D52 proc_macro_modules executable in module_builder")
-        declared = initial_files(case)
-        # Script closures can include a local dependency's build.rs. This snapshot includes
-        # every declared dependency input; the proc macro fixture's app is only a consumer.
-        if field == "proc_macros":
-            declared = {name: value for name, value in declared.items()
-                        if name in ("Cargo.toml", "Cargo.lock") or Path(name).parts[0] in packages}
-        revision = tree_identity({name: digest(root / name) for name in declared})
-        prepared = state.setdefault("modules", {})
-        if revision in prepared:
-            continue
-        tree = Path(given.source or Path(__file__).resolve().parents[1]).resolve()
-        staging = root.parent / "bootstrap" / kind / revision
-        store = staging / "records"
-        request = {"checkout": str(root), "store": str(store), "work": str(staging / "work"),
-                   "tree": str(tree), "crates": [{"name": name, "version": "0.1.0", "features": []} for name in packages],
-                   "unsandboxed_build_scripts": False, "build_seconds": given.timeout}
-        payload = {"build_scripts": request} if field == "build_scripts" else request
-        env = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"], "RUST_BACKTRACE": "0"}
-        label = f"bootstrap-{kind}-{revision[:12]}"
-        command = log([given.module_builder, json.dumps(payload)], tree, env, given.timeout, label)
-        require(command["returncode"] == 0, f"{label} exited {command['returncode']}; see {log.directory}")
-        found = {}
-        destination = state["physical_home"] / ".blaze/v2" / kind / "modules"
-        for record in sorted((store / kind / "modules").glob("*")):
-            require(record.is_dir() and not record.is_symlink(), f"invalid D52 module directory {record}")
-            files = list(record.iterdir())
-            require(all(path.is_file() and not path.is_symlink() for path in files), f"invalid D52 record files in {record}")
-            identity = record / "identity"
-            require(identity.is_file() and digest(identity) == record.name, f"invalid D52 identity {identity}")
-            names = re.findall(r"^name (.+)$", identity.read_text(), re.MULTILINE)
-            require(len(names) == 1 and names[0] in packages and names[0] not in found, f"unexpected D52 package in {identity}")
-            wasm = record / "module.wasm"
-            checksum = record / "wasm-sha256"
-            require(wasm.is_file() and checksum.is_file() and checksum.read_text().strip() == digest(wasm), f"invalid D52 module {wasm}")
-            target = destination / record.name
-            if target.exists():
-                require(tree_hashes(target) == tree_hashes(record), f"immutable D52 record differs at {target}")
-            else:
-                shutil.copytree(record, target)
-            found[names[0]] = record.name
-        require(set(found) == set(packages), f"{label} produced {sorted(found)}, expected {sorted(packages)}")
-        prepared[revision] = found
-
-
 def perform_step(root: Path, case: dict, step: dict, given: Input, log: CommandLog,
                  state: dict, env: dict[str, str], scratch_case: Path) -> dict[str, str]:
+    # Blaze compiles the case's proc-macro and build-script crates itself (native MacroModule);
+    # nothing is provisioned before it sees the fixture.
     write_files(root, step.get("files", {}))
-    prepare_modules(root, case, given, log, state)
     step_env = step_environment(env, step)
     if "diagnostic" in step:
         perform_diagnostic(given, root, step_env, log, step["diagnostic"])
@@ -1104,7 +1048,7 @@ def main(given: Input) -> int:
         "blaze": given.blaze, "scratch": given.scratch, "shelf": given.shelf,
         "only": list(given.only), "timeout": given.timeout, "source": given.source,
         "workers": given.workers, "stall_bound": given.stall_bound,
-        "module_builder": given.module_builder, "clang_shelf": given.clang_shelf,
+        "clang_shelf": given.clang_shelf,
     }, "warnings": warnings, "errors": [], "complete": False, "cases": {}}
     selected = [case for case in CASES if not given.only or case["name"] in given.only]
     results = {case["name"]: {"ok": False, "fixes": case["fixes"], "why": "not run"} for case in selected}

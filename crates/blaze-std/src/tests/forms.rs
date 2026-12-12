@@ -21,6 +21,7 @@ crate::id::id! {
 }
 
 crate::soa::soa! {
+    frame
     struct Point, Points, PointRef {
         x: u32 => xs / xs_mut,
         y: u32 => ys / ys_mut,
@@ -46,7 +47,7 @@ fn squares(n: u32, alloc: Alloc<'_>) -> crate::vec::Vec<u32, Alloc<'_>> {
 
 #[test]
 fn the_vectors_are_made_in_a_frame() {
-    use crate::vec::{FixedVec, InlineVec, Packed, Segs, SharedSegs, Vec, vec_in};
+    use crate::vec::{FixedVec, InlineVec, Packed, SharedSegs, Vec, vec_in};
     let (_io, cx) = task();
 
     let mut grown = Vec::new_in(cx.frame());
@@ -61,10 +62,6 @@ fn the_vectors_are_made_in_a_frame() {
     let mut inline: InlineVec<u32, 4, &Frame> = InlineVec::new_in(cx.frame());
     inline.push(5);
     assert_eq!(inline.len(), 1);
-
-    let mut segs = Segs::new_in(cx.frame());
-    let at = segs.push(9u64);
-    assert_eq!(segs.get(at), Some(&9));
 
     let shared: SharedSegs<u64, &Frame> = SharedSegs::new_in(cx.frame());
     {
@@ -94,24 +91,26 @@ fn a_box_rc_and_arc_are_made_in_a_named_allocator() {
 
 #[test]
 fn rows_are_two_arrays() {
-    use crate::rows::Lists;
+    use crate::rows::FrameLists;
     let (_io, cx) = task();
-    let mut rows = Lists::new_in(cx.frame());
-    rows.push_row([1u32, 2]);
-    rows.push_row([3u32]);
+    let arena = cx.frame().arena();
+    let mut rows = FrameLists::new();
+    rows.push_row(&arena, [1u32, 2]);
+    rows.push_row(&arena, [3u32]);
     assert_eq!((rows.len(), rows.row(0), rows.row(1)), (2, &[1, 2][..], &[3][..]));
 }
 
 #[test]
 fn many_strings_are_one_buffer() {
-    use crate::text::{FixedString, SortedTexts, Texts};
+    use crate::arena::FrameTexts;
+    use crate::text::FixedString;
     let (_io, cx) = task();
-    let mut texts = Texts::new_in(cx.frame());
+    let arena = cx.frame().arena();
+    let mut texts = FrameTexts::new();
     for name in ["serde", "clap", "serde"] {
-        texts.push(name);
+        texts.push(&arena, name);
     }
-    let sorted = SortedTexts::from_texts_in(&texts, cx.frame());
-    assert_eq!((texts.len(), sorted.len(), sorted.contains("clap")), (3, 2, true));
+    assert_eq!((texts.len(), texts.text(1)), (3, "clap"));
 
     let mut short: FixedString<8> = FixedString::new();
     assert!(short.try_push_str("blaze").is_ok());
@@ -120,28 +119,35 @@ fn many_strings_are_one_buffer() {
 
 #[test]
 fn a_soa_keeps_a_column_a_field() {
-    use crate::soa::Soa;
+    use crate::soa::FrameSoa;
     let (_io, cx) = task();
-    let mut pairs: Soa<(u32, u64), &Frame> = Soa::new_in(cx.frame());
-    pairs.push((1, 2));
-    let mut points = Points::new_in(cx.frame());
-    points.push(Point { x: 3, y: 4 });
+    let arena = cx.frame().arena();
+    let mut pairs: FrameSoa<'_, (u32, u64)> = FrameSoa::new();
+    pairs.push(&arena, (1, 2));
+    let mut points = Points::new();
+    points.push(&arena, Point { x: 3, y: 4 });
     assert_eq!((pairs.len(), points.len()), (1, 1));
 }
 
 #[test]
 fn the_ordered_maps_say_which_they_are() {
-    use crate::map::{BTreeMap, FlatMap};
-    use crate::set::{BTreeSet, FlatSet};
-    use crate::vec::vec_in;
+    use crate::arena::{FrameSortedMap, FrameSortedSet, FrameVec};
+    use crate::map::BTreeMap;
+    use crate::set::BTreeSet;
     let (_io, cx) = task();
+    let arena = cx.frame().arena();
 
-    let flat = FlatMap::from_sorted(vec_in![cx.frame(); (1u32, "one"), (2, "two")]).expect("increasing keys");
+    let mut pairs = FrameVec::new();
+    pairs.push(&arena, (1u32, "one"));
+    pairs.push(&arena, (2u32, "two"));
+    let flat = FrameSortedMap::from_sorted(pairs).expect("increasing keys");
     let mut tree = BTreeMap::new_in(cx.frame());
     tree.insert(3u32, "three");
     assert_eq!((flat.get(&2), tree.get(&3)), (Some(&"two"), Some(&"three")));
 
-    let flat_set = FlatSet::from_sorted(vec_in![cx.frame(); 1u32, 3, 5]).expect("increasing values");
+    let mut vals = FrameVec::new();
+    vals.extend_from_slice(&arena, &[1u32, 3, 5]);
+    let flat_set = FrameSortedSet::from_sorted(vals).expect("increasing values");
     let mut tree_set = BTreeSet::new_in(cx.frame());
     tree_set.insert(8u32);
     assert!(flat_set.contains(&3) && tree_set.contains(&8));
@@ -170,16 +176,6 @@ fn the_bit_set_and_the_sparse_set() {
     let mut sparse: SparseSet<u32, &Frame> = SparseSet::new_in(64, cx.frame());
     sparse.insert(5);
     assert!(chunked.contains(3000) && !chunked.contains(2999) && sparse.contains(5));
-}
-
-#[test]
-fn paths_are_rows_of_names() {
-    use crate::paths::{DirId, Paths};
-    let (_io, cx) = task();
-    let mut paths = Paths::new_in(cx.frame());
-    let src = paths.intern_dir(DirId::ROOT, "src");
-    let lib = paths.intern(src, "lib.rs");
-    assert_eq!((paths.name(lib), paths.find(src, "lib.rs")), ("lib.rs", Some(lib)));
 }
 
 /// An error whose words are 30 pieces of seven three-byte characters: 630 bytes.
@@ -299,10 +295,14 @@ fn batteries_are_exposed_and_work_in_a_frame() {
     let cbor_bytes = crate::cbor::to_vec_in(&val, alloc);
     assert!(!cbor_bytes.is_empty());
 
-    let toml_doc =
-        crate::toml::Document::parse_in("name = \"blaze\"\n", crate::toml::Limits::SHIPPED, alloc)
-            .expect("toml");
-    assert_eq!(toml_doc.root().get("name").and_then(|v| v.as_str()), Some("blaze"));
+    let toml_name_ok = crate::toml::Document::with_parsed(
+        "name = \"blaze\"\n",
+        crate::toml::Limits::SHIPPED,
+        alloc,
+        |doc| doc.root().get("name").and_then(|v| v.as_str()) == Some("blaze"),
+    )
+    .expect("toml");
+    assert!(toml_name_ok);
 
     let ver = crate::semver::Version::parse_in("1.2.3", crate::semver::Limits::SHIPPED, alloc)
         .expect("semver");
@@ -454,6 +454,7 @@ fn batteries_are_exposed_and_work_in_a_frame() {
         opts: &[],
         positionals: &[],
         subcommands: &[],
+        ..
     };
     let parsed = spec.parse_in(&["-vv"], alloc).expect("cli");
     assert!(matches!(parsed, crate::cli::ParseOutcome::Matched(ref m) if m.flag_count("verbose") == 2));
@@ -477,8 +478,11 @@ fn batteries_are_exposed_and_work_in_a_frame() {
         crate::router::RouteOutcome::Matched { handler: &"user", .. }
     ));
 
-    let sub_val = crate::pointer::get(&claims, "/sub").expect("ptr");
-    assert!(matches!(sub_val, Some(crate::data::Value::Text(s)) if s.as_str() == "u1"));
+    #[cfg(not(blaze_stage0_rustc))]
+    {
+        let sub_val = crate::pointer::get(&claims, "/sub").expect("ptr");
+        assert!(matches!(sub_val, Some(crate::data::Value::Text(s)) if s.as_str() == "u1"));
+    }
 
     let mut dns_pkt = crate::vec::Vec::new_in(alloc);
     crate::dns::encode_query_into(0x1234, "example.com", crate::dns::RecordType::A, true, &mut dns_pkt)
@@ -523,4 +527,113 @@ fn batteries_are_exposed_and_work_in_a_frame() {
     assert_eq!(crate::digest::xxh32(b"", 0), 0x02CC_5D05);
     assert_eq!(crate::digest::xxh64(b"", 0), 0xEF46_DB37_51D8_E999);
     assert_eq!(crate::digest::crc32c(b"123456789"), 0xE306_9283);
+}
+
+#[test]
+fn bstd_brand_arena_and_soa_unmanaged_primitives_round_trip() {
+    use core::fmt::Write as _;
+    use crate::arena::{
+        Arena, FrameBitCol, FrameBuckets, FrameLists, FrameSmallTagCol, FrameSoa,
+    };
+    use crate::brand::{
+        BrandedAlloc, BucketBuilder, BucketCounts, DropWith, UnmanagedBitCol, UnmanagedBuckets,
+        UnmanagedLists, UnmanagedSmallTagCol, UnmanagedSoa, UnmanagedString, UnmanagedVec,
+        with_brand,
+    };
+    use crate::soa::{with_soa_branded, with_soa_cols};
+
+    let inline = blaze_own::Inline::<16384>::new();
+    let erased = Erased::new(&inline);
+    let arena = Arena::of_frame(&erased);
+
+    // Arena tier: FrameSoa, FrameLists, FrameBuckets, FrameBitCol, FrameSmallTagCol.
+    let mut fsoa: FrameSoa<'_, (u32, u8)> = FrameSoa::new();
+    fsoa.push(&arena, (10, 1));
+    fsoa.push(&arena, (20, 2));
+    let mut fbits = FrameBitCol::from_elem_in(&arena, false, 2);
+    fbits.set(1, true);
+    let mut ftags = FrameSmallTagCol::<2>::new();
+    ftags.push(&arena, 3);
+    assert_eq!(ftags.get(0), Some(3));
+
+    let fsum = with_soa_cols!(
+        |len|
+        fs = &fsoa,
+        fb = &fbits
+        => {
+            let (xs, ys) = fs.columns();
+            let mut acc = 0u32;
+            for i in len.iter() {
+                if fb.get(i) {
+                    acc += xs[i] + u32::from(ys[i]);
+                }
+            }
+            acc
+        }
+    );
+    assert_eq!(fsum, Ok(22));
+
+    let mut flists: FrameLists<'_, u32> = FrameLists::new();
+    flists.push_slice(&arena, &[1, 2]);
+    assert_eq!(flists.row(0), &[1, 2]);
+
+    let mut fbuilder: BucketBuilder<'_, u32, 3> = BucketBuilder::new();
+    fbuilder.push(&arena, 2, 99);
+    fbuilder.push(&arena, 0, 7);
+    let fbuckets: FrameBuckets<'_, u32, 3> = fbuilder.finish_frame(&arena);
+    assert_eq!((fbuckets.bucket(0), fbuckets.bucket(1), fbuckets.bucket(2)), (&[7][..], &[][..], &[99][..]));
+
+    // Branded heap tier: UnmanagedSoa, UnmanagedLists, UnmanagedBuckets, UnmanagedBitCol,
+    // UnmanagedSmallTagCol, UnmanagedString (with inference + sink), UnmanagedVec helpers.
+    let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut usoa: UnmanagedSoa<'_, (u64, u32)> = UnmanagedSoa::new();
+        usoa.push(&alloc, (100, 1));
+        usoa.push(&alloc, (200, 2));
+        let sum = with_soa_branded(&usoa, |len, cols| {
+            let (a, b) = cols.columns();
+            let mut acc = 0u64;
+            for i in len.iter() {
+                acc += a[i] + u64::from(b[i]);
+            }
+            acc
+        });
+        assert_eq!(sum, 303);
+        usoa.drop_with(&alloc);
+
+        let mut ulists: UnmanagedLists<'_, u16> = UnmanagedLists::new();
+        ulists.push_slice(&alloc, &[4, 5, 6]);
+        assert_eq!(ulists.row(0), &[4, 5, 6]);
+        ulists.drop_with(&alloc);
+
+        let mut counts = BucketCounts::<2>::new();
+        counts.inc(0);
+        counts.inc(1);
+        let mut w = counts.begin_unmanaged::<u32, _>(&alloc);
+        w.push(1, 88);
+        w.push(0, 11);
+        let ubuckets: UnmanagedBuckets<'_, u32, 2> = w.finish(&alloc);
+        assert_eq!((ubuckets.bucket(0), ubuckets.bucket(1)), (&[11][..], &[88][..]));
+        ubuckets.drop_with(&alloc);
+
+        let mut ubits = UnmanagedBitCol::from_elem_in(&alloc, true, 3);
+        ubits.set(1, false);
+        assert_eq!(ubits.count_ones(), 2);
+        ubits.drop_with(&alloc);
+
+        let mut utags = UnmanagedSmallTagCol::<4>::new();
+        utags.push(&alloc, 15);
+        assert_eq!(utags.get(0), Some(15));
+        utags.drop_with(&alloc);
+
+        let mut s = UnmanagedString::new();
+        write!(s.sink(&alloc), "ok={}", 1u32).unwrap();
+        assert_eq!(s.as_str(), "ok=1");
+        let mut v = UnmanagedVec::new();
+        v.push(&alloc, s);
+        v.clear_elements_with(&alloc, |st, a| st.free(a));
+        v.drop_with(&alloc);
+    });
+    counting.assert_empty();
 }

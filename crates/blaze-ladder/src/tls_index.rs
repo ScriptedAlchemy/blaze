@@ -25,8 +25,8 @@
 //! places every body before the entry runs, so no thread-local is numbered after the image is
 //! written. The lazily placing run (D2's control thread) reserves `tls::index::CAP` rows instead.
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use core::cell::Cell;
+#![blaze::host_glue]
+
 use std::alloc::Global;
 
 use blaze_build::data::{DataAlloc, DataError, DataRecord, DataReloc, DataTarget};
@@ -35,9 +35,11 @@ use blaze_build::tls::{SelfPointer, TlsError};
 use blaze_code::record::Symbol;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::ItemKey;
 
 use crate::code_records::{Callee, CodeRecordError, Declared, InstanceNames, KeyParts, RecordRun, make_entry};
+use crate::guarded::{Covariant, guard};
 use crate::place::PlaceError;
 use crate::run::RunError;
 use crate::seam::FrontEnd;
@@ -57,12 +59,12 @@ pub const ENDER_NAME: &str = "the thread-local ender";
 
 /// The run's numbering of its thread-locals: `order[i]` is the thread-local of index `i`.
 pub(crate) struct TlsVars {
-    order: Vec<ItemKey, Global>,
+    order: Covariant<'static, CapVec<ItemKey>>,
 }
 
 impl TlsVars {
     pub(crate) fn new() -> TlsVars {
-        TlsVars { order: Vec::new_in(Global) }
+        TlsVars { order: Covariant::new(CapVec::new(), Alloc::global()) }
     }
 
     /// How many thread-locals are numbered: the descriptor's `count` once
@@ -87,7 +89,9 @@ impl TlsVars {
         if next >= index::CAP {
             return Err(cap);
         }
-        self.order.push(key);
+        with alloc = self.order.get().1 {
+            self.order.push(key);
+        }
         u32::try_from(next).map_err(|_| RunError::TlsCap { thread_local: key, cap: index::CAP })
     }
 
@@ -101,19 +105,22 @@ impl TlsVars {
         program: &P,
         values: &[(ItemKey, DataRecord<Global>)],
     ) -> Result<(DataRecord<Global>, Vec<(ItemKey, DataRecord<Global>), Global>), RunError> {
-        let mut found: Vec<(ItemKey, &DataRecord<Global>), Global> = Vec::new_in(Global);
-        for (key, record) in values.iter().chain(program.static_records()) {
-            if program.static_item(*key).is_some_and(|s| s.thread_local) {
-                found.push((*key, record));
+        let alloc = Alloc::global();
+        let mut found = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            for (key, record) in values.iter().chain(program.static_records()) {
+                if program.static_item(*key).is_some_and(|s| s.thread_local) {
+                    found.0.push((*key, record));
+                }
             }
         }
-        found.sort_unstable_by_key(|f| f.0);
-        for pair in found.windows(2) {
+        found.0.sort_unstable_by_key(|f| f.0);
+        for pair in found.0.windows(2) {
             if pair[0].0 == pair[1].0 {
                 return Err(data_error(DataError::Twice { static_: pair[0].0 }));
             }
         }
-        self.parts_of(&found)
+        self.parts_of(found.0.as_slice())
     }
 
     /// [`image_parts`](TlsVars::image_parts) over the thread-locals' records, sorted by key and
@@ -194,13 +201,6 @@ fn template_of(key: ItemKey, record: &DataRecord<Global>) -> Result<DataRecord<G
     Ok(out)
 }
 
-/// Linux's root: this launcher's own thread-local, at the same offset from `tpidr_el0` on every
-/// thread (the launcher is the executable, so its thread-locals are in the static TLS block).
-/// The getter stores a thread's table pointer here (the descriptor's `root` has `ROOT_OWN`).
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-#[thread_local]
-static ROOT: Cell<*mut u8> = Cell::new(core::ptr::null_mut());
-
 /// The descriptor's `root` word: macOS `key * 8` (the key's TSD slot from `tpidrro_el0 & !7`,
 /// rule 45, pinned by blaze-emit's `the_direct_tsd_read_equals_pthread_getspecific`).
 #[cfg(target_os = "macos")]
@@ -211,24 +211,23 @@ fn root_word(key: u64) -> Result<u64, PlaceError> {
     }
 }
 
-/// The descriptor's `root` word: Linux `&ROOT - tpidr_el0`, with `ROOT_OWN` set (the getter
-/// stores the root itself).
+/// The descriptor's `root` word: Linux AArch64 static `PT_TLS` hosted-run slot offset from
+/// `tpidr_el0` with `ROOT_OWN` set (shared with `blaze-launch-rt`).
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn root_word(_key: u64) -> Result<u64, PlaceError> {
-    let tp: u64;
-    // SAFETY: reading `tpidr_el0` has no effect; EL0 may read it on Linux, where it is the
-    // thread pointer the static TLS block is addressed from.
-    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags)) };
-    let offset = (ROOT.as_ptr() as u64).wrapping_sub(tp);
-    // The access sequence clears bit 63 to read the offset: an offset using it cannot be said.
-    if offset & index::ROOT_OWN != 0 {
-        return Err(PlaceError::TlsRoot { offset });
-    }
-    Ok(offset | index::ROOT_OWN)
+    blaze_launch_rt::run_mode::linux_aarch64_hosted_tls_root().map_err(|offset| PlaceError::TlsRoot { offset })
 }
 
-/// Any other system: the access sequence is AArch64's on macOS or Linux only.
-#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
+/// The descriptor's `root` word: Linux x86-64 static `PT_TLS` hosted-run slot offset from
+/// `fs:[0]` (negative: the static TLS block is below the thread pointer) with `ROOT_OWN` set
+/// (shared with `blaze-launch-rt`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn root_word(_key: u64) -> Result<u64, PlaceError> {
+    blaze_launch_rt::run_mode::linux_x86_64_hosted_tls_root().map_err(|offset| PlaceError::TlsRoot { offset })
+}
+
+/// Any other Unix system: the access sequence is AArch64's on macOS or Linux, and x86-64's on Linux.
+#[cfg(all(unix, not(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))))]
 fn root_word(_key: u64) -> Result<u64, PlaceError> {
     Err(PlaceError::NotThisMachine)
 }
@@ -237,6 +236,7 @@ fn root_word(_key: u64) -> Result<u64, PlaceError> {
 /// the function at `ender` (the ender's slot thunk) as the key's destructor, then writes the
 /// descriptor's `root`. Called once on the control thread after placement and before the
 /// entry runs, so no thread of the program reads the descriptor yet.
+#[cfg(unix)]
 pub fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     let Ok(ender) = usize::try_from(ender) else { return Err(PlaceError::NoEnder) };
     if ender == 0 || desc == 0 || desc % 8 != 0 {
@@ -251,33 +251,23 @@ pub fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     // call: the C function `fn(t: *mut Table)` blaze-build's `tls::index::ender` built. One
     // pointer argument, no result: the ABI of pthread's destructor type.
     let destructor: PthreadDtor = unsafe { core::ptr::read((&raw const ender).cast::<PthreadDtor>()) };
-    #[cfg(target_os = "macos")]
     let key_at = (desc + index::DESC_KEY as u64) as *mut blaze_sys::posix::thread::pthread_key_t;
-    #[cfg(not(target_os = "macos"))]
-    let key_at = (desc + index::DESC_KEY as u64) as *mut libc::pthread_key_t;
     // SAFETY: `desc` is the descriptor static in the image `load_statics` wrote, 8-aligned
     // (checked above), its `key` word 8 bytes; `pthread_key_t` (4 bytes on Linux, 8 on macOS)
     // fits in it, the rest of the word left zero as the image wrote it.
-    #[cfg(target_os = "macos")]
-    let key = match blaze_sys::posix::thread::key_create(Some(destructor)) {
-        Ok(key) => { unsafe { key_at.write(key) }; key }
-        Err(error) => return Err(PlaceError::TlsKey { errno: i32::from(error.raw()) }),
-    };
-    #[cfg(not(target_os = "macos"))]
     let key = {
-        let errno = unsafe { libc::pthread_key_create(key_at, Some(destructor)) };
-        if errno != 0 { return Err(PlaceError::TlsKey { errno }); }
+        let errno = unsafe { blaze_sys::posix::thread::pthread_key_create(key_at, Some(destructor)) };
+        if errno != 0 {
+            return Err(PlaceError::TlsKey { errno });
+        }
+        // SAFETY: written just above by `pthread_key_create`.
         unsafe { key_at.read() }
     };
-    // SAFETY: written just above by `pthread_key_create`.
     let root = match root_word(u64::from(key)) {
         Ok(root) => root,
         Err(error) => {
             // SAFETY: the key was created above and no thread has a value under it yet.
-            #[cfg(target_os = "macos")]
-            { let _ = blaze_sys::posix::thread::key_delete(key); }
-            #[cfg(not(target_os = "macos"))]
-            { unsafe { libc::pthread_key_delete(key) }; }
+            unsafe { blaze_sys::posix::thread::pthread_key_delete(key) };
             return Err(error);
         }
     };
@@ -286,6 +276,12 @@ pub fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     // this write by `pthread_create`).
     unsafe { ((desc + index::DESC_ROOT as u64) as *mut u64).write(root) };
     Ok(())
+}
+
+/// Non-Unix targets: indexed TLS descriptors require the Unix pthread/TP sequence.
+#[cfg(not(unix))]
+pub fn create_key(_desc: u64, _ender: u64) -> Result<(), PlaceError> {
+    Err(PlaceError::NotThisMachine)
 }
 
 /// The program's thread-local ender function: one a program.

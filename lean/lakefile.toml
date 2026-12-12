@@ -1,8 +1,8 @@
-# blaze's Lean side (docs/v2/plan/design/formal-verification.md): the library the models are
+# blaze's Lean side (docs/plan/design/formal-verification.md): the library the models are
 # written against, the checked-in models the golden tests hold to the translator's output, and
 # the proofs that live beside each crate's `src/`. No dependency: core Lean only.
 name = "blaze"
-defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd"]
+defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64"]
 
 # The library (`Blaze.Result`, `Blaze.Scalar`, `Blaze.Slice`, `Blaze.Std`), the semantics of MIR
 # (`Blaze.Mir.*`: syntax, values, `step`, `run`, the proved passes) and their tests.
@@ -29,15 +29,14 @@ globs = ["BlazeMir.+"]
 name = "BlazeValidated"
 globs = ["BlazeValidated.+"]
 
-# blaze-graph's proofs, beside its `src/`.
+# blaze-graph's proofs (fnv1a_from model & MIR agreement over lean/BlazeModel/blaze_graph).
 [[lean_lib]]
 name = "BlazeGraph"
-srcDir = "../crates/blaze-graph/lean"
 globs = ["BlazeGraph.+"]
 
 # blaze-core's proofs, beside its `src/`: over the models of its own functions, which the deleted
 # hir-ty-lean emitted from the crate's source (lean/BlazeModel/blaze_core). When `blaze prove` is the gate, the models are its outputs
-# and this library goes (docs/v2/plan/design/proofs-for-sans-io.md, section 5).
+# and this library goes (docs/plan/design/proofs-for-sans-io.md, section 5).
 [[lean_lib]]
 name = "BlazeCore"
 srcDir = "../crates/blaze-core/lean"
@@ -49,12 +48,29 @@ name = "BlazeStd"
 srcDir = "../crates/blaze-std/lean"
 globs = ["BlazeStd.+"]
 
-# The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/v2/lean_differential.py.
+# Machine-checked Safe-Rust core extension proofs (partial-borrow views, lexical regions,
+# `&out T` definite-init, `#[blaze::linear]` + `DropWith<C>`, and unified `safe_rust_no_escape`).
+[[lean_lib]]
+name = "BlazeSafety"
+globs = ["BlazeSafety.+"]
+
+# Machine-checked `blaze-lir` optimization refinement proofs (Alive2-in-Lean: BCE, loop versioning,
+# disjoint `Soa` slabs, guarded PIC devirt, and 64-bit bitvector `egraph` identities).
+[[lean_lib]]
+name = "BlazeLir"
+globs = ["BlazeLir.+"]
+
+# Bare-metal Armv8-A (AArch64) backend formal verification (decoder, encoders, Sota refinement, safety, zero-TCB binary verifier).
+[[lean_lib]]
+name = "BlazeAarch64"
+globs = ["BlazeAarch64.*"]
+
+# The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/lean_differential.py.
 [[lean_exe]]
 name = "fnv1a_model"
 root = "Blaze.Tests.Fnv1aMain"
 
-# The semantics of MIR over the embedded golden bodies, for harness/v2/mir_semantics.py.
+# The semantics of MIR over the embedded golden bodies, for harness/mir_semantics.py.
 [[lean_exe]]
 name = "mir_run"
 root = "Blaze.Mir.Main"

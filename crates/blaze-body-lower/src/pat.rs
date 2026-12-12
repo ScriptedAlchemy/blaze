@@ -18,7 +18,9 @@ use blaze_body::{
     BinOp as BBin, Block, BlockKind, BorrowKind, ConstDecl, ConstKind, Local, LocalDecl, LocalKind, Operand, Place,
     Proj, Role, Span, StmtKind, Value,
 };
-use blaze_own::Vec;
+use blaze_own::Alloc;
+
+use crate::guarded::Scratch;
 use blaze_typeck::{
     Def, Expr, ExprId, FloatTy, IntTy, ItemKey, Lit, List, Mutbl, Name, PNode, PTy, Pat, PatId, UintTy, UnionPat,
 };
@@ -37,9 +39,9 @@ const EMPTY_LIST: List = List { start: 0, len: 0 };
 /// One or-pattern choice during expansion: `(or_pat, chosen_alt_index, total_alts)`.
 type OrChoice = (PatId, u32, u32);
 
-impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
+impl<'a, F: BodyFacts, A: Allocator + Copy> Lower<'a, '_, '_, '_, F, A> {
     /// A binding's local, its storage begun.
-    pub(crate) fn binding_local(&mut self, p: PatId, ty: PTy) -> Result<(Local, Place), LowerError> {
+    pub(crate) fn binding_local(&mut self, p: PatId, ty: PTy) -> Result<(Local, Place), LowerError> using alloc: Alloc<'a> {
         let mutbl = match self.pat(p)? {
             Pat::Bind { ann, .. } if ann.mutable => Mutbl::Mut,
             _ => Mutbl::Not,
@@ -96,12 +98,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// The fields of variant `variant` of `adt` at `place`: through `Downcast` for an enum; a
-    /// field of a type with a `Drop` impl is marked.
+    /// field of a type with a `Drop` impl is marked. Unions share offset 0 without a discriminant.
     fn variant_base(&mut self, adt: ItemKey, variant: u32, place: Place, p: PatId) -> Result<(Place, bool), LowerError> {
         let f = self.adt_facts(adt, At::Pat(p))?;
-        if f.union {
-            return self.refuse_pat(Construct::Union, p);
-        }
         if f.is_enum {
             Ok((self.b.project(place, Proj::Downcast(variant)), f.drop_impl))
         } else {
@@ -111,9 +110,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// Each sub-pattern of a positional list (`elems`, a `..` at `rest`) over `n` fields, with
     /// its field index.
-    fn positional(&self, elems: List, rest: Option<u32>, n: u32, p: PatId) -> Result<Vec<(u32, PatId), A>, LowerError> {
+    fn positional(&self, elems: List, rest: Option<u32>, n: u32, p: PatId) -> Result<Scratch<'a, (u32, PatId)>, LowerError> using alloc: Alloc<'a> {
         let subs = self.pats_in(elems, p)?;
-        let mut out = Vec::new_in(self.alloc);
+        let mut out = Scratch::new();
         let len = subs.len() as u32;
         if len > n {
             return self.refuse_pat(Construct::Malformed, p);
@@ -131,13 +130,13 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// The fields a tuple, tuple struct or struct pattern names, each with its index, its
     /// sub-pattern and its type; and the base place their projections start from.
-    fn sub_fields(&mut self, p: PatId, place: Place, ty: PTy) -> Result<(Place, bool, Vec<(u32, PatId, PTy), A>), LowerError> {
-        let mut out = Vec::new_in(self.alloc);
+    fn sub_fields(&mut self, p: PatId, place: Place, ty: PTy) -> Result<(Place, bool, Scratch<'a, (u32, PatId, PTy)>), LowerError> using alloc: Alloc<'a> {
+        let mut out = Scratch::new();
         match self.pat(p)? {
             Pat::Tuple { elems, rest } => {
                 let PNode::Tuple(l) = self.node(ty, At::Pat(p))? else { return self.refuse_pat(Construct::Malformed, p) };
                 let tys = self.list(l, At::Pat(p))?;
-                for (i, s) in self.positional(elems, rest, tys.len() as u32, p)? {
+                for &(i, s) in self.positional(elems, rest, tys.len() as u32, p)?.iter() {
                     let Some(&ft) = tys.get(i as usize) else {
                         return self.refuse_pat(Construct::Malformed, p);
                     };
@@ -149,7 +148,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 let (adt, variant) = self.ctor_of(p)?;
                 let Some(n) = self.facts.field_count(adt, variant) else { return self.refuse_pat(Construct::UnknownField, p) };
                 let (base, marked) = self.variant_base(adt, variant, place, p)?;
-                for (i, s) in self.positional(elems, rest, n, p)? {
+                for &(i, s) in self.positional(elems, rest, n, p)?.iter() {
                     out.push((i, s, self.field_ty_of(s)?));
                 }
                 Ok((base, marked, out))
@@ -192,7 +191,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// The tests of pattern `p` against `place` (of type `ty`) in the open block; a failed test
     /// goes to `fail`; on success the open block is where the pattern matched. `e` is the
     /// expression the tests are made for (their scratch locals name it).
-    pub(crate) fn test_pat(&mut self, p: PatId, place: Place, ty: PTy, fail: Block, e: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn test_pat(&mut self, p: PatId, place: Place, ty: PTy, fail: Block, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.test_pat_opt(p, place, ty, fail, e, None)
     }
 
@@ -204,7 +203,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         fail: Block,
         e: ExprId,
         choice: Option<&[OrChoice]>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.depth += 1;
         if self.depth > crate::MOST_DEPTH {
             return self.refuse_pat(Construct::Depth, p);
@@ -222,7 +221,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         fail: Block,
         e: ExprId,
         choice: Option<&[OrChoice]>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let (place, ty) = self.peel(p, place, ty)?;
         let span = self.pat_span(p);
         match self.pat(p)? {
@@ -272,13 +271,13 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     let PNode::Union(dst_l) = self.node(dst_ty, At::Pat(p))? else {
                         return self.refuse_pat(Construct::Malformed, p);
                     };
-                    let mut src_members: Vec<PTy, A> = Vec::new_in(self.alloc);
+                    let mut src_members: Scratch<'a, PTy> = Scratch::new();
                     src_members.extend_from_slice(self.list(src_l, At::Pat(p))?);
-                    let mut dst_members: Vec<PTy, A> = Vec::new_in(self.alloc);
+                    let mut dst_members: Scratch<'a, PTy> = Scratch::new();
                     dst_members.extend_from_slice(self.list(dst_l, At::Pat(p))?);
-                    let mut matching: Vec<u32, A> = Vec::new_in(self.alloc);
+                    let mut matching: Scratch<'a, u32> = Scratch::new();
                     for (i_idx, &sm) in src_members.iter().enumerate() {
-                        if dst_members.scan_for(&sm).is_some() {
+                        if dst_members.contains(&sm) {
                             let Ok(i) = u32::try_from(i_idx) else { return self.refuse_pat(Construct::Malformed, p) };
                             matching.push(i);
                         }
@@ -293,7 +292,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                         let discr = self.scratch(e, dty);
                         self.b.assign(discr, Value::Discriminant(place), span);
                         let ok = self.b.new_block(BlockKind::Normal);
-                        let mut cases_vec: Vec<(u128, Block), A> = Vec::new_in(self.alloc);
+                        let mut cases_vec: Scratch<'a, (u128, Block)> = Scratch::new();
                         for &i in matching.iter() {
                             cases_vec.push((u128::from(i), ok));
                         }
@@ -332,7 +331,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     }
                     Lit::Float(_) => self.test_float_pat(p, negated, place, ty, fail, e, span),
                     Lit::Str | Lit::ByteStr(_) => self.test_str_pat(p, matches!(l, Lit::ByteStr(_)), place, ty, fail, e, span),
-                    Lit::CStr => self.refuse_pat(Construct::ValuePattern, p),
+                    Lit::CStr => self.test_cstr_pat(p, place, ty, fail, e, span),
                 }
             }
             Pat::Path(_) => match self.pat_def(p) {
@@ -405,7 +404,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         fail: Block,
         e: ExprId,
         span: Span,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let Some(mut bits) = self.facts.float_pat(p) else {
             return self.refuse_pat(Construct::ValuePattern, p);
         };
@@ -442,11 +441,11 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         fail: Block,
         e: ExprId,
         span: Span,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let Some(bytes) = self.facts.str_pat(p) else {
             return self.refuse_pat(Construct::ValuePattern, p);
         };
-        let mut owned_bytes: Vec<u8, A> = Vec::with_capacity_in(bytes.len(), self.alloc);
+        let mut owned_bytes: Scratch<'a, u8> = Scratch::with_capacity(bytes.len());
         owned_bytes.extend_from_slice(bytes);
         let (seq_place, wide) = match self.node(ty, At::Pat(p))? {
             PNode::Ref(_, inner) => match self.node(inner, At::Pat(p))? {
@@ -483,6 +482,38 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         Ok(())
     }
 
+    /// Tests a C-string literal pattern (`c"..."`) against `place` (`&CStr`): emits a canonical
+    /// `ConstKind::CStr` constant and tests equality (`==`).
+    fn test_cstr_pat(
+        &mut self,
+        p: PatId,
+        place: Place,
+        ty: PTy,
+        fail: Block,
+        e: ExprId,
+        span: Span,
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
+        let Some(bytes) = self.facts.str_pat(p) else {
+            return self.refuse_pat(Construct::ValuePattern, p);
+        };
+        let c = if bytes.last() == Some(&0) && !bytes.get(..bytes.len().saturating_sub(1)).is_some_and(|h| h.contains(&0)) {
+            self.b.new_c_str(bytes, ty)
+        } else {
+            let mut nul = Scratch::with_capacity(bytes.len() + 1);
+            nul.extend_from_slice(bytes);
+            nul.push(0);
+            self.b.new_c_str(&nul, ty)
+        };
+        let bool_ty = self.bool_ty(At::Pat(p))?;
+        let eq = self.scratch(e, bool_ty);
+        self.b.assign(eq, Value::Binary { op: BBin::Eq, lhs: Operand::Copy(place), rhs: Operand::Const(c) }, span);
+        let ok = self.b.new_block(BlockKind::Normal);
+        let cases = self.b.cases(&[(0, fail)]);
+        self.b.terminate(StmtKind::Switch { on: Operand::Move(eq), cases, otherwise: ok }, span);
+        self.b.start(ok);
+        Ok(())
+    }
+
     /// Tests a scalar `const` item path pattern (`const K: i32 = ...;`) against `place`.
     fn test_const_pat(
         &mut self,
@@ -493,7 +524,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         fail: Block,
         e: ExprId,
         span: Span,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let scalar = matches!(
             self.node(ty, At::Pat(p))?,
             PNode::Int(_) | PNode::Uint(_) | PNode::Bool | PNode::Char | PNode::Float(_)
@@ -514,8 +545,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Whether pattern `root` introduces any `Pat::Bind`.
-    fn pat_has_bindings(&self, root: PatId) -> Result<bool, LowerError> {
-        let mut work: Vec<PatId, A> = Vec::new_in(self.alloc);
+    fn pat_has_bindings(&self, root: PatId) -> Result<bool, LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, PatId> = Scratch::new();
         work.push(root);
         let mut steps = 0u32;
         while let Some(q) = work.pop() {
@@ -572,7 +603,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         ty: PTy,
         fail: Block,
         e: ExprId,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.pat_span(p);
         let bool_ty = self.bool_ty(At::Pat(p))?;
         if let Some(lp) = lo {
@@ -605,7 +636,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         elems: List,
         rest: Option<u32>,
         ty: PTy,
-    ) -> Result<(bool, u32, Vec<(Proj, PatId, PTy), A>), LowerError> {
+    ) -> Result<(bool, u32, Scratch<'a, (Proj, PatId, PTy)>), LowerError> using alloc: Alloc<'a> {
         let (is_slice, elem_ty) = match self.node(ty, At::Pat(p))? {
             PNode::Slice(t) => (true, t),
             PNode::Array(t, _) => (false, t),
@@ -614,7 +645,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         let subs = self.pats_in(elems, p)?;
         let Ok(len) = u32::try_from(subs.len()) else { return self.refuse_pat(Construct::Malformed, p) };
         let min_length = if rest.is_some() { len.saturating_sub(1) } else { len };
-        let mut out: Vec<(Proj, PatId, PTy), A> = Vec::with_capacity_in(subs.len(), self.alloc);
+        let mut out: Scratch<'a, (Proj, PatId, PTy)> = Scratch::with_capacity(subs.len());
         for (idx, &sub) in subs.iter().enumerate() {
             let Ok(i) = u32::try_from(idx) else { return self.refuse_pat(Construct::Malformed, sub) };
             match rest {
@@ -647,7 +678,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         fail: Block,
         e: ExprId,
         choice: Option<&[OrChoice]>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.pat_span(p);
         let (is_slice, min_length, parts) = self.slice_elems(p, elems, rest, ty)?;
         if is_slice {
@@ -689,7 +720,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// The test that `place` holds variant `variant` of `adt`: none for a struct; for an enum,
     /// `switch` on its discriminant.
-    fn variant_test(&mut self, adt: ItemKey, variant: u32, place: Place, fail: Block, p: PatId, e: ExprId) -> Result<(), LowerError> {
+    fn variant_test(&mut self, adt: ItemKey, variant: u32, place: Place, fail: Block, p: PatId, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if !self.adt_facts(adt, At::Pat(p))?.is_enum {
             return Ok(());
         }
@@ -708,8 +739,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// Whether `p` matches every value of its type (no literal, range, slice, or enum variant
     /// test).
-    fn irrefutable(&self, p: PatId) -> Result<bool, LowerError> {
-        let mut work: Vec<PatId, A> = Vec::new_in(self.alloc);
+    fn irrefutable(&self, p: PatId) -> Result<bool, LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, PatId> = Scratch::new();
         work.push(p);
         let mut steps = 0u32;
         while let Some(q) = work.pop() {
@@ -779,7 +810,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// The bindings of irrefutable pattern `p` (a `let`, a parameter) from `place`.
-    pub(crate) fn bind_irrefutable(&mut self, p: PatId, place: Place, ty: PTy, out: &mut Vec<Binding, A>) -> Result<(), LowerError> {
+    pub(crate) fn bind_irrefutable(&mut self, p: PatId, place: Place, ty: PTy, out: &mut Scratch<'a, Binding>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if !self.irrefutable(p)? {
             return self.refuse_pat(Construct::Refutable, p);
         }
@@ -789,7 +820,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// The bindings of pattern `p` from `place` (of type `ty`), already tested: each binding's
     /// storage begun and its value moved, copied or borrowed in, in the order the pattern
     /// writes them; `out` gets them to schedule.
-    pub(crate) fn bind_pat(&mut self, p: PatId, place: Place, ty: PTy, out: &mut Vec<Binding, A>) -> Result<(), LowerError> {
+    pub(crate) fn bind_pat(&mut self, p: PatId, place: Place, ty: PTy, out: &mut Scratch<'a, Binding>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.bind_pat_opt(p, place, ty, out, None, None)
     }
 
@@ -798,10 +829,10 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         p: PatId,
         place: Place,
         ty: PTy,
-        out: &mut Vec<Binding, A>,
+        out: &mut Scratch<'a, Binding>,
         choice: Option<&[OrChoice]>,
         existing: Option<&[(Name, Place)]>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         self.depth += 1;
         if self.depth > crate::MOST_DEPTH {
             return self.refuse_pat(Construct::Depth, p);
@@ -816,15 +847,21 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         p: PatId,
         place: Place,
         ty: PTy,
-        out: &mut Vec<Binding, A>,
+        out: &mut Scratch<'a, Binding>,
         choice: Option<&[OrChoice]>,
         existing: Option<&[(Name, Place)]>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let (place, ty) = self.peel(p, place, ty)?;
         let span = self.pat_span(p);
         match self.pat(p)? {
             Pat::Missing => self.refuse_pat(Construct::Malformed, p),
-            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => Ok(()),
+            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } => Ok(()),
+            Pat::Path(_) => {
+                if matches!(self.pat_def(p), Some(Def::Ctor { .. } | Def::Adt(_))) {
+                    self.consume_linear_shell(p, place, ty, span)?;
+                }
+                Ok(())
+            }
             Pat::Bind { ann, name, sub, .. } => {
                 let lt = self.local_ty(p)?;
                 match self.ck.union_pat_of(p) {
@@ -921,6 +958,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     let fp = self.b.project_marked(base, Proj::Field { index, ty: fty }, marked);
                     self.bind_pat_opt(s, fp, fty, out, choice, existing)?;
                 }
+                if matches!(self.pat(p)?, Pat::TupleStruct { .. } | Pat::Struct { .. }) {
+                    self.consume_linear_shell(p, place, ty, span)?;
+                }
                 Ok(())
             }
             Pat::Or { alts } => {
@@ -956,6 +996,81 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         }
     }
 
+    /// Consumes the linear shell of `place` (of type `ty`) after by-value destructuring of a
+    /// `#[blaze::linear]` ADT (`let Buf { id } = self;`, `let Token = t;`) when `place` is not
+    /// behind a `Deref` and `p` contains no `ref` / `ref mut` sub-bindings.
+    ///
+    /// Moving `place` into an unscheduled dead-on-birth shell temp tells `blaze-flow::moves::inits`
+    /// that `place` is uninitialized on all subsequent normal and unwind paths even when all
+    /// fields are `Copy` or unit, preventing recursive or spurious `DropWith<C>` elaboration.
+    fn consume_linear_shell(&mut self, p: PatId, place: Place, ty: PTy, span: Span) -> Result<(), LowerError> using alloc: Alloc<'a> {
+        let PNode::Adt(adt, _) = self.node(ty, At::Pat(p))? else {
+            return Ok(());
+        };
+        if !self.facts.adt_is_linear(adt) || self.b.place_behind_deref(place) || self.pat_has_by_ref(p, 0)? {
+            return Ok(());
+        }
+        let canon_ty = self.canonical_ty(ty, At::Pat(p))?;
+        let shell = self.b.new_local(LocalDecl {
+            ty: canon_ty,
+            kind: LocalKind::Temp(self.body.root, Role::Value),
+            mutbl: Mutbl::Not,
+        });
+        let shell_p = self.b.local_place(shell);
+        self.b.push(StmtKind::StorageLive(shell), span);
+        self.b.assign(shell_p, Value::Use(Operand::Move(place)), span);
+        self.b.push(StmtKind::StorageDead(shell), span);
+        Ok(())
+    }
+
+    fn pat_has_by_ref(&self, p: PatId, depth: u32) -> Result<bool, LowerError> {
+        if depth > 64 {
+            return Ok(true);
+        }
+        match self.pat(p)? {
+            Pat::Bind { ann, sub, .. } => {
+                if ann.by_ref.is_some() {
+                    return Ok(true);
+                }
+                let lt = self.local_ty(p)?;
+                let pt = self.pat_ty(p)?;
+                if lt != pt && matches!(self.node(lt, At::Pat(p))?, PNode::Ref(..)) {
+                    return Ok(true);
+                }
+                match sub {
+                    Some(s) => self.pat_has_by_ref(s, depth + 1),
+                    None => Ok(false),
+                }
+            }
+            Pat::Ref { .. } => Ok(true),
+            Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
+                for &s in self.pats_in(elems, p)? {
+                    if self.pat_has_by_ref(s, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                for fp in self.field_pats_in(fields, p)? {
+                    if self.pat_has_by_ref(fp.pat, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Pat::Or { alts } => {
+                for &a in self.pats_in(alts, p)? {
+                    if self.pat_has_by_ref(a, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Creates binding `p`'s local of type `lt` (or reuses its pre-allocated or-pattern local
     /// from `existing`) and assigns or borrows `source` into it.
     fn bind_value(
@@ -966,9 +1081,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         lt: PTy,
         by_ref: Option<Mutbl>,
         span: Span,
-        out: &mut Vec<Binding, A>,
+        out: &mut Scratch<'a, Binding>,
         existing: Option<&[(Name, Place)]>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let lp = match existing.and_then(|map| map.iter().find(|&&(n, _)| n == name).map(|&(_, lp)| lp)) {
             Some(lp) => lp,
             None => {
@@ -997,8 +1112,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// `let p;`: each binding's storage begun, nothing written.
-    pub(crate) fn declare_uninit(&mut self, p: PatId, out: &mut Vec<Binding, A>) -> Result<(), LowerError> {
-        let mut work: Vec<PatId, A> = Vec::new_in(self.alloc);
+    pub(crate) fn declare_uninit(&mut self, p: PatId, out: &mut Scratch<'a, Binding>) -> Result<(), LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, PatId> = Scratch::new();
         work.push(p);
         let mut steps = 0u32;
         while let Some(cur) = work.pop() {
@@ -1032,8 +1147,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Whether `root` contains a `Pat::Or` that introduces at least one binding.
-    fn pat_has_binding_or(&self, root: PatId) -> Result<bool, LowerError> {
-        let mut work: Vec<PatId, A> = Vec::new_in(self.alloc);
+    fn pat_has_binding_or(&self, root: PatId) -> Result<bool, LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, PatId> = Scratch::new();
         work.push(root);
         let mut steps = 0u32;
         while let Some(q) = work.pop() {
@@ -1061,9 +1176,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// Each distinct binding name in `root`, paired with its first `Pat::Bind` in source order
     /// (pre-order, left to right): the one local every or-alternative stores into.
-    fn first_binds(&self, root: PatId) -> Result<Vec<(Name, PatId), A>, LowerError> {
-        let mut out: Vec<(Name, PatId), A> = Vec::new_in(self.alloc);
-        let mut work: Vec<PatId, A> = Vec::new_in(self.alloc);
+    fn first_binds(&self, root: PatId) -> Result<Scratch<'a, (Name, PatId)>, LowerError> using alloc: Alloc<'a> {
+        let mut out: Scratch<'a, (Name, PatId)> = Scratch::new();
+        let mut work: Scratch<'a, PatId> = Scratch::new();
         work.push(root);
         let mut steps = 0u32;
         while let Some(q) = work.pop() {
@@ -1102,10 +1217,10 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// Completes `choice` with the or-patterns met in `root` in pre-order (entering only the
     /// chosen alternative of each `Pat::Or`).
-    fn choose_or(&self, root: PatId, choice: &mut Vec<OrChoice, A>) -> Result<(), LowerError> {
+    fn choose_or(&self, root: PatId, choice: &mut Scratch<'a, OrChoice>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let kept = choice.len();
         let mut met = 0usize;
-        let mut work: Vec<PatId, A> = Vec::new_in(self.alloc);
+        let mut work: Scratch<'a, PatId> = Scratch::new();
         work.push(root);
         let mut steps = 0u32;
         while let Some(q) = work.pop() {
@@ -1156,7 +1271,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Advances `choice` to the next or-free expansion; returns `false` after the last one.
-    fn advance_or(choice: &mut Vec<OrChoice, A>) -> bool {
+    fn advance_or(choice: &mut Scratch<'a, OrChoice>) -> bool using alloc: Alloc<'a> {
         while let Some((p, j, n)) = choice.pop() {
             if j + 1 < n {
                 choice.push((p, j + 1, n));
@@ -1178,15 +1293,15 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         ty: PTy,
         fail: Block,
         e: ExprId,
-        out: &mut Vec<Binding, A>,
-    ) -> Result<(), LowerError> {
+        out: &mut Scratch<'a, Binding>,
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if !self.pat_has_binding_or(pat)? {
             self.test_pat(pat, place, ty, fail, e)?;
             return self.bind_pat(pat, place, ty, out);
         }
         let span = self.pat_span(pat);
         let firsts = self.first_binds(pat)?;
-        let mut map: Vec<(Name, Place), A> = Vec::with_capacity_in(firsts.len(), self.alloc);
+        let mut map: Scratch<'a, (Name, Place)> = Scratch::with_capacity(firsts.len());
         for &(name, first_pat) in firsts.iter() {
             let lt = self.local_ty(first_pat)?;
             let (local, lp) = self.binding_local(first_pat, lt)?;
@@ -1197,7 +1312,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         }
         let matched = self.b.new_block(BlockKind::Normal);
         let all_fail = self.b.new_block(BlockKind::Normal);
-        let mut choice: Vec<OrChoice, A> = Vec::new_in(self.alloc);
+        let mut choice: Scratch<'a, OrChoice> = Scratch::new();
         let mut n = 0u32;
         loop {
             self.choose_or(pat, &mut choice)?;
@@ -1224,10 +1339,119 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         Ok(())
     }
 
-    /// `match scrutinee { arms }` into `dest`, arm by arm (the module's rule). An arm's guard
-    /// runs with its bindings made (each must be `Copy`: a guard over a by-move binding is
-    /// refused) and the scrutinee shallowly borrowed, so the guard cannot change what matched.
-    pub(crate) fn match_into(&mut self, dest: Place, e: ExprId, scrutinee: ExprId, arms: List) -> Result<(), LowerError> {
+    /// Whether pattern `root` has any by-value binding whose type is not `Copy`.
+    fn pat_has_move_binding(&self, root: PatId) -> Result<bool, LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, PatId> = Scratch::new();
+        work.push(root);
+        let mut steps = 0u32;
+        while let Some(q) = work.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return self.refuse_pat(Construct::Bound, root);
+            }
+            match self.pat(q)? {
+                Pat::Bind { ann, sub, .. } => {
+                    let lt = self.local_ty(q)?;
+                    let pt = self.pat_ty(q)?;
+                    let by_value = ann.by_ref.is_none() && lt == pt;
+                    if by_value && !self.is_copy(lt, At::Pat(q))? {
+                        return Ok(true);
+                    }
+                    if let Some(s) = sub {
+                        work.push(s);
+                    }
+                }
+                Pat::Ref { inner, .. } => work.push(inner),
+                Pat::Tuple { elems, .. }
+                | Pat::TupleStruct { elems, .. }
+                | Pat::Slice { elems, .. }
+                | Pat::Or { alts: elems } => work.extend_from_slice(self.pats_in(elems, q)?),
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    for fp in self.field_pats_in(fields, q)? {
+                        work.push(fp.pat);
+                    }
+                }
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Binds pattern `root` in-place to its scrutinee sub-places for guard evaluation without
+    /// moving any non-`Copy` values out of `place` (so a failed guard leaves the scrutinee intact
+    /// for subsequent arms).
+    fn bind_in_place_for_guard(
+        &mut self,
+        root: PatId,
+        root_place: Place,
+        root_ty: PTy,
+        out: &mut Scratch<'a, Binding>,
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, (PatId, Place, PTy)> = Scratch::new();
+        work.push((root, root_place, root_ty));
+        let mut steps = 0u32;
+        while let Some((p, raw_place, raw_ty)) = work.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                return self.refuse_pat(Construct::Bound, root);
+            }
+            let (place, ty) = self.peel(p, raw_place, raw_ty)?;
+            let span = self.pat_span(p);
+            match self.pat(p)? {
+                Pat::Missing => return self.refuse_pat(Construct::Malformed, p),
+                Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Bind { ann, name, sub, .. } => {
+                    let lt = self.local_ty(p)?;
+                    let by_ref = match ann.by_ref {
+                        Some(m) => Some(m),
+                        None if lt != ty => match self.node(lt, At::Pat(p))? {
+                            PNode::Ref(m, inner) if inner == ty => Some(m),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    if let Some(m) = by_ref {
+                        self.bind_value(p, name, place, lt, Some(m), span, out, None)?;
+                    } else {
+                        self.bind(p, place);
+                    }
+                    if let Some(s) = sub {
+                        work.push((s, place, ty));
+                    }
+                }
+                Pat::Ref { inner, .. } => {
+                    let it = self.pointee(ty, At::Pat(p))?;
+                    let ip = self.b.project(place, Proj::Deref);
+                    work.push((inner, ip, it));
+                }
+                Pat::Tuple { .. } | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Record { .. } => {
+                    let (base, marked, subs) = self.sub_fields(p, place, ty)?;
+                    for &(index, s, fty) in subs.iter().rev() {
+                        let fp = self.b.project_marked(base, Proj::Field { index, ty: fty }, marked);
+                        work.push((s, fp, fty));
+                    }
+                }
+                Pat::Slice { elems, rest } => {
+                    let (_, _, parts) = self.slice_elems(p, elems, rest, ty)?;
+                    for &(proj, sub, sub_ty) in parts.iter().rev() {
+                        if matches!(self.pat(sub)?, Pat::Wild) {
+                            continue;
+                        }
+                        let sp = self.b.project(place, proj);
+                        work.push((sub, sp, sub_ty));
+                    }
+                }
+                Pat::Or { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `match scrutinee { arms }` into `dest`, arm by arm (the module's rule). For an arm with a
+    /// guard and non-`Copy` by-move bindings, bindings are referenced in-place during guard
+    /// evaluation (holding a shallow borrow on the scrutinee) and moved into the arm's locals
+    /// only after the guard succeeds.
+    pub(crate) fn match_into(&mut self, dest: Place, e: ExprId, scrutinee: ExprId, arms: List) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         // The Reference, [destructors.scope.temporary]: the scrutinee of a `match` expression is
         // NOT a temporary scope, so temporaries in the scrutinee stay alive until the enclosing
@@ -1239,10 +1463,12 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         for &arm in self.arms_in(arms, e)? {
             let fail = self.b.new_block(BlockKind::Normal);
             let bm = self.open();
-            let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
-            let guard_or_resume: Option<(Place, Vec<Block, A>)> = if arm.guard.is_some() && self.pat_has_binding_or(arm.pat)? {
+            let mut out: Scratch<'a, Binding> = Scratch::new();
+            let has_binding_or = self.pat_has_binding_or(arm.pat)?;
+            let defer_move_bind = arm.guard.is_some() && !has_binding_or && self.pat_has_move_binding(arm.pat)?;
+            let guard_or_resume: Option<(Place, Scratch<'a, Block>)> = if arm.guard.is_some() && has_binding_or {
                 let firsts = self.first_binds(arm.pat)?;
-                let mut map: Vec<(Name, Place), A> = Vec::with_capacity_in(firsts.len(), self.alloc);
+                let mut map: Scratch<'a, (Name, Place)> = Scratch::with_capacity(firsts.len());
                 for &(name, first_pat) in firsts.iter() {
                     let lt = self.local_ty(first_pat)?;
                     let (local, lp) = self.binding_local(first_pat, lt)?;
@@ -1255,8 +1481,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 let idx_place = self.scratch(e, u32_ty);
                 let matched = self.b.new_block(BlockKind::Normal);
                 let all_fail = self.b.new_block(BlockKind::Normal);
-                let mut resume_blocks: Vec<Block, A> = Vec::new_in(self.alloc);
-                let mut choice: Vec<OrChoice, A> = Vec::new_in(self.alloc);
+                let mut resume_blocks: Scratch<'a, Block> = Scratch::new();
+                let mut choice: Scratch<'a, OrChoice> = Scratch::new();
                 let mut n = 0u32;
                 loop {
                     self.choose_or(arm.pat, &mut choice)?;
@@ -1284,6 +1510,10 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 self.goto(fail, span);
                 self.b.start(matched);
                 Some((idx_place, resume_blocks))
+            } else if defer_move_bind {
+                self.test_pat(arm.pat, sp, sty, fail, e)?;
+                self.bind_in_place_for_guard(arm.pat, sp, sty, &mut out)?;
+                None
             } else {
                 self.match_and_bind(arm.pat, sp, sty, fail, e, &mut out)?;
                 None
@@ -1291,11 +1521,6 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             self.schedule(&out);
             let mut guard_let_open = false;
             if let Some(g) = arm.guard {
-                for x in out.iter() {
-                    if !self.is_copy(x.ty, At::Pat(arm.pat))? {
-                        return self.refuse_pat(Construct::GuardBindsByMove, arm.pat);
-                    }
-                }
                 let rty = self.find_ty(PNode::Ref(Mutbl::Not, sty), At::Expr(g))?;
                 let fb = self.scratch(g, rty);
                 let o = self.b.origin(false);
@@ -1311,7 +1536,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                                 let ip = self.place(init)?;
                                 let lfail = self.b.new_block(BlockKind::Normal);
                                 let lok = self.b.new_block(BlockKind::Normal);
-                                let mut gout: Vec<Binding, A> = Vec::new_in(self.alloc);
+                                let mut gout: Scratch<'a, Binding> = Scratch::new();
                                 self.match_and_bind(pat, ip, ity, lfail, g, &mut gout)?;
                                 self.goto(lok, span);
                                 self.b.start(lfail);
@@ -1337,7 +1562,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     self.goto(gok, span);
                     self.b.start(gfail);
                     if let Some((idx_place, ref resume_blocks)) = guard_or_resume {
-                        let mut sw: Vec<(u128, Block), A> = Vec::with_capacity_in(resume_blocks.len(), self.alloc);
+                        let mut sw: Scratch<'a, (u128, Block)> = Scratch::with_capacity(resume_blocks.len());
                         for (j, &blk) in resume_blocks.iter().enumerate() {
                             sw.push((u128::try_from(j).unwrap_or(0), blk));
                         }
@@ -1358,7 +1583,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     self.b.start(gfail);
                     self.emit_exit(gm, span)?;
                     if let Some((idx_place, ref resume_blocks)) = guard_or_resume {
-                        let mut sw: Vec<(u128, Block), A> = Vec::with_capacity_in(resume_blocks.len(), self.alloc);
+                        let mut sw: Scratch<'a, (u128, Block)> = Scratch::with_capacity(resume_blocks.len());
                         for (j, &blk) in resume_blocks.iter().enumerate() {
                             sw.push((u128::try_from(j).unwrap_or(0), blk));
                         }
@@ -1372,6 +1597,11 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     self.emit_exit(gm, span)?;
                     self.pop_scope();
                     self.b.push(StmtKind::FakeRead(fb), span);
+                }
+                if defer_move_bind {
+                    let mut post_out: Scratch<'a, Binding> = Scratch::new();
+                    self.bind_pat(arm.pat, sp, sty, &mut post_out)?;
+                    self.schedule(&post_out);
                 }
             }
             self.lower_into(dest, arm.body)?;

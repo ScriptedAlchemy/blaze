@@ -1,4 +1,4 @@
-//! blaze's one home for system calls (`docs/v2/plan/design/sys.md`).
+//! blaze's one home for system calls (`docs/plan/design/sys.md`).
 //!
 //! `#![no_std]`, no dependency but `core`, and the only crate of blaze that may make a system
 //! call. blaze-core's drivers and waits are written on it; bstd never calls it (bstd speaks
@@ -83,11 +83,17 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("linux/task.rs"),
     include_bytes!("linux/fs.rs"),
     include_bytes!("linux/uring.rs"),
+    include_bytes!("linux/xdp.rs"),
+    include_bytes!("linux/rdma.rs"),
     include_bytes!("linux/vfork.rs"),
+    include_bytes!("linux_net_abi.rs"),
     include_bytes!("seatbelt.rs"),
     include_bytes!("macos.rs"),
     include_bytes!("macos_kernel.rs"),
     include_bytes!("macos_proc.rs"),
+    include_bytes!("windows.rs"),
+    include_bytes!("windows/confine.rs"),
+    include_bytes!("win_pure.rs"),
 ];
 
 mod errno;
@@ -95,10 +101,26 @@ mod errno;
 mod flags;
 pub mod cpu;
 pub mod effects;
+pub mod fs_watch;
+pub mod linux_net_abi;
+pub mod live_proc;
+pub mod per_core;
+pub mod proc_telemetry;
+pub mod tty;
 mod types;
+pub mod win_pure;
 
 pub use cpu::{CpuError, CpuFeatures};
 pub use errno::Errno;
+pub use live_proc::{
+    HostMemTelemetry, current_pid_ppid, display_clock_hms, parse_linux_proc_meminfo,
+    parse_linux_proc_pid_start_ns, process_identity_matches, process_is_alive,
+    process_start_time_ns, sample_host_mem, sample_load_avg_x100, wall_clock_ms,
+};
+pub use per_core::{CoreTicks, MAX_CORES, compute_per_core_pct, parse_linux_proc_stat, sample_per_core_ticks};
+pub use proc_telemetry::{
+    ProcRates, ProcTelemetry, compute_proc_cpu_x10, compute_proc_rates, sample_proc_telemetry,
+};
 pub use types::{Fd, Path, Timespec, WindowSize};
 
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -148,6 +170,21 @@ pub mod macos_sample;
 #[cfg(windows)]
 pub mod windows;
 
+/// Fill `into` with cryptographic random bytes from the operating system CSPRNG (`getrandom` on
+/// Linux, `getentropy` on macOS, `bcryptprimitives::ProcessPrng` on Windows).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fill_os_random(into: &mut [u8]) -> Result<(), Errno> {
+    #[cfg(unix)]
+    {
+        posix::io::fill_os_random(into)
+    }
+    #[cfg(windows)]
+    {
+        windows::random(into).map_err(|_| Errno::Io)
+    }
+}
+
 /// An operation blaze-sys does not have on a target yet: the refusal names both, and nothing
 /// stands in for the call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,7 +201,7 @@ impl core::fmt::Display for Unbuilt {
         write!(
             f,
             "blaze-sys has no `{operation}` on {target} yet: it is specified and not built \
-             (docs/v2/plan/design/sys.md), and nothing stands in for it"
+             (docs/plan/design/sys.md), and nothing stands in for it"
         )
     }
 }
@@ -173,7 +210,7 @@ impl core::error::Error for Unbuilt {}
 
 /// The operations of sys.md's table that a target with no layer yet refuses, each as a
 /// function named for it.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 macro_rules! unbuilt {
     ($target:literal: $($operation:ident),* $(,)?) => {
         /// Every operation this target refuses, by name.
@@ -189,7 +226,7 @@ macro_rules! unbuilt {
         )*
     };
 }
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 pub(crate) use unbuilt;
 
 /// Sets the calling process's OS-visible name so system monitors (macOS Activity Monitor,
@@ -214,5 +251,95 @@ pub fn set_process_name(name: &'static core::ffi::CStr) {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = name;
+    }
+}
+
+/// Canonical host-machine identity and process-local host helpers (one home, rule 30).
+///
+/// Compiler crates read target properties from `Machine` (never host `cfg!`); callers that
+/// genuinely inspect or execute on the running host process read from here.
+pub mod host {
+    /// Host operating system.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum HostOs {
+        MacOs,
+        Linux,
+        Windows,
+        Other,
+    }
+
+    /// Host CPU architecture.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum HostArch {
+        Aarch64,
+        X86_64,
+        Other,
+    }
+
+    /// The operating system of the running host process.
+    pub const OS: HostOs = if cfg!(target_os = "macos") {
+        HostOs::MacOs
+    } else if cfg!(target_os = "linux") {
+        HostOs::Linux
+    } else if cfg!(target_os = "windows") {
+        HostOs::Windows
+    } else {
+        HostOs::Other
+    };
+
+    /// The CPU architecture of the running host process.
+    pub const ARCH: HostArch = if cfg!(target_arch = "aarch64") {
+        HostArch::Aarch64
+    } else if cfg!(target_arch = "x86_64") {
+        HostArch::X86_64
+    } else {
+        HostArch::Other
+    };
+
+    /// Canonical target triple of the running host process.
+    pub const TRIPLE: &str = match (OS, ARCH) {
+        (HostOs::MacOs, HostArch::Aarch64) => "aarch64-apple-darwin",
+        (HostOs::Linux, HostArch::Aarch64) => "aarch64-unknown-linux-gnu",
+        (HostOs::Linux, HostArch::X86_64) => "x86_64-unknown-linux-gnu",
+        (HostOs::Windows, HostArch::X86_64) => "x86_64-pc-windows-msvc",
+        (HostOs::Windows, HostArch::Aarch64) => "aarch64-pc-windows-msvc",
+        _ => "unknown-unknown-unknown",
+    };
+
+    /// Calling thread's OS-assigned identifier on the host.
+    #[inline]
+    pub fn current_thread_id() -> u64 {
+        #[cfg(unix)]
+        {
+            crate::posix::thread::thread_id()
+        }
+        #[cfg(windows)]
+        {
+            u64::from(crate::windows::threading::get_current_thread_id())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            0
+        }
+    }
+
+    /// Optional Apple Silicon ARM64 CPU features probed via macOS `sysctl` (`sme`, `sme2`, `cssc`, `sha3`).
+    pub fn macos_arm64_optional_features() -> (bool, bool, bool, bool) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let has = |name: &core::ffi::CStr| {
+                matches!(crate::macos::sysctl_u32(name), Ok(Some(v)) if v != 0)
+            };
+            (
+                has(c"hw.optional.arm.FEAT_SME"),
+                has(c"hw.optional.arm.FEAT_SME2"),
+                has(c"hw.optional.arm.FEAT_CSSC"),
+                has(c"hw.optional.arm.FEAT_SHA3"),
+            )
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            (false, false, false, false)
+        }
     }
 }

@@ -30,7 +30,8 @@ pub fn fragment(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// A compute kernel: `#[gpu::kernel(threads = 64)]`, `(64,)`, `(8, 8)` or `(4, 4, 4)`, the
-/// workgroup's size on each axis (Slang's `numthreads`); an axis left out is 1.
+/// workgroup's size on each axis (Slang's `numthreads`); an axis left out is 1. Pass optional
+/// `ir` (e.g. `#[gpu::kernel(threads = 64, ir)]`) to also emit `pub const IR_BODY`.
 #[proc_macro_attribute]
 pub fn kernel(attr: TokenStream, item: TokenStream) -> TokenStream {
     let original = item.clone();
@@ -39,8 +40,8 @@ pub fn kernel(attr: TokenStream, item: TokenStream) -> TokenStream {
         Err(e) => return e.into_tokens(),
     };
     let what = format!("#[gpu::kernel] fn {}", parsed.name);
-    let [x, y, z] = match parse_threads(attr, &what, parsed.name.span()) {
-        Ok(dims) => dims,
+    let KernelAttr { threads: [x, y, z], emit_ir } = match parse_kernel_attr(attr, &what, parsed.name.span()) {
+        Ok(k) => k,
         Err(e) => return e.into_tokens(),
     };
     let span = parsed.name.span();
@@ -60,7 +61,7 @@ pub fn kernel(attr: TokenStream, item: TokenStream) -> TokenStream {
     push_lit_u32(&mut fields, z, span);
     push_group(&mut stage, Delimiter::Brace, fields, span);
 
-    emit_entry(original, parsed, stage, false, false)
+    emit_entry(original, parsed, stage, emit_ir, false)
 }
 
 #[proc_macro_derive(Varyings)]
@@ -346,14 +347,22 @@ fn entry(attr: TokenStream, item: TokenStream, stage_variant: &str, attr_name: &
     emit_entry(original, parsed, stage, emit_ir, stage_variant == "Vertex")
 }
 
-fn parse_threads(attr: TokenStream, what: &str, fallback_span: Span) -> Result<[u32; 3], Error> {
-    let usage = || format!("{what}: write `#[gpu::kernel(threads = 64)]`, `(8, 8)` or `(4, 4, 4)`");
+struct KernelAttr {
+    threads: [u32; 3],
+    emit_ir: bool,
+}
+
+fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Result<KernelAttr, Error> {
+    let usage = || {
+        format!("{what}: write `#[gpu::kernel(threads = 64)]`, `(8, 8)`, `(4, 4, 4)` (with optional `, ir`)")
+    };
     let tokens: Vec<TokenTree> = attr.into_iter().collect();
     if tokens.is_empty() {
         return Err(Error::new(fallback_span, usage()));
     }
     let parts = split_top_level_commas(&tokens);
     let mut found: Option<&[TokenTree]> = None;
+    let mut emit_ir = false;
     for part in parts {
         if part.is_empty() {
             return Err(Error::new(tokens[0].span(), usage()));
@@ -361,11 +370,22 @@ fn parse_threads(attr: TokenStream, what: &str, fallback_span: Span) -> Result<[
         let Some(TokenTree::Ident(key)) = part.first() else {
             return Err(Error::new(part[0].span(), usage()));
         };
+        let key_s = key.to_string();
+        if key_s == "ir" {
+            if part.len() != 1 {
+                return Err(Error::new(part[1].span(), usage()));
+            }
+            if emit_ir {
+                return Err(Error::new(key.span(), format!("{what}: `ir` is given once")));
+            }
+            emit_ir = true;
+            continue;
+        }
         if part.len() < 3 || !is_punct(&part[1], '=') {
             return Err(Error::new(part[0].span(), usage()));
         }
-        if key.to_string() != "threads" {
-            return Err(Error::new(key.span(), format!("{what}: the only argument is `threads`")));
+        if key_s != "threads" {
+            return Err(Error::new(key.span(), format!("{what}: supported arguments are `threads` and `ir`")));
         }
         if found.is_some() {
             return Err(Error::new(key.span(), format!("{what}: `threads` is given once")));
@@ -405,7 +425,7 @@ fn parse_threads(attr: TokenStream, what: &str, fallback_span: Span) -> Result<[
         }
         other => return Err(Error::new(other.span(), usage())),
     }
-    Ok(size)
+    Ok(KernelAttr { threads: size, emit_ir })
 }
 
 fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
@@ -776,6 +796,68 @@ fn emit_entry(
         push_punct(&mut body, ';', Spacing::Alone, pspan);
     }
 
+    // Companion `pub mod typed { pub const <param>: ::gpu::TypedSlot<Elem, Access> = ...; }`
+    push_doc_attr(&mut body, "Statically typed resource binding slots (`gpu::TypedSlot<T, Access>`).", span);
+    push_ident(&mut body, "pub", span);
+    push_ident(&mut body, "mod", span);
+    push_ident(&mut body, "typed", span);
+    let mut typed_body = TokenStream::new();
+    // use super::super::*;
+    push_ident(&mut typed_body, "use", span);
+    push_ident(&mut typed_body, "super", span);
+    push_colon2(&mut typed_body, span);
+    push_ident(&mut typed_body, "super", span);
+    push_colon2(&mut typed_body, span);
+    push_punct(&mut typed_body, '*', Spacing::Alone, span);
+    push_punct(&mut typed_body, ';', Spacing::Alone, span);
+
+    for (i, p) in f.params.iter().enumerate() {
+        let Some(pointee) = strip_shared_ref(&p.ty) else {
+            continue;
+        };
+        let pspan = p.ident.span();
+        push_doc_attr(&mut typed_body, "Statically typed resource binding slot.", pspan);
+        push_ident(&mut typed_body, "pub", pspan);
+        push_ident(&mut typed_body, "const", pspan);
+        typed_body.extend([TokenTree::Ident(p.ident.clone())]);
+        push_punct(&mut typed_body, ':', Spacing::Alone, pspan);
+        push_path(&mut typed_body, &["gpu", "TypedSlot"], pspan);
+        push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
+        // <Pointee as ::gpu::ResourceParam>::Elem
+        push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
+        push_tokens(&mut typed_body, pointee);
+        push_ident(&mut typed_body, "as", pspan);
+        push_path(&mut typed_body, &["gpu", "ResourceParam"], pspan);
+        push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
+        push_colon2(&mut typed_body, pspan);
+        push_ident(&mut typed_body, "Elem", pspan);
+        push_punct(&mut typed_body, ',', Spacing::Alone, pspan);
+        // <Pointee as ::gpu::ResourceParam>::Access
+        push_punct(&mut typed_body, '<', Spacing::Alone, pspan);
+        push_tokens(&mut typed_body, pointee);
+        push_ident(&mut typed_body, "as", pspan);
+        push_path(&mut typed_body, &["gpu", "ResourceParam"], pspan);
+        push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
+        push_colon2(&mut typed_body, pspan);
+        push_ident(&mut typed_body, "Access", pspan);
+        push_punct(&mut typed_body, '>', Spacing::Alone, pspan);
+        push_punct(&mut typed_body, '=', Spacing::Alone, pspan);
+        // ::gpu::TypedSlot::new(super::PARAMS[i].slot);
+        push_path(&mut typed_body, &["gpu", "TypedSlot", "new"], pspan);
+        let mut new_arg = TokenStream::new();
+        push_ident(&mut new_arg, "super", pspan);
+        push_colon2(&mut new_arg, pspan);
+        push_ident(&mut new_arg, "PARAMS", pspan);
+        let mut idx = TokenStream::new();
+        push_lit_usize(&mut idx, i, pspan);
+        push_group(&mut new_arg, Delimiter::Bracket, idx, pspan);
+        push_punct(&mut new_arg, '.', Spacing::Alone, pspan);
+        push_ident(&mut new_arg, "slot", pspan);
+        push_group(&mut typed_body, Delimiter::Parenthesis, new_arg, pspan);
+        push_punct(&mut typed_body, ';', Spacing::Alone, pspan);
+    }
+    push_group(&mut body, Delimiter::Brace, typed_body, span);
+
     if emit_ir {
         let ir_ts = ir::emit_ir_body_const(f.body_stream, is_vertex.then_some(name_s.as_str()), span);
         body.extend(ir_ts);
@@ -783,6 +865,24 @@ fn emit_entry(
 
     push_group(&mut out, Delimiter::Brace, body, span);
     out
+}
+
+/// If `ty` is a shared reference (`&T` or `&'a T`, excluding `&mut T`), returns the pointee tokens.
+fn strip_shared_ref(ty: &[TokenTree]) -> Option<&[TokenTree]> {
+    if ty.is_empty() || !is_punct(&ty[0], '&') {
+        return None;
+    }
+    let mut i = 1usize;
+    if i + 1 < ty.len()
+        && is_punct(&ty[i], '\'')
+        && matches!(&ty[i + 1], TokenTree::Ident(_))
+    {
+        i += 2;
+    }
+    if i >= ty.len() || is_ident(&ty[i], "mut") {
+        return None;
+    }
+    Some(&ty[i..])
 }
 
 // ---------------------------------------------------------------------------

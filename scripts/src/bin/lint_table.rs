@@ -7,8 +7,8 @@
 //!     blaze run -q -p scripts --bin lint_table -- selftest
 //!
 //! `rust` is a checkout of rust-lang/rust at the commit library/UPSTREAM names, with at least
-//! compiler/rustc_lint, compiler/rustc_lint_defs and compiler/rustc_feature (the toolchain
-//! bump's sparse clone has them: harness/toolchain_bump.py, `vendor`). `write` refuses a
+//! compiler/rustc_lint, compiler/rustc_lint_defs and compiler/rustc_feature (the pinned toolchain
+//! shelf/source cut supplies the matching sparse checkout). `write` refuses a
 //! checkout at another commit.
 //!
 //! What it reads, as rustc's `register_builtins` and `register_internals` do
@@ -936,9 +936,8 @@ fn selftest() {
     println!("{SCRIPT}: selftest passed");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+pub(crate) fn run_cli(args: &[String]) {
+    match args {
         [one] if one == "selftest" => selftest(),
         [one] => main_with(&input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -946,6 +945,12 @@ fn main() {
             blaze_script::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

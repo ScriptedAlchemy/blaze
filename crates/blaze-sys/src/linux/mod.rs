@@ -54,6 +54,10 @@ pub mod task;
 /// The socket calls `posix::net` needs beyond `net`'s: whole message headers, batches,
 /// option bytes.
 pub mod sock;
+/// Linux `AF_XDP` zero-copy packet sockets (`linux/if_xdp.h`): UMEM, Fill/Comp/RX/TX rings.
+pub mod xdp;
+/// Linux RDMA (`ibverbs`/`uverbs`) sysfs capability probe and `mlx5` BlueFlame MMIO doorbell.
+pub mod rdma;
 mod uring;
 mod wait;
 
@@ -61,7 +65,7 @@ pub use fs::{
     AtFlags, CWD, CloneRange, Entries, Entry, EntryKind, EventFlags, OpenFlags, OpenHow, OwnedFd,
     PipeFlags, RandomFlags, RenameFlags, Resolve, Statx, StatxMask, StatxTime, SyncRange, Unlink,
     Whence, close, copy_file_range, eventfd2, fdatasync, ficlone, ficlonerange, fsync, ftruncate, getdents64, getrandom,
-    is_terminal, lseek, window_size, mkdirat, open_beneath, openat, openat2, pipe2, pread, pwrite, read, renameat2, statx,
+    is_terminal, lseek, window_size, mkdirat, open_beneath, openat, openat2, pipe2, pread, pread_uninit, pwrite, read, renameat2, statx,
     sync_file_range, unlinkat, write,
 };
 pub use fs::{FileTime, LockOp, Statfs, fchmod, fchmodat, flock, fstatfs, linkat, readlinkat, symlinkat, utimensat};
@@ -96,12 +100,17 @@ pub use process::{
 };
 pub use uring::{
     CqOffsets, ETIME, EnterFlags, EnterWait, Register, SetupFlags, SqOffsets, UringParams,
-    io_uring_enter, io_uring_register, io_uring_setup,
+    io_uring_enter, io_uring_register, io_uring_setup, probe_setup_null,
 };
 pub use uring::{BufReg, FileIndexRange, RSRC_REGISTER_SPARSE, RsrcRegister, RsrcUpdate2};
 pub use uring::{
     MEM_REGION_REG_WAIT_ARG, MEM_REGION_TYPE_USER, MemRegionReg, REG_WAIT_TS, RegWait, RegionDesc,
     io_uring_enter_reg_wait,
+};
+pub use uring::{
+    IORING_OP_RECV_ZC, IORING_RECV_MULTISHOT, IORING_REGISTER_ZCRX_IFQ, IORING_ZCRX_AREA_DMABUF,
+    OP_RECVMSG, OP_RECVMSG_MULTISHOT, OP_SENDMSG_ZC, OP_SEND_ZC, SOL_UDP, UDP_GRO, UDP_SEGMENT,
+    ZcrxAreaReg, ZcrxCqe, ZcrxIfqReg, ZcrxOffsets, ZcrxRqe,
 };
 pub use wait::{
     ClockId, FUTEX_ANY, PollEvents, PollFd, SigSet, clock_gettime, clock_gettime_vdso,

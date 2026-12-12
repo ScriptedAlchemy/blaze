@@ -15,12 +15,11 @@
 //! the summary's digest (rule 21).
 //!
 //! **Callees.** A callee is `Forgets` when it is `core::mem::forget`, `core::mem::drop`,
-//! `ManuallyDrop::new` or `Box::leak`; `MayDrop` with the parts it may drop, per method and per
-//! argument, for the methods of core's inherent `Option` and `Result` impls in
-//! [`OPTION_MAY_DROP`] and [`RESULT_MAY_DROP`]; `ErrorToClosure` for `Result`'s
-//! `unwrap_or_else` and `map_or_else`, which hand the `Err` to a callable (a closure expression
-//! there has its body checked, linear.md rule 8; anything else is a discard of the `Err`);
-//! `DropsHeld` for `Option::insert` and any inherent `truncate`/`clear`.
+//! `ManuallyDrop::new` or `Box::leak`; `Discriminates` for `Option::is_none` / `is_some`; or
+//! `Generic { unmarked_input_params }` computed directly from `FnHead::{linear_type_params,
+//! consumes_params, qualifiers, inputs}` (zero hand-kept allow-tables: linear.md rule 4 / M5).
+//! Any generic callee taking an unmarked type parameter in an owned or `&mut`/`*mut` input
+//! position refuses marked instantiations with `LinearKind::GenericSink`.
 //!
 //! **Not read.** An ADT whose head could not be made is no answer: the body is not checked
 //! (`FactUnread`), except in a body none of whose made ADTs carries a mark, where it is taken as
@@ -37,19 +36,29 @@
 //! **Asked past the gathering.** One the check asks about that has no answer is
 //! [`BorrowRefused::LinearUngathered`], by the ADT's path and where it was met.
 
-use blaze_flow_lower::linear::{Callee, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts, LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, Part, check_linear};
-use blaze_own::{AVec, Alloc};
+use core::fmt::Write as _;
+
+use blaze_flow_lower::linear::{
+    Callee, DropWithCandidate, HOLDS_LINEAR, HOLDS_MUST_HANDLE, Holds, LinearAdt, LinearFacts,
+    LinearFinding, LinearKind, LinearOutcome, Mark, NotChecked, Part, check_linear,
+};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
+use super::super::drop_with::{self, CandidateBinding, ImplPattern, MultiResolveOutcome};
 use super::super::item_shown::ItemShown;
 use super::super::keys::{MemberKind, member_key_of};
 use super::super::reads::{Fact, FactKind};
 use super::{AdtUnmade, Body, BorrowDiagnostic, BorrowFacts, BorrowLangs, BorrowRefused, BorrowVerdict, FactUnread, NamesSource, Origin, Read, Records, Want, Words, checker_of};
+use crate::guarded::{Covariant, dedup_sorted, guard};
 
 /// The `detail` of an ADT's linearity summary read.
 pub const LINEAR_DETAIL: u64 = 18;
+/// The `detail` of an ADT's `DropWith<C>` impl presence read (Rule 21).
+pub const DROP_WITH_DETAIL: u64 = 19;
 const LINEAR_DOMAIN: &str = "blaze-ladder front2 borrow linear adt v1";
+const DROP_WITH_DOMAIN: &str = "blaze-ladder front2 borrow linear drop_with v1";
 
 /// The most ADTs one body's summaries reach (rule 18).
 const MOST_ADTS: usize = 4096;
@@ -63,20 +72,7 @@ const fn arg(j: u8) -> u8 {
     1 << j
 }
 
-/// Per method of core's inherent `Option` impls (its receiver by value, or `&mut self` for
-/// `get_or_insert*`): what it may drop without returning it, by the option's variant
-/// (`Callee::MayDrop`; linear.md rule 4, "Library callees"); every part not named is handed on.
-/// - `get_or_insert(v)`, `get_or_insert_with(f)`: `v`/`f` when `Some` (the receiver is a
-///   reference).
-/// - `ok_or(e)`: `e` when `Some`; the payload goes into the `Ok`.
-/// - `unwrap_or(d)`: `d` when `Some`; the payload is returned.
-/// - `map_or(d, f)`: `d` when `Some`, `f` (uncalled) when `None`; the payload goes to `f`.
-/// - `map_or_else(d, f)`: the callable not called; the payload goes to `f`.
-/// - `or(o)`: `o` when `Some`; the receiver is returned.
-/// - `and(o)`: the payload when `Some` (`o` is returned), `o` when `None`.
-/// - `xor(o)`, `zip(o)`: both payloads when both are `Some` (`xor`), the other when one is
-///   `None` (`zip`): the receiver and `o`.
-/// - `filter(p)`: the payload when `p` says no.
+/// Per method of core's inherent `Option` impls: what it may drop without returning it.
 const OPTION_MAY_DROP: [(&str, Part, u8); 11] = [
     ("get_or_insert", Part::Nothing, arg(1)),
     ("get_or_insert_with", Part::Nothing, arg(1)),
@@ -90,15 +86,7 @@ const OPTION_MAY_DROP: [(&str, Part, u8); 11] = [
     ("zip", Part::Whole, arg(1)),
     ("filter", Part::Whole, 0),
 ];
-/// Per method of core's inherent `Result` impls (receiver by value), the same
-/// (errors-must-be-handled.md phase 1's list, by part):
-/// - `ok()`, `unwrap_or_default()`: the `Err`.
-/// - `err()`: the `Ok` payload.
-/// - `unwrap_or(d)`: the `Err`, and `d` when `Ok`.
-/// - `map_or(d, f)`: the `Err`, `d` when `Ok`, `f` (uncalled) when `Err`; the `Ok` payload goes
-///   to `f`.
-/// - `or(o)`: the `Err` (`o` is returned), `o` when `Ok`.
-/// - `and(o)`: the `Ok` payload (`o` is returned), `o` when `Err`; the `Err` is returned.
+/// Per method of core's inherent `Result` impls, by part.
 const RESULT_MAY_DROP: [(&str, Part, u8); 7] = [
     ("ok", Part::Err, 0),
     ("unwrap_or_default", Part::Err, 0),
@@ -108,22 +96,13 @@ const RESULT_MAY_DROP: [(&str, Part, u8); 7] = [
     ("or", Part::Err, arg(1)),
     ("and", Part::Ok, arg(1)),
 ];
-/// The methods of core's inherent `Result` impls that hand the `Err` to the callable in argument 1
-/// (`Callee::ErrorToClosure`): a closure there has its body checked (linear.md rule 8), so the
-/// error is its to handle; anything else there is taken as a discard of the `Err`.
 const RESULT_TO_CLOSURE: [&str; 2] = ["unwrap_or_else", "map_or_else"];
-/// The inherent methods, of any type, that drop elements behind their `&mut` receiver
-/// (`Callee::DropsHeld`): `truncate` and `clear` of every collection.
 const DROPS_HELD: [&str; 2] = ["truncate", "clear"];
 
-/// The resolved callee can be `Option::insert` only in `Option`'s own crate. This is a
-/// prefilter: [`callee_kind`] must also prove the container is an inherent impl of `Option`.
 fn option_insert_candidate(k: tc::ItemKey, container: tc::ItemKey, option: Option<tc::ItemKey>) -> bool {
     option.is_some_and(|adt| adt.0 >> 64 == container.0 >> 64 && k == member_key_of(container, MemberKind::Fn, "insert"))
 }
 
-/// Cheap candidate check before walking types behind references. [`callee_kind`] decides
-/// whether the resolved impl actually drops anything.
 fn may_drop_held<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: tc::ItemKey, option: Option<tc::ItemKey>) -> bool {
     match r.keys.origin(k) {
         Some(Origin::Member { container, name, .. }) => DROPS_HELD.contains(&name.as_ref()) || option_insert_candidate(k, *container, option),
@@ -131,7 +110,6 @@ fn may_drop_held<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: tc::ItemKey,
     }
 }
 
-/// `name`'s row in `table`, as the call's [`Callee::MayDrop`].
 fn may_drop(table: &[(&str, Part, u8)], name: &str) -> Option<Callee> {
     table.iter().find(|(n, _, _)| *n == name).map(|&(_, recv, args)| Callee::MayDrop { recv, args })
 }
@@ -146,21 +124,26 @@ struct Node {
 
 /// The answers the check reads, for one body.
 struct Summaries<'a> {
-    nodes: AVec<'a, Node>,
+    nodes: Covariant<'a, Vec<Node>>,
     /// `(key, node)`, sorted by key.
-    index: AVec<'a, (tc::ItemKey, u32)>,
+    index: Covariant<'a, Vec<(tc::ItemKey, u32)>>,
     /// Per variant, its fields in `fields`.
-    variants: AVec<'a, (u32, u32)>,
+    variants: Covariant<'a, Vec<(u32, u32)>>,
     /// Per field, its type (in the store's table) and what it holds.
-    fields: AVec<'a, (tc::PTy, Holds)>,
-    callees: AVec<'a, (tc::ItemKey, Callee)>,
+    fields: Covariant<'a, Vec<(tc::PTy, Holds)>>,
+    callees: Covariant<'a, Vec<(tc::ItemKey, Callee)>>,
+    /// `(shape, start, len)` into `drop_with_patterns`, sorted by `shape`.
+    drop_with_impls: Covariant<'a, Vec<(tc::Shape, u32, u32)>>,
+    drop_with_patterns: Covariant<'a, Vec<ImplPattern>>,
     consumes: bool,
+    linear_params: u64,
+    consumes_params: u64,
 }
 
 impl Summaries<'_> {
     fn node(&self, k: tc::ItemKey) -> Option<&Node> {
         let i = self.index.binary_search_by_key(&k, |&(x, _)| x).ok()?;
-        self.nodes.get(self.index[i].1 as usize)
+        self.nodes.as_slice().get(self.index[i].1 as usize)
     }
 
     fn variant(&self, k: tc::ItemKey, v: u32) -> Option<(u32, u32)> {
@@ -168,43 +151,307 @@ impl Summaries<'_> {
         if v >= n {
             return None;
         }
-        self.variants.get((start + v) as usize).copied()
+        self.variants.as_slice().get((start + v) as usize).copied()
+    }
+
+    fn drop_with_for(&self, shape: tc::Shape) -> &[ImplPattern] {
+        match self.drop_with_impls.binary_search_by_key(&shape, |&(sh, _, _)| sh) {
+            Ok(i) => {
+                let (_, start, len) = self.drop_with_impls[i];
+                let s = start as usize;
+                let e = s.saturating_add(len as usize);
+                self.drop_with_patterns.as_slice().get(s..e).unwrap_or(&[])
+            }
+            Err(_) => &[],
+        }
     }
 }
 
-impl LinearFacts for Summaries<'_> {
+/// View of [`Summaries`] paired with the head store's type table so [`LinearFacts`] can match
+/// multi-impl and structural composite `DropWith<C>` patterns cleanly.
+struct LinearView<'a, 's> {
+    s: &'a Summaries<'a>,
+    store_tys: tc::PTys<'s>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> LinearView<'a, '_> {
+    /// Whether `ty` (in `tys`) holds any linear value according to `self.s`.
+    fn ty_holds_linear(&self, tys: tc::PTys<'_>, ty: tc::PTy, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match tys.node(ty) {
+            Ok(tc::PNode::Adt(k, args)) => {
+                let Some(n) = self.s.node(k) else {
+                    return false;
+                };
+                if n.adt.mark == Mark::Linear || n.adt.holds.fixed & HOLDS_LINEAR != 0 {
+                    return true;
+                }
+                if n.adt.holds.args != 0
+                    && let Ok(list) = tys.list(args)
+                {
+                    for (j, &a) in list.iter().enumerate().take(64) {
+                        if n.adt.holds.args & (1u64 << j) != 0 && self.ty_holds_linear(tys, a, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => {
+                tys.list(l).is_ok_and(|sl| sl.iter().any(|&e| self.ty_holds_linear(tys, e, depth + 1)))
+            }
+            Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => {
+                self.ty_holds_linear(tys, e, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Recursively resolves `DropWith<C>` (direct multi-impl or structural composite) for `ty` in
+    /// `work_tys` against `candidates`.
+    fn resolve_ty_in_work(
+        &self,
+        work_tys: &mut tc::PortableTys<'a>,
+        ty: tc::PTy,
+        candidates: &[CandidateBinding],
+        scratch: &mut Vec<tc::drop_with::ScopeBinding>,
+        depth: u32,
+    ) -> Option<Result<(), LinearKind>> {
+        if depth > 16 {
+            return None;
+        }
+        let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
+        let mut needs = guard(Vec::new(), self.alloc);
+        with alloc = self.alloc {
+            drop_with::resolve_needs_in(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
+        }
+        if !needs.0.is_empty() {
+            let selected = with alloc = self.alloc {
+                drop_with::select_need_in(
+                    needs.0.as_slice(),
+                    candidates,
+                    self.store_tys,
+                    work_tys.view(),
+                    scratch,
+                )
+            };
+            let direct = match selected {
+                MultiResolveOutcome::Resolved { .. } => Ok(()),
+                MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
+                MultiResolveOutcome::Ambiguous { .. } => Err(LinearKind::DropWithAmbiguous),
+                MultiResolveOutcome::BlockedByBorrow { .. } => Err(LinearKind::DropWithBlockedByBorrow),
+                MultiResolveOutcome::Uninitialized { .. } => Err(LinearKind::DropWithUninitialized),
+            };
+            if let Err(k) = direct {
+                return Some(Err(k));
+            }
+            // Gate G4 parametric `#[blaze::holds]` / `Box<T>` container check: if the container
+            // carries `#[blaze::holds]` (or `Box`) and holds any linear element type argument `T`,
+            // verify that `T` ALSO satisfies `DropWith<C>` against the live context bindings (so
+            // `Vec<LinearNoDropWith>` is never silently dropped, while `Vec<u32>` stays normal and
+            // `Vec<Buf>` / `Vec<Vec<Buf>>` verify element teardown recursively).
+            if let Ok(tc::PNode::Adt(adt_k, args)) = work_tys.view().node(ty)
+                && let Some(n) = self.s.node(adt_k)
+                && (n.adt.holder || n.adt.boxed)
+            {
+                let mut elem_args = guard(Vec::new(), self.alloc);
+                if let Ok(list) = work_tys.view().list(args) {
+                    with alloc = self.alloc {
+                        elem_args.0.extend_from_slice(list);
+                    }
+                }
+                for &arg in elem_args.0.iter() {
+                    if !self.ty_holds_linear(work_tys.view(), arg, 0) {
+                        continue;
+                    }
+                    match self.resolve_ty_in_work(work_tys, arg, candidates, scratch, depth + 1)? {
+                        Ok(()) => {}
+                        Err(k) => return Some(Err(k)),
+                    }
+                }
+            }
+            return Some(Ok(()));
+        }
+
+        // Non-linear sibling field inside a composite needs no `DropWith` context.
+        if !self.ty_holds_linear(work_tys.view(), ty, 0) {
+            return if depth == 0 { None } else { Some(Ok(())) };
+        }
+
+        // Structural composite auto-`DropWith<C>`: decompose structs, enums, tuples, records, arrays.
+        let node = work_tys.view().node(ty).ok()?;
+        match node {
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
+                let mut elems = guard(Vec::new(), self.alloc);
+                with alloc = self.alloc {
+                    elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
+                }
+                let mut saw_linear = false;
+                for &elem in elems.0.iter() {
+                    if !self.ty_holds_linear(work_tys.view(), elem, 0) {
+                        continue;
+                    }
+                    saw_linear = true;
+                    match self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)? {
+                        Ok(()) => {}
+                        Err(k) => return Some(Err(k)),
+                    }
+                }
+                if saw_linear { Some(Ok(())) } else { None }
+            }
+            tc::PNode::Array(elem, _) => {
+                if !self.ty_holds_linear(work_tys.view(), elem, 0) {
+                    return if depth == 0 { None } else { Some(Ok(())) };
+                }
+                self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)
+            }
+            tc::PNode::Adt(adt_k, args) => {
+                let n = self.s.node(adt_k)?;
+                if n.inert {
+                    return if depth == 0 { None } else { Some(Ok(())) };
+                }
+                // An opaque `#[blaze::holds]` or `Box<T>` container holding a linear element with
+                // NO `DropWith<C>` impl cannot be structurally decomposed through raw pointers.
+                if n.adt.holder || n.adt.boxed {
+                    return None;
+                }
+                let mut subst_args = guard(Vec::new(), self.alloc);
+                with alloc = self.alloc {
+                    subst_args.0.extend_from_slice(work_tys.view().list(args).ok()?);
+                }
+                // A directly `#[blaze::linear]` ADT with no `DropWith` impl is genuinely linear,
+                // EXCEPT when it is a parametric wrapper whose instantiated type arguments hold
+                // linear `DropWith` elements and all owned linear fields satisfy `DropWith`.
+                if n.adt.mark == Mark::Linear {
+                    let has_linear_arg = subst_args
+                        .0
+                        .iter()
+                        .any(|&a| self.ty_holds_linear(work_tys.view(), a, 0));
+                    if !has_linear_arg {
+                        return None;
+                    }
+                }
+                let (v_start, v_count) = n.variants?;
+                let mut saw_linear = false;
+                for v in v_start..v_start + v_count {
+                    let (f_start, f_count) = self.s.variants[v as usize];
+                    for f in f_start..f_start + f_count {
+                        let (raw_fty, f_holds) = self.s.fields[f as usize];
+                        if f_holds.fixed & HOLDS_LINEAR == 0 && f_holds.args == 0 {
+                            continue;
+                        }
+                        let fty = drop_with::copy_ty_into_portable(
+                            None,
+                            self.store_tys,
+                            raw_fty,
+                            subst_args.0.as_slice(),
+                            work_tys,
+                            self.alloc,
+                            0,
+                        )?;
+                        if !self.ty_holds_linear(work_tys.view(), fty, 0) {
+                            continue;
+                        }
+                        saw_linear = true;
+                        match self.resolve_ty_in_work(work_tys, fty, candidates, scratch, depth + 1)? {
+                            Ok(()) => {}
+                            Err(k) => return Some(Err(k)),
+                        }
+                    }
+                }
+                if saw_linear { Some(Ok(())) } else { None }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl LinearFacts for LinearView<'_, '_> {
     fn adt(&self, adt: tc::ItemKey) -> Option<LinearAdt> {
-        let n = self.node(adt)?;
+        let n = self.s.node(adt)?;
         n.variants.map(|_| n.adt)
     }
 
     fn field(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<Holds> {
-        let (start, n) = self.variant(adt, variant)?;
+        let (start, n) = self.s.variant(adt, variant)?;
         if field >= n {
             return None;
         }
-        self.fields.get((start + field) as usize).map(|&(_, h)| h)
+        self.s.fields.as_slice().get((start + field) as usize).map(|&(_, h)| h)
     }
 
     fn field_count(&self, adt: tc::ItemKey, variant: u32) -> Option<u32> {
-        self.variant(adt, variant).map(|(_, n)| n)
+        self.s.variant(adt, variant).map(|(_, n)| n)
     }
 
     fn callee(&self, callee: tc::ItemKey) -> Callee {
-        match self.callees.binary_search_by_key(&callee, |&(k, _)| k) {
-            Ok(i) => self.callees[i].1,
+        match self.s.callees.binary_search_by_key(&callee, |&(k, _)| k) {
+            Ok(i) => self.s.callees[i].1,
             Err(_) => Callee::Plain,
         }
     }
 
     fn owner_consumes(&self) -> bool {
-        self.consumes
+        self.s.consumes
+    }
+
+    fn owner_linear_params(&self) -> u64 {
+        self.s.linear_params
+    }
+
+    fn owner_consumes_params(&self) -> u64 {
+        self.s.consumes_params
+    }
+
+    fn may_have_drop_with(&self, _tys: tc::PTys<'_>, _self_ty: tc::PTy) -> bool {
+        !self.s.drop_with_impls.is_empty()
+    }
+
+    fn resolve_drop_with(
+        &self,
+        tys: tc::PTys<'_>,
+        self_ty: tc::PTy,
+        candidates: &[DropWithCandidate],
+    ) -> Option<Result<(), LinearKind>> {
+        if self.s.drop_with_impls.is_empty() {
+            return None;
+        }
+        let mut work_tys = tc::PortableTys::new_in(self.alloc);
+        let root_ty = drop_with::copy_ty_into_portable(None, tys, self_ty, &[], &mut work_tys, self.alloc, 0)?;
+        let mut work_cands = with alloc = self.alloc {
+            guard(Vec::with_capacity(candidates.len()), alloc)
+        };
+        for c in candidates {
+            if let Some(bt) = drop_with::copy_ty_into_portable(None, tys, c.base_ty, &[], &mut work_tys, self.alloc, 0) {
+                with alloc = self.alloc {
+                    work_cands.0.push(CandidateBinding {
+                        local: c.local,
+                        base_ty: bt,
+                        form: c.form,
+                        initialized: c.initialized,
+                        borrow: c.borrow,
+                    });
+                }
+            }
+        }
+        let mut scratch = guard(Vec::new(), self.alloc);
+        self.resolve_ty_in_work(&mut work_tys, root_ty, work_cands.0.as_slice(), &mut scratch.0, 0)
     }
 }
 
 /// The ADT keys `t` names in owned positions (`through`: behind references and pointers too),
 /// pushed onto `out` once each.
-fn adts_in(tys: tc::PTys<'_>, t: tc::PTy, through: bool, stack: &mut AVec<'_, tc::PTy>, out: &mut AVec<'_, tc::ItemKey>, steps: &mut usize) -> Result<(), ()> {
+fn adts_in(
+    tys: tc::PTys<'_>,
+    t: tc::PTy,
+    through: bool,
+    stack: &mut Vec<tc::PTy>,
+    out: &mut Vec<tc::ItemKey>,
+    steps: &mut usize,
+) -> Result<(), ()> using alloc: Alloc<'_> {
     stack.clear();
     stack.push(t);
     while let Some(t) = stack.pop() {
@@ -292,33 +539,40 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     done: &tc::Checked<'_>,
     langs: BorrowLangs,
     reads: &mut AVec<'a, Read>,
-    alloc: Alloc<'a>,
-) -> Result<Option<Gather<'a>>, FactUnread> {
+) -> Result<Option<Gather<'a>>, FactUnread> using alloc: Alloc<'a> {
+    let owner_head = r.store.fns.get(&body.owner);
+    let owner_consumes = owner_head.is_some_and(|f| f.qualifiers.consumes());
+    let owner_linear_params = owner_head.map_or(0, |f| f.linear_type_params);
+    let owner_consumes_params = owner_head.map_or(0, |f| f.consumes_params);
     let mut g = Gather {
         s: Summaries {
-            nodes: AVec::new_in(alloc),
-            index: AVec::new_in(alloc),
-            variants: AVec::new_in(alloc),
-            fields: AVec::new_in(alloc),
-            callees: AVec::new_in(alloc),
-            consumes: false,
+            nodes: Covariant::new(Vec::new(), alloc),
+            index: Covariant::new(Vec::new(), alloc),
+            variants: Covariant::new(Vec::new(), alloc),
+            fields: Covariant::new(Vec::new(), alloc),
+            callees: Covariant::new(Vec::new(), alloc),
+            drop_with_impls: Covariant::new(Vec::new(), alloc),
+            drop_with_patterns: Covariant::new(Vec::new(), alloc),
+            consumes: owner_consumes,
+            linear_params: owner_linear_params,
+            consumes_params: owner_consumes_params,
         },
-        keys: AVec::new_in(alloc),
-        stack: AVec::new_in(alloc),
+        keys: Covariant::new(Vec::new(), alloc),
+        stack: Covariant::new(Vec::new(), alloc),
         steps: 0,
         cursor: 0,
-        any_mark: false,
+        any_mark: owner_linear_params != 0,
         unmade: None,
         soft_from: usize::MAX,
         owner: body.owner,
     };
     // Each distinct type once: the walk's step bound counts types, not their uses.
-    let mut seen: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    seen.extend(done.expr_ty.iter().chain(done.pat_ty.iter()).copied());
-    seen.sort_unstable();
-    seen.dedup();
+    let mut seen = guard(Vec::new(), alloc);
+    seen.0.extend_from_iter(done.expr_ty.iter().chain(done.pat_ty.iter()).copied());
+    seen.0.sort_unstable();
+    dedup_sorted(&mut seen.0);
     let tys = done.types.view();
-    for &t in seen.iter() {
+    for &t in seen.0.iter() {
         g.reach(tys, t)?;
     }
     g.make(r, langs)?;
@@ -343,7 +597,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     // behind a reference is not), it refuses nothing (it costs its making and its read row).
     g.soft_from = g.keys.len();
     let mut within = true;
-    for &t in seen.iter() {
+    for &t in seen.0.iter() {
         if g.reach_through(tys, t).is_err() {
             within = false;
             break;
@@ -364,15 +618,92 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
         return Ok(None);
     }
     g.solve(r.store.tys.view())?;
+    // Gather `DropWith<C>` impl patterns for every reached ADT and 2-tuple so `check_linear` can
+    // resolve contextual teardown via `blaze_typeck::rules::drop_with::resolve_drop_with_context`.
+    if let Some(dw_tr) = langs.drop_with {
+        let mut shapes = Covariant::new(Vec::with_capacity(g.s.nodes.len() + 4), alloc);
+        for n in g.s.nodes.iter() {
+            shapes.push(tc::Shape::Adt(n.key));
+        }
+        shapes.push(tc::Shape::Tuple(2));
+        shapes.push(tc::Shape::Array);
+        for &t in seen.0.iter() {
+            if let Ok(tc::PNode::Tuple(l)) = tys.node(t)
+                && let Ok(sl) = tys.list(l)
+                && let Ok(arity) = u32::try_from(sl.len())
+            {
+                shapes.push(tc::Shape::Tuple(arity));
+            }
+        }
+        shapes.sort_unstable();
+        dedup_sorted(&mut shapes);
+        for &shape in shapes.iter() {
+            if let Some(impl_keys) = super::answer_impls(r, dw_tr, shape) {
+                let start = g.s.drop_with_patterns.len() as u32;
+                let store_tys = r.store.tys.view();
+                for &imp in impl_keys.iter() {
+                    if let Some(h) = r.store.impls.get(&imp)
+                        && h.trait_ == Some(dw_tr)
+                    {
+                        let clauses = r.store.preds.get(&imp).map_or(&[][..], |p| p.clauses.as_slice());
+                        if let Some(pat) = drop_with::extract_pattern(
+                            dw_tr,
+                            store_tys,
+                            h.generics,
+                            h.self_ty,
+                            h.trait_args,
+                            clauses,
+                        ) {
+                            g.s.drop_with_patterns.push(pat);
+                        }
+                    }
+                }
+                let count = (g.s.drop_with_patterns.len() as u32) - start;
+                if count > 0 {
+                    g.s.drop_with_impls.push((shape, start, count));
+                }
+            }
+        }
+        g.s.drop_with_impls.sort_unstable_by_key(|&(sh, _, _)| sh);
+    }
     file_reads(&g.s, reads);
-    g.s.consumes = r.store.fns.get(&body.owner).is_some_and(|f| f.qualifiers.consumes());
-    let ok_variant = r.index.lang("Ok").map(checker_of);
     let some_variant = r.index.lang("Some").map(checker_of);
+    let mut desugar_containers = Covariant::new(Vec::new(), alloc);
+    for lang in [
+        "Try",
+        "From",
+        "future_trait",
+        "fn",
+        "fn_mut",
+        "fn_once",
+        "async_fn",
+        "async_fn_mut",
+        "async_fn_once",
+        "deref",
+        "deref_mut",
+        "index",
+        "index_mut",
+    ] {
+        if let Some(lib) = r.index.lang(lang) {
+            desugar_containers.push(checker_of(lib));
+        }
+    }
+    for lang in ["branch", "from_output", "from_residual", "from_yeet", "from", "into_future", "poll"] {
+        if let Some(lib) = r.index.lang(lang) {
+            desugar_containers.push(checker_of(lib));
+            if let Some((owner, name)) = r.names.member_owner(lib) {
+                let owner_ck = checker_of(owner);
+                desugar_containers.push(owner_ck);
+                desugar_containers.push(member_key_of(owner_ck, MemberKind::Fn, name));
+            }
+        }
+    }
+    let ok_variant = r.index.lang("Ok").map(checker_of);
     for &k in done.callees.column::<1>().iter() {
         if g.s.callees.iter().any(|&(x, _)| x == k) {
             continue;
         }
-        let c = callee_kind(r, langs, ok_variant, some_variant, option, k)?;
+        let c = callee_kind(r, langs, ok_variant, some_variant, option, desugar_containers.as_slice(), k, alloc)?;
         if c != Callee::Plain {
             g.s.callees.push((k, c));
         }
@@ -387,8 +718,8 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
 struct Gather<'a> {
     s: Summaries<'a>,
     /// Every ADT reached, in order; `keys[i]` is `s.nodes[i]` once made.
-    keys: AVec<'a, tc::ItemKey>,
-    stack: AVec<'a, tc::PTy>,
+    keys: Covariant<'a, Vec<tc::ItemKey>>,
+    stack: Covariant<'a, Vec<tc::PTy>>,
     steps: usize,
     /// The first key not yet made.
     cursor: usize,
@@ -404,7 +735,7 @@ struct Gather<'a> {
 
 impl<'a> Gather<'a> {
     /// The ADTs in owned positions of `t` (a type of `tys`) reached.
-    fn reach(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), FactUnread> {
+    fn reach(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), FactUnread> using alloc: Alloc<'_> {
         let owner = self.owner;
         adts_in(tys, t, false, &mut self.stack, &mut self.keys, &mut self.steps)
             .map_err(|()| FactUnread::Bound { item: owner, what: "the linearity check's walk of the body's types", most: MOST_STEPS as u32 })
@@ -412,7 +743,7 @@ impl<'a> Gather<'a> {
 
     /// The ADTs anywhere in `t`, behind references and pointers too, reached. `Err`: the walk's
     /// bound (the ADTs it did not reach have no answer).
-    fn reach_through(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), ()> {
+    fn reach_through(&mut self, tys: tc::PTys<'_>, t: tc::PTy) -> Result<(), ()> using alloc: Alloc<'_> {
         adts_in(tys, t, true, &mut self.stack, &mut self.keys, &mut self.steps)
     }
 
@@ -420,8 +751,12 @@ impl<'a> Gather<'a> {
     /// owned one whose head cannot be made is a node with no answer, the first one kept in
     /// `unmade`; one past `soft_from` is a node with no answer and nothing more, and past the
     /// bounds the rest are not made (no answer either).
-    fn make<'n, S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, langs: BorrowLangs) -> Result<(), FactUnread> {
-        while let Some(&key) = self.keys.get(self.cursor) {
+    fn make<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: BorrowLangs,
+    ) -> Result<(), FactUnread> using alloc: Alloc<'_> {
+        while let Some(&key) = self.keys.as_slice().get(self.cursor) {
             let soft = self.cursor >= self.soft_from;
             self.cursor += 1;
             if self.keys.len() > MOST_ADTS {
@@ -501,7 +836,7 @@ impl<'a> Gather<'a> {
     /// holding nothing, and each round adds what its fields hold under the last round's
     /// summaries (a node solved before holds the same: its fields reach only nodes made with
     /// it). `tys`: the store's table, where the fields' types are.
-    fn solve(&mut self, tys: tc::PTys<'_>) -> Result<(), FactUnread> {
+    fn solve(&mut self, tys: tc::PTys<'_>) -> Result<(), FactUnread> using alloc: Alloc<'_> {
         let s = &mut self.s;
         s.index.clear();
         for (i, n) in s.nodes.iter().enumerate() {
@@ -591,8 +926,8 @@ fn held_word(fixed: u8) -> &'static str {
 fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), r: &Records<'_, 'n, S>, s: &Summaries<'_>, alloc: Alloc<'a>) -> core::fmt::Result {
     writeln!(w, "linear marks of the types the body reaches ({} ADTs):", s.nodes.len())?;
     let tys = r.store.tys.view();
-    let mut stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    let mut keys: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
+    let mut stack = guard(Vec::new(), alloc);
+    let mut keys = guard(Vec::new(), alloc);
     for n in s.nodes.iter() {
         let Some((vs, vn)) = n.variants else {
             writeln!(w, "  unread {}", ItemShown::of_in(r.names, &*r.keys, &*r.store, n.key))?;
@@ -625,10 +960,13 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
                 if h.args != 0 {
                     write!(w, " args {:#x}", h.args)?;
                 }
-                keys.clear();
+                keys.0.clear();
                 let mut steps = 0usize;
-                if adts_in(tys, t, false, &mut stack, &mut keys, &mut steps).is_ok()
-                    && let Some(&k) = keys.iter().find(|&&k| s.node(k).is_some_and(|m| m.adt.mark != Mark::None || m.adt.holds.fixed != 0))
+                let reached = with alloc = alloc {
+                    adts_in(tys, t, false, &mut stack.0, &mut keys.0, &mut steps)
+                };
+                if reached.is_ok()
+                    && let Some(&k) = keys.0.iter().find(|&&k| s.node(k).is_some_and(|m| m.adt.mark != Mark::None || m.adt.holds.fixed != 0))
                 {
                     write!(w, " ({})", ItemShown::of_in(r.names, &*r.keys, &*r.store, k))?;
                 }
@@ -661,6 +999,21 @@ fn file_reads(s: &Summaries<'_>, reads: &mut AVec<'_, Read>) {
             }
         }
         reads.push(Read { fact, answer: Some(h.finish()) });
+        let dw_pats = s.drop_with_for(tc::Shape::Adt(n.key));
+        let mut dh = StableHasher::new(DROP_WITH_DOMAIN);
+        dh.u32(dw_pats.len() as u32);
+        for p in dw_pats {
+            dh.u32(p.generics);
+            dh.u32(p.self_ty.0);
+            dh.u32(p.ctx_ty.0);
+            for d in p.delegates {
+                dh.u32(d.map_or(u32::MAX, |t| t.0));
+            }
+        }
+        reads.push(Read {
+            fact: Fact { kind: FactKind::BorrowAdt, key: n.key.0, detail: DROP_WITH_DETAIL },
+            answer: Some(dh.finish()),
+        });
     }
 }
 
@@ -668,28 +1021,90 @@ fn unmarked() -> LinearAdt {
     LinearAdt { mark: Mark::None, holds: Holds::default(), is_enum: false, variants: 0, boxed: false, holder: false }
 }
 
-/// What callee `k` does to a marked value it is given by value (linear.md rule 4, "Library
-/// callees"): `Forgets`, `MayDrop` (a method of [`OPTION_MAY_DROP`] on an `Option`, of
-/// [`RESULT_MAY_DROP`] on a `Result`), `ErrorToClosure`, `DropsHeld` (`Option::insert`, and any
-/// inherent method of [`DROPS_HELD`]); every other callee is `Plain`: what it is given by
-/// value is taken as consumed. A member's impl head is made when the store lacks it; one that
-/// cannot be made is no answer (`Err`), never `Plain`.
-fn callee_kind<'n, S: NamesSource<'n>>(
+/// Bitmask of generic parameter indices (`0..64`) appearing in owned or `&mut`/`*mut` positions
+/// within `ty` (stopping at shared references `&T` / `*const T`, `PhantomData`, `ManuallyDrop`,
+/// and `fn` pointers). Bounded by [`MOST_STEPS`] (rule 18).
+fn owned_or_mut_params(
+    tys: tc::PTys<'_>,
+    langs: BorrowLangs,
+    ty: tc::PTy,
+    stack: &mut Vec<tc::PTy>,
+) -> u64 using alloc: Alloc<'_> {
+    stack.clear();
+    stack.push(ty);
+    let mut mask = 0u64;
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > MOST_STEPS {
+            return u64::MAX;
+        }
+        match tys.node(cur) {
+            Ok(tc::PNode::Param(i)) if i < 64 => mask |= 1u64 << i,
+            Ok(tc::PNode::Ref(tc::Mutbl::Not, _) | tc::PNode::Ptr(tc::Mutbl::Not, _) | tc::PNode::FnPtr(..)) => {}
+            Ok(tc::PNode::Ref(tc::Mutbl::Mut, inner) | tc::PNode::Ptr(tc::Mutbl::Mut, inner)) => stack.push(inner),
+            Ok(tc::PNode::Adt(adt_k, args)) => {
+                if langs.phantom_data == Some(adt_k) || langs.manually_drop == Some(adt_k) {
+                    continue;
+                }
+                if let Ok(list) = tys.list(args) {
+                    stack.extend_from_slice(list);
+                }
+            }
+            Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l)) => {
+                if let Ok(list) = tys.list(l) {
+                    stack.extend_from_slice(list);
+                }
+            }
+            Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => stack.push(e),
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// What callee `k` does to a marked value it is given by value or behind `&mut`, computed
+/// purely from its head record (zero hand-kept allow-tables; linear.md rule 4 / M5):
+/// - `Forgets` for `core::mem::forget`, `core::mem::drop`, `ManuallyDrop::new`, `Box::leak`;
+/// - `Discriminates` for `Option::is_none` / `Option::is_some` (control-flow narrowing);
+/// - `Plain` for tuple constructors, syntax-desugaring lang trait methods (`?`, `.await`,
+///   `Fn*`, `DerefMut`, `IndexMut`), `#[blaze::consumes]` functions, and non-generic functions;
+/// - `Generic { unmarked_input_params }` for any generic function whose non-`#[blaze::consumes]`
+///   inputs reference type parameters lacking `#[blaze::linear]` in owned or `&mut`/`*mut`
+///   positions.
+fn callee_kind<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     langs: BorrowLangs,
     ok_variant: Option<tc::ItemKey>,
     some_variant: Option<tc::ItemKey>,
     option: Option<tc::ItemKey>,
+    desugar_containers: &[tc::ItemKey],
     k: tc::ItemKey,
+    alloc: Alloc<'a>,
 ) -> Result<Callee, FactUnread> {
+    if r.store.ctors.contains_key(&k) {
+        return Ok(Callee::Plain);
+    }
+    if matches!(ItemShown::of(r.names, &*r.keys, k).path(), Some("core::mem::forget" | "core::mem::drop")) {
+        return Ok(Callee::Forgets);
+    }
     let member = match r.keys.origin(k) {
-        Some(Origin::Member { container, name, .. }) => {
+        Some(Origin::Member { container, kind, name, .. }) => {
             let name: &str = name;
+            if desugar_containers.contains(&container) || desugar_containers.contains(&k) {
+                return Ok(Callee::Plain);
+            }
+            let into = name == "into";
+            if kind == MemberKind::Fn
+                && into
+                && matches!(ItemShown::of(r.names, &*r.keys, container).path(), Some("core::convert::Into"))
+            {
+                return Ok(Callee::Plain);
+            }
             let to_closure = RESULT_TO_CLOSURE.contains(&name);
             let on_result = if to_closure { Some(Callee::ErrorToClosure) } else { may_drop(&RESULT_MAY_DROP, name) };
             let insert = option_insert_candidate(k, *container, option);
             let on_option = may_drop(&OPTION_MAY_DROP, name);
-            // `Option::is_none` / `is_some`: `Some(true)` when `true` means `None`.
             let tests = match name {
                 "is_none" => Some(true),
                 "is_some" => Some(false),
@@ -700,48 +1115,45 @@ fn callee_kind<'n, S: NamesSource<'n>>(
         _ => None,
     };
     let Some((container, leak, new, on_result, on_option, drops_held, insert, tests)) = member else {
-        return Ok(match ItemShown::of(r.names, &*r.keys, k).path() {
-            Some("core::mem::forget" | "core::mem::drop") => Callee::Forgets,
-            _ => Callee::Plain,
-        });
+        return generic_callee_kind(r, langs, k, alloc);
     };
     if !(leak || new || on_result.is_some() || on_option.is_some() || drops_held || insert || tests.is_some()) {
-        return Ok(Callee::Plain);
+        return generic_callee_kind(r, langs, k, alloc);
     }
-    if !r.store.impls.contains_key(&container) {
-        let Some(lib) = r.keys.library_in(r.names, container) else {
-            return Err(FactUnread::Unmade { item: container, why: AdtUnmade::NoLibraryKey, what: "the container of a callee the linearity check classifies" });
-        };
-        // A trait's member is none of the inherent methods named; the trait's head is made
-        // already (the call resolved through it). Anything else is an impl, made here.
-        if r.store.maps.traits.contains_key(&lib) || r.store.trait_defs.contains_key(&container) {
-            return Ok(Callee::Plain);
+    if !r.store.impls.contains_key(&container)
+        && !super::heads::is_trait_container(r.names, r.keys, r.store, container)
+    {
+        if let Some(lib) = r.keys.library_in(r.names, container)
+            && r.names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Impl)
+        {
+            super::ensure_fact(r, container, Want::Impl(lib), "the impl of a callee the linearity check classifies")?;
         }
-        super::ensure_fact(r, container, Want::Impl(lib), "the impl of a callee the linearity check classifies")?;
     }
     let Some(imp) = r.store.impls.get(&container) else {
-        return Ok(Callee::Plain);
+        return generic_callee_kind(r, langs, k, alloc);
     };
     if imp.trait_.is_some() {
-        return Ok(Callee::Plain);
+        if let Some(tr) = imp.trait_ {
+            let into = matches!(r.keys.origin(k), Some(Origin::Member { name, .. }) if name.as_ref() == "into");
+            if desugar_containers.contains(&tr)
+                || (into && matches!(ItemShown::of(r.names, &*r.keys, tr).path(), Some("core::convert::Into")))
+            {
+                return Ok(Callee::Plain);
+            }
+        }
+        return generic_callee_kind(r, langs, k, alloc);
     }
     let Ok(tc::PNode::Adt(self_adt, _)) = r.store.tys.view().node(imp.self_ty) else {
-        return Ok(Callee::Plain);
+        return generic_callee_kind(r, langs, k, alloc);
     };
-    // The exact member key of the resolved inherent impl, and that impl's `Self` is the
-    // canonical `Option` lang item. A user's `insert` (even a trait method on `Option`) is not it.
     if insert && option == Some(self_adt) {
         return Ok(Callee::DropsHeld);
     }
     if (leak && langs.owned_box == Some(self_adt)) || (new && langs.manually_drop == Some(self_adt)) {
         return Ok(Callee::Forgets);
     }
-    // `truncate`/`clear` drop the receiver's elements whatever the collection.
     if drops_held {
         return Ok(Callee::DropsHeld);
-    }
-    if on_result.is_none() && on_option.is_none() && tests.is_none() {
-        return Ok(Callee::Plain);
     }
     if !r.store.adts.contains_key(&self_adt) {
         let Some(lib) = r.keys.library_in(r.names, self_adt) else {
@@ -750,8 +1162,6 @@ fn callee_kind<'n, S: NamesSource<'n>>(
         super::ensure_fact(r, self_adt, Want::Adt(lib), "the self type of a callee the linearity check classifies")?;
     }
     let has = |v: Option<tc::ItemKey>| v.is_some_and(|key| r.store.adts.get(&self_adt).is_some_and(|row| row.variants.iter().any(|x| x.key == key)));
-    // A variant test of a two-variant `Option`: the variant indices are read from its row, not
-    // assumed.
     if let Some(none_if_true) = tests
         && let Some(some) = some_variant
         && let Some(row) = r.store.adts.get(&self_adt)
@@ -771,13 +1181,46 @@ fn callee_kind<'n, S: NamesSource<'n>>(
     {
         return Ok(c);
     }
-    Ok(Callee::Plain)
+
+    generic_callee_kind(r, langs, k, alloc)
+}
+
+/// Upstream's generic-sink classification for callees no explicit special classifier owns.
+fn generic_callee_kind<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    langs: BorrowLangs,
+    k: tc::ItemKey,
+    alloc: Alloc<'a>,
+) -> Result<Callee, FactUnread> {
+    let Some(f) = r.store.fns.get(&k) else {
+        return Ok(Callee::Plain);
+    };
+    if f.qualifiers.consumes() || f.parent + f.own == 0 {
+        return Ok(Callee::Plain);
+    }
+    let tys = r.store.tys.view();
+    let mut stack = guard(Vec::new(), alloc);
+    let mut used_in_input = 0u64;
+    for (inp_idx, &inp_ty) in f.inputs.iter().enumerate() {
+        if inp_idx < 64 && (f.consumes_params & (1u64 << inp_idx)) != 0 {
+            continue;
+        }
+        used_in_input |= with alloc = alloc {
+            owned_or_mut_params(tys, langs, inp_ty, &mut stack.0)
+        };
+    }
+    let unmarked = used_in_input & !f.linear_type_params;
+    if unmarked != 0 {
+        Ok(Callee::Generic { unmarked_input_params: unmarked })
+    } else {
+        Ok(Callee::Plain)
+    }
 }
 
 fn words(kind: LinearKind, must_handle: bool) -> &'static str {
     match (kind, must_handle) {
         (LinearKind::Dropped, false) => {
-            "a linear value is dropped here (its scope, a temporary, an overwrite's old value or an early exit such as `?` ends while it is live); it must be consumed (a `#[blaze::consumes]` method of its type) or returned; a `DropWith` type needs an explicit `free`/`drop_with` call: implicit `DropWith` is not built"
+            "a linear value is dropped here (its scope, a temporary, an overwrite's old value or an early exit such as `?` ends while it is live); it must be consumed (a `#[blaze::consumes]` method of its type), returned, or implement `DropWith<C>` with a unique live context binding in scope"
         }
         (LinearKind::Dropped, true) => {
             "a must-handle error is dropped here; propagate it (`?`, `return Err(e)`), match it by variant, or give it to `bstd::error::ignored`"
@@ -792,6 +1235,9 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
         (LinearKind::Discarded, _) => {
             "a linear or must-handle value is given to a library method that may drop it without returning it: a `Result` method that discards the `Err`, or may drop the `Ok` payload or an argument, by the result's variant (`ok`, `err`, `unwrap_or`, `unwrap_or_default`, `map_or`, `or`, `and`, or `unwrap_or_else`/`map_or_else` given no closure expression), an `Option` method that may drop an argument or the payload by the option's variant (`get_or_insert`, `get_or_insert_with`, `ok_or`, `unwrap_or`, `map_or`, `map_or_else`, `or`, `and`, `xor`, `zip`, `filter`), or one that drops elements behind its receiver (`Option::insert`'s old value, `truncate`, `clear`); test the state first (`if first.is_none()`, `ok_or_else`, `replace`), or drain and consume what the receiver holds (linear.md rule 4)"
         }
+        (LinearKind::GenericSink, _) => {
+            "a linear or must-handle value is passed to a generic function whose type parameter lacks `#[blaze::linear]`, which may drop it without returning it; mark the type parameter `#[blaze::linear]` or the value parameter `#[blaze::consumes]`, or consume it here (linear.md rule 4)"
+        }
         (LinearKind::CopyMarked, _) => {
             "a linear or must-handle type is `Copy`: each read of it makes a second value, where nothing is moved, so no check can hold it to being ended once (`return Err(E::A)` leaves a copy behind); remove `Copy` (and a derived `Clone`, if nothing needs it) from the type's definition (linear.md \"Copy\")"
         }
@@ -805,6 +1251,18 @@ fn words(kind: LinearKind, must_handle: bool) -> &'static str {
             "a linear or must-handle value is named in an `async` closure: its body is not checked for linearity yet, so this is refused (an `async` block is checked as its own flow)"
         }
         (LinearKind::FromConst, _) => "a linear or must-handle value is read from a `const` or `static`, or made by an inline `const { .. }` block: each evaluation is a new value no code consumes",
+        (LinearKind::DropWithMissing, _) => {
+            "a linear `DropWith` value is dropped here with no matching live lexical context binding in scope (missing); bring a unique context binding into scope or consume it explicitly"
+        }
+        (LinearKind::DropWithAmbiguous, _) => {
+            "a linear `DropWith` value is dropped here with multiple matching live lexical context bindings in scope (ambiguous); use distinct lifetime brands or consume it explicitly"
+        }
+        (LinearKind::DropWithBlockedByBorrow, _) => {
+            "a linear `DropWith` value is dropped here, but its sole matching context binding is blocked by an active borrow; end the borrow before the value drops or consume it explicitly"
+        }
+        (LinearKind::DropWithUninitialized, _) => {
+            "a linear `DropWith` value is dropped here, but its sole matching context binding is uninitialized or moved out; keep the context initialized until after the value drops or consume it explicitly"
+        }
     }
 }
 
@@ -829,7 +1287,10 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     if !facts.unknown().is_empty() || facts.unread().is_some() {
         return;
     }
-    let s = match summaries(r, body, done, langs, reads, alloc) {
+    let gathered = with alloc = alloc {
+        summaries(r, body, done, langs, reads)
+    };
+    let s = match gathered {
         Ok(Some(g)) => g.s,
         Ok(None) => return,
         Err(why) => {
@@ -862,7 +1323,8 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         }
     };
     let view = body.typeck.view(tys);
-    let refused = match check_linear(&view, done, &lowering, &s, show, alloc) {
+    let linear_view = LinearView { s: &s, store_tys: r.store.tys.view(), alloc };
+    let refused = match check_linear(&view, done, &lowering, &linear_view, show, alloc) {
         Ok(LinearOutcome::NoLinear) => None,
         Ok(LinearOutcome::Checked(found)) => {
             for &LinearFinding { lo, hi, kind, must_handle } in found.iter() {
@@ -876,7 +1338,6 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
         // (`summaries` refuses an owned one before the check), named by its path and where it
         // was met.
         Err(NotChecked::Fact { adt, at }) => {
-            use core::fmt::Write;
             let mut path = Words::EMPTY;
             let _ = write!(path, "{}", ItemShown::of_in(r.names, &*r.keys, &*r.store, adt));
             Some(BorrowRefused::LinearUngathered { adt, path, at })

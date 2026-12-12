@@ -19,8 +19,8 @@
 //! (a pool miss would recompute what the segment holds, which costs more than hashing it).
 //! From then on the store is WHOLE (`eager`): every later generation is mapped as the eager open
 //! mapped it, and the `&self` reads ([`Plain::get`], [`Plain::locate`]) answer for every row.
-//! A commit, a compaction slice and a scrub need a whole store; `Driven` asks [`Plain::map_all`]
-//! before each.
+//! Foreground compaction maps its reachability dependencies and candidate rows in the
+//! compaction state machine. A scrub asks [`Plain::map_all`].
 //!
 //! PROBE ORDER (answer Q1): one order, largest segment (by records) first, ties newest first.
 //! A root is a NAME in the newest manifest, never a segment probe, and records are keyed by
@@ -159,6 +159,11 @@ impl<A: Allocator + Clone> Plain<A> {
     pub(super) fn order_view(&mut self) {
         let segs = &self.manifest.segments;
         let dropped = &self.dropped;
+        for segment in segs {
+            if let Some(&at) = self.by_id.get(&segment.id) {
+                self.maps[at].update_seal(segment);
+            }
+        }
         self.view.clear();
         self.view.extend((0..segs.len()).filter(|&row| segs[row].local && !dropped.contains(&segs[row].id)));
         self.view.sort_unstable_by(|&a, &b| segs[b].count.cmp(&segs[a].count).then(b.cmp(&a)));
@@ -480,7 +485,7 @@ impl<A: Allocator + Clone> Plain<A> {
 
     /// Every row of this generation mapped and every parked row checked, then whole for good:
     /// asked once, when the request's first pool task is about to start (the handle cannot
-    /// map), and before a commit, a compaction or a scrub. `false`: whole already, nothing
+    /// map), and before a scrub. `false`: whole already, nothing
     /// asked. Within the grace of the open (see the module's docs).
     pub fn map_all(&mut self, now_ns: u64, effects: &mut Vec<Effect>) -> Result<bool, StoreError> {
         self.map_all_par(now_ns, &Serial, effects)

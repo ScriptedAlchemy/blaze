@@ -114,87 +114,6 @@ class ArchiveTests(unittest.TestCase):
             archive.package(self.configuration("unsupported-x86", "x86_64-unknown-linux-gnu"))
         self.assertFalse((self.root / "unsupported-x86").exists())
 
-    def test_canonical_shelf_keeps_ci_targets_beyond_native_release_targets(self):
-        canonical = json.loads((SCRIPT.parents[2] / "pins/toolchain-targets.json").read_text())
-        self.assertIn("x86_64-unknown-linux-gnu", canonical)
-        self.assertIn("wasm64-blaze-wasip1", canonical)
-        pins = self.source / "pins"
-        pins.mkdir()
-        path = pins / "toolchain-targets.json"
-        path.write_text(json.dumps(canonical))
-        self.assertEqual(archive.toolchain_targets(), canonical)
-        invalid = [None, {}, TARGET, [], [*canonical, canonical[0]],
-                   [value for value in canonical if value != TARGET], [*canonical, True],
-                   [*canonical, "../other"], [*canonical, "a" * 128 + "-none"],
-                   [*canonical, *(f"extra-{i}-none" for i in range(archive.MAX_TOOLCHAIN_TARGETS))]]
-        for value in invalid:
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "pins/toolchain-targets.json"):
-                path.write_text(json.dumps(value))
-                archive.toolchain_targets()
-
-    def test_build_establishes_its_explicit_cargo_cache_before_fetch_and_refuses_unsafe_paths(self):
-        pins = self.source / "pins"
-        pins.mkdir()
-        (pins / "toolchain").write_text("nightly-2026-10-27\n")
-        (pins / "toolchain-targets.json").write_text(json.dumps(list(archive.TARGETS)))
-        scripts = self.root / "cached-scripts"
-        scripts.mkdir()
-        (scripts / "KEY").write_text("restored-script-cache\n")
-        (scripts / "toolchain_cut").write_bytes(b"unused fixture: stop at Cargo fetch")
-        (scripts / "toolchain_cut").chmod(0o755)
-        host = {"system": "Linux", "release": "7.3.0", "version": "#1 fixture", "machine": "aarch64"}
-
-        def config(name, cache):
-            return archive.Build("build", REPOSITORY, VERSION, TARGET, str(self.root / ("work-" + name)),
-                                 str(self.root / ("out-" + name)), str(scripts), str(cache), str(self.root / "target"))
-
-        # Exercise the real build entry with a restored scripts artifact. No Rust or
-        # network operation runs: the control ends at its configured Cargo fetch.
-        for name in ("absent", "existing"):
-            cache = self.root / name / "cargo"
-            if name == "existing":
-                cache.mkdir(parents=True)
-                (cache / "kept.crate").write_bytes(b"existing dependency bytes")
-            calls = []
-
-            def reached_fetch(step, argv, *, env, expected=cache, seen=calls, **_):
-                self.assertTrue(expected.is_dir())
-                self.assertEqual(env["CARGO_HOME"], str(expected.resolve()))
-                seen.append(step)
-                if step == "fetch pinned LLVM":
-                    return ""
-                self.assertEqual(step, "fetch locked source dependencies")
-                self.assertEqual(argv, ["cargo", "+nightly-2026-10-27", "fetch", "--locked", "--quiet"])
-                raise RuntimeError("reached configured Cargo fetch boundary")
-
-            with (self.subTest(cache=name), patch.object(archive, "check_host", return_value=host),
-                  patch.object(archive, "run", side_effect=reached_fetch),
-                  self.assertRaisesRegex(RuntimeError, "reached configured Cargo fetch boundary")):
-                archive.build(config(name, cache))
-            self.assertEqual(calls, ["fetch pinned LLVM", "fetch locked source dependencies"])
-            expected_files = {"kept.crate": b"existing dependency bytes"} if name == "existing" else {}
-            self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, expected_files)
-
-        regular = self.root / "cache-file"
-        regular.write_bytes(b"preserve file")
-        link = self.root / "cache-link"
-        link.symlink_to(self.root / "existing/cargo", target_is_directory=True)
-        source_alias = self.root / "source-alias"
-        source_alias.symlink_to(self.source, target_is_directory=True)
-        refused = (("relative", "cargo"), ("traversal", self.root / "missing/../cargo"),
-                   ("checkout", self.source / "cargo"), ("file", regular), ("link", link),
-                   ("checkout-alias", source_alias / "cargo"))
-        for name, cache in refused:
-            given = config(name, cache)
-            with (self.subTest(refused=name), patch.object(archive, "check_host", return_value=host),
-                  patch.object(archive, "run") as run, self.assertRaises(ValueError)):
-                archive.build(given)
-            run.assert_not_called()
-            self.assertFalse(Path(given.work).exists())
-        self.assertEqual(regular.read_bytes(), b"preserve file")
-        self.assertTrue(link.is_symlink())
-        self.assertFalse((self.source / "cargo").exists())
-
     def test_preview_and_release_versions_share_the_canonical_numeric_triple(self):
         for version in ("0.0.123", "0.20261129.1", "0.1.0"):
             with self.subTest(version=version):
@@ -313,18 +232,14 @@ class ArchiveTests(unittest.TestCase):
                     self.verify(path)
         self.assertFalse((self.root / "escaped").exists())
 
-    def test_typed_input_rejects_unknown_fields_bool_jobs_and_duplicate_fields(self):
+    def test_typed_input_rejects_unknown_and_duplicate_fields(self):
         given = {"command": "verify", "repository": REPOSITORY, "version": VERSION,
                  "target": TARGET, "archive": "/release.tar.gz"}
         self.assertIsInstance(archive.load(json.dumps(given)), archive.Verify)
         with self.assertRaises(SystemExit):
             archive.load(json.dumps(dict(given, ignore_checksum=True)))
         with self.assertRaisesRegex(ValueError, "occurs twice"):
-            archive.load('{"command":"verify","command":"build"}')
-        build = {"command": "build", "repository": REPOSITORY, "version": VERSION, "target": TARGET,
-                 "work": "/work", "out": "/out", "scripts": "/scripts", "cargo_home": "/cargo", "cargo_target": "/target", "jobs": True}
-        with self.assertRaises(SystemExit):
-            archive.load(json.dumps(build))
+            archive.load('{"command":"verify","command":"package"}')
 
     def test_failed_command_is_not_retried_and_preserves_its_diagnostics(self):
         log = self.root / "failed.log"
@@ -356,38 +271,6 @@ class ArchiveTests(unittest.TestCase):
                 self.assertFalse(receipt["complete"])
                 self.assertEqual(receipt["error"], "host refused its wait region")
                 self.assertNotIn("quote", receipt)
-
-    def test_native_image_controls_require_both_named_passes_and_nonzero_summary(self):
-        # Parser fixture only; the release build must run the real macOS tests.
-        output = ("running 2 tests\n" + "".join(f"test {name} ... ok\n" for name in archive.IMAGE_PATH_TESTS)
-                  + "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out\n")
-        log = self.root / "image-path.log"
-        log.write_text(output)
-        result = archive.image_path_result(output, log)
-        self.assertEqual(result, {"tests": list(archive.IMAGE_PATH_TESTS), "passed": 2,
-                                  "log_sha256": archive.digest(log)})
-        missing_name = output.replace(f"test {archive.IMAGE_PATH_TESTS[0]} ... ok\n", "")
-        for invalid in (missing_name, output.replace("... ok", "... FAILED", 1),
-                        output.replace("2 passed; 0 failed", "0 passed; 0 failed"),
-                        output.replace("2 passed; 0 failed", "2 passed; 1 failed")):
-            with self.subTest(output=invalid), self.assertRaisesRegex(ValueError, "native image-path"):
-                archive.image_path_result(invalid, log)
-
-    def test_llvm_libcall_control_requires_the_exact_single_pass_without_ignored_cases(self):
-        # Parser fixture only: build() executes the real pinned LLVM test on macOS.
-        name = archive.LLVM_LIBCALL_TESTS[0]
-        output = (f"running 1 test\ntest {name} ... ok\n"
-                  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out\n")
-        log = self.root / "llvm-libcall.log"
-        log.write_text(output)
-        self.assertEqual(archive.llvm_libcall_result(output, log), {
-            "tests": [name], "passed": 1, "ignored": 0, "log_sha256": archive.digest(log)})
-        for invalid in (output.replace(name, "unrelated_test"), output.replace("... ok", "... ignored"),
-                        output.replace("1 passed", "0 passed"), output.replace("1 passed", "2 passed"),
-                        output.replace("0 failed", "1 failed"), output.replace("0 ignored", "1 ignored"),
-                        output + output, output.replace("test result: ok.", "test result: FAILED.")):
-            with self.subTest(output=invalid), self.assertRaisesRegex(ValueError, "LLVM libcall control"):
-                archive.llvm_libcall_result(invalid, log)
 
     def test_source_change_during_packaging_does_not_report_a_pass(self):
         with (patch.object(archive, "source", side_effect=[SOURCE, dict(SOURCE, commit="9" * 40)]),

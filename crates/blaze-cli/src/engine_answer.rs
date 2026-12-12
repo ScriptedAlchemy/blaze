@@ -79,6 +79,10 @@ enum Ignore {
     /// The snapshot's refusal of a page's key, returned as `PagesError::PageRecord` naming the
     /// page and key: `PagesError` is blaze-engine's `Copy` error and holds no store error.
     SaidAsPageRecord,
+    /// The optional toolchain answer lost a carried payload during publication.
+    ToolchainSaveSkipped,
+    /// An unusable row is excluded from the optional toolchain base.
+    ToolchainRowExcluded,
 }
 
 impl bstd::error::Why for Ignore {
@@ -86,6 +90,8 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SaidAsReach => "said-as-reach: the store's RootNamesUnheld for a carried page's index is returned as PagesError::Reach naming the same key and owner",
             Ignore::SaidAsPageRecord => "said-as-page-record: the snapshot refused a page's key; the read fails as PagesError::PageRecord naming the page and the key (blaze-engine's Copy PagesError carries no store error)",
+            Ignore::ToolchainSaveSkipped => "toolchain-save-skipped: the optional toolchain answer lost a carried payload",
+            Ignore::ToolchainRowExcluded => "toolchain-row-excluded: the optional toolchain base cannot keep this row's payload",
         }
     }
 }
@@ -101,6 +107,9 @@ impl bstd::error::Why for Ignore {
 /// The fork and upstream assigned BEL9 to those changes independently. Neither BEL9
 /// format proves both obligations; both are old-home answers under this combined format.
 pub(crate) const POINTER_MAGIC: &[u8; 4] = b"BE10";
+///
+/// BE10 also carries upstream's compact `BER7`/`BEP7`/`BEXT` page contract and target-keyed
+/// toolchain bases. Older `BELA` pointers lack the caller grant field and are rebuilt.
 /// The magic, the answer's root, the lines record's key, then the [`Facts`]: files u32, printed
 /// u8, findings u32, owed u32; then the tools' digest ([`tools_digest`]) and the caller grant
 /// identity. The header index's
@@ -133,35 +142,111 @@ fn root_name_with<'f>(prefix: &str, input: &[u8], frame: &'f Frame) -> blaze_own
     name
 }
 
-fn with_features<'f>(mut name: blaze_own::String<&'f Frame>, features: crate::graph::FeatureAsk<'_>, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
-    if !features.is_default() {
-        let mut tokens = blaze_own::Vec::new_in(frame);
-        for raw in features.features.iter() {
-            for item in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|item| !item.is_empty()) {
-                tokens.push(item);
-            }
+/// Deterministic witness for a feature request. Default features collapse to [`NO_ROOT`].
+pub(crate) fn features_witness<'f>(features: crate::graph::FeatureAsk<'_>, frame: &'f Frame) -> ContentId {
+    if features.is_default() {
+        return NO_ROOT;
+    }
+    let mut tokens = blaze_own::Vec::new_in(frame);
+    for raw in features.features.iter() {
+        for item in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|item| !item.is_empty()) {
+            tokens.push(item);
         }
-        tokens.sort_unstable();
-        tokens.dedup();
-        let mut encoded = blaze_own::Vec::new_in(frame);
-        encoded.push(u8::from(features.all_features));
-        encoded.push(u8::from(features.no_default_features));
-        for token in tokens.iter() {
-            encoded.extend_from_slice(token.as_bytes());
-            encoded.push(0);
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    let mut encoded = blaze_own::Vec::new_in(frame);
+    encoded.push(u8::from(features.all_features));
+    encoded.push(u8::from(features.no_default_features));
+    for token in tokens.iter() {
+        encoded.extend_from_slice(token.as_bytes());
+        encoded.push(0);
+    }
+    ContentId::of("blaze-cli engine-check features 1", encoded.as_slice())
+}
+
+/// Deterministic witness for a target request. The host target collapses to [`NO_ROOT`].
+pub(crate) fn target_witness(target: crate::graph::TargetTriple) -> ContentId {
+    if target.is_host() {
+        NO_ROOT
+    } else {
+        ContentId::of("blaze-cli engine-check target 1", target.as_str().as_bytes())
+    }
+}
+
+/// The request-owned qualifiers that determine both a check root's suffixes and a BEB3 base's
+/// compatibility witnesses. Computing them once prevents the root-name format from becoming an
+/// input that later code has to reverse-parse (rules 21 and 73).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct RootQualifiers {
+    pub(crate) features: ContentId,
+    pub(crate) target: ContentId,
+}
+
+impl RootQualifiers {
+    pub(crate) fn new<'f>(
+        features: crate::graph::FeatureAsk<'_>,
+        target: crate::graph::TargetTriple,
+        frame: &'f Frame,
+    ) -> Self {
+        Self { features: features_witness(features, frame), target: target_witness(target) }
+    }
+
+    fn append_feature_suffix<'f>(&self, name: &mut blaze_own::String<&'f Frame>) {
+        if self.features == NO_ROOT {
+            return;
         }
-        let fid = ContentId::of("blaze-cli engine-check features 1", encoded.as_slice());
         name.push('.');
-        for byte in &fid.0[..8] {
+        for byte in &self.features.0 {
             let _ = write!(name, "{byte:02x}");
         }
     }
+
+    /// The exact suffix appended after a scope root: feature hash then, for a non-host target,
+    /// the readable triple. The target witness is computed from the same typed triple.
+    pub(crate) fn append_root_suffixes<'f>(
+        &self,
+        name: &mut blaze_own::String<&'f Frame>,
+        target: crate::graph::TargetTriple,
+    ) {
+        self.append_feature_suffix(name);
+        if !target.is_host() {
+            let _ = write!(name, ".t.{}", target.as_str());
+        }
+    }
+
+    /// The exact suffix appended after a scoped root's scope hash.
+    pub(crate) fn suffixes<'f>(
+        &self,
+        target: crate::graph::TargetTriple,
+        frame: &'f Frame,
+    ) -> blaze_own::String<&'f Frame> {
+        let mut suffixes = blaze_own::String::new_in(frame);
+        self.append_root_suffixes(&mut suffixes, target);
+        suffixes
+    }
+}
+
+fn with_features<'f>(mut name: blaze_own::String<&'f Frame>, features: crate::graph::FeatureAsk<'_>, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+    // Only the feature witness formats here; the target suffix is appended by the caller that
+    // knows the request's target, so none is invented.
+    RootQualifiers { features: features_witness(features, frame), target: NO_ROOT }.append_feature_suffix(&mut name);
     name
 }
 
 /// The root the checkout's stored answer hangs from, whichever tools wrote it (the module's doc,
 /// "THE TOOLS"; a machine's path is hashed here alone: a root is local, never shared).
+/// When `--manifest-path` selects a nested workspace (e.g. `apps/Cargo.toml`), mix its normalized
+/// path into the root key so sibling workspaces sharing `.blaze/` never collide (Rule 21).
 pub(crate) fn root_name<'f>(checkout: &str, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+    if let Some(manifest) = crate::units::active_manifest_path(frame) {
+        let mut key = blaze_own::Vec::new_in(frame);
+        key.extend_from_slice(checkout.as_bytes());
+        key.push(0);
+        key.extend_from_slice(b"manifest=");
+        key.extend_from_slice(manifest.as_bytes());
+        return root_name_with("engine.", key.as_slice(), frame);
+    }
     root_name_with("engine.", checkout.as_bytes(), frame)
 }
 
@@ -171,6 +256,22 @@ pub(crate) fn root_name_for<'f>(checkout: &str, features: crate::graph::FeatureA
 
 pub(crate) fn scoped_root_name_for<'f>(checkout: &str, scope: crate::engine_check::CheckScope<'_>, features: crate::graph::FeatureAsk<'_>, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
     with_features(scoped_root_name(checkout, scope, frame), features, frame)
+}
+
+/// The one root constructor for a check's scope, target and feature selection. `check_live`
+/// writes the feature-qualified root and `Standing` must reopen that exact pointer instead of
+/// rebuilding a target-only/default-feature name (finding 2).
+pub(crate) fn check_root_name_for<'f>(
+    checkout: &str,
+    scope: crate::engine_check::CheckScope<'_>,
+    target: crate::graph::TargetTriple,
+    features: crate::graph::FeatureAsk<'_>,
+    frame: &'f Frame,
+) -> blaze_own::String<&'f Frame> {
+    let qualifiers = RootQualifiers::new(features, target, frame);
+    let mut root = scoped_root_name(checkout, scope, frame);
+    qualifiers.append_root_suffixes(&mut root, target);
+    root
 }
 
 /// Whether `name` is the checkout's own root (`checkout_root`) or one of its auxiliary / scoped
@@ -217,7 +318,7 @@ pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::C
             let prefix = bstd::mem::format_in!(frame, "{}.s.", root_name(checkout, frame).as_str());
             root_name_with(prefix.as_str(), key.as_slice(), frame)
         }
-        crate::engine_check::CheckScope::Bin { package, root } => {
+        crate::engine_check::CheckScope::Bin { package, root } | crate::engine_check::CheckScope::Export { package, root } => {
             let mut key = blaze_own::Vec::new_in(frame);
             let push_part = |buf: &mut blaze_own::Vec<u8, &'f Frame>, bytes: &[u8]| {
                 let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -225,12 +326,28 @@ pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::C
                 buf.extend_from_slice(bytes);
             };
             push_part(&mut key, checkout.as_bytes());
-            push_part(&mut key, b"bin");
+            push_part(&mut key, if matches!(scope, crate::engine_check::CheckScope::Export { .. }) { b"export" } else { b"bin" });
             push_part(&mut key, package.as_bytes());
             push_part(&mut key, root.as_bytes());
             let prefix = bstd::mem::format_in!(frame, "{}.s.", root_name(checkout, frame).as_str());
             root_name_with(prefix.as_str(), key.as_slice(), frame)
         }
+    }
+}
+
+/// Target-scoped checkout root: equal to [`root_name`] for host builds (100% cache-compatible),
+/// and `"<root_name>.t.<triple>"` for cross-target builds so cross-target checks/builds never
+/// overwrite the host checkout answer while remaining under [`is_checkout_root`] for `blaze clean`.
+pub(crate) fn root_name_for_target<'f>(
+    checkout: &str,
+    target: crate::graph::TargetTriple,
+    frame: &'f Frame,
+) -> blaze_own::String<&'f Frame> {
+    let base = root_name(checkout, frame);
+    if target.is_host() {
+        base
+    } else {
+        bstd::mem::format_in!(frame, "{}.t.{}", base.as_str(), target.as_str())
     }
 }
 
@@ -245,20 +362,31 @@ pub(crate) fn unroot_checkout<D: Driver>(
 ) -> Result<u32, CliError> {
     let prefix = root_name(checkout, frame);
     let mut removed_pointers: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::new_in(frame);
-    if let Some(root_rec_key) = lent.root_named(prefix.as_str())
-        && let Some(held) = lent.get(&root_rec_key).map_err(crate::store::PlaceError::from)?
-        && held.bytes.len() == 32
-    {
-        removed_pointers.push(key_at(held.bytes, 0));
-    }
     let roots = lent.roots();
     let mut unrooted = 0u32;
     for (name, _) in roots.iter() {
-        if is_checkout_root(name.as_str(), prefix.as_str()) {
-            lent.unroot(name.as_str());
-            unrooted = unrooted.saturating_add(1);
+        let name_str = name.as_str();
+        if !is_checkout_root(name_str, prefix.as_str()) {
+            continue;
         }
+        if holds_answer_pointer(name_str)
+            && let Some(root_rec_key) = lent.root_named(name_str)
+            && let Some(held) = lent.get(&root_rec_key).map_err(crate::store::PlaceError::from)?
+            && held.bytes.len() == 32
+        {
+            let pointer = key_at(held.bytes, 0);
+            removed_pointers.push(pointer);
+        }
+        lent.unroot(name_str);
+        unrooted = unrooted.saturating_add(1);
     }
+    // `Lent::unroot` is staged until commit. Every root belonging to this checkout was selected
+    // above, so the pre-clean snapshot's non-checkout roots are exactly the remaining references.
+    let remaining_roots = roots
+        .iter()
+        .filter(|(name, _)| !is_checkout_root(name.as_str(), prefix.as_str()))
+        .map(|(name, _)| name.as_str())
+        .collect::<blaze_own::Vec<&str, &Frame>>();
     if unrooted == 0 {
         return Ok(0);
     }
@@ -271,10 +399,16 @@ pub(crate) fn unroot_checkout<D: Driver>(
     {
         let mut kept: blaze_own::Vec<Base, &Frame> = blaze_own::Vec::with_capacity_in(bases.len(), frame);
         for base in bases.iter() {
-            if removed_pointers.scan_for(&base.pointer).is_none() {
+            let removed_here = removed_pointers.scan_for(&base.pointer).is_some();
+            let still_referenced = if base_plant() == BasePlant::PointerOnlyRemoval {
+                false
+            } else {
+                base_pointer_still_live(lent, &remaining_roots, base.pointer)?
+            };
+            if !removed_here || still_referenced {
                 kept.push(*base);
             } else {
-                unroot_base_slot(lent, base.workspace, base.layout, frame);
+                unroot_base_slot(lent, *base, frame);
             }
         }
         if kept.len() != bases.len() {
@@ -296,7 +430,7 @@ pub(crate) fn unroot_checkout<D: Driver>(
                 let mut kept_indexes: blaze_own::Vec<blaze_cas::Key, &Frame> = blaze_own::Vec::with_capacity_in(kept.len(), frame);
                 for base in kept.iter() {
                     kept_indexes.push(kept_index_for_base(lent, base.pointer)?);
-                    renew_base_slot(lent, base.workspace, base.layout, frame);
+                    renew_base_slot(lent, *base, frame);
                 }
                 lent.root_through(BASES_KEPT_ROOT, &kept_indexes, blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
             }
@@ -304,6 +438,40 @@ pub(crate) fn unroot_checkout<D: Driver>(
     }
     lent.commit().map_err(crate::store::PlaceError::from)?;
     Ok(unrooted)
+}
+
+/// Whether a root name can carry one sealed answer pointer. Auxiliary roots name indexes, reach
+/// sets, member/grain keys or journals and must not count as checkout ownership of a BEB3 pointer.
+fn holds_answer_pointer(name: &str) -> bool {
+    !name.ends_with(".answer")
+        && !name.contains(".reach.")
+        && !name.ends_with(".reach")
+        && !name.ends_with(".members")
+        && !name.ends_with(".grains")
+        && !name.contains(".journal")
+}
+
+/// Returns whether `pointer` is named by an answer root still live after this checkout's roots
+/// were unrooted. The scan is bounded by the store root count and one 32-byte root record per
+/// candidate answer root; callers that already enumerated this checkout's pointers reuse them.
+fn base_pointer_still_live<D: Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    remaining_roots: &[&str],
+    pointer: Key,
+) -> Result<bool, CliError> {
+    for &name_str in remaining_roots {
+        if !holds_answer_pointer(name_str) {
+            continue;
+        }
+        if let Some(record_key) = lent.root_named(name_str)
+            && let Some(held) = lent.get(&record_key).map_err(crate::store::PlaceError::from)?
+            && held.bytes.len() == 32
+            && key_at(held.bytes, 0) == pointer
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Auxiliary per-answer record keys (`<root>.members` and `<root>.grains`) carried beside a
@@ -320,8 +488,7 @@ pub(crate) struct BaseAux {
 /// checks skip it so a partial answer never replaces a workspace base.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SaveBase {
-    Keep,
-    KeepWith(BaseAux),
+    KeepWith { aux: BaseAux, qualifiers: RootQualifiers },
     Skip,
 }
 
@@ -408,11 +575,12 @@ pub(crate) const BASES_ROOT: &str = "engine.bases";
 /// base names (in key order; the record says which is whose).
 pub(crate) const BASES_KEPT_ROOT: &str = "engine.bases.kept";
 /// The bases record's form: magic, entries u32, then each entry (workspace 32, lock 32 (zero
-/// for a layout that read none), layout 32, root manifest 32 (zero for none), pointer 32, its
-/// counter u64), newest first. `BEB1` (no root manifest) is another form: rewritten.
-const BASES_MAGIC: &[u8; 4] = b"BEB2";
-const BASES_DOMAIN: &str = "blaze-cli engine-check bases 2";
-const BASE_ENTRY: usize = 32 * 5 + 8;
+/// for a layout that read none), layout 32, root manifest 32 (zero for none), pointer 32,
+/// feature witness 32, target witness 32, counter u64), newest first. Older forms without
+/// both qualifier witnesses are rewritten.
+const BASES_MAGIC: &[u8; 4] = b"BEB3";
+const BASES_DOMAIN: &str = "blaze-cli engine-check bases 3";
+const BASE_ENTRY: usize = 32 * 7 + 8;
 /// The checkout's root manifest, the first file every layout reads (its row's path).
 const ROOT_MANIFEST: &str = "Cargo.toml";
 /// No root manifest row: the entry's [`Base::root`].
@@ -429,6 +597,10 @@ const LAYOUT_DOMAIN: &str = "blaze-cli engine-check layout of the manifests 1";
 const LOCK_FILE: &str = "Cargo.lock";
 /// No lock read: the entry's lock digest.
 const NO_LOCK: ContentId = ContentId([0; 32]);
+/// Explicit identity for a request with no `--build-env` grant. This is the zero digest that
+/// [`blaze_build_script::env::CallerEnv::identity`] reports for an empty projection; fixtures use
+/// this named identity rather than an arbitrary `ContentId::default()` at the call boundary.
+pub(crate) const NO_CALLER_GRANT: ContentId = ContentId([0; 32]);
 
 /// A checkout's workspace ([`workspace_of_lock`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -521,6 +693,8 @@ pub(crate) struct Base {
     /// rows with none: how a checkout with no lock on disk finds its base ([`pick_by_root`]).
     pub(crate) root: ContentId,
     pub(crate) pointer: Key,
+    /// Typed request qualifiers used to reject cross-feature and cross-target adoption.
+    pub(crate) qualifiers: RootQualifiers,
     pub(crate) seq: u64,
 }
 
@@ -551,8 +725,16 @@ pub(crate) fn decode_bases<'f>(bytes: &[u8], frame: &'f Frame) -> Option<blaze_o
     let mut out = blaze_own::Vec::with_capacity_in(count, frame);
     for entry in rest.chunks_exact(BASE_ENTRY) {
         let id = |at: usize| ContentId(entry[at..at + 32].try_into().expect("32 bytes"));
-        let seq = u64::from_le_bytes(entry[160..168].try_into().expect("eight bytes"));
-        out.push(Base { workspace: id(0), lock: id(32), layout: id(64), root: id(96), pointer: Key(id(128)), seq });
+        let seq = u64::from_le_bytes(entry[224..232].try_into().expect("eight bytes"));
+        out.push(Base {
+            workspace: id(0),
+            lock: id(32),
+            layout: id(64),
+            root: id(96),
+            pointer: Key(id(128)),
+            qualifiers: RootQualifiers { features: id(160), target: id(192) },
+            seq,
+        });
     }
     // Newest first, each seq once: else not a record this writer made.
     out.windows(2).all(|pair| pair[0].seq > pair[1].seq).then_some(out)
@@ -569,6 +751,8 @@ pub(crate) fn encode_bases<'f>(bases: &[Base], frame: &'f Frame) -> blaze_own::V
         out.extend_from_slice(&base.layout.0);
         out.extend_from_slice(&base.root.0);
         out.extend_from_slice(&base.pointer.0.0);
+        out.extend_from_slice(&base.qualifiers.features.0);
+        out.extend_from_slice(&base.qualifiers.target.0);
         out.extend_from_slice(&base.seq.to_le_bytes());
     }
     out
@@ -585,7 +769,9 @@ pub(crate) fn with_base<'f>(bases: &[Base], now: Base, frame: &'f Frame) -> blaz
         if out.len() == BASES_MOST {
             break;
         }
-        let same = base.workspace == now.workspace && base.layout == now.layout;
+        let same = base.workspace == now.workspace
+            && base.layout == now.layout
+            && base.qualifiers == now.qualifiers;
         let of_workspace = out.iter().filter(|it| it.workspace == base.workspace).count();
         if !same && of_workspace < BASES_PER_WORKSPACE {
             out.push(*base);
@@ -693,6 +879,9 @@ pub(crate) enum BasePlant {
     None,
     OnePointer,
     NoStaleFallback,
+    /// Test plant for rule 43: clean removes a BEB3 pointer whenever the cleaned checkout held
+    /// it, without scanning remaining live checkout roots for shared references.
+    PointerOnlyRemoval,
 }
 
 #[cfg(test)]
@@ -872,15 +1061,27 @@ pub(crate) struct Printed {
     /// two can never disagree.
     pub(crate) bodies_whole: bool,
     pub(crate) replayable: bool,
+    /// `Stage::Lints` was intentionally skipped (e.g. `check_for_start` in `blaze build`/`run`/`test`):
+    /// a `blaze check` (`skip_lints = false`) must never certify from a `lints_skipped` answer,
+    /// while another start command (`skip_lints = true`) can certify immediately.
+    pub(crate) lints_skipped: bool,
 }
 
 impl Printed {
     fn byte(self) -> u8 {
-        u8::from(self.names) | u8::from(self.bodies_whole) << 1 | u8::from(self.replayable) << 2
+        u8::from(self.names)
+            | u8::from(self.bodies_whole) << 1
+            | u8::from(self.replayable) << 2
+            | u8::from(self.lints_skipped) << 3
     }
 
     fn of_byte(byte: u8) -> Printed {
-        Printed { names: byte & 1 != 0, bodies_whole: byte & 2 != 0, replayable: byte & 4 != 0 }
+        Printed {
+            names: byte & 1 != 0,
+            bodies_whole: byte & 2 != 0,
+            replayable: byte & 4 != 0,
+            lints_skipped: byte & 8 != 0,
+        }
     }
 }
 
@@ -901,6 +1102,9 @@ pub(crate) struct Pointer<'m> {
     pub(crate) tools: ContentId,
     pub(crate) caller: ContentId,
     pub(crate) leaves: Leaves<'m>,
+    /// Raw encoded leaf-table bytes from the sealed pointer, reused or patched in place by
+    /// [`save_changes`] when the leaf set did not change.
+    pub(crate) leaves_bytes: &'m [u8],
     /// Where the journal of changes stood when the request that wrote it began its reads.
     pub(crate) journal: crate::journal_sweep::Stored<'m>,
 }
@@ -999,6 +1203,9 @@ pub(crate) struct Stored<'a> {
     /// Lazy cache of decoded 256-page radix leaf shards (`bits > RADIX_FLAT_MAX_BITS`); empty
     /// for flat roots. Kept off-stack in a `Vec` so `Stored` stays `<= 1 KiB` by value.
     radix_shards: blaze_own::Vec<OnceLock<Option<pages::RadixShard<'a>>>, SharedAlloc<'a>>,
+    /// Lazy cache of the global `BEXT` `TaskTable` for compact `BER7`/`BEP7` roots
+    /// (`root.is_compact()`); boxed off-stack so `Stored` stays `<= 1 KiB` by value.
+    task_table: OnceLock<Option<blaze_own::Box<blaze_engine::TaskTable<'a>, SharedAlloc<'a>>>>,
     refused: OnceLock<PagesError>,
     /// How a page's bytes are known to be its key's: the store's proof handed through
     /// ([`pages::Check::Store`], the command's path: no byte hashed, a page's head alone checked)
@@ -1138,7 +1345,7 @@ impl<'a> Stored<'a> {
             alloc,
         );
         Self {
-            root, snapshot, headers, header_pages: blaze_own::Box::new_in(core::array::from_fn(|_| OnceLock::new()), alloc), alloc, blocks, radix_shards, refused: OnceLock::new(), check,
+            root, snapshot, headers, header_pages: blaze_own::Box::new_in(core::array::from_fn(|_| OnceLock::new()), alloc), alloc, blocks, radix_shards, task_table: OnceLock::new(), refused: OnceLock::new(), check,
             metrics,
             asked: blaze_own::Box::new_in(
                 core::array::from_fn(|_| {
@@ -1320,9 +1527,204 @@ impl<'a> Stored<'a> {
         }
     }
 
+    /// Lazily decodes and caches the global `BEXT` `TaskTable` for compact `BER7`/`BEP7` roots
+    /// (`root.is_compact()`). Returns `Ok(None)` for self-contained roots.
+    pub(crate) fn task_table(&self) -> Result<Option<&blaze_engine::TaskTable<'a>>, PagesError> {
+        if !self.root.is_compact() {
+            return Ok(None);
+        }
+        let cached = self.task_table.get_or_init(|| {
+            let mut read_err: Option<PagesError> = None;
+            let decoded = blaze_engine::TaskTable::decode_all(
+                &self.root.task_chunks,
+                |key| match self.sealed(key, pages::ROOT_PAGE, &self.metrics.task_bytes) {
+                    Ok(sealed) => Some(Ok(sealed)),
+                    Err(why) => {
+                        read_err.get_or_insert(why);
+                        None
+                    }
+                },
+                self.alloc,
+            );
+            match decoded {
+                Ok(table) => Some(blaze_own::Box::new_in(table, self.alloc)),
+                Err(why) => {
+                    self.refused.get_or_init(|| read_err.unwrap_or(why));
+                    None
+                }
+            }
+        });
+        match cached {
+            Some(table) => Ok(Some(table)),
+            None => Err(self
+                .refused
+                .get()
+                .copied()
+                .unwrap_or(PagesError::Magic { page: pages::ROOT_PAGE })),
+        }
+    }
+
+    /// Clones this answer's `TaskTable` into `alloc` (for incremental `encode_changes_compact`),
+    /// or returns an empty `TaskTable` when this root is non-compact.
+    pub(crate) fn clone_task_table<'b>(&self, alloc: SharedAlloc<'b>) -> Result<blaze_engine::TaskTable<'b>, PagesError> {
+        match self.task_table()? {
+            Some(table) => Ok(table.clone_in(alloc)),
+            None => Ok(blaze_engine::TaskTable::new_in(alloc)),
+        }
+    }
+
+    /// Reads `name`'s row from `page`, routing compact `BEP7` pages through `self.task_table()`.
+    pub(crate) fn row_on<'p>(&self, page: &VerifiedPage<'p>, name: Name) -> Result<Option<pages::StoredRow<'p>>, PagesError> {
+        if page.is_compact() {
+            let Some(tasks) = self.task_table()? else {
+                return Ok(None);
+            };
+            return Ok(page.row_with_tasks(name, tasks));
+        }
+        Ok(page.row(name))
+    }
+
+    /// Reads `name`'s record key from `page`, routing compact `BEP7` pages through `self.task_table()`.
+    pub(crate) fn record_on(&self, page: &VerifiedPage<'_>, name: Name) -> Result<Option<Key>, PagesError> {
+        if page.is_compact() {
+            let Some(tasks) = self.task_table()? else {
+                return Ok(None);
+            };
+            return Ok(page.record_with_tasks(name, tasks));
+        }
+        Ok(page.record(name))
+    }
+
+    /// Fast bulk lookup of `name`'s `RowFacts` and stored record key in a single `page_at`
+    /// lookup with zero `note_ask` lock overhead (for parallel `SyncEngineAnswer` walks).
+    pub(crate) fn row_facts_and_record(
+        &self,
+        name: Name,
+    ) -> Result<Option<(blaze_engine::RowFacts, Option<Key>)>, PagesError> {
+        let page_idx = usize::try_from(pages::content_page_of(name, self.root.bits)).unwrap_or(usize::MAX);
+        let Some(page) = self.page_at(page_idx)? else {
+            return Ok(None);
+        };
+        if page.is_compact() {
+            let Some(tasks) = self.task_table()? else {
+                return Ok(None);
+            };
+            let Some(row) = page.row_with_tasks(name, tasks) else {
+                return Ok(None);
+            };
+            return Ok(Some((row.facts, page.record_with_tasks(name, tasks))));
+        }
+        let Some(row) = page.row(name) else {
+            return Ok(None);
+        };
+        Ok(Some((row.facts, page.record(name))))
+    }
+
+    /// Fast bulk lookup of `name`'s stored record key in a single `page_at` lookup with zero
+    /// `note_ask` lock overhead (for parallel `SyncEngineAnswer` walks).
+    pub(crate) fn record_fast(&self, name: Name) -> Result<Option<Key>, PagesError> {
+        let page_idx = usize::try_from(pages::content_page_of(name, self.root.bits)).unwrap_or(usize::MAX);
+        let Some(page) = self.page_at(page_idx)? else {
+            return Ok(None);
+        };
+        self.record_on(page, name)
+    }
+
+    /// Reads `name`'s cause from `page`, routing compact `BEP7` pages through `self.task_table()`.
+    #[cfg(test)]
+    pub(crate) fn cause_on(&self, page: &VerifiedPage<'_>, name: Name) -> Result<Option<(blaze_engine::Gen, blaze_engine::Cause)>, PagesError> {
+        if page.is_compact() {
+            let Some(tasks) = self.task_table()? else {
+                return Ok(None);
+            };
+            return page.cause_with_tasks(name, tasks);
+        }
+        page.cause(name)
+    }
+
+    /// Reads the stored `ModBloom` for `(cell, reader)` directly from its `READERS` page (caching
+    /// the page once in `self.pages`), returning `Ok(None)` when absent or `ModBloom::ALL`.
+    pub(crate) fn reader_bloom(
+        &self,
+        cell: blaze_engine::CellId,
+        reader: Name,
+    ) -> Result<Option<blaze_engine::ModBloom>, PagesError> {
+        let page_idx = usize::try_from(pages::readers_page_of(&cell, self.root.bits)).unwrap_or(usize::MAX);
+        let Some(page) = self.page_at(page_idx)? else {
+            return Ok(None);
+        };
+        let tasks = if page.is_compact() { self.task_table()? } else { None };
+        Ok(page.reader_bloom(&cell, reader, tasks))
+    }
+
+    /// Zero-alloc Bloom-filtered traversal of `delta.id`'s live readers on `page`, routing compact
+    /// `BEP7` pages through `self.task_table()` and `readers_ids`/`readers_blooms`. Returns the
+    /// raw reader entry count on `page` for `delta.id`.
+    pub(crate) fn for_each_woken_reader_on(
+        &self,
+        page: &VerifiedPage<'_>,
+        delta: blaze_engine::CellDelta,
+        mut visit: impl FnMut(Name),
+    ) -> Result<usize, PagesError> {
+        let tasks = if page.is_compact() {
+            let Some(tasks) = self.task_table()? else {
+                return Ok(0);
+            };
+            Some(tasks)
+        } else {
+            None
+        };
+        let ids = page.readers_ids(&delta.id, tasks);
+        let len = ids.len();
+        if let (Some(mask), Some(blooms)) = (delta.mask, page.readers_blooms(&delta.id, tasks)) {
+            if let Some(tasks) = tasks {
+                for (raw_id, bloom) in ids.iter().zip(blooms.iter()) {
+                    if bloom.intersects(mask)
+                        && let Some(name) = tasks.name_of(blaze_engine::TaskId(raw_id))
+                    {
+                        visit(name);
+                    }
+                }
+            } else {
+                for (name, bloom) in page.readers(&delta.id).zip(blooms.iter()) {
+                    if bloom.intersects(mask) {
+                        visit(name);
+                    }
+                }
+            }
+        } else if let Some(tasks) = tasks {
+            for raw_id in ids {
+                if let Some(name) = tasks.name_of(blaze_engine::TaskId(raw_id)) {
+                    visit(name);
+                }
+            }
+        } else {
+            for name in page.readers(&delta.id) {
+                visit(name);
+            }
+        }
+        Ok(len)
+    }
+
+    /// Zero-alloc traversal of every live reader of `cell` on `page` (compact or self-contained).
+    pub(crate) fn for_each_reader_on(
+        &self,
+        page: &VerifiedPage<'_>,
+        cell: &blaze_engine::CellId,
+        visit: impl FnMut(Name),
+    ) -> Result<usize, PagesError> {
+        self.for_each_woken_reader_on(page, blaze_engine::CellDelta::all(*cell), visit)
+    }
+
     /// The units planner and script ordering consume these full prior results: from a current
-    /// shard, or from the row's page when the index is absent.
+    /// shard, or from the row's page when the index is absent (resolving `TaskId`s through the
+    /// `BEXT` `TaskTable` on compact `BER7`/`BEP7` roots).
     pub(crate) fn planner_row<'r>(&self, name: Name, alloc: SharedAlloc<'r>) -> Result<Option<blaze_engine::Row<'r>>, PagesError> {
+        if self.root.is_compact() && self.headers.current().is_none() {
+            let Some(page) = self.page(name)? else { return Ok(None) };
+            let Some(tasks) = self.task_table()? else { return Ok(None) };
+            return Ok(page.row_with_tasks(name, tasks).map(|row| row.to_owned_with_tasks(tasks, alloc)));
+        }
         self.headers.planner_row(name, |index| self.headers_at(index), || self.page(name), alloc)
     }
 
@@ -1411,13 +1813,21 @@ impl<'a> Stored<'a> {
             return Ok(None);
         }
         let block = self.blocks[index / BLOCK].get_or_init(|| blaze_own::Box::new_in(core::array::from_fn(|_| OnceLock::new()), self.alloc));
+        let compact_tasks = if self.check == pages::Check::Hashed && self.root.is_compact() {
+            self.task_table()?
+        } else {
+            None
+        };
         let proof = block[index % BLOCK].get_or_init(|| {
             self.metrics.task_reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             // On the store's proof the head alone is checked, no byte hashed and no entry walked
             // (pages/view.rs `open`); an explicit verify hashes and walks every entry.
             let opened = self.sealed(key, page, &self.metrics.task_bytes).and_then(|sealed| match self.check {
                 pages::Check::Store => VerifiedPage::open(sealed, page, self.root.bits),
-                pages::Check::Hashed => VerifiedPage::open_whole(sealed, page, self.root.bits),
+                pages::Check::Hashed => match compact_tasks {
+                    Some(tasks) => VerifiedPage::open_whole_compact(sealed, page, self.root.bits, tasks),
+                    None => VerifiedPage::open_whole(sealed, page, self.root.bits),
+                },
             });
             match opened {
                 Ok(page) => Some(blaze_own::Box::new_in(page, self.alloc)),
@@ -1432,11 +1842,83 @@ impl<'a> Stored<'a> {
             None => Err(*self.refused.get().expect("a refused page records its error before publishing its slot")),
         }
     }
+
+    /// Verifies that every carried (unchanged) `CrateScope` record sharing a dirty content page
+    /// with `dirty_tasks` AND all of its owned expansion/D189 sidecar children are still held in
+    /// `lent` (before printing findings or writing new pages).
+    pub(crate) fn verify_dirty_scope_records<D: Driver>(
+        &self,
+        lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+        dirty_tasks: impl Iterator<Item = Name>,
+        is_changed: impl Fn(Name) -> bool,
+        alloc: SharedAlloc<'_>,
+    ) -> Result<(), CliError> {
+        let tasks = if self.root.is_compact() {
+            self.task_table().map_err(page_error)?
+        } else {
+            None
+        };
+        let mut seen_pages: blaze_own::Vec<usize, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+        let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+        for name in dirty_tasks {
+            let Ok(page_idx) = usize::try_from(pages::content_page_of(name, self.root.bits)) else {
+                continue;
+            };
+            if seen_pages.contains(&page_idx) {
+                continue;
+            }
+            seen_pages.push(page_idx);
+            let Some(page) = self.page_at(page_idx).map_err(page_error)? else { continue };
+            if let Some(tasks) = tasks {
+                for id in page.row_task_ids() {
+                    if let Some(scope_name) = tasks.name_of(id)
+                        && scope_name.kind == blaze_drive::Kind::CrateScope
+                        && !is_changed(scope_name)
+                        && let Some(rec) = page.record_with_tasks(scope_name, tasks)
+                    {
+                        cas_buf.clear();
+                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf)
+                            .map_err(|why| payload_error(scope_name, rec, why))?;
+                    }
+                }
+            } else {
+                for (scope_name, rec) in page.records() {
+                    if scope_name.kind == blaze_drive::Kind::CrateScope && !is_changed(scope_name) {
+                        cas_buf.clear();
+                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf)
+                            .map_err(|why| payload_error(scope_name, rec, why))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl StoredPages for Stored<'_> {
+    fn task_table(&self) -> Result<Option<&blaze_engine::TaskTable<'_>>, PagesError> {
+        Stored::task_table(self)
+    }
     fn header(&self, name: Name) -> Result<Option<Header>, PagesError> {
         self.note_ask(name, blaze_engine::Ask::Header);
+        if self.root.is_compact() && (self.headers.current().is_none() || HeaderPages::slot(name).is_none()) {
+            let page_idx = usize::try_from(pages::content_page_of(name, self.root.bits)).unwrap_or(usize::MAX);
+            let Some(page) = self.page_at(page_idx)? else {
+                return Ok(None);
+            };
+            let Some(tasks) = self.task_table()? else {
+                return Ok(None);
+            };
+            let Some(row) = page.row_with_tasks(name, tasks) else {
+                return Ok(None);
+            };
+            return Ok(Some(Header {
+                facts: row.facts,
+                reads: u32::try_from(row.reads_len()).unwrap_or(u32::MAX),
+                defines: u32::try_from(row.defines().len()).unwrap_or(u32::MAX),
+                record: page.record_with_tasks(name, tasks),
+            }));
+        }
         self.headers.header(name, |index| self.headers_at(index), || self.page_at(pages::content_page_of(name, self.root.bits) as usize))
     }
     fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
@@ -1455,16 +1937,33 @@ impl StoredPages for Stored<'_> {
     }
 
     fn visit_rows(&self, visit: &mut dyn FnMut(Name) -> Result<(), blaze_engine::LastError>) -> Result<(), blaze_engine::LastError> {
-        // In `BER6`, `ROWS` live exclusively in the lower content half (`0 .. half_pages(bits)`).
+        let tasks = if self.root.is_compact() {
+            self.task_table().map_err(blaze_engine::LastError::Pages)?
+        } else {
+            None
+        };
+        let mut visit_page = |page: &VerifiedPage<'_>| -> Result<(), blaze_engine::LastError> {
+            if let Some(tasks) = tasks {
+                for id in page.row_task_ids() {
+                    if let Some(name) = tasks.name_of(id) {
+                        visit(name)?;
+                    }
+                }
+            } else {
+                for name in page.row_names() {
+                    visit(name)?;
+                }
+            }
+            Ok(())
+        };
+        // In `BER7`, `ROWS` live exclusively in the lower content half (`0 .. half_pages(bits)`).
         if !self.root.is_radix() {
             let content_pages = usize::try_from(pages::half_pages(self.root.bits))
                 .unwrap_or(self.root.pages.len())
                 .min(self.root.pages.len());
             for index in 0..content_pages {
                 if let Some(page) = self.page_at(index).map_err(blaze_engine::LastError::Pages)? {
-                    for name in page.row_names() {
-                        visit(name)?;
-                    }
+                    visit_page(page)?;
                 }
             }
         } else {
@@ -1476,9 +1975,7 @@ impl StoredPages for Stored<'_> {
                 let base = shard_idx << pages::RADIX_LEAF_BITS;
                 for slot in 0..pages::RADIX_LEAF_PAGES {
                     if let Some(page) = self.page_at(base + slot).map_err(blaze_engine::LastError::Pages)? {
-                        for name in page.row_names() {
-                            visit(name)?;
-                        }
+                        visit_page(page)?;
                     }
                 }
             }
@@ -1598,12 +2095,13 @@ pub(crate) fn decode_pointer_bytes<'m>(first: Key, sealed: &'m [u8]) -> Result<R
     let Some(journal) = crate::journal_sweep::Stored::of(&pointer[POINTER_BYTES..]) else {
         return Ok(Err(Unreadable::Older));
     };
+    let leaves_bytes = leaves;
     let (leaves, older) = Leaves::of(leaves)?;
     if older.is_some() {
         return Ok(Err(Unreadable::Older));
     }
     let facts = Facts { files: word(pointer, 68), printed: Printed::of_byte(pointer[72]), findings: word(pointer, 73), owed: word(pointer, 77) };
-    if pointer[72] > 7 {
+    if pointer[72] > 15 {
         return Ok(Err(Unreadable::Older));
     }
     let keys = HeaderPages { keys: core::array::from_fn(|i| key_at(pointer, SHARDS_AT + i * 32)) };
@@ -1614,7 +2112,18 @@ pub(crate) fn decode_pointer_bytes<'m>(first: Key, sealed: &'m [u8]) -> Result<R
         tag => return Ok(Err(Unreadable::Headers { tag })),
     };
     let tools = key_at(pointer, TOOLS_AT).0;
-    Ok(Ok(Pointer { key: first, root: key_at(pointer, 4), headers, lines: key_at(pointer, 36), facts, tools, caller: key_at(pointer, CALLER_AT).0, leaves, journal }))
+    Ok(Ok(Pointer {
+        key: first,
+        root: key_at(pointer, 4),
+        headers,
+        lines: key_at(pointer, 36),
+        facts,
+        tools,
+        caller: key_at(pointer, CALLER_AT).0,
+        leaves,
+        leaves_bytes,
+        journal,
+    }))
 }
 
 #[cfg(test)]
@@ -1622,7 +2131,7 @@ mod pointer_schema_tests {
     use super::*;
 
     #[test]
-    fn both_previous_bel9_pointer_magic_shapes_are_rejected_after_valid_sealing() {
+    fn previous_pointer_magic_shapes_are_rejected_after_valid_sealing() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("pointer fixture frame");
         let rows = Rows::new_in(&frame);
         let leaves = Leaves::bytes_in(&rows, &frame).expect("empty leaf table");
@@ -1638,20 +2147,20 @@ mod pointer_schema_tests {
         let accepted = decode_pointer_bytes(key, &sealed).expect("current pointer decode").expect("BE10 accepted");
         assert_eq!(accepted.caller, caller, "the combined format retains caller attribution");
 
-        for fork_caller_field in [false, true] {
+        for old_magic in [b"BEL9".as_slice(), b"BELA".as_slice()] {
             let mut old = blaze_own::Vec::new_in(&frame);
-            if fork_caller_field {
-                old.extend_from_slice(&current);
-            } else {
+            if old_magic == b"BELA" {
                 old.extend_from_slice(&current[..CALLER_AT]);
                 old.extend_from_slice(&current[HEADERS_AT..]);
+            } else {
+                old.extend_from_slice(&current);
             }
-            old[..4].copy_from_slice(b"BEL9");
+            old[..4].copy_from_slice(old_magic);
             let sealed = seal::seal(&old, &leaves, &frame).expect("legacy pointer seals");
             assert!(seal::open(&sealed, seal::Plant::None).is_ok(), "the refusal is not a torn seal");
             let key = Key(ContentId::of(POINTER_DOMAIN, &sealed));
             assert!(matches!(decode_pointer_bytes(key, &sealed).expect("legacy pointer decode"), Err(Unreadable::Older)),
-                "neither independently assigned BEL9 shape proves the combined contract");
+                "each pre-combined pointer shape is an old-home answer");
         }
     }
 }
@@ -1788,7 +2297,7 @@ pub(crate) const ANSWER_ROOT: &str = "answer";
 /// shards are folded and `{name}.reach.delta` is reset to empty. Small answers (`<= 512` pages)
 /// keep the single `{name}.reach` root.
 pub(crate) const REACH_SHARD_PAGES: usize = 512;
-pub(crate) const REACH_SHARDS_MOST: usize = (1usize << blaze_drive::answers::MOST_BITS) / REACH_SHARD_PAGES;
+pub(crate) const REACH_SHARDS_MOST: usize = (1usize << blaze_engine::pages::MOST_BITS) / REACH_SHARD_PAGES;
 /// Maximum page indexes accumulated in `{name}.reach.delta` before folding into changed base shards.
 pub(crate) const REACH_DELTA_CAP: usize = 512;
 const REACH_DELTA_SUFFIX: &str = "delta";
@@ -1841,6 +2350,143 @@ impl StoredKeys {
 /// put again), by the phase path: the producer header shards its rows sit on rewritten when
 /// current (blaze-engine headers.rs `Headers::after`); visible from the store's commit after
 /// the answer.
+/// Prior answer metadata passed into incremental [`save_changes`] so unchanged `Leaves` bytes
+/// can be reused/patched in place and standing `kept_beside` index roots carried in O(1).
+#[derive(Clone, Copy)]
+pub(crate) struct LastSaveHint<'a> {
+    pub(crate) pointer: Option<Key>,
+    pub(crate) leaves: Option<(&'a Leaves<'a>, &'a [u8])>,
+}
+
+impl LastSaveHint<'_> {
+    pub(crate) const NONE: LastSaveHint<'static> = LastSaveHint { pointer: None, leaves: None };
+}
+
+/// Maximum carried delta `kept_beside` index keys pinned beside `base_direct_index` under
+/// `{name}.answer` on `Writer::Ready` before consolidating into a single merged index (Rule 18).
+const BESIDE_DELTA_CAP: usize = 8;
+
+/// Batch size for local page/header puts via `PlainPlace::put_local_batch_with_crc_par`.
+const PUT_LOCAL_BATCH: usize = 2048;
+
+/// Produces encoded `Leaves` bytes for `rows`, reusing or patching `prev` in place when the leaf
+/// set did not change (avoiding O(N log N) string-keyed sorting and path re-copying on incremental
+/// edits), and otherwise falling back to [`Leaves::bytes_in`].
+fn encode_leaves_fast<'g, 'p>(
+    rows: &Rows<'_>,
+    prev: Option<(&Leaves<'_>, &'p [u8])>,
+    frame: &'g Frame,
+) -> Result<blaze_own::Vec<u8, &'g Frame>, CliError> {
+    let Some((prev_leaves, prev_bytes)) = prev else {
+        return Leaves::bytes_in(rows, frame);
+    };
+    let n = prev_leaves.len();
+    if n == 0 || rows.rows.len() != n || prev_bytes.len() < 16 {
+        return Leaves::bytes_in(rows, frame);
+    }
+    let Ok(name_bytes) = usize::try_from(word(prev_bytes, 8)) else {
+        return Leaves::bytes_in(rows, frame);
+    };
+    const STAMP_BYTES: usize = 40;
+    let ends = 16usize.saturating_add(name_bytes);
+    let row_at = ends.saturating_add(4usize.saturating_mul(n));
+    let row_stride = 4usize.saturating_add(STAMP_BYTES).saturating_add(32);
+    if prev_bytes.len() != row_at.saturating_add(row_stride.saturating_mul(n)) {
+        return Leaves::bytes_in(rows, frame);
+    }
+    let mut seen: blaze_own::Vec<bool, &Frame> = blaze_own::Vec::with_capacity_in(n, frame);
+    for _ in 0..n {
+        seen.push(false);
+    }
+    let mut dirty: blaze_own::Vec<(usize, crate::sweep::Leaf), &Frame> = blaze_own::Vec::new_in(frame);
+    let mut cursor = 0usize;
+    for &leaf in rows.rows.iter() {
+        let path = rows.path(&leaf);
+        let found = if cursor < n && prev_leaves.row(cursor).kind == leaf.kind && prev_leaves.path(cursor) == path {
+            let idx = cursor;
+            cursor += 1;
+            Some(idx)
+        } else {
+            let (mut lo, mut hi) = (0usize, n);
+            let mut hit = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let prev_row = prev_leaves.row(mid);
+                match (prev_row.kind, prev_leaves.path(mid)).cmp(&(leaf.kind, path)) {
+                    core::cmp::Ordering::Less => lo = mid + 1,
+                    core::cmp::Ordering::Greater => hi = mid,
+                    core::cmp::Ordering::Equal => {
+                        hit = Some(mid);
+                        cursor = mid + 1;
+                        break;
+                    }
+                }
+            }
+            hit
+        };
+        let Some(idx) = found else {
+            return Leaves::bytes_in(rows, frame);
+        };
+        let Some(slot_seen) = seen.get_mut(idx) else {
+            return Leaves::bytes_in(rows, frame);
+        };
+        if *slot_seen {
+            return Leaves::bytes_in(rows, frame);
+        }
+        *slot_seen = true;
+        let prev_row = prev_leaves.row(idx);
+        if prev_row.flags != leaf.flags || prev_row.stamp != leaf.stamp || prev_row.id != leaf.id {
+            dirty.push((idx, leaf));
+        }
+    }
+    // Every previous slot matched once: copy `prev_bytes` once and patch only the `dirty` rows.
+    let mut out = blaze_own::Vec::with_capacity_in(prev_bytes.len(), frame);
+    out.extend_from_slice(prev_bytes);
+    if !dirty.is_empty() {
+        let mut stamp_buf: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(STAMP_BYTES, frame);
+        for (idx, leaf) in dirty {
+            let at = row_at + row_stride * idx;
+            let Some(row_slice) = out.get_mut(at..at + row_stride) else {
+                return Leaves::bytes_in(rows, frame);
+            };
+            let Some((head, rest)) = row_slice.split_at_mut_checked(4) else {
+                return Leaves::bytes_in(rows, frame);
+            };
+            if let Some(flags_bytes) = head.get_mut(1..4) {
+                flags_bytes.copy_from_slice(&[leaf.flags, 0, 0]);
+            }
+            let Some((stamp_dst, id_dst)) = rest.split_at_mut_checked(STAMP_BYTES) else {
+                return Leaves::bytes_in(rows, frame);
+            };
+            stamp_buf.clear();
+            let stamp = leaf.stamp.unwrap_or(crate::sweep::Stamp { len: 0, mtime_ns: 0, ctime_ns: 0, ino: 0, dev: 0 });
+            for part in [stamp.len, stamp.mtime_ns, stamp.ctime_ns, stamp.ino, stamp.dev] {
+                stamp_buf.extend_from_slice(&part.to_le_bytes());
+            }
+            stamp_dst.copy_from_slice(stamp_buf.as_slice());
+            id_dst.copy_from_slice(&leaf.id.0);
+        }
+    }
+    Ok(out)
+}
+
+/// Wire profile for `BER7`/`BEP7` answer serialization in [`save`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EncodeMode {
+    /// Self-contained per-page `names_dict` (`PAGE_FLAG_COMPACT == 0`), retained for compatibility
+    /// with standalone self-contained `BEP7` callers.
+    #[allow(dead_code, reason = "compact BEP7/BER7 is now the global default; standard mode retained for explicit non-compact tests")]
+    Standard,
+    /// Compact `BER7`/`BEP7` `TaskTable` SoA mode (`PAGE_FLAG_COMPACT`): eliminates per-page
+    /// 33-byte `Name` duplication via global chunked `BEXT` `TaskTable` chunks persisted in CAS
+    /// and rooted in `base_direct_index` alongside `encoded.root`.
+    Compact,
+}
+
+/// Default encoding mode for [`save_edit`] / [`save_changes`] commits: compact `BER7`/`BEP7` +
+/// global chunked `BEXT` `TaskTable` SoA mode globally.
+const DEFAULT_ENCODE_MODE: EncodeMode = EncodeMode::Compact;
+
 #[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
 pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     cx: &Cx,
@@ -1848,6 +2494,7 @@ pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: (Printed, ContentId),
@@ -1861,7 +2508,35 @@ pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     (last_root, workers): (Option<Key>, core::num::NonZeroU32),
     save_base: SaveBase,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
+}
+
+/// [`save_edit`] encoding in compact `BER7`/`BEP7` + `BEXT` `TaskTable` mode (`encode_compact` /
+/// `encode_changes_compact`), persisting dirty `BEXT` chunks to CAS and pinning them under
+/// `{name}.answer` (`base_direct_index`).
+#[cfg_attr(not(test), allow(dead_code, reason = "compact BEP7/BER7 save entry wired for Phase 2 cutover"))]
+#[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
+pub(crate) fn save_edit_compact<'m, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    name: &str,
+    toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
+    tools: &Tools,
+    kept: &Kept<'_>,
+    printed: (Printed, ContentId),
+    lines: (Key, &[u8]),
+    last: Option<&Stored<'_>>,
+    rows: &Rows<'_>,
+    journal: &crate::journal_sweep::Taken<'_>,
+    alloc: SharedAlloc<'_>,
+    frame: &Frame,
+    row_keys: &[Key],
+    (last_root, workers): (Option<Key>, core::num::NonZeroU32),
+    save_base: SaveBase,
+) -> Result<Saved, CliError> {
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, LastSaveHint::NONE, EncodeMode::Compact)
 }
 
 /// [`save_edit`] keying every page into the reach root: the page edit test's planted control.
@@ -1873,9 +2548,10 @@ pub(crate) fn save_edit_rekeying_all<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
-    printed: Printed,
+    printed: (Printed, ContentId),
     lines: (Key, &[u8]),
     last: Option<&Stored<'_>>,
     rows: &Rows<'_>,
@@ -1884,7 +2560,7 @@ pub(crate) fn save_edit_rekeying_all<'m, D: Driver, S: Sharing>(
     frame: &Frame,
     last_root: Option<Key>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, (printed, ContentId::default()), lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Keep)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, Writer::Phases, rows, journal, alloc, frame, &[], (last_root, Rekey::All), core::num::NonZeroU32::MIN, SaveBase::Skip, LastSaveHint::NONE, DEFAULT_ENCODE_MODE)
 }
 
 /// The `Ready` driver's commit of an edit (D187, engine_ready_check.rs): `kept`'s changed rows
@@ -1899,6 +2575,7 @@ pub(crate) fn save_changes<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     printed: (Printed, ContentId),
@@ -1911,24 +2588,168 @@ pub(crate) fn save_changes<'m, D: Driver, S: Sharing>(
     row_keys: &[Key],
     (last_root, workers): (Option<Key>, core::num::NonZeroU32),
     save_base: SaveBase,
+    hint: LastSaveHint<'_>,
 ) -> Result<Saved, CliError> {
-    save(cx, store, lent, name, toolchain, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base)
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, DEFAULT_ENCODE_MODE)
+}
+
+/// [`save_changes`] encoding in compact `BER7`/`BEP7` + `BEXT` `TaskTable` mode
+/// (`encode_changes_compact`).
+#[cfg_attr(not(test), allow(dead_code, reason = "compact BEP7/BER7 incremental save entry wired for Phase 2 cutover"))]
+#[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
+pub(crate) fn save_changes_compact<'m, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    name: &str,
+    toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
+    tools: &Tools,
+    kept: &Kept<'_>,
+    printed: (Printed, ContentId),
+    lines: (Key, &[u8]),
+    last: &Stored<'_>,
+    rows: &Rows<'_>,
+    journal: &crate::journal_sweep::Taken<'_>,
+    alloc: SharedAlloc<'_>,
+    frame: &Frame,
+    row_keys: &[Key],
+    (last_root, workers): (Option<Key>, core::num::NonZeroU32),
+    save_base: SaveBase,
+    hint: LastSaveHint<'_>,
+) -> Result<Saved, CliError> {
+    save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, Some(last), Writer::Ready, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, EncodeMode::Compact)
 }
 
 const SAVE_TASK_FRAME: usize = 64 << 10;
 /// Reusable per-worker bump frame reserved for `BEP6` page dictionary & merge scratch.
 /// Virtual reservation only; pages are committed lazily and trimmed back to [`PAGE_SCRATCH_KEEP`].
-const PAGE_SCRATCH_FRAME: usize = 1 << 30;
-/// Retained warm capacity for per-worker page encoding scratch frames after trimming.
-const PAGE_SCRATCH_KEEP: usize = 256 << 10;
-/// High-water trim threshold for per-worker page encoding scratch frames.
-const PAGE_SCRATCH_TRIM: usize = 2 << 20;
+const PAGE_SCRATCH_FRAME: usize = 4 << 30;
+/// Retained warm capacity for per-worker page encoding scratch frames after trimming (one 2 MiB
+/// `blaze_mem` chunk so normal pages stay warm without triggering `madvise`/`mprotect`).
+const PAGE_SCRATCH_KEEP: usize = 2 << 20;
+/// High-water trim threshold for per-worker page encoding scratch frames (avoids per-page VM map
+/// lock thrashing on 2–8 MiB pages while still bounding peak scratch per worker, Rule 18).
+const PAGE_SCRATCH_TRIM: usize = 8 << 20;
 /// Minimum changed/non-empty answer pages to fan out across workers (0..=3 run inline with zero
 /// thread-spawn overhead on 1-line incremental edits).
 const PAGE_PAR_MIN: usize = 4;
 /// Minimum dirty producer header shards to fan out across workers (0..=1 run inline with zero
 /// thread-spawn overhead on 1-line incremental edits).
 const HEADER_PAR_MIN: usize = 2;
+
+/// Shared immutable dispatch parameters for `O(log W)` binary-tree worker launch.
+///
+/// Why binary-tree worker launch instead of spawning `worker_count` tasks directly from
+/// `Here::Outside`: `bstd::task::idle::Idle::wake_one_bitmap` wakes at most one searcher per
+/// outside spawn burst, and a worker woken via `Woke::Itself` (`searching == false`) never calls
+/// `notify()` — so flat outside spawn loops can starve most cores. Splitting the *worker* count
+/// (not the job count) wakes all `W` workers in `O(log W)` hops with at most `W - 1` tasks total
+/// (<= 127 on 128 cores vs 1,023 under per-page splitting), zero inner scopes at leaves, one
+/// lazily-created reusable scratch `Frame` per worker, and dynamic `CachePadded<AtomicUsize>`
+/// work-stealing across skewed page/shard sizes (Rule 25 deterministic `0..n` output order).
+struct WorkerTreeCtx<'a, 's, W> {
+    cx: &'a Cx,
+    scope: &'a bstd::task::Scope<'s>,
+    workers: core::num::NonZeroU32,
+    span: &'static str,
+    work: &'a W,
+}
+
+type WorkerStep<T, E, W> = for<'a, 'b, 's, 'o> fn(
+    &'a WorkerTreeCtx<'b, 's, W>,
+    &'o mut [Option<T>],
+) -> Result<(), E>;
+
+fn spawn_workers_step<T, E, W>(
+    ctx: &WorkerTreeCtx<'_, '_, W>,
+    slots: &mut [Option<T>],
+    next: WorkerStep<T, E, W>,
+) -> Result<(), E>
+where
+    T: Send,
+    E: From<bstd::task::TaskError> + Send,
+    W: Fn() -> Result<T, E> + Sync,
+{
+    if slots.len() <= 1 {
+        if let Some(slot) = slots.first_mut() {
+            *slot = Some((ctx.work)()?);
+        }
+        return Ok(());
+    }
+    let cx = ctx.cx;
+    let scope = ctx.scope;
+    let workers = ctx.workers;
+    let span = ctx.span;
+    let work = ctx.work;
+    let mid = slots.len() / 2;
+    let (slots_l, slots_r) = slots.split_at_mut(mid);
+    let task = if slots_l.len() == 1 {
+        // Leaf worker: run the work closure directly with zero nested `wcx.scope()` overhead.
+        scope.may_overlap(
+            span,
+            SAVE_TASK_FRAME,
+            move |_wcx: &Cx| -> Result<Result<(), E>, core::convert::Infallible> {
+                if let Some(slot) = slots_l.first_mut() {
+                    match work() {
+                        Ok(val) => {
+                            *slot = Some(val);
+                            Ok(Ok(()))
+                        }
+                        Err(error) => Ok(Err(error)),
+                    }
+                } else {
+                    Ok(Ok(()))
+                }
+            },
+        )
+    } else {
+        scope.may_overlap(
+            span,
+            SAVE_TASK_FRAME,
+            move |wcx: &Cx| -> Result<Result<(), E>, core::convert::Infallible> {
+                let inner = wcx.scope();
+                inner.narrow_workers(workers, bstd::task::Class::Foreground);
+                let sub_ctx = WorkerTreeCtx { cx: wcx, scope: &inner, workers, span, work };
+                let res = next(&sub_ctx, slots_l);
+                let join_res = inner.join(wcx).map_err(E::from);
+                Ok(match (res, join_res) {
+                    (Err(error), _) => Err(error),
+                    (Ok(()), Err(error)) => Err(error),
+                    (Ok(()), Ok(())) => Ok(()),
+                })
+            },
+        )
+    };
+    let right_res = next(ctx, slots_r);
+    let left_res = match task.join(cx) {
+        Ok(res) => res,
+        Err(error) => Err(E::from(error)),
+    };
+    left_res?;
+    right_res
+}
+
+fn spawn_workers_d0<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(
+    ctx: &WorkerTreeCtx<'_, '_, W>,
+    slots: &mut [Option<T>],
+) -> Result<(), E> {
+    if let Some(slot) = slots.first_mut() {
+        *slot = Some((ctx.work)()?);
+    }
+    Ok(())
+}
+
+fn spawn_workers_d1<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d0) }
+fn spawn_workers_d2<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d1) }
+fn spawn_workers_d3<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d2) }
+fn spawn_workers_d4<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d3) }
+fn spawn_workers_d5<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d4) }
+fn spawn_workers_d6<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d5) }
+fn spawn_workers_d7<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d6) }
+fn spawn_workers_d8<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d7) }
+fn spawn_workers_d9<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d8) }
+fn spawn_workers_d10<T: Send, E: From<bstd::task::TaskError> + Send, W: Fn() -> Result<T, E> + Sync>(ctx: &WorkerTreeCtx<'_, '_, W>, slots: &mut [Option<T>]) -> Result<(), E> { spawn_workers_step(ctx, slots, spawn_workers_d9) }
 
 /// Runs independent encoding jobs in parallel when `jobs.len() >= min_par` and more than one
 /// worker is active, returning results in exact `jobs` index order (Rule 25). Below `min_par` or
@@ -1956,62 +2777,44 @@ where
         return Ok(out);
     }
     let n = jobs.len();
-    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n);
-    // Dynamic work stealing balances skewed page sizes (e.g. hot `READERS` pages) and skewed
-    // header shards (64 heavy `Signature` shards vs tiny `Units`/`Fetch` shards) across 18/128
-    // cores. Batching 8 pages at a time when `n >= worker_count * 16` amortizes atomic fetch_add.
-    let batch = if n >= worker_count.saturating_mul(16) { 8 } else { 1 };
-    let next = core::sync::atomic::AtomicUsize::new(0);
-    let next_ref = &next;
-    let run_ref = &run;
+    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n).min(1024);
+    let cursor = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
+    let per_worker_est = n.div_ceil(worker_count);
+    let work = || -> Result<blaze_own::Vec<(usize, R), SharedAlloc<'a>>, bstd::task::TaskError> {
+        let mut local = blaze_own::Vec::with_capacity_in(per_worker_est, alloc);
+        loop {
+            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let Some(job) = jobs.get(idx) else {
+                break;
+            };
+            local.push((idx, run(job)));
+        }
+        Ok(local)
+    };
+    let mut worker_slots: blaze_own::Vec<Option<blaze_own::Vec<(usize, R), SharedAlloc<'a>>>, SharedAlloc<'a>> =
+        blaze_own::Vec::with_capacity_in(worker_count, alloc);
+    for _ in 0..worker_count {
+        worker_slots.push(None);
+    }
     let scope = cx.scope();
     scope.narrow_workers(workers, bstd::task::Class::Foreground);
-    let mut handles = blaze_own::Vec::with_capacity_in(worker_count, alloc);
-    let est_per_worker = (n / worker_count).saturating_add(batch);
-    for _ in 0..worker_count {
-        handles.push(scope.may_overlap(span, SAVE_TASK_FRAME, move |_cx: &Cx| -> Result<_, core::convert::Infallible> {
-            let mut local = blaze_own::Vec::with_capacity_in(est_per_worker, alloc);
-            loop {
-                let start = next_ref.fetch_add(batch, core::sync::atomic::Ordering::Relaxed);
-                if start >= n {
-                    break;
-                }
-                let end = start.saturating_add(batch).min(n);
-                if let Some(slice) = jobs.get(start..end) {
-                    for (offset, job) in slice.iter().enumerate() {
-                        local.push((start + offset, run_ref(job)));
-                    }
-                }
-            }
-            Ok(local)
-        }));
-    }
-    let mut pool_err: Option<CliError> = None;
-    let mut slots: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
+    let ctx = WorkerTreeCtx { cx, scope: &scope, workers, span, work: &work };
+    let launch_res = spawn_workers_d10(&ctx, worker_slots.as_mut_slice());
+    let join_res = scope.join(cx);
+    launch_res.map_err(CliError::Pool)?;
+    join_res.map_err(CliError::Pool)?;
+    let mut ordered: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
     for _ in 0..n {
-        slots.push(None);
+        ordered.push(None);
     }
-    for handle in handles {
-        match handle.join(cx) {
-            Ok(part) => {
-                for (idx, item) in part {
-                    if let Some(slot) = slots.get_mut(idx) {
-                        *slot = Some(item);
-                    }
-                }
-            }
-            Err(error) => {
-                pool_err.get_or_insert(CliError::Pool(error));
+    for local in worker_slots.into_iter().flatten() {
+        for (idx, item) in local {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = Some(item);
             }
         }
     }
-    if let Err(error) = scope.join(cx) {
-        pool_err.get_or_insert(CliError::Pool(error));
-    }
-    if let Some(error) = pool_err {
-        return Err(error);
-    }
-    for slot in slots {
+    for slot in ordered {
         if let Some(item) = slot {
             out.push(item);
         }
@@ -2021,15 +2824,43 @@ where
 
 /// Maximum changed causes in an incremental `save()` that reuse `request_alloc` directly instead
 /// of creating and dropping a fresh 64 GiB `PHASE_RESERVE` `blaze_mem::Root`.
-const SAVE_SCOPED_ARENA_CAUSES: usize = 64;
+const SAVE_SCOPED_ARENA_CAUSES: usize = 256;
+/// Maximum changed tasks on a `Writer::Phases` incremental commit that transitions `Headers::Current`
+/// to `Headers::Absent` (page-only commit, matching `Writer::Ready`) instead of reading and
+/// rewriting producer header shards (must also be strictly under `1 / SMALL_PHASES_HEADER_ABSENT_DIV`
+/// of total tasks/pages so full rebuilds still keep shards).
+const SMALL_PHASES_HEADER_ABSENT_MAX_TASKS: usize = 2048;
+/// Inverse ratio (`< 5%`) for small `Writer::Phases` edits skipping header-shard rewrites.
+const SMALL_PHASES_HEADER_ABSENT_DIV: usize = 20;
 
-/// [`run_jobs_par`] giving each worker its own reusable bump [`Frame`] (reset between jobs and
-/// trimmed above [`PAGE_SCRATCH_TRIM`]) so `BEP6` page dictionary & merge scratch never contends
-/// on `save_mem` or allocates on `Global`.
+enum FramedJobError {
+    Pool(bstd::task::TaskError),
+    Mem(blaze_mem::MemError),
+}
+
+impl From<bstd::task::TaskError> for FramedJobError {
+    fn from(error: bstd::task::TaskError) -> Self {
+        FramedJobError::Pool(error)
+    }
+}
+
+impl From<FramedJobError> for CliError {
+    fn from(error: FramedJobError) -> Self {
+        match error {
+            FramedJobError::Pool(error) => CliError::Pool(error),
+            FramedJobError::Mem(error) => crate::engine_phase_mem::PhaseMemError::Request { error }.into(),
+        }
+    }
+}
+
+/// [`run_jobs_par`] giving each worker at most ONE lazily-initialized reusable bump [`Frame`]
+/// (reset between stolen jobs and trimmed above [`PAGE_SCRATCH_TRIM`]) so `BEP7` page dictionary,
+/// merge, and reach-key sort scratch never contends on `save_mem`, never allocates on `Global`,
+/// and never thrashes `Frame::with_reserve`/`drop` per page.
 ///
 /// When `reuse_frame` is `Some` and the jobs run inline (`jobs.len() < min_par || active_workers
-/// <= 1`), uses the caller's frame directly so small 1-line incremental edits skip reserving and
-/// unmapping a 1 GiB `PAGE_SCRATCH_FRAME`.
+/// <= 1`), uses the caller's frame directly so small 1-line incremental edits skip reserving a
+/// separate scratch frame.
 #[expect(clippy::too_many_arguments, reason = "parallel framed job runner: each argument one scheduling/memory handle")]
 fn run_jobs_par_framed<'a, J, R, F>(
     cx: &Cx,
@@ -2070,75 +2901,303 @@ where
         return Ok(out);
     }
     let n = jobs.len();
-    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n);
-    let batch = if n >= worker_count.saturating_mul(16) { 8 } else { 1 };
-    let next = core::sync::atomic::AtomicUsize::new(0);
-    let next_ref = &next;
-    let run_ref = &run;
+    let worker_count = usize::try_from(active_workers).unwrap_or(1).min(n).min(1024);
+    let cursor = bstd::sync::CachePadded::new(core::sync::atomic::AtomicUsize::new(0));
+    let per_worker_est = n.div_ceil(worker_count);
+    let work = || -> Result<blaze_own::Vec<(usize, R), SharedAlloc<'a>>, FramedJobError> {
+        let mut local = blaze_own::Vec::with_capacity_in(per_worker_est, alloc);
+        let mut scratch: Option<Frame> = None;
+        loop {
+            let idx = cursor.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let Some(job) = jobs.get(idx) else {
+                break;
+            };
+            let frame = match scratch.as_mut() {
+                Some(frame) => {
+                    frame.reset();
+                    if frame.committed() > PAGE_SCRATCH_TRIM {
+                        frame.trim(PAGE_SCRATCH_KEEP);
+                    }
+                    frame
+                }
+                None => {
+                    let created = Frame::with_reserve(PAGE_SCRATCH_FRAME, blaze_mem::Tag::Query)
+                        .map_err(FramedJobError::Mem)?;
+                    scratch.insert(created)
+                }
+            };
+            local.push((idx, run(job, frame)));
+        }
+        Ok(local)
+    };
+    let mut worker_slots: blaze_own::Vec<Option<blaze_own::Vec<(usize, R), SharedAlloc<'a>>>, SharedAlloc<'a>> =
+        blaze_own::Vec::with_capacity_in(worker_count, alloc);
+    for _ in 0..worker_count {
+        worker_slots.push(None);
+    }
     let scope = cx.scope();
     scope.narrow_workers(workers, bstd::task::Class::Foreground);
-    let mut handles = blaze_own::Vec::with_capacity_in(worker_count, alloc);
-    let est_per_worker = (n / worker_count).saturating_add(batch);
-    for _ in 0..worker_count {
-        handles.push(scope.may_overlap(span, SAVE_TASK_FRAME, move |_cx: &Cx| -> Result<_, core::convert::Infallible> {
-            let mut scratch = match Frame::with_reserve(PAGE_SCRATCH_FRAME, blaze_mem::Tag::Query) {
-                Ok(frame) => frame,
-                Err(error) => return Ok(Err(error)),
-            };
-            let mut local = blaze_own::Vec::with_capacity_in(est_per_worker, alloc);
-            loop {
-                let start = next_ref.fetch_add(batch, core::sync::atomic::Ordering::Relaxed);
-                if start >= n {
-                    break;
-                }
-                let end = start.saturating_add(batch).min(n);
-                if let Some(slice) = jobs.get(start..end) {
-                    for (offset, job) in slice.iter().enumerate() {
-                        scratch.reset();
-                        if scratch.committed() > PAGE_SCRATCH_TRIM {
-                            scratch.trim(PAGE_SCRATCH_KEEP);
-                        }
-                        local.push((start + offset, run_ref(job, &scratch)));
-                    }
-                }
-            }
-            Ok(Ok(local))
-        }));
-    }
-    let mut pool_err: Option<CliError> = None;
-    let mut slots: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
+    let ctx = WorkerTreeCtx { cx, scope: &scope, workers, span, work: &work };
+    let launch_res = spawn_workers_d10(&ctx, worker_slots.as_mut_slice());
+    let join_res = scope.join(cx);
+    launch_res.map_err(CliError::from)?;
+    join_res.map_err(CliError::Pool)?;
+    let mut ordered: blaze_own::Vec<Option<R>, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(n, alloc);
     for _ in 0..n {
-        slots.push(None);
+        ordered.push(None);
     }
-    for handle in handles {
-        match handle.join(cx) {
-            Ok(Ok(part)) => {
-                for (idx, item) in part {
-                    if let Some(slot) = slots.get_mut(idx) {
-                        *slot = Some(item);
-                    }
-                }
-            }
-            Ok(Err(error)) => {
-                pool_err.get_or_insert_with(|| CliError::from(crate::engine_phase_mem::PhaseMemError::Request { error }));
-            }
-            Err(error) => {
-                pool_err.get_or_insert(CliError::Pool(error));
+    for local in worker_slots.into_iter().flatten() {
+        for (idx, item) in local {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = Some(item);
             }
         }
     }
-    if let Err(error) = scope.join(cx) {
-        pool_err.get_or_insert(CliError::Pool(error));
-    }
-    if let Some(error) = pool_err {
-        return Err(error);
-    }
-    for slot in slots {
+    for slot in ordered {
         if let Some(item) = slot {
             out.push(item);
         }
     }
     Ok(out)
+}
+
+/// Writes one local-namespace record on the answer-save path through
+/// [`crate::store::PlainPlace::put_local_batch_with_crc_par`], honoring
+/// [`crate::store::plain_place::ANSWER_BATCH_COMMIT_BYTES`] (128 MiB) so `lines`, `pointer`, and
+/// `bases` do not trigger a premature 32 MiB mid-save commit right after the answer page batch;
+/// any `TwoValues` conflict delegates to `store.put_local` for the full `Clash` diagnostic.
+fn put_local_answer_one<'m, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    key: Key,
+    bytes: &[u8],
+    batch_par: &crate::store::CxPar<'_>,
+) -> Result<(), CliError> {
+    let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+    let crc = blaze_cas::plain::record_crc(&key.0, drive_tag, bytes);
+    let item = [(blaze_cas::Key(key.0), drive_tag, bytes, crc)];
+    match crate::store::PlainPlace::put_local_batch_with_crc_par(lent, &item, batch_par) {
+        Ok(_) => Ok(()),
+        Err((_, crate::store::PlaceError::Lent(blaze_cas::plain::LentError::TwoValues { .. }))) => {
+            store.put_local(cx, key, bytes)
+        }
+        Err((_, error)) => Err(error.into()),
+    }
+}
+
+/// Enforces strict bottom-up Merkle visibility before writing any answer page, radix shard,
+/// header shard, lines record, or sealed pointer. Verify each encoded page's names and heads
+/// using the same payload list that supplies the page's reach index.
+fn verify_encoded_records<D: Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    encoded: &pages::Encoded<'_>,
+    alloc: SharedAlloc<'_>,
+) -> Result<(), CliError> {
+    let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+    for (_, rows) in encoded.page_records() {
+        for &(name, record) in rows {
+            crate::engine_answer_rows::verify_page_record(lent, name, record, &mut cas_buf)
+                .map_err(|why| payload_error(name, record, why))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static OMIT_PAGE_PAYLOAD: core::cell::Cell<Option<Key>> = const { core::cell::Cell::new(None) };
+}
+
+/// Prepares and publishes CAS reach indexes beside every newly written answer page in parallel:
+/// workers compute `beside_key`, sort & deduplicate non-scope key lists, pack contiguous 32-byte
+/// key slices, and compute `record_crc` while bytes are hot in cache; the main thread publishes
+/// all non-scope pages in one batched `index_beside_presorted_batch_par` call and delegates the
+/// few `CrateScope` pages to `StoreSink::index_rows_into`.
+#[expect(clippy::too_many_arguments, reason = "parallel reach publisher: each handle is one store, pool, or allocator input")]
+fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
+    cx: &Cx,
+    store: &mut CommandStore<'m, '_, D, S>,
+    lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    toolchain: blaze_toolchain::ToolchainId,
+    encoded: &pages::Encoded<'_>,
+    workers: core::num::NonZeroU32,
+    span: &'static str,
+    batch_par: &crate::store::CxPar<'_>,
+    mut collect_toolchain: Option<&mut blaze_own::Vec<Key, SharedAlloc<'a>>>,
+    alloc: SharedAlloc<'a>,
+) -> Result<(BesideCache<'a>, u32), CliError> {
+    use crate::engine_answer_rows::{PublishError, StoreSink};
+
+    enum ReachPayload<'a> {
+        Single([u8; 32]),
+        Many(blaze_own::Vec<u8, SharedAlloc<'a>>),
+        Scopes,
+    }
+    struct PreparedReach<'a> {
+        page: Key,
+        beside: blaze_cas::Key,
+        payload: ReachPayload<'a>,
+        crc: u32,
+        scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>>,
+        over_cap: bool,
+    }
+
+    let mut all_recs: blaze_own::Vec<(Key, &[(Name, Key)]), SharedAlloc<'a>> =
+        blaze_own::Vec::with_capacity_in(usize::try_from(encoded.task_puts).unwrap_or(0), alloc);
+    for (page, rows) in encoded.page_records() {
+        all_recs.push((page, rows));
+    }
+    #[cfg(test)]
+    let omit_payload = OMIT_PAGE_PAYLOAD.get();
+    #[cfg(not(test))]
+    let omit_payload = None;
+    let admit_payload = |&(_, record): &(Name, Key)| omit_payload != Some(record);
+    let index_tag = blaze_keyed::kind::ReservedTag::Index.tag();
+    let prepared = run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, None, |&(page, rows), scratch| {
+        let cas_page = blaze_cas::Key(page.0);
+        let beside = blaze_cas::plain::beside_key(cas_page);
+        if rows.is_empty() {
+            let crc = blaze_cas::plain::record_crc(&beside.0, index_tag, &page.0.0);
+            return PreparedReach {
+                page,
+                beside,
+                payload: ReachPayload::Single(page.0.0),
+                crc,
+                scopes: blaze_own::Vec::new_in(alloc),
+                over_cap: false,
+            };
+        }
+        let mut keys: blaze_own::Vec<blaze_cas::Key, &Frame> =
+            blaze_own::Vec::with_capacity_in(rows.len().saturating_add(1), scratch);
+        let mut scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
+        keys.push(cas_page);
+        for &(name, record) in rows.iter().filter(|row| admit_payload(row)) {
+            keys.push(blaze_cas::Key(record.0));
+            if name.kind == blaze_drive::Kind::CrateScope {
+                scopes.push((name, record));
+            }
+        }
+        if !scopes.is_empty() {
+            return PreparedReach { page, beside, payload: ReachPayload::Scopes, crc: 0, scopes, over_cap: false };
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() > blaze_cas::plain::INDEX_KEYS_MOST {
+            return PreparedReach { page, beside, payload: ReachPayload::Scopes, crc: 0, scopes, over_cap: true };
+        }
+        let mut packed: blaze_own::Vec<u8, SharedAlloc<'a>> =
+            blaze_own::Vec::with_capacity_in(keys.len().saturating_mul(32), alloc);
+        for k in &keys {
+            packed.extend_from_slice(&k.0.0);
+        }
+        let crc = blaze_cas::plain::record_crc(&beside.0, index_tag, packed.as_slice());
+        PreparedReach { page, beside, payload: ReachPayload::Many(packed), crc, scopes, over_cap: false }
+    })?;
+
+    for item in &prepared {
+        if item.over_cap {
+            return Err(reach_error(PublishError::RowsReach {
+                segment: item.page,
+                cap: blaze_cas::plain::INDEX_KEYS_MOST,
+            }));
+        }
+    }
+    if let Some(tc_out) = collect_toolchain.as_deref_mut() {
+        for &(_, rows) in &all_recs {
+            for &(name, record) in rows {
+                if store.is_toolchain(name) {
+                    tc_out.push(record);
+                }
+            }
+        }
+    }
+
+    let total_pages = u32::try_from(all_recs.len()).unwrap_or(u32::MAX);
+    let mut indexed_beside: BesideCache<'a> = blaze_hash::Map::new(blaze_hash::MapOpts {
+        hasher: blaze_hash::BuildKeyHasher::default(),
+        alloc,
+        capacity: Some(all_recs.len()),
+    });
+    let mut presorted: blaze_own::Vec<(blaze_cas::Key, &[u8], u32), SharedAlloc<'a>> =
+        blaze_own::Vec::with_capacity_in(prepared.len(), alloc);
+    let mut has_scopes = false;
+    for item in &prepared {
+        match &item.payload {
+            ReachPayload::Single(raw) => {
+                presorted.push((item.beside, raw.as_slice(), item.crc));
+                indexed_beside.insert(item.page.0.0, item.beside);
+            }
+            ReachPayload::Many(packed) => {
+                presorted.push((item.beside, packed.as_slice(), item.crc));
+                indexed_beside.insert(item.page.0.0, item.beside);
+            }
+            ReachPayload::Scopes => {
+                has_scopes = true;
+            }
+        }
+    }
+    if !presorted.is_empty() {
+        lent.index_beside_presorted_batch_par(presorted.as_slice(), batch_par)
+            .map_err(|error| reach_error(PublishError::Cas(error)))?;
+    }
+    drop(presorted);
+
+    if has_scopes {
+        let mut sink = StoreSink { cx, store, lent, toolchain };
+        let mut records = blaze_own::Vec::new_in(alloc);
+        let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
+        for (item, &(_, rows)) in prepared.into_iter().zip(all_recs.iter()) {
+            if item.scopes.is_empty() {
+                continue;
+            }
+            records.clear();
+            records.reserve(rows.len().saturating_add(1));
+            records.push(item.page);
+            for &(_, record) in rows.iter().filter(|row| admit_payload(row)) {
+                records.push(record);
+            }
+            let beside = sink.index_rows_into(item.page, &records, &item.scopes, &mut cas_buf).map_err(|error| {
+                if let PublishError::ScopeRecord { record, .. } = &error
+                    && let Some(&(name, record)) = item.scopes.iter().find(|(_, key)| key == record)
+                {
+                    return payload_error(name, record, error);
+                }
+                reach_error(error)
+            })?;
+            indexed_beside.insert(item.page.0.0, beside);
+        }
+    }
+    Ok((indexed_beside, total_pages))
+}
+
+/// Inserts a task's `(cell, reader, bloom)` into `answer` ONLY when it differs from the
+/// standing `stored` answer (or on a cold/whole build when `bloom != ModBloom::ALL`), so
+/// unchanged `READERS` pages and wildcard `ModBloom::ALL` entries never dirty, re-encode, or
+/// rewrite clean answer pages on incremental commits. Returns `Ok(true)` if an entry was inserted.
+pub(crate) fn insert_changed_reader_bloom(
+    answer: &mut blaze_engine::Answer<'_>,
+    stored: Option<&Stored<'_>>,
+    cell: blaze_engine::CellId,
+    reader: Name,
+    bloom: blaze_engine::ModBloom,
+) -> Result<bool, PagesError> {
+    let want = (bloom != blaze_engine::ModBloom::ALL).then_some(bloom);
+    if (answer.work().is_some() || answer.stored().is_some())
+        && let Some(last) = stored
+    {
+        let prev = last.reader_bloom(cell, reader)?;
+        if prev == want && !answer.reader_blooms.contains_key(&(cell, reader)) {
+            return Ok(false);
+        }
+        answer.insert_reader_bloom(cell, reader, bloom);
+        return Ok(true);
+    }
+    if want.is_none() && !answer.reader_blooms.contains_key(&(cell, reader)) {
+        return Ok(false);
+    }
+    answer.insert_reader_bloom(cell, reader, bloom);
+    Ok(true)
 }
 
 #[inline(never)]
@@ -2149,6 +3208,7 @@ fn save<'m, D: Driver, S: Sharing>(
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     name: &str,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     (printed, caller): (Printed, ContentId),
@@ -2163,6 +3223,8 @@ fn save<'m, D: Driver, S: Sharing>(
     (last_root, rekey): (Option<Key>, Rekey),
     workers: core::num::NonZeroU32,
     save_base: SaveBase,
+    hint: LastSaveHint<'_>,
+    mode: EncodeMode,
 ) -> Result<Saved, CliError> {
     // Incremental edits (`last.is_some()` with few changed causes) reuse `request_alloc` and the
     // caller's scratch frame directly, avoiding the cost of reserving and unmapping a brand-new
@@ -2188,13 +3250,23 @@ fn save<'m, D: Driver, S: Sharing>(
     };
     let inline_scratch = small_edit.then_some(frame);
     let result = (|| -> Result<Saved, CliError> {
-    let mut encoded = match last {
-        Some(stored) => {
+    let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+    let drive_crc = |key: &[u8; 32], bytes: &[u8]| blaze_cas::plain::record_crc(&ContentId(*key), drive_tag, bytes);
+    let encode_cx = cx.span("answer: encode");
+    // A delta `Answer` (`work().is_some()`) MUST be merged into `last`'s existing page format:
+    // compact bases take `encode_changes_compact` and non-compact bases take `encode_changes_radix`.
+    // Only whole answers (`work().is_none()`) go through whole-answer encoders (`encode_compact_par`
+    // / `encode_par`); routing a delta `kept` into a whole encoder silently encodes an empty root.
+    let is_delta = kept.answer.work().is_some();
+    let (mut encoded, page_crcs) = match (is_delta, last, mode) {
+        (true, Some(stored), _) if stored.root.is_compact() => {
+            let mut tasks = stored.clone_task_table(alloc).map_err(page_error)?;
             let mut pool_err: Option<CliError> = None;
             let mut snap_err: Option<CliError> = None;
-            let encoded = pages::encode_changes_radix(
+            let encoded = pages::encode_changes_compact(
                 kept,
                 stored.root,
+                &mut tasks,
                 alloc,
                 |key| match stored.get_radix_record(key) {
                     Ok(got) => got,
@@ -2203,7 +3275,7 @@ fn save<'m, D: Driver, S: Sharing>(
                         None
                     }
                 },
-                |jobs| match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
+                |jobs| match run_jobs_par_framed(&encode_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
                     Ok(built) => built,
                     Err(error) => {
                         keep_first(&mut pool_err, error);
@@ -2217,25 +3289,124 @@ fn save<'m, D: Driver, S: Sharing>(
             if let Some(error) = pool_err {
                 return Err(error);
             }
-            encoded.map_err(page_error)?
+            (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
         }
-        None => {
+        (true, Some(stored), _) => {
             let mut pool_err: Option<CliError> = None;
-            let encoded = pages::encode_par(kept, None, alloc, |jobs| {
-                match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
+            let mut snap_err: Option<CliError> = None;
+            let encoded = pages::encode_changes_radix(
+                kept,
+                stored.root,
+                alloc,
+                |key| match stored.get_radix_record(key) {
+                    Ok(got) => got,
+                    Err(err) => {
+                        keep_first(&mut snap_err, CliError::from(crate::store::PlaceError::Snapshot(err)));
+                        None
+                    }
+                },
+                |jobs| match run_jobs_par_framed(&encode_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| job.run_in(alloc, scratch)) {
                     Ok(built) => built,
                     Err(error) => {
                         keep_first(&mut pool_err, error);
                         blaze_own::Vec::new_in(alloc)
                     }
-                }
-            });
+                },
+            );
+            if let Some(error) = snap_err {
+                return Err(error);
+            }
             if let Some(error) = pool_err {
                 return Err(error);
             }
-            encoded
+            (encoded.map_err(page_error)?, blaze_own::Vec::new_in(alloc))
+        }
+        (true, None, _) => {
+            return Err(page_error(PagesError::Base { serial: kept.answer.serial }));
+        }
+        (false, _, EncodeMode::Compact) => {
+            let mut tasks = blaze_engine::TaskTable::new_in(alloc);
+            let mut part_err: Option<CliError> = None;
+            let mut pool_err: Option<CliError> = None;
+            let out = pages::encode_compact_par(
+                kept,
+                &mut tasks,
+                last.map(|s| s.root),
+                alloc,
+                |part_jobs| {
+                    let part_cx = encode_cx.span("answer: encode: partition");
+                    match run_jobs_par(&part_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut part_err, error);
+                            blaze_own::Vec::new_in(alloc)
+                        }
+                    }
+                },
+                |jobs| {
+                    let pages_cx = encode_cx.span("answer: encode: pages");
+                    match run_jobs_par_framed(&pages_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
+                        job.run_in_with_crc(alloc, scratch, Some(drive_crc))
+                    }) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut pool_err, error);
+                            blaze_own::Vec::new_in(alloc)
+                        }
+                    }
+                },
+            )
+            .map_err(page_error)?;
+            if let Some(error) = part_err {
+                return Err(error);
+            }
+            if let Some(error) = pool_err {
+                return Err(error);
+            }
+            (out.encoded, out.page_crcs)
+        }
+        (false, _, EncodeMode::Standard) => {
+            let mut part_err: Option<CliError> = None;
+            let mut pool_err: Option<CliError> = None;
+            let out = pages::encode_par(
+                kept,
+                last.map(|s| s.root),
+                alloc,
+                |part_jobs| {
+                    let part_cx = encode_cx.span("answer: encode: partition");
+                    match run_jobs_par(&part_cx, workers, 2, "answer partition", part_jobs, alloc, |job| job.run(alloc)) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut part_err, error);
+                            blaze_own::Vec::new_in(alloc)
+                        }
+                    }
+                },
+                |jobs| {
+                    let pages_cx = encode_cx.span("answer: encode: pages");
+                    match run_jobs_par_framed(&pages_cx, workers, PAGE_PAR_MIN, "answer pages", jobs, alloc, inline_scratch, |job, scratch| {
+                        job.run_in_with_crc(alloc, scratch, Some(drive_crc))
+                    }) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            keep_first(&mut pool_err, error);
+                            blaze_own::Vec::new_in(alloc)
+                        }
+                    }
+                },
+            );
+            if let Some(error) = part_err {
+                return Err(error);
+            }
+            if let Some(error) = pool_err {
+                return Err(error);
+            }
+            (out.encoded, out.page_crcs)
         }
     };
+    drop(encode_cx);
+    let verified_generation = lent.generation();
+    verify_encoded_records(lent, &encoded, alloc)?;
     // The encoder's puts are task pages first (`..task_puts`), then radix/directory sub-records,
     // then the top root last (durable order: children before parent).
     let task_puts = usize::try_from(encoded.task_puts).unwrap_or(0);
@@ -2247,27 +3418,126 @@ fn save<'m, D: Driver, S: Sharing>(
         changed: (encoded.changed_entries, encoded.changed_pages),
         ..Saved::default()
     };
-    // Drain `encoded.puts` as each record is written into `store` so encoded page buffers return
-    // to `save_mem` immediately rather than remaining live until after the whole loop.
-    let puts = core::mem::replace(&mut encoded.puts, blaze_own::Vec::new_in(alloc));
-    for (at, (key, bytes)) in puts.into_iter().enumerate() {
-        store.put_local(cx, key, &bytes)?;
-        saved.puts += 1;
-        if at < task_puts {
-            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            saved.new_page_bytes += len;
-            saved.largest_new_page = saved.largest_new_page.max(len);
+    // Drain `encoded.puts` in bounded chunks through `PlainPlace::put_local_batch_with_crc_par`
+    // reusing worker-computed page CRCs (`page_crcs`) — and computing any missing CRCs (e.g.
+    // `BEX2` task chunks, radix shards, or warm `encode_changes_radix` pages) in parallel across
+    // workers — returning encoded page buffers to `save_mem` as each chunk finishes with zero
+    // intermediate `chunk_buf` copy. Any `TwoValues` error delegates to `store.put_local` for the
+    // full `Clash` diagnostic.
+    let put_cx = cx.span("answer: put_pages");
+    let mut puts = core::mem::replace(&mut encoded.puts, blaze_own::Vec::new_in(alloc));
+    let put_par = crate::store::CxPar::new(&put_cx);
+    let mut at = 0usize;
+    for chunk in puts.chunks_mut(PUT_LOCAL_BATCH) {
+        let known = page_crcs.len().saturating_sub(at).min(chunk.len());
+        let tail_crcs = if chunk.len().saturating_sub(known) >= PAGE_PAR_MIN {
+            Some(run_jobs_par(
+                &put_cx,
+                workers,
+                PAGE_PAR_MIN,
+                "answer page crc",
+                &chunk[known..],
+                alloc,
+                |(key, bytes)| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()),
+            )?)
+        } else {
+            None
+        };
+        let put_res = {
+            let mut batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
+                blaze_own::Vec::with_capacity_in(chunk.len(), alloc);
+            for (i, (key, bytes)) in chunk.iter().enumerate() {
+                let crc = if i < known {
+                    page_crcs
+                        .get(at + i)
+                        .copied()
+                        .flatten()
+                        .unwrap_or_else(|| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()))
+                } else if let Some(crc) = tail_crcs.as_ref().and_then(|crcs| crcs.get(i - known).copied()) {
+                    crc
+                } else {
+                    blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice())
+                };
+                batch.push((blaze_cas::Key(key.0), drive_tag, bytes.as_slice(), crc));
+                if at + i < task_puts {
+                    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    saved.new_page_bytes += len;
+                    saved.largest_new_page = saved.largest_new_page.max(len);
+                }
+            }
+            crate::store::PlainPlace::put_local_batch_with_crc_par(lent, batch.as_slice(), &put_par)
+        };
+        at += chunk.len();
+        match put_res {
+            Ok(written) => {
+                saved.puts += u32::try_from(written).unwrap_or(u32::MAX);
+            }
+            Err((fail_idx, crate::store::PlaceError::Lent(blaze_cas::plain::LentError::TwoValues { .. }))) => {
+                if let Some((key, bytes)) = chunk.get(fail_idx) {
+                    store.put_local(&put_cx, *key, bytes.as_slice())?;
+                }
+            }
+            Err((_, error)) => return Err(error.into()),
+        }
+        for (_, bytes) in chunk.iter_mut() {
+            *bytes = blaze_own::Vec::new_in(alloc);
         }
     }
+    drop(puts);
+    drop(page_crcs);
+    drop(put_par);
+    drop(put_cx);
     #[cfg(test)]
     {
         saved.pages_digest = Some(test_pages_digest(lent, &encoded, alloc, frame)?);
     }
+    let headers_cx = cx.span("answer: headers");
+    let headers_par = crate::store::CxPar::new(&headers_cx);
     let mut header_pool_err: Option<CliError> = None;
-    let (headers, writes) = Headers::after_with(last.map(|base| base.headers), kept, writer, kept.answer.serial, HeadersPlant::None, |index| match last {
+    // Small `Writer::Phases` incremental edits that touch producer header slots skip rewriting
+    // header shards and transition `Headers::Current` -> `Headers::Absent` (identical to
+    // `Writer::Ready`: every later lookup reads directly from the row's content page). Edits that
+    // touch zero producer header slots (e.g. body-only commits) keep `Headers::Current` at zero
+    // cost.
+    let has_dirty_header_shard = match kept.answer.work() {
+        Some(work) => {
+            work.rows.keys().any(|name| HeaderPages::slot(*name).is_some())
+                || kept.causes.keys().any(|name| HeaderPages::slot(*name).is_some())
+        }
+        None => true,
+    };
+    let small_phases_edit = writer == Writer::Phases
+        && has_dirty_header_shard
+        && last.is_some_and(|base| {
+            let changed = kept
+                .answer
+                .work()
+                .map_or(kept.causes.len(), |work| work.rows.len().max(kept.causes.len()));
+            if changed == 0 || changed > SMALL_PHASES_HEADER_ABSENT_MAX_TASKS {
+                return false;
+            }
+            let total_tasks = if !base.root.is_compact() {
+                0
+            } else if let Some(Some(tasks)) = base.task_table.get() {
+                tasks.live_count()
+            } else if base.root.task_chunks.len() > 1 {
+                base.root.task_chunks.len().saturating_sub(1).saturating_mul(blaze_engine::TASK_CHUNK_SIZE)
+            } else {
+                0
+            };
+            if total_tasks > 0 {
+                changed.saturating_mul(SMALL_PHASES_HEADER_ABSENT_DIV) < total_tasks
+            } else {
+                let live_pages = usize::try_from(base.root.live_pages).unwrap_or(usize::MAX);
+                let changed_pages = usize::try_from(encoded.changed_pages).unwrap_or(usize::MAX);
+                live_pages > 0 && changed_pages.saturating_mul(SMALL_PHASES_HEADER_ABSENT_DIV) < live_pages
+            }
+        });
+    let headers_writer = if small_phases_edit { Writer::Ready } else { writer };
+    let (headers, writes) = Headers::after_with(last.map(|base| base.headers), kept, headers_writer, kept.answer.serial, HeadersPlant::None, |index| match last {
         Some(base) => base.headers_at(index),
         None => Ok(None),
-    }, alloc, |jobs| match run_jobs_par(cx, workers, HEADER_PAR_MIN, "answer headers", jobs, alloc, |job| job.run(alloc)) {
+    }, alloc, |jobs| match run_jobs_par(&headers_cx, workers, HEADER_PAR_MIN, "answer headers", jobs, alloc, |job| job.run_with_crc(alloc, Some(drive_crc))) {
         Ok(built) => built,
         Err(error) => {
             keep_first(&mut header_pool_err, error);
@@ -2278,19 +3548,38 @@ fn save<'m, D: Driver, S: Sharing>(
         return Err(error);
     }
     saved.new_headers = writes.len() as u32;
-    for (key, bytes) in &writes {
-        store.put_local(cx, *key, bytes)?;
-        saved.puts += 1;
+    if !writes.is_empty() {
+        let mut header_batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
+            blaze_own::Vec::with_capacity_in(writes.len(), alloc);
+        for (key, bytes, crc_opt) in &writes {
+            let crc = crc_opt.unwrap_or_else(|| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()));
+            header_batch.push((blaze_cas::Key(key.0), drive_tag, bytes.as_slice(), crc));
+        }
+        match crate::store::PlainPlace::put_local_batch_with_crc_par(lent, header_batch.as_slice(), &headers_par) {
+            Ok(written) => {
+                saved.puts += u32::try_from(written).unwrap_or(u32::MAX);
+            }
+            Err((fail_idx, crate::store::PlaceError::Lent(blaze_cas::plain::LentError::TwoValues { .. }))) => {
+                if let Some((key, bytes, _)) = writes.get(fail_idx) {
+                    store.put_local(&headers_cx, *key, bytes.as_slice())?;
+                }
+            }
+            Err((_, error)) => return Err(error.into()),
+        }
     }
     drop(writes);
+    drop(headers_par);
+    drop(headers_cx);
+    let reach_cx = cx.span("answer: reach");
+    let reach_par = crate::store::CxPar::new(&reach_cx);
     // The printed lines, under the key of their bytes: equal lines are one record.
     // Empty bytes signal that `ViewSlot::render` already proved `lines.0` is held in the store
     // and skipped re-encoding it; `direct` below still pins `lines.0` under `{name}.answer`.
     if !lines.1.is_empty() {
-        store.put_local(cx, lines.0, lines.1)?;
+        put_local_answer_one(&reach_cx, store, lent, lines.0, lines.1, &reach_par)?;
         saved.puts += 1;
     }
-    let leaves = Leaves::bytes_in(rows, frame)?;
+    let leaves = encode_leaves_fast(rows, hint.leaves, frame)?;
     let mut pointer: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(POINTER_BYTES, frame);
     pointer.extend_from_slice(POINTER_MAGIC);
     pointer.extend_from_slice(&encoded.root.0.0);
@@ -2320,7 +3609,7 @@ fn save<'m, D: Driver, S: Sharing>(
     journal.encode(&mut pointer);
     let sealed = seal::seal(&pointer, &leaves, frame)?;
     let key = Key(ContentId::of(POINTER_DOMAIN, &sealed));
-    store.put_local(cx, key, &sealed)?;
+    put_local_answer_one(&reach_cx, store, lent, key, &sealed, &reach_par)?;
     saved.puts += 1;
     saved.pointer_key = key;
     saved.lines_key = lines.0;
@@ -2328,92 +3617,24 @@ fn save<'m, D: Driver, S: Sharing>(
     // A page and the payloads of *every* row on it share one immutable reach index.
     // StoreSink also includes each names payload's expansion index and its children.
     // The store follows exactly one index level from an indexed root.
-    // Prepare, sort, and deduplicate per-page CAS key lists in parallel across workers; on the
-    // main thread, publish non-scope pages directly into `lent.index_beside` with zero re-copy or
-    // serial re-sort, and delegate the few `CrateScope` pages to `StoreSink::index_rows_into`.
-    use crate::engine_answer_rows::{PublishError, StoreSink};
-    struct PreparedReach<'a> {
-        page: Key,
-        keys: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>>,
-        scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>>,
+    // A large save can commit page batches and adopt a newer manifest before the root flip.
+    if lent.generation() != verified_generation {
+        verify_encoded_records(lent, &encoded, alloc)?;
     }
-    // Fast-path pages with 0 `RECORDS` (including all upper-half `READERS`-only pages) directly to
-    // a minimal 32-byte `index_beside(page, &[page])` with zero alloc/sort/dedup and zero worker
-    // fan-out, preserving 100% `blaze-cas` `IndexedRoot` GC reachability while cutting `Index`
-    // beside-record writes on reader-edge edits from megabytes to ~32 B/page.
-    let mut nonempty_recs: blaze_own::Vec<(Key, &[(Name, Key)]), SharedAlloc<'_>> =
-        blaze_own::Vec::new_in(alloc);
-    let mut empty_pages: blaze_own::Vec<Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
-    for (page, rows) in encoded.page_records() {
-        if rows.is_empty() {
-            empty_pages.push(page);
-        } else {
-            nonempty_recs.push((page, rows));
-        }
-    }
-    let prepared = run_jobs_par(cx, workers, PAGE_PAR_MIN, "answer reach", &nonempty_recs, alloc, |&(page, rows)| {
-        let mut keys: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
-            blaze_own::Vec::with_capacity_in(rows.len().saturating_add(1), alloc);
-        let mut scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
-        keys.push(blaze_cas::Key(page.0));
-        for &(name, record) in rows {
-            keys.push(blaze_cas::Key(record.0));
-            if name.kind == blaze_drive::Kind::CrateScope {
-                scopes.push((name, record));
-            }
-        }
-        if scopes.is_empty() {
-            keys.sort_unstable();
-            keys.dedup();
-        }
-        PreparedReach { page, keys, scopes }
-    })?;
-    let mut sink = StoreSink { cx, store, lent, toolchain };
-    let mut records = blaze_own::Vec::new_in(alloc);
     let mut toolchain_records = blaze_own::Vec::new_in(alloc);
-    let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
-    let mut indexed_beside: BesideCache<'_> = blaze_hash::Map::new(blaze_hash::MapOpts {
-        hasher: blaze_hash::BuildKeyHasher::default(),
+    let (indexed_beside, reach_puts) = publish_page_reach_par(
+        &reach_cx,
+        store,
+        lent,
+        toolchain,
+        &encoded,
+        workers,
+        "answer reach",
+        &reach_par,
+        Some(&mut toolchain_records),
         alloc,
-        capacity: Some(task_puts),
-    });
-    for page in empty_pages {
-        let cas_page = blaze_cas::Key(page.0);
-        let beside = sink
-            .lent
-            .index_beside(cas_page, &[cas_page])
-            .map_err(|error| reach_error(PublishError::Cas(error)))?;
-        indexed_beside.insert(page.0.0, beside);
-        saved.puts += 1;
-    }
-    for (item, &(_, rows)) in prepared.into_iter().zip(nonempty_recs.iter()) {
-        for &(name, record) in rows {
-            if sink.store.is_toolchain(name) {
-                toolchain_records.push(record);
-            }
-        }
-        let beside = if item.scopes.is_empty() {
-            if item.keys.len() > blaze_cas::plain::INDEX_KEYS_MOST {
-                return Err(reach_error(PublishError::RowsReach {
-                    segment: item.page,
-                    cap: blaze_cas::plain::INDEX_KEYS_MOST,
-                }));
-            }
-            sink.lent
-                .index_beside(blaze_cas::Key(item.page.0), &item.keys)
-                .map_err(|error| reach_error(PublishError::Cas(error)))?
-        } else {
-            records.clear();
-            records.reserve(rows.len().saturating_add(1));
-            records.push(item.page);
-            for &(_, record) in rows {
-                records.push(record);
-            }
-            sink.index_rows_into(item.page, &records, &item.scopes, &mut cas_buf).map_err(reach_error)?
-        };
-        indexed_beside.insert(item.page.0.0, beside);
-        saved.puts += 1;
-    }
+    )?;
+    saved.puts += reach_puts;
     let reach_name = bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}");
     let answer_name = bstd::mem::format_in!(frame, "{name}.{ANSWER_ROOT}");
     let last_info = match (last, last_root) {
@@ -2430,7 +3651,7 @@ fn save<'m, D: Driver, S: Sharing>(
         let count = u32::try_from(indexes.len()).unwrap_or(u32::MAX);
         if !(rekeyed.whole.is_none()
             && rekeyed.pages == 0
-            && lent.renew_root(reach_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
+            && lent.rely_root(reach_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
         {
             root_through_reach(lent, reach_name.as_str(), &indexes, Some(&indexed_beside), last_root)?;
         }
@@ -2467,34 +3688,76 @@ fn save<'m, D: Driver, S: Sharing>(
     // Pure function of `key` (every entry is embedded in or content-addressed by the sealed
     // pointer): pinned under `BASES_KEPT_ROOT` and reused by cross-worktree `adopt_certified`.
     let base_direct_index = lent.index_beside(blaze_cas::Key(key.0), &base_direct).map_err(crate::store::PlaceError::from)?;
-    // Two roots, one commit: the pages' reach roots (one `{name}.reach` up to 256 pages, or
-    // 256-page shards `{name}.reach.00`..`{name}.reach.ff` above that, where unchanged shards
-    // renew in O(1)), and the answer's own index, which names this answer's root key: the next
+    // Two roots, one commit: the pages' reach roots (one `{name}.reach` up to 512 pages, or
+    // 512-page shards `{name}.reach.00`..`{name}.reach.7f` above that, where unchanged shards
+    // renew in O(1)), and the answer's own index(es), which name this answer's root key: the next
     // commit's proof that the reach roots are this answer's ([`prove_last_reach`]).
-    // When no extra member listing `row_keys` are attached (the common case on body-only `Ready`
-    // edits), `base_direct_index` already holds `encoded.root`, every tree key, `lines`, and
-    // every header shard, so `{name}.answer` reuses it directly without writing a second CAS index.
-    let answer_index = if row_keys.is_empty() {
-        base_direct_index
-    } else {
-        let mut direct = blaze_own::Vec::with_capacity_in(base_direct.len() + row_keys.len(), alloc);
-        if let Some(rest) = base_direct.get(1..) {
-            direct.extend_from_slice(rest);
+    //
+    // `base_direct_index` already holds `[pointer, encoded.root, tree_keys..., lines, headers...]`.
+    // Keeping `row_keys` in separate `beside` index(es) lets `Writer::Ready` carry forward standing
+    // `kept_beside` indexes in O(1) without re-collecting/re-sorting all 6,436+ standing keys on
+    // every 1-line edit, while empty `row_keys` reuses `base_direct_index` alone (32 bytes).
+    let mut answer_indexes: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
+        blaze_own::Vec::with_capacity_in(BESIDE_DELTA_CAP + 2, alloc);
+    answer_indexes.push(base_direct_index);
+    if writer == Writer::Ready
+        && let Some(prev_ptr) = hint.pointer
+        && let Some(prev_answer) = held_root_bytes(lent, answer_name.as_str())?
+    {
+        let old_base = blaze_cas::plain::beside_key(blaze_cas::Key(prev_ptr.0));
+        let prev_count = prev_answer.len() / 32;
+        for i in 0..prev_count {
+            let k = cas_key_at(prev_answer, i);
+            if k != old_base && k != base_direct_index {
+                answer_indexes.push(k);
+            }
         }
-        // The member listing rows this request read or put (engine_bodies.rs `member_row_keys`,
-        // engine_member_rows.rs): named here so they live while the answer does, and the next
-        // command reads them by key instead of opening and listing each member again.
-        direct.extend(row_keys.iter().map(|key| blaze_cas::Key(key.0)));
-        lent.index(&direct).map_err(crate::store::PlaceError::from)?
-    };
-    lent.root_through(answer_name.as_str(), &[answer_index], blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
+    }
+    if !row_keys.is_empty() {
+        let mut beside_keys: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
+            blaze_own::Vec::with_capacity_in(row_keys.len(), alloc);
+        beside_keys.extend(row_keys.iter().map(|k| blaze_cas::Key(k.0)));
+        if answer_indexes.len() > BESIDE_DELTA_CAP {
+            // Consolidate carried delta beside indexes with `row_keys` once past the cap (Rule 18).
+            let mut merged: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
+                blaze_own::Vec::with_capacity_in(beside_keys.len(), alloc);
+            for &idx_key in answer_indexes.iter().skip(1) {
+                if let Some(held) = lent.get(&idx_key).map_err(crate::store::PlaceError::from)?
+                    && blaze_keyed::kind::ReservedTag::Index.is(held.tag)
+                    && held.bytes.len() % 32 == 0
+                {
+                    let count = held.bytes.len() / 32;
+                    merged.reserve(count);
+                    for i in 0..count {
+                        merged.push(cas_key_at(held.bytes, i));
+                    }
+                }
+            }
+            merged.extend_from_slice(&beside_keys);
+            merged.sort_unstable();
+            merged.dedup();
+            let consolidated = lent.index(&merged).map_err(crate::store::PlaceError::from)?;
+            answer_indexes.truncate(1);
+            answer_indexes.push(consolidated);
+        } else {
+            let delta = lent.index(&beside_keys).map_err(crate::store::PlaceError::from)?;
+            if !answer_indexes.contains(&delta) {
+                answer_indexes.push(delta);
+            }
+        }
+    }
+    lent.root_through(answer_name.as_str(), &answer_indexes, blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
+    // This root accumulates indexes across commands. Unchanged pages' toolchain
+    // payloads were admitted with the page and this renewal extends their lifetime.
+    store.keep_toolchain(toolchain, &toolchain_records)?;
+    drop(reach_par);
+    drop(reach_cx);
     // Refresh the toolchain-only fallback base (`tool-base.<PINNED>.<TRIPLE>.<tools>`) whenever
     // this build holds non-failed closed toolchain rows, so any fresh project or git worktree
     // automatically reuses pre-warmed `core`/`alloc`/`std`/`bstd`.
-    keep_toolchain_base(cx, store, lent, toolchain, tools, kept, workers, alloc, frame)?;
-    // Keep this answer's toolchain payloads and the candidates filed with them in one root.
-    // The root accumulates indexes across commands, including the unchanged pages' records.
-    store.keep_toolchain(toolchain, &toolchain_records)?;
+    let tc_cx = cx.span("answer: toolchain_base");
+    keep_toolchain_base(&tc_cx, store, lent, toolchain, target, tools, kept, workers, alloc, frame)?;
+    drop(tc_cx);
     store.pin(name, &[key])?;
     // Reset `<name>.journal` to `[key]` (reusing the exact same 32-byte root record as `name`)
     // so subsequent runs do not probe older segments for a stale checkpoint of an earlier answer.
@@ -2507,22 +3770,24 @@ fn save<'m, D: Driver, S: Sharing>(
             saved.base = BaseKept::NotAsked;
             return Ok(saved);
         }
-        SaveBase::Keep => BaseAux::default(),
-        SaveBase::KeepWith(aux) => aux,
+        SaveBase::KeepWith { aux, qualifiers } => (aux, qualifiers),
     };
     #[cfg(test)]
     if base_plant() == BasePlant::OnePointer {
         store.pin(LATEST_ROOT, &[key])?;
         return Ok(saved);
     }
+    let base_cx = cx.span("answer: keep_base");
     saved.base = keep_base(
-        cx,
+        &base_cx,
         store,
         lent,
+        name,
         rows,
         key,
         base_direct_index,
-        base_aux,
+        base_aux.0,
+        base_aux.1,
         &encoded,
         &indexed_beside,
         unsharded_indexes.as_deref(),
@@ -2531,6 +3796,7 @@ fn save<'m, D: Driver, S: Sharing>(
         alloc,
         frame,
     )?;
+    drop(base_cx);
     Ok(saved)
     })();
     drop(save_mem);
@@ -2538,18 +3804,26 @@ fn save<'m, D: Driver, S: Sharing>(
 }
 
 /// Prefix for a kept workspace base's own reach and answer roots:
-/// `engine.bases.slot.<16 hex of workspace>.<16 hex of layout>`.
-/// Each entry in [`BASES_ROOT`] has a unique `(workspace, layout)` pair (bounded by
+/// `engine.bases.slot.<16 hex workspace>.<16 hex layout>.<64 hex features>.<64 hex target>`.
+/// Each entry in [`BASES_ROOT`] has a unique `(workspace, layout, qualifiers)` identity (bounded by
 /// [`BASES_MOST`] = 32), so incremental edits in the same layout reuse the sharded reach fast
 /// path in O(1) while older kept layouts retain all of their pages across GC and `blaze clean`.
-fn base_slot_prefix<'f>(workspace: ContentId, layout: ContentId, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+fn base_slot_prefix<'f>(base: Base, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
     let mut name = blaze_own::String::new_in(frame);
     name.push_str("engine.bases.slot.");
-    for byte in workspace.0.iter().take(8) {
+    for byte in base.workspace.0.iter().take(8) {
         let _ = write!(name, "{byte:02x}");
     }
     name.push('.');
-    for byte in layout.0.iter().take(8) {
+    for byte in base.layout.0.iter().take(8) {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name.push('.');
+    for byte in &base.qualifiers.features.0 {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name.push('.');
+    for byte in &base.qualifiers.target.0 {
         let _ = write!(name, "{byte:02x}");
     }
     name
@@ -2558,11 +3832,10 @@ fn base_slot_prefix<'f>(workspace: ContentId, layout: ContentId, frame: &'f Fram
 /// Unroots every GC reach root owned by an evicted or pruned workspace base slot.
 fn unroot_base_slot<D: Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
-    workspace: ContentId,
-    layout: ContentId,
+    base: Base,
     frame: &Frame,
 ) {
-    let prefix = base_slot_prefix(workspace, layout, frame);
+    let prefix = base_slot_prefix(base, frame);
     let answer_name = bstd::mem::format_in!(frame, "{}.{ANSWER_ROOT}", prefix.as_str());
     let reach_name = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}", prefix.as_str());
     let members_name = bstd::mem::format_in!(frame, "{}.members", prefix.as_str());
@@ -2587,11 +3860,10 @@ fn unroot_base_slot<D: Driver>(
 /// keeps updating the list.
 fn renew_base_slot<D: Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
-    workspace: ContentId,
-    layout: ContentId,
+    base: Base,
     frame: &Frame,
 ) {
-    let prefix = base_slot_prefix(workspace, layout, frame);
+    let prefix = base_slot_prefix(base, frame);
     let answer_name = bstd::mem::format_in!(frame, "{}.{ANSWER_ROOT}", prefix.as_str());
     let _ = lent.renew_root(answer_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS);
     let members_name = bstd::mem::format_in!(frame, "{}.members", prefix.as_str());
@@ -2644,10 +3916,12 @@ fn keep_base<'m, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    published_from: &str,
     rows: &Rows<'_>,
     pointer: Key,
     base_direct_index: blaze_cas::Key,
     base_aux: BaseAux,
+    qualifiers: RootQualifiers,
     encoded: &pages::Encoded<'_>,
     indexed_beside: &BesideCache<'_>,
     unsharded_indexes: Option<&[blaze_cas::Key]>,
@@ -2664,16 +3938,17 @@ fn keep_base<'m, D: Driver, S: Sharing>(
         None => (blaze_own::Vec::new_in(frame), false),
     };
     let Some(workspace) = workspace_of_rows(&old_bases, rows.workspace, layout, lock) else { return Ok(BaseKept::Unknown) };
-    let now = Base { workspace: workspace.id, lock, layout, root: root_of(rows), pointer, seq: 0 };
+    let now = Base { workspace: workspace.id, lock, layout, root: root_of(rows), pointer, qualifiers, seq: 0 };
     let bases = with_base(&old_bases, now, frame);
     let bytes = encode_bases(&bases, frame);
     let record = Key(ContentId::of(BASES_DOMAIN, &bytes));
-    store.put_local(cx, record, &bytes)?;
+    let base_par = crate::store::CxPar::new(cx);
+    put_local_answer_one(cx, store, lent, record, &bytes, &base_par)?;
     store.pin(BASES_ROOT, &[record])?;
 
     // Pin this base's page reach roots under its `(workspace, layout)` slot so pages remain live
     // even if this checkout later moves to another layout or expires.
-    let prefix = base_slot_prefix(now.workspace, now.layout, frame);
+    let prefix = base_slot_prefix(now, frame);
     let base_answer = bstd::mem::format_in!(frame, "{}.{ANSWER_ROOT}", prefix.as_str());
     let base_reach = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}", prefix.as_str());
     if let Some(indexes) = unsharded_indexes {
@@ -2684,27 +3959,78 @@ fn keep_base<'m, D: Driver, S: Sharing>(
         if lent.has_root(base_reach.as_str()) {
             lent.unroot(base_reach.as_str());
         }
-        let _ = publish_reach_shards_from(
-            lent,
-            prefix.as_str(),
-            base_answer.as_str(),
-            ReachSource::Radix { last: last_info, encoded },
-            rekey,
-            Some(indexed_beside),
-            alloc,
-            frame,
-        )?;
+        // Whenever `save` just published sharded reach roots under `{published_from}.reach.{shard:02x}`
+        // with an empty delta (`{published_from}.reach.delta == &[]`) — true on every cold radix build
+        // and on every warm fold — clone (or O(1)-renew) those exact shard roots directly and keep an
+        // empty `{prefix}.reach.delta` root live (`verify_reach_roots` requires `.delta` present)
+        // instead of re-decoding all 256 radix leaves and re-sorting 2,048+ keys a second time.
+        let mut copied_shards = false;
+        if published_from != prefix.as_str() {
+            let src_delta = bstd::mem::format_in!(frame, "{published_from}.{REACH_ROOT}.{REACH_DELTA_SUFFIX}");
+            if held_root_bytes(lent, src_delta.as_str())?.is_some_and(|b| b.is_empty()) {
+                let shard_count = encoded.page_count().div_ceil(REACH_SHARD_PAGES);
+                let mut src_name = blaze_own::String::new_in(frame);
+                let mut dst_name = blaze_own::String::new_in(frame);
+                let mut keys: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
+                    blaze_own::Vec::with_capacity_in(REACH_SHARD_PAGES, alloc);
+                copied_shards = true;
+                for shard in 0..shard_count {
+                    src_name.clear();
+                    let _ = write!(src_name, "{published_from}.{REACH_ROOT}.{shard:02x}");
+                    let Some(bytes) = held_root_bytes(lent, src_name.as_str())? else {
+                        copied_shards = false;
+                        break;
+                    };
+                    dst_name.clear();
+                    let _ = write!(dst_name, "{}.{REACH_ROOT}.{shard:02x}", prefix.as_str());
+                    if held_root_bytes(lent, dst_name.as_str())? == Some(bytes)
+                        && lent.rely_root(dst_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                    {
+                        continue;
+                    }
+                    keys.clear();
+                    let count = bytes.len() / 32;
+                    for i in 0..count {
+                        keys.push(cas_key_at(bytes, i));
+                    }
+                    lent.root_through(dst_name.as_str(), &keys, blaze_cas::plain::ROOT_LIFE_NS)
+                        .map_err(crate::store::PlaceError::from)?;
+                }
+                if copied_shards {
+                    let dst_delta = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}.{REACH_DELTA_SUFFIX}", prefix.as_str());
+                    if !(held_root_bytes(lent, dst_delta.as_str())?.is_some_and(|b| b.is_empty())
+                        && lent.rely_root(dst_delta.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
+                    {
+                        lent.root_through(dst_delta.as_str(), &[], blaze_cas::plain::ROOT_LIFE_NS)
+                            .map_err(crate::store::PlaceError::from)?;
+                    }
+                    unroot_reach_shards(lent, prefix.as_str(), shard_count, false, frame);
+                }
+            }
+        }
+        if !copied_shards {
+            let _ = publish_reach_shards_from(
+                lent,
+                prefix.as_str(),
+                base_answer.as_str(),
+                ReachSource::Radix { last: last_info, encoded },
+                rekey,
+                Some(indexed_beside),
+                alloc,
+                frame,
+            )?;
+        }
     }
     lent.root_through(base_answer.as_str(), &[base_direct_index], blaze_cas::plain::ROOT_LIFE_NS)
         .map_err(crate::store::PlaceError::from)?;
     // Propagate standing `.members` and `.grains` keys under this `(workspace, layout)` base slot
-    // (without changing `BEB2` layout) so cross-worktree `adopt_certified` and `OtherCheckout`
+    // (without changing `BEB3` layout) so cross-worktree `adopt_certified` and `OtherCheckout`
     // starts inherit member reach and `ReadGrains` directly.
     let base_members = bstd::mem::format_in!(frame, "{}.members", prefix.as_str());
     match base_aux.members {
         Some(key) => {
             if read_single_key(store, base_members.as_str())? != Some(key)
-                || !lent.renew_root(base_members.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                || !lent.rely_root(base_members.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
             {
                 store.pin(base_members.as_str(), &[key])?;
             }
@@ -2719,7 +4045,7 @@ fn keep_base<'m, D: Driver, S: Sharing>(
     match base_aux.grains {
         Some(key) => {
             if read_single_key(store, base_grains.as_str())? != Some(key)
-                || !lent.renew_root(base_grains.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                || !lent.rely_root(base_grains.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
             {
                 store.pin(base_grains.as_str(), &[key])?;
             }
@@ -2733,16 +4059,21 @@ fn keep_base<'m, D: Driver, S: Sharing>(
 
     // Unroot evicted base slots and renew surviving base slots in O(1).
     for old in old_bases.iter() {
-        if !bases.iter().any(|it| it.workspace == old.workspace && it.layout == old.layout) {
-            unroot_base_slot(lent, old.workspace, old.layout, frame);
+        if !bases.iter().any(|it| {
+            it.workspace == old.workspace && it.layout == old.layout && it.qualifiers == old.qualifiers
+        }) {
+            unroot_base_slot(lent, *old, frame);
         }
     }
     let mut kept_indexes: blaze_own::Vec<blaze_cas::Key, &Frame> = blaze_own::Vec::with_capacity_in(bases.len(), frame);
     for base in bases.iter() {
-        if base.workspace == now.workspace && base.layout == now.layout {
+        if base.workspace == now.workspace
+            && base.layout == now.layout
+            && base.qualifiers == now.qualifiers
+        {
             kept_indexes.push(base_direct_index);
         } else {
-            renew_base_slot(lent, base.workspace, base.layout, frame);
+            renew_base_slot(lent, *base, frame);
             kept_indexes.push(kept_index_for_base(lent, base.pointer)?);
         }
     }
@@ -2820,6 +4151,7 @@ pub(crate) fn adopt_certified<'m, D: Driver, S: Sharing>(
         }
     } else if !root_dir.is_radix() {
         direct.push(blaze_cas::Key(pointer.root.0));
+        direct.extend(root_dir.task_chunks.iter().filter(|k| **k != Key::default()).map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(pointer.lines.0));
         if let Some(keys) = pointer.headers.current() {
             direct.extend(keys.keys.iter().filter(|k| **k != Key::default()).map(|k| blaze_cas::Key(k.0)));
@@ -3028,6 +4360,16 @@ pub(crate) fn verify_reach_roots<D: Driver>(
     if lent.root_named(answer_name.as_str()).is_none() {
         return Ok(Err(Unreadable::MissingReach { what: MissingReachRoot::Answer }));
     }
+    if root.is_compact() {
+        for &chunk_key in root.task_chunks.iter() {
+            if chunk_key == Key::default() {
+                continue;
+            }
+            if lent.get(&blaze_cas::Key(chunk_key.0)).map_err(crate::store::PlaceError::from)?.is_none() {
+                return Ok(Err(Unreadable::Pages(PagesError::Missing { page: pages::ROOT_PAGE, key: chunk_key })));
+            }
+        }
+    }
     if !sharded || !root.is_radix() {
         let reach_name = bstd::mem::format_in!(frame, "{prefix}.{REACH_ROOT}");
         if lent.root_named(reach_name.as_str()).is_some() {
@@ -3159,6 +4501,7 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     dir_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     tools: &Tools,
+    qualifiers: RootQualifiers,
     exclude: Option<Key>,
     require_current_tools: bool,
     alloc: SharedAlloc<'a>,
@@ -3193,6 +4536,9 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
         if exclude == Some(base.pointer) {
             continue;
         }
+        if base.qualifiers != qualifiers {
+            continue;
+        }
         let Ok(pointer) = pointer_at(cx, store, base.pointer)? else { continue };
         let current = pointer.certifies_under(tools);
         if require_current_tools && !current {
@@ -3203,7 +4549,7 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
         }
         let Ok(lines) = load_lines_in(cx, store, pointer.lines, frame, alloc)? else { continue };
         let Ok(root) = open_root(cx, store, pointer.root, alloc)? else { continue };
-        let prefix = base_slot_prefix(base.workspace, base.layout, frame);
+        let prefix = base_slot_prefix(*base, frame);
         if verify_reach_roots(lent, prefix.as_str(), &root, true, alloc, frame)?.is_err() {
             continue;
         }
@@ -3217,19 +4563,21 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     Ok(fallback)
 }
 
-/// Opens the pre-warmed toolchain-only fallback base (`tool-base.<PINNED>.<TRIPLE>.<tools>`),
+/// Opens the pre-warmed toolchain-only fallback base (`tool-base.<PINNED>.<target>.<tools>`),
 /// verifying its pointer, lines, root directory, reach roots, and non-empty `root.files` (so a
 /// pre-fix `tool-base` written without `by_file` is never loaded to leak stale `CrateScope` rows).
+#[expect(clippy::too_many_arguments, reason = "toolchain base open edge: each argument one handle")]
 pub(crate) fn open_toolchain_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     alloc: SharedAlloc<'a>,
     frame: &'f Frame,
 ) -> Result<Option<LoadedBase<'m, 'a>>, CliError> {
-    let name = toolchain_base_root(toolchain, tools, frame);
+    let name = toolchain_base_root(toolchain, target, tools, frame);
     let Some(loaded) = open_named_base(
         cx,
         store,
@@ -3250,12 +4598,13 @@ pub(crate) fn open_toolchain_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     Ok(Some(loaded))
 }
 
-/// The home-wide toolchain-only answer root: `tool-base.<PINNED>.<TRIPLE>.<tools>`.
+/// The home-wide toolchain-only answer root: `tool-base.<PINNED>.<target>.<tools>`.
 /// Holds only closed toolchain crate rows (`CrateScope` and `ImplBucket`) with empty checkout
 /// leaves so any fresh project or git worktree on the same `(toolchain, target, tools)` starts
 /// with `core`/`alloc`/`std`/`bstd` already standing via [`StoredBase::OtherCheckout`].
 pub(crate) fn toolchain_base_root<'f>(
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     frame: &'f Frame,
 ) -> blaze_own::String<&'f Frame> {
@@ -3265,7 +4614,7 @@ pub(crate) fn toolchain_base_root<'f>(
     name.push_str("tool-base.");
     name.push_str(&tc_hex.as_str()[..16]);
     name.push('.');
-    name.push_str(crate::graph::TRIPLE);
+    name.push_str(target.as_str());
     name.push('.');
     for byte in &tools_id.0[..8] {
         let _ = write!(name, "{byte:02x}");
@@ -3275,16 +4624,17 @@ pub(crate) fn toolchain_base_root<'f>(
 
 /// Fallback lookup for a fresh checkout that has neither its own answer nor a matching workspace
 /// base: loads the pre-warmed toolchain-only `Answer` pointer under
-/// `tool-base.<PINNED>.<TRIPLE>.<tools>`.
+/// `tool-base.<PINNED>.<target>.<tools>`.
 #[cfg(test)]
 pub(crate) fn load_toolchain_base<'m, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     frame: &Frame,
 ) -> Result<Option<Result<Pointer<'m>, Unreadable>>, CliError> {
-    let name = toolchain_base_root(toolchain, tools, frame);
+    let name = toolchain_base_root(toolchain, target, tools, frame);
     load_pointer(cx, store, name.as_str())
 }
 
@@ -3306,7 +4656,7 @@ fn copy_row<'a>(row: &blaze_engine::Row<'_>, alloc: SharedAlloc<'a>) -> blaze_en
     }
 }
 
-/// Writes or merges the toolchain-only fallback base (`tool-base.<PINNED>.<TRIPLE>.<tools>`)
+/// Writes or merges the toolchain-only fallback base (`tool-base.<PINNED>.<target>.<tools>`)
 /// whenever `kept` contains non-failed toolchain rows (`store.is_toolchain`). Unchanged bases
 /// perform no writes; new toolchain sets (e.g. `bstd` added after `std`) are merged cleanly.
 #[expect(clippy::too_many_arguments, reason = "toolchain base save edge: each argument one handle")]
@@ -3315,6 +4665,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     toolchain: blaze_toolchain::ToolchainId,
+    target: crate::graph::TargetTriple,
     tools: &Tools,
     kept: &Kept<'_>,
     workers: core::num::NonZeroU32,
@@ -3349,7 +4700,22 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     }
     fresh_names.sort_unstable();
     fresh_names.dedup();
-    if fresh_names.is_empty() {
+    let mut scope_check_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
+    let mut verified_fresh: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::with_capacity_in(fresh_names.len(), frame);
+    for &name in fresh_names.iter() {
+        let Some(&record) = kept.records.get(&name) else {
+            continue;
+        };
+        match crate::engine_answer_rows::verify_page_record(lent, name, record, &mut scope_check_buf) {
+            Ok(()) => verified_fresh.push(name),
+            Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
+                bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
+            }
+            Err(error) => return Err(reach_error(error)),
+        }
+    }
+    let verified_names = verified_fresh;
+    if verified_names.is_empty() {
         return Ok(());
     }
     if crate::store::TRUSTED_BUILDER {
@@ -3357,7 +4723,11 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
             Some(work) => (&work.owed_tasks, &work.owed_cells),
             None => (&kept.answer.owed_tasks, &kept.answer.owed_cells),
         };
-        for &name in fresh_names.iter() {
+        // Publication is limited to rows that passed `verify_page_record`. That verifier checks
+        // expansion and D189 sidecar children, whereas `scope_cache::keep` only re-checks the
+        // expansion directory; iterating `fresh_names` could therefore sign a scope whose D189
+        // child is missing (finding 3).
+        for &name in verified_names.iter() {
             if !owed_tasks.contains_key(&name)
                 && let Some(row) = row_of(&name)
                 && let Some(&payload) = kept.records.get(&name)
@@ -3367,7 +4737,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
             }
         }
     }
-    let tc_root = toolchain_base_root(toolchain, tools, frame);
+    let tc_root = toolchain_base_root(toolchain, target, tools, frame);
     let existing_ptr = match load_pointer(cx, store, tc_root.as_str())? {
         Some(Ok(ptr)) => Some((ptr.root, ptr.headers)),
         _ => None,
@@ -3376,59 +4746,97 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     // without decoding the entire `tool-base` answer. Only fall through to `pages::decode` +
     // merge when at least one toolchain row is new or changed, reach roots are missing, or a
     // pre-fix `tool-base` lacks `root.files` ownership for its rows.
+    let mut existing_reach_ok = false;
     if let Some((ptr_root, ref ptr_headers)) = existing_ptr
         && let Ok(root) = open_root(cx, store, ptr_root, alloc)?
         && verify_reach_roots(lent, tc_root.as_str(), &root, false, alloc, frame)?.is_ok()
         && !root.files.is_empty()
     {
+        existing_reach_ok = true;
         let snapshot = store.snapshot_in(alloc)?;
         let existing = Stored::new(&root, &snapshot, ptr_headers, pages::Check::Store, alloc);
-        let unchanged = fresh_names.iter().all(|name| {
+        let unchanged = verified_names.iter().all(|name| {
             let Some(new_row) = row_of(name) else { return false };
             if !new_row.inline && !root.files.contains_key(&new_row.file) {
                 return false;
             }
             let Ok(Some(page)) = existing.page(*name) else { return false };
-            let Some(old_row) = page.row(*name) else { return false };
+            let Ok(Some(old_row)) = existing.row_on(page, *name) else { return false };
+            let Ok(old_record) = existing.record_on(page, *name) else { return false };
             !old_row.facts.failed
                 && old_row.facts.key == new_row.key
                 && old_row.facts.out == new_row.out
-                && page.record(*name) == kept.records.get(name).copied()
+                && old_record == kept.records.get(name).copied()
                 && new_row.defines.iter().all(|&(cell, digest)| {
-                    page.cell(&blaze_engine::CellId { of: *name, cell })
-                        .is_some_and(|(stored_digest, _)| stored_digest == digest)
+                    let cid = blaze_engine::CellId { of: *name, cell };
+                    if page.is_compact() {
+                        let Ok(Some(tasks)) = existing.task_table() else { return false };
+                        page.cell_prefix(&cid, Some(tasks)).is_some_and(|(prefix, _)| {
+                            prefix == pages::digest_prefix16(&digest)
+                                && old_row.defines().any(|(c, d)| c == cell && d == digest)
+                        })
+                    } else {
+                        page.cell(&cid).is_some_and(|(stored_digest, _)| stored_digest == digest)
+                    }
                 })
         });
         if unchanged {
             return Ok(());
         }
     }
-    let prev = match existing_ptr {
-        Some((ptr_root, _)) => {
-            let mut store_err: Option<CliError> = None;
-            let decoded = pages::decode(
-                ptr_root,
-                |k| {
-                    if store_err.is_some() {
-                        return None;
-                    }
-                    match store.get(cx, k) {
-                        Ok(Some(held)) => Some(Ok(Sealed::by_store(k, held.bytes, held.proof))),
-                        Ok(None) => None,
-                        Err(error) => {
-                            keep_first(&mut store_err, error);
-                            None
+    // Never decode or carry rows from a `tool-base` whose reach root failed verification or whose
+    // carried `CrateScope` records (or their expansion/D189 children) are no longer held in `lent`:
+    // rebuild `tool-base` cleanly from `fresh_names` instead of aborting the checkout's `save()`.
+    let prev = if existing_reach_ok {
+        match existing_ptr {
+            Some((ptr_root, _)) => {
+                let mut store_err: Option<CliError> = None;
+                let decoded = pages::decode(
+                    ptr_root,
+                    |k| {
+                        if store_err.is_some() {
+                            return None;
                         }
+                        match store.get(cx, k) {
+                            Ok(Some(held)) => Some(Ok(Sealed::by_store(k, held.bytes, held.proof))),
+                            Ok(None) => None,
+                            Err(error) => {
+                                keep_first(&mut store_err, error);
+                                None
+                            }
+                        }
+                    },
+                    alloc,
+                );
+                if let Some(error) = store_err {
+                    return Err(error);
+                }
+                match decoded.ok() {
+                    Some(existing) => {
+                        let mut prev_ok = true;
+                        for (&name, &record) in existing.records.iter() {
+                            if verified_names.binary_search(&name).is_ok() {
+                                continue;
+                            }
+                            match crate::engine_answer_rows::verify_page_record(lent, name, record, &mut scope_check_buf) {
+                                Ok(()) => {}
+                                Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
+                                    bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
+                                    prev_ok = false;
+                                    break;
+                                }
+                                Err(error) => return Err(reach_error(error)),
+                            }
+                        }
+                        prev_ok.then_some(existing)
                     }
-                },
-                alloc,
-            );
-            if let Some(error) = store_err {
-                return Err(error);
+                    None => None,
+                }
             }
-            decoded.ok()
+            None => None,
         }
-        None => None,
+    } else {
+        None
     };
     let mut tc_kept = match prev {
         Some(mut existing) => {
@@ -3440,7 +4848,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     if tc_kept.answer.serial.0 < kept.answer.serial.0 {
         tc_kept.answer.serial = kept.answer.serial;
     }
-    for &name in fresh_names.iter() {
+    for &name in verified_names.iter() {
         if let Some(row) = row_of(&name) {
             tc_kept.answer.rows.insert(name, copy_row(row, alloc));
         }
@@ -3472,25 +4880,77 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         names.dedup();
     }
     tc_kept.answer.readers = blaze_engine::engine::Readers::from_rows(&tc_kept.answer.rows, alloc);
+    let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+    let drive_crc = |key: &[u8; 32], bytes: &[u8]| blaze_cas::plain::record_crc(&ContentId(*key), drive_tag, bytes);
+    let mut tc_part_err: Option<CliError> = None;
     let mut tc_page_err: Option<CliError> = None;
-    let encoded = pages::encode_par(&tc_kept, None, alloc, |jobs| {
-        match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "toolchain base pages", jobs, alloc, None, |job, scratch| job.run_in(alloc, scratch)) {
+    let tc_out = pages::encode_par(
+        &tc_kept,
+        None,
+        alloc,
+        |part_jobs| match run_jobs_par(cx, workers, 2, "toolchain base partition", part_jobs, alloc, |job| job.run(alloc)) {
             Ok(built) => built,
             Err(error) => {
-                keep_first(&mut tc_page_err, error);
+                keep_first(&mut tc_part_err, error);
                 blaze_own::Vec::new_in(alloc)
             }
-        }
-    });
+        },
+        |jobs| {
+            match run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, "toolchain base pages", jobs, alloc, None, |job, scratch| {
+                job.run_in_with_crc(alloc, scratch, Some(drive_crc))
+            }) {
+                Ok(built) => built,
+                Err(error) => {
+                    keep_first(&mut tc_page_err, error);
+                    blaze_own::Vec::new_in(alloc)
+                }
+            }
+        },
+    );
+    if let Some(error) = tc_part_err {
+        return Err(error);
+    }
     if let Some(error) = tc_page_err {
         return Err(error);
     }
-    for (key, bytes) in encoded.puts.iter() {
-        store.put_local(cx, *key, bytes)?;
+    let encoded = tc_out.encoded;
+    let verified_generation = lent.generation();
+    match verify_encoded_records(lent, &encoded, alloc) {
+        Ok(()) => {}
+        // This cache is optional and its previous rows may have been collected during save.
+        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { .. })) => {
+            bstd::error::ignored(error, Ignore::ToolchainSaveSkipped);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     }
+    let tc_page_crcs = tc_out.page_crcs;
+    let tc_batch_par = crate::store::CxPar::new(cx);
+    if !encoded.puts.is_empty() {
+        let mut page_batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
+            blaze_own::Vec::with_capacity_in(encoded.puts.len(), alloc);
+        for (idx, (key, bytes)) in encoded.puts.iter().enumerate() {
+            let crc = tc_page_crcs
+                .get(idx)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()));
+            page_batch.push((blaze_cas::Key(key.0), drive_tag, bytes.as_slice(), crc));
+        }
+        match crate::store::PlainPlace::put_local_batch_with_crc_par(lent, page_batch.as_slice(), &tc_batch_par) {
+            Ok(_) => {}
+            Err((fail_idx, crate::store::PlaceError::Lent(blaze_cas::plain::LentError::TwoValues { .. }))) => {
+                if let Some((key, bytes)) = encoded.puts.get(fail_idx) {
+                    store.put_local(cx, *key, bytes.as_slice())?;
+                }
+            }
+            Err((_, error)) => return Err(error.into()),
+        }
+    }
+    drop(tc_page_crcs);
     let mut tc_hdr_err: Option<CliError> = None;
     let (headers, writes) = Headers::after_with(None, &tc_kept, Writer::Phases, tc_kept.answer.serial, HeadersPlant::None, |_| Ok(None), alloc, |jobs| {
-        match run_jobs_par(cx, workers, HEADER_PAR_MIN, "toolchain base headers", jobs, alloc, |job| job.run(alloc)) {
+        match run_jobs_par(cx, workers, HEADER_PAR_MIN, "toolchain base headers", jobs, alloc, |job| job.run_with_crc(alloc, Some(drive_crc))) {
             Ok(built) => built,
             Err(error) => {
                 keep_first(&mut tc_hdr_err, error);
@@ -3501,18 +4961,33 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     if let Some(error) = tc_hdr_err {
         return Err(error);
     }
-    for (key, bytes) in &writes {
-        store.put_local(cx, *key, bytes)?;
+    if !writes.is_empty() {
+        let mut hdr_batch: blaze_own::Vec<(blaze_cas::Key, blaze_cas::plain::Tag, &[u8], u32), SharedAlloc<'_>> =
+            blaze_own::Vec::with_capacity_in(writes.len(), alloc);
+        for (key, bytes, crc_opt) in &writes {
+            let crc = crc_opt.unwrap_or_else(|| blaze_cas::plain::record_crc(&key.0, drive_tag, bytes.as_slice()));
+            hdr_batch.push((blaze_cas::Key(key.0), drive_tag, bytes.as_slice(), crc));
+        }
+        match crate::store::PlainPlace::put_local_batch_with_crc_par(lent, hdr_batch.as_slice(), &tc_batch_par) {
+            Ok(_) => {}
+            Err((fail_idx, crate::store::PlaceError::Lent(blaze_cas::plain::LentError::TwoValues { .. }))) => {
+                if let Some((key, bytes, _)) = writes.get(fail_idx) {
+                    store.put_local(cx, *key, bytes.as_slice())?;
+                }
+            }
+            Err((_, error)) => return Err(error.into()),
+        }
     }
+    drop(writes);
     let (empty_lines_key, empty_lines_bytes) = crate::engine_lines::Lines::new_in(alloc).record();
-    store.put_local(cx, empty_lines_key, &empty_lines_bytes)?;
+    put_local_answer_one(cx, store, lent, empty_lines_key, &empty_lines_bytes, &tc_batch_par)?;
     let empty_rows = Rows::new_in(frame);
     let leaves = Leaves::bytes_in(&empty_rows, frame)?;
     let mut pointer: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(POINTER_BYTES, frame);
     pointer.extend_from_slice(POINTER_MAGIC);
     pointer.extend_from_slice(&encoded.root.0.0);
     pointer.extend_from_slice(&empty_lines_key.0.0);
-    let printed = Printed { names: true, bodies_whole: false, replayable: false };
+    let printed = Printed { names: true, bodies_whole: false, replayable: false, lints_skipped: false };
     let facts = Facts { files: encoded.files, printed, findings: encoded.findings, owed: encoded.owed };
     pointer.extend_from_slice(&facts.files.to_le_bytes());
     pointer.push(facts.printed.byte());
@@ -3537,37 +5012,21 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     crate::journal_sweep::Stored::encode_units(core::iter::empty(), None, &mut pointer);
     let sealed = seal::seal(&pointer, &leaves, frame)?;
     let ptr_key = Key(ContentId::of(POINTER_DOMAIN, &sealed));
-    store.put_local(cx, ptr_key, &sealed)?;
-    use crate::engine_answer_rows::StoreSink;
-    let mut sink = StoreSink { cx, store, lent, toolchain };
-    let mut records = blaze_own::Vec::new_in(alloc);
-    let mut scopes = blaze_own::Vec::new_in(alloc);
-    let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
-    let mut indexed_beside: BesideCache<'_> = blaze_hash::Map::new(blaze_hash::MapOpts {
-        hasher: blaze_hash::BuildKeyHasher::default(),
-        alloc,
-        capacity: Some(usize::try_from(encoded.task_puts).unwrap_or(0)),
-    });
-    for (page, page_rows) in encoded.page_records() {
-        let beside = if page_rows.is_empty() {
-            let cas_page = blaze_cas::Key(page.0);
-            sink.lent
-                .index_beside(cas_page, &[cas_page])
-                .map_err(|error| reach_error(crate::engine_answer_rows::PublishError::Cas(error)))?
-        } else {
-            records.clear();
-            scopes.clear();
-            records.push(page);
-            for &(name, record) in page_rows {
-                records.push(record);
-                if name.kind == blaze_drive::Kind::CrateScope {
-                    scopes.push((name, record));
-                }
-            }
-            sink.index_rows_into(page, &records, &scopes, &mut cas_buf).map_err(reach_error)?
-        };
-        indexed_beside.insert(page.0.0, beside);
-    }
+    put_local_answer_one(cx, store, lent, ptr_key, &sealed, &tc_batch_par)?;
+    let mut publish_reach = || {
+        if lent.generation() != verified_generation {
+            verify_encoded_records(lent, &encoded, alloc)?;
+        }
+        publish_page_reach_par(cx, store, lent, toolchain, &encoded, workers, "toolchain base reach", &tc_batch_par, None, alloc)
+    };
+    let (indexed_beside, _) = match publish_reach() {
+        Ok(indexed) => indexed,
+        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { .. })) => {
+            bstd::error::ignored(error, Ignore::ToolchainSaveSkipped);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let index_of = |p: Key| {
         indexed_beside
             .get(&p.0.0)
@@ -3708,25 +5167,30 @@ fn prove_last_reach_root<D: Driver>(
         return Ok(Err(WhyWhole::Paging));
     }
     let Some(answer) = held_root_bytes(lent, answer_name)? else { return Ok(Err(WhyWhole::NoRoot)) };
-    if answer.len() != 32 {
+    if answer.is_empty() || answer.len() % 32 != 0 {
         return Ok(Err(WhyWhole::NotLast));
     }
-    let direct = lent.get(&cas_key_at(answer, 0)).map_err(crate::store::PlaceError::from)?;
-    let Some(direct) = direct.filter(|got| blaze_keyed::kind::ReservedTag::Index.is(got.tag) && got.bytes.len() % 32 == 0) else {
-        return Ok(Err(WhyWhole::NotLast));
-    };
     let wanted = blaze_cas::Key(last_root.0);
-    let (mut low, mut high) = (0usize, direct.bytes.len() / 32);
     let mut names_last = false;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        match cas_key_at(direct.bytes, mid).cmp(&wanted) {
-            core::cmp::Ordering::Less => low = mid + 1,
-            core::cmp::Ordering::Greater => high = mid,
-            core::cmp::Ordering::Equal => {
-                names_last = true;
-                break;
+    for idx in 0..(answer.len() / 32) {
+        let direct = lent.get(&cas_key_at(answer, idx)).map_err(crate::store::PlaceError::from)?;
+        let Some(direct) = direct.filter(|got| blaze_keyed::kind::ReservedTag::Index.is(got.tag) && got.bytes.len() % 32 == 0) else {
+            return Ok(Err(WhyWhole::NotLast));
+        };
+        let (mut low, mut high) = (0usize, direct.bytes.len() / 32);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match cas_key_at(direct.bytes, mid).cmp(&wanted) {
+                core::cmp::Ordering::Less => low = mid + 1,
+                core::cmp::Ordering::Greater => high = mid,
+                core::cmp::Ordering::Equal => {
+                    names_last = true;
+                    break;
+                }
             }
+        }
+        if names_last {
+            break;
         }
     }
     if !names_last {
@@ -4027,7 +5491,7 @@ fn publish_reach_shards_from<D: Driver>(
                     for shard in 0..num_shards {
                         shard_name.clear();
                         let _ = write!(shard_name, "{name}.{REACH_ROOT}.{shard:02x}");
-                        if !lent.renew_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
+                        if !lent.rely_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                             all_shards_live = false;
                             missing_root = true;
                             break;
@@ -4035,7 +5499,7 @@ fn publish_reach_shards_from<D: Driver>(
                     }
                     if all_shards_live {
                         let delta_unchanged = keys_equal_bytes(&next_delta, carried_delta);
-                        if delta_unchanged && lent.renew_root(delta_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
+                        if delta_unchanged && lent.rely_root(delta_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                             return Ok((total_live, Rekeyed { pages: moved, whole: None }));
                         }
                         if !replaced.is_empty() {
@@ -4087,7 +5551,7 @@ fn publish_reach_shards_from<D: Driver>(
         if proof.is_ok() {
             if let Some(existing) = held_root_bytes(lent, shard_name.as_str())? {
                 if keys_equal_bytes(&scratch, existing)
-                    && lent.renew_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
+                    && lent.rely_root(shard_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
                 {
                     continue;
                 }
@@ -4171,12 +5635,30 @@ pub(crate) fn push_reach_shards<'f, D: Driver, S: Sharing>(
     Ok(())
 }
 
-fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
+pub(crate) fn payload_error(name: Name, record: Key, error: crate::engine_answer_rows::PublishError) -> CliError {
+    use crate::engine_answer_rows::{PublishError, ScopeRecordWhy};
+    let key = match error {
+        PublishError::ScopeRecord { record, why: ScopeRecordWhy::Missing } => record,
+        PublishError::ScopeRecord { why: ScopeRecordWhy::MissingChild { child }, .. } => child,
+        other => return reach_error(other),
+    };
+    crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }.into()
+}
+
+pub(crate) fn reach_error(error: crate::engine_answer_rows::PublishError) -> CliError {
     use crate::engine_answer_rows::PublishError;
     match error {
         PublishError::Command(error) => error,
         PublishError::Cas(error) => crate::store::PlaceError::from(error).into(),
-        PublishError::ScopeRecord { record, why } => page_error(PagesError::Reach { owner: record, index: record, what: why.says() }),
+        PublishError::MissingSignature { name, record } =>
+            crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key: record }.into(),
+        PublishError::ScopeRecord { record, why } => {
+            let index = match &why {
+                crate::engine_answer_rows::ScopeRecordWhy::MissingChild { child } => *child,
+                _ => record,
+            };
+            page_error(PagesError::Reach { owner: record, index, what: why.says() })
+        }
         PublishError::RowsIndex { segment, index } => page_error(PagesError::Reach { owner: segment, index, what: "missing payload index" }),
         PublishError::RowsReach { segment, .. } => page_error(PagesError::Reach {
             owner: segment, index: Key(blaze_cas::plain::beside_key(blaze_cas::Key(segment.0)).0), what: "page payload reach exceeds the CAS index limit",
@@ -4193,6 +5675,10 @@ mod page_edit;
 mod bases_tests;
 
 #[cfg(test)]
+#[path = "tests/engine_answer_gc_tests.rs"]
+mod gc_tests;
+
+#[cfg(test)]
 mod reach_shard_tests {
     use super::*;
     use blaze_cas::plain::Settings;
@@ -4207,7 +5693,7 @@ mod reach_shard_tests {
     fn sharded_reach_roots_renew_unchanged_shards_in_o1_and_keep_every_page_reachable() {
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -4287,7 +5773,7 @@ mod reach_shard_tests {
     fn multi_page_edit_across_shards_probes_only_changed_pages_and_folds_cleanly() {
         let io = Io::simulated(SimWorld::new(43, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -4426,7 +5912,7 @@ mod reach_shard_tests {
         let mut rng = io.need_rng().expect("rng");
         let out = io.need_out().expect("out");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -4605,7 +6091,7 @@ mod reach_shard_tests {
         // roots are NOT LRU-evicted while unpinned records are swept), and verify ALL radix shards,
         // directory sub-records, top root, and task pages survive!
         let gc = crate::gc::run_with(
-            &cx, &fs, &host, &clock, &mut rng, Some("/h"),
+            &cx, &fs, &host, &clock, &mut rng, Some(crate::store::HomeRoot::UserHome("/h")),
             crate::gc::GcOpts { max_store_bytes: Some(16 << 20), dry_run: false, all_formats: false, background: false },
             &out, &err, heap,
         ).expect("run gc");
@@ -4635,7 +6121,7 @@ mod reach_shard_tests {
 
     /// Rule 26 round-trip: saving a workspace base with `SaveBase::KeepWith(BaseAux { members,
     /// grains })` persists `.members`/`.grains` under the `(workspace, layout)` base slot without
-    /// changing `BEB2`; another worktree opening that base via `open_base_for_tools` reads back
+    /// changing `BEB3`; another worktree opening that base via `open_base_for_tools` reads back
     /// the exact keys and `adopt_certified` pins them under Worktree B's own `<name>.members` and
     /// `<name>.grains` roots; evicting Worktree A cleans up the base slot's auxiliary roots while
     /// Worktree B's adopted roots remain live.
@@ -4649,7 +6135,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let wt_a_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_a").expect("wt_a")).expect("open wt_a");
         let wt_b_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_b").expect("wt_b")).expect("open wt_b");
         let manifest_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
@@ -4671,8 +6157,9 @@ mod reach_shard_tests {
 
         let mut rows = Rows::new_in(frame);
         rows.workspace = Workspace::of_lock(lock_bytes, frame);
-        let manifest_path = u32::try_from(rows.names.push("Cargo.toml")).expect("path idx");
-        let lock_path = u32::try_from(rows.names.push("Cargo.lock")).expect("path idx");
+        let arena = frame.arena();
+        let manifest_path = u32::try_from(rows.names.push(&arena, "Cargo.toml")).expect("path idx");
+        let lock_path = u32::try_from(rows.names.push(&arena, "Cargo.lock")).expect("path idx");
         rows.rows.push(crate::sweep::Leaf {
             kind: crate::sweep::LeafKind::Manifest,
             flags: 0,
@@ -4722,10 +6209,10 @@ mod reach_shard_tests {
         let wt_a_root = root_name("/wt_a", frame);
         let wt_b_root = root_name("/wt_b", frame);
         let saved = save_edit(
-            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, &tools, &cold,
-            (Printed { names: true, bodies_whole: true, replayable: true }, ContentId::default()),
+            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &cold,
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
             (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
-            (None, core::num::NonZeroU32::MIN), SaveBase::KeepWith(aux),
+            (None, core::num::NonZeroU32::MIN), SaveBase::KeepWith { aux, qualifiers: RootQualifiers::default() },
         ).expect("save wt_a");
         assert!(matches!(saved.base, BaseKept::Kept { entries: 1 }), "saved base: {:?}", saved.base);
         lent.commit().expect("commit wt_a");
@@ -4736,7 +6223,7 @@ mod reach_shard_tests {
         assert_eq!(answer_bytes, expected_index.0.0.as_slice(), "empty row_keys reuses base_direct_index");
 
         // Worktree B opens the workspace base from `BASES_ROOT` and recovers `BaseAux`.
-        let loaded = open_base_for_tools(&cx, &mut store, &lent, &wt_b_dir, &tools, None, true, alloc, frame)
+        let loaded = open_base_for_tools(&cx, &mut store, &lent, &wt_b_dir, &tools, RootQualifiers::default(), None, true, alloc, frame)
             .expect("open base")
             .expect("found base for wt_b");
         assert_eq!(loaded.aux, aux, "open_base_for_tools must return standing members/grains keys");
@@ -4755,7 +6242,16 @@ mod reach_shard_tests {
         // Unrooting Worktree A removes the base slot's `.members`/`.grains` while Worktree B's stay live.
         let ws = rows.workspace.expect("workspace");
         let layout = layout_of(&rows, frame).expect("layout");
-        let slot_prefix = base_slot_prefix(ws.id, layout, frame);
+        let slot_base = Base {
+            workspace: ws.id,
+            lock: NO_LOCK,
+            layout,
+            root: NO_ROOT,
+            pointer: saved.pointer_key,
+            qualifiers: RootQualifiers::default(),
+            seq: 0,
+        };
+        let slot_prefix = base_slot_prefix(slot_base, frame);
         drop(loaded);
         drop(store);
         unroot_checkout(&lent, "/wt_a", frame).expect("unroot wt_a");
@@ -4785,7 +6281,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -4858,7 +6354,7 @@ mod reach_shard_tests {
         let fs = io.need_fs().expect("fs");
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
-        let home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let frame = cx.frame();
@@ -4935,7 +6431,7 @@ mod reach_shard_tests {
         ptr_bytes.extend_from_slice(&enc.root.0.0);
         ptr_bytes.extend_from_slice(&lines_key.0.0);
         ptr_bytes.extend_from_slice(&enc.files.to_le_bytes());
-        ptr_bytes.push(Printed { names: true, bodies_whole: true, replayable: true }.byte());
+        ptr_bytes.push(Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }.byte());
         ptr_bytes.extend_from_slice(&enc.findings.to_le_bytes());
         ptr_bytes.extend_from_slice(&enc.owed.to_le_bytes());
         ptr_bytes.extend_from_slice(&tools_digest(&tools).0);
@@ -5058,6 +6554,1236 @@ mod reach_shard_tests {
                 ..
             }))) => {}
             other => panic!("cold unput beside_key must be the store's RootNamesUnheld, got: {other}"),
+        }
+    }
+
+    #[test]
+    fn encode_leaves_fast_matches_full_encode_across_unchanged_edited_and_reordered_rows() {
+        let frame = Frame::with_reserve(256 << 10, blaze_mem::Tag::Query).expect("frame");
+        let id_a = ContentId::of("leaf-fast", b"a");
+        let id_b = ContentId::of("leaf-fast", b"b");
+        let id_b2 = ContentId::of("leaf-fast", b"b-edited");
+        let id_c = ContentId::of("leaf-fast", b"c");
+        let stamp_1 = Some(crate::sweep::Stamp { len: 100, mtime_ns: 1_700_000_001, ctime_ns: 11, ino: 1, dev: 1 });
+        let stamp_2 = Some(crate::sweep::Stamp { len: 104, mtime_ns: 1_700_000_002, ctime_ns: 22, ino: 2, dev: 1 });
+        let stamp_3 = Some(crate::sweep::Stamp { len: 256, mtime_ns: 1_700_000_003, ctime_ns: 33, ino: 3, dev: 1 });
+
+        let mut prev_rows = Rows::new_in(&frame);
+        prev_rows.push(crate::sweep::LeafKind::Manifest, 0, "Cargo.toml", stamp_1, id_a);
+        prev_rows.push(crate::sweep::LeafKind::Slot, crate::sweep::MODULE, "src/lib.rs", stamp_1, id_b);
+        prev_rows.push(crate::sweep::LeafKind::Slot, 0, "src/main.rs", stamp_3, id_c);
+        let prev_bytes = Leaves::bytes_in(&prev_rows, &frame).expect("prev leaves");
+        let (prev_leaves, _) = Leaves::of(&prev_bytes).expect("open prev");
+
+        // Case 1: completely unchanged rows.
+        let fast_same = encode_leaves_fast(&prev_rows, Some((&prev_leaves, &prev_bytes)), &frame).expect("fast same");
+        assert_eq!(fast_same.as_slice(), prev_bytes.as_slice(), "unchanged rows must match verbatim");
+
+        // Case 2: 1 edited file (new stamp + new digest + toggled flags), in different push order.
+        let mut edited_rows = Rows::new_in(&frame);
+        edited_rows.push(crate::sweep::LeafKind::Slot, 0, "src/main.rs", stamp_3, id_c);
+        edited_rows.push(crate::sweep::LeafKind::Slot, crate::sweep::MODULE | crate::sweep::AT_MOD_RS, "src/lib.rs", stamp_2, id_b2);
+        edited_rows.push(crate::sweep::LeafKind::Manifest, 0, "Cargo.toml", stamp_1, id_a);
+        let full_edited = Leaves::bytes_in(&edited_rows, &frame).expect("full edited");
+        let fast_edited = encode_leaves_fast(&edited_rows, Some((&prev_leaves, &prev_bytes)), &frame).expect("fast edited");
+        assert_eq!(fast_edited.as_slice(), full_edited.as_slice(), "1-file edited rows must match Leaves::bytes_in byte-for-byte");
+
+        // Case 3: extra row (leaf set changed) falls back cleanly to full encode.
+        let mut grown_rows = Rows::new_in(&frame);
+        grown_rows.push(crate::sweep::LeafKind::Manifest, 0, "Cargo.toml", stamp_1, id_a);
+        grown_rows.push(crate::sweep::LeafKind::Slot, crate::sweep::MODULE, "src/lib.rs", stamp_1, id_b);
+        grown_rows.push(crate::sweep::LeafKind::Slot, 0, "src/main.rs", stamp_3, id_c);
+        grown_rows.push(crate::sweep::LeafKind::Slot, 0, "src/new.rs", stamp_2, id_b2);
+        let full_grown = Leaves::bytes_in(&grown_rows, &frame).expect("full grown");
+        let fast_grown = encode_leaves_fast(&grown_rows, Some((&prev_leaves, &prev_bytes)), &frame).expect("fast grown");
+        assert_eq!(fast_grown.as_slice(), full_grown.as_slice(), "grown leaf set must match Leaves::bytes_in byte-for-byte");
+    }
+
+    /// Pillar #4 `BER7`/`BEP7` compact codec + `BEXT` `TaskTable`: cold `save_edit_compact` and
+    /// incremental `save_changes_compact` persist `BEXT` chunks into CAS rooted under
+    /// `base_direct_index`, verify cleanly under both `Check::Store` and `Check::Hashed`
+    /// (`open_whole_compact`), pass `verify_reach_roots`, and answer `Stored::header`,
+    /// `Stored::planner_row`, `Stored::visit_rows`, and `load_answer` with exact round-trip parity.
+    #[test]
+    fn compact_bep7_ber7_save_edit_and_incremental_changes_roundtrip_with_bext_chunks() {
+        use blaze_drive::cells::Cell;
+        use blaze_drive::key::Tool;
+        use blaze_drive::Kind;
+        use blaze_engine::{Answer, Cause, Done, Edit, Engine, Everything, Gen, Phase, Planned, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(88, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_compact").expect("wt_compact")).expect("wt dir");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 88 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("command store");
+        let toolchain = blaze_toolchain::ToolchainId([2; 32]);
+        let tools = Tools([Tool(ContentId([7; 32])); blaze_drive::key::KINDS]);
+        let rows = Rows::new_in(frame);
+        let journal = crate::journal_sweep::take(&cx, &fs, &wt_dir, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+
+        let file_a = Name::new(Kind::FileItems, ContentId::of("compact-file", b"a.rs"));
+        let file_b = Name::new(Kind::FileItems, ContentId::of("compact-file", b"b.rs"));
+        let task_a = Name::new(Kind::BodyCheck, ContentId::of("compact-task", b"a"));
+        let task_b = Name::new(Kind::BodyCheck, ContentId::of("compact-task", b"b"));
+        let src_a = ContentId::of("compact-src", b"a");
+        let src_b = ContentId::of("compact-src", b"b");
+        let cell_a = Cell([0x21; 16]);
+        let phase = Phase::new(Stage::Bodies, 0);
+        let rec_a = blaze_drive::key::content_key(b"compact-payload-a");
+        let rec_b = blaze_drive::key::content_key(b"compact-payload-b");
+        store.put(&cx, rec_a, b"compact-payload-a").expect("put rec_a");
+        store.put(&cx, rec_b, b"compact-payload-b").expect("put rec_b");
+
+        // 1. Cold compact commit via `save_edit_compact`.
+        let mut cold = Kept::new_in(alloc);
+        cold.answer = Answer::new_in(alloc);
+        cold.answer.serial = Gen(1);
+        cold.answer.by_file.entry(file_a).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task_a);
+        let mut defines_a = blaze_own::Vec::new_in(alloc);
+        defines_a.push((cell_a, ContentId::of("val", b"a1")));
+        cold.answer.rows.insert(task_a, Row {
+            key: tools.key(task_a, &src_a),
+            phase,
+            file: file_a,
+            source: src_a,
+            out: rec_a.0,
+            serial: Gen(1),
+            defines: defines_a,
+            reads: blaze_own::Vec::new_in(alloc),
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        cold.causes.insert(task_a, (Gen(1), Cause::New));
+        cold.records.insert(task_a, rec_a);
+
+        let saved_cold = save_edit_compact(
+            &cx,
+            &mut store,
+            &lent,
+            "compact.test",
+            toolchain,
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+            &tools,
+            &cold,
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+            (lines.0, &lines.1),
+            None,
+            &rows,
+            &journal,
+            alloc,
+            frame,
+            &[],
+            (None, core::num::NonZeroU32::MIN),
+            SaveBase::Skip,
+        )
+        .expect("save_edit_compact");
+        lent.commit().expect("commit cold compact");
+
+        let root_cold = open_root(&cx, &mut store, saved_cold.root, alloc).expect("store").expect("valid compact root");
+        assert!(root_cold.is_compact(), "cold compact root must set ROOT_FLAG_COMPACT");
+        assert!(!root_cold.task_chunks.is_empty(), "compact root must reference persisted BEXT chunks");
+        verify_reach_roots(&lent, "compact.test", &root_cold, false, alloc, frame)
+            .expect("verify_reach")
+            .expect("compact root + BEXT chunks must be live");
+
+        let snap_cold = store.snapshot_in(alloc).expect("snap_cold");
+        let headers_absent = Headers::Absent { since: Gen(1) };
+        let stored_hashed = Stored::new(&root_cold, &snap_cold, &headers_absent, pages::Check::Hashed, alloc);
+        let tasks_loaded = stored_hashed.task_table().expect("task_table").expect("compact task table");
+        assert!(tasks_loaded.id_of(task_a).is_some(), "TaskTable must contain task_a");
+        let hdr_a = stored_hashed.header(task_a).expect("header").expect("task_a header");
+        assert_eq!(hdr_a.record, Some(rec_a));
+        let pr_a = stored_hashed.planner_row(task_a, alloc).expect("planner_row").expect("task_a row");
+        assert_eq!(pr_a.out, rec_a.0);
+
+        let mut visited_cold = std::vec::Vec::new();
+        stored_hashed
+            .visit_rows(&mut |name| {
+                visited_cold.push(name);
+                Ok(())
+            })
+            .expect("visit_rows cold");
+        assert_eq!(visited_cold, std::vec![task_a]);
+
+        let (decoded_cold, _) = load_answer(&cx, &mut store, saved_cold.root, alloc).expect("store").expect("decode cold");
+        assert_eq!(decoded_cold.answer.rows.len(), 1);
+        assert_eq!(decoded_cold.records.get(&task_a).copied(), Some(rec_a));
+
+        // 2. Incremental compact commit via `save_changes_compact` adding a new file + task_b.
+        let stored_store = Stored::new(&root_cold, &snap_cold, &headers_absent, pages::Check::Store, alloc);
+        let planned_b = [Planned { name: task_b, phase, file: file_b, source: src_b }];
+        let edit = Edit { files: &[(file_b, &planned_b)] };
+        let mut eng = Engine::new_in(tools, stored_store.answer(), &edit, Everything, blaze_engine::Plant::None, alloc).expect("engine");
+        assert_eq!(eng.next_phase().expect("phase"), Some(phase));
+        let mut batch = blaze_engine::Buffer::new_in(alloc);
+        let mut inc_records = blaze_own::BTreeMap::new_in(alloc);
+        for task in eng.tasks() {
+            batch.done.push(Done {
+                name: task.planned.name,
+                key: task.key,
+                out: rec_b.0,
+                defines: blaze_own::Vec::new_in(alloc),
+                reads: blaze_own::Vec::new_in(alloc),
+                findings: 0,
+                failed: false,
+            });
+            inc_records.insert(task.planned.name, rec_b);
+        }
+        eng.merge(core::slice::from_mut(&mut batch)).expect("merge");
+        assert_eq!(eng.next_phase().expect("settled"), None);
+        let blaze_engine::Finished { answer: edit_answer, causes: edit_causes, .. } = eng.finish().expect("finish");
+
+        let inc = Kept::after(blaze_own::BTreeMap::new_in(alloc), edit_answer, &edit_causes, inc_records);
+        let saved_inc = save_changes_compact(
+            &cx,
+            &mut store,
+            &lent,
+            "compact.test",
+            toolchain,
+            crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+            &tools,
+            &inc,
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+            (lines.0, &lines.1),
+            &stored_store,
+            &rows,
+            &journal,
+            alloc,
+            frame,
+            &[],
+            (Some(saved_cold.root), core::num::NonZeroU32::MIN),
+            SaveBase::Skip,
+            LastSaveHint::NONE,
+        )
+        .expect("save_changes_compact");
+        lent.commit().expect("commit incremental compact");
+
+        let root_inc = open_root(&cx, &mut store, saved_inc.root, alloc).expect("store").expect("valid incremental compact root");
+        assert!(root_inc.is_compact());
+        verify_reach_roots(&lent, "compact.test", &root_inc, false, alloc, frame)
+            .expect("verify_reach inc")
+            .expect("incremental compact root + BEXT chunks must be live");
+
+        let snap_inc = store.snapshot_in(alloc).expect("snap_inc");
+        let stored_inc = Stored::new(&root_inc, &snap_inc, &headers_absent, pages::Check::Hashed, alloc);
+        let mut visited_inc = std::vec::Vec::new();
+        stored_inc
+            .visit_rows(&mut |name| {
+                visited_inc.push(name);
+                Ok(())
+            })
+            .expect("visit_rows inc");
+        visited_inc.sort_unstable();
+        let mut expected = std::vec![task_a, task_b];
+        expected.sort_unstable();
+        assert_eq!(visited_inc, expected);
+
+        let (decoded_inc, _) = load_answer(&cx, &mut store, saved_inc.root, alloc).expect("store").expect("decode inc");
+        assert_eq!(decoded_inc.answer.rows.len(), 2);
+        assert_eq!(decoded_inc.records.get(&task_a).copied(), Some(rec_a));
+        assert_eq!(decoded_inc.records.get(&task_b).copied(), Some(rec_b));
+    }
+
+    /// Guards Rule 21 on `adopt_certified`: when adopting a flat compact (`BER7` + `BEXT`) root
+    /// whose source pointer's `beside_key` is absent, `adopt_certified` must still include
+    /// `root_dir.task_chunks` in `base_direct`, producing byte-identical `beside_key(new_key)` to
+    /// `save_edit` (no `TwoValues` conflict and no unpinned `BEXT` task chunks).
+    #[test]
+    fn adopt_certified_flat_compact_without_old_beside_preserves_task_chunks() {
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(59, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let wt_a_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_a").expect("wt_a")).expect("open wt_a");
+        let wt_b_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_b").expect("wt_b")).expect("open wt_b");
+        let manifest_bytes = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        let lock_bytes = b"version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        for dir in [&wt_a_dir, &wt_b_dir] {
+            dir.publish(&cx, &bstd::path::Path::new("Cargo.toml").expect("manifest"), bstd::fs::Content::bytes(manifest_bytes), bstd::fs::Durable::No).expect("write Cargo.toml");
+            dir.publish(&cx, &bstd::path::Path::new("Cargo.lock").expect("lock"), bstd::fs::Content::bytes(lock_bytes), bstd::fs::Durable::No).expect("write Cargo.lock");
+        }
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 59 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("command store");
+        let tools = Tools([Tool(ContentId([9; 32])); blaze_drive::key::KINDS]);
+        let toolchain = blaze_toolchain::ToolchainId([3; 32]);
+        let journal = crate::journal_sweep::take(&cx, &fs, &wt_a_dir, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+
+        let mut rows = Rows::new_in(frame);
+        rows.workspace = Workspace::of_lock(lock_bytes, frame);
+        let arena = frame.arena();
+        let manifest_path = u32::try_from(rows.names.push(&arena, "Cargo.toml")).expect("path idx");
+        let lock_path = u32::try_from(rows.names.push(&arena, "Cargo.lock")).expect("path idx");
+        rows.rows.push(crate::sweep::Leaf {
+            kind: crate::sweep::LeafKind::Manifest,
+            flags: 0,
+            path: manifest_path,
+            stamp: None,
+            id: ContentId::of(crate::sweep::FILE_DOMAIN, manifest_bytes),
+        });
+        rows.rows.push(crate::sweep::Leaf {
+            kind: crate::sweep::LeafKind::Manifest,
+            flags: 0,
+            path: lock_path,
+            stamp: None,
+            id: ContentId::of(crate::sweep::FILE_DOMAIN, lock_bytes),
+        });
+
+        let payload = blaze_drive::key::content_key(b"compact-adopt-payload");
+        store.put(&cx, payload, b"compact-adopt-payload").expect("put payload");
+        let mut cold = Kept::new_in(alloc);
+        cold.answer.serial = Gen(1);
+        let file = Name::new(Kind::FileItems, ContentId::of("adopt compact file", b"lib.rs"));
+        let task = Name::new(Kind::BodyCheck, ContentId::of("adopt compact body", b"f"));
+        let src = ContentId::of("adopt compact src", b"v1");
+        cold.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task);
+        cold.answer.rows.insert(task, Row {
+            key: tools.key(task, &src),
+            phase: Phase::new(Stage::Bodies, 0),
+            file,
+            source: src,
+            out: payload.0,
+            serial: Gen(1),
+            defines: blaze_own::Vec::new_in(alloc),
+            reads: blaze_own::Vec::new_in(alloc),
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        cold.causes.insert(task, (Gen(1), Cause::New));
+        cold.records.insert(task, payload);
+
+        let wt_a_root = root_name("/wt_a_compact", frame);
+        let wt_b_root = root_name("/wt_b_compact", frame);
+        let saved = save_edit(
+            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &cold,
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::KeepWith {
+                aux: BaseAux::default(),
+                qualifiers: RootQualifiers::default(),
+            },
+        ).expect("save wt_a compact");
+        lent.commit().expect("commit wt_a compact");
+
+        let mut loaded = open_base_for_tools(&cx, &mut store, &lent, &wt_b_dir, &tools, RootQualifiers::default(), None, true, alloc, frame)
+            .expect("open base")
+            .expect("found base");
+        assert!(loaded.root.is_compact() && !loaded.root.is_radix() && !loaded.root.task_chunks.is_empty());
+        // Force the `else if !root_dir.is_radix()` branch where `old_beside` is absent while
+        // `new_key == saved.pointer_key` collides with `wt_a`'s committed `beside_key` if
+        // `task_chunks` are omitted.
+        loaded.pointer.key = Key(ContentId([0xaa; 32]));
+        let adopted = adopt_certified(
+            &cx, &mut store, &lent, wt_b_root.as_str(), &loaded.pointer, &loaded.root,
+            loaded.aux, &rows, &journal, alloc, frame,
+        ).expect("adopt_certified without old_beside must match save's base_direct_index");
+        assert_eq!(adopted, Some(saved.pointer_key));
+    }
+
+    /// Rule 21: changing only the target moves both the BEB3 target witness and the root-name
+    /// suffix, from one typed `RootQualifiers` value.
+    #[test]
+    fn root_qualifiers_move_the_target_witness_and_name_suffix() {
+        let frame = Frame::with_reserve(128 << 10, blaze_mem::Tag::Query).expect("frame");
+        let host = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let other = crate::graph::TargetTriple::ALL
+            .into_iter()
+            .find(|target| !target.is_host())
+            .expect("a non-host target is available");
+        let host_qualifiers = RootQualifiers::new(crate::graph::FeatureAsk::DEFAULT, host, &frame);
+        let other_qualifiers = RootQualifiers::new(crate::graph::FeatureAsk::DEFAULT, other, &frame);
+
+        assert_eq!(host_qualifiers.features, NO_ROOT);
+        assert_eq!(host_qualifiers.features, other_qualifiers.features);
+        assert_eq!(host_qualifiers.target, NO_ROOT);
+        assert_ne!(other_qualifiers.target, NO_ROOT);
+        assert_ne!(host_qualifiers, other_qualifiers, "changing only the target must move the witness");
+
+        let mut host_name = root_name("/ws", &frame);
+        host_qualifiers.append_root_suffixes(&mut host_name, host);
+        let mut other_name = root_name("/ws", &frame);
+        other_qualifiers.append_root_suffixes(&mut other_name, other);
+        assert_ne!(host_name.as_str(), other_name.as_str());
+        let expected_suffix = bstd::mem::format_in!(frame, ".t.{}", other.as_str());
+        assert!(other_name.as_str().ends_with(expected_suffix.as_str()));
+        assert_eq!(other_qualifiers.target, ContentId::of("blaze-cli engine-check target 1", other.as_str().as_bytes()));
+
+        let featured = RootQualifiers::new(
+            crate::graph::FeatureAsk { features: &["feat"], ..crate::graph::FeatureAsk::DEFAULT },
+            host,
+            &frame,
+        );
+        let mut featured_name = root_name("/ws", &frame);
+        featured.append_root_suffixes(&mut featured_name, host);
+        let mut expected_feature = blaze_own::String::new_in(frame);
+        expected_feature.push('.');
+        for byte in &featured.features.0 {
+            let _ = write!(expected_feature, "{byte:02x}");
+        }
+        assert!(featured_name.as_str().ends_with(expected_feature.as_str()));
+        assert_eq!(expected_feature.len(), 65, "full witness is one dot plus 64 hex chars");
+    }
+
+    #[test]
+    fn open_base_for_tools_rejects_feature_and_target_mismatches_independently() {
+        let io = Io::simulated(SimWorld::new(831, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_sibling").expect("wt")).expect("dir");
+        let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        let lock = b"version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        wt_dir.publish(&cx, &bstd::path::Path::new("Cargo.toml").expect("manifest"), bstd::fs::Content::bytes(manifest), bstd::fs::Durable::No).expect("manifest");
+        wt_dir.publish(&cx, &bstd::path::Path::new("Cargo.lock").expect("lock"), bstd::fs::Content::bytes(lock), bstd::fs::Durable::No).expect("lock");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 831 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("store cmd");
+        let tools = Tools([Tool(ContentId([11; 32])); blaze_drive::key::KINDS]);
+
+        let target = crate::graph::TargetTriple::ALL
+            .into_iter()
+            .find(|triple| !triple.is_host())
+            .expect("a non-host target is available");
+        let features = RootQualifiers::new(
+            crate::graph::FeatureAsk { features: &["feat"], all_features: false, no_default_features: false },
+            target,
+            frame,
+        );
+        let matching = features;
+        let feature_only = RootQualifiers { features: ContentId([0x22; 32]), target: matching.target };
+        let target_only = RootQualifiers { features: matching.features, target: ContentId([0x33; 32]) };
+
+        let source_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_source").expect("source")).expect("dir");
+        source_dir.publish(&cx, &bstd::path::Path::new("Cargo.toml").expect("manifest"), bstd::fs::Content::bytes(manifest), bstd::fs::Durable::No).expect("source manifest");
+        source_dir.publish(&cx, &bstd::path::Path::new("Cargo.lock").expect("lock"), bstd::fs::Content::bytes(lock), bstd::fs::Durable::No).expect("source lock");
+        let journal = crate::journal_sweep::take(&cx, &fs, &source_dir, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+        let mut rows = Rows::new_in(frame);
+        rows.workspace = Workspace::of_lock(lock, frame);
+        let arena = frame.arena();
+        let manifest_path = u32::try_from(rows.names.push(&arena, "Cargo.toml")).expect("path");
+        let lock_path = u32::try_from(rows.names.push(&arena, "Cargo.lock")).expect("path");
+        rows.rows.push(crate::sweep::Leaf { kind: crate::sweep::LeafKind::Manifest, flags: 0, path: manifest_path, stamp: None, id: ContentId::of(crate::sweep::FILE_DOMAIN, manifest) });
+        rows.rows.push(crate::sweep::Leaf { kind: crate::sweep::LeafKind::Manifest, flags: 0, path: lock_path, stamp: None, id: ContentId::of(crate::sweep::FILE_DOMAIN, lock) });
+        let payload = blaze_drive::key::content_key(b"b3 payload");
+        store.put(&cx, payload, b"b3 payload").expect("payload");
+        let mut cold = Kept::new_in(alloc);
+        cold.answer.serial = Gen(1);
+        let task = Name::new(Kind::BodyCheck, ContentId::of("b3 task", b"f"));
+        let src = ContentId::of("b3 src", b"v1");
+        cold.answer.by_file.entry(Name::new(Kind::FileItems, ContentId::of("b3 file", b"lib.rs"))).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task);
+        cold.answer.rows.insert(task, Row { key: tools.key(task, &src), phase: Phase::new(Stage::Bodies, 0), file: Name::new(Kind::FileItems, ContentId::of("b3 file", b"lib.rs")), source: src, out: payload.0, serial: Gen(1), defines: blaze_own::Vec::new_in(alloc), reads: blaze_own::Vec::new_in(alloc), by_cell: blaze_own::Vec::new_in(alloc), findings: 0, inline: false, failed: false });
+        cold.causes.insert(task, (Gen(1), Cause::New));
+        cold.records.insert(task, payload);
+        let source_root = root_name("/wt_source", frame);
+        let saved = save_edit(
+            &cx, &mut store, &lent, source_root.as_str(), blaze_toolchain::ToolchainId([4; 32]),
+            target, &tools, &cold,
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN),
+            SaveBase::KeepWith { aux: BaseAux::default(), qualifiers: matching },
+        ).expect("publish qualified base");
+        lent.commit().expect("commit fixture");
+        let pointer_key = saved.pointer_key;
+
+        for require_current in [true, false] {
+            let open_tools = if require_current {
+                tools
+            } else {
+                Tools([Tool(ContentId([12; 32])); blaze_drive::key::KINDS])
+            };
+            let got = open_base_for_tools(&cx, &mut store, &lent, &wt_dir, &open_tools, matching, None, require_current, alloc, frame)
+                .expect("matching open").expect("matching base");
+            assert_eq!(got.pointer.key, pointer_key, "matching witness must return exact pointer");
+
+            assert!(open_base_for_tools(&cx, &mut store, &lent, &wt_dir, &open_tools, feature_only, None, require_current, alloc, frame)
+                .expect("feature-only open").is_none(), "feature-only mismatch refused (current={require_current})");
+            assert!(open_base_for_tools(&cx, &mut store, &lent, &wt_dir, &open_tools, target_only, None, require_current, alloc, frame)
+                .expect("target-only open").is_none(), "target-only mismatch refused (current={require_current})");
+        }
+    }
+
+    /// Rule 21: `scoped_root_name` produces strictly disjoint roots for `--lib`, `--test <name>`,
+    /// `--bin <name>`, combined target filters, and unfiltered `-p <pkg>` test scopes so target-
+    /// scoped checks never collide or pollute each other's stored answers.
+    #[test]
+    fn scoped_root_name_separates_lib_test_and_bin_target_scopes() {
+        use crate::engine_check::CheckScope;
+        let frame = Frame::with_reserve(128 << 10, blaze_mem::Tag::Query).expect("frame");
+        let whole = scoped_root_name("/ws", CheckScope::Whole, &frame);
+        let all_pkg = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &[] },
+            &frame,
+        );
+        let only_lib = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &["crates/blaze-ladder/src/lib.rs"] },
+            &frame,
+        );
+        let only_test_a = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &["crates/blaze-ladder/tests/a.rs"] },
+            &frame,
+        );
+        let only_test_b = scoped_root_name(
+            "/ws",
+            CheckScope::Test { packages: &["blaze-ladder"], bin: None, bin_roots: &["crates/blaze-ladder/tests/b.rs"] },
+            &frame,
+        );
+        let lib_and_a = scoped_root_name(
+            "/ws",
+            CheckScope::Test {
+                packages: &["blaze-ladder"],
+                bin: None,
+                bin_roots: &["crates/blaze-ladder/src/lib.rs", "crates/blaze-ladder/tests/a.rs"],
+            },
+            &frame,
+        );
+        let only_bin = scoped_root_name(
+            "/ws",
+            CheckScope::Test {
+                packages: &["blaze-ladder"],
+                bin: Some("tool"),
+                bin_roots: &["crates/blaze-ladder/src/bin/tool.rs"],
+            },
+            &frame,
+        );
+        let roots = [
+            whole.as_str(),
+            all_pkg.as_str(),
+            only_lib.as_str(),
+            only_test_a.as_str(),
+            only_test_b.as_str(),
+            lib_and_a.as_str(),
+            only_bin.as_str(),
+        ];
+        for (i, a) in roots.iter().enumerate() {
+            assert!(is_checkout_root(a, whole.as_str()), "scoped root `{a}` must stay under checkout prefix");
+            for (j, b) in roots.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "target scopes {i} and {j} must not collide");
+                }
+            }
+        }
+    }
+
+    /// Dirty-only answer pages (with planted control): on a multi-cell compact `BER7`/`BEP7`
+    /// answer, re-running one task whose read blooms did not change (including `ModBloom::ALL`
+    /// wildcard reads) via `insert_changed_reader_bloom` writes ONLY the task's own dirty content
+    /// page(s) and zero clean reader pages; the planted control (unconditional
+    /// `insert_reader_bloom`) dirties and rewrites the clean reader pages.
+    #[test]
+    fn dirty_only_answer_pages_skip_unchanged_and_wildcard_reader_blooms() {
+        use blaze_drive::cells::Cell;
+        use blaze_drive::key::Tool;
+        use blaze_drive::Kind;
+        use blaze_engine::{Answer, Cause, CellId, Done, Edit, Engine, Everything, Gen, ModBloom, Phase, Planned, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let wt_dir = fs.open_dir(&cx, &bstd::path::Path::new("wt_dirty_pages").expect("wt_dirty_pages")).expect("wt dir");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 91 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("command store");
+        let toolchain = blaze_toolchain::ToolchainId([4; 32]);
+        let tools = Tools([Tool(ContentId([5; 32])); blaze_drive::key::KINDS]);
+        let rows = Rows::new_in(frame);
+        let journal = crate::journal_sweep::take(&cx, &fs, &wt_dir, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+
+        let file_a = Name::new(Kind::FileItems, ContentId::of("dp-file", b"a.rs"));
+        let task_reader = Name::new(Kind::BodyCheck, ContentId::of("dp-task", b"reader"));
+        let src_v1 = ContentId::of("dp-src", b"v1");
+        let src_v2 = ContentId::of("dp-src", b"v2");
+        let rec_v1 = blaze_drive::key::content_key(b"dp-payload-v1");
+        let rec_v2 = blaze_drive::key::content_key(b"dp-payload-v2");
+        store.put(&cx, rec_v1, b"dp-payload-v1").expect("put rec_v1");
+        store.put(&cx, rec_v2, b"dp-payload-v2").expect("put rec_v2");
+
+        // Create 16 distinct producer cells: half narrowed with a non-ALL bloom, half wildcard
+        // (`ModBloom::ALL`, omitted on disk).
+        let mut cell_ids: blaze_own::Vec<CellId, &Frame> = blaze_own::Vec::new_in(frame);
+        let mut reader_pairs: blaze_engine::SVec<'_, (CellId, Name)> = blaze_own::Vec::new_in(alloc);
+        let mut cold = Kept::new_in(alloc);
+        cold.answer = Answer::new_in(alloc);
+        cold.answer.serial = Gen(1);
+        let mut reads_v1 = blaze_own::Vec::new_in(alloc);
+        for i in 0u8..16 {
+            let prod_file = Name::new(Kind::FileItems, ContentId::of("dp-pfile", &[i]));
+            let prod = Name::new(Kind::CrateScope, ContentId::of("dp-prod", &[i]));
+            let psrc = ContentId::of("dp-psrc", &[i]);
+            let pval = ContentId::of("dp-pval", &[i]);
+            let cell = Cell([i.wrapping_add(1); 16]);
+            let cid = CellId { of: prod, cell };
+            cell_ids.push(cid);
+            cold.answer.by_file.entry(prod_file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(prod);
+            let mut defs = blaze_own::Vec::new_in(alloc);
+            defs.push((cell, pval));
+            cold.answer.cells.insert(cid, (pval, Gen(1)));
+            cold.answer.rows.insert(prod, Row {
+                key: tools.key(prod, &psrc),
+                phase: Phase::new(Stage::Names, 0),
+                file: prod_file,
+                source: psrc,
+                out: pval,
+                serial: Gen(1),
+                defines: defs,
+                reads: blaze_own::Vec::new_in(alloc),
+                by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            });
+            cold.causes.insert(prod, (Gen(1), Cause::New));
+            reader_pairs.push((cid, task_reader));
+            reads_v1.push((cid, pval));
+            if i < 8 {
+                let bloom = ModBloom(1u128 << u32::from(i));
+                assert!(insert_changed_reader_bloom(&mut cold.answer, None, cid, task_reader, bloom).expect("cold bloom"));
+            } else {
+                assert!(!insert_changed_reader_bloom(&mut cold.answer, None, cid, task_reader, ModBloom::ALL).expect("cold all"));
+            }
+        }
+        cold.answer.readers = blaze_engine::engine::Readers::from_pairs(reader_pairs, alloc);
+        cold.answer.by_file.entry(file_a).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task_reader);
+        cold.answer.rows.insert(task_reader, Row {
+            key: tools.key(task_reader, &src_v1),
+            phase: Phase::new(Stage::Bodies, 0),
+            file: file_a,
+            source: src_v1,
+            out: rec_v1.0,
+            serial: Gen(1),
+            defines: blaze_own::Vec::new_in(alloc),
+            reads: reads_v1,
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        cold.causes.insert(task_reader, (Gen(1), Cause::New));
+        cold.records.insert(task_reader, rec_v1);
+
+        let saved_cold = save_edit_compact(
+            &cx, &mut store, &lent, "dirty.pages.test", toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &cold,
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+        ).expect("save cold");
+        lent.commit().expect("commit cold");
+
+        let root_cold = open_root(&cx, &mut store, saved_cold.root, alloc).expect("store").expect("root_cold");
+        let snap_cold = store.snapshot_in(alloc).expect("snap_cold");
+        let headers_absent = Headers::Absent { since: Gen(1) };
+        let stored = Stored::new(&root_cold, &snap_cold, &headers_absent, pages::Check::Store, alloc);
+        assert_eq!(stored.reader_bloom(cell_ids[0], task_reader).expect("read narrow"), Some(ModBloom(1u128)));
+        assert_eq!(stored.reader_bloom(cell_ids[8], task_reader).expect("read wildcard"), None);
+        // Verify changed bloom (narrow -> narrower, narrow -> ALL, ALL -> narrow) returns true.
+        {
+            let mut probe = stored.answer();
+            assert!(!insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[0], task_reader, ModBloom(1u128)).expect("same narrow"));
+            assert!(!insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[8], task_reader, ModBloom::ALL).expect("same wildcard"));
+            assert!(insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[0], task_reader, ModBloom(1u128 << 5)).expect("changed narrow"));
+            assert!(insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[1], task_reader, ModBloom::ALL).expect("widen to wildcard"));
+            assert!(insert_changed_reader_bloom(&mut probe, Some(&stored), cell_ids[8], task_reader, ModBloom(1u128 << 9)).expect("narrow from wildcard"));
+        }
+
+        let mut build_delta = |filtered: bool| -> Saved {
+            let phase = Phase::new(Stage::Bodies, 0);
+            let plan = [Planned {
+                name: task_reader,
+                phase,
+                file: file_a,
+                source: src_v2,
+            }];
+            let edit = Edit { files: &[(file_a, &plan[..])] };
+            let mut eng = Engine::new_in(tools, stored.answer(), &edit, Everything, blaze_engine::Plant::None, alloc).expect("engine");
+            assert_eq!(eng.next_phase().expect("phase"), Some(phase));
+            let mut batch = blaze_engine::Buffer::new_in(alloc);
+            let mut inc_records = blaze_own::BTreeMap::new_in(alloc);
+            for task in eng.tasks() {
+                let mut reads = blaze_own::Vec::new_in(alloc);
+                for (i, &cid) in cell_ids.iter().enumerate() {
+                    reads.push((cid, ContentId::of("dp-pval", &[i as u8])));
+                }
+                batch.done.push(Done {
+                    name: task.planned.name,
+                    key: task.key,
+                    out: rec_v2.0,
+                    defines: blaze_own::Vec::new_in(alloc),
+                    reads,
+                    findings: 0,
+                    failed: false,
+                });
+                inc_records.insert(task.planned.name, rec_v2);
+            }
+            eng.merge(core::slice::from_mut(&mut batch)).expect("merge");
+            assert_eq!(eng.next_phase().expect("settled"), None);
+            let blaze_engine::Finished { answer: mut edit_answer, causes: edit_causes, .. } = eng.finish().expect("finish");
+            for (i, &cid) in cell_ids.iter().enumerate() {
+                let bloom = if i < 8 { ModBloom(1u128 << u32::from(i as u8)) } else { ModBloom::ALL };
+                if filtered {
+                    assert!(
+                        !insert_changed_reader_bloom(&mut edit_answer, Some(&stored), cid, task_reader, bloom).expect("filtered bloom"),
+                        "unchanged bloom {i} must not dirty its reader page"
+                    );
+                } else {
+                    edit_answer.insert_reader_bloom(cid, task_reader, bloom);
+                }
+            }
+            let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc), edit_answer, &edit_causes, inc_records);
+            save_changes_compact(
+                &cx, &mut store, &lent, "dirty.pages.test", toolchain, crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin), &tools, &kept,
+                (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+                (lines.0, &lines.1), &stored, &rows, &journal, alloc, frame, &[],
+                (Some(saved_cold.root), core::num::NonZeroU32::MIN), SaveBase::Skip, LastSaveHint::NONE,
+            ).expect("save delta")
+        };
+
+        let saved_filtered = build_delta(true);
+        let saved_unfiltered = build_delta(false);
+        assert_eq!(
+            saved_filtered.changed.1, 1,
+            "1-task edit with unchanged blooms must dirty only its 1 content page (0 reader pages), got {}",
+            saved_filtered.changed.1,
+        );
+        assert!(
+            saved_unfiltered.changed.1 > saved_filtered.changed.1,
+            "control: unconditional insert_reader_bloom must dirty clean reader page(s) ({} vs {})",
+            saved_unfiltered.changed.1,
+            saved_filtered.changed.1,
+        );
+        // Under BEP8 sparse wildcard elision (`non_all_blooms == 0` writes 0 bloom bytes), an
+        // unfiltered re-insertion of unchanged/ALL blooms still dirties, decodes, re-encodes, and
+        // re-hashes the reader pages (`changed.0` and `changed.1` strictly larger) before content
+        // deduplication notices identical page bytes (`new_pages <=`).
+        assert!(
+            saved_filtered.changed.0 < saved_unfiltered.changed.0,
+            "filtering unchanged/ALL reader blooms must touch strictly fewer entries ({} vs control {})",
+            saved_filtered.changed.0,
+            saved_unfiltered.changed.0,
+        );
+        assert!(
+            saved_filtered.new_pages <= saved_unfiltered.new_pages,
+            "filtering unchanged/ALL reader blooms must never write more pages ({} vs control {})",
+            saved_filtered.new_pages,
+            saved_unfiltered.new_pages,
+        );
+    }
+
+    #[test]
+    fn run_jobs_par_and_framed_preserve_exact_order_and_reuse_one_frame_per_worker() {
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(92, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let alloc = blaze_own::testing::heap().shared();
+        let workers = core::num::NonZeroU32::new(4).expect("4 workers");
+
+        // 1. Empty and below-min_par inline paths.
+        let empty: [u32; 0] = [];
+        assert!(run_jobs_par(&cx, workers, 4, "test empty", &empty, alloc, |&x| x).expect("empty").is_empty());
+        assert!(
+            run_jobs_par_framed(&cx, workers, 4, "test empty framed", &empty, alloc, Some(cx.frame()), |&x, _| x)
+                .expect("empty framed")
+                .is_empty()
+        );
+        let small = [10u32, 20, 30];
+        let small_out = run_jobs_par(&cx, workers, 4, "test small", &small, alloc, |&x| x * 2).expect("small");
+        assert_eq!(small_out.as_slice(), &[20, 40, 60]);
+
+        // 2. Multi-worker dynamic stealing preserves exact deterministic 0..N order.
+        let mut jobs = blaze_own::Vec::with_capacity_in(128, alloc);
+        for i in 0..128u32 {
+            jobs.push(i);
+        }
+        let par_out = run_jobs_par(&cx, workers, 4, "test par order", &jobs, alloc, |&x| x.wrapping_mul(31).wrapping_add(7))
+            .expect("par order");
+        let mut expected = blaze_own::Vec::with_capacity_in(128, alloc);
+        for &x in jobs.iter() {
+            expected.push(x.wrapping_mul(31).wrapping_add(7));
+        }
+        assert_eq!(par_out.as_slice(), expected.as_slice(), "run_jobs_par must preserve exact 0..N index order");
+
+        // 3. Framed dynamic stealing preserves order AND creates at most `worker_count` frames
+        // (strictly fewer than `jobs.len()`, proving per-worker Frame reuse instead of per-job churn).
+        let framed_out = run_jobs_par_framed(&cx, workers, 4, "test framed reuse", &jobs, alloc, None, |&x, frame| {
+            let mut scratch = blaze_own::Vec::with_capacity_in(64, frame);
+            scratch.extend_from_slice(&x.to_le_bytes());
+            let frame_addr = core::ptr::from_ref(frame).addr();
+            let val = u32::from_le_bytes([scratch[0], scratch[1], scratch[2], scratch[3]]);
+            (val.wrapping_mul(17).wrapping_add(3), frame_addr)
+        })
+        .expect("framed reuse");
+        let mut distinct_frames = blaze_own::BTreeSet::new_in(alloc);
+        for (i, &(val, addr)) in framed_out.iter().enumerate() {
+            let want = (i as u32).wrapping_mul(17).wrapping_add(3);
+            assert_eq!(val, want, "run_jobs_par_framed must preserve exact index order at {i}");
+            distinct_frames.insert(addr);
+        }
+        assert!(
+            distinct_frames.len() <= workers.get() as usize,
+            "run_jobs_par_framed must reuse <= {} frames (one per worker), observed {} distinct frames for {} jobs",
+            workers.get(),
+            distinct_frames.len(),
+            jobs.len(),
+        );
+    }
+
+    /// Minimal valid `CrateScope` whole drive record listing `expansions` in its expansion
+    /// directory (for bottom-up Merkle and stale `tool-base` DST tests).
+    pub(super) fn test_scope_record<'a>(krate: Name, expansions: &[Key], alloc: SharedAlloc<'a>) -> blaze_own::Vec<u8, SharedAlloc<'a>> {
+        test_scope_record_with_d189(krate, expansions, None, alloc)
+    }
+
+    pub(super) fn test_scope_record_with_d189<'a>(
+        krate: Name,
+        expansions: &[Key],
+        d189: Option<(Key, Key, Key)>,
+        alloc: SharedAlloc<'a>,
+    ) -> blaze_own::Vec<u8, SharedAlloc<'a>> {
+        use blaze_scope::expansion_records::{DIRECTORY_FORM, DIRECTORY_ROW};
+        let count = u32::try_from(expansions.len()).expect("a u32 of calls");
+        let mut dir = blaze_own::Vec::new_in(alloc);
+        dir.extend_from_slice(&count.to_le_bytes());
+        dir.extend_from_slice(&DIRECTORY_FORM.to_le_bytes());
+        dir.extend_from_slice(&count.to_le_bytes());
+        dir.extend_from_slice(&0u32.to_le_bytes());
+        for key in expansions {
+            dir.extend_from_slice(&key.0.0);
+        }
+        for i in 0..count {
+            let mut row = [0u8; DIRECTORY_ROW];
+            row[..32].copy_from_slice(&[u8::try_from(i + 1).expect("a few calls"); 32]);
+            row[32..36].copy_from_slice(&i.to_le_bytes());
+            dir.extend_from_slice(&row);
+        }
+        let empty: &[u8] = &[];
+        let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, dir.as_slice(), empty, empty]);
+        let mut parts = blaze_own::Vec::new_in(alloc);
+        if let Some((held_bodies, tree, effects)) = d189 {
+            parts.push(blaze_drive::record::Part {
+                name: crate::engine_names::held_bodies_part_name(krate),
+                locate: blaze_drive::record::Locate::Source(held_bodies.0),
+                place: 1,
+            });
+            parts.push(blaze_drive::record::Part {
+                name: crate::engine_names::tree_record_part_name(krate),
+                locate: blaze_drive::record::Locate::Source(tree.0),
+                place: 0,
+            });
+            parts.push(blaze_drive::record::Part {
+                name: crate::engine_names::effect_items_part_name(krate),
+                locate: blaze_drive::record::Locate::Source(effects.0),
+                place: 0,
+            });
+        }
+        let listed = blaze_drive::record::Listed { parts: parts.as_slice(), paths: &[], findings: &[] };
+        let head = blaze_drive::record::write_listed_head(krate, krate.subject, ContentId::default(), &[], &listed, payload.len(), blaze_own::Alloc::from(alloc));
+        let mut record = blaze_own::Vec::with_capacity_in(head.len() + payload.len(), alloc);
+        record.extend_from_slice(&head);
+        record.extend_from_slice(&payload);
+        record
+    }
+
+    /// Strict bottom-up Merkle commit order in `save_edit`: when a `CrateScope` record (Case 1) or
+    /// one of its expansion child records (Case 2) is absent from `lent`, `save_edit` fails with
+    /// `MissingAnswerPayload` BEFORE putting ANY answer page, header shard, lines, or sealed pointer
+    /// into `lent` (zero orphan puts, zero roots queued).
+    #[test]
+    fn save_edit_enforces_bottom_up_merkle_order_without_orphan_puts() {
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(92, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 92 }, heap.alloc()).expect("store");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("store");
+        let toolchain = blaze_toolchain::ToolchainId([1; 32]);
+        let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let tools = Tools([Tool(ContentId([31; 32])); blaze_drive::key::KINDS]);
+        let rows = Rows::new_in(frame);
+        let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+
+        let file = Name::new(Kind::FileItems, ContentId::of("merkle file", b"f1"));
+        let krate = Name::new(Kind::CrateScope, ContentId::of("merkle scope", b"k1"));
+        let src = ContentId::of("merkle src", b"s1");
+        let missing_scope = Key(ContentId::of("merkle missing scope", b"rec1"));
+
+        let make_kept = |rec: Key| {
+            let mut kept = Kept::new_in(alloc);
+            kept.answer.serial = Gen(1);
+            kept.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(krate);
+            kept.answer.rows.insert(krate, Row {
+                key: tools.key(krate, &src),
+                phase: Phase::new(Stage::Names, 0),
+                file,
+                source: src,
+                out: rec.0,
+                serial: Gen(1),
+                defines: blaze_own::Vec::new_in(alloc),
+                reads: blaze_own::Vec::new_in(alloc),
+                by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0,
+                inline: false,
+                failed: false,
+            });
+            kept.causes.insert(krate, (Gen(1), Cause::New));
+            kept.records.insert(krate, rec);
+            kept
+        };
+
+        // Case 1: missing CrateScope record itself -> refused BEFORE any page/root/pointer put.
+        let before_bytes = lent.uncommitted_bytes();
+        let err1 = save_edit(
+            &cx, &mut store, &lent, "merkle.missing", toolchain, target, &tools, &make_kept(missing_scope),
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+        ).expect_err("missing CrateScope must fail save_edit");
+        assert_eq!(lent.uncommitted_bytes(), before_bytes, "bottom-up check must write 0 orphan page/pointer bytes on missing CrateScope");
+        assert!(!lent.has_pending_roots(), "no root may be queued on missing CrateScope");
+        match err1 {
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }) => {
+                assert_eq!((name, record, key), (krate, missing_scope, missing_scope));
+            }
+            other => panic!("expected a missing CrateScope payload, got: {other}"),
+        }
+
+        // Case 2: CrateScope record exists, but its expansion child is absent -> refused BEFORE
+        // any answer page/root/pointer put, naming both owner and missing child.
+        let scope_with_missing_exp = Key(ContentId::of("merkle scope with missing exp", b"rec2"));
+        let missing_exp = Key(ContentId::of("merkle missing exp", b"exp2"));
+        let scope_bytes = test_scope_record(krate, &[missing_exp], alloc);
+        store.put(&cx, scope_with_missing_exp, &scope_bytes).expect("put scope");
+        lent.commit().expect("commit scope");
+        let before_case2 = lent.uncommitted_bytes();
+        let err2 = save_edit(
+            &cx, &mut store, &lent, "merkle.missing.child", toolchain, target, &tools, &make_kept(scope_with_missing_exp),
+            (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+        ).expect_err("missing expansion child must fail save_edit");
+        assert_eq!(lent.uncommitted_bytes(), before_case2, "bottom-up check must write 0 orphan bytes on missing child");
+        assert!(!lent.has_pending_roots(), "no root may be queued on missing child");
+        match err2 {
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }) => {
+                assert_eq!((name, record, key), (krate, scope_with_missing_exp, missing_exp));
+            }
+            other => panic!("expected a missing scope child, got: {other}"),
+        }
+    }
+
+    // The signing block runs only in a trusted builder's blaze (`TRUSTED_BUILDER`, the `publish`
+    // feature): without it the control scope is never signed either, so the test is compiled
+    // only where the code it guards exists. CI runs it with `--features publish`.
+    #[cfg(feature = "publish")]
+    #[test]
+    fn signed_scope_directory_excludes_a_scope_missing_a_d189_child() {
+        // Production fix guard: `keep_toolchain_base` iterates `verified_names` (rows that
+        // passed `verify_page_record`, which checks D189 children in addition to the expansion
+        // directory). If the loop is put back to `fresh_names`, the missing-D189 scope below
+        // reaches `scope_cache::keep` and gets filed as a `ScopeCandidate`. The CONTROL scope
+        // below (complete D189 children, matching header, public drive record) confirms the
+        // production signing helper actually runs, so the exclusion here is real — not just
+        // "nothing signed".
+        use blaze_drive::{Kind, Key, Name};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+        use blaze_keyed::kind::ReservedTag;
+
+        let io = Io::simulated(SimWorld::new(131, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let lent = home.open_store(
+            &Settings { trusted_writer: true, ..Settings::default() },
+            crate::store::Facts { boot: Some(1), nonce: 131 },
+            heap.alloc(),
+        ).expect("trusted store");
+        let mut store = CommandStore::new(&cx, &lent, true, 0, None, clock.clone(), &err, erased.handle()).expect("store");
+        let toolchain = blaze_toolchain::ToolchainId([1; 32]);
+        store.toolchain_crates(&[
+            ContentId::of("missing d189 scope subject", b"k_miss"),
+            ContentId::of("signed d189 scope subject", b"k_ctrl"),
+        ]);
+        let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let tools = Tools([Tool(ContentId([31; 32])); blaze_drive::key::KINDS]);
+
+        // --- MISSING D189 scope (D189 sidecar keys listed in drive but absent from lent) ---
+        let krate_miss = Name::new(Kind::CrateScope, ContentId::of("missing d189 scope subject", b"k_miss"));
+        let file_miss = Name::new(Kind::FileItems, ContentId::of("missing d189 file", b"f_miss"));
+        let record_miss = Key(ContentId::of("missing d189 scope record", b"rec_miss"));
+        let missing_hb = Key(ContentId::of("missing held bodies", b"hb"));
+        let missing_tree = Key(ContentId::of("missing tree", b"tree"));
+        let missing_fx = Key(ContentId::of("missing effects", b"fx"));
+        let scope_miss_bytes = test_scope_record_with_d189(krate_miss, &[], Some((missing_hb, missing_tree, missing_fx)), alloc);
+        // Public drive record; header source/out match the row below.
+        store.put(&cx, record_miss, &scope_miss_bytes).expect("put public missing-d189 scope");
+        lent.commit().expect("commit missing scope");
+
+        // --- CONTROL scope (D189 sidecars present, public drive header matches row) ---
+        let krate_ctrl = Name::new(Kind::CrateScope, ContentId::of("signed d189 scope subject", b"k_ctrl"));
+        let file_ctrl = Name::new(Kind::FileItems, ContentId::of("signed d189 file", b"f_ctrl"));
+        let record_ctrl = Key(ContentId::of("signed d189 scope record", b"rec_ctrl"));
+        let ctrl_hb = Key(ContentId::of("control held bodies", b"hb_ctrl"));
+        let ctrl_tree = Key(ContentId::of("control tree", b"tree_ctrl"));
+        let ctrl_fx = Key(ContentId::of("control effects", b"fx_ctrl"));
+        let scope_ctrl_bytes = test_scope_record_with_d189(krate_ctrl, &[], Some((ctrl_hb, ctrl_tree, ctrl_fx)), alloc);
+        store.put(&cx, record_ctrl, &scope_ctrl_bytes).expect("put public control scope");
+        // D189 children land as PUBLIC drive records so `verify_scope_record_owned` and
+        // `scope_cache::keep` both find them.
+        store.put(&cx, ctrl_hb, b"held-bodies").expect("put hb");
+        store.put(&cx, ctrl_tree, b"tree").expect("put tree");
+        store.put(&cx, ctrl_fx, b"effects").expect("put fx");
+        lent.commit().expect("commit control scope + children");
+
+        let mut kept = Kept::new_in(alloc);
+        kept.answer.serial = Gen(1);
+        // Missing-child row: source/out must match the drive header `test_scope_record_with_d189`
+        // writes (source = krate.subject, out = ContentId::default()) so that, if a later edit
+        // of this helper changes it, the fixture breaks loudly rather than silently.
+        kept.answer.by_file.entry(file_miss).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(krate_miss);
+        kept.answer.rows.insert(krate_miss, Row {
+            key: tools.key(krate_miss, &krate_miss.subject),
+            phase: Phase::new(Stage::Names, 0),
+            file: file_miss,
+            source: krate_miss.subject,
+            out: ContentId::default(),
+            serial: Gen(1),
+            defines: blaze_own::Vec::new_in(alloc),
+            reads: blaze_own::Vec::new_in(alloc),
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        kept.causes.insert(krate_miss, (Gen(1), Cause::New));
+        kept.records.insert(krate_miss, record_miss);
+        // Control row: same header contract, so drive agrees with answer row.
+        kept.answer.by_file.entry(file_ctrl).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(krate_ctrl);
+        kept.answer.rows.insert(krate_ctrl, Row {
+            key: tools.key(krate_ctrl, &krate_ctrl.subject),
+            phase: Phase::new(Stage::Names, 0),
+            file: file_ctrl,
+            source: krate_ctrl.subject,
+            out: ContentId::default(),
+            serial: Gen(1),
+            defines: blaze_own::Vec::new_in(alloc),
+            reads: blaze_own::Vec::new_in(alloc),
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        kept.causes.insert(krate_ctrl, (Gen(1), Cause::New));
+        kept.records.insert(krate_ctrl, record_ctrl);
+
+        keep_toolchain_base(
+            &cx, &mut store, &lent, toolchain, target, &tools, &kept,
+            core::num::NonZeroU32::MIN, alloc, frame,
+        ).expect("keep_toolchain_base must succeed: optional tool-base exclusion must not fail");
+
+        // Compute the candidate entry keys exactly as `scope_cache::keep` writes them. We no
+        // longer call `scope_cache::write` on the missing scope from outside — the production
+        // path (`keep_toolchain_base` → verified_names filter → keep) is what writes the ones
+        // that ARE signed, and the assertion below reads the real lent state.
+        let miss_row = kept.answer.rows.get(&krate_miss).expect("missing row");
+        let ctrl_row = kept.answer.rows.get(&krate_ctrl).expect("control row");
+        let miss_entry_bytes = crate::store::scope_cache::write(
+            toolchain, crate::graph::TRIPLE, miss_row.key, krate_miss, record_miss,
+            miss_row.reads.iter().copied(), alloc,
+        ).expect("missing candidate bytes");
+        let ctrl_entry_bytes = crate::store::scope_cache::write(
+            toolchain, crate::graph::TRIPLE, ctrl_row.key, krate_ctrl, record_ctrl,
+            ctrl_row.reads.iter().copied(), alloc,
+        ).expect("control candidate bytes");
+        let miss_candidate = crate::store::scope_cache::entry_key(&miss_entry_bytes);
+        let ctrl_candidate = crate::store::scope_cache::entry_key(&ctrl_entry_bytes);
+
+        // CONTROL scope DID reach signing: its `ScopeCandidate` record is present in lent.
+        assert!(
+            lent.tag_of(&blaze_cas::Key(ctrl_candidate.0)).expect("control tag probe").is_some_and(|tag| ReservedTag::ScopeCandidate.is(tag)),
+            "control scope (complete D189) must enter the signed directory"
+        );
+        // MISSING scope did NOT reach signing: its `ScopeCandidate` key is absent.
+        assert!(
+            lent.tag_of(&blaze_cas::Key(miss_candidate.0)).expect("missing tag probe").is_none(),
+            "a scope missing a D189 child must not enter the signed directory"
+        );
+    }
+
+    /// Rule 43 DST: a stale/holed `tool-base` whose `.reach` root was evicted and whose carried
+    /// toolchain `CrateScope` record was swept by compaction MUST NOT poison a subsequent
+    /// `save_edit` via `keep_toolchain_base`: `keep_toolchain_base` discards the holed `prev`,
+    /// rebuilds `tool-base` cleanly from `fresh_names`, and `save_edit` commits intact.
+    #[test]
+    fn keep_toolchain_base_rebuilds_cleanly_when_prev_reach_evicted_and_scope_swept() {
+        use blaze_cas::plain::LEASE_NS;
+        use blaze_drive::{Kind, Tool};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+
+        let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let toolchain = blaze_toolchain::ToolchainId([7; 32]);
+        let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let tools = Tools([Tool(ContentId([41; 32])); blaze_drive::key::KINDS]);
+        let tc_old_subject = ContentId::of("tc old scope", b"old");
+        let tc_new_subject = ContentId::of("tc new scope", b"new");
+        let tc_old = Name::new(Kind::CrateScope, tc_old_subject);
+        let tc_new = Name::new(Kind::CrateScope, tc_new_subject);
+        let rec_old = Key(ContentId::of("tc old rec", b"old-bytes"));
+        let rec_new = Key(ContentId::of("tc new rec", b"new-bytes"));
+        let file_old = Name::new(Kind::FileItems, ContentId::of("tc old file", b"f-old"));
+        let file_new = Name::new(Kind::FileItems, ContentId::of("tc new file", b"f-new"));
+        let tc_root = toolchain_base_root(toolchain, target, &tools, frame);
+        let tc_reach = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}", tc_root.as_str());
+
+        // 1. Seed `tool-base` with `tc_old` via a first `save_edit`, then unroot `tc_root.reach`
+        //    and checkout roots while keeping `tc_root` + `tc_root.answer` live and compacting so
+        //    `rec_old` is genuinely swept from the store!
+        {
+            let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 93 }, heap.alloc()).expect("store");
+            let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("store");
+            store.toolchain_crates(&[tc_old_subject, tc_new_subject]);
+            let old_bytes = test_scope_record(tc_old, &[], alloc);
+            store.put(&cx, rec_old, &old_bytes).expect("put old scope");
+            let mut kept1 = Kept::new_in(alloc);
+            kept1.answer.serial = Gen(1);
+            kept1.answer.by_file.entry(file_old).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(tc_old);
+            let src1 = ContentId::of("tc src", b"1");
+            kept1.answer.rows.insert(tc_old, Row {
+                key: tools.key(tc_old, &src1), phase: Phase::new(Stage::Names, 0), file: file_old,
+                source: src1, out: rec_old.0, serial: Gen(1), defines: blaze_own::Vec::new_in(alloc),
+                reads: blaze_own::Vec::new_in(alloc), by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0, inline: false, failed: false,
+            });
+            kept1.causes.insert(tc_old, (Gen(1), Cause::New));
+            kept1.records.insert(tc_old, rec_old);
+            let rows = Rows::new_in(frame);
+            let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+            let lines = crate::engine_lines::Lines::new_in(alloc).record();
+            let _ = save_edit(
+                &cx, &mut store, &lent, "checkout.one", toolchain, target, &tools, &kept1,
+                (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+                (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+            ).expect("first save_edit populates tool-base");
+            lent.commit().expect("commit first save_edit and tool-base");
+            // Unroot checkout + toolchain reach so ONLY `tc_root` + `tc_root.answer` survive.
+            for (rname, _) in lent.roots() {
+                if rname.starts_with("checkout.one") || rname.starts_with("tool.") || rname.as_str() == tc_reach.as_str() {
+                    lent.unroot(rname.as_str());
+                }
+            }
+            // Pad dead bytes so compaction rewrites the segment and sweeps unpinned `rec_old`.
+            let mut junk = blaze_own::Vec::new_in(alloc);
+            junk.resize(8 << 20, 0x5A);
+            store.put(&cx, Key(ContentId::of("tc junk", b"pad")), &junk).expect("put junk");
+            lent.release_lease();
+            lent.commit().expect("commit unroot");
+        }
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_nanos(LEASE_NS + 1_000_000))).expect("advance past lease");
+        {
+            let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 94 }, heap.alloc()).expect("reopen");
+            let _ = lent.compact_foreground(32).expect("compact");
+            lent.commit().expect("commit compact");
+            assert!(lent.tag_of(&blaze_cas::Key(rec_old.0)).expect("probe").is_none(), "rec_old must be swept by compaction");
+            assert!(lent.has_root(tc_root.as_str()), "stale tool-base pointer root remains live");
+            assert!(!lent.has_root(tc_reach.as_str()), "stale tool-base reach root was unrooted");
+        }
+
+        // 2. Second `save_edit` with `tc_new` MUST succeed (discarding holed `prev` instead of
+        //    crashing with `ScopeRecordWhy::Missing` on swept `rec_old`).
+        {
+            let cx2 = io.cx(BUDGET, TASK_FRAME).expect("cx2");
+            let frame2 = cx2.frame();
+            let erased2 = blaze_own::Erased::new(frame2);
+            let lent2 = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 95 }, heap.alloc()).expect("reopen2");
+            let mut store2 = CommandStore::new(&cx2, &lent2, false, 0, None, clock.clone(), &err, erased2.handle()).expect("store2");
+            store2.toolchain_crates(&[tc_old_subject, tc_new_subject]);
+            let new_bytes = test_scope_record(tc_new, &[], alloc);
+            store2.put(&cx2, rec_new, &new_bytes).expect("put new scope");
+            let mut kept2 = Kept::new_in(alloc);
+            kept2.answer.serial = Gen(2);
+            kept2.answer.by_file.entry(file_new).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(tc_new);
+            let src2 = ContentId::of("tc src", b"2");
+            kept2.answer.rows.insert(tc_new, Row {
+                key: tools.key(tc_new, &src2), phase: Phase::new(Stage::Names, 0), file: file_new,
+                source: src2, out: rec_new.0, serial: Gen(2), defines: blaze_own::Vec::new_in(alloc),
+                reads: blaze_own::Vec::new_in(alloc), by_cell: blaze_own::Vec::new_in(alloc),
+                findings: 0, inline: false, failed: false,
+            });
+            kept2.causes.insert(tc_new, (Gen(2), Cause::New));
+            kept2.records.insert(tc_new, rec_new);
+            let rows = Rows::new_in(frame2);
+            let journal = crate::journal_sweep::take(&cx2, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame2).expect("journal");
+            let lines = crate::engine_lines::Lines::new_in(alloc).record();
+            let _ = save_edit(
+                &cx2, &mut store2, &lent2, "checkout.two", toolchain, target, &tools, &kept2,
+                (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+                (lines.0, &lines.1), None, &rows, &journal, alloc, frame2, &[],
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+            ).expect("save_edit must recover from stale holed tool-base instead of failing with Missing");
+            lent2.commit().expect("commit healed tool-base");
+            let ptr = load_pointer(&cx2, &mut store2, tc_root.as_str()).expect("load").expect("present").expect("valid");
+            let root = open_root(&cx2, &mut store2, ptr.root, alloc).expect("open").expect("valid");
+            assert!(verify_reach_roots(&lent2, tc_root.as_str(), &root, false, alloc, frame2).expect("verify").is_ok(), "rebuilt tool-base reach must be intact");
         }
     }
 }

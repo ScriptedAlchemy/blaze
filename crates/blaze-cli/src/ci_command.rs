@@ -164,7 +164,7 @@ pub(crate) fn parse_ci_args(args: &bstd::args::Args) -> Result<CiArgs<'_>, CliEr
     while let Some(arg) = args.get(at) {
         at += 1;
         let mut next_val = |msg: &'static str| -> Result<&str, CliError> {
-            let val = args.get(at).ok_or(CliError::Usage(msg))?;
+            let val = args.get(at).ok_or_else(|| CliError::Usage(msg))?;
             at += 1;
             Ok(val)
         };
@@ -222,8 +222,8 @@ impl ItemKind {
 
     pub(crate) const fn github_level(self) -> &'static str {
         match self {
-            ItemKind::Error | ItemKind::TestFailure | ItemKind::Incomplete => "error",
-            ItemKind::UnusedDependency | ItemKind::Warning | ItemKind::Format => "warning",
+            ItemKind::Error | ItemKind::UnusedDependency | ItemKind::TestFailure | ItemKind::Incomplete => "error",
+            ItemKind::Warning | ItemKind::Format => "warning",
         }
     }
 }
@@ -996,6 +996,7 @@ pub(crate) fn run(
         ci_args.fix,
         |ci, phases, rng| {
             let frame = ci.frame;
+            crate::check_cancelled()?;
             let (mut items, mut summary) = collect_check_items(cx, ci.checkout, ci.shown, ci.checked, ci_args.allow_incomplete, frame)?;
             summary.fixes_applied = ci.fixes_applied;
             summary.files_fixed = ci.files_fixed;
@@ -1024,9 +1025,10 @@ pub(crate) fn run(
                 }
             }
 
-            // Phase 2: tests (unless --no-test or check failed before UnitGraph).
+            // Phase 2: tests (unless --no-test, check had task failures, or check failed before UnitGraph).
             if !ci_args.no_test
                 && let Some(standing) = ci.standing
+                && crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false).is_none()
             {
                 if github_mode {
                     out.line(cx, "::group::blaze test")?;
@@ -1037,16 +1039,22 @@ pub(crate) fn run(
                     fs,
                     env,
                     host,
+                    clock,
                     out,
                     err,
                     select,
                     open: blaze_run::viewer::OpenExplore::No,
+                    live: false,
                     grants: &[],
+                    grants_specs: &[],
+                    raw_grants: &[],
+                    cap_flags: crate::cap_sandbox::CapCliFlags::EMPTY,
+                    pgo_profile: None,
                     args: &[],
                 };
                 let silent = blaze_screen::Unwatched;
                 let test_res = crate::engine_start::run_tests_status(
-                    cx, standing, &packages, None, &launch, clock, rng, phases, &silent,
+                    cx, standing, &packages, None, &launch, clock, rng, phases, &silent, false, None,
                 );
                 // The group is closed after `test_res` is taken apart, so a refused write never
                 // returns with the test result (and the error it may hold) still unhandled.

@@ -1,4 +1,4 @@
-//! Streams to an origin (docs/v2/plan/design/std.md, "Capabilities are layered, and each has
+//! Streams to an origin (docs/plan/design/std.md, "Capabilities are layered, and each has
 //! providers", `Streams`): WebTransport's shape, a bidirectional stream of bytes opened to an
 //! [`Origin`]. The capability to ask for above `Datagrams`, as [`crate::requests::Http`] is
 //! above `Net`. Narrowed to one origin by [`Streams::only`], which never widens.
@@ -89,7 +89,7 @@ impl Streams {
     }
 
     /// Streams whose peer is `handler`: each send is answered by what it adds.
-    #[blaze::pure]
+    #[blaze::pure(trusted = "Arc::new allocates a fresh Arc for the handler and never mutates ambient state")]
     #[blaze::nonblocking]
     pub fn handler(
         handler: impl Fn(&Cx, &Origin, &[u8], &mut Bytes<'_>) -> Result<(), Stopped> + Send + Sync + 'static,

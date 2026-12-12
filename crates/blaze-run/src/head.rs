@@ -1,4 +1,4 @@
-//! The head record of a suite (docs/v2/plan/design/test.md, "End state", piece 3): one row per
+//! The head record of a suite (docs/plan/design/test.md, "End state", piece 3): one row per
 //! test with its last outcome, the address its kept pass is filed at, how long its last run took
 //! and the range of its asks in one shared asks table; and the read table, each outside read any
 //! test asked with the digest it answered when the head was written. A `blaze test` request
@@ -59,7 +59,7 @@ pub struct HeadRow<'i> {
     pub asks: &'i [Ask],
 }
 
-const MAGIC: [u8; 4] = *b"BZTH";
+pub const MAGIC: [u8; 4] = *b"BZTH";
 const VERSION: u32 = 1;
 const HEADER: usize = 24;
 const ROW: usize = 88;
@@ -626,6 +626,7 @@ mod tests {
             benches: false,
             filter: Filter::All,
             skip: &[],
+            fail_fast: crate::plan::FailFast::Off,
         };
         let mut kept = Own::new_in(blaze_own::testing::heap().alloc());
         head.kept_into(&mut kept);

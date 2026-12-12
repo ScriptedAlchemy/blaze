@@ -6,13 +6,13 @@ use core::mem::offset_of;
 
 use blaze_format_core::{FormatError, Own, Record, Slice, Writer, WriterOpts, open_as};
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, LinearGuard, cap};
 use blaze_surface::Range;
 
 use crate::form::*;
 
-/// The number of `u32` words in a [`Head`].
-pub const HEAD_WORDS: usize = head::FN_TEXT_PREFIX + 1;
+/// The number of `u32` words in a [`Head`] (even, so `LoweredRoot` has zero trailing padding).
+pub const HEAD_WORDS: usize = head::RESERVED_PAD + 1;
 
 /// What a lowering is about, beyond its columns: the root of a body, or the parts of a
 /// signature. Words by [`Head`]'s constants; lists are (start, len) pairs.
@@ -64,8 +64,21 @@ pub mod head {
     /// The length of the item's text the record was lowered from: a view is made only with
     /// a text of this length ([`super::open`]).
     pub const ITEM_LEN: usize = 30;
-    /// Item-relative offset of a fn body's opening brace. Absent for declarations.
+    /// Item-relative offset of a function body's opening brace or a static's initializer `=`.
+    /// Absent for declarations.
     pub const FN_TEXT_PREFIX: usize = 31;
+    /// `requires(...)` precondition expression ids in `ids` (`start`, `len`).
+    pub const REQUIRES: usize = 32;
+    /// `ensures(...)` postcondition expression ids in `ids` (`start`, `len`).
+    pub const ENSURES: usize = 34;
+    /// Return-value binding pattern (`PatId`) for `ensures` (`-> (r: T)` or synthetic `result`), or `NONE`.
+    pub const ENSURES_RET: usize = 36;
+    /// Optional effect row (`RowIdx` of [`EffectRowRef`]) on a `fn` signature, or `NONE`.
+    pub const EFFECT_ROW: usize = 37;
+    /// Optional verified state machine (`RowIdx` of [`MachineItem`]) on a `machine` signature, or `NONE`.
+    pub const MACHINE: usize = 38;
+    /// Reserved zero word keeping `HEAD_WORDS` even (8-byte aligned `LoweredRoot`, zero padding).
+    pub const RESERVED_PAD: usize = 39;
 }
 
 blaze_format_core::record! {
@@ -75,8 +88,10 @@ blaze_format_core::record! {
     /// Format 3: the marks of the expansions' words (`mark_starts`, `mark_bytes`).
     /// Format 4 assigns the reserved last head word to the fn text prefix.
     /// Format 5: `mark_bytes` rows widen from 76 to 84 bytes (`TextMark::hygiene: u64`).
+    /// Format 6: `head` widens from 32 to 38 words for `requires`, `ensures`, `ensures_ret`, and pad.
+    /// Format 7: `head` widens from 38 to 40 words for `effect_row`, `machine`, and pad.
     #[derive(Clone, Copy, Debug)]
-    pub struct LoweredRoot: 5 {
+    pub struct LoweredRoot: 7 {
         pub langs: u64,
         pub exprs: Slice<Node>,
         pub expr_ranges: Slice<Range>,
@@ -119,71 +134,114 @@ blaze_format_core::record! {
         // Written as the array itself: the record's compile-time field check (blaze-format-core
         // declared.rs) refuses the alias `Head` here ("a field type that is not its struct's
         // field's", first compile of lane CX17).
-        pub head: [u32; 32],
+        pub head: [u32; 40],
     }
 }
 
 /// The columns while they are written: plain vectors in the lowering's allocator.
 pub struct Columns<'a> {
-    pub(crate) exprs: AVec<'a, Node>,
-    pub(crate) expr_ranges: AVec<'a, Range>,
-    pub(crate) pats: AVec<'a, Node>,
-    pub(crate) pat_ranges: AVec<'a, Range>,
-    pub(crate) stmts: AVec<'a, Node>,
-    pub(crate) types: AVec<'a, Node>,
-    pub(crate) type_ranges: AVec<'a, Range>,
-    pub(crate) paths: AVec<'a, Node>,
-    pub(crate) path_ranges: AVec<'a, Range>,
-    pub(crate) rows: AVec<'a, Node>,
-    pub(crate) row_ranges: AVec<'a, Range>,
-    pub(crate) ids: AVec<'a, u32>,
-    pub(crate) names: AVec<'a, u64>,
-    pub(crate) name_ranges: AVec<'a, Range>,
-    pub(crate) scopes: AVec<'a, Node>,
-    pub(crate) consts: AVec<'a, Range>,
-    pub(crate) unhandled: AVec<'a, Node>,
-    pub(crate) diags: AVec<'a, Node>,
-    pub(crate) value_reads: AVec<'a, Node>,
-    pub(crate) cfg: AVec<'a, Node>,
-    pub(crate) expanded: AVec<'a, u8>,
-    pub(crate) expansion_calls: AVec<'a, Range>,
-    pub(crate) expansion_keys: AVec<'a, ContentId>,
-    pub(crate) expansion_starts: AVec<'a, u32>,
-    pub(crate) mark_starts: AVec<'a, u32>,
-    pub(crate) mark_bytes: AVec<'a, u8>,
+    pub(crate) buffers: LinearGuard<(ColumnBuffers, Alloc<'a>), fn((ColumnBuffers, Alloc<'a>))>,
     pub(crate) langs: u64,
     pub(crate) head: Head,
 }
 
+pub(crate) struct ColumnBuffers {
+    pub(crate) exprs: cap::Vec<Node>,
+    pub(crate) expr_ranges: cap::Vec<Range>,
+    pub(crate) pats: cap::Vec<Node>,
+    pub(crate) pat_ranges: cap::Vec<Range>,
+    pub(crate) stmts: cap::Vec<Node>,
+    pub(crate) types: cap::Vec<Node>,
+    pub(crate) type_ranges: cap::Vec<Range>,
+    pub(crate) paths: cap::Vec<Node>,
+    pub(crate) path_ranges: cap::Vec<Range>,
+    pub(crate) rows: cap::Vec<Node>,
+    pub(crate) row_ranges: cap::Vec<Range>,
+    pub(crate) ids: cap::Vec<u32>,
+    pub(crate) names: cap::Vec<u64>,
+    pub(crate) name_ranges: cap::Vec<Range>,
+    pub(crate) scopes: cap::Vec<Node>,
+    pub(crate) consts: cap::Vec<Range>,
+    pub(crate) unhandled: cap::Vec<Node>,
+    pub(crate) diags: cap::Vec<Node>,
+    pub(crate) value_reads: cap::Vec<Node>,
+    pub(crate) cfg: cap::Vec<Node>,
+    pub(crate) expanded: cap::Vec<u8>,
+    pub(crate) expansion_calls: cap::Vec<Range>,
+    pub(crate) expansion_keys: cap::Vec<ContentId>,
+    pub(crate) expansion_starts: cap::Vec<u32>,
+    pub(crate) mark_starts: cap::Vec<u32>,
+    pub(crate) mark_bytes: cap::Vec<u8>,
+}
+
+impl ColumnBuffers {
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+        let Self {
+            exprs, expr_ranges, pats, pat_ranges, stmts, types, type_ranges, paths, path_ranges,
+            rows, row_ranges, ids, names, name_ranges, scopes, consts, unhandled, diags, value_reads,
+            cfg, expanded, expansion_calls, expansion_keys, expansion_starts, mark_starts, mark_bytes,
+        } = buffers;
+        exprs.drop_with(alloc);
+        expr_ranges.drop_with(alloc);
+        pats.drop_with(alloc);
+        pat_ranges.drop_with(alloc);
+        stmts.drop_with(alloc);
+        types.drop_with(alloc);
+        type_ranges.drop_with(alloc);
+        paths.drop_with(alloc);
+        path_ranges.drop_with(alloc);
+        rows.drop_with(alloc);
+        row_ranges.drop_with(alloc);
+        ids.drop_with(alloc);
+        names.drop_with(alloc);
+        name_ranges.drop_with(alloc);
+        scopes.drop_with(alloc);
+        consts.drop_with(alloc);
+        unhandled.drop_with(alloc);
+        diags.drop_with(alloc);
+        value_reads.drop_with(alloc);
+        cfg.drop_with(alloc);
+        expanded.drop_with(alloc);
+        expansion_calls.drop_with(alloc);
+        expansion_keys.drop_with(alloc);
+        expansion_starts.drop_with(alloc);
+        mark_starts.drop_with(alloc);
+        mark_bytes.drop_with(alloc);
+    }
+}
+
 impl<'a> Columns<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Columns<'a> {
+        let buffers = ColumnBuffers {
+            exprs: cap::Vec::new(),
+            expr_ranges: cap::Vec::new(),
+            pats: cap::Vec::new(),
+            pat_ranges: cap::Vec::new(),
+            stmts: cap::Vec::new(),
+            types: cap::Vec::new(),
+            type_ranges: cap::Vec::new(),
+            paths: cap::Vec::new(),
+            path_ranges: cap::Vec::new(),
+            rows: cap::Vec::new(),
+            row_ranges: cap::Vec::new(),
+            ids: cap::Vec::new(),
+            names: cap::Vec::new(),
+            name_ranges: cap::Vec::new(),
+            scopes: cap::Vec::new(),
+            consts: cap::Vec::new(),
+            unhandled: cap::Vec::new(),
+            diags: cap::Vec::new(),
+            value_reads: cap::Vec::new(),
+            cfg: cap::Vec::new(),
+            expanded: cap::Vec::new(),
+            expansion_calls: cap::Vec::new(),
+            expansion_keys: cap::Vec::new(),
+            expansion_starts: cap::Vec::new(),
+            mark_starts: cap::Vec::new(),
+            mark_bytes: cap::Vec::new(),
+        };
         Columns {
-            exprs: Vec::new_in(alloc),
-            expr_ranges: Vec::new_in(alloc),
-            pats: Vec::new_in(alloc),
-            pat_ranges: Vec::new_in(alloc),
-            stmts: Vec::new_in(alloc),
-            types: Vec::new_in(alloc),
-            type_ranges: Vec::new_in(alloc),
-            paths: Vec::new_in(alloc),
-            path_ranges: Vec::new_in(alloc),
-            rows: Vec::new_in(alloc),
-            row_ranges: Vec::new_in(alloc),
-            ids: Vec::new_in(alloc),
-            names: Vec::new_in(alloc),
-            name_ranges: Vec::new_in(alloc),
-            scopes: Vec::new_in(alloc),
-            consts: Vec::new_in(alloc),
-            unhandled: Vec::new_in(alloc),
-            diags: Vec::new_in(alloc),
-            value_reads: Vec::new_in(alloc),
-            cfg: Vec::new_in(alloc),
-            expanded: Vec::new_in(alloc),
-            expansion_calls: Vec::new_in(alloc),
-            expansion_keys: Vec::new_in(alloc),
-            expansion_starts: Vec::new_in(alloc),
-            mark_starts: Vec::new_in(alloc),
-            mark_bytes: Vec::new_in(alloc),
+            buffers: LinearGuard::new((buffers, alloc), ColumnBuffers::release as fn(_)),
             langs: 0,
             head: [NONE; HEAD_WORDS],
         }
@@ -194,33 +252,33 @@ impl<'a> Columns<'a> {
     pub(crate) fn view<'s>(&'s self, item: &'s str) -> View<'s> {
         View {
             item,
-            lens: Lens::of(item.len(), self.expanded.len()),
-            expansion_starts: &self.expansion_starts,
-            exprs: &self.exprs,
-            expr_ranges: &self.expr_ranges,
-            pats: &self.pats,
-            pat_ranges: &self.pat_ranges,
-            stmts: &self.stmts,
-            types: &self.types,
-            type_ranges: &self.type_ranges,
-            paths: &self.paths,
-            path_ranges: &self.path_ranges,
-            rows: &self.rows,
-            row_ranges: &self.row_ranges,
-            ids: &self.ids,
-            names: &self.names,
-            name_ranges: &self.name_ranges,
-            scopes: &self.scopes,
-            consts: &self.consts,
-            unhandled: &self.unhandled,
-            diags: &self.diags,
-            value_reads: &self.value_reads,
-            cfg: &self.cfg,
-            expanded: &self.expanded,
-            expansion_calls: &self.expansion_calls,
-            expansion_keys: &self.expansion_keys,
-            mark_starts: &self.mark_starts,
-            mark_bytes: &self.mark_bytes,
+            lens: Lens::of(item.len(), self.buffers.0.expanded.len()),
+            expansion_starts: &self.buffers.0.expansion_starts,
+            exprs: &self.buffers.0.exprs,
+            expr_ranges: &self.buffers.0.expr_ranges,
+            pats: &self.buffers.0.pats,
+            pat_ranges: &self.buffers.0.pat_ranges,
+            stmts: &self.buffers.0.stmts,
+            types: &self.buffers.0.types,
+            type_ranges: &self.buffers.0.type_ranges,
+            paths: &self.buffers.0.paths,
+            path_ranges: &self.buffers.0.path_ranges,
+            rows: &self.buffers.0.rows,
+            row_ranges: &self.buffers.0.row_ranges,
+            ids: &self.buffers.0.ids,
+            names: &self.buffers.0.names,
+            name_ranges: &self.buffers.0.name_ranges,
+            scopes: &self.buffers.0.scopes,
+            consts: &self.buffers.0.consts,
+            unhandled: &self.buffers.0.unhandled,
+            diags: &self.buffers.0.diags,
+            value_reads: &self.buffers.0.value_reads,
+            cfg: &self.buffers.0.cfg,
+            expanded: &self.buffers.0.expanded,
+            expansion_calls: &self.buffers.0.expansion_calls,
+            expansion_keys: &self.buffers.0.expansion_keys,
+            mark_starts: &self.buffers.0.mark_starts,
+            mark_bytes: &self.buffers.0.mark_bytes,
             langs: self.langs,
             head: self.head,
         }
@@ -228,32 +286,32 @@ impl<'a> Columns<'a> {
 
     pub(crate) fn to_record<'b>(&self, alloc: Alloc<'b>) -> blaze_own::Vec<u8, Alloc<'b>> {
         let mut out = Writer::new(WriterOpts { schema: <LoweredRoot as Record>::SCHEMA, alloc: Own(alloc), capacity: None });
-        let exprs = Column::push(&mut out, &self.exprs);
-        let expr_ranges = Column::push(&mut out, &self.expr_ranges);
-        let pats = Column::push(&mut out, &self.pats);
-        let pat_ranges = Column::push(&mut out, &self.pat_ranges);
-        let stmts = Column::push(&mut out, &self.stmts);
-        let types = Column::push(&mut out, &self.types);
-        let type_ranges = Column::push(&mut out, &self.type_ranges);
-        let paths = Column::push(&mut out, &self.paths);
-        let path_ranges = Column::push(&mut out, &self.path_ranges);
-        let rows = Column::push(&mut out, &self.rows);
-        let row_ranges = Column::push(&mut out, &self.row_ranges);
-        let ids = Column::push(&mut out, &self.ids);
-        let names = Column::push(&mut out, &self.names);
-        let name_ranges = Column::push(&mut out, &self.name_ranges);
-        let scopes = Column::push(&mut out, &self.scopes);
-        let consts = Column::push(&mut out, &self.consts);
-        let unhandled = Column::push(&mut out, &self.unhandled);
-        let diags = Column::push(&mut out, &self.diags);
-        let value_reads = Column::push(&mut out, &self.value_reads);
-        let cfg = Column::push(&mut out, &self.cfg);
-        let expanded = Column::push(&mut out, &self.expanded);
-        let expansion_calls = Column::push(&mut out, &self.expansion_calls);
-        let expansion_keys = Column::push(&mut out, &self.expansion_keys);
-        let expansion_starts = Column::push(&mut out, &self.expansion_starts);
-        let mark_starts = Column::push(&mut out, &self.mark_starts);
-        let mark_bytes = Column::push(&mut out, &self.mark_bytes);
+        let exprs = Column::push(&mut out, &self.buffers.0.exprs);
+        let expr_ranges = Column::push(&mut out, &self.buffers.0.expr_ranges);
+        let pats = Column::push(&mut out, &self.buffers.0.pats);
+        let pat_ranges = Column::push(&mut out, &self.buffers.0.pat_ranges);
+        let stmts = Column::push(&mut out, &self.buffers.0.stmts);
+        let types = Column::push(&mut out, &self.buffers.0.types);
+        let type_ranges = Column::push(&mut out, &self.buffers.0.type_ranges);
+        let paths = Column::push(&mut out, &self.buffers.0.paths);
+        let path_ranges = Column::push(&mut out, &self.buffers.0.path_ranges);
+        let rows = Column::push(&mut out, &self.buffers.0.rows);
+        let row_ranges = Column::push(&mut out, &self.buffers.0.row_ranges);
+        let ids = Column::push(&mut out, &self.buffers.0.ids);
+        let names = Column::push(&mut out, &self.buffers.0.names);
+        let name_ranges = Column::push(&mut out, &self.buffers.0.name_ranges);
+        let scopes = Column::push(&mut out, &self.buffers.0.scopes);
+        let consts = Column::push(&mut out, &self.buffers.0.consts);
+        let unhandled = Column::push(&mut out, &self.buffers.0.unhandled);
+        let diags = Column::push(&mut out, &self.buffers.0.diags);
+        let value_reads = Column::push(&mut out, &self.buffers.0.value_reads);
+        let cfg = Column::push(&mut out, &self.buffers.0.cfg);
+        let expanded = Column::push(&mut out, &self.buffers.0.expanded);
+        let expansion_calls = Column::push(&mut out, &self.buffers.0.expansion_calls);
+        let expansion_keys = Column::push(&mut out, &self.buffers.0.expansion_keys);
+        let expansion_starts = Column::push(&mut out, &self.buffers.0.expansion_starts);
+        let mark_starts = Column::push(&mut out, &self.buffers.0.mark_starts);
+        let mark_bytes = Column::push(&mut out, &self.buffers.0.mark_bytes);
         let at = out.next::<LoweredRoot>();
         let root = LoweredRoot {
             langs: self.langs,
@@ -519,13 +577,18 @@ impl<'b> View<'b> {
         self.item
     }
 
-    /// The text checked by a frozen function definition ends at its body's opening brace.
-    /// Declarations and const/static initializers keep their whole-text check.
+    /// A frozen function definition checks its text up to the opening brace, and a static
+    /// definition up to its initializer's equals sign. Consts and declarations check all text.
     pub fn fn_text_prefix(&self, detail: blaze_surface::ItemDetail) -> Result<Option<u32>, TextAt> {
-        let (blaze_surface::ItemDetail::Fn { .. }, Some(end)) = (detail, self.head_opt(head::FN_TEXT_PREFIX)) else {
+        let delimiter = match detail {
+            blaze_surface::ItemDetail::Fn { .. } => b'{',
+            blaze_surface::ItemDetail::Static { .. } => b'=',
+            _ => return Ok(None),
+        };
+        let Some(end) = self.head_opt(head::FN_TEXT_PREFIX) else {
             return Ok(None);
         };
-        if self.item.as_bytes().get(end as usize) != Some(&b'{') {
+        if self.item.as_bytes().get(end as usize) != Some(&delimiter) {
             return Err(TextAt::Malformed(self.range(Range::new(0, end))));
         }
         Ok(Some(end))
@@ -785,6 +848,50 @@ impl<'b> View<'b> {
     pub fn local_item(&self, n: Node) -> Result<LocalItem, BadRow> {
         LocalItem::decode(n, self.lens)
     }
+
+    pub fn view_clause(&self, r: RowIdx) -> Result<ViewClause, BadRow> {
+        ViewClause::decode(self.row(r)?)
+    }
+
+    pub fn view_field(&self, n: Node) -> Result<ViewField, BadRow> {
+        ViewField::decode(n)
+    }
+
+    pub fn effect_row(&self, r: RowIdx) -> Result<EffectRowRef, BadRow> {
+        EffectRowRef::decode(self.row(r)?)
+    }
+
+    pub fn effect_entry(&self, n: Node) -> Result<EffectEntry, BadRow> {
+        EffectEntry::decode(n)
+    }
+
+    /// Lowered effect row on a `fn` signature (`! {Alloc, Fs}` or `! E`), if present.
+    pub fn fn_effect_row(&self) -> Result<Option<EffectRowRef>, BadRow> {
+        match self.head_opt(head::EFFECT_ROW) {
+            Some(r) => self.effect_row(RowIdx(r)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn refinement_pred(&self, r: RowIdx) -> Result<RefinementPred, BadRow> {
+        RefinementPred::decode(self.row(r)?, self.lens)
+    }
+
+    /// Lowered verified state machine summary for a `machine Name { ... }` item, if present.
+    pub fn machine_item(&self) -> Result<Option<MachineItem>, BadRow> {
+        match self.head_opt(head::MACHINE) {
+            Some(r) => MachineItem::decode(self.row(RowIdx(r))?).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn machine_state(&self, n: Node) -> Result<MachineState, BadRow> {
+        MachineState::decode(n)
+    }
+
+    pub fn machine_transition(&self, n: Node) -> Result<MachineTransition, BadRow> {
+        MachineTransition::decode(n)
+    }
 }
 
 fn at<T: Copy>(column: &'static str, all: &[T], i: u32) -> Result<T, BadRow> {
@@ -827,6 +934,29 @@ impl<'b> View<'b> {
 
     pub fn ids(&self, l: List) -> Result<&'b [u32], BadRow> {
         slice("ids", self.ids, l)
+    }
+
+    /// Lowered `requires(...)` precondition expression ids for a function body.
+    pub fn requires(&self) -> Result<&'b [u32], BadRow> {
+        let l = self.list(head::REQUIRES);
+        if l.start == NONE || l.len == 0 {
+            return Ok(&[]);
+        }
+        self.ids(l)
+    }
+
+    /// Lowered `ensures(...)` postcondition expression ids for a function body.
+    pub fn ensures(&self) -> Result<&'b [u32], BadRow> {
+        let l = self.list(head::ENSURES);
+        if l.start == NONE || l.len == 0 {
+            return Ok(&[]);
+        }
+        self.ids(l)
+    }
+
+    /// Return-value binding pattern for `ensures` (`-> (r: T)` or synthetic `result`), if any.
+    pub fn ensures_ret(&self) -> Option<PatId> {
+        self.head_opt(head::ENSURES_RET).map(PatId)
     }
 
     pub fn segments(&self, p: PathRef) -> Result<&'b [Node], BadRow> {

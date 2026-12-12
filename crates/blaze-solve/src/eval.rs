@@ -174,6 +174,7 @@ struct Frame {
     used: u8,
     provisional: Option<Ans>,
     iterations: u32,
+    scc_changed: bool,
     overflow: bool,
     big: bool,
     reads_lo: u32,
@@ -254,10 +255,11 @@ pub struct Solver<'a, E = NoDerivation> {
     /// Whether [`Solver::why_maybe`] is running: every hook of its rows tests this one flag.
     maybe_on: bool,
     /// The plain-goal memo: a goal whose shallow-resolved top-level terms hold no bindable
-    /// inference variable, keyed by its resolved handles (mode, env id, bound count, resolved
-    /// predicate), to its interned canonical input. Such a goal's canonical words are a function
-    /// of those handles alone (`goal_input` reads `tys` only to resolve variables), so a hit
-    /// skips the canonical walk. Only goals whose canonical form has no variable are kept; at
+    /// inference variable — or a ground `Projection`/`NormalizesTo` whose term is a single fresh
+    /// unconstrained inference variable — keyed by its resolved handles (mode, env id, bound
+    /// count, resolved predicate), to its interned canonical input. Such a goal's canonical
+    /// words are a function of those handles alone (`goal_input` reads `tys` only to resolve
+    /// variables), so a hit skips the canonical walk and restores `canon.orig` directly; at
     /// most [`MAX_PLAIN`] entries.
     plain: Map<PlainKey, u32, FixedState, Alloc<'a>>,
     /// Whether the root being solved shares its goals (its source hands a table:
@@ -532,59 +534,83 @@ enum PlainPred {
     Trait3(Def, Polarity, Ty, Ty, Ty),
     WellFormed(Ty),
     NormalizesTo(Ty, Ty),
+    /// Ground alias (no bindable infer vars) with a single fresh unconstrained infer var term.
+    NormalizesToFresh(Ty, VarKind),
     Projection(Ty, Ty),
+    /// Ground alias (no bindable infer vars) with a single fresh unconstrained infer var term.
+    ProjectFresh(Ty, VarKind),
     Other(Pred),
 }
 
-fn plain_key<T: Tys>(tys: &T, mode: TypingMode, goal: Goal) -> Result<Option<PlainKey>, Stop> {
+fn plain_key<T: Tys>(tys: &T, mode: TypingMode, goal: Goal) -> Result<Option<(PlainKey, Option<Ty>)>, Stop> {
     let infer_flags = if T::REGIONS_BIND { Flags::HAS_INFER | Flags::HAS_RE_INFER } else { Flags::HAS_INFER };
     let resolve_plain = |t: Ty| -> Option<Ty> {
         let r = tys.shallow_resolve(t);
         (!tys.flags(r).has(infer_flags)).then_some(r)
     };
-    let pred = match goal.pred {
+    let (pred, single_orig) = match goal.pred {
         Pred::Trait { trait_, args, polarity } if args.len == 1 => {
             let Some(a0) = resolve_plain(tys.list_get(args, 0)) else { return Ok(None) };
-            PlainPred::Trait1(trait_, polarity, a0)
+            (PlainPred::Trait1(trait_, polarity, a0), None)
         }
         Pred::Trait { trait_, args, polarity } if args.len == 2 => {
             let Some(a0) = resolve_plain(tys.list_get(args, 0)) else { return Ok(None) };
             let Some(a1) = resolve_plain(tys.list_get(args, 1)) else { return Ok(None) };
-            PlainPred::Trait2(trait_, polarity, a0, a1)
+            (PlainPred::Trait2(trait_, polarity, a0, a1), None)
         }
         Pred::Trait { trait_, args, polarity } if args.len == 3 => {
             let Some(a0) = resolve_plain(tys.list_get(args, 0)) else { return Ok(None) };
             let Some(a1) = resolve_plain(tys.list_get(args, 1)) else { return Ok(None) };
             let Some(a2) = resolve_plain(tys.list_get(args, 2)) else { return Ok(None) };
-            PlainPred::Trait3(trait_, polarity, a0, a1, a2)
+            (PlainPred::Trait3(trait_, polarity, a0, a1, a2), None)
         }
         Pred::WellFormed(t) => {
             let Some(r) = resolve_plain(t) else { return Ok(None) };
-            PlainPred::WellFormed(r)
+            (PlainPred::WellFormed(r), None)
         }
         Pred::NormalizesTo { alias, term } => {
             let Some(a) = resolve_plain(alias) else { return Ok(None) };
-            let Some(t) = resolve_plain(term) else { return Ok(None) };
-            PlainPred::NormalizesTo(a, t)
+            if let Some(t) = resolve_plain(term) {
+                (PlainPred::NormalizesTo(a, t), None)
+            } else {
+                let r = tys.shallow_resolve(term);
+                match tys.kind(r) {
+                    TyKind::Infer(v) if v.kind != VarKind::Region => {
+                        (PlainPred::NormalizesToFresh(a, v.kind), Some(r))
+                    }
+                    _ => return Ok(None),
+                }
+            }
         }
         Pred::Projection { alias, term } => {
             let Some(a) = resolve_plain(alias) else { return Ok(None) };
-            let Some(t) = resolve_plain(term) else { return Ok(None) };
-            PlainPred::Projection(a, t)
+            if let Some(t) = resolve_plain(term) {
+                (PlainPred::Projection(a, t), None)
+            } else {
+                let r = tys.shallow_resolve(term);
+                match tys.kind(r) {
+                    TyKind::Infer(v) if v.kind != VarKind::Region => {
+                        (PlainPred::ProjectFresh(a, v.kind), Some(r))
+                    }
+                    _ => return Ok(None),
+                }
+            }
         }
         other => {
             let mut ok = true;
             pred_terms(tys, other, &mut |t| {
-                ok &= !tys.flags(t).has(infer_flags);
+                if tys.flags(t).has(infer_flags) {
+                    ok = false;
+                }
                 Ok(())
             })?;
             if !ok {
                 return Ok(None);
             }
-            PlainPred::Other(other)
+            (PlainPred::Other(other), None)
         }
     };
-    Ok(Some(PlainKey { mode, env: goal.env, bound: goal.bound, pred }))
+    Ok(Some((PlainKey { mode, env: goal.env, bound: goal.bound, pred }, single_orig)))
 }
 
 impl<'a, E: Emit> Solver<'a, E> {
@@ -847,7 +873,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         goal: Goal,
         reads: &mut Vec<Read, Alloc<'a>>,
     ) -> Result<Answer, Stop> {
-        self.evaluate_from_opt(tys, src, mode, goal, Some(reads))
+        self.evaluate_from_opt(tys, src, mode, goal, Some(reads), false)
     }
 
     /// Like [`Solver::evaluate_from`], without exporting the solver's read list into a caller
@@ -860,7 +886,20 @@ impl<'a, E: Emit> Solver<'a, E> {
         mode: TypingMode,
         goal: Goal,
     ) -> Result<Answer, Stop> {
-        self.evaluate_from_opt(tys, src, mode, goal, None)
+        self.evaluate_from_opt(tys, src, mode, goal, None, false)
+    }
+
+    /// Evaluate normally, exporting the solver read log only for an undecided answer.
+    /// The source still sees all fact reads, including cache replays.
+    pub fn evaluate_from_with_stall_reads<T: Tys, S: FactSource<T>>(
+        &mut self,
+        tys: &mut T,
+        src: &mut S,
+        mode: TypingMode,
+        goal: Goal,
+        reads: &mut Vec<Read, Alloc<'a>>,
+    ) -> Result<Answer, Stop> {
+        self.evaluate_from_opt(tys, src, mode, goal, Some(reads), true)
     }
 
     fn evaluate_from_opt<T: Tys, S: FactSource<T>>(
@@ -870,15 +909,16 @@ impl<'a, E: Emit> Solver<'a, E> {
         mode: TypingMode,
         goal: Goal,
         reads: Option<&mut Vec<Read, Alloc<'a>>>,
+        stall_reads_only: bool,
     ) -> Result<Answer, Stop> {
         // The trace's root row (witness.rs): one test of `None` when off.
         let traced = match &self.trace {
             Some(t) => t.ask().matches(&*tys, goal.pred),
             None => None,
         };
-        let Some(before) = traced else { return self.evaluate_once(tys, src, mode, goal, reads) };
+        let Some(before) = traced else { return self.evaluate_once(tys, src, mode, goal, reads, stall_reads_only) };
         let at = self.scratch.stats;
-        let r = self.evaluate_once(tys, src, mode, goal, reads);
+        let r = self.evaluate_once(tys, src, mode, goal, reads, stall_reads_only);
         let now = self.scratch.stats;
         let how = if now.fast_path > at.fast_path {
             Answered::FastPath
@@ -923,7 +963,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.scratch.why_no = true;
         self.why.clear();
         self.why_on = true;
-        let r = self.evaluate_once(tys, src, mode, goal, Some(reads));
+        let r = self.evaluate_once(tys, src, mode, goal, Some(reads), false);
         self.why_on = false;
         self.scratch.why_no = false;
         self.scratch.off = off;
@@ -955,7 +995,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.maybe.clear();
         self.why_on = true;
         self.maybe_on = true;
-        let r = self.evaluate_once(tys, src, mode, goal, Some(reads));
+        let r = self.evaluate_once(tys, src, mode, goal, Some(reads), false);
         self.why_on = false;
         self.maybe_on = false;
         self.scratch.off = off;
@@ -1091,12 +1131,13 @@ impl<'a, E: Emit> Solver<'a, E> {
         mode: TypingMode,
         goal: Goal,
         mut reads: Option<&mut Vec<Read, Alloc<'a>>>,
+        stall_reads_only: bool,
     ) -> Result<Answer, Stop> {
         self.scratch.stats.evaluations += 1;
         // A recording solver frames every goal (`with_emit_in`), as `why_no` does.
         if !E::ON
             && !self.why_on
-            && let Some(a) = self.fast_path(tys, mode, goal, reads.as_deref_mut())
+            && let Some(a) = self.fast_path(tys, mode, goal, if stall_reads_only { None } else { reads.as_deref_mut() })
         {
             self.scratch.stats.fast_path += 1;
             return Ok(a);
@@ -1108,14 +1149,15 @@ impl<'a, E: Emit> Solver<'a, E> {
             Ok((ans, orig_lo)) => {
                 let answer = self.apply_root(tys, ans, orig_lo);
                 self.origs.truncate(orig_lo as usize);
-                let answer = answer?;
-                self.remember_marker(tys, mode, goal, answer, reads_lo);
-                if let Some(reads) = reads {
-                    self.reads.export(reads_lo, reads);
+                if let Ok(answer) = answer {
+                    self.remember_marker(tys, mode, goal, answer, reads_lo);
+                    if let Some(reads) = reads && (!stall_reads_only || matches!(answer, Answer::Maybe(_))) {
+                        self.reads.export(reads_lo, reads);
+                    }
                 }
                 self.reads.seg.truncate(reads_lo);
                 self.resps.truncate_scratch((0, 0));
-                Ok(answer)
+                answer
             }
             Err(e) => {
                 self.reads.seg.truncate(reads_lo);
@@ -1205,16 +1247,20 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     /// The goal's interned canonical input; `canon.orig` holds its original values after. A
-    /// goal with no inference variable is found by its own identity in the plain memo when it
-    /// was seen before (no canonical walk: `canon_skipped`); any other goal is canonicalized
-    /// (`canonicalized`). `self.words` holds the canonical words only after a walk: read them
-    /// back by `Inputs::words_of`.
+    /// goal with no inference variable — or a ground `Projection`/`NormalizesTo` whose term is
+    /// a single fresh unconstrained inference variable — is found by its own identity in the
+    /// plain memo when it was seen before (no canonical walk: `canon_skipped`); any other goal
+    /// is canonicalized (`canonicalized`). `self.words` holds the canonical words only after a
+    /// walk: read them back by `Inputs::words_of`.
     fn input_of<T: Tys>(&mut self, tys: &T, mode: TypingMode, goal: Goal) -> Result<u32, Stop> {
         let key = if !self.scratch.off.memo { plain_key(tys, mode, goal)? } else { None };
-        if let Some(k) = key
+        if let Some((k, single_orig)) = key
             && let Some(&input) = self.plain.get(&k)
         {
             self.canon.clear();
+            if let Some(orig) = single_orig {
+                self.canon.orig.push(orig);
+            }
             self.scratch.stats.canon_skipped += 1;
             return Ok(input);
         }
@@ -1222,8 +1268,8 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.scratch.stats.canonicalized += 1;
         self.scratch.stats.canon_words += self.words.len() as u64;
         let input = self.inputs.intern(&self.words)?;
-        if let Some(k) = key
-            && self.canon.orig.is_empty()
+        if let Some((k, single_orig)) = key
+            && self.canon.orig.len() == usize::from(single_orig.is_some())
             && self.plain.len() < MAX_PLAIN
         {
             let _ = self.plain.insert(k, input);
@@ -1238,7 +1284,9 @@ impl<'a, E: Emit> Solver<'a, E> {
         if self.root_keys.is_some() && self.canon.orig.is_empty() {
             let mut ground = true;
             pred_terms(&*tys, goal.pred, &mut |t| {
-                ground &= tys.flags(t).is_global_ground();
+                if !tys.flags(t).is_global_ground() {
+                    ground = false;
+                }
                 Ok(())
             })?;
             if ground {
@@ -1324,6 +1372,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 self.added.clear();
                 self.deferred.clear();
                 self.inputs.clear_provisional();
+                self.inputs.clear_seeds();
                 Err(e)
             }
         }
@@ -1336,29 +1385,79 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     /// Why a goal may not be shared, or `None` (share.rs, "WHAT IS SHARED"): `vars` is the
-    /// number of canonical variables of its input, `pred` its predicate in the arena.
-    fn share_refusal<T: Tys>(&mut self, tys: &T, pred: Pred, vars: u32) -> Result<Option<Refuse>, SolveError> {
-        if vars != 0 {
-            return Ok(Some(Refuse::Vars));
-        }
-        let mut local = false;
+    /// number of canonical variables of its input. For a finished frame, `goal` is the
+    /// instantiated input; the encoded response is checked separately.
+    fn share_refusal<T: Tys>(&mut self, tys: &T, goal: Goal, vars: u32) -> Result<Option<Refuse>, SolveError> {
         let work = &mut self.share_work;
-        pred_terms(tys, pred, &mut |t| {
-            if local {
-                return Ok(());
-            }
-            if tys.flags(t).has(Flags::HAS_INFER | Flags::HAS_PLACEHOLDER | Flags::HAS_ERROR | Flags::HAS_CANONICAL) {
-                local = true;
-                return Ok(());
-            }
-            fold::visit(tys, work, t, |_, k| {
-                if matches!(k, TyKind::Closure(..) | TyKind::Coroutine(..)) {
-                    local = true;
+        let mut local = false;
+        match (vars, goal.pred) {
+            (0, pred) => pred_terms(tys, pred, &mut |t| Self::share_visit(tys, work, t, &mut local))?,
+            (1, Pred::Projection { alias, term })
+                if goal.bound == 0 && matches!(tys.kind(term), TyKind::Infer(v) if v.kind == VarKind::Ty) =>
+            {
+                let mut check = |t| Self::share_projection_term(tys, work, t, &mut local);
+                check(alias)?;
+                for clause in env_slice(&self.env_clauses, &self.env_rows, goal.env) {
+                    if clause.bound != 0 {
+                        return Ok(Some(Refuse::Local));
+                    }
+                    pred_terms(tys, clause.pred, &mut check)?;
                 }
-                !local
-            })
-        })?;
+            }
+            _ => return Ok(Some(Refuse::Vars)),
+        }
         Ok(if local { Some(Refuse::Local) } else { None })
+    }
+
+    fn share_projection_term<T: Tys>(tys: &T, work: &mut Vec<(Ty, u32), Alloc<'a>>, t: Ty, local: &mut bool) -> Result<(), SolveError> {
+        if *local {
+            return Ok(());
+        }
+        fold::visit(tys, work, t, |_, k| {
+            // `visit` follows bindings, including variables inside an otherwise ground alias.
+            *local |= matches!(k, TyKind::Infer(_) | TyKind::Canonical(_) | TyKind::Error
+                | TyKind::Param(_) | TyKind::ConstParam(_) | TyKind::ReParam(_)
+                | TyKind::Bound(..) | TyKind::ReBound(..) | TyKind::Placeholder(..)
+                | TyKind::RePlaceholder(..) | TyKind::Closure(..) | TyKind::Coroutine(..));
+            !*local
+        })
+    }
+
+    fn share_visit<T: Tys>(tys: &T, work: &mut Vec<(Ty, u32), Alloc<'a>>, t: Ty, local: &mut bool) -> Result<(), SolveError> {
+        if *local {
+            return Ok(());
+        }
+        if tys.flags(t).has(Flags::HAS_INFER | Flags::HAS_PLACEHOLDER | Flags::HAS_ERROR | Flags::HAS_CANONICAL) {
+            *local = true;
+            return Ok(());
+        }
+        fold::visit(tys, work, t, |_, k| {
+            *local |= matches!(k, TyKind::Closure(..) | TyKind::Coroutine(..));
+            !*local
+        })
+    }
+
+    /// Validate the stored canonical value, which can differ from the live candidate's
+    /// bindings after merging responses. No returned goals or additional slots may escape.
+    fn share_projection_response<T: Tys>(&mut self, tys: &mut T, ans: Ans) -> Result<bool, SolveError> {
+        let Some(value) = ans.and_then(|id| self.resps.single_value(id)) else { return Ok(false) };
+        let snap = tys.snapshot();
+        self.decode.reset();
+        let decoded = self.decode.run(tys, value);
+        let result = match decoded {
+            Ok(None) if self.decode.slots.is_empty() => match self.decode.take_ty() {
+                Some(t) if !tys.flags(t).has(Flags::HAS_NON_RIGID_ALIAS) => {
+                    let mut local = false;
+                    Self::share_projection_term(tys, &mut self.share_work, t, &mut local).map(|()| !local)
+                }
+                _ => Ok(false),
+            },
+            Ok(_) => Ok(false),
+            Err(e) => Err(e),
+        };
+        self.decode.reset();
+        tys.rollback_to(snap);
+        result
     }
 
     fn count_refused(&mut self, why: Refuse) {
@@ -1404,7 +1503,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// checked against this body's facts first (`share_replay`, "THE SCOPE").
     fn share_root<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, input: u32, goal: Goal, opts: ShareOpts) -> Result<Shared<'a>, Stop> {
         let vars = self.canon.orig.len() as u32;
-        if self.share_refusal(&*tys, goal.pred, vars)?.is_some() {
+        if self.share_refusal(&*tys, goal, vars)?.is_some() {
             // Counted once, where the goal would be put (`share_after`).
             return Ok(Shared::Miss);
         }
@@ -1741,8 +1840,9 @@ impl<'a, E: Emit> Solver<'a, E> {
             required_depth: 0,
             heads: Heads::default(),
             used: 0,
-            provisional: None,
+            provisional: self.inputs.seed_of(input),
             iterations: 0,
+            scc_changed: false,
             overflow: false,
             big: false,
             reads_lo: self.reads.seg.len() as u32,
@@ -1916,7 +2016,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// (`enter_forall`), and computes the path kind of its nested steps.
     fn start<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, top: usize) -> Result<(), Stop> {
         let input = self.frames[top].input;
-        if self.why_on {
+        if self.scratch.why_no {
             self.why.framed(input);
         }
         let (mode, goal) = {
@@ -2093,6 +2193,29 @@ impl<'a, E: Emit> Solver<'a, E> {
                 return Ok(());
             }
         }
+        if f.kind == Kind::Trait && f.tstate.defer_global_env && !f.tstate.global_env_done {
+            self.frames[top].tstate.global_env_done = true;
+            // Global `ParamEnv` candidates are discarded by `trait_goals::merge` whenever any
+            // `Builtin`/`Impl` candidate succeeded; only assemble them if nothing else matched.
+            if self.dones[f.dones_lo as usize..].is_empty() {
+                let st = f.tstate;
+                self.pull(tys, src, top, |s, tys, facts| {
+                    let mut out = core::mem::replace(&mut s.cands_buf, Vec::new_in(s.alloc));
+                    out.clear();
+                    let res = {
+                        let mut cx = s.cx(tys, facts, top);
+                        trait_goals::assemble_deferred_global_env(&mut cx, &st, &mut out)
+                    };
+                    s.cands_buf = out;
+                    res
+                })?;
+                self.added.clear();
+                self.cands.extend_from_slice(&self.cands_buf);
+                if !self.cands_buf.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
         self.frames[top].phase = Phase::Merge;
         Ok(())
     }
@@ -2107,7 +2230,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     ) -> Result<(), Stop> {
         // The trace's two counters before the step (witness.rs `Refusal`), only when tracing
         // or under `why_no`; and the negative impls `why_no` counts.
-        let at = (self.trace.is_some() || self.why_on).then_some((self.scratch.stats.impl_prematch_rejected, self.scratch.stats.impl_header_mismatch));
+        let at = (self.trace.is_some() || self.scratch.why_no).then_some((self.scratch.stats.impl_prematch_rejected, self.scratch.stats.impl_header_mismatch));
         let polarity_at = self.scratch.stats.impl_polarity_refused;
         let (r, cand) = self.pull(tys, src, top, |s, tys, facts| {
             let mut cand = s.frames[top].cand;
@@ -2138,7 +2261,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             self.trace_cand(top, cand, Fate::Refused(why));
             let negative = now.impl_polarity_refused > polarity_at;
             let input = self.frames[top].input;
-            if self.why_on {
+            if self.scratch.why_no {
                 self.why.refused(input, Choice::of(&cand), why, negative);
             }
         }
@@ -2184,6 +2307,37 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.goals.truncate(fr.fgoals_hi as usize);
         if let Some(r) = resp {
             self.dones.push(Done { cand: fr.cand, resp: r });
+            // In non-coherence modes, `trait_goals::merge` unconditionally selects a winning
+            // `BuiltinSource::Trivial` candidate (`Sized`/`MetaSized`), or (when
+            // `prefer_alias_bounds` holds and `Trivial` already ran first) an unconstrained
+            // `Yes` `AliasBound { self_bounds: true }` candidate, or an unconstrained `Yes`
+            // non-global `ParamEnv` candidate (provided no `AliasBound { self_bounds: true }`
+            // beat it under `prefer_alias_bounds`), discarding all remaining `ParamEnv` and
+            // `Impl` candidates. Short-circuiting here skips probing unrelated `ParamEnv`
+            // alias-bound clauses whose normalization cannot affect the result (#2964, #1636).
+            let alias_bound_blocks_env = fr.tstate.prefer_alias_bounds
+                && usize::try_from(fr.dones_lo)
+                    .ok()
+                    .and_then(|lo| self.dones.get(lo..))
+                    .is_some_and(|slice| {
+                        slice.iter().any(|d| d.cand.source == Source::AliasBound { self_bounds: true })
+                    });
+            if fr.kind == Kind::Trait
+                && fr.mode != TypingMode::Coherence
+                && !self.why_on
+                && !self.maybe_on
+                && self.trace.is_none()
+                && self.resps.certainty(r) == Certainty::Yes
+                && self.resps.is_identity(r)
+                && (fr.cand.source == Source::Builtin(crate::assembly::BuiltinSource::Trivial)
+                    || (fr.tstate.prefer_alias_bounds
+                        && fr.cand.source == Source::AliasBound { self_bounds: true })
+                    || (fr.cand.source == Source::ParamEnv { global: false } && !alias_bound_blocks_env))
+            {
+                fr.impls_done = true;
+                fr.phase = Phase::Merge;
+                return;
+            }
         }
         fr.cand_at += 1;
         fr.phase = Phase::NextCand;
@@ -2258,7 +2412,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         let f = self.frames[top];
         // Under `why_no`: the goal that failed (`receive` leaves `nested.i` at it), by its
         // canonical input, and how the candidate (none: the frame itself) reached it.
-        if self.why_on
+        if self.scratch.why_no
             && let Some(g) = self.goals.get(f.nested.i as usize).copied()
         {
             let child = self.input_of(&*tys, f.mode, Goal { env: f.goal.env, pred: g.pred, bound: g.bound })?;
@@ -2416,6 +2570,32 @@ impl<'a, E: Emit> Solver<'a, E> {
         p
     }
 
+    /// Whether a nested global cache entry `e` for `input` can be reused directly during
+    /// `why_no` or `why_maybe` without losing any explanation step.
+    ///
+    /// - Under `why_no`: `NoLog::walk` only descends into nested goals that answered `No`
+    ///   (`ans.is_none()`), and keeps only the first failure per failing input. Any cached
+    ///   `Yes`/`Maybe` subgoal (`e.ans.is_some()`), or any failing subgoal already recorded in
+    ///   `self.why` (or once `self.why` is full), never needs re-framing.
+    /// - Under `why_maybe`: `MaybeLog::walk` only descends into nested goals that stayed
+    ///   ambiguous (`ans == Some(r)` with `certainty(r) != Certainty::Yes`). Any cached `Yes`
+    ///   or `No` subgoal, or any non-overflow ambiguous subgoal already recorded in `self.maybe`
+    ///   (or once `self.maybe` is full), never needs re-framing.
+    fn why_can_use_cache(&self, input: u32, e: &crate::search::Entry) -> bool {
+        if !self.why_on {
+            return true;
+        }
+        if self.maybe_on {
+            let decided = match e.ans {
+                None => true,
+                Some(r) => self.resps.certainty(r) == Certainty::Yes,
+            };
+            decided || (!e.overflow && self.maybe.has_row(input)) || self.maybe.is_full()
+        } else {
+            e.ans.is_some() || self.why.has_row(input) || self.why.is_full()
+        }
+    }
+
     /// Starts evaluating the pending goal `g` of the top frame: an answer now (a cycle, a
     /// cache hit, overflow), or a pushed frame.
     fn start_goal<T: Tys>(
@@ -2477,9 +2657,12 @@ impl<'a, E: Emit> Solver<'a, E> {
         }
         // The global cache.
         let avail = f.depth.saturating_sub(1);
-        // `why_no` frames every goal under its root (why_no.rs): no global cache.
-        if !self.why_on
-            && let Some(e) = self.inputs.lookup(input, avail, false)
+        // Under `why_no` / `why_maybe`, reuse cached subgoals that can never appear on the walk
+        // (decided `Yes`/`Maybe` under `why_no`; decided `Yes`/`No` under `why_maybe`) or whose
+        // explanation row is already recorded in this walk (preventing exponential re-solving of
+        // shared `typenum`/`CoreWrapper`/`NormalizesTo` sub-DAGs).
+        if let Some(e) = self.inputs.lookup(input, avail, false)
+            && self.why_can_use_cache(input, &e)
         {
             self.scratch.stats.cache_hits += 1;
             self.reads.seg.extend(f.reads_lo, self.inputs.reads_of(&e))?;
@@ -2623,8 +2806,11 @@ impl<'a, E: Emit> Solver<'a, E> {
             None => None,
         };
         let f = self.frames[top];
+        let mut heads = f.heads;
+        heads.remove(top as u32);
+        let is_scc_root = heads.is_empty();
+        let mut reached = true;
         if f.used != 0 {
-            let mut reached = true;
             for k in PathKind::ALL {
                 if f.used & k.bit() == 0 {
                     continue;
@@ -2643,25 +2829,39 @@ impl<'a, E: Emit> Solver<'a, E> {
                     reached = false;
                 }
             }
-            if !reached {
-                if f.iterations + 1 < FIXPOINT_STEP_LIMIT {
-                    self.scratch.stats.reruns += 1;
-                    self.inputs.drop_provisional(top as u32);
-                    self.rerun(tys, snaps, probes, top, ans);
-                    return Ok(None);
-                }
-                // `fixpoint_overflow_result`.
-                if self.maybe_on {
-                    self.maybe.verdict(f.input, Verdict::Limit(LimitHit::Fixpoint { reruns: FIXPOINT_STEP_LIMIT }));
-                }
-                let r = self.resps_no_constraints(f.vars, OVERFLOW)?;
-                ans = Some(self.resps.keep(r)?);
-            }
         }
-        self.inputs.drop_provisional(top as u32);
+        // Only the outermost cycle root of an SCC (`heads` empty after removing `top`) drives
+        // fixpoint reruns; inner cycle heads record their updated seed and defer rerunning to the
+        // SCC root so N mutually recursive goals iterate in O(N) instead of O(2^N) (#2964).
+        if is_scc_root && (!reached || f.scc_changed) {
+            if f.iterations + 1 < FIXPOINT_STEP_LIMIT {
+                self.scratch.stats.reruns += 1;
+                self.inputs.drop_provisional(top as u32);
+                self.rerun(tys, snaps, probes, top, ans);
+                return Ok(None);
+            }
+            // `fixpoint_overflow_result`: the SCC did not reach a simultaneous fixpoint within
+            // `FIXPOINT_STEP_LIMIT` iterations.
+            if self.maybe_on {
+                self.maybe.verdict(f.input, Verdict::Limit(LimitHit::Fixpoint { reruns: FIXPOINT_STEP_LIMIT }));
+            }
+            let r = self.resps_no_constraints(f.vars, OVERFLOW)?;
+            ans = Some(self.resps.keep(r)?);
+        }
         // Whether the goal may be shared (share.rs, "WHAT IS SHARED"): asked of its decoded
         // goal while its terms are still in the arena, before the pop rolls them back.
-        let share_why = if self.sharing { Some(self.share_refusal(&*tys, f.goal.pred, f.vars)?) } else { None };
+        let share_why = if self.sharing && is_scc_root {
+            // `start` has already entered the binder. Use the original count to
+            // exclude bound projection inputs even if their body did not use it.
+            let bound = self.inputs.words_of(f.input)[2];
+            let mut why = self.share_refusal(&*tys, Goal { bound, ..f.goal }, f.vars)?;
+            if why.is_none() && f.vars == 1 && !self.share_projection_response(tys, ans)? {
+                why = Some(Refuse::Local);
+            }
+            Some(why)
+        } else {
+            None
+        };
         // Pop.
         if let Some(s) = probes[top].take() {
             tys.rollback_to(s);
@@ -2682,9 +2882,12 @@ impl<'a, E: Emit> Solver<'a, E> {
         // as they are, and they fold into the parent's below.
         let rl = f.reads_lo as usize;
         let nl = f.nested_lo as usize;
-        let mut heads = f.heads;
-        heads.remove(top as u32);
-        if heads.is_empty() {
+        if is_scc_root {
+            if self.scratch.why_no && ans.is_some() {
+                self.why.discard(f.input);
+            }
+            self.inputs.drop_provisional(top as u32);
+            self.inputs.drop_seeds(top as u32);
             let (inputs, nested, reads) = (&mut self.inputs, self.nested_ids.from(nl), self.reads.seg.from(rl));
             let entry = inputs.insert(f.input, f.depth, f.overflow, ans, f.required_depth, nested, f.big, reads)?;
             // A FINAL result (no cycle head below it): put when the root ends. A cycle's
@@ -2713,6 +2916,15 @@ impl<'a, E: Emit> Solver<'a, E> {
                 }
                 p
             };
+            if !reached {
+                self.inputs.set_seed(f.input, highest, ans);
+            }
+            // Always rebase provisional entries depending on `top` onto `top`'s remaining outer
+            // cycle heads so sibling branches under `highest` reuse them instead of re-solving
+            // cyclic subtrees in O(N!) permutations (#2964). When `!reached`, `scc_changed`
+            // propagates to the SCC root, which drops all provisional entries and reruns a clean
+            // verification iteration using the updated seeds before accepting any final result.
+            self.inputs.rebase_provisional(top as u32, &heads, highest, path, f.overflow);
             self.inputs.push_provisional(Prov { input: f.input, heads, highest, path, ans, overflow: f.overflow });
         }
         if top == 0 {
@@ -2748,6 +2960,9 @@ impl<'a, E: Emit> Solver<'a, E> {
             pf.overflow |= f.overflow;
             pf.big |= f.big;
             pf.heads.union(&heads);
+            if !is_scc_root {
+                pf.scc_changed |= f.scc_changed || !reached;
+            }
         }
         if !self.receive(tys, p, ans)? {
             self.nested_failed(tys, probes, p)?;
@@ -2784,6 +2999,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         let fr = &mut self.frames[top];
         fr.provisional = Some(ans);
         fr.iterations += 1;
+        fr.scc_changed = false;
         fr.used = 0;
         fr.heads = Heads::default();
         fr.required_depth = 0;
@@ -3175,4 +3391,59 @@ fn bad_pred_of<T: Tys>(tys: &T, p: Pred) -> crate::error::BadPred {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod project_fresh_tests {
+    use super::{EnvId, Goal, PlainPred, Pred, Solver, TypingMode, plain_key};
+    use crate::term::{AliasKind, Def, Rigid, TyKind, VarKind};
+    use crate::testing::tys::TestTys;
+    use crate::tys::Tys;
+
+    #[test]
+    fn ground_projection_with_fresh_var_hits_plain_memo() {
+        let mut tys = TestTys::new();
+        let Ok(bool_ty) = tys.mk(TyKind::Bool) else { panic!("mk bool failed") };
+        let Ok(args) = tys.mk_list(&[bool_ty]) else { panic!("mk_list failed") };
+        let Ok(alias) = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(7), args)) else { panic!("mk alias failed") };
+        let Ok(v1) = tys.fresh(VarKind::Ty) else { panic!("fresh v1 failed") };
+        let Ok(v2) = tys.fresh(VarKind::Ty) else { panic!("fresh v2 failed") };
+        let Ok(vc) = tys.fresh(VarKind::Const) else { panic!("fresh vc failed") };
+
+        let g1 = Goal { env: EnvId(0), pred: Pred::Projection { alias, term: v1 }, bound: 0 };
+        let g2 = Goal { env: EnvId(0), pred: Pred::Projection { alias, term: v2 }, bound: 0 };
+        let g_const = Goal { env: EnvId(0), pred: Pred::Projection { alias, term: vc }, bound: 0 };
+        let g_env1 = Goal { env: EnvId(1), pred: Pred::Projection { alias, term: v2 }, bound: 0 };
+
+        let Ok(Some((k1, o1))) = plain_key(&tys, TypingMode::Analysis, g1) else { panic!("expected ProjectFresh key for g1") };
+        let Ok(Some((k2, o2))) = plain_key(&tys, TypingMode::Analysis, g2) else { panic!("expected ProjectFresh key for g2") };
+        let Ok(Some((kc, oc))) = plain_key(&tys, TypingMode::Analysis, g_const) else { panic!("expected ProjectFresh key for g_const") };
+        let Ok(Some((ke, _))) = plain_key(&tys, TypingMode::Analysis, g_env1) else { panic!("expected ProjectFresh key for g_env1") };
+
+        assert!(k1 == k2);
+        assert!(matches!(k1.pred, PlainPred::ProjectFresh(_, VarKind::Ty)));
+        assert_eq!(o1, Some(v1));
+        assert_eq!(o2, Some(v2));
+        assert!(k1 != kc);
+        assert_eq!(oc, Some(vc));
+        assert!(k1 != ke);
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut solver = Solver::new_in(alloc);
+        let Ok(in1) = solver.input_of(&tys, TypingMode::Analysis, g1) else { panic!("input_of g1 failed") };
+        assert_eq!(solver.canon.orig.as_slice(), &[v1]);
+        let skipped_before = solver.scratch.stats.canon_skipped;
+        let Ok(in2) = solver.input_of(&tys, TypingMode::Analysis, g2) else { panic!("input_of g2 failed") };
+        assert_eq!(in1, in2);
+        assert_eq!(solver.canon.orig.as_slice(), &[v2]);
+        assert_eq!(solver.scratch.stats.canon_skipped, skipped_before + 1);
+
+        // Non-ground alias (contains an infer var) must never enter the plain memo.
+        let Ok(v_arg) = tys.fresh(VarKind::Ty) else { panic!("fresh v_arg failed") };
+        let Ok(ng_args) = tys.mk_list(&[v_arg]) else { panic!("mk_list ng failed") };
+        let Ok(ng_alias) = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(7), ng_args)) else { panic!("mk ng_alias failed") };
+        let g_ng = Goal { env: EnvId(0), pred: Pred::Projection { alias: ng_alias, term: v1 }, bound: 0 };
+        let Ok(ng_key) = plain_key(&tys, TypingMode::Analysis, g_ng) else { panic!("plain_key ng failed") };
+        assert!(ng_key.is_none());
+    }
 }

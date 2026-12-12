@@ -7,7 +7,7 @@
 //! BL, BLR, NOP).
 
 use crate::image::ImageError;
-use crate::record::{SiteKind, Symbol};
+use crate::record::Symbol;
 use blaze_int::Int;
 
 /// `nop`.
@@ -135,38 +135,6 @@ pub fn access_scale(inst: u32) -> Option<u8> {
     Some(if size == 0 && inst & 0x0480_0000 == 0x0480_0000 { 4 } else { size })
 }
 
-/// Patch exactly one object relocation. The sealed site supplies four bytes at `off`.
-/// `pc` is their mapped address, and `to` the mapped address of the target or its GOT word.
-pub fn single_site(code: &mut [u8], off: u64, pc: u64, to: u64, kind: SiteKind, symbol: Symbol) -> Result<(), ImageError> {
-    use SiteKind::*;
-    let not = |want| ImageError::NotInstruction { symbol, at: off, want };
-    let aligned = |inst, scale| lo12(inst, to, scale).ok_or(ImageError::OutOfReach { symbol, at: off, what: "an aligned unsigned page offset" });
-    let load_store = |scale| {
-        let inst = read32(code, off);
-        if access_scale(inst) != Some(scale) {
-            return Err(not("an unsigned-offset load or store of the relocation's width"));
-        }
-        aligned(inst, scale)
-    };
-    let word = match kind {
-        Page21 | GotPage21 => adrp(expect(code, off, ADRP, symbol, "adrp")?, pc, to, symbol)?,
-        AddLo12 => add_lo12(expect(code, off, ADD64, symbol, "add Xd, Xn, #imm12")?, to),
-        GotLo12 => aligned(expect(code, off, LDR64, symbol, "ldr Xt, [Xn, #imm12 * 8]")?, 3)?,
-        Branch26 => {
-            let original = expect(code, off, (0x7c00_0000, 0x1400_0000), symbol, "b or bl")?;
-            branch26(original, pc, to, symbol)?
-        }
-        LdstLo12_1 => load_store(0)?,
-        LdstLo12_2 => load_store(1)?,
-        LdstLo12_4 => load_store(2)?,
-        LdstLo12_8 => load_store(3)?,
-        LdstLo12_16 => load_store(4)?,
-        Load | Call | Relro => return Err(not("a single-instruction relocation")),
-    };
-    write32(code, off, word);
-    Ok(())
-}
-
 /// Where the `bl` at `pc` goes, or `None` when `inst` is not a `bl`.
 pub fn bl_target(inst: u32, pc: u64) -> Option<u64> {
     if inst & BL.0 != BL.1 {
@@ -205,7 +173,7 @@ pub fn adrp_ldr_target(first: u32, second: u32, pc: u64) -> Option<u64> {
 
 // The words every stub, thunk, terminator scan and fault reader writes or recognises, in one
 // home (`tools/homes.txt`): the private constant blocks in blaze-export, blaze-launch-rt,
-// blaze-cli, blaze-ladder, blaze-native, blaze-tier, blaze-cunit and blaze-inproc port onto
+// blaze-cli, blaze-ladder, blaze-native, blaze-tier and blaze-inproc port onto
 // these. Encodings: the Arm ARM, section C6.2, each form's page named at it. blaze-emit's
 // `enc.rs` keeps the codegen's full instruction set over its own register type; the forms
 // both need (`movz`, `b`, `brk`, `ret`, ...) move here and `enc.rs` calls them.

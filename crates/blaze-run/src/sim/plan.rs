@@ -209,6 +209,7 @@ fn request_config(tape: &Tape) -> Config<'static> {
         benches: tape.one_in(4, "benches"),
         filter,
         skip: if tape.one_in(6, "skip") { &SKIP } else { &NO_SKIP },
+        fail_fast: crate::plan::FailFast::Off,
     }
 }
 
@@ -499,6 +500,8 @@ fn postings_refuse_rows_out_of_order() {
 
 #[test]
 fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
+    let h = blaze_own::testing::heap();
+    let alloc = h.alloc();
     // Deliberately assign higher TestId hashes to suite 0 (rows 0..3) and lower TestId hashes to
     // suite 1 (rows 3..6) so hash-based tie-breaking would scramble suites while asked-order
     // tie-breaking keeps suite 0 together before starting suite 1.
@@ -510,17 +513,13 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         TestId([0x20; 32]),
         TestId([0x30; 32]),
     ];
-    let asked: Vec<Asked<'static>> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, &test)| Asked {
-            test,
-            path: if i < 3 { "s0::t" } else { "s1::t" },
-            ignore: None,
-            should_panic: ShouldPanic::No,
-            bench: false,
-        })
-        .collect();
+    let asked: [Asked<'static>; 6] = core::array::from_fn(|i| Asked {
+        test: ids[i],
+        path: if i < 3 { "s0::t" } else { "s1::t" },
+        ignore: None,
+        should_panic: ShouldPanic::No,
+        bench: false,
+    });
     let config = Config {
         width: 2,
         deadline: DEADLINE,
@@ -529,13 +528,14 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         benches: false,
         filter: Filter::All,
         skip: &NO_SKIP,
+        fail_fast: crate::plan::FailFast::Off,
     };
-    let mut plan = Plan::new(config, blaze_own::testing::heap().alloc()).expect("plan");
-    let mut out = Own::new_in(blaze_own::testing::heap().alloc());
+    let mut plan = Plan::new(config, alloc).expect("plan");
+    let mut out = Own::new_in(alloc);
     plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("cold decide");
-    let mut started: Vec<TestId> = Vec::new();
+    let mut started: Own<TestId, _> = Own::new_in(alloc);
     for step in 0..3u64 {
-        let mut batch = Vec::new();
+        let mut batch: Own<TestId, _> = Own::new_in(alloc);
         for effect in out.as_slice() {
             if let Effect::Start { test, .. } = *effect {
                 started.push(test);
@@ -553,10 +553,10 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
             .expect("ended");
         }
     }
-    assert_eq!(started, ids, "cold tests must start in asked order so multi-suite runs stay grouped by suite");
+    assert_eq!(started.as_slice(), ids.as_slice(), "cold tests must start in asked order so multi-suite runs stay grouped by suite");
 
     // Warm tests with known durations still prioritize longer-running tests first (LPT).
-    let mut kept = vec![
+    let mut kept = [
         Kept { test: ids[0], last: Last::Failed, micros: 50 },
         Kept { test: ids[3], last: Last::Failed, micros: 5_000 },
         Kept { test: ids[4], last: Last::Failed, micros: 100 },
@@ -564,7 +564,7 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
     kept.sort_by_key(|row| row.test);
     let mut warm = Plan::new(
         Config { width: 1, ..config },
-        blaze_own::testing::heap().alloc(),
+        alloc,
     )
     .expect("warm plan");
     out.clear();
@@ -574,4 +574,121 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
         _ => None,
     });
     assert_eq!(first, Some(ids[3]), "longer recorded test must still start first");
+}
+
+fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {
+    use crate::plan::FailFast;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let count = 3 + tape.below(6, "tests") as usize;
+    let width = 1 + tape.below(3, "width") as u32;
+    let fail_idx = tape.below(count as u64, "failing test") as usize;
+    let fail_fast = if tape.coin("fail_fast") { FailFast::On } else { FailFast::Off };
+    let fail_by_signal = tape.coin("fail by SIGABRT");
+
+    let mut ids: Own<TestId, _> = Own::new_in(alloc);
+    let mut asked: Own<Asked<'static>, _> = Own::new_in(alloc);
+    for i in 0..count {
+        let id = test_id(300 + i);
+        ids.push(id);
+        asked.push(Asked { test: id, path: PATHS[i % PATHS.len()], ignore: None, should_panic: ShouldPanic::No, bench: false });
+    }
+    let config = Config {
+        width,
+        deadline: DEADLINE,
+        run_all: false,
+        ignored: Ignored::Skip,
+        benches: false,
+        filter: Filter::All,
+        skip: &NO_SKIP,
+        fail_fast,
+    };
+    let mut plan = Plan::new(config, alloc).map_err(harness)?;
+    plan.plant = plant;
+    let mut out = Own::new_in(alloc);
+    plan.decide(asked.as_slice(), &[], &[], &Postings::EMPTY, Nanos(0), &mut out).map_err(harness)?;
+
+    let mut running: Own<TestId, _> = Own::new_in(alloc);
+    let mut started_count = 0usize;
+    let mut saw_failure = false;
+    let mut started_after_failure = 0usize;
+    let mut now = Nanos(0);
+    for _step in 0..64 {
+        for effect in out.as_slice() {
+            if let Effect::Start { test, .. } = *effect {
+                running.push(test);
+                started_count += 1;
+                if saw_failure {
+                    started_after_failure += 1;
+                }
+            }
+        }
+        out.clear();
+        if running.is_empty() {
+            break;
+        }
+        let pick = tape.below(running.len() as u64, "next to finish") as usize;
+        let test = running.remove_shift(pick);
+        now = Nanos(now.0 + 10);
+        let is_fail = test == ids[fail_idx];
+        let exit = if is_fail {
+            if fail_by_signal { Exit::Signal { number: 6 } } else { Exit::Panicked { text: "boom" } }
+        } else {
+            Exit::Returned
+        };
+        plan.ended(test, Ran { exit, keep: Ok(()), micros: 10 }, now, &mut out).map_err(harness)?;
+        if is_fail {
+            saw_failure = true;
+        }
+    }
+    for effect in out.as_slice() {
+        if let Effect::Start { .. } = *effect {
+            started_count += 1;
+            if saw_failure {
+                started_after_failure += 1;
+            }
+        }
+    }
+    oracle(plan.done(), || "plan must reach done() once all in-flight tests complete".into())?;
+    match fail_fast {
+        FailFast::On => {
+            if saw_failure {
+                tape.reached("fail_fast saw failure");
+                oracle(
+                    started_after_failure == 0,
+                    || format!("--fail-fast started {started_after_failure} new test(s) after a failure"),
+                )?;
+                oracle(plan.fail_fast_triggered(), || "fail_fast_triggered must be true after failure".into())?;
+                let expected_skipped = (count - started_count) as u32;
+                oracle(
+                    plan.fail_fast_skipped() == expected_skipped,
+                    || format!("expected {expected_skipped} fail_fast_skipped, got {}", plan.fail_fast_skipped()),
+                )?;
+            }
+        }
+        FailFast::Off => {
+            oracle(
+                started_count == count,
+                || format!("--no-fail-fast must run all {count} tests, ran {started_count}"),
+            )?;
+            oracle(!plan.fail_fast_triggered() && plan.fail_fast_skipped() == 0, || "keep-going must not trigger fail_fast".into())?;
+        }
+    }
+    Ok(())
+}
+
+/// The invariant: under `--fail-fast`, once any test fails (panic or signal), zero additional
+/// queued tests are started while already in-flight tests finish cleanly; under `--no-fail-fast`
+/// (default, Rule 20), all sibling tests still run.
+#[test]
+fn fail_fast_stops_starting_queued_tests_and_lets_inflight_finish() {
+    check(
+        SimConfig { must_reach: &["fail_fast saw failure"], ..SimConfig::cases(200) },
+        |tape| check_fail_fast(tape, Plant::None),
+    );
+}
+
+#[test]
+fn the_oracle_catches_fail_fast_starting_more_tests() {
+    control(SimConfig::cases(400), Plant::None, Plant::NoFailFast, "--fail-fast started", check_fail_fast);
 }

@@ -1,4 +1,4 @@
-//! Memory the way a game engine manages it (docs/v2/plan/design/memory.md): every byte comes
+//! Memory the way a game engine manages it (docs/plan/design/memory.md): every byte comes
 //! from an allocator chosen by how long it lives, and the warm loop never calls the
 //! general-purpose allocator.
 //!
@@ -45,15 +45,13 @@
 //!
 //! Unsafe code is confined to [`os`] (the kernel's virtual memory), [`racy`], the few lines in each
 //! allocator that turn a committed address into a typed place; every block says which
-//! invariant holds and where it is upheld (docs/v2/plan/design/unsafe.md).
+//! invariant holds and where it is upheld (docs/plan/design/unsafe.md).
 
 #![feature(allocator_ext)]
 // Each allocator's own account of a refusal (`blaze_own::alloc_ref::Describe` for `Frame`,
 // `Root`, `SharedBump`) specializes blaze-own's blanket `None`: concrete types only, within
 // `min_specialization`'s sound subset (blaze-own spec.rs's notes).
 #![feature(min_specialization)]
-// `memory.grow` on wasm64 (`os.rs`), whose intrinsics are not stable there yet.
-#![cfg_attr(target_arch = "wasm64", feature(simd_wasm64))]
 // blaze's lints (`blaze::process_static`, ...) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
@@ -67,6 +65,7 @@ pub mod append;
 pub mod arena;
 pub mod blocks;
 pub mod bound;
+pub mod chunk_bump;
 pub mod chunks;
 pub mod column;
 pub mod counted;
@@ -75,11 +74,9 @@ pub mod frame;
 pub mod handle;
 pub mod host;
 pub mod huge;
+pub mod lexical_region;
 mod os;
 pub mod pool;
-// A 32-bit offset of 8-byte units reaches 32 GiB: only where an address is 64 bits.
-#[cfg(target_pointer_width = "64")]
-pub mod program;
 pub mod racy;
 pub mod region;
 pub mod region_vec;
@@ -103,6 +100,7 @@ pub use append::AppendVec;
 pub use arena::{Arena, ArenaLocal};
 pub use blocks::Kept;
 pub use bound::{Child, ChildOpts, Lease, Share, SharedChild};
+pub use chunk_bump::ChunkBump;
 pub use column::{Block, Column};
 pub use error::{HugetlbStep, MemError, OsError, SettingText, SysCode};
 pub use frame::{Frame, Marker};
@@ -110,8 +108,6 @@ pub use root::SharedBump;
 pub use host::HostMemory;
 pub use handle::{Handle, Slab};
 pub use pool::{Cache, Pool, Pooled, Shared};
-#[cfg(target_pointer_width = "64")]
-pub use program::{ProgramArena, ProgramError, ProgramLifetime, Ref32};
 pub use region::Region;
 pub use region_vec::RegionVec;
 pub use revision::{Built, Revisions};

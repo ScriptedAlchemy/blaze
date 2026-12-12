@@ -1,4 +1,4 @@
-//! blaze v2's IDs (docs/v2/plan/design/bottom.md section 3, "Identity and keys").
+//! blaze v2's IDs (docs/plan/design/bottom.md section 3, "Identity and keys").
 //!
 //! - A [`ContentId`] is the BLAKE3 hash of what a thing is, under a domain that names the
 //!   kind of thing and its schema. It is the identity used in every hash, key and output.
@@ -7,7 +7,7 @@
 //!   output. It may be kept in the daemon's image, which is one run's state.
 //! - An [`Interner`] holds one arena and maps each way between the two; [`Sharded`] is the
 //!   one blaze uses.
-//! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff (docs/v2/plan/design/bottom.md
+//! - A [`Fingerprint`] is the 128 bits of a result kept for early cutoff (docs/plan/design/bottom.md
 //!   section 3).
 
 // `min_specialization`: implementing `blaze_hash::PlainKey`, a specialization trait, needs it.
@@ -18,7 +18,7 @@
 use core::{alloc::Allocator, fmt, hash, marker::PhantomData, num::NonZeroUsize};
 
 // The once-cell, the spin lock and the atomics are blaze-swiss's: `core`'s atomics, or the
-// model checker's in a model build (docs/v2/plan/design/model-checker.md, "The switch").
+// model checker's in a model build (docs/plan/design/model-checker.md, "The switch").
 use blaze_swiss::{
     Index,
     sync::{
@@ -37,7 +37,7 @@ pub mod crc32c;
 mod each;
 pub mod fuse;
 /// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
-/// (docs/v2/plan/design/key-parts.md).
+/// (docs/plan/design/key-parts.md).
 pub mod key;
 pub mod keyed;
 mod many;
@@ -77,6 +77,15 @@ impl ContentId {
     pub fn of_domain(domain: &Domain, bytes: &[u8]) -> ContentId {
         hashed(bytes.len(), 1);
         ContentId(b3::derive_key_with(domain.key(), bytes))
+    }
+
+    /// Keyed BLAKE3 digest (`KEYED_HASH` mode) of `bytes` under `secret` and length-prefixed
+    /// `domain`, preventing offline rainbow-table recovery of secret inputs from store digests
+    /// (issue #1623).
+    pub fn keyed_of(secret: &[u8; 32], domain: &'static str, bytes: &[u8]) -> ContentId {
+        let mut h = Hasher::new_keyed(secret, domain);
+        h.part(bytes);
+        h.finish()
     }
 
     /// `inputs.iter().map(|it| ContentId::of(domain, it))`, many inputs a SIMD lane each.
@@ -243,6 +252,14 @@ impl Hasher {
 
     pub fn of(domain: &Domain) -> Hasher {
         Hasher(b3::Hasher::new_from_context_key(domain.key()))
+    }
+
+    /// A keyed BLAKE3 hasher (`KEYED_HASH` mode) bound to `secret` and domain-separated by
+    /// length-prefixed `domain` (issue #1623).
+    pub fn new_keyed(secret: &[u8; 32], domain: &'static str) -> Hasher {
+        let mut h = Hasher(b3::Hasher::new_keyed(secret));
+        h.part(domain.as_bytes());
+        h
     }
 
     pub fn update(&mut self, bytes: &[u8]) -> &mut Hasher {
@@ -449,8 +466,8 @@ pub struct Shards(u32);
 impl Shards {
     /// Shards per worker: four times as many shards as writers, so two writers rarely want
     /// one shard at once, as in `blaze-hashcons`. Not measured yet: change 8's bench in
-    /// docs/v2/plan/design/parallel.md decides it.
-    pub const PER_WORKER: usize = 4;
+    /// docs/plan/design/parallel.md decides it.
+        pub const PER_WORKER: usize = 4;
 
     /// `workers` (the scheduler's worker count) rounded up to a power of two, times
     /// [`Shards::PER_WORKER`]: at least 4.
@@ -491,8 +508,8 @@ struct Line<T>(T);
 struct Shard<A: Allocator + Clone> {
     /// The one lock of `Sharded`, held only to probe again, insert into the index and claim a
     /// block of indices: O(1), never the copy of a growth, never across a call
-    /// (docs/v2/plan/design/end-state.md D179), and a find never takes it. A spin lock, as
-    /// nothing below this crate parks a thread.
+    /// (docs/plan/design/end-state.md D179), and a find never takes it. A spin lock, as
+        /// nothing below this crate parks a thread.
     lock: Line<Spin<Claimed>>,
     /// How many values the shard has, written under `lock`.
     len: AtomicU32,
@@ -715,9 +732,9 @@ mod tests {
     fn a_hasher_derives_its_domain_key() {
         for domain in DOMAINS {
             for bytes in [&b""[..], b"x", &[7; 1025]] {
-                let mut expected = blake3::Hasher::new_derive_key(domain);
+                let mut expected = blaze_blake3::Hasher::new_derive_key(domain);
                 expected.update(bytes);
-                let expected = ContentId(*expected.finalize().as_bytes());
+                let expected = ContentId(expected.finalize());
                 assert_eq!(ContentId::of(domain, bytes), expected, "{domain:?}");
                 assert_eq!(ContentId::of(domain, bytes), expected, "{domain:?}, again");
                 let named = Domain::new(domain);
@@ -794,11 +811,11 @@ mod tests {
                 .collect();
             let many = of_many("blaze v2 a 1", &inputs);
             for (input, id) in inputs.iter().zip(&many) {
-                let mut expected = blake3::Hasher::new_derive_key("blaze v2 a 1");
+                let mut expected = blaze_blake3::Hasher::new_derive_key("blaze v2 a 1");
                 expected.update(input);
                 assert_eq!(
                     *id,
-                    ContentId(*expected.finalize().as_bytes()),
+                    ContentId(expected.finalize()),
                     "{} bytes",
                     input.len()
                 );
@@ -851,9 +868,9 @@ mod tests {
             workers.into_iter().map(|it| it.join().unwrap()).collect()
         });
         for (name, id) in names.iter().zip(&first) {
-            let mut expected = blake3::Hasher::new_derive_key(name);
+            let mut expected = blaze_blake3::Hasher::new_derive_key(name);
             expected.update(b"x");
-            assert_eq!(*id, ContentId(*expected.finalize().as_bytes()), "{name}");
+            assert_eq!(*id, ContentId(expected.finalize()), "{name}");
         }
         for ids in threads {
             assert_eq!(ids, first);
@@ -997,11 +1014,11 @@ mod tests {
                 let mut two = Hasher::new(domain);
                 two.update(&bytes[..held]).update(&(len as u64).to_le_bytes()).update(part);
                 assert_eq!(folded, two.finish(), "{held} held, a part of {len}");
-                // And the bytes fed, as official BLAKE3 hashes them in one piece.
+                // And the bytes fed, as `blaze-blake3` hashes them in one piece.
                 let mut fed = bytes[..held].to_vec();
                 fed.extend_from_slice(&(len as u64).to_le_bytes());
                 fed.extend_from_slice(part);
-                assert_eq!(folded, ContentId(blake3::derive_key(domain, &fed)), "{held} held, a part of {len}, official");
+                assert_eq!(folded, ContentId(blaze_blake3::derive_key(domain, &fed)), "{held} held, a part of {len}, one-shot");
             }
         }
     }
@@ -1342,9 +1359,9 @@ mod model {
     fn model_a_domain_key_is_derived_once() {
         const NAME: &str = "blaze v2 model 1";
         blaze_check::model(|| {
-            let mut expected = blake3::Hasher::new_derive_key(NAME);
+            let mut expected = blaze_blake3::Hasher::new_derive_key(NAME);
             expected.update(b"x");
-            let expected = ContentId(*expected.finalize().as_bytes());
+            let expected = ContentId(expected.finalize());
             let domain = Arc::new(Domain::new(NAME));
             let history = Arc::new(History::<Derived>::new());
             let other = {
@@ -1375,8 +1392,8 @@ mod model {
             };
             let one = *context_key_in(&slots, first);
             let two = other.join().unwrap();
-            assert_eq!(one, blake3::hazmat::hash_derive_key_context(first));
-            assert_eq!(two, blake3::hazmat::hash_derive_key_context(second));
+            assert_eq!(one, blaze_blake3::context_key(first));
+            assert_eq!(two, blaze_blake3::context_key(second));
             assert_eq!(*context_key_in(&slots, first), one, "found again in its slot");
             assert_eq!(*context_key_in(&slots, second), two, "found again in its slot");
         });

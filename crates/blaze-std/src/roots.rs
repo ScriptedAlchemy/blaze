@@ -1,4 +1,4 @@
-//! Whom TLS trusts (docs/v2/plan/design/std.md, "The rest of the set", `Roots`): a set of
+//! Whom TLS trusts (docs/plan/design/std.md, "The rest of the set", `Roots`): a set of
 //! trust anchors, chosen explicitly, so no connection trusts the machine's store unasked.
 //! Narrowed to named authorities by [`Roots::only`], which never widens; [`Roots::none`] trusts
 //! no one and needs no authority to make.
@@ -54,7 +54,12 @@ impl Roots {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn trusts(&self, name: &Authority) -> bool {
-        self.each().any(|anchor| &anchor.name == name)
+        for anchor in self.anchors.as_ref() {
+            if self.allowed.allows(&anchor.name) && &anchor.name == name {
+                return true;
+            }
+        }
+        false
     }
 
     /// Each anchor trusted, in the host's order.
@@ -70,7 +75,12 @@ impl Roots {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn is_empty(&self) -> bool {
-        self.each().next().is_none()
+        for anchor in self.anchors.as_ref() {
+            if self.allowed.allows(&anchor.name) {
+                return false;
+            }
+        }
+        true
     }
 }
 

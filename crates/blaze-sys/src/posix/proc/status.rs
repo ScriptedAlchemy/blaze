@@ -3,7 +3,7 @@
 //! `struct statfs`, macOS's `getattrlistbulk`, clones and `fcntl` structs, Linux's
 //! `posix_fadvise`, `posix_fallocate` and `mount`, the extended attributes, and the typed calls
 //! the shared (`cfg(unix)`) code uses on both systems: [`stat_fd`], [`stat_at`],
-//! [`change_mode`], [`rename_at`], [`unlink_at`].
+//! [`change_mode`], [`change_mode_at`], [`rename_at`], [`unlink_at`].
 
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_void};
@@ -127,15 +127,21 @@ impl stat {
 unsafe extern "C" {
     /// `int fstat(int fd, struct stat *buf)` (sys/stat.h): the status of the open file `fd`.
     /// replaces libc::fstat
+    #[blaze::noalloc(trusted = "POSIX fstat C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fstat C syscall")]
     pub fn fstat(fd: c_int, buf: *mut stat) -> c_int;
 
     /// `int mkfifo(const char *path, mode_t mode)` (sys/stat.h): a named pipe made at `path`.
     /// replaces libc::mkfifo
+    #[blaze::noalloc(trusted = "POSIX mkfifo C syscall")]
+    #[blaze::nopanic(trusted = "POSIX mkfifo C syscall")]
     pub fn mkfifo(path: *const c_char, mode: mode_t) -> c_int;
 
     /// `int fchown(int fd, uid_t owner, gid_t group)` (unistd.h): the open file's owner and
     /// group set; `uid_t::MAX` or `gid_t::MAX` (-1) leaves one as it is.
     /// replaces libc::fchown
+    #[blaze::noalloc(trusted = "POSIX fchown C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fchown C syscall")]
     pub fn fchown(fd: c_int, owner: uid_t, group: gid_t) -> c_int;
 }
 
@@ -153,6 +159,8 @@ unsafe extern "C" {
     /// that refuses a path whose last part does not exist).
     /// replaces libc::realpath
     #[link_name = "realpath$DARWIN_EXTSN"]
+    #[blaze::noalloc(trusted = "POSIX realpath C syscall")]
+    #[blaze::nopanic(trusted = "POSIX realpath C syscall")]
     pub fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char;
 }
 
@@ -255,7 +263,11 @@ pub fn realpath_into<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8],
         let Some(src) = resolved.get(..len) else {
             return Err(Errno::NameTooLong);
         };
-        dst.copy_from_slice(src);
+        let mut i = 0usize;
+        while let (Some(d), Some(&s)) = (dst.get_mut(i), src.get(i)) {
+            *d = s;
+            i = i.wrapping_add(1);
+        }
         Ok(dst)
     }
     #[cfg(target_os = "linux")]
@@ -382,6 +394,31 @@ pub enum Unlink {
     Dir,
 }
 
+/// `linkat(from_dir, from, to_dir, to, 0)`: creates a hard link `to` (under `to_dir`) referring to
+/// the same inode as `from` (under `from_dir`). On Linux by system call (`crate::linux::linkat`);
+/// on macOS through libSystem (`crate::macos::cold::linkat`).
+/// replaces libc::linkat
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn link_at(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::linkat(from_dir, from, to_dir, to, crate::linux::AtFlags::NONE);
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `from` and `to` are live NUL-terminated strings the call reads and does not keep.
+        said(unsafe {
+            crate::macos::cold::linkat(
+                from_dir.raw(),
+                from.as_ptr().cast(),
+                to_dir.raw(),
+                to.as_ptr().cast(),
+                0,
+            )
+        })
+        .map(drop)
+    }
+}
+
 /// `unlinkat(dir, path, what)`: the name `path` under `dir` removed. On Linux by system call
 /// (`crate::linux::unlinkat`); on macOS through libSystem. [`Errno::NoEnt`],
 /// [`Errno::NotEmpty`] for a directory with names in it.
@@ -428,10 +465,10 @@ pub fn change_mode(fd: Fd, mode: mode_t) -> Result<(), Errno> {
     return said(unsafe { crate::macos::cold::fchmod(fd.raw(), mode) }).map(drop);
 }
 
-/// `fchmodat(dir, path, mode, 0)`: the permissions of the node `path` names (from `dir`,
-/// following a final link) set, with no open. For a node no `open` reaches: a bound `AF_UNIX`
-/// socket, whose open is [`Errno::Nxio`] on Linux and [`Errno::OpNotSupp`] on macOS.
-/// [`Errno::NoEnt`], [`Errno::Perm`].
+/// `fchmodat(dir, path, mode, 0)`: sets permissions on `path` relative to `dir`, following a
+/// final symlink, without opening the node. This also works on bound `AF_UNIX` sockets, which
+/// `open` refuses with [`Errno::Nxio`] on Linux or [`Errno::OpNotSupp`] on macOS.
+/// [`Errno::NoEnt`], [`Errno::Perm`], [`Errno::NotDir`].
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn change_mode_at(dir: Fd, path: Path<'_>, mode: mode_t) -> Result<(), Errno> {
@@ -449,7 +486,8 @@ pub fn change_mode_at(dir: Fd, path: Path<'_>, mode: mode_t) -> Result<(), Errno
 pub use crate::macos::cold::fchmod;
 
 /// `fchmodat` (sys/stat.h), from the table of calls found at first use:
-/// `int fchmodat(int dir, const char *path, mode_t mode, int flags)`.
+/// `int fchmodat(int dir, const char *path, mode_t mode, int flags)`. On Linux the call is
+/// `crate::linux::fchmodat`; on both, [`change_mode_at`].
 /// replaces libc::fchmodat
 #[cfg(target_os = "macos")]
 pub use crate::macos::cold::fchmodat;
@@ -494,10 +532,72 @@ pub fn rename_at(from_dir: Fd, from: Path<'_>, to_dir: Fd, to: Path<'_>) -> Resu
 }
 
 #[cfg(target_os = "macos")]
+flag_set! {
+    /// Flags for [`rename_at_ex`] (`sys/stdio.h`, macOS `RENAME_*`).
+    RenameFlags: u32 {
+        /// `RENAME_SECLUDE`: keep the destination secluded during replacement.
+        SECLUDE = 0x0001;
+        /// `RENAME_SWAP`: atomically swap the two names. replaces libc::RENAME_SWAP.
+        SWAP = 0x0002;
+        /// `RENAME_EXCL`: fail with [`Errno::Exist`] if the destination name already exists.
+        /// replaces libc::RENAME_EXCL.
+        EXCL = 0x0004;
+    }
+}
+
+#[cfg(target_os = "linux")]
+flag_set! {
+    /// Flags for [`rename_at_ex`] (`linux/fs.h`, Linux `RENAME_*`).
+    RenameFlags: u32 {
+        /// `RENAME_NOREPLACE`: fail with [`Errno::Exist`] if the destination name already exists.
+        /// replaces libc::RENAME_NOREPLACE.
+        EXCL = crate::linux::RenameFlags::NO_REPLACE.bits();
+        /// `RENAME_EXCHANGE`: atomically swap the two names. replaces libc::RENAME_EXCHANGE.
+        SWAP = crate::linux::RenameFlags::EXCHANGE.bits();
+    }
+}
+
+/// Atomic rename with flags: `renameatx_np` on macOS (through the cold table), `renameat2` on
+/// Linux (by raw system call). Supports [`RenameFlags::EXCL`] and [`RenameFlags::SWAP`] on both
+/// systems, plus [`RenameFlags::SECLUDE`] on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn rename_at_ex(
+    from_dir: Fd,
+    from: Path<'_>,
+    to_dir: Fd,
+    to: Path<'_>,
+    flags: RenameFlags,
+) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    return crate::linux::renameat2(
+        from_dir,
+        from,
+        to_dir,
+        to,
+        crate::linux::RenameFlags::from_bits(flags.bits()),
+    );
+    // SAFETY: `from` and `to` are live NUL-terminated strings the call reads and does not keep.
+    #[cfg(target_os = "macos")]
+    return said(unsafe {
+        crate::macos::cold::renameatx_np(
+            from_dir.raw(),
+            from.as_ptr().cast(),
+            to_dir.raw(),
+            to.as_ptr().cast(),
+            flags.bits() as c_uint,
+        )
+    })
+    .map(drop);
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     /// `int renameat(int from_dir, const char *from, int to_dir, const char *to)` (stdio.h).
     /// The typed call on both systems is [`rename_at`].
     /// replaces libc::renameat
+    #[blaze::noalloc(trusted = "POSIX renameat C syscall")]
+    #[blaze::nopanic(trusted = "POSIX renameat C syscall")]
     pub fn renameat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char) -> c_int;
 }
 
@@ -604,6 +704,8 @@ unsafe extern "C" {
     /// `int fstatfs(int fd, struct statfs *buf)` (sys/mount.h): the file system the open file
     /// `fd` is on.
     /// replaces libc::fstatfs
+    #[blaze::noalloc(trusted = "POSIX fstatfs C syscall")]
+    #[blaze::nopanic(trusted = "POSIX fstatfs C syscall")]
     pub fn fstatfs(fd: c_int, buf: *mut statfs) -> c_int;
 }
 
@@ -731,11 +833,39 @@ pub use crate::macos::cold::getattrlistbulk;
 pub use crate::macos::cold::fclonefileat;
 
 #[cfg(target_os = "macos")]
+flag_set! {
+    /// Flags for [`fclonefile_at`] (`sys/clonefile.h`, `CLONE_*`).
+    CloneFlags: u32 {
+        /// `CLONE_NOFOLLOW`: do not follow symbolic links.
+        NO_FOLLOW = 0x0001;
+        /// `CLONE_NOOWNERCOPY`: do not copy ownership information from the source.
+        NO_OWNER_COPY = 0x0002;
+        /// `CLONE_ACL`: copy access control lists from the source.
+        ACL = 0x0004;
+        /// `CLONE_NOFOLLOW_ANY`: do not follow any symbolic links in the path.
+        NO_FOLLOW_ANY = 0x0008;
+    }
+}
+
+/// `fclonefileat(from, to_dir, to, flags)`: create a copy-on-write clone of the open file
+/// `from` at `to` beneath `to_dir` (APFS); [`Errno::NotSup`] on a volume that cannot clone,
+/// [`Errno::XDev`] across volumes, [`Errno::Exist`] if `to` already exists.
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn fclonefile_at(from: Fd, to_dir: Fd, to: Path<'_>, flags: CloneFlags) -> Result<(), Errno> {
+    // SAFETY: `to` is a live NUL-terminated string the call reads and does not keep.
+    said(unsafe { fclonefileat(from.raw(), to_dir.raw(), to.as_ptr().cast(), flags.bits()) }).map(drop)
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     /// `int clonefile(const char *from, const char *to, uint32_t flags)` (sys/clonefile.h): `to`
     /// made a copy of `from` that shares its blocks (APFS); [`Errno::NotSup`] on a volume that
     /// cannot, [`Errno::XDev`] across volumes.
     /// replaces libc::clonefile
+    #[blaze::noalloc(trusted = "macOS clonefile C syscall")]
+    #[blaze::nopanic(trusted = "macOS clonefile C syscall")]
     pub fn clonefile(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
 }
 
@@ -748,58 +878,19 @@ pub fn clone_file(from: Path<'_>, to: Path<'_>) -> Result<(), Errno> {
     said(unsafe { clonefile(from.as_ptr().cast(), to.as_ptr().cast(), 0) }).map(drop)
 }
 
-/// `struct radvisory` (sys/fcntl.h, macOS): `F_RDADVISE`'s read-ahead advice. The header
-/// packs it to 4 (`#pragma pack(4)`), so it is 12 bytes, `ra_count` right after the offset.
+/// `struct radvisory` (sys/fcntl.h, macOS): re-export of the one canonical 12-byte packed
+/// [`crate::posix::io::Radvisory`].
 /// replaces libc::radvisory
 #[cfg(target_os = "macos")]
 #[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(C, packed(4))]
-pub struct radvisory {
-    /// `ra_offset`: where the read will start.
-    pub ra_offset: off_t,
-    /// `ra_count`: how many bytes it will read.
-    pub ra_count: c_int,
-}
+pub use crate::posix::io::Radvisory as radvisory;
 
-// sys/fcntl.h (`#pragma pack(4)`): 12 bytes, aligned to 4.
-#[cfg(target_os = "macos")]
-const _: () = {
-    assert!(size_of::<radvisory>() == 12);
-    assert!(align_of::<radvisory>() == 4);
-    assert!(core::mem::offset_of!(radvisory, ra_offset) == 0);
-    assert!(core::mem::offset_of!(radvisory, ra_count) == 8);
-};
-
-/// `fstore_t` (sys/fcntl.h, macOS): `F_PREALLOCATE`'s request.
+/// `fstore_t` (sys/fcntl.h, macOS): re-export of the one canonical 32-byte
+/// [`crate::posix::io::Fstore`].
 /// replaces libc::fstore_t
 #[cfg(target_os = "macos")]
 #[allow(non_camel_case_types, reason = "the C type's name, so a port is a change of path")]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[repr(C)]
-pub struct fstore_t {
-    /// `fst_flags`: `F_ALLOCATECONTIG`, `F_ALLOCATEALL`.
-    pub fst_flags: c_uint,
-    /// `fst_posmode`: `F_PEOFPOSMODE` or `F_VOLPOSMODE`.
-    pub fst_posmode: c_int,
-    /// `fst_offset`: where the room starts.
-    pub fst_offset: off_t,
-    /// `fst_length`: how much room.
-    pub fst_length: off_t,
-    /// `fst_bytesalloc`: how much the call got (out).
-    pub fst_bytesalloc: off_t,
-}
-
-// sys/fcntl.h: 32 bytes; these fields.
-#[cfg(target_os = "macos")]
-const _: () = {
-    assert!(size_of::<fstore_t>() == 32);
-    assert!(align_of::<fstore_t>() == 8);
-    assert!(core::mem::offset_of!(fstore_t, fst_posmode) == 4);
-    assert!(core::mem::offset_of!(fstore_t, fst_offset) == 8);
-    assert!(core::mem::offset_of!(fstore_t, fst_length) == 16);
-    assert!(core::mem::offset_of!(fstore_t, fst_bytesalloc) == 24);
-};
+pub use crate::posix::io::Fstore as fstore_t;
 
 // ---- Linux: advice, room, mounts --------------------------------------------------------
 
@@ -893,6 +984,8 @@ unsafe extern "C" {
     /// u_int32_t position, int options)` (sys/xattr.h, macOS: a resource fork's position and
     /// `XATTR_*` options beside Linux's arguments).
     /// replaces libc::setxattr
+    #[blaze::noalloc(trusted = "macOS setxattr C syscall")]
+    #[blaze::nopanic(trusted = "macOS setxattr C syscall")]
     pub fn setxattr(
         path: *const c_char,
         name: *const c_char,
@@ -904,11 +997,15 @@ unsafe extern "C" {
 
     /// `int removexattr(const char *path, const char *name, int options)` (sys/xattr.h).
     /// replaces libc::removexattr
+    #[blaze::noalloc(trusted = "macOS removexattr C syscall")]
+    #[blaze::nopanic(trusted = "macOS removexattr C syscall")]
     pub fn removexattr(path: *const c_char, name: *const c_char, options: c_int) -> c_int;
 
     /// `ssize_t fgetxattr(int fd, const char *name, void *value, size_t size, u_int32_t
     /// position, int options)` (sys/xattr.h): the attribute's length; [`Errno::NoData`] where
     /// it is absent (macOS's `ENOATTR` is the same number).
     /// replaces libc::fgetxattr
+    #[blaze::noalloc(trusted = "macOS fgetxattr C syscall")]
+    #[blaze::nopanic(trusted = "macOS fgetxattr C syscall")]
     pub fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize, position: u32, options: c_int) -> isize;
 }

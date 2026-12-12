@@ -70,16 +70,48 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
     attributes::outer_attrs(p);
 
     if p.at(T![let]) || (p.at(T![super]) && p.nth_at(1, T![let])) {
-        let_stmt(p, semicolon);
-        m.complete(p, LET_STMT);
+        p.with_depth_or(
+            m,
+            |p, m| {
+                let_stmt(p, semicolon);
+                m.complete(p, LET_STMT);
+            },
+            |p, m| {
+                m.abandon(p);
+                depth_limit_error(p);
+            },
+        );
+        return;
+    }
+
+    if at_region_stmt(p) {
+        p.with_depth_or(
+            m,
+            |p, m| {
+                region_stmt(p, semicolon);
+                m.complete(p, REGION_STMT);
+            },
+            |p, m| {
+                m.abandon(p);
+                depth_limit_error(p);
+            },
+        );
         return;
     }
 
     // test block_items
     // fn a() { fn b() {} }
-    let m = match items::opt_item(p, m, false, false) {
-        Ok(()) => return,
-        Err(m) => m,
+    let m = match p.with_depth_or(
+        m,
+        |p, m| Some(items::opt_item(p, m, false, false)),
+        |p, m| {
+            m.abandon(p);
+            depth_limit_error(p);
+            None
+        },
+    ) {
+        Some(Ok(())) | None => return,
+        Some(Err(m)) => m,
     };
 
     if !p.at_ts(EXPR_FIRST) {
@@ -169,6 +201,47 @@ pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
         m.complete(p, LET_ELSE);
     }
 
+    match with_semi {
+        Semicolon::Forbidden => (),
+        Semicolon::Optional => {
+            p.eat(T![;]);
+        }
+        Semicolon::Required => {
+            p.expect(T![;]);
+        }
+    }
+}
+
+fn at_region_stmt<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.at_contextual_kw(T![region]) {
+        return false;
+    }
+    let after_name = if p.nth_at(1, T![mut]) {
+        if !p.nth_at(2, IDENT) {
+            return false;
+        }
+        3
+    } else {
+        if !p.nth_at(1, IDENT) {
+            return false;
+        }
+        2
+    };
+    (p.nth_at(after_name, T![=]) && !p.nth_at(after_name, T![==]))
+        || (p.nth_at(after_name, T![:]) && !p.nth_at(after_name, T![::]))
+}
+
+/// Lexical region statement: `region [mut] name [: Ty] = expr;`
+fn region_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
+    assert!(at_region_stmt(p));
+    p.bump_remap(T![region]);
+    patterns::pattern(p);
+    if p.at(T![:]) {
+        types::ascription(p);
+    }
+    if p.eat(T![=]) {
+        expressions::expr(p);
+    }
     match with_semi {
         Semicolon::Forbidden => (),
         Semicolon::Optional => {
@@ -281,7 +354,17 @@ fn expr_bp<S: Sink>(
     r: Restrictions,
     bp: u8,
 ) -> Option<(CompletedMarker, BlockLike)> {
-    stdx::ensure_sufficient_stack(|| expr_bp_here(p, m, r, bp))
+    p.with_depth_or(
+        m,
+        |p, m| expr_bp_here(p, m, r, bp),
+        |p, m| {
+            if let Some(m) = m {
+                m.abandon(p);
+            }
+            depth_limit_error(p);
+            None
+        },
+    )
 }
 
 fn expr_bp_here<S: Sink>(
@@ -407,9 +490,16 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
                     // &raw foo;
                     p.bump_remap(T![raw]);
                 }
-            } else if !p.eat(T![mut]) && uniq::at_expr(p) {
-                // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
-                p.bump_remap(T![mut]);
+            } else if !p.eat(T![mut]) {
+                if uniq::at_expr(p) {
+                    // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
+                    p.bump_remap(T![mut]);
+                } else if p.at_contextual_kw(T![out])
+                    && matches!(p.nth(1), IDENT | T![self] | T![super] | T![crate] | T![Self])
+                {
+                    // `&out place`: write-only definite-init output reference borrow.
+                    p.bump_remap(T![out]);
+                }
             }
             REF_EXPR
         }
@@ -586,6 +676,16 @@ fn index_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> Completed
     let m = lhs.precede(p);
     p.bump(T!['[']);
     expr(p);
+    if p.compute_enabled() {
+        while p.eat(T![,]) {
+            if p.at(T![']']) {
+                break;
+            }
+            if expr(p).is_none() {
+                break;
+            }
+        }
+    }
     p.expect(T![']']);
     m.complete(p, INDEX_EXPR)
 }
@@ -758,7 +858,7 @@ fn path_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> (CompletedMarke
 }
 
 /// Whether the `{` the parser is at, where an expression starts, opens a record value
-/// (`#![blaze::records]`, docs/v2/plan/design/records.md) and not a block. It does exactly when
+/// (`#![blaze::records]`, docs/plan/design/records.md) and not a block. It does exactly when
 /// the tokens after it are
 ///
 /// - an identifier, a `:` and a token that is not a second `:` (`{ a: 1 }`),

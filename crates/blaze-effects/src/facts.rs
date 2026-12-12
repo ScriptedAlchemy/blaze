@@ -185,4 +185,644 @@ pub trait EffectFacts {
     /// to it: the `#[blaze::pure]` or `#[blaze::expect(..)]` on the type parameter it is of
     /// (effect-check.md, "The bound a library writes"); `None` when it demands none.
     fn bound(&self, callee: Callee, arg: u32) -> Result<Answer<Option<EffectSet>, Self::Need>, Self::Error>;
+
+    /// Signedness and bit width `(is_signed, bits)` of a primitive integer type `ty`, if known.
+    /// Used by the scanner to fold provably-non-panicking constant shift/division/arithmetic
+    /// asserts (e.g. `x / 8`, `x >> 3`, `Self::BITS - 1`).
+    fn int_width(&self, _ty: PTy) -> Option<(bool, u32)> {
+        None
+    }
+
+    /// Scalar bit pattern of a `const` item (`ConstKind::Item`) if statically known, for folding
+    /// provably-non-panicking constant asserts and dead constant branches (e.g. `Self::BITS - 1`,
+    /// `i32::MIN as i128 <= u16::MIN as i128`, `EMULATE_ATOMIC_BOOL`).
+    fn const_item_scalar(&self, _key: ItemKey) -> Result<Answer<Option<u128>, Self::Need>, Self::Error> {
+        Ok(Answer::Have(None))
+    }
+
+    /// Scalar bit pattern of a specialized const generic parameter (`ConstKind::Param`) if
+    /// statically known (e.g. `N = 8` in `slice::as_chunks::<8>()`).
+    fn const_param_scalar(&self, _index: u32) -> Option<u128> {
+        None
+    }
+
+    /// Byte size of `ty` (`Value::SizeOf`) if statically known (e.g. `size_of::<i32>() == 4`).
+    fn type_size(&self, _ty: PTy) -> Option<u64> {
+        None
+    }
+}
+
+/// Effect row of a compiler intrinsic (`#[rustc_intrinsic]`) by its declared name in `core::intrinsics`.
+///
+/// Returns `None` for intrinsics whose effects depend on type/callable arguments (`transmute`,
+/// `catch_unwind`, `const_eval_select`) or that are unknown to this table (which drivers treat as
+/// [`Unseen::Foreign`], never silently pure; rule 3).
+pub fn intrinsic_effect_row(name: &str) -> Option<EffectSet> {
+    match name {
+        // Integer, bit, and comparison arithmetic (pure value operations).
+        "add_with_overflow"
+        | "sub_with_overflow"
+        | "mul_with_overflow"
+        | "wrapping_add"
+        | "wrapping_sub"
+        | "wrapping_mul"
+        | "saturating_add"
+        | "saturating_sub"
+        | "unchecked_add"
+        | "unchecked_sub"
+        | "unchecked_mul"
+        | "unchecked_div"
+        | "unchecked_rem"
+        | "unchecked_shl"
+        | "unchecked_shr"
+        | "exact_div"
+        | "ctpop"
+        | "ctlz"
+        | "ctlz_nonzero"
+        | "cttz"
+        | "cttz_nonzero"
+        | "bswap"
+        | "bitreverse"
+        | "rotate_left"
+        | "rotate_right"
+        | "three_way_compare"
+        | "disjoint_bitor"
+        | "carrying_mul_add"
+        | "unchecked_funnel_shl"
+        | "unchecked_funnel_shr"
+        | "carryless_mul"
+        | "integer_min"
+        | "integer_max"
+        | "blaze_int_cast"
+        // Floating-point arithmetic and math intrinsics.
+        | "sqrt"
+        | "powi"
+        | "sin"
+        | "cos"
+        | "powf"
+        | "exp"
+        | "exp2"
+        | "log"
+        | "log10"
+        | "log2"
+        | "fma"
+        | "fmuladd"
+        | "floor"
+        | "ceil"
+        | "trunc"
+        | "round_ties_even"
+        | "round"
+        | "fabs"
+        | "copysign"
+        | "minnum"
+        | "maxnum"
+        | "minimumf16"
+        | "minimumf32"
+        | "minimumf64"
+        | "minimumf128"
+        | "maximumf16"
+        | "maximumf32"
+        | "maximumf64"
+        | "maximumf128"
+        | "minimum_number_nsz_f16"
+        | "minimum_number_nsz_f32"
+        | "minimum_number_nsz_f64"
+        | "minimum_number_nsz_f128"
+        | "maximum_number_nsz_f16"
+        | "maximum_number_nsz_f32"
+        | "maximum_number_nsz_f64"
+        | "maximum_number_nsz_f128"
+        | "fadd_fast"
+        | "fsub_fast"
+        | "fmul_fast"
+        | "fdiv_fast"
+        | "frem_fast"
+        | "fadd_algebraic"
+        | "fsub_algebraic"
+        | "fmul_algebraic"
+        | "fdiv_algebraic"
+        | "frem_algebraic"
+        | "float_to_int_unchecked"
+        | "sqrtf32"
+        | "sqrtf64"
+        | "fabsf32"
+        | "fabsf64"
+        | "copysignf32"
+        | "copysignf64"
+        | "floorf32"
+        | "floorf64"
+        | "ceilf32"
+        | "ceilf64"
+        | "truncf32"
+        | "truncf64"
+        | "roundf32"
+        | "roundf64"
+        | "round_ties_even_f32"
+        | "round_ties_even_f64"
+        | "fmaf32"
+        | "fmaf64"
+        | "minnumf32"
+        | "minnumf64"
+        | "maxnumf32"
+        | "maxnumf64"
+        | "sinf32"
+        | "sinf64"
+        | "cosf32"
+        | "cosf64"
+        | "powf32"
+        | "powf64"
+        | "powif32"
+        | "powif64"
+        | "expf32"
+        | "expf64"
+        | "exp2f32"
+        | "exp2f64"
+        | "logf32"
+        | "logf64"
+        | "log10f32"
+        | "log10f64"
+        | "log2f32"
+        | "log2f64"
+        // Type, layout, comptime, and reflection queries.
+        | "size_of"
+        | "align_of"
+        | "size_of_val"
+        | "align_of_val"
+        | "needs_drop"
+        | "variant_count"
+        | "offset_of"
+        | "field_offset"
+        | "vtable_size"
+        | "vtable_align"
+        | "discriminant_value"
+        | "type_name"
+        | "type_id"
+        | "type_id_type_of"
+        | "type_id_variants"
+        | "type_id_fields"
+        | "type_id_field_representing_type"
+        | "field_representing_type_actual_type_id"
+        | "field_representing_type_name"
+        | "field_representing_type_offset"
+        | "type_id_variant_name"
+        | "type_id_variant_non_exhaustive"
+        | "type_id_non_exhaustive"
+        | "type_id_generics"
+        | "type_id_eq"
+        | "type_id_function_ptr"
+        | "type_id_is_signed"
+        | "type_id_array_len"
+        | "type_id_element_ty"
+        | "type_id_size_of"
+        | "type_id_points_to"
+        | "type_id_points_mutably"
+        | "type_id_vtable"
+        | "blaze_type_name_of"
+        | "blaze_code_id"
+        | "blaze_field_count"
+        | "blaze_field_name"
+        | "blaze_is_enum"
+        | "blaze_is_unit_enum"
+        | "blaze_record_schema_id"
+        | "blaze_records_disjoint"
+        | "blaze_type_schema_hash"
+        | "blaze_variant_count"
+        | "blaze_variant_name"
+        | "overflow_checks"
+        | "ub_checks"
+        | "caller_location"
+        | "is_val_statically_known"
+        // Optimizer hints and no-op markers.
+        | "black_box"
+        | "likely"
+        | "unlikely"
+        | "assume"
+        | "cold_path"
+        | "unreachable"
+        | "select_unpredictable"
+        | "forget"
+        | "rustc_peek"
+        | "prefetch_read_data"
+        | "prefetch_write_data"
+        | "prefetch_read_instruction"
+        | "prefetch_write_instruction"
+        | "__rust_no_alloc_shim_is_unstable_v2"
+        // Pointer arithmetic, metadata, and raw memory ops (writing through an existing `*mut`
+        // does not introduce `SharedToMut`; `UnsafeCell::get` is caught where `*mut` is created).
+        | "offset"
+        | "arith_offset"
+        | "ptr_offset_from"
+        | "ptr_offset_from_unsigned"
+        | "ptr_metadata"
+        | "aggregate_raw_ptr"
+        | "ptr_guaranteed_cmp"
+        | "ptr_mask"
+        | "slice_get_unchecked"
+        | "raw_eq"
+        | "compare_bytes"
+        | "read_via_copy"
+        | "write_via_move"
+        | "write_box_via_move"
+        | "copy"
+        | "copy_nonoverlapping"
+        | "write_bytes"
+        | "typed_swap_nonoverlapping"
+        | "nontemporal_store"
+        | "init_zeroed"
+        // Static validity guards: compile-time/UB guards that statically do nothing for valid types.
+        | "assert_inhabited"
+        | "assert_zero_valid"
+        | "assert_mem_uninitialized_valid" => Some(EffectSet::PURE),
+        // SIMD lane operations.
+        n if n.starts_with("simd_") => Some(EffectSet::PURE),
+        // Unconditional abort.
+        "abort_immediate" => Some(EffectSet::PANIC),
+        // Volatile and atomic memory operations touch shared/observable state.
+        "volatile_load"
+        | "volatile_store"
+        | "unaligned_volatile_load"
+        | "unaligned_volatile_store"
+        | "volatile_copy_memory"
+        | "volatile_copy_nonoverlapping_memory"
+        | "volatile_set_memory" => Some(EffectSet::STATE),
+        n if n.starts_with("atomic_") => Some(EffectSet::STATE),
+        // GPU device intrinsics: barriers, subgroup ops, quad derivatives, and implicit-LOD
+        // texture sampling require convergent control flow; other device ops only require DEVICE.
+        "gpu_barrier" | "workgroup_barrier" | "storage_barrier" | "gpu_tex_sample_implicit" => {
+            Some(EffectSet::DEVICE.union(EffectSet::CONVERGENT))
+        }
+        n if n.starts_with("gpu_subgroup_") || n.starts_with("gpu_deriv_") => {
+            Some(EffectSet::DEVICE.union(EffectSet::CONVERGENT))
+        }
+        "gpu_tex_sample_lod" | "gpu_tex_sample_grad" | "gpu_tex_load" | "gpu_discard" | "gpu_ray_query" => {
+            Some(EffectSet::DEVICE)
+        }
+        n if n.starts_with("gpu_builtin_") => Some(EffectSet::DEVICE),
+        _ => None,
+    }
+}
+
+/// Effect row of a known foreign (`extern "C"` / `"system"`) libc, POSIX, Linux, or Darwin
+/// symbol by its declared name.
+///
+/// Every entry is conservative and honest:
+/// - `EffectSet::PURE`: pure memory/string primitives matching [`intrinsic_effect_row`].
+/// - `EffectSet::STATE`: non-blocking, non-allocating, non-panicking OS queries and syscalls.
+/// - `EffectSet::STATE | EffectSet::BLOCK`: blocking, non-allocating, non-panicking syscalls.
+/// - `EffectSet::STATE | EffectSet::ALLOC`: heap-allocating C/POSIX/Mach library calls.
+/// - `EffectSet::STATE | EffectSet::DIVERGE` (+ `PANIC` for `abort`): non-returning exit/exec calls.
+/// - `None`: unknown or callback/arbitrary-effect symbols (treated as [`Unseen::Foreign`], rule 3).
+pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
+    match name {
+        // Pure C memory and string primitives (no allocation, blocking, panic, or global state).
+        "memcmp"
+        | "bcmp"
+        | "strlen"
+        | "strnlen"
+        | "memchr"
+        | "memcpy"
+        | "memmove"
+        | "memset" => Some(EffectSet::PURE),
+
+        // Non-blocking, non-allocating, non-panicking POSIX / Linux / Darwin OS queries & syscalls.
+        // Thread metadata, TLS, signal masks, and non-blocking synchronization primitives.
+        "pthread_self"
+        | "pthread_threadid_np"
+        | "pthread_mach_thread_np"
+        | "pthread_from_mach_thread_np"
+        | "pthread_get_stackaddr_np"
+        | "pthread_get_stacksize_np"
+        | "pthread_getattr_np"
+        | "pthread_attr_init"
+        | "pthread_attr_destroy"
+        | "pthread_attr_getstack"
+        | "pthread_attr_getstacksize"
+        | "pthread_getname_np"
+        | "pthread_setname_np"
+        | "pthread_get_qos_class_np"
+        | "pthread_set_qos_class_self_np"
+        | "pthread_getspecific"
+        | "pthread_setspecific"
+        | "pthread_key_create"
+        | "pthread_key_delete"
+        | "pthread_sigmask"
+        | "pthread_kill"
+        | "pthread_mutex_trylock"
+        | "pthread_mutex_unlock"
+        | "pthread_cond_signal"
+        | "pthread_cond_broadcast"
+        | "os_unfair_lock_trylock"
+        | "os_unfair_lock_unlock"
+        | "__ulock_wake"
+        | "sched_yield"
+        // Clocks, Mach timebase, and Mach port/task/thread/host inspection.
+        | "clock_gettime"
+        | "clock_getres"
+        | "gettimeofday"
+        | "time"
+        | "gmtime_r"
+        | "localtime_r"
+        | "mach_absolute_time"
+        | "mach_continuous_time"
+        | "mach_timebase_info"
+        | "mach_thread_self"
+        | "mach_task_self_"
+        | "mach_host_self"
+        | "mach_port_deallocate"
+        | "mach_port_mod_refs"
+        | "host_page_size"
+        | "host_statistics64"
+        | "task_info"
+        | "thread_info"
+        | "thread_suspend"
+        | "thread_resume"
+        | "thread_get_state"
+        | "vm_deallocate"
+        | "vm_read_overwrite"
+        | "mach_vm_read_overwrite"
+        // Process, identity, errno, sysctl, rusage, and environment reads.
+        | "getpid"
+        | "getppid"
+        | "gettid"
+        | "getuid"
+        | "geteuid"
+        | "getgid"
+        | "getegid"
+        | "getpgid"
+        | "getpgrp"
+        | "getsid"
+        | "setpgid"
+        | "setsid"
+        | "getpeereid"
+        | "__error"
+        | "__errno_location"
+        | "sysconf"
+        | "getpagesize"
+        | "sysctl"
+        | "sysctlbyname"
+        | "sysctlnametomib"
+        | "getrusage"
+        | "getrlimit"
+        | "getloadavg"
+        | "getpriority"
+        | "setpriority"
+        | "memorystatus_control"
+        | "proc_pidinfo"
+        | "proc_pidfdinfo"
+        | "proc_pid_rusage"
+        | "proc_pidpath"
+        | "proc_listallpids"
+        | "uname"
+        | "isatty"
+        | "umask"
+        | "getenv"
+        | "unsetenv"
+        // Signals.
+        | "sigaction"
+        | "signal"
+        | "sigemptyset"
+        | "sigfillset"
+        | "sigaddset"
+        | "sigdelset"
+        | "sigismember"
+        | "sigaltstack"
+        | "sigprocmask"
+        | "kill"
+        | "killpg"
+        | "raise"
+        // Memory mapping, non-blocking fd/fs/socket setup, and entropy.
+        | "mmap"
+        | "munmap"
+        | "mprotect"
+        | "madvise"
+        | "fcntl"
+        | "ioctl"
+        | "dup"
+        | "dup2"
+        | "pipe"
+        | "pipe2"
+        | "kqueue"
+        | "epoll_create1"
+        | "epoll_ctl"
+        | "eventfd"
+        | "stat"
+        | "lstat"
+        | "fstat"
+        | "fstatat"
+        | "fstatfs"
+        | "statfs"
+        | "access"
+        | "faccessat"
+        | "readlink"
+        | "readlinkat"
+        | "getcwd"
+        | "chdir"
+        | "fchdir"
+        | "mkdir"
+        | "mkdirat"
+        | "mkfifo"
+        | "rmdir"
+        | "unlink"
+        | "unlinkat"
+        | "rename"
+        | "renameat"
+        | "renameatx_np"
+        | "link"
+        | "linkat"
+        | "symlink"
+        | "symlinkat"
+        | "chmod"
+        | "fchmod"
+        | "chown"
+        | "fchown"
+        | "truncate"
+        | "ftruncate"
+        | "lseek"
+        | "clonefile"
+        | "fclonefileat"
+        | "setxattr"
+        | "fsetxattr"
+        | "getxattr"
+        | "fgetxattr"
+        | "removexattr"
+        | "utimensat"
+        | "futimens"
+        | "socket"
+        | "socketpair"
+        | "bind"
+        | "listen"
+        | "setsockopt"
+        | "getsockopt"
+        | "getsockname"
+        | "getpeername"
+        | "shutdown"
+        | "getrandom"
+        | "getentropy"
+        | "arc4random_buf"
+        // Read-only dynamic linker / dyld metadata queries.
+        | "dladdr"
+        | "dlsym"
+        | "dlerror"
+        | "_dyld_image_count"
+        | "_dyld_get_image_name"
+        | "_dyld_get_image_vmaddr_slide"
+        | "_dyld_get_image_header"
+        // Non-allocating posix_spawnattr mutators (init/destroy may allocate on Darwin).
+        | "posix_spawnattr_setflags"
+        | "posix_spawnattr_setsigdefault"
+        | "posix_spawnattr_setsigmask" => Some(EffectSet::STATE),
+
+        // Genuinely blocking, non-allocating, non-panicking OS syscalls and lock waits.
+        "read"
+        | "write"
+        | "pread"
+        | "pwrite"
+        | "readv"
+        | "writev"
+        | "preadv"
+        | "pwritev"
+        | "open"
+        | "openat"
+        | "close"
+        | "fsync"
+        | "fdatasync"
+        | "msync"
+        | "sync"
+        | "fflush"
+        | "fcopyfile"
+        | "accept"
+        | "accept4"
+        | "connect"
+        | "send"
+        | "sendto"
+        | "sendmsg"
+        | "recv"
+        | "recvfrom"
+        | "recvmsg"
+        | "poll"
+        | "ppoll"
+        | "select"
+        | "pselect"
+        | "kevent"
+        | "kevent64"
+        | "kevent_id"
+        | "kevent_qos"
+        | "epoll_wait"
+        | "epoll_pwait"
+        | "nanosleep"
+        | "clock_nanosleep"
+        | "usleep"
+        | "sleep"
+        | "pause"
+        | "waitpid"
+        | "wait4"
+        | "waitid"
+        | "flock"
+        | "pthread_join"
+        | "pthread_mutex_lock"
+        | "pthread_cond_wait"
+        | "pthread_cond_timedwait"
+        | "pthread_rwlock_rdlock"
+        | "pthread_rwlock_wrlock"
+        | "os_unfair_lock_lock"
+        | "os_unfair_lock_lock_with_options"
+        | "sem_wait"
+        | "futex"
+        | "__ulock_wait"
+        | "__ulock_wait2"
+        | "posix_spawn"
+        | "fork"
+        | "vfork" => Some(EffectSet::STATE.union(EffectSet::BLOCK)),
+
+        // Process-terminating or image-replacing syscalls (do not return on success).
+        "_exit" | "exit" | "execv" | "execve" => Some(EffectSet::STATE.union(EffectSet::DIVERGE)),
+
+        // Unconditional process abort.
+        "abort" => Some(EffectSet::PANIC.union(EffectSet::STATE).union(EffectSet::DIVERGE)),
+
+        // Heap/VM-allocating C/POSIX/Mach library calls.
+        "malloc"
+        | "calloc"
+        | "realloc"
+        | "free"
+        | "setenv"
+        | "realpath"
+        | "dlopen"
+        | "dlclose"
+        | "host_processor_info"
+        | "posix_spawnattr_init"
+        | "posix_spawnattr_destroy"
+        | "posix_spawn_file_actions_init"
+        | "posix_spawn_file_actions_destroy"
+        | "posix_spawn_file_actions_adddup2"
+        | "sandbox_free_error"
+        | "getpwuid"
+        | "getpwuid_r" => Some(EffectSet::STATE.union(EffectSet::ALLOC)),
+
+        _ => None,
+    }
+}
+
+/// Effect row of a `core::core_arch` / `extern "llvm-intrinsic"` hardware instruction intrinsic by
+/// its declared name (or LLVM `link_name`).
+///
+/// Only strictly known register/ALU/CRC/crypto/SIMD instructions are classified as `PURE`, and
+/// memory-barrier/yield/pause hints as `STATE`; unknown intrinsics return `None` (treated as
+/// [`Unseen::Foreign`], never silently pure; rule 3).
+pub fn core_arch_intrinsic_effect_row(name: &str) -> Option<EffectSet> {
+    match name {
+        // Hardware CRC32 / CRC32C register instructions (aarch64 & x86_64 SSE4.2).
+        "___crc32b"
+        | "___crc32h"
+        | "___crc32w"
+        | "___crc32d"
+        | "___crc32cb"
+        | "___crc32ch"
+        | "___crc32cw"
+        | "___crc32cd"
+        | "__crc32b"
+        | "__crc32h"
+        | "__crc32w"
+        | "__crc32d"
+        | "__crc32cb"
+        | "__crc32ch"
+        | "__crc32cw"
+        | "__crc32cd"
+        | "crc32_32_8"
+        | "crc32_32_16"
+        | "crc32_32_32"
+        | "crc32_64_64"
+        | "_mm_crc32_u8"
+        | "_mm_crc32_u16"
+        | "_mm_crc32_u32"
+        | "_mm_crc32_u64"
+        | "___jcvt" => Some(EffectSet::PURE),
+        n if n.starts_with("llvm.aarch64.crc32")
+            || n.starts_with("llvm.x86.sse42.crc32")
+            || n == "llvm.x86.avx2.pshuf.b"
+            || n == "llvm.x86.ssse3.pshuf.b.128"
+            || n.starts_with("llvm.aarch64.crypto.")
+            || n.starts_with("llvm.x86.aesni.")
+            || n.starts_with("llvm.x86.sha")
+            || n.starts_with("llvm.x86.pclmulqdq") =>
+        {
+            Some(EffectSet::PURE)
+        }
+        // CPU memory barriers, pause, and yield hints touch architectural ordering state but never
+        // allocate, panic, or block.
+        "__isb"
+        | "__dsb"
+        | "__dmb"
+        | "__yield"
+        | "__wfe"
+        | "__wfi"
+        | "__sev"
+        | "__sevl"
+        | "__nop"
+        | "_mm_pause"
+        | "_mm_lfence"
+        | "_mm_sfence"
+        | "_mm_mfence" => Some(EffectSet::STATE),
+        _ => None,
+    }
 }

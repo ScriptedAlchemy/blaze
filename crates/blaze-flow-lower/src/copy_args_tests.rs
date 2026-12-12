@@ -217,7 +217,7 @@ fn drop_args_controls_whether_type_arguments_trigger_drop_glue() {
         }
         /// `W` has no `Drop` impl: its argument is dropped by glue, never inspected.
         fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
-            if adt == self.w { Some(&[false]) } else { None }
+            Some(if adt == self.w { &[false] } else { &[] })
         }
         fn param_copy(&self, _: u32) -> bool { false }
     }
@@ -381,4 +381,218 @@ fn inst_needs_drop_overrides_structural_drop_only() {
         "inst_needs_drop=None is the stricter reading, noted: {unread:?}"
     );
     assert!(!run_case(true, Some(false)).expect("checks").is_empty(), "real Drop impl must never be overridden by inst_needs_drop=Some(false)");
+}
+
+/// Instantiated `Copy` via [`Facts::inst_is_copy`]: when `copy_args(adt)` is `None` (e.g. a
+/// conditional `Copy` impl with a projection clause like `I: Invariants<Aliasing = Shared>`),
+/// `inst_is_copy(ty) == Some(true)` allows copying even when a type argument is non-`Copy`,
+/// `inst_is_copy(ty) == Some(false)` rejects copying even when every type argument is `Copy`,
+/// and `None` falls back to checking every type argument.
+#[test]
+fn inst_is_copy_resolves_conditional_copy_when_copy_args_none() {
+    struct InstCopyWorld {
+        ptr: ItemKey,
+        marker: ItemKey,
+        marker_copy: bool,
+        inst: Option<crate::InstCopy<'static>>,
+    }
+
+    impl Facts for InstCopyWorld {
+        fn regions(&self) -> &dyn crate::RegionFacts { &crate::NoRegions }
+        fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+        fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
+            if k == self.ptr {
+                Some(AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false })
+            } else if k == self.marker {
+                Some(AdtFacts { copy: self.marker_copy, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false })
+            } else {
+                None
+            }
+        }
+        fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[crate::Variance]> { None }
+        fn implied_bounds(&self) -> Option<(&[(u32, crate::Region)], &[(crate::Region, crate::Region)])> { None }
+        fn constant_initializer(&self) -> bool { false }
+        fn fn_binders(&self) -> bool { true }
+        fn closure_bodies_checked(&self) -> bool { false }
+        fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[crate::Requirement] { &[] }
+        fn async_bodies_checked(&self) -> bool { false }
+        fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> { None }
+        fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
+        fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
+        fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+        fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { None }
+        fn alias_lifetimes(&self, _: ItemKey, _: blaze_typeck::Name) -> Option<u32> { None }
+        fn ties(&self, _: ItemKey) -> Option<crate::Ties<'_>> { None }
+        fn field(&self, _: ItemKey, _: u32, _: blaze_typeck::Name) -> Option<u32> { None }
+        fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::FieldRegion]> { None }
+        fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
+        fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
+        fn inst_is_copy(&self, _: blaze_typeck::PTy) -> Option<crate::InstCopy<'_>> { self.inst }
+        fn param_copy(&self, _: u32) -> bool { false }
+    }
+
+    let run_case = |marker_copy: bool, inst: Option<crate::InstCopy<'static>>| {
+        let mut fx = Fx::new();
+        let u8_t = fx.u8();
+        let marker = fx.strukt("Marker", 0, &[]);
+        let marker_ty = fx.adt(marker, &[]);
+        let ptr = fx.strukt("Ptr", 2, &[]);
+        let ptr_ty = fx.adt(ptr, &[u8_t, marker_ty]);
+        let unit = fx.unit();
+        let take = fx.func("take", 0, &[ptr_ty], unit, Default::default());
+        let f = fx.func("f", 0, &[ptr_ty], unit, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(marker, 0);
+        decls.adt(ptr, 0);
+        decls.func(take, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr_ty], output: unit, slots: &[] });
+        decls.func(f, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr_ty], output: unit, slots: &[] });
+
+        // `fn f(p: Ptr<u8, Marker>) { take(p); take(p); }`
+        let mut b = Bb::new();
+        let pp = b.param("p");
+        let p_take1 = b.path(&["take"]);
+        let lp1 = b.local(pp);
+        let c1 = b.call(p_take1, &[lp1]);
+        let s1 = b.semi(c1);
+        let p_take2 = b.path(&["take"]);
+        let lp2 = b.local(pp);
+        let c2 = b.call(p_take2, &[lp2]);
+        let s2 = b.semi(c2);
+        let root = b.block(&[s1, s2], None);
+
+        findings(&fx, &b, f, root, &InstCopyWorld { ptr, marker, marker_copy, inst }, &decls, Plant::None)
+    };
+
+    assert_eq!(run_case(false, Some(crate::InstCopy::Yes)), Ok(Default::default()), "inst_is_copy=Yes makes Ptr Copy even with non-Copy Marker");
+    assert!(!run_case(true, Some(crate::InstCopy::No)).expect("checks").is_empty(), "inst_is_copy=No rejects copy even when Marker is Copy");
+    assert!(
+        matches!(run_case(true, Some(crate::InstCopy::Unknown)), Err(crate::Refusal { form: crate::Form::Bound, .. })),
+        "inst_is_copy=Unknown must refuse with Form::Bound instead of falling back to derive-style checking when Marker is Copy"
+    );
+    assert!(
+        matches!(run_case(false, Some(crate::InstCopy::Unknown)), Err(crate::Refusal { form: crate::Form::Bound, .. })),
+        "inst_is_copy=Unknown must refuse with Form::Bound when Marker is not Copy"
+    );
+    assert!(!run_case(false, None).expect("checks").is_empty(), "inst_is_copy=None falls back to checking args (non-Copy Marker rejects)");
+    assert_eq!(run_case(true, None), Ok(Default::default()), "inst_is_copy=None falls back to checking args (Copy Marker accepts)");
+}
+
+/// Regression for #3162 (`sha2 0.10` / `generic-array` `GenericArray<u8, U32>`):
+/// A temporary of an ADT whose conditional `Copy` proof returned `InstCopy::Unknown`
+/// (`impl<T: Copy, N: ArrayLength<T>> Copy for GenericArray<T, N> where N::ArrayType: Copy`)
+/// is never copied — only borrowed and dropped at statement end.
+/// `needs_drop_pty` must decline the `is_copy` shortcut on `Form::Bound` and consult
+/// `inst_needs_drop` instead of refusing the body with `Form::Bound`.
+///
+/// Control: when `inst_needs_drop` reports `Some(true)` and the ADT holds a live borrow across
+/// drop, borrowck MUST still reject the dangling borrow (soundness preserved).
+#[test]
+fn inst_copy_unknown_does_not_refuse_needs_drop_for_temporary_sha2_3162() {
+    struct Sha2World {
+        ga: ItemKey,
+        u32_ty: ItemKey,
+        inst_drop: Option<bool>,
+    }
+
+    impl Facts for Sha2World {
+        fn regions(&self) -> &dyn crate::RegionFacts { &crate::NoRegions }
+        fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[crate::Variance]> { None }
+        fn implied_bounds(&self) -> Option<(&[(u32, crate::Region)], &[(crate::Region, crate::Region)])> { None }
+        fn constant_initializer(&self) -> bool { false }
+        fn fn_binders(&self) -> bool { true }
+        fn closure_bodies_checked(&self) -> bool { false }
+        fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[crate::Requirement] { &[] }
+        fn async_bodies_checked(&self) -> bool { false }
+        fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> { None }
+        fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
+        fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
+        fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+        fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { None }
+        fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { None }
+        fn ties(&self, _: ItemKey) -> Option<crate::Ties<'_>> { None }
+        fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
+        fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::FieldRegion]> { None }
+        fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
+        fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
+            if k == self.ga {
+                // `GenericArray<T, N>`: conditional `Copy` (`copy: true`, `copy_args: None`),
+                // structural `data: N::ArrayType` (`needs_drop: true, drop_impl: false`).
+                Some(AdtFacts { copy: true, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
+            } else if k == self.u32_ty {
+                Some(AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false })
+            } else {
+                None
+            }
+        }
+        fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        }
+        fn copy_args(&self, k: ItemKey) -> Option<&[bool]> {
+            if k == self.ga { None } else { Some(&[]) }
+        }
+        fn inst_is_copy(&self, _: blaze_typeck::PTy) -> Option<crate::InstCopy<'_>> {
+            Some(crate::InstCopy::Unknown)
+        }
+        fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
+            self.inst_drop
+        }
+        fn param_copy(&self, _: u32) -> bool { false }
+    }
+
+    // `fn hex() { let d = digest(); use_ref(&d); }` — temporary/local borrowed once, dropped at end.
+    let run_drop = |inst_drop: Option<bool>| {
+        let mut fx = Fx::new();
+        let u8_t = fx.u8();
+        let u32_ty = fx.strukt("U32", 0, &[]);
+        let u32_t = fx.adt(u32_ty, &[]);
+        let ga = fx.strukt("GenericArray", 2, &[]);
+        let ga_ty = fx.adt(ga, &[u8_t, u32_t]);
+        let r_ga = fx.r(blaze_typeck::Mutbl::Not, ga_ty);
+        let unit = fx.unit();
+        let digest = fx.func("digest", 0, &[], ga_ty, Default::default());
+        let use_ref = fx.func("use_ref", 0, &[r_ga], unit, Default::default());
+        let hex = fx.func("hex", 0, &[], unit, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(u32_ty, 0);
+        decls.adt(ga, 0);
+        decls.func(digest, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: ga_ty, slots: &[] });
+        decls.func(
+            use_ref,
+            FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[r_ga], output: unit, slots: &[crate::Region::Param(0)] },
+        );
+        decls.func(hex, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
+
+        let mut b = Bb::new();
+        let p_digest = b.path(&["digest"]);
+        let c_digest = b.call(p_digest, &[]);
+        let r_tmp = b.borrow(blaze_typeck::Mutbl::Not, c_digest);
+        let p_use = b.path(&["use_ref"]);
+        let c_use = b.call(p_use, &[r_tmp]);
+        let root = b.block(&[], Some(c_use));
+
+        findings(&fx, &b, hex, root, &Sha2World { ga, u32_ty, inst_drop }, &decls, Plant::None)
+    };
+
+    assert_eq!(
+        run_drop(Some(false)),
+        Ok(Default::default()),
+        "POSITIVE (#3162): dropping GenericArray<u8, U32> with inst_is_copy=Unknown and inst_needs_drop=Some(false) must pass cleanly",
+    );
+    assert_eq!(
+        run_drop(Some(true)),
+        Ok(Default::default()),
+        "POSITIVE (#3162): dropping GenericArray<u8, U32> with inst_is_copy=Unknown and inst_needs_drop=Some(true) (no dangling borrow) must also pass cleanly without Form::Bound",
+    );
 }

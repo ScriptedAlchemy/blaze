@@ -20,7 +20,118 @@ use crate::{
 pub(crate) const HOST_OS: Os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux };
 
 /// What the tests emit for: this host (Armv8.1+ with FEAT_LSE).
-pub(crate) const ISA: Isa = Isa { lse: true, os: HOST_OS };
+pub(crate) const ISA: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: HOST_OS };
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
+    use blaze_launch_rt::exec::Executable;
+    use blaze_own::Alloc;
+    use blaze_tier::{Machine, Named, Names, Outside, RoutinePlaces};
+    use crate::{EmitProfile, emit_opt_record_with_profile};
+
+    struct Nameless;
+    impl Names for Nameless {
+        fn name(&self, _: Outside) -> Option<Named<'_>> { None }
+        fn routines(&self) -> RoutinePlaces { RoutinePlaces::NONE }
+    }
+
+    const MASK: u64 = 0x00ff_ffff_ffff_ffff;
+    let alloc = Alloc::global();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let raw = b.param(Ty::I64);
+    let shift = b.iconst(Ty::I64, 56);
+    let tag = b.binary(Op::Lshr, Flags::NONE, raw, shift);
+    let mask = b.iconst(Ty::I64, MASK.into());
+    let masked = b.binary(Op::And, Flags::NONE, raw, mask);
+    let ptr = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, masked);
+    let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+    let offset = b.iconst(Ty::I64, u128::from((-8i64).cast_unsigned()));
+    let next = b.ptr_add(Flags::NONE, ptr, offset);
+    b.store(Flags::NONE, tag, next, 16, MemAttrs::aligned(3));
+    b.ret(&[value]);
+    let deref = b.finish_checked().unwrap();
+
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let raw = b.param(Ty::PTR);
+    let want = b.param(Ty::PTR);
+    let out = b.param(Ty::PTR);
+    let bits = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, raw);
+    let mask = b.iconst(Ty::I64, MASK.into());
+    let masked = b.binary(Op::And, Flags::NONE, mask, bits);
+    let ptr = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, masked);
+    let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+    b.store(Flags::NONE, ptr, out, 0, MemAttrs::aligned(3));
+    let same = b.icmp(IntCond::Eq, ptr, want);
+    let result = b.convert(Op::Zext, Flags::NONE, Ty::I64, same);
+    let result = b.binary(Op::Add, Flags::NONE, result, value);
+    b.ret(&[result]);
+    let compare = b.finish_checked().unwrap();
+
+    let machine = Machine {
+        arch: crate::Arch::Arm64,
+        os: if cfg!(target_os = "macos") { blaze_tier::Os::MacOs } else { blaze_tier::Os::Linux },
+        features: Machine::LSE,
+    };
+    assert!(crate::tpde_a64::supports_tpde_stream(deref.view()));
+    assert!(crate::tpde_a64::supports_tpde_stream(compare.view()));
+    let count = |code: &[u8], encoding| {
+        code.chunks_exact(4).filter(|word| {
+            u32::from_le_bytes((*word).try_into().unwrap()) & !0x3ff == encoding
+        }).count()
+    };
+    let deref = blaze_lir::verify(deref.view()).unwrap();
+    let compare = blaze_lir::verify(compare.view()).unwrap();
+    let profiled = |func, profile| {
+        emit_opt_record_with_profile(func, &Nameless, &RoutinePlaces::NONE, machine, profile, &[], alloc).unwrap().0
+    };
+    let tpde = |func| {
+        crate::opt::misel::emit_tpde_stream_a64(func, &Nameless, machine, crate::CallMode::GotSlot, alloc).unwrap().0
+    };
+    let cell = |func| crate::emit_record(func, &Nameless, &RoutinePlaces::NONE, ISA, alloc).unwrap().0;
+    for (tier, deref, compare) in [
+        ("TPDE", tpde(deref), tpde(compare)),
+        ("Fast", profiled(deref, EmitProfile::Fast), profiled(compare, EmitProfile::Fast)),
+        ("Opt", profiled(deref, EmitProfile::Opt), profiled(compare, EmitProfile::Opt)),
+        ("Cell", cell(deref), cell(compare)),
+    ] {
+        for record in [&deref, &compare] {
+            assert!(record.relocs.is_empty() && record.words.is_empty() && record.relro.is_empty(), "{tier}");
+        }
+        assert_eq!(count(&deref.code, enc::lsr_imm(0, 0, 56)), 1, "{tier} LSR");
+        assert_eq!(count(&deref.code, enc::and_imm(0, 0, 1, 0, 55)), 0, "{tier} dereference mask");
+        assert_eq!(count(&compare.code, enc::and_imm(0, 0, 1, 0, 55)), 1, "{tier} comparison mask");
+        let deref = Executable::new(&deref.code, 0).unwrap();
+        let compare = Executable::new(&compare.code, 0).unwrap();
+        // SAFETY: these are the verified AAPCS64 bodies above, with no external relocations.
+        // Both pointer and integer arguments occupy one 64-bit AAPCS64 general register.
+        let deref: extern "C" fn(u64) -> u64 = unsafe { deref.as_fn() };
+        let compare: extern "C" fn(*const u64, *const u64, *mut *const u64) -> u64 = unsafe { compare.as_fn() };
+        let mut words = [42u64, 0];
+        let base = words.as_mut_ptr();
+        let tagged = (base as u64) | (17 << 56);
+        assert_eq!(deref(tagged), 42);
+        assert_eq!(words, [42, 17]);
+        let mut out = core::ptr::null();
+        let tagged_ptr = tagged as *const u64;
+        assert_eq!(compare(tagged_ptr, base, &raw mut out), 43);
+        assert_eq!(out, base.cast_const());
+        assert_eq!(compare(tagged_ptr, core::ptr::null(), &raw mut out), 42);
+    }
+}
 
 /// The forms, each against the word `clang -c -arch arm64` assembles for it (the text in the
 /// comment), and the patched fields against the assembler's PC-relative words.
@@ -180,6 +291,7 @@ pub(crate) fn emitted_for(view: View<'_>, via: &[Via], isa: Isa) -> Result<Code<
     emit(blaze_lir::verify(view).expect("the test's function is LIR"), via, isa, &mut code)?;
     // Every function the tests emit is also built as a code record and checked: no literal
     // word left, a round trip, equal bytes twice (record_tests.rs).
+    #[cfg(target_arch = "aarch64")]
     crate::record_tests::holds(view, isa);
     Ok(code)
 }
@@ -229,7 +341,7 @@ pub(crate) const fn mask(bits: u32) -> u64 {
 pub(crate) mod run {
     use std::alloc::Global;
 
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
 
     use crate::{Code, Fixup, RelocTo};
 
@@ -404,8 +516,6 @@ fn arithmetic_agrees_with_the_evaluator() {
     }
 }
 
-/// `sum(n) = 1 + 2 + .. + n`, a loop through block parameters.
-#[cfg(target_arch = "aarch64")]
 /// `uninit` is no code: its cell is left as it is (the walk makes one for a match arm with no
 /// value, as in `from_residual`'s uninhabited `Ok(Infallible)`).
 #[cfg(target_arch = "aarch64")]
@@ -429,6 +539,7 @@ fn uninit_emits_nothing() {
     assert_eq!(run::call(&exec, [41, 0, 0, 0]), 42);
 }
 
+/// `sum(n) = 1 + 2 + .. + n`, a loop through block parameters.
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn a_loop_sums() {

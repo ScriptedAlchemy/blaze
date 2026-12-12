@@ -33,7 +33,7 @@ const DOC: &str = r#"untyped: the function signatures whose error is untyped onl
                       whole from other crates as they stood at the base, less those moved out,
                       and no moved file holds more than it did (CI)
               write   write the list from the tree as it is
-              findings  print every site as a `blaze_script::finding` document (for `advise`)
+              findings  print every site as a `blaze_script::finding` document
     root      the checkout (".")
     base      the commit the change is against, or null: its list (`git show`) holds every
               row down, and the lines added since it (`git diff --unified=0`) name a crate's
@@ -235,7 +235,7 @@ impl Kind {
         }
     }
 
-    /// The kind as a finding (`blaze_script::finding`), for `advise`.
+    /// The kind as a finding (`blaze_script::finding`).
     const fn finding(self) -> finding::Kind {
         finding::Kind { name: self.name(), label: self.what(), rule: "19 errors-name-the-thing", instead: self.instead(), mechanical: false }
     }
@@ -1138,10 +1138,9 @@ fn selftest(tests: &Tests) {
     println!("{SCRIPT} selftest: ok");
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub(crate) fn run_cli(args: &[String]) {
     let tests = Tests::new(SCRIPT);
-    match args.as_slice() {
+    match args {
         [one] if one == "selftest" => selftest(&tests),
         [one] => main_with(&tests, &input::parse::<Args>(one, SCRIPT)),
         _ => {
@@ -1149,6 +1148,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli(&args);
 }
 
 #[cfg(test)]

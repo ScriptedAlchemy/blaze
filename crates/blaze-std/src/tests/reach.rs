@@ -1,4 +1,4 @@
-//! Every reach outside the program's memory goes through the driver (docs/v2/plan/design/std.md,
+//! Every reach outside the program's memory goes through the driver (docs/plan/design/std.md,
 //! "Every reach goes through the driver"): no file of the crate but the driver's backends names
 //! a system call or a std function that reaches the system. A text check, so it sees names, not
 //! calls: what it cannot see is listed on [`REACHES`].
@@ -69,6 +69,8 @@ fn allowed(file: &str, reach: &str) -> bool {
         // `local.rs`: compile-time `const _` assertion checking `SOCKET_PATH_MOST == sockaddr_un::ZERO.sun_path.len()`;
         // a pure layout check, not a runtime syscall.
         || (file == "local.rs" && reach == "blaze_sys::")
+        // `fs/probe.rs`: thin runtime mount probe calling safe `blaze-sys` `fstatfs`/`open` once per mount root.
+        || (file == "fs/probe.rs" && reach == "blaze_sys::")
 }
 
 /// Files that are tests, which run on the host's std and are not the program: `tests.rs`,

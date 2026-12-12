@@ -200,6 +200,8 @@ unsafe extern "C" fn launch<T>(frame: *const u8) -> i32 {
 /// holds the [`FRAME`] words [`start_on_stack`] writes; anything else is undefined.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
+#[blaze::noalloc(trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
+#[blaze::nopanic(trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
     core::arch::naked_asm!(
         "mov rax, r9",
@@ -228,6 +230,8 @@ unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, 
 /// As x86-64's.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
+#[blaze::noalloc(trusted = "raw vfork/clone system call trampoline: kernel runs on its own stack and invokes the caller-provided noalloc child entry")]
+#[blaze::nopanic(trusted = "raw vfork/clone system call trampoline: returns a register value to parent or exits child via exit_group, never panicking")]
 unsafe extern "C" fn vfork_call(_a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _nr: usize) -> usize {
     core::arch::naked_asm!(
         "mov x8, x5",
@@ -286,8 +290,9 @@ pub unsafe fn start_on_stack<T>(
     // which this call borrows mutably; `sp` is 16-aligned, so the word at `sp` and the
     // `Launch<T>` at `sp + 16` (align 8) are aligned. Plain writes of initialized values into
     // uninitialized bytes.
+    let launch_fn: unsafe extern "C" fn(*const u8) -> i32 = launch::<T>;
     unsafe {
-        sp.cast::<usize>().write((launch::<T> as unsafe extern "C" fn(*const u8) -> i32) as usize);
+        sp.cast::<usize>().write((launch_fn as *const ()).expose_provenance());
         sp.add(16).cast::<Launch<T>>().write(Launch { entry, arg: core::ptr::from_mut(arg) });
     }
     let sp_addr = sp.expose_provenance();

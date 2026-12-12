@@ -34,10 +34,12 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use blaze_core::Mapping;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
-use blaze_int::Int;
+use blaze_int::{Int, Narrowed};
 use blaze_keyed::store::ENTRY;
 use blaze_mem::{Kept, Tag as MemTag};
 use blaze_own::{Arc, Share, Vec};
+
+use crate::elias_fano::EliasFano;
 
 use super::format::{Root, Segment};
 use super::par::Par;
@@ -78,6 +80,7 @@ pub(crate) const VERSION: u32 = 1;
 /// Fixed record header size in bytes (16-byte aligned).
 pub(crate) const RECORD_HEADER: usize = 48;
 const RECORD_HEADER_U64: u64 = 48;
+const RECORD_ALIGN: u64 = 16;
 
 /// Size of one cache-line Bloom block in bytes (512 bits = 8 x u64).
 pub(crate) const BLOCK_BYTES: usize = 64;
@@ -256,7 +259,7 @@ impl BloomBuilder {
     /// bouncing across 128 cores), hashes and buckets keys in parallel via `par.map_range`, and
     /// sets bits per partition via `par.for_each_mut_chunks`, producing 100% byte-identical Bloom
     /// bytes and CRC-32C to serial [`BloomBuilder`] (Rule 25).
-    #[allow(dead_code, reason = "wired into plain/core.rs right after SOTA-v10 merges")]
+    #[cfg(test)]
     pub(crate) fn build_par<P: Par, A: core::alloc::Allocator + Copy>(
         keys: &[[u8; 32]],
         digest: &ContentId,
@@ -275,7 +278,6 @@ impl BloomBuilder {
 
     /// Parallel zero-contention Bloom builder with caller-chosen `bits_per_key` and random-access
     /// `key_at` lookup (avoids copying keys out of `&[Entry]` during segment commits).
-    #[allow(dead_code, reason = "wired into plain/core.rs right after SOTA-v10 merges")]
     pub(crate) fn build_par_from<P: Par, A: core::alloc::Allocator + Copy>(
         count: usize,
         key_at: impl Fn(usize) -> [u8; 32] + Sync,
@@ -471,10 +473,9 @@ fn segment_id_of(digest: &ContentId) -> u64 {
 
 /// One segment's filter entry inside [`BloomIndex`].
 enum BloomSlot {
-    /// Located in `BloomIndex::mapping` at `offset..offset + RECORD_HEADER + blocks * BLOCK_BYTES`.
+    /// Located by the same ordinal as its verification state in the sorted offset table.
     Mapped {
         digest: ContentId,
-        offset: usize,
         blocks: u32,
         crc: u32,
         state_idx: u32,
@@ -493,7 +494,26 @@ enum BloomSlot {
 /// filters for segments that are never probed.
 pub(crate) struct BloomMapped {
     map: Mapping,
-    states: Arc<Vec<AtomicU8, Kept>, Kept>,
+    slots: Arc<MappedSlots, Kept>,
+}
+
+struct MappedSlots {
+    offsets: EliasFano<Kept>,
+    states: Vec<AtomicU8, Kept>,
+}
+
+impl MappedSlots {
+    fn record<'a>(&self, bytes: &'a [u8], index: u32, blocks: u32) -> Option<(&'a [u8], &AtomicU8)> {
+        let index = index.widen_to::<usize>();
+        let offset = self.offsets.as_view().select(index)?.checked_mul(RECORD_ALIGN)?;
+        let offset = match offset.narrow::<usize>() {
+            Ok(offset) => offset,
+            Err(Narrowed { .. }) => return None,
+        };
+        let body = blocks.widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
+        let end = offset.checked_add(RECORD_HEADER)?.checked_add(body)?;
+        Some((bytes.get(offset..end)?, self.states.get(index)?))
+    }
 }
 
 /// Read-only, `Send + Sync`, zero-copy handle to a single segment Bloom filter, carried
@@ -501,7 +521,6 @@ pub(crate) struct BloomMapped {
 /// while verifying each mapped record's CRC lazily once on first probe.
 pub(crate) enum BloomRef {
     Mapped {
-        offset: usize,
         blocks: u32,
         crc: u32,
         state_idx: u32,
@@ -518,20 +537,11 @@ impl BloomRef {
     #[inline]
     pub(crate) fn may_contain(&self, shared: Option<&BloomMapped>, key: &[u8; 32]) -> bool {
         match self {
-            BloomRef::Mapped { offset, blocks, crc, state_idx, trust_corrupt } => {
+            BloomRef::Mapped { blocks, crc, state_idx, trust_corrupt } => {
                 let Some(shared) = shared else {
                     return true;
                 };
-                let Some(body_len) = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES) else {
-                    return true;
-                };
-                let Some(end) = offset.checked_add(RECORD_HEADER).and_then(|it| it.checked_add(body_len)) else {
-                    return true;
-                };
-                let Some(record) = shared.map.bytes().get(*offset..end) else {
-                    return true;
-                };
-                let Some(slot_state) = shared.states.get((*state_idx).widen_to::<usize>()) else {
+                let Some((record, slot_state)) = shared.slots.record(shared.map.bytes(), *state_idx, *blocks) else {
                     return true;
                 };
                 let state = slot_state.load(Ordering::Relaxed);
@@ -567,7 +577,7 @@ impl BloomRef {
 pub(crate) struct BloomIndex {
     mapping: Option<Mapping>,
     /// Shared per-slot atomic verification states for mapped records (1 allocation per open).
-    states: Option<Arc<Vec<AtomicU8, Kept>, Kept>>,
+    slots: Option<Arc<MappedSlots, Kept>>,
     /// Keyed by segment `id` (`u64::from_le_bytes(digest[0..8])`).
     entries: Map<u64, BloomSlot, BuildKeyHasher, Kept>,
     /// Total file size of the mapped `bloom` file when loaded (for dead-byte compaction heuristic).
@@ -578,7 +588,7 @@ impl BloomIndex {
     pub(crate) fn new() -> BloomIndex {
         BloomIndex {
             mapping: None,
-            states: None,
+            slots: None,
             entries: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: BLOOM_ALLOC, capacity: None }),
             mapped_bytes: 0,
         }
@@ -588,20 +598,21 @@ impl BloomIndex {
     pub(crate) fn set_mapping(&mut self, map: Mapping) {
         self.mapped_bytes = map.bytes().len().widen_to::<u64>();
         self.mapping = Some(map);
+        self.slots = None;
     }
 
     /// How many mapped records are marked [`STATE_CORRUPT`] (their CRC failed at a first probe,
     /// by any reader): a read of the states alone, so the once-only mark each probe sets stays
     /// as it is and nothing here is a second write.
     pub(crate) fn corrupt(&self) -> u32 {
-        let Some(states) = self.states.as_ref() else { return 0 };
-        let marked = states.iter().filter(|state| state.load(Ordering::Relaxed) == STATE_CORRUPT).count();
+        let Some(slots) = self.slots.as_ref() else { return 0 };
+        let marked = slots.states.iter().filter(|state| state.load(Ordering::Relaxed) == STATE_CORRUPT).count();
         marked.saturate::<u32>()
     }
 
     /// Returns a shared handle to the mapped `bloom` file and verification states for `Snapshot`.
     pub(crate) fn shared_mapped(&self) -> Option<BloomMapped> {
-        Some(BloomMapped { map: self.mapping.as_ref()?.share(), states: self.states.as_ref()?.share() })
+        Some(BloomMapped { map: self.mapping.as_ref()?.share(), slots: self.slots.as_ref()?.share() })
     }
 
     /// Walks framed headers in the mapped `bloom` file in O(records + segments + roots) (touching
@@ -612,6 +623,8 @@ impl BloomIndex {
         let Some(map) = self.mapping.as_ref() else {
             return;
         };
+        // Mapped ordinals belong to this particular scan. Owned filters have no ordinal.
+        self.entries.retain(|_, slot| matches!(slot, BloomSlot::Owned { .. }));
         let bytes = map.bytes();
         let expected = segments.len().saturating_add(roots.len());
         if expected > 0 {
@@ -645,6 +658,7 @@ impl BloomIndex {
             None
         };
         let mut states = Vec::with_capacity_in(segments.len().saturating_add(roots.len()), BLOOM_ALLOC);
+        let mut offsets = Vec::with_capacity_in(expected, BLOOM_ALLOC);
         let mut at = 0usize;
         while at < bytes.len() {
             let Some(hdr) = parse_header(bytes, at) else {
@@ -668,11 +682,11 @@ impl BloomIndex {
                 let state_idx = states.len().saturate::<u32>();
                 if state_idx != u32::MAX {
                     states.push(AtomicU8::new(STATE_UNVERIFIED));
+                    offsets.push(at.widen_to::<u64>() / RECORD_ALIGN);
                     self.entries.insert(
                         id,
                         BloomSlot::Mapped {
                             digest: hdr.digest,
-                            offset: at,
                             blocks: hdr.blocks,
                             crc: hdr.crc,
                             state_idx,
@@ -684,7 +698,8 @@ impl BloomIndex {
         }
         drop(by_seg_id);
         drop(root_digests);
-        self.states = Some(Arc::new_in(states, BLOOM_ALLOC));
+        let offsets = EliasFano::encode(&offsets, BLOOM_ALLOC).expect("mapped Bloom record offsets are sorted and fit");
+        self.slots = Some(Arc::new_in(MappedSlots { offsets, states }, BLOOM_ALLOC));
     }
 
     /// Inserts a newly built framed record (from a commit, merge, or root bloom in this process)
@@ -739,23 +754,14 @@ impl BloomIndex {
             return true;
         };
         match slot {
-            BloomSlot::Mapped { digest, offset, blocks, crc, state_idx } => {
+            BloomSlot::Mapped { digest, blocks, crc, state_idx } => {
                 if *digest != seg.digest {
                     return true;
                 }
                 let Some(map) = self.mapping.as_ref() else {
                     return true;
                 };
-                let Some(slot_state) = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>())) else {
-                    return true;
-                };
-                let Some(body_len) = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES) else {
-                    return true;
-                };
-                let Some(end) = offset.checked_add(RECORD_HEADER).and_then(|it| it.checked_add(body_len)) else {
-                    return true;
-                };
-                let Some(record) = map.bytes().get(*offset..end) else {
+                let Some((record, slot_state)) = self.slots.as_ref().and_then(|slots| slots.record(map.bytes(), *state_idx, *blocks)) else {
                     return true;
                 };
                 let state = slot_state.load(Ordering::Relaxed);
@@ -795,15 +801,15 @@ impl BloomIndex {
     pub(crate) fn snapshot_ref(&self, seg: &Segment, trust_corrupt: bool) -> Option<BloomRef> {
         let slot = self.entries.get(&seg.id)?;
         match slot {
-            BloomSlot::Mapped { digest, offset, blocks, crc, state_idx } => {
+            BloomSlot::Mapped { digest, blocks, crc, state_idx } => {
                 if *digest != seg.digest {
                     return None;
                 }
-                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
+                let slot_state = self.slots.as_ref()?.states.get((*state_idx).widen_to::<usize>())?;
                 if !trust_corrupt && slot_state.load(Ordering::Relaxed) == STATE_CORRUPT {
                     return None;
                 }
-                Some(BloomRef::Mapped { offset: *offset, blocks: *blocks, crc: *crc, state_idx: *state_idx, trust_corrupt })
+                Some(BloomRef::Mapped { blocks: *blocks, crc: *crc, state_idx: *state_idx, trust_corrupt })
             }
             BloomSlot::Owned { digest, blocks, record } => {
                 if *digest != seg.digest {
@@ -826,15 +832,12 @@ impl BloomIndex {
         let id = segment_id_of(want);
         let slot = self.entries.get(&id)?;
         let (body, blocks) = match slot {
-            BloomSlot::Mapped { digest, offset, blocks, crc, state_idx } => {
+            BloomSlot::Mapped { digest, blocks, crc, state_idx } => {
                 if digest != want {
                     return None;
                 }
                 let map = self.mapping.as_ref()?;
-                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
-                let body_len = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
-                let end = offset.checked_add(RECORD_HEADER)?.checked_add(body_len)?;
-                let record = map.bytes().get(*offset..end)?;
+                let (record, slot_state) = self.slots.as_ref()?.record(map.bytes(), *state_idx, *blocks)?;
                 let state = slot_state.load(Ordering::Relaxed);
                 if state != STATE_VALID {
                     if state == STATE_CORRUPT {
@@ -867,15 +870,12 @@ impl BloomIndex {
         let id = segment_id_of(want);
         let slot = self.entries.get(&id)?;
         match slot {
-            BloomSlot::Mapped { digest, offset, blocks, crc, state_idx } => {
+            BloomSlot::Mapped { digest, blocks, crc, state_idx } => {
                 if digest != want {
                     return None;
                 }
                 let map = self.mapping.as_ref()?;
-                let slot_state = self.states.as_ref().and_then(|s| s.get((*state_idx).widen_to::<usize>()))?;
-                let body_len = (*blocks).widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
-                let end = offset.checked_add(RECORD_HEADER)?.checked_add(body_len)?;
-                let record = map.bytes().get(*offset..end)?;
+                let (record, slot_state) = self.slots.as_ref()?.record(map.bytes(), *state_idx, *blocks)?;
                 let state = slot_state.load(Ordering::Relaxed);
                 if state != STATE_VALID {
                     if state == STATE_CORRUPT {
@@ -919,9 +919,9 @@ impl BloomIndex {
             BloomSlot::Mapped { digest, state_idx, .. } => {
                 digest == want
                     && self
-                        .states
+                        .slots
                         .as_ref()
-                        .and_then(|s| s.get((*state_idx).widen_to::<usize>()))
+                        .and_then(|slots| slots.states.get((*state_idx).widen_to::<usize>()))
                         .is_some_and(|st| st.load(Ordering::Relaxed) != STATE_CORRUPT)
             }
             BloomSlot::Owned { digest, .. } => digest == want,
@@ -985,6 +985,41 @@ impl BloomIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elias_fano_mapped_bloom_index_locates_sparse_records() {
+        let mut bytes = Vec::new_in(BLOOM_ALLOC);
+        let mut roots = Vec::new_in(BLOOM_ALLOC);
+        let mut records = Vec::new_in(BLOOM_ALLOC);
+        for i in 0..512u32 {
+            let key = ContentId::of("bloom offset test", &i.to_le_bytes());
+            let digest = root_bloom_digest(&key);
+            let mut builder = BloomBuilder::new(1);
+            builder.insert(&key.0);
+            let record = builder.finish(&digest);
+            let at = bytes.len();
+            bytes.extend_from_slice(&record);
+            if i % 2 == 0 {
+                roots.push(Root { name: String::new(), key, generation: 1, expires_ns: u64::MAX, fifo: Default::default() });
+                records.push((digest, at..bytes.len()));
+            }
+        }
+        let mut index = BloomIndex::new();
+        index.set_mapping(Mapping::copy(&bytes));
+        index.index_manifest(&[], &roots);
+        let slots = index.slots.as_ref().unwrap();
+        assert!(slots.offsets.as_bytes().len() * 8 <= records.len() * 2);
+        for (digest, range) in &records {
+            assert_eq!(index.raw_record_digest(digest), Some(&bytes[range.clone()]));
+        }
+
+        // The second scan renumbers every ordinal, including verification states.
+        index.index_manifest(&[], &roots[1..]);
+        assert!(index.raw_record_digest(&records[0].0).is_none());
+        for (digest, range) in &records[1..] {
+            assert_eq!(index.raw_record_digest(digest), Some(&bytes[range.clone()]));
+        }
+    }
 
     #[test]
     fn previous_bloom_version_is_ignored() {
@@ -1064,6 +1099,7 @@ mod tests {
             index_at: 0,
             count: 1,
             namespace: crate::plain::Namespace::LOCAL,
+            temperature: crate::plain::Temperature::Warm,
             generation: 1,
             boot: 1,
             local: true,

@@ -11,12 +11,12 @@
 //! `.github/scripts/land.py` will neither open nor merge a pull request without it. The quote's
 //! format is defined here once: `land.py` asks this script (`verify`) and never reads it itself.
 //!
-//! Each project is built in a copy of its fixture (harness/v2/versus/<name>: the manifest and
+//! Each project is built in a copy of its fixture (harness/versus/<name>: the manifest and
 //! lock files; the source is written here) under a fresh `HOME`, and each step is one
 //! child process run with an environment built from nothing, under a deadline at which its
 //! whole process group is killed (`blaze_script::child`): a hang ends as `TIMEOUT`, never as a
 //! hang of this script. A step that fails is reported with what makes it debuggable without a
-//! rerun (its output's tail, the daemon's `serve.log`, the tail of its `.blaze/v2/profile.txt`), and
+//! rerun (its output's tail, the daemon's `serve.log`, the tail of its `.blaze/profile.txt`), and
 //! the steps after it run only where they still mean something; nothing is retried.
 
 #![feature(allocator_api)]
@@ -31,7 +31,7 @@ A run (the quote on standard output and in <work>/quote.txt; what went wrong on 
 
     blaze     the blaze binary under test (the thin `blaze`, its engine beside it), required
     work      a directory the run may create and delete: absent or empty, required
-    projects  which fixtures of harness/v2/versus, of "hello" and "six" (["hello"])
+    projects  which fixtures of harness/versus, of "hello" and "six" (["hello"])
     tree      the checkout the binary was built from, whose tree the quote names (".")
 
 Per project, in a fresh HOME seeded with the pinned toolchain shelf, each step one child under
@@ -89,7 +89,7 @@ const HEADER: &str = "blaze-smoke 2";
 /// The fixtures a run may smoke, each a directory of [`FIXTURES`].
 const PROJECTS: [&str; 2] = ["hello", "six"];
 /// Where the fixtures' manifests and lock files are, in the checkout.
-const FIXTURES: &str = "harness/v2/versus";
+const FIXTURES: &str = "harness/versus";
 /// The files of a fixture copied into its project, when the fixture has them.
 const FIXTURE_FILES: [&str; 3] = ["Cargo.toml", "Cargo.lock", "blaze.lock"];
 
@@ -530,6 +530,36 @@ fn one_test_passed(output: &str) -> bool {
     output.lines().any(|line| line.starts_with("test result: ok. ran 1: 1 passed, 0 failed; 0 reused from kept results;"))
 }
 
+/// The checkout `.blaze/` trace files archived beside each step's `.out`/`.err` logs so later
+/// steps do not overwrite earlier profiles (notably `hello cold`).
+const STEP_TRACES: [(&str, &str); 2] = [
+    (blaze_paths::checkout::PROFILE, blaze_paths::checkout::names::PROFILE),
+    (blaze_paths::checkout::START, blaze_paths::checkout::names::START),
+];
+
+/// `<log>.<name>`, e.g. `logs/hello-cold.profile.txt` for `log = logs/hello-cold` and
+/// `name = "profile.txt"`.
+fn archived_trace_path(log: &Path, name: &str) -> PathBuf {
+    let mut path = OsString::with_capacity(log.as_os_str().len() + 1 + name.len());
+    path.push(log);
+    path.push(".");
+    path.push(name);
+    PathBuf::from(path)
+}
+
+/// Copies the project's `.blaze/profile.txt` and `.blaze/start.txt` (when present) beside `log`
+/// so later steps in the same checkout directory do not overwrite earlier steps' profiles.
+fn archive_step_traces(dir: &Path, log: &Path) -> Result<(), String> {
+    for (rel, name) in STEP_TRACES {
+        let src = dir.join(rel);
+        if src.is_file() {
+            let dst = archived_trace_path(log, name);
+            std::fs::copy(&src, &dst).map_err(|e| format!("could not archive {} to {}: {e}", src.display(), dst.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// What every step of the run shares.
 struct Smoke {
     blaze: PathBuf,
@@ -552,8 +582,8 @@ impl Smoke {
     }
 
     fn prepare_home(&self, home: &Path) -> Result<(), String> {
-        use blaze_toolchain::{PINNED, ToolchainView};
-        let shelf = Path::new(".blaze/v2/toolchain");
+        use blaze_toolchain::{PINNED, ToolchainView, shelf::HOME_SHELF};
+        let shelf = Path::new(HOME_SHELF);
         let source = Path::new(&self.home_dir).join(shelf);
         let dest = home.join(shelf);
         std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
@@ -606,11 +636,16 @@ impl Smoke {
             _ => &["run"],
         };
         let log = self.log(project, step.word());
-        let ran = child::run_logged(&self.argv(words), dir, &self.env(home), &log, step.limit());
-        let measured = match ran {
+        let ran = match child::run_logged(&self.argv(words), dir, &self.env(home), &log, step.limit()) {
+            Ok(ended) => ended,
             Err(why) => return (Outcome::Failed(why), None),
-            Ok(Ended::TimedOut { after }) => return (Outcome::TimedOut(after), Some(after)),
-            Ok(Ended::Exited(measured)) => measured,
+        };
+        if let Err(why) = archive_step_traces(dir, &log) {
+            eprintln!("{SCRIPT}: {project} {}: {why}", step.word());
+        }
+        let measured = match ran {
+            Ended::TimedOut { after } => return (Outcome::TimedOut(after), Some(after)),
+            Ended::Exited(measured) => measured,
         };
         let wall = Duration::from_nanos(measured.wall_ns);
         let outcome = match measured.status {
@@ -653,7 +688,7 @@ impl Smoke {
     }
 
     /// What makes a failed step debuggable without a rerun, on standard error: the tails of
-    /// its output, of the daemon's log, and of the command's profile (`.blaze/v2/profile.txt`).
+    /// its output, of the daemon's log, and of the command's profile (`.blaze/profile.txt`).
     fn diagnose(&self, project: &str, step: Step, dir: &Path, home: &Path) {
         let log = self.log(project, step.word());
         for ext in ["err", "out"] {
@@ -661,12 +696,12 @@ impl Smoke {
             eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), path.display());
             print_tail(&path);
         }
-        let serve = home.join("v2").join("serve.log");
+        let serve = home.join("serve.log");
         if serve.is_file() {
             eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), serve.display());
             print_tail(&serve);
         }
-        let profile = dir.join(".blaze").join("v2").join("profile.txt");
+        let profile = dir.join(blaze_paths::checkout::PROFILE);
         eprintln!("{SCRIPT}: {project} {}: the last {TAIL} lines of {}:", step.word(), profile.display());
         print_tail(&profile);
     }
@@ -1002,5 +1037,37 @@ mod tests {
         assert!(source("hello", 1, true).starts_with(COMMENT_LINE) && source("hello", 1, true).contains("+ 1\n"));
         assert_eq!(tenths(Duration::from_millis(31_249)), 312);
         assert_eq!(tenths_text(Duration::from_secs(180)), "180.0");
+    }
+
+    #[test]
+    fn step_traces_are_archived_before_later_steps_overwrite_them() {
+        let tmp = blaze_script::TempDir::new("smoke-traces-").expect("temp dir");
+        let project = tmp.path().join("hello");
+        let logs = tmp.path().join("logs");
+        let blaze_dir = project.join(blaze_paths::checkout::STATE);
+        std::fs::create_dir_all(&blaze_dir).expect("create .blaze dir");
+        std::fs::create_dir_all(&logs).expect("create logs dir");
+
+        let profile = project.join(blaze_paths::checkout::PROFILE);
+        let start = project.join(blaze_paths::checkout::START);
+        std::fs::write(&profile, "cold profile\n").expect("write cold profile");
+        std::fs::write(&start, "cold start\n").expect("write cold start");
+        assert_eq!(archive_step_traces(&project, &logs.join("hello-cold")), Ok(()));
+
+        // A later step overwrites `.blaze/profile.txt` and has no `.blaze/start.txt`.
+        std::fs::write(&profile, "no-op profile\n").expect("write no-op profile");
+        std::fs::remove_file(&start).expect("remove start");
+        assert_eq!(archive_step_traces(&project, &logs.join("hello-no-op")), Ok(()));
+
+        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.profile.txt")).expect("read cold profile"), "cold profile\n");
+        assert_eq!(std::fs::read_to_string(logs.join("hello-cold.start.txt")).expect("read cold start"), "cold start\n");
+        assert_eq!(std::fs::read_to_string(logs.join("hello-no-op.profile.txt")).expect("read no-op profile"), "no-op profile\n");
+        assert!(!logs.join("hello-no-op.start.txt").exists());
+
+        // A step that produced neither file is not an error.
+        let empty = tmp.path().join("empty");
+        assert_eq!(archive_step_traces(&empty, &logs.join("hello-check")), Ok(()));
+        assert!(!logs.join("hello-check.profile.txt").exists());
+        assert!(!logs.join("hello-check.start.txt").exists());
     }
 }

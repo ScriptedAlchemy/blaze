@@ -137,6 +137,9 @@ impl<A: Allocator + Copy> Builder<A> {
     pub(crate) fn add_local(&mut self) -> Local {
         self.inner.add_local()
     }
+    pub(crate) fn mark_out_param(&mut self, l: Local) {
+        self.inner.mark_out_param(l);
+    }
     pub(crate) fn local(&self, l: u32) -> Place {
         self.inner.local(l)
     }
@@ -145,6 +148,9 @@ impl<A: Allocator + Copy> Builder<A> {
     }
     pub(crate) fn project_in(&mut self, parent: Place, proj: Proj, mark: PlaceMark) -> Place {
         self.inner.project_in(parent, proj, mark)
+    }
+    pub(crate) fn project_fields(&mut self, parent: Place, mask: blaze_flow::view_borrows::FieldMask) -> Place {
+        self.inner.project_fields(parent, mask)
     }
     pub(crate) fn origin(&mut self, placeholder: bool) -> Origin {
         self.inner.origin(placeholder)
@@ -157,6 +163,18 @@ impl<A: Allocator + Copy> Builder<A> {
     }
     pub(crate) fn known(&mut self, from: Origin, into: Origin) {
         self.inner.known(from, into)
+    }
+    pub(crate) fn known_edges(&self) -> &[(Origin, Origin)] {
+        self.inner.known_edges()
+    }
+    pub(crate) fn subset_edges(&self) -> &[(blaze_flow::Stmt, Origin, Origin)] {
+        self.inner.subset_edges()
+    }
+    pub(crate) fn is_placeholder(&self, o: Origin) -> bool {
+        self.inner.is_placeholder(o)
+    }
+    pub(crate) fn origins_len(&self) -> u32 {
+        self.inner.origins_len()
     }
     pub(crate) fn block(&mut self) -> Block {
         self.inner.block()

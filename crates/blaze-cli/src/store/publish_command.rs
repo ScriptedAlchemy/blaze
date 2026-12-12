@@ -68,9 +68,9 @@ pub(crate) fn run(
         #[cfg(any(test, feature = "publish"))]
         Builder::Trusted => {
             // The home and store budget, read here at the edge (rule 75).
-            let home = crate::env_var(env, "HOME")?;
+            let home_root = super::HomeRoot::from_env(env)?;
             let max_store_bytes = crate::gc::budget_from_env(env)?;
-            let opened = super::open_for_command(cx, fs, host, rng, home, max_store_bytes, &fs.root(), "", clock, err, heap)?;
+            let opened = super::open_for_command(cx, fs, host, rng, home_root, max_store_bytes, &fs.root(), "", clock, err, heap)?;
             trusted::publish(cx, fs, out, &words, &opened.lent, blaze_toolchain::PINNED)
         }
     }
@@ -138,11 +138,15 @@ pub(crate) mod trusted {
         let hex = toolchain.hex();
         let set = blaze_remote::published::set::SetName::new(hex.as_str(), crate::graph::TRIPLE).map_err(published::PublishedError::Set)?;
         let alloc = *lent.alloc();
+        crate::check_cancelled()?;
         let mut walked = std::vec::Vec::new_in(alloc);
         published::walk_toolchain(lent, toolchain, &mut walked)?;
+        crate::check_cancelled()?;
+        let counts = published::summarize_toolchain_records(&walked);
         let dir = fs.open_dir(cx, &Path::new(origin)?)?;
         let set_dir = folder::set_dir(cx, &dir, &set)?;
         let plan = folder::plan(cx, &set_dir, &set, &walked, &signer, alloc)?;
+        crate::check_cancelled()?;
         let objects = if plan.unchanged { 0 } else { folder::write(cx, &set_dir, &plan, folder::Order::HeadLast, usize::MAX)? };
         let id = set.id();
         let [public, tool, target] = set.dir();
@@ -157,6 +161,21 @@ pub(crate) mod trusted {
                 signer.public(),
             ),
         )?;
+        if counts.has_std_bstd_artifacts() {
+            out.line(
+                cx,
+                format_args!(
+                    "  std+bstd public closure: {} typed, {} bzir01, {} blzlir02, {} opt, {} code-entries, {} expansions, {} drive",
+                    counts.typed,
+                    counts.body_ir,
+                    counts.lir,
+                    counts.opt_code,
+                    counts.code_entries,
+                    counts.expansions,
+                    counts.drive_other,
+                ),
+            )?;
+        }
         Ok(Status::OK)
     }
 }

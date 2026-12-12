@@ -1,4 +1,4 @@
-//! Nounwind bodies (docs/v2/plan design "UNWIND" 3.4, piece P4): a body whose own ABI does not
+//! Nounwind bodies (docs/plan design "UNWIND" 3.4, piece P4): a body whose own ABI does not
 //! permit unwinding ends a panic that reaches it, through core's `panic_cannot_unwind`.
 //!
 //! The rule, from the Reference, "Functions", the unwinding table: with "panic=unwind", a
@@ -51,7 +51,7 @@ use crate::{Abi, BuildError, Instance, Panic};
 /// The lang item a nounwind body's terminate block calls (core/src/panicking.rs:348).
 const CANNOT_UNWIND_FN: &str = "panic_cannot_unwind";
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether the body being built may not unwind: its fn's own ABI is non-unwinding, or it is
     /// `#[rustc_nounwind]` (set once by [`Self::mark_nounwind`] before the body is walked).
     pub(super) fn is_nounwind(&self) -> bool {
@@ -87,6 +87,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         };
         self.nounwind = nounwind;
         let mut attrs = if body { self.adts.fn_attrs(owner) } else { FnAttrs::default() };
+        if body
+            && let Some(proof) = self.adts.pure_proof(owner)
+            && proof.item() == owner
+            && proof.authorizes_lir_pure()
+        {
+            attrs = attrs.with_pure();
+        }
         if nounwind {
             attrs.0 |= FnAttrs::NOUNWIND;
         }
@@ -108,7 +115,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return Err(BuildError::NoLangFn { expr: None, name: CANNOT_UNWIND_FN });
         }
         let block = self.b.create_block(BlockKind::Terminate);
-        self.reached.push(false);
+        with alloc = self.cap_alloc {
+            self.reached.0.push(false);
+        }
         self.terminate = Some(block);
         Ok(block)
     }

@@ -1,4 +1,4 @@
-//! The host (docs/v2/plan/design/std.md, `Host`): the process id, the cores it may use, the
+//! The host (docs/plan/design/std.md, `Host`): the process id, the cores it may use, the
 //! host's name, and exiting with a status.
 //!
 //! The facts are the world's, read when it was made: the simulation's are chosen by the test,
@@ -33,9 +33,8 @@ pub fn exe_path_self(into: &mut [u8]) -> Option<usize> {
 }
 
 /// What a native world offers: everything its target's driver has an effect for
-/// ([`Offers::NATIVE`]). The wasi driver keeps no sockets (blaze-core's `threads` driver runs
-/// them on unix only), so there `net` is `None`.
-pub const OFFERS: Offers = Offers { net: !cfg!(target_os = "wasi"), ..Offers::NATIVE };
+/// ([`Offers::NATIVE`]).
+pub const OFFERS: Offers = Offers::NATIVE;
 
 /// What a world says about the machine it runs on.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a test's description of a world
@@ -194,16 +193,9 @@ impl Host {
     }
 
     /// The authority to start child processes linked to this one ([`crate::procs::Spawner`]):
-    /// a native world's on Linux and macOS; the simulation has none, refused by name.
-    #[cfg(unix)]
+    /// a native world's on Linux, macOS, and Windows; the simulation and other targets refuse it by name.
     pub fn spawner(&self) -> Result<crate::procs::Spawner, Missing> {
         crate::procs::Spawner::of(&self.io)
-    }
-
-    /// No child processes are started on this system: refused by name.
-    #[cfg(not(unix))]
-    pub fn spawner(&self) -> Result<core::convert::Infallible, Missing> {
-        Err(Missing { capability: "spawner" })
     }
 }
 

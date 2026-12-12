@@ -177,6 +177,20 @@ struct BoundAt {
 
 const WALK_STACK_CAP: usize = 512;
 const COMP_STACK_CAP: usize = 512;
+const MOST_FN_IMPLIED_EDGES: usize = 128;
+
+/// How [`Walk::outlives`] records or emits constraints (used by [`Walk::builtin_fn_trait`] /
+/// [`Walk::relate_fn_ptr_sig`] to enforce `rust-lang/rust#25860` implied bounds without
+/// polluting the enclosing body's global `known` graph).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutlivesMode {
+    /// Emit directly into `self.out`.
+    Emit,
+    /// Emit into `self.out` AND log `(long, short)` into `outlives_log`.
+    EmitAndRecord,
+    /// Log `(long, short)` into `outlives_log` without emitting into `self.out`.
+    RecordOnly,
+}
 
 /// Higher-ranked binder Skolemization context for the current walk.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,10 +243,21 @@ struct Walk<'w, 'c, A: Allocator + Copy> {
     bound_len: usize,
     /// HIGHER-RANKED SKOLEMIZATION: bound variables instantiated to fresh `Existential`
     /// (subtype) or `Placeholder` (supertype) origins within the current relation.
-    hr: [Option<(BoundAt, Origin)>; MOST_BOUND_PAIRS],
+    hr: [Option<(BoundAt, Origin, Kind)>; MOST_BOUND_PAIRS],
     hr_len: usize,
     /// Context of the innermost enclosing `FnPtr`, `Dynamic`, or `for<..>` clause binder.
     binder_v: BinderCtx,
+    /// Constraint emission/recording mode for `Fn*` signature implied-bounds checking.
+    outlives_mode: OutlivesMode,
+    /// When true, `wf` and `components` resolve `Reg::Bound` via `self.hr` instead of skipping.
+    resolve_hr_in_wf: bool,
+    /// When true (`builtin_fn_trait` / `relate_fn_ptr_sig`), `pair` skips `bound_pair`
+    /// alpha-renaming so callable binders always become `Existential` and goal binders become
+    /// `Placeholder`.
+    no_bound_pair: bool,
+    outlives_log: [(At, At); MOST_FN_IMPLIED_EDGES],
+    outlives_log_len: usize,
+    outlives_log_overflow: bool,
     /// How many impls' where-clauses are being related around this point ([`Walk::impl_where`]).
     nested: u32,
     /// Guard against re-entrant alias normalization inside [`Walk::erased_sides_norm`].
@@ -453,12 +478,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         }
     }
 
-    /// `long: short`.
-    fn outlives(&mut self, node: PTy, long: Reg, short: Reg) -> Result<(), Refused> {
-        if long == short {
-            return Ok(());
-        }
-        match (self.at(node, long)?, self.at(node, short)?) {
+    fn emit_at_outlives(&mut self, long: At, short: At) {
+        match (long, short) {
             (At::Static, _) => {}
             (At::O(a), At::Static) => self.out.outlives_static(a),
             (At::O(a), At::O(b)) => {
@@ -467,6 +488,28 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
+    }
+
+    /// `long: short`.
+    fn outlives(&mut self, node: PTy, long: Reg, short: Reg) -> Result<(), Refused> {
+        if long == short {
+            return Ok(());
+        }
+        let (la, sa) = (self.at(node, long)?, self.at(node, short)?);
+        if la == sa || la == At::Static {
+            return Ok(());
+        }
+        if self.outlives_mode != OutlivesMode::Emit {
+            if self.outlives_log_len < self.outlives_log.len() {
+                self.outlives_log[self.outlives_log_len] = (la, sa);
+                self.outlives_log_len += 1;
+            } else {
+                self.outlives_log_overflow = true;
+            }
+        }
+        if self.outlives_mode != OutlivesMode::RecordOnly {
+            self.emit_at_outlives(la, sa);
+        }
         Ok(())
     }
 
@@ -474,7 +517,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// placeholder (supertype) origin within the current relation.
     fn hr_origin(&mut self, node: PTy, key: BoundAt, kind: Kind) -> Result<Origin, Refused> {
         if let Some(used) = self.hr.get(..self.hr_len) {
-            for &(k, o) in used.iter().flatten() {
+            for &(k, o, _) in used.iter().flatten() {
                 if k == key {
                     return Ok(o);
                 }
@@ -484,7 +527,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             return Err(self.malformed(node, Bad::StepBound));
         };
         let o = self.out.fresh(kind);
-        *slot = Some((key, o));
+        *slot = Some((key, o, kind));
         self.hr_len += 1;
         Ok(o)
     }
@@ -492,7 +535,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     fn hr_dyn_origin(&mut self, node: PTy, key: BoundAt) -> Result<Origin, Refused> {
         let mut ordinal = 0u32;
         if let Some(used) = self.hr.get(..self.hr_len) {
-            for &(k, o) in used.iter().flatten() {
+            for &(k, o, _) in used.iter().flatten() {
                 if k == key {
                     return Ok(o);
                 }
@@ -505,13 +548,17 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             return Err(self.malformed(node, Bad::StepBound));
         };
         let o = self.out.dyn_placeholder(ordinal);
-        *slot = Some((key, o));
+        *slot = Some((key, o, Kind::Placeholder));
         self.hr_len += 1;
         Ok(o)
     }
 
     fn hr_has(&self, key: BoundAt) -> bool {
-        self.hr.get(..self.hr_len).is_some_and(|used| used.iter().flatten().any(|&(k, _)| k == key))
+        self.hr.get(..self.hr_len).is_some_and(|used| used.iter().flatten().any(|&(k, _, _)| k == key))
+    }
+
+    fn lookup_hr(&self, key: BoundAt) -> Option<Origin> {
+        self.hr.get(..self.hr_len)?.iter().flatten().find_map(|&(k, o, _)| (k == key).then_some(o))
     }
 
     /// One slot pair under `v`: `a` the subtype's region, `b` the supertype's, read in the
@@ -530,7 +577,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             }
             (RegAt::Unbound { param, .. }, RegAt::Unbound { .. }) => return Err(self.malformed(node, Bad::Unconstrained { index: param })),
         };
-        if let (Reg::Bound { binder: x, var: y }, Reg::Bound { binder: p, var: q }) = (a, b) {
+        let allow_bound_pair = !self.no_bound_pair
+            || matches!(self.binder_v, BinderCtx::FnPtr(Variance::In) | BinderCtx::Dynamic(Variance::In));
+        if allow_bound_pair
+            && let (Reg::Bound { binder: x, var: y }, Reg::Bound { binder: p, var: q }) = (a, b)
+        {
             let ka = BoundAt { env: ea, binder: x, var: y };
             let kb = BoundAt { env: eb, binder: p, var: q };
             if !self.hr_has(ka) && !self.hr_has(kb) {
@@ -1700,8 +1751,15 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         let selected: &'c dyn Selected = self.selected;
         let key = Keyer::new(&*self, AskAt::Kids(s));
         // The keyer's fault, then the fact's error, then its need: each passed up; `None` is a
-        // true absence (no RPITIT opaque, no impl selected for its trait here).
-        let asked = key.checked(selected.rpitit_target(op_key, &key))?;
+        // true absence (no RPITIT opaque, no impl selected for its trait here). On a keyer fault,
+        // consume any held `Answer` via `outranked_by` rather than dropping a linear `Needed`.
+        let asked = selected.rpitit_target(op_key, &key);
+        if let Some(fault) = key.fault.get() {
+            return Err(match asked {
+                Ok(answer) => answer.outranked_by(fault),
+                Err(_) => fault,
+            });
+        }
         let Some(target) = asked?? else {
             return Ok(RpititStep::None);
         };
@@ -2066,6 +2124,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                             n,
                             PNode::FnPtr(..)
                                 | PNode::Ref(..)
+                                | PNode::OutRef(_)
                                 | PNode::Ptr(..)
                                 | PNode::Slice(_)
                                 | PNode::Array(..)
@@ -2078,7 +2137,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         if !descend || self.fits(s).is_err() {
                             continue;
                         }
-                        let next_under = if matches!(n, PNode::Ref(..)) {
+                        let next_under = if matches!(n, PNode::Ref(..) | PNode::OutRef(_)) {
                             match self.slot(s, 0) {
                                 Ok(RegAt::Known(r @ (Reg::Static | Reg::Owner(_)))) => Some(r),
                                 _ => None,
@@ -2391,7 +2450,13 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let own = self.own(cur)?;
                 for k in 0..own.get() {
                     match self.slot(cur, k)? {
-                        RegAt::Known(Reg::Bound { .. }) => {}
+                        RegAt::Known(Reg::Bound { binder, var }) => {
+                            if self.resolve_hr_in_wf
+                                && let Some(o) = self.lookup_hr(BoundAt { env: Self::env_of(cur), binder, var })
+                            {
+                                self.outlives(cur.ty, Reg::Origin(o), region)?;
+                            }
+                        }
                         RegAt::Known(r) => self.outlives(cur.ty, r, region)?,
                         RegAt::Unbound { param, .. } => return Err(self.malformed(cur.ty, Bad::Unconstrained { index: param })),
                     }
@@ -2463,7 +2528,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     Resolved::Unbound { param, .. } => return Err(self.malformed(cur.ty, Bad::Unconstrained { index: param })),
                 };
                 let n = self.node(cur)?;
-                let descend = matches!(n, PNode::Ref(..) | PNode::Ptr(..) | PNode::Slice(_) | PNode::Array(..) | PNode::Pat(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..));
+                let descend = matches!(n, PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Slice(_) | PNode::Array(..) | PNode::Pat(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..));
                 if !descend {
                     continue;
                 }
@@ -2475,7 +2540,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     let Some(slot) = stack.get_mut(sp) else {
                         return Err(self.malformed(cur.ty, Bad::StepBound));
                     };
-                    *slot = Some(WfFrame { s: cur, is_ref: matches!(n, PNode::Ref(..)), rest, next_k: 0, depth: d });
+                    *slot = Some(WfFrame { s: cur, is_ref: matches!(n, PNode::Ref(..) | PNode::OutRef(_)), rest, next_k: 0, depth: d });
                     sp += 1;
                 }
                 continue;
@@ -2497,7 +2562,13 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
                 if frame.is_ref {
                     match self.slot(frame.s, 0)? {
-                        RegAt::Known(Reg::Bound { .. }) => {}
+                        RegAt::Known(Reg::Bound { binder, var }) => {
+                            if self.resolve_hr_in_wf
+                                && let Some(o) = self.lookup_hr(BoundAt { env: Self::env_of(frame.s), binder, var })
+                            {
+                                self.components(c, Reg::Origin(o), frame.depth + 1)?;
+                            }
+                        }
                         RegAt::Known(region) => self.components(c, region, frame.depth + 1)?,
                         RegAt::Unbound { param, .. } => return Err(self.malformed(frame.s.ty, Bad::Unconstrained { index: param })),
                     }
@@ -3607,6 +3678,8 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     srest = r;
                     self.envs.bind_type(fn_env, k, kid).map_err(|w| self.malformed(node, w))?;
                 }
+                let mut fn_existentials = [Origin(0); MOST_BOUND_PAIRS];
+                let mut fn_ex_len = 0usize;
                 let mut early = 0u32;
                 for i in 0..params.count() {
                     let is_late = params.is_late(i).unwrap_or(true);
@@ -3618,6 +3691,10 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         early += 1;
                     } else {
                         let o = self.out.fresh(Kind::Existential);
+                        if fn_ex_len < fn_existentials.len() {
+                            fn_existentials[fn_ex_len] = o;
+                            fn_ex_len += 1;
+                        }
                         self.envs.bind_reg(fn_env, i, Reg::Origin(o)).map_err(|w| self.malformed(node, w))?;
                     }
                 }
@@ -3628,41 +3705,131 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 if n_in != akids.len() {
                     return Ok(None);
                 }
-                let mut arest = args_tuple.slots;
-                let mut fn_rest = sig_side.slots;
-                for k in 0..n_in {
-                    let (arg, ar) = self.kid(args_tuple, &akids, arest, k)?;
-                    let (fin, fr) = self.kid(sig_side, &skids, fn_rest, k)?;
-                    arest = ar;
-                    fn_rest = fr;
-                    self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
-                }
-                let (fn_out, _) = self.kid(sig_side, &skids, fn_rest, n_in)?;
-                // Enforce `fn_item`'s own region/type outlives bounds.
-                for &(long, short) in params.outlives() {
-                    let (l, s) = (self.known_in(fn_env, long, node)?, self.known_in(fn_env, short, node)?);
-                    self.outlives(node, l, s)?;
-                }
-                for o in where_.outlives {
-                    match *o {
-                        Outlives::Region { long, short } => {
-                            if !params.outlives().contains(&(long, short)) {
-                                let (l, s) = (self.known_in(fn_env, long, node)?, self.known_in(fn_env, short, node)?);
-                                self.outlives(node, l, s)?;
+                let saved_log = (
+                    self.outlives_mode,
+                    self.resolve_hr_in_wf,
+                    self.no_bound_pair,
+                    self.outlives_log,
+                    self.outlives_log_len,
+                    self.outlives_log_overflow,
+                );
+                let result = (|| -> Result<Option<Side<'c>>, Refused> {
+                    self.outlives_mode = OutlivesMode::EmitAndRecord;
+                    self.no_bound_pair = true;
+                    self.outlives_log_len = 0;
+                    self.outlives_log_overflow = false;
+                    let mut arest = args_tuple.slots;
+                    let mut fn_rest = sig_side.slots;
+                    for k in 0..n_in {
+                        let (arg, ar) = self.kid(args_tuple, &akids, arest, k)?;
+                        let (fin, fr) = self.kid(sig_side, &skids, fn_rest, k)?;
+                        arest = ar;
+                        fn_rest = fr;
+                        self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
+                    }
+                    let (fn_out, _) = self.kid(sig_side, &skids, fn_rest, n_in)?;
+                    if let Some(term) = want_output {
+                        self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
+                    }
+                    let e_arg = self.outlives_log;
+                    let e_arg_len = self.outlives_log_len;
+
+                    // Collect goal-assumed implied bounds from `args_tuple` (and `want_output`):
+                    // every call proves its own arguments well-formed (rust-lang/rust#25860).
+                    self.outlives_mode = OutlivesMode::RecordOnly;
+                    self.resolve_hr_in_wf = true;
+                    self.outlives_log_len = 0;
+                    self.outlives_log_overflow = false;
+                    self.wf(args_tuple, 1)?;
+                    if let Some(term) = want_output {
+                        self.wf(term, 1)?;
+                    }
+                    let a_goal = self.outlives_log;
+                    let a_goal_len = self.outlives_log_len;
+
+                    // Collect required explicit + implied bounds of `fn_item`'s signature.
+                    self.outlives_log_len = 0;
+                    self.outlives_log_overflow = false;
+                    let mut fn_wf_rest = sig_side.slots;
+                    for k in 0..n_in {
+                        let (fin, fr) = self.kid(sig_side, &skids, fn_wf_rest, k)?;
+                        fn_wf_rest = fr;
+                        self.wf(fin, 1)?;
+                    }
+                    self.wf(fn_out, 1)?;
+                    for &(long, short) in params.outlives() {
+                        let (l, s) = (self.known_in(fn_env, long, node)?, self.known_in(fn_env, short, node)?);
+                        self.outlives(node, l, s)?;
+                    }
+                    for o in where_.outlives {
+                        match *o {
+                            Outlives::Region { long, short } => {
+                                if !params.outlives().contains(&(long, short)) {
+                                    let (l, s) = (self.known_in(fn_env, long, node)?, self.known_in(fn_env, short, node)?);
+                                    self.outlives(node, l, s)?;
+                                }
                             }
-                        }
-                        Outlives::Type { clause, region } => {
-                            if let Some(cv) = where_.views.iter().find(|c| c.nth == clause) {
-                                let r = self.known_in(fn_env, region, node)?;
-                                self.components(Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: fn_env } }, r, 0)?;
+                            Outlives::Type { clause, region } => {
+                                if let Some(cv) = where_.views.iter().find(|c| c.nth == clause) {
+                                    let r = self.known_in(fn_env, region, node)?;
+                                    self.components(Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: fn_env } }, r, 0)?;
+                                }
                             }
                         }
                     }
-                }
-                if let Some(term) = want_output {
-                    self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
-                }
-                Ok(Some(fn_out))
+                    let r_fn = self.outlives_log;
+                    let r_fn_len = self.outlives_log_len;
+                    let r_fn_overflow = self.outlives_log_overflow;
+
+                    self.outlives_mode = OutlivesMode::Emit;
+                    if r_fn_overflow {
+                        // Overflow fallback: conservatively emit all required bounds directly.
+                        let mut fn_wf_rest2 = sig_side.slots;
+                        for k in 0..n_in {
+                            let (fin, fr) = self.kid(sig_side, &skids, fn_wf_rest2, k)?;
+                            fn_wf_rest2 = fr;
+                            self.wf(fin, 1)?;
+                        }
+                        self.wf(fn_out, 1)?;
+                        for &(long, short) in params.outlives() {
+                            let (l, s) = (self.known_in(fn_env, long, node)?, self.known_in(fn_env, short, node)?);
+                            self.outlives(node, l, s)?;
+                        }
+                        for o in where_.outlives {
+                            match *o {
+                                Outlives::Region { long, short } => {
+                                    if !params.outlives().contains(&(long, short)) {
+                                        let (l, s) = (self.known_in(fn_env, long, node)?, self.known_in(fn_env, short, node)?);
+                                        self.outlives(node, l, s)?;
+                                    }
+                                }
+                                Outlives::Type { clause, region } => {
+                                    if let Some(cv) = where_.views.iter().find(|c| c.nth == clause) {
+                                        let r = self.known_in(fn_env, region, node)?;
+                                        self.components(Side { ty: cv.col.ty(), slots: Slots::Sig { col: cv.col.as_slice(), env: fn_env } }, r, 0)?;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        self.emit_undischarged_fn_bounds(
+                            &r_fn[..r_fn_len],
+                            &fn_existentials[..fn_ex_len],
+                            &e_arg[..e_arg_len],
+                            &a_goal[..a_goal_len],
+                        );
+                    }
+                    Ok(Some(fn_out))
+                })();
+                (
+                    self.outlives_mode,
+                    self.resolve_hr_in_wf,
+                    self.no_bound_pair,
+                    self.outlives_log,
+                    self.outlives_log_len,
+                    self.outlives_log_overflow,
+                ) = saved_log;
+                result
             }
             _ => Ok(None),
         }
@@ -3681,20 +3848,185 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         if n_in != akids.len() {
             return Ok(None);
         }
-        let mut arest = args_tuple.slots;
-        let mut frest = fn_ptr.slots;
-        for k in 0..n_in {
-            let (arg, ar) = self.kid(args_tuple, akids, arest, k)?;
-            let (fin, fr) = self.kid(fn_ptr, &fkids, frest, k)?;
-            arest = ar;
-            frest = fr;
-            self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
+        let saved_log = (
+            self.outlives_mode,
+            self.resolve_hr_in_wf,
+            self.no_bound_pair,
+            self.outlives_log,
+            self.outlives_log_len,
+            self.outlives_log_overflow,
+        );
+        let hr_before = self.hr_len;
+        let result = (|| -> Result<Option<Side<'c>>, Refused> {
+            self.outlives_mode = OutlivesMode::EmitAndRecord;
+            self.no_bound_pair = true;
+            self.outlives_log_len = 0;
+            self.outlives_log_overflow = false;
+            let mut arest = args_tuple.slots;
+            let mut frest = fn_ptr.slots;
+            for k in 0..n_in {
+                let (arg, ar) = self.kid(args_tuple, akids, arest, k)?;
+                let (fin, fr) = self.kid(fn_ptr, &fkids, frest, k)?;
+                arest = ar;
+                frest = fr;
+                self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
+            }
+            let (fn_out, _) = self.kid(fn_ptr, &fkids, frest, n_in)?;
+            if let Some(term) = want_output {
+                self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
+            }
+            let e_arg = self.outlives_log;
+            let e_arg_len = self.outlives_log_len;
+
+            let mut fn_existentials = [Origin(0); MOST_BOUND_PAIRS];
+            let mut fn_ex_len = 0usize;
+            if let Some(added) = self.hr.get(hr_before..self.hr_len) {
+                for &(_, o, kind) in added.iter().flatten() {
+                    if kind == Kind::Existential && fn_ex_len < fn_existentials.len() {
+                        fn_existentials[fn_ex_len] = o;
+                        fn_ex_len += 1;
+                    }
+                }
+            }
+
+            // Collect goal-assumed implied bounds from `args_tuple` (and `want_output`).
+            self.outlives_mode = OutlivesMode::RecordOnly;
+            self.resolve_hr_in_wf = true;
+            self.outlives_log_len = 0;
+            self.outlives_log_overflow = false;
+            self.wf(args_tuple, 1)?;
+            if let Some(term) = want_output {
+                self.wf(term, 1)?;
+            }
+            let a_goal = self.outlives_log;
+            let a_goal_len = self.outlives_log_len;
+
+            // Collect required implied bounds from `fn_ptr`'s own inputs and output.
+            self.outlives_log_len = 0;
+            self.outlives_log_overflow = false;
+            let mut f_wf_rest = fn_ptr.slots;
+            for k in 0..n_in {
+                let (fin, fr) = self.kid(fn_ptr, &fkids, f_wf_rest, k)?;
+                f_wf_rest = fr;
+                self.wf(fin, 1)?;
+            }
+            self.wf(fn_out, 1)?;
+            let r_fn = self.outlives_log;
+            let r_fn_len = self.outlives_log_len;
+            let r_fn_overflow = self.outlives_log_overflow;
+
+            self.outlives_mode = OutlivesMode::Emit;
+            if r_fn_overflow {
+                let mut f_wf_rest2 = fn_ptr.slots;
+                for k in 0..n_in {
+                    let (fin, fr) = self.kid(fn_ptr, &fkids, f_wf_rest2, k)?;
+                    f_wf_rest2 = fr;
+                    self.wf(fin, 1)?;
+                }
+                self.wf(fn_out, 1)?;
+            } else {
+                self.emit_undischarged_fn_bounds(
+                    &r_fn[..r_fn_len],
+                    &fn_existentials[..fn_ex_len],
+                    &e_arg[..e_arg_len],
+                    &a_goal[..a_goal_len],
+                );
+            }
+            Ok(Some(fn_out))
+        })();
+        (
+            self.outlives_mode,
+            self.resolve_hr_in_wf,
+            self.no_bound_pair,
+            self.outlives_log,
+            self.outlives_log_len,
+            self.outlives_log_overflow,
+        ) = saved_log;
+        result
+    }
+
+    /// Emits each required `Fn*` signature outlives bound `(long, short)` in `required` that is
+    /// not already implied by the goal's own well-formedness (`a_goal`) composed with the
+    /// argument/return subtyping constraints (`e_arg`). Prevents `rust-lang/rust#25860` without
+    /// polluting the enclosing body's global `known` table.
+    fn emit_undischarged_fn_bounds(
+        &mut self,
+        required: &[(At, At)],
+        fn_existentials: &[Origin],
+        e_arg: &[(At, At)],
+        a_goal: &[(At, At)],
+    ) {
+        for &(long, short) in required {
+            if !Self::is_implied_by_goal(long, short, fn_existentials, e_arg, a_goal) {
+                self.emit_at_outlives(long, short);
+            }
         }
-        let (fn_out, _) = self.kid(fn_ptr, &fkids, frest, n_in)?;
-        if let Some(term) = want_output {
-            self.walk_with_binder(fn_out, term, Variance::Co, BinderCtx::FnPtr(Variance::Co), 1)?;
+    }
+
+    fn is_implied_by_goal(
+        long: At,
+        short: At,
+        fn_existentials: &[Origin],
+        e_arg: &[(At, At)],
+        a_goal: &[(At, At)],
+    ) -> bool {
+        if long == short || long == At::Static {
+            return true;
         }
-        Ok(Some(fn_out))
+        if let At::O(o) = long
+            && fn_existentials.contains(&o)
+        {
+            let mut any_upper = false;
+            for &(u, v) in e_arg {
+                if v == long && u != long {
+                    any_upper = true;
+                    if !Self::reaches_in_graph(u, short, e_arg, a_goal) {
+                        return false;
+                    }
+                }
+            }
+            return any_upper;
+        }
+        Self::reaches_in_graph(long, short, e_arg, a_goal)
+    }
+
+    fn reaches_in_graph(src: At, dst: At, e_arg: &[(At, At)], a_goal: &[(At, At)]) -> bool {
+        if src == dst || src == At::Static {
+            return true;
+        }
+        let mut visited = [At::Static; MOST_FN_IMPLIED_EDGES];
+        let mut vlen = 0usize;
+        let mut stack = [At::Static; MOST_FN_IMPLIED_EDGES];
+        let mut sp = 0usize;
+        stack[sp] = src;
+        sp += 1;
+        while let Some(top) = sp.checked_sub(1) {
+            sp = top;
+            let cur = stack[top];
+            if cur == dst || cur == At::Static {
+                return true;
+            }
+            if visited[..vlen].contains(&cur) {
+                continue;
+            }
+            if vlen >= visited.len() {
+                return false;
+            }
+            visited[vlen] = cur;
+            vlen += 1;
+            for &(u, v) in e_arg.iter().chain(a_goal.iter()) {
+                if u == cur && !visited[..vlen].contains(&v) {
+                    if v == dst || v == At::Static {
+                        return true;
+                    }
+                    if sp < stack.len() {
+                        stack[sp] = v;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Match a subject-first `ExTrait(ct, [c_self, c_args..])` clause against `subject: trait_ref`
@@ -5046,6 +5378,7 @@ pub fn head_eq(a: PNode, b: PNode) -> bool {
         (PNode::Tuple(_), PNode::Tuple(_)) | (PNode::Union(_), PNode::Union(_)) | (PNode::Slice(_), PNode::Slice(_)) | (PNode::Dynamic(_), PNode::Dynamic(_)) => true,
         (PNode::Record(s1, _), PNode::Record(s2, _)) => s1 == s2,
         (PNode::Ref(m, _), PNode::Ref(n, _)) | (PNode::Ptr(m, _), PNode::Ptr(n, _)) => m == n,
+        (PNode::OutRef(_), PNode::OutRef(_)) => true,
         // The length is a const: equal by the type checker.
         (PNode::Array(..), PNode::Array(..)) | (PNode::Pat(..), PNode::Pat(..)) => true,
         (PNode::Adt(x, _), PNode::Adt(y, _))
@@ -5089,6 +5422,12 @@ fn walker<'w, 'c, 'k: 'c, A: Allocator + Copy>(
         hr: [None; MOST_BOUND_PAIRS],
         hr_len: 0,
         binder_v: BinderCtx::None,
+        outlives_mode: OutlivesMode::Emit,
+        resolve_hr_in_wf: false,
+        no_bound_pair: false,
+        outlives_log: [(At::Static, At::Static); MOST_FN_IMPLIED_EDGES],
+        outlives_log_len: 0,
+        outlives_log_overflow: false,
         nested: 0,
         in_erased_norm: false,
         impl_seen,

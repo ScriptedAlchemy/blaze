@@ -15,19 +15,21 @@
 use core::alloc::Allocator;
 
 use blaze_body::{BlockKind, Place, Role, StmtKind};
-use blaze_own::Vec;
+use blaze_own::Alloc;
+
+use crate::guarded::Scratch;
 use blaze_typeck::{BinOp, Edition, Expr, ExprId, List, PNode, PatId, Stmt, StmtId};
 
 use crate::scope::{Binding, Entry, ExtendedScope, Target};
 use crate::{At, BodyFacts, Construct, Lower, LowerError, MOST_POSITIONS};
 
-impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
+impl<'a, F: BodyFacts, A: Allocator + Copy> Lower<'a, '_, '_, '_, F, A> {
     fn edition_2024(&self) -> bool {
         matches!(self.body.edition, Edition::E2024)
     }
 
     /// `{ stmts; tail }` into `dest`. A block a `break` names is a target: its exit is after it.
-    pub(crate) fn block_into(&mut self, dest: Place, e: ExprId, stmts: List, tail: Option<ExprId>) -> Result<(), LowerError> {
+    pub(crate) fn block_into(&mut self, dest: Place, e: ExprId, stmts: List, tail: Option<ExprId>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let mark = self.open();
         let exit = if self.is_break_target(e) {
@@ -72,7 +74,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// One statement of block `block`: a temporary scope around it.
-    fn stmt(&mut self, s: StmtId, block: ExprId) -> Result<(), LowerError> {
+    fn stmt(&mut self, s: StmtId, block: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         match self.stmt_at(s, block)? {
             Stmt::Item => Ok(()),
             Stmt::Expr { expr, .. } => {
@@ -83,10 +85,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             }
             Stmt::Let { pat, init, else_, .. } => {
                 if self.is_super_let(s) {
-                    if else_.is_some() {
-                        return self.refuse_pat(Construct::SuperLet, pat);
-                    }
-                    return self.super_let_stmt(pat, init, block);
+                    return self.super_let_stmt(pat, init, else_, block);
                 }
                 match else_ {
                     Some(diverge) => self.let_else_stmt(pat, init, diverge),
@@ -98,7 +97,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// `e`'s value made and dropped with its statement (`e;`): a place expression is moved
     /// (or copied) out, as in any value context.
-    pub(crate) fn discard(&mut self, e: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn discard(&mut self, e: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let ty = self.adjusted_ty(e)?;
         let t = if let PNode::Never = self.node(ty, At::Expr(e))? {
             self.scratch(e, ty)
@@ -112,17 +111,17 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// the statement's temporary scope, its temporaries are dropped, then the bindings join the
     /// block's scope (so a call in the initializer unwinds without dropping them). `let pat;`
     /// schedules its bindings uninitialized.
-    fn let_stmt(&mut self, pat: PatId, init: Option<ExprId>) -> Result<(), LowerError> {
+    fn let_stmt(&mut self, pat: PatId, init: Option<ExprId>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.pat_span(pat);
-        let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
+        let mut out: Scratch<'a, Binding> = Scratch::new();
         let Some(init) = init else {
             self.declare_uninit(pat, &mut out)?;
             self.schedule(&out);
             return Ok(());
         };
         self.open();
-        let prev = core::mem::replace(&mut self.extended, Vec::new_in(self.alloc));
-        let prev_blocks = core::mem::replace(&mut self.extended_blocks, Vec::new_in(self.alloc));
+        let prev = core::mem::replace(&mut self.extended, Scratch::new());
+        let prev_blocks = core::mem::replace(&mut self.extended_blocks, Scratch::new());
         let prev_scope = self.extended_scope;
         self.mark_extending(init)?;
         self.extended_scope = ExtendedScope::Block(self.marks.len() - 1);
@@ -146,18 +145,43 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         Ok(())
     }
 
-    /// `super let pat = init;`: bindings outlive `block`, placed in the scope a temporary of
-    /// `block`'s value would live in (the extending `let`'s block scope if `block` is an
-    /// extending expression of a `let`, else the scope immediately enclosing `block`).
-    fn super_let_stmt(&mut self, pat: PatId, init: Option<ExprId>, block: ExprId) -> Result<(), LowerError> {
+    /// `super let pat = init [else { diverge }];`: bindings outlive `block`, placed in the scope
+    /// a temporary of `block`'s value would live in (the extending `let`'s block scope if `block`
+    /// is an extending expression of a `let`, else the scope immediately enclosing `block`).
+    fn super_let_stmt(
+        &mut self,
+        pat: PatId,
+        init: Option<ExprId>,
+        else_: Option<ExprId>,
+        block: ExprId,
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.pat_span(pat);
-        let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
-        match init {
-            None => self.declare_uninit(pat, &mut out)?,
-            Some(init) => {
+        let mut out: Scratch<'a, Binding> = Scratch::new();
+        match (init, else_) {
+            (None, None) => self.declare_uninit(pat, &mut out)?,
+            (None, Some(_)) => return self.refuse_pat(Construct::Malformed, pat),
+            (Some(init), Some(diverge)) => {
+                let tm = self.open();
+                let ty = self.adjusted_ty(init)?;
+                let p = self.place(init)?;
+                let eb = self.b.new_block(BlockKind::Normal);
+                let after = self.b.new_block(BlockKind::Normal);
+                self.match_and_bind(pat, p, ty, eb, init, &mut out)?;
+                self.emit_exit(tm, span)?;
+                self.goto(after, span);
+                self.b.start(eb);
+                self.emit_exit(tm, span)?;
+                self.pop_scope();
+                let else_ty = self.adjusted_ty(diverge)?;
+                let dead = self.scratch(diverge, else_ty);
+                self.lower_into(dead, diverge)?;
+                self.b.terminate(StmtKind::Unreachable, self.span(diverge));
+                self.b.start(after);
+            }
+            (Some(init), None) => {
                 self.open();
-                let prev = core::mem::replace(&mut self.extended, Vec::new_in(self.alloc));
-                let prev_blocks = core::mem::replace(&mut self.extended_blocks, Vec::new_in(self.alloc));
+                let prev = core::mem::replace(&mut self.extended, Scratch::new());
+                let prev_blocks = core::mem::replace(&mut self.extended_blocks, Scratch::new());
                 let prev_scope = self.extended_scope;
                 self.mark_extending(init)?;
                 self.extended_scope = ExtendedScope::Block(self.marks.len() - 1);
@@ -179,7 +203,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 self.close(span)?;
             }
         }
-        let target_d = if self.extended_blocks.scan_for(&block).is_some() {
+        let target_d = if self.extended_blocks.contains(&block) {
             let ExtendedScope::Block(d) = self.extended_scope else { return Ok(()) };
             d
         } else {
@@ -202,7 +226,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
             if first_at.is_none() {
                 first_at = Some(at);
             }
-            self.sched.insert_shift(at, Entry { local: b.local, place: b.place, drops: b.drops, storage: true, cleanup: None });
+            self.sched.insert_shift(at, Entry { local: b.local, place: b.place, drops: b.drops, unwind_only: false, storage: true, cleanup: None });
             for m in self.marks.iter_mut().skip(target_d) {
                 *m += 1;
             }
@@ -218,7 +242,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// are dropped BEFORE `diverge` runs (and `diverge` cannot return); if `pat` matches, its
     /// bindings are made, the statement's temporaries are dropped, and the bindings join the
     /// enclosing block's scope.
-    fn let_else_stmt(&mut self, pat: PatId, init: Option<ExprId>, diverge: ExprId) -> Result<(), LowerError> {
+    fn let_else_stmt(&mut self, pat: PatId, init: Option<ExprId>, diverge: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let Some(init) = init else {
             return self.refuse_pat(Construct::Malformed, pat);
         };
@@ -228,7 +252,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         let p = self.place(init)?;
         let eb = self.b.new_block(BlockKind::Normal);
         let after = self.b.new_block(BlockKind::Normal);
-        let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
+        let mut out: Scratch<'a, Binding> = Scratch::new();
         self.match_and_bind(pat, p, ty, eb, init, &mut out)?;
         self.emit_exit(tm, span)?;
         self.goto(after, span);
@@ -249,8 +273,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     /// borrow, the operands of an extending array, cast, braced struct or tuple expression, the
     /// arguments of an extending tuple struct or variant constructor call, the tail of an
     /// extending block, and the arms of an extending `if` or `match`.
-    pub(crate) fn mark_extending(&mut self, init: ExprId) -> Result<(), LowerError> {
-        let mut work: Vec<ExprId, A> = Vec::new_in(self.alloc);
+    pub(crate) fn mark_extending(&mut self, init: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, ExprId> = Scratch::new();
         work.push(init);
         let mut steps = 0u32;
         while let Some(x) = work.pop() {
@@ -311,8 +335,8 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Whether condition expression `cond` contains a `let` (alone or inside an `&&` chain).
-    pub(crate) fn cond_has_let(&self, cond: ExprId) -> Result<bool, LowerError> {
-        let mut work: Vec<ExprId, A> = Vec::new_in(self.alloc);
+    pub(crate) fn cond_has_let(&self, cond: ExprId) -> Result<bool, LowerError> using alloc: Alloc<'a> {
+        let mut work: Scratch<'a, ExprId> = Scratch::new();
         work.push(cond);
         let mut steps = 0u32;
         while let Some(x) = work.pop() {
@@ -334,9 +358,9 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// Flattens `a && b && c` left to right into its condition links.
-    pub(crate) fn links_of(&self, cond: ExprId) -> Result<Vec<ExprId, A>, LowerError> {
-        let mut links: Vec<ExprId, A> = Vec::new_in(self.alloc);
-        let mut work: Vec<ExprId, A> = Vec::new_in(self.alloc);
+    pub(crate) fn links_of(&self, cond: ExprId) -> Result<Scratch<'a, ExprId>, LowerError> using alloc: Alloc<'a> {
+        let mut links: Scratch<'a, ExprId> = Scratch::new();
+        let mut work: Scratch<'a, ExprId> = Scratch::new();
         work.push(cond);
         let mut steps = 0u32;
         while let Some(x) = work.pop() {
@@ -364,7 +388,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         cond: ExprId,
         then: ExprId,
         else_: Option<ExprId>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         if self.cond_has_let(cond)? {
             let links = self.links_of(cond)?;
             if !self.edition_2024()
@@ -396,7 +420,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         Ok(())
     }
 
-    fn else_into(&mut self, dest: Place, e: ExprId, else_: Option<ExprId>) -> Result<(), LowerError> {
+    fn else_into(&mut self, dest: Place, e: ExprId, else_: Option<ExprId>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         match else_ {
             Some(x) => self.lower_into(dest, x),
             None => {
@@ -417,7 +441,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         init: ExprId,
         then: ExprId,
         else_: Option<ExprId>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let tm = self.open();
         let ty = self.adjusted_ty(init)?;
@@ -425,7 +449,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         let eb = self.b.new_block(BlockKind::Normal);
         let join = self.b.new_block(BlockKind::Normal);
         self.open();
-        let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
+        let mut out: Scratch<'a, Binding> = Scratch::new();
         self.match_and_bind(pat, p, ty, eb, e, &mut out)?;
         self.schedule(&out);
         self.lower_into(dest, then)?;
@@ -458,7 +482,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
         links: &[ExprId],
         then: ExprId,
         else_: Option<ExprId>,
-    ) -> Result<(), LowerError> {
+    ) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let tm = self.open();
         let eb = self.b.new_block(BlockKind::Normal);
@@ -470,7 +494,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                     let p = self.place(init)?;
                     let link_fail = self.b.new_block(BlockKind::Normal);
                     let link_ok = self.b.new_block(BlockKind::Normal);
-                    let mut out: Vec<Binding, A> = Vec::new_in(self.alloc);
+                    let mut out: Scratch<'a, Binding> = Scratch::new();
                     self.match_and_bind(pat, p, ty, link_fail, e, &mut out)?;
                     self.goto(link_ok, span);
                     self.b.start(link_fail);
@@ -504,7 +528,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// `loop { body }` into `dest` (what its `break`s write).
-    pub(crate) fn loop_into(&mut self, dest: Place, e: ExprId, body: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn loop_into(&mut self, dest: Place, e: ExprId, body: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let head = self.b.new_block(BlockKind::Normal);
         self.goto(head, span);
@@ -530,7 +554,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// `break 'l value`: the value into the target's place, everything the target's scope
     /// holds dropped, then to its exit.
-    pub(crate) fn break_(&mut self, e: ExprId, value: Option<ExprId>, target: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn break_(&mut self, e: ExprId, value: Option<ExprId>, target: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let t = self.target(e, target)?;
         match value {
@@ -547,7 +571,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
     }
 
     /// `continue 'l`: the loop body's scope dropped, then to the loop's head.
-    pub(crate) fn continue_(&mut self, e: ExprId, target: ExprId) -> Result<(), LowerError> {
+    pub(crate) fn continue_(&mut self, e: ExprId, target: ExprId) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let t = self.target(e, target)?;
         let Some(head) = t.head else { return self.refuse(Construct::Target, e) };
@@ -559,7 +583,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
 
     /// `return value`: the value into `_0`, everything live dropped (parameters last), then
     /// `return`.
-    pub(crate) fn return_(&mut self, e: ExprId, value: Option<ExprId>) -> Result<(), LowerError> {
+    pub(crate) fn return_(&mut self, e: ExprId, value: Option<ExprId>) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let ret = self.ret;
         match value {
@@ -569,6 +593,7 @@ impl<F: BodyFacts, A: Allocator + Copy> Lower<'_, '_, '_, F, A> {
                 self.unit(ret, ty, At::Expr(e), span)?;
             }
         }
+        self.emit_ensures(span)?;
         self.emit_exit(0, span)?;
         self.b.terminate(StmtKind::Return, span);
         self.dead_block();

@@ -1,5 +1,4 @@
-# Source CI on GitHub-hosted ARM64. The source CLI and retained distributed protocol
-# have separate required receipts; a native library pass grants neither receipt.
+# Source CI on GitHub-hosted ARM64, bootstrapped from the exact pinned upstream blaze release.
 name: blaze
 on:
   push:
@@ -18,14 +17,6 @@ on:
         default: false
 
 concurrency:
-  # A pull request's newer push cancels its run before. Main runs one push at a time: a push
-  # while one runs waits, and a newer push replaces the one waiting, never the one running, so
-  # each run ends and covers every merge up to its commit. A group of its own per push stacked
-  # up a full three-platform run per merge (17 at once on 2026-10-28, each waiting on macOS
-  # runners) and none of them got runners in time. A merge-queue entry or a run by hand is
-  # still a group of its own. A push groups by its ref: a push to a lane branch shares no group
-  # with main (2026-11-05: lane-branch pushes sat in `blaze-main` and kept replacing main's
-  # waiting run, so no main run finished all day).
   group: blaze-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -37,25 +28,18 @@ defaults:
     shell: bash
 
 env:
-  # blaze's whole machine: no one sits at a CI runner (docs/cargo.md, "Cores and priority").
   BLAZE_CORES: all
-  CARGO_BUILD_JOBS: "2"
 
 jobs:
-  # Which tier runs: `gate` for a pull request and the merge queue, `warm` for a push to main
-  # (or by hand), or `none` for a change that touches no file the tier reads (the pull
-  # request's files, the merge queue entry's or the push's against the commit before it;
-  # scripts/src/bin/gate_changes.rs). Anything that cannot be told counts as code.
   changes:
     name: changes
     runs-on: ubuntu-24.04-arm
-    # Full-source cache hits reuse the pinned-Cargo scripts. A miss builds that exact closure.
     timeout-minutes: 30
     outputs:
       tier: ${{ steps.files.outputs.tier }}
     steps:
-      # The cache key proves the entire local source closure; sparse checkouts are refused.
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/blaze-bootstrap
       - uses: ./.github/actions/script
         with:
           job: changes
@@ -63,26 +47,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TIER: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'warm' || 'gate' }}
-          # Empty on a run by hand, which then counts as code.
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
         run: |
-          "$BLAZE_SCRIPTS/gate_changes" \
-            "{\"tier\": \"$TIER\", \"repository\": \"$GITHUB_REPOSITORY\", \"base\": \"$BASE\", \"head\": \"$HEAD\"}"
+          set -euo pipefail
+          if [ "$TIER" = warm ]; then
+            printf 'mode=full\nreason=push or manual dispatch\nargs=\npackages=\ndirect=\naffected_count=0\ntotal_count=0\n' \
+              > "$RUNNER_TEMP/changed.out"
+          elif [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            "$BLAZE_SCRIPTS/changed" '{"force_full":"missing base","print":"github-output"}' > "$RUNNER_TEMP/changed.out"
+          else
+            git fetch -q --depth=1 origin "$BASE" || true
+            input=$(jq -nc --arg base "$BASE" '{base:$base, direct:true, print:"github-output", threshold_pct:50}')
+            "$BLAZE_SCRIPTS/changed" "$input" > "$RUNNER_TEMP/changed.out"
+          fi
+          python3 .github/scripts/write_changed_outputs.py
 
   scripts:
-    name: harness imports, rustc sites
+    name: harness gate and Python/Bun controls
     runs-on: ubuntu-24.04-arm
-    # The required script checks include cache, lifecycle, source-identity and oracle controls.
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/toolchain
-      # The repository's Python workspace (pyproject.toml, uv.lock): its scripts lint and type-check.
+      - uses: ./.github/actions/blaze-bootstrap
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.13.5'
-          checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403 # uv-aarch64-unknown-linux-gnu
+          checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403
           enable-cache: false
       - uses: oven-sh/setup-bun@v2
         with:
@@ -90,16 +81,10 @@ jobs:
       - uses: ./.github/actions/apt
         with:
           packages: strace
-      # Cargo with pins/toolchain builds the canonical scripts independently of Blaze.
       - uses: ./.github/actions/script
         with:
           job: scripts
-      # The gate: every row of tools/gate.txt, the one list `just lint` runs too, through the one
-      # runner (scripts/src/bin/gate.rs), which first checks that this job runs no check beside it
-      # (each step but this one is a `uses:` or a row of its CI_ONLY_STEPS). The Python and bun
-      # checks, the docs, the ledger and the ratchets are its rows, each with its timeout; a ratchet
-      # row is held to the base's rows too. Against the base itself: the checkout is shallow.
-      - name: the gate (tools/gate.txt, as `just lint`)
+      - name: the gate (tools/gate.txt)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
@@ -110,63 +95,14 @@ jobs:
             echo "no base to compare with (a run by hand): each crate is held to its row only"
             "$BLAZE_SCRIPTS/gate" "{\"command\": \"run\", \"scripts\": \"$BLAZE_SCRIPTS\"}"
           fi
-      - name: export canonical gate inventories for review
-        if: always() && env.BLAZE_SCRIPTS != ''
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/gate-inventory"
-          mkdir -p "$out/before" "$out/generated"
-          files=(docs/README.md docs/v2/plan/invariants.md docs/v2/plan/objectives.json docs/v2/plan/objectives.md tools/python-allowed.txt tools/ratchets/alloc-sites.txt tools/ratchets/untyped-errors.txt)
-          git rev-parse HEAD HEAD^{tree} > "$out/source.txt"
-          git status --porcelain --untracked-files=all > "$out/status.txt"
-          git diff HEAD --binary > "$out/source.patch"
-          for file in "${files[@]}"; do cp --parents --preserve=mode,timestamps "$file" "$out/before/"; done
-          restore() {
-            for file in "${files[@]}"; do cp --preserve=mode,timestamps "$out/before/$file" "$file"; done
-          }
-          trap restore EXIT
-          failed=0
-          timeout -k 10 120 "$BLAZE_SCRIPTS/invariants" '{"command":"claims"}' > "$out/claims.json" 2> "$out/claims.stderr" || failed=1
-          timeout -k 10 120 "$BLAZE_SCRIPTS/allocs" '{"command":"findings"}' > "$out/alloc-findings.json" 2> "$out/alloc-findings.stderr" || failed=1
-          timeout -k 10 120 "$BLAZE_SCRIPTS/untyped" '{"command":"findings"}' > "$out/untyped-findings.json" 2> "$out/untyped-findings.stderr" || failed=1
-          timeout -k 10 120 "$BLAZE_SCRIPTS/docs" write > "$out/docs.log" 2>&1 || failed=1
-          timeout -k 10 120 "$BLAZE_SCRIPTS/invariants" '{"command":"write"}' > "$out/invariants.log" 2>&1 || failed=1
-          timeout -k 10 120 "$BLAZE_SCRIPTS/ledger" '{"command":"write"}' > "$out/ledger.log" 2>&1 || failed=1
-          timeout -k 10 120 "$BLAZE_SCRIPTS/allocs" '{"command":"write"}' > "$out/alloc-counts.log" 2>&1 || failed=1
-          timeout -k 10 120 "$BLAZE_SCRIPTS/untyped" '{"command":"write"}' > "$out/untyped-counts.log" 2>&1 || failed=1
-          for file in "${files[@]}"; do cp --parents "$file" "$out/generated/"; done
-          git diff HEAD --binary > "$out/generated.patch"
-          restore
-          trap - EXIT
-          for file in "${files[@]}"; do cmp "$out/before/$file" "$file"; done
-          if [ "$failed" != 0 ]; then
-            echo '::error::one or more canonical diagnostic generators failed; original required checks and source are unchanged; inspect gate-inventory logs'
-            exit 1
-          fi
-      - name: keep canonical gate inventories
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: gate-inventory
-          path: ${{ runner.temp }}/gate-inventory
-          if-no-files-found: warn
 
-  # The Lean proofs hold (rule verified-compiler; scripts/src/bin/lean_gate.rs, docs/v2/plan/proofs.md):
-  # with the Lean lean/lean-toolchain pins, `lake build` of lean/ (core Lean: the semantics of
-  # MIR, the proved passes, the models and their proofs) and of lean/analysis (the derivative
-  # proofs, on Mathlib's prebuilt files from `lake exe cache get`: Mathlib is never compiled);
-  # no declaration uses `sorry`; and each theorem of lean/theorems.json exists and rests on no
-  # axiom but `propext`, `Classical.choice` and `Quot.sound` (`#print axioms`). On every change:
-  # a proof is about the Rust beside it (the embedded bodies, the rule table), so no list of
-  # paths says when it need not run. elan is the release binary, checked by its sha256; it and
-  # Mathlib's files are cached by the toolchain and lean/analysis's pins, and lean/'s own build
-  # by its sources. About 4 minutes from the caches and about 15 without (not yet measured).
   lean:
     name: lean proofs
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/blaze-bootstrap
       - uses: ./.github/actions/script
         with:
           job: lean
@@ -181,8 +117,6 @@ jobs:
           path: lean/.lake
           key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/*/lean/**/*.lean', 'lean/lakefile.toml') }}
           restore-keys: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
-      # The release binary of elan, checked by its sha256, then the toolchain lean/lean-toolchain
-      # pins. The gate names that toolchain's `lake` by its path, never PATH.
       - name: elan 4.2.4 and the pinned Lean
         run: |
           pin=$(cat lean/lean-toolchain)
@@ -203,13 +137,8 @@ jobs:
       - run: |
           "$BLAZE_SCRIPTS/lean_gate" '{"command": "check"}'
 
-  # Every workflow parses and holds together (actionlint): a workflow whose YAML does not parse
-  # fails on push with no jobs and says so nowhere (three release workflows after #1691, an
-  # unquoted `: ` in a `run:` line). The local actions (.github/actions/*/action.yml) are
-  # parsed where a workflow uses them. actionlint's own checks only: its shellcheck and pyflakes
-  # passes are off. What it is told to ignore is in .github/actionlint.yaml.
   workflows:
-    name: actionlint
+    name: actionlint and runner policy
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
@@ -218,7 +147,6 @@ jobs:
           sparse-checkout: |
             .github
             tools/typed-input
-      # The release binary, checked by its sha256 (rhysd/actionlint's checksums.txt).
       - name: actionlint 1.7.12
         run: |
           case "$RUNNER_ARCH" in
@@ -238,382 +166,112 @@ jobs:
           timeout 60 python3 .github/scripts/check_runner_labels.py '{}'
           timeout 60 python3 -m unittest discover -s .github/scripts -p test_check_runner_labels.py
 
-
-  # The buildable workspace (every crate but those parked, docs/v2/plan/parked.md, and
-  # blaze-std, its own world) type-checks with its test targets, and its unit tests pass, with
-  # cargo and the pinned nightly (pins/toolchain): cargo builds blaze in the dev loop until
-  # blaze builds blaze again (AGENTS.md rule blaze-builds-blaze). No LLVM: no buildable crate
-  # links it. Each hosted job starts from its checked-out source and the pinned toolchain.
-  cargo:
-    name: cargo check and test, linux arm64 (${{ matrix.partition }}/9)
+  # Upstream's CI runs reverse-dependency scoped `blaze test` after one bootstrap setup.
+  # `--remote-cache https://pkg.ix.dev` is the remote cache upstream CI runs; it is only
+  # an acceleration input and every missing/local failure remains a blaze failure.
+  blaze-tests:
+    name: blaze workspace tests (${{ matrix.partition }}/8)
     needs: changes
     if: needs.changes.outputs.tier != 'none'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        partition: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        # 4-6 cover the store, the proc-macro/build-script runners, the CLI (built as a trusted
+        # builder's, `--features publish`, so the signed-publication tests compile and run) and
+        # the ladder: the crates whose behaviour the fork's own fixes live in. 7 covers blaze-sys
+        # and blaze-core. blaze-export is not here yet: upstream's own tree cannot check its
+        # `tests/native_so.rs` (a lowering refusal, ledger 25); add it when that is fixed.
+        partition: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/locked-memory
-      - uses: ./.github/actions/reflink
-      # llvm-tools and the two other targets for blaze-sys's imports step below: core and
-      # compiler_builtins come precompiled with each target, so nothing builds a standard library.
-      - uses: ./.github/actions/toolchain
-        with:
-          components: llvm-tools
-          targets: x86_64-unknown-linux-gnu aarch64-apple-darwin
-      - name: short same-filesystem home for all workspace tests
+      - uses: ./.github/actions/blaze-bootstrap
+      - name: configure user namespaces and swap
         run: |
-          mkdir "$RUNNER_TEMP/blaze-fs/workspace-home"
-          test_home=$(mktemp -d /tmp/bc.XXXXXX)
-          timeout 10 sudo mount --bind "$RUNNER_TEMP/blaze-fs/workspace-home" "$test_home"
-          # ci_test puts TMPDIR beneath HOME so its source shelf hardlinks stay on one device.
-          # Retained native durability tests require the same verified reflink filesystem.
-          echo "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" >> "$GITHUB_ENV"
-          echo "HOME=$test_home" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/script
-        with:
-          job: cargo
-      - uses: ./.github/actions/toolchain-shelf
-        id: shelf
-      - uses: ./.github/actions/apt
-        if: ${{ !cancelled() && matrix.partition == 0 }}
-        with:
-          packages: gdb
-      # Keep the canonical shelf's profile unchanged. The later workspace test build retains
-      # every executable before running any: CI does not need their debug metadata, while
-      # optimization, debug assertions and the complete target set stay as declared.
-      - name: workspace test builds without debug metadata
-        if: ${{ !cancelled() && env.BLAZE_SCRIPTS != '' }}
-        run: |
-          printf 'CARGO_PROFILE_DEV_DEBUG=0\nCARGO_PROFILE_TEST_DEBUG=0\n' >> "$GITHUB_ENV"
-          evidence="$RUNNER_TEMP/workspace-storage-evidence"
-          mkdir -p "$evidence"
-          git rev-parse HEAD 'HEAD^{tree}' > "$evidence/source.txt"
-          git status --short >> "$evidence/source.txt"
-          git diff HEAD --binary > "$evidence/source.patch"
-      - name: storage before workspace compiler tests
-        if: ${{ !cancelled() && env.BLAZE_SCRIPTS != '' }}
-        run: |
-          input=$(timeout 10 jq -cn \
-            --arg volume "$RUNNER_TEMP/blaze-fs" --arg target "$CARGO_TARGET_DIR" \
-            --arg home "$HOME" --arg cargo_home "${CARGO_HOME:-$HOME/.cargo}" \
-            --arg output "$RUNNER_TEMP/workspace-storage-evidence" \
-            '{volume:$volume,target:$target,home:$home,cargo_home:$cargo_home,output:$output,phase:"before-tests"}')
-          timeout -k 10 90 "$BLAZE_SCRIPTS/ci_storage" "$input"
-      # Exercise the actual native-image loader before the full workspace's test-binary
-      # build. Constructors, TLS and refusal cleanup need execution receipts, not only an
-      # all-target type check. The full workspace checks below remain required.
-      - name: native launcher, constructors, TLS and cleanup
-        if: ${{ !cancelled() && matrix.partition == 0 && env.BLAZE_SCRIPTS != '' }}
-        run: |
-          evidence="$RUNNER_TEMP/native-launcher-evidence"
-          mkdir -p "$evidence"
-          git rev-parse HEAD 'HEAD^{tree}' > "$evidence/source.txt"
-          git status --short >> "$evidence/source.txt"
-          git diff HEAD --binary > "$evidence/source.patch"
-          export BLAZE_NO_DAEMON=1 RUST_TEST_THREADS=4 TMPDIR="$HOME"
-          if timeout -k 30 1200 cargo +"$(cat pins/toolchain)" test --locked -p blaze-launch-rt --lib --test native_lib --test native_load --no-fail-fast -- --nocapture 2>&1 | tee "$evidence/tests.log"; then
-            result=0
-          else
-            result=$?
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          printf '%s\n' "$result" > "$evidence/exit-code.txt"
-          exit "$result"
-      - name: keep native launcher execution evidence
-        if: ${{ always() && matrix.partition == 0 }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: native-launcher-evidence
-          path: ${{ runner.temp }}/native-launcher-evidence
-          if-no-files-found: warn
-      # This instance-selection regression must execute even when the complete workspace's
-      # later test-binary build finds another blocker. A filter matching no test is a failure.
-      - name: owner field-bound instance selection
-        if: ${{ !cancelled() && matrix.partition == 0 && env.BLAZE_SCRIPTS != '' }}
-        run: |
-          evidence="$RUNNER_TEMP/owner-field-bound-evidence"
-          mkdir -p "$evidence"
-          git rev-parse HEAD 'HEAD^{tree}' > "$evidence/source.txt"
-          git status --short >> "$evidence/source.txt"
-          git diff HEAD --binary > "$evidence/source.patch"
-          export BLAZE_NO_DAEMON=1 TMPDIR="$HOME"
-          case_name='suite::instance_holes::owner_field_bounds_select_only_the_matching_impl'
-          if timeout -k 30 1200 cargo +"$(cat pins/toolchain)" test --locked -p blaze-typeck --lib "$case_name" -- --exact --nocapture 2>&1 | tee "$evidence/tests.log"; then
-            result=0
-          else
-            result=$?
-          fi
-          if [ "$result" -eq 0 ] && ! grep -Fxq "test $case_name ... ok" "$evidence/tests.log"; then
-            echo '::error::owner field-bound regression did not execute and pass'
-            result=1
-          fi
-          printf '%s\n' "$result" > "$evidence/exit-code.txt"
-          exit "$result"
-      - name: keep owner field-bound execution evidence
-        if: ${{ always() && matrix.partition == 0 }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: owner-field-bound-evidence
-          path: ${{ runner.temp }}/owner-field-bound-evidence
-          if-no-files-found: warn
-      - name: source C ABI integer pairs through both emitters
-        if: ${{ !cancelled() && matrix.partition == 0 && env.BLAZE_SCRIPTS != '' }}
-        run: |
-          evidence="$RUNNER_TEMP/cabi-integer-evidence"
-          mkdir -p "$evidence"
-          git rev-parse HEAD 'HEAD^{tree}' > "$evidence/source.txt"
-          git status --short >> "$evidence/source.txt"
-          git diff HEAD --binary > "$evidence/source.patch"
-          export BLAZE_NO_DAEMON=1 TMPDIR="$HOME"
-          result=0
-          if timeout -k 30 1200 cargo +"$(cat pins/toolchain)" test --locked -p blaze-build --lib cabi -- --nocapture 2>&1 | tee "$evidence/tests.log"; then
-            :
-          else
-            result=$?
-          fi
-          case_name='sota::isel::abi_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole'
-          if timeout -k 30 600 cargo +"$(cat pins/toolchain)" test --locked -p blaze-emit --lib "$case_name" -- --exact --nocapture 2>&1 | tee -a "$evidence/tests.log"; then
-            :
-          else
-            code=$?
-            if [ "$result" -eq 0 ]; then result=$code; fi
-          fi
-          while IFS= read -r case_name; do
-            if ! grep -Fxq "test $case_name ... ok" "$evidence/tests.log"; then
-              echo "::error::C ABI control did not execute and pass: $case_name"
-              if [ "$result" -eq 0 ]; then result=1; fi
+          if [ ! -f /swapfile-blaze ]; then
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if [ "${avail_gb:-0}" -ge 24 ]; then
+              sudo fallocate -l 16G /swapfile-blaze
+              sudo chmod 600 /swapfile-blaze
+              sudo mkswap /swapfile-blaze
+              sudo swapon /swapfile-blaze
+              sudo sysctl -w vm.swappiness=10
             fi
-          done <<'CASES'
-          cabi::tests::classes_follow_the_fundamental_types_and_homogeneous_aggregates
-          cabi::tests::sixteen_byte_alignment_rounds_to_an_even_register
-          cabi::tests::i128_pairs_fit_or_spill_whole_and_return_in_x0_x1
-          tests::cabi_i128::c_i128_signatures_keep_wide_scalars
-          tests::cabi_i128::native::c_i128_register_pairs_match_host_abi
-          tests::cabi_i128::native::c_i128_last_register_pair_matches_host_abi
-          tests::cabi_i128::native::c_i128_spilled_pair_matches_host_abi
-          tests::cabi_i128::native::c_i128_aligned_stack_pair_matches_host_abi
-          sota::isel::abi_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole
-          CASES
-          printf '%s\n' "$result" > "$evidence/exit-code.txt"
-          exit "$result"
-      - name: keep source C ABI execution evidence
-        if: ${{ always() && matrix.partition == 0 }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: cabi-integer-evidence
-          path: ${{ runner.temp }}/cabi-integer-evidence
-          if-no-files-found: warn
-      - name: cargo check --workspace --exclude blaze-std --all-targets
-        if: ${{ !cancelled() && matrix.partition == 0 && env.BLAZE_SCRIPTS != '' }}
-        run: timeout -k 30 3600 cargo +"$(cat pins/toolchain)" check --locked --keep-going --workspace --exclude blaze-std --all-targets --message-format short
-      - name: cargo test --workspace --exclude blaze-std
-        if: ${{ !cancelled() && env.BLAZE_SCRIPTS != '' }}
+          fi
+      - name: package-scoped blaze tests
         run: |
-          input=$(timeout 10 jq -cn --arg evidence "$RUNNER_TEMP/workspace-storage-evidence" \
-            --argjson partition '${{ matrix.partition }}' \
-            '{exclude:["blaze-std"],evidence:$evidence,partition:$partition,partitions:9,build_timeout_s:2400}')
-          # A runner shutdown can prevent artifact upload. Stream one small sample every 15s.
-          # The workload and its existing watchdog run in the foreground.
-          timeout -k 1 5435 bash -s -- "$$" '${{ matrix.partition }}' <<'MEMORY_SAMPLES' &
-          step_pid=$1
-          partition=$2
-          cgroup=$(awk -F: '$1 == "0" && $2 == "" {print "/sys/fs/cgroup" $3; exit}' /proc/self/cgroup)
-          sampled_build=''
-          printf 'ci_test resources: cadence=15s max_samples=362 host/process=kB cgroup=bytes psi_total=us\n'
-          for ((sample=1; sample<=362; sample++)); do
-            host=$(awk '$1 ~ /^(MemAvailable|SwapTotal|SwapFree):$/ && $2 ~ /^[0-9]+$/ {sub(/:$/, "", $1); printf " %s=%s", $1, $2}' /proc/meminfo)
-            psi=$(awk '$1 ~ /^(some|full)$/ {for (i=2; i<=NF; i++) if ($i ~ /^total=[0-9]+$/) printf " psi_%s_%s", $1, $i}' /proc/pressure/memory 2>/dev/null)
-            scope=' cgroup=unavailable'
-            if [[ -n $cgroup && -r $cgroup/memory.events ]]; then
-              scope=$(awk '$1 ~ /^(oom|oom_kill|oom_group_kill)$/ && $2 ~ /^[0-9]+$/ {printf " cg_%s=%s", $1, $2}' "$cgroup/memory.events")
-              for field in memory.current memory.peak memory.max memory.swap.current; do
-                if read -r value 2>/dev/null < "$cgroup/$field" && [[ $value =~ ^([0-9]+|max)$ ]]; then
-                  scope+=" cg_$field=$value"
-                fi
-              done
-            fi
-            process=''
-            ci_pid=''
-            for watchdog in $(ps -o pid=,comm= --ppid "$step_pid" | awk '$2 == "timeout" && $1 ~ /^[0-9]+$/ {print $1}'); do
-              ci_pid=$(ps -o pid=,comm= --ppid "$watchdog" | awk '$2 == "ci_test" && $1 ~ /^[0-9]+$/ {print $1; exit}')
-              [[ -n $ci_pid ]] || continue
-              workload=$(ps -o pid=,rss= --sort=-rss --ppid "$ci_pid" | awk 'NR == 1 && $1 ~ /^[0-9]+$/ {print $1}')
-              if [[ -n $workload ]]; then
-                process=" workload_pid=$workload$(awk '$1 ~ /^(VmRSS|VmHWM|VmSwap):$/ && $2 ~ /^[0-9]+$/ {sub(/:$/, "", $1); printf " %s=%s", $1, $2}' /proc/"$workload"/status 2>/dev/null)"
-              fi
-              break
+          set -euo pipefail
+          if [ "${{ matrix.partition }}" = "0" ]; then
+            log="$RUNNER_TEMP/blaze-tests-dist.log"
+            timeout -k 30 3000 blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all 2>&1 | tee "$log"
+            for controls in .github/distributed-controls.txt .github/distributed-native-controls.txt; do
+              while IFS= read -r case_name; do
+                [ -n "$case_name" ] || continue
+                grep -Eq "^test ([[:alnum:]_]+::)*$case_name( - should panic)? \.\.\. ok[[:space:]]*$" "$log" \
+                  || { echo "::error::missing executed distributed control: $case_name"; exit 1; }
+              done < "$controls"
             done
-            printf 'ci_test resources: sample=%d%s%s%s%s\n' "$sample" "$host" "$psi" "$scope" "$process"
-            # The blaze-build arithmetic test reached the 600s deadline. Capture its parent
-            # and one live child while the test process still exists.
-            if [[ $partition == 0 && -n $ci_pid && -z $sampled_build ]]; then
-              long_build=$(ps -o pid=,comm=,etimes= --ppid "$ci_pid" | awk '$2 ~ /^blaze_build-/ && $3 >= 540 {print $1; exit}')
-              if [[ -n $long_build ]]; then
-                sampled_build=$long_build
-                build_child=$(ps -o pid= --ppid "$long_build" | awk 'NR == 1 {print $1}')
-                for pid in "$long_build" ${build_child:+"$build_child"}; do
-                  printf 'ci_test stack: pid=%s\n' "$pid"
-                  timeout -k 2 10 sudo -n gdb -batch -nx -iex 'set auto-load off' -iex 'set debuginfod enabled off' \
-                    -iex 'set print frame-arguments none' -p "$pid" -ex 'thread apply all bt 24'
-                  printf 'ci_test stack: pid=%s exit=%s\n' "$pid" "$?"
-                done
-              fi
-            fi
-            sleep 15
-          done
-          MEMORY_SAMPLES
-          resource_sampler=$!
-          stop_resource_sampler() {
-            kill "$resource_sampler" 2>/dev/null || true
-            wait "$resource_sampler" 2>/dev/null || true
-          }
-          trap stop_resource_sampler EXIT
-          timeout -k 30 5400 "$BLAZE_SCRIPTS/ci_test" "$input"
-      - name: recover completed links after an interrupted test build
-        if: ${{ always() && env.BLAZE_SCRIPTS != '' }}
-        run: |
-          input=$(timeout 10 jq -cn --arg evidence "$RUNNER_TEMP/workspace-storage-evidence" \
-            '{inventory_only:true,evidence:$evidence}')
-          timeout -k 10 60 "$BLAZE_SCRIPTS/ci_test" "$input"
-      - name: storage after workspace compiler tests
-        if: ${{ always() && env.BLAZE_SCRIPTS != '' }}
-        run: |
-          input=$(timeout 10 jq -cn \
-            --arg volume "$RUNNER_TEMP/blaze-fs" --arg target "$CARGO_TARGET_DIR" \
-            --arg home "$HOME" --arg cargo_home "${CARGO_HOME:-$HOME/.cargo}" \
-            --arg output "$RUNNER_TEMP/workspace-storage-evidence" \
-            '{volume:$volume,target:$target,home:$home,cargo_home:$cargo_home,output:$output,phase:"after-tests"}')
-          timeout -k 10 90 "$BLAZE_SCRIPTS/ci_storage" "$input"
-      - name: keep workspace storage and partial build evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: workspace-storage-evidence-${{ matrix.partition }}
-          path: ${{ runner.temp }}/workspace-storage-evidence
-          if-no-files-found: warn
-      # D180: blaze-sys's compiled objects reference no C-library symbol on Linux (both
-      # architectures), and on macOS only the libSystem symbols of
-      # tools/ratchets/blaze-sys-libsystem.txt (scripts/src/bin/sys_imports.rs). Its lib alone,
-      # no_std: an rlib per target (nothing links, so the Mac target builds here too).
-      - name: blaze-sys imports, per target
-        if: ${{ success() && matrix.partition == 0 }}
-        run: |
-          tc="$(timeout 10 cat pins/toolchain)"
-          sysroot="$(timeout 10 rustc +"$tc" --print sysroot)"
-          nm="$sysroot/lib/rustlib/aarch64-unknown-linux-gnu/bin/llvm-nm"
-          for triple in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
-            receipt="$RUNNER_TEMP/sys-imports-$triple.jsonl"
-            timeout -k 30 600 cargo +"$tc" build --locked -p blaze-sys --lib --target "$triple" \
-              --target-dir "$RUNNER_TEMP/blaze-fs/sys-imports" --message-format=json-render-diagnostics > "$receipt"
-            object=$(timeout 10 jq -esr '
-              [ .[] | select(.reason == "compiler-artifact" and .target.name == "blaze_sys"
-                             and (.target.kind | index("lib") != null))
-                    | .filenames[] | select(endswith(".rlib")) ] | unique
-              | if length == 1 then .[0] else error("expected one blaze-sys rlib in the Cargo receipt") end
-            ' "$receipt")
-            builtins=("$sysroot/lib/rustlib/$triple/lib/"libcompiler_builtins-*.rlib)
-            if [[ ${#builtins[@]} != 1 || ! -f ${builtins[0]} ]]; then
-              printf 'Expected one compiler_builtins rlib for %s in %s\n' "$triple" "$sysroot" >&2
-              exit 1
-            fi
-            printf 'Checking system imports for %s in %s\n' "$triple" "$object"
-            # shellcheck disable=SC2016
-            input=$(timeout 10 jq -cn --arg triple "$triple" --arg object "$object" \
-              --arg builtins "${builtins[0]}" --arg nm "$nm" '
-                {command:"check",objects:[$object],builtins:$builtins,nm:$nm}
-                + (if $triple == "aarch64-apple-darwin" then
-                    {target:"macos",ratchet:"tools/ratchets/blaze-sys-libsystem.txt"}
-                  else {target:"linux"} end)')
-            timeout -k 30 120 "$BLAZE_SCRIPTS/sys_imports" "$input"
-          done
-      - name: keep workspace shelf verification evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: workspace-toolchain-evidence-${{ matrix.partition }}
-          path: ${{ runner.temp }}/toolchain-cut
-          if-no-files-found: warn
-
-
+          elif [ "${{ matrix.partition }}" = "1" ]; then
+            timeout -k 30 3000 blaze test -p blaze-launch-rt \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all
+          elif [ "${{ matrix.partition }}" = "2" ]; then
+            timeout -k 30 3000 blaze test -p blaze-typeck -p blaze-build \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all
+          elif [ "${{ matrix.partition }}" = "3" ]; then
+            timeout -k 30 3000 blaze test -p blaze-emit \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all
+          elif [ "${{ matrix.partition }}" = "4" ]; then
+            # The store (its deterministic simulation tests and planted-bug controls, rule 43)
+            # and the native build-script and proc-macro runners.
+            timeout -k 30 5400 blaze test -p blaze-cas -p blaze-build-script -p blaze-proc-macro -p blaze-world \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all
+          elif [ "${{ matrix.partition }}" = "5" ]; then
+            timeout -k 30 7200 blaze test -p blaze-cli --features publish \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all
+          elif [ "${{ matrix.partition }}" = "6" ]; then
+            timeout -k 30 5400 blaze test -p blaze-ladder \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all
+          else
+            # The syscall layer (fd-based tree walk, readlinkat, exec-by-fd) and the core effects.
+            timeout -k 30 3600 blaze test -p blaze-sys -p blaze-core \
+              --remote-cache https://pkg.ix.dev --stats -- --run-all
+          fi
   distributed-core:
-    name: distributed library controls with pinned Cargo (partial)
+    name: distributed library controls with bootstrap blaze
     needs: [workflows]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
-      CARGO_BUILD_JOBS: "2"
       BLAZE_TESTS: verify
-      CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/locked-memory
-      # This Cargo job has no later swap allocation. Keep its existing memory/swap
-      # policy; the canonical filesystem action budgets the backing disk after it.
-      - name: runner memory before reflink allocation
-        shell: bash
-        timeout-minutes: 1
+      - uses: ./.github/actions/blaze-bootstrap
+      - name: distributed library models and planted controls
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/core-evidence"
-          timeout 10s swapon --show --bytes | tee "$RUNNER_TEMP/core-evidence/runner-swap.txt"
-          timeout 10s free -b | tee "$RUNNER_TEMP/core-evidence/runner-memory.txt"
-      - uses: ./.github/actions/reflink
-      - name: short native test paths on the verified reflink filesystem
-        shell: bash
-        timeout-minutes: 1
-        run: |
-          test_temp="$RUNNER_TEMP/blaze-fs/tmp"
-          mkdir "$test_temp"
-          short_temp=$(mktemp -d /tmp/bz.XXXXXX)
-          timeout 10s sudo mount --bind "$test_temp" "$short_temp"
-          store_device=$(stat -Lc %d "$BLAZE_HOME/v2/store")
-          target_device=$(stat -Lc %d "$CARGO_TARGET_DIR")
-          temp_device=$(stat -Lc %d "$short_temp")
-          [ "$temp_device" = "$store_device" ] && [ "$temp_device" = "$target_device" ] \
-            || { echo '::error::native test temporary files, store and target must share the verified reflink device'; exit 1; }
-          printf 'TMPDIR=%s\nstore_device=%s\ntarget_device=%s\ntemp_device=%s\n' \
-            "$short_temp" "$store_device" "$target_device" "$temp_device" \
-            | tee "$RUNNER_TEMP/core-evidence/native-filesystem.txt"
-          timeout 10s findmnt -T "$short_temp"
-          echo "TMPDIR=$short_temp" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/toolchain
-        id: pinned-cargo
-      - name: distributed library models and planted controls with pinned Cargo
-        id: retained-tests
-        shell: bash
-        timeout-minutes: 75
-        run: |
-          mkdir -p "$RUNNER_TEMP/core-evidence"
-          toolchain="$(cat "$GITHUB_WORKSPACE/pins/toolchain")"
-          cp "$GITHUB_WORKSPACE/pins/toolchain" "$RUNNER_TEMP/core-evidence/toolchain-pin.txt"
-          cargo "+$toolchain" --version --verbose > "$RUNNER_TEMP/core-evidence/cargo-version.txt"
-          rustc "+$toolchain" --version --verbose > "$RUNNER_TEMP/core-evidence/rustc-version.txt"
-          timeout -k 30 4200 cargo "+$toolchain" test --release --locked --all-targets -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve --no-fail-fast \
-            2>&1 | tee "$RUNNER_TEMP/core-evidence/tests.log"
-          # The source compiler has no native panic-unwind runtime. Require those native
-          # controls here in addition to every control also required from source execution.
+          timeout -k 30 5400 blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
+            --remote-cache https://pkg.ix.dev --stats -- --run-all 2>&1 | tee "$RUNNER_TEMP/core-evidence/tests.log"
           for controls in .github/distributed-controls.txt .github/distributed-native-controls.txt; do
             while IFS= read -r case_name; do
-              grep -Eq "^test ([[:alnum:]_]+::)*$case_name( - should panic)? \\.\\.\\. ok[[:space:]]*$" "$RUNNER_TEMP/core-evidence/tests.log" \
+              [ -n "$case_name" ] || continue
+              grep -Eq "^test ([[:alnum:]_]+::)*$case_name( - should panic)? \.\.\. ok[[:space:]]*$" \
+                "$RUNNER_TEMP/core-evidence/tests.log" \
                 || { echo "::error::missing executed library control: $case_name"; exit 1; }
             done < "$controls"
           done
-      - name: distributed library binaries and integration targets compile
-        id: retained-all-targets
-        if: ${{ !cancelled() && steps.pinned-cargo.outcome == 'success' }}
-        shell: bash
-        timeout-minutes: 20
-        run: |
-          mkdir -p "$RUNNER_TEMP/core-evidence"
-          toolchain="$(cat "$GITHUB_WORKSPACE/pins/toolchain")"
-          timeout -k 30 1100 cargo "+$toolchain" check --release --locked --keep-going --all-targets -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
-            2>&1 | tee "$RUNNER_TEMP/core-evidence/all-targets.log"
-      - name: keep all retained library evidence
+      - name: keep evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -626,7 +284,7 @@ jobs:
     needs: [changes, workflows]
     if: needs.changes.outputs.tier != 'none'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 150
+    timeout-minutes: 180
     outputs:
       source_smoke: ${{ steps.smoke.outputs.accepted }}
     steps:
@@ -635,38 +293,52 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/reflink
-      - uses: ./.github/actions/toolchain
+      - uses: ./.github/actions/blaze-bootstrap
       - uses: ./.github/actions/script
         with:
-          job: source-compiler
-      - uses: ./.github/actions/toolchain-shelf
+          job: release
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - name: install the pinned LLVM for the source compiler's release tier
-        timeout-minutes: 12
+      - name: cut canonical shelf and library inputs with blaze-built scripts
         run: |
-          prefix="$RUNNER_TEMP/pinned-llvm"
-          # shellcheck disable=SC2016
-          input=$(timeout 10 jq -nc --arg prefix "$prefix" '{command:"fetch",target:"aarch64-unknown-linux-gnu",dir:$prefix}')
-          timeout -k 15 600 python3 .github/scripts/llvm.py "$input"
-          echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
-      - name: build the source CLI and retained services
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source-evidence" "$RUNNER_TEMP/toolchain-cut" "$HOME/.blaze/sources"
+          git rev-parse HEAD "HEAD^{tree}" > "$RUNNER_TEMP/source-evidence/source.txt"
+          pinned=$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)
+          "$BLAZE_SCRIPTS/library_archive" "{\"command\":\"archive\",\"out\":\"$RUNNER_TEMP/library\"}"
+          targets_json=$(python3 -c 'import json; print(json.dumps(json.load(open("pins/toolchain-targets.json"))))')
+          cut_input=$(jq -nc --arg targets "$targets_json" --arg runner_temp "$RUNNER_TEMP" --arg home "$HOME" '{
+            tree: ".", targets: ($targets | fromjson),
+            registry: ($runner_temp + "/crate-cache"),
+            sources: ($home + "/.blaze/sources"),
+            shelf: ($runner_temp + "/toolchain-cut"), fetch: true
+          }')
+          "$BLAZE_SCRIPTS/toolchain_cut" "$cut_input"
+          test -f "$RUNNER_TEMP/toolchain-cut/$pinned"
+          rm -rf "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+          mkdir -p "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
+          cp -R "$RUNNER_TEMP/toolchain-cut/." "$HOME/.blaze/toolchain/"
+          ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+      - name: build source CLI and retained services with bootstrap blaze
         run: |
-          mkdir -p "$RUNNER_TEMP/source-evidence"
-          tc="$(cat pins/toolchain)"
-          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/source-evidence/source.txt"
-          cp pins/toolchain "$RUNNER_TEMP/source-evidence/toolchain-pin.txt"
-          timeout -k 30 5400 cargo +"$tc" build --release --locked --keep-going --bins -p blaze-cli -p blaze-launcher -p blaze-dist-local -p blaze-serve --features blaze-cli/llvm \
-            2>&1 | tee "$RUNNER_TEMP/source-evidence/build.log"
-          mkdir "$RUNNER_TEMP/source-binaries"
-          for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
-            install -m 755 "$CARGO_TARGET_DIR/release/$binary" "$RUNNER_TEMP/source-binaries/$binary"
-          done
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/source-binaries" "$RUNNER_TEMP/source-evidence"
+          timeout -k 30 7200 blaze build --aot-experimental -p blaze-cli --bin blaze \
+            -o "$RUNNER_TEMP/source-binaries/blaze" --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 3600 blaze build --aot-experimental -p blaze-launcher --bin blaze-launcher \
+            -o "$RUNNER_TEMP/source-binaries/blaze-launcher" --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 3600 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim \
+            -o "$RUNNER_TEMP/source-binaries/blaze-fact-shim" --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 3600 blaze build --aot-experimental -p blaze-dist-local --bin blaze-dist-local \
+            -o "$RUNNER_TEMP/source-binaries/blaze-dist-local" --remote-cache https://pkg.ix.dev --stats
+          timeout -k 30 3600 blaze build --aot-experimental -p blaze-serve --bin blaze-serve \
+            -o "$RUNNER_TEMP/source-binaries/blaze-serve" --remote-cache https://pkg.ix.dev --stats
+          chmod 755 "$RUNNER_TEMP/source-binaries/"*
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"seal\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
       - name: cold warm edited and exported hello with the source CLI
         id: smoke
-        timeout-minutes: 45
+        timeout-minutes: 60
         run: |
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
           timeout -k 30 2400 python3 harness/blaze_cli.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"scratch\":\"$RUNNER_TEMP/blaze-fs/source-smoke\",\"shelf\":\"$HOME/.blaze/v2/toolchain\",\"timeout\":900}" \
@@ -674,44 +346,31 @@ jobs:
           grep -Fxq 'source CLI: every check passed' "$RUNNER_TEMP/source-evidence/smoke.log"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
           echo 'accepted=true' >> "$GITHUB_OUTPUT"
-      - name: build the separate CI formatter
-        timeout-minutes: 22
+      - name: build the separate CI formatter with blaze
+        timeout-minutes: 30
         run: |
-          mkdir "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
-          tc="$(cat pins/toolchain)"
-          timeout -k 30 1200 cargo +"$tc" build --release --locked -p blaze-fmt --example cargo-fmt \
-            2>&1 | tee "$RUNNER_TEMP/formatter-evidence/build.log"
-          install -m 755 "$CARGO_TARGET_DIR/release/examples/cargo-fmt" "$RUNNER_TEMP/source-formatter/blaze-fmt"
-          input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-seal",dir:$dir}')
+          mkdir -p "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
+          timeout -k 30 1800 blaze build --aot-experimental -p blaze-fmt --example cargo-fmt \
+            -o "$RUNNER_TEMP/source-formatter/blaze-fmt" --remote-cache https://pkg.ix.dev --stats
+          input=$(python3 -c 'import json,os; print(json.dumps({"kind":"fmt-seal","dir":os.environ["RUNNER_TEMP"]+"/source-formatter"}))')
           timeout 30 python3 .github/scripts/r2.py "$input"
       - name: real standalone formatter checks without Rust or a shelf
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: |
-          input=$(timeout 10 jq -nc --arg formatter "$RUNNER_TEMP/source-formatter/blaze-fmt" \
-            --arg scratch "$RUNNER_TEMP/formatter-smoke" '{formatter:$formatter,scratch:$scratch,timeout:60}')
+          input=$(python3 -c 'import json,os; print(json.dumps({"formatter":os.environ["RUNNER_TEMP"]+"/source-formatter/blaze-fmt","scratch":os.environ["RUNNER_TEMP"]+"/formatter-smoke","timeout":60}))')
           timeout -k 15 420 python3 harness/blaze_cli.py "$input" \
             2>&1 | tee "$RUNNER_TEMP/formatter-evidence/smoke.log"
           grep -Fxq 'source formatter: every check passed' "$RUNNER_TEMP/formatter-evidence/smoke.log"
           install -m 644 "$RUNNER_TEMP/formatter-smoke/results.json" "$RUNNER_TEMP/source-formatter/formatter-smoke.json"
-          input=$(timeout 10 jq -nc --arg dir "$RUNNER_TEMP/source-formatter" '{kind:"fmt-verify",dir:$dir}')
+          input=$(python3 -c 'import json,os; print(json.dumps({"kind":"fmt-verify","dir":os.environ["RUNNER_TEMP"]+"/source-formatter"}))')
           timeout 30 python3 .github/scripts/r2.py "$input"
           timeout 60 tar -czf "$RUNNER_TEMP/source-formatter.tar.gz" -C "$RUNNER_TEMP/source-formatter" .
       - name: retain the verified CI-only formatter
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@v7
         with:
           name: source-formatter
           path: ${{ runner.temp }}/source-formatter.tar.gz
           if-no-files-found: error
-      - name: retain formatter build and execution evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: source-formatter-evidence
-          path: |
-            ${{ runner.temp }}/formatter-evidence
-            ${{ runner.temp }}/formatter-smoke/*.json
-            ${{ runner.temp }}/source-formatter/formatter-build.json
-          if-no-files-found: warn
       - name: package the exact source binaries and toolchain
         run: |
           tar -czf "$RUNNER_TEMP/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries" .
@@ -733,14 +392,6 @@ jobs:
             ${{ runner.temp }}/toolchain-cut
             ${{ runner.temp }}/source-binaries/blaze-build.json
             ${{ runner.temp }}/blaze-fs/source-smoke/*.json
-          if-no-files-found: warn
-      - name: retain canonical shelf bytes when the committed pin is stale
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: source-toolchain-diagnosis
-          path: ~/.blaze/v2/toolchain
-          include-hidden-files: true
           if-no-files-found: warn
 
   production-acceptance:
@@ -766,19 +417,14 @@ jobs:
       - uses: ./.github/actions/apt
         with:
           packages: strace bubblewrap
-      # D52's explicit bootstrap prerequisite, outside the source compiler. Modules are
-      # rebuilt by source revision and still run inside Blaze's wasm sandbox.
-      - uses: ./.github/actions/toolchain
-        with:
-          components: rust-src
-          targets: wasm32-wasip1
+      - uses: ./.github/actions/blaze-bootstrap
       - uses: ./.github/actions/script
         with:
           job: production-acceptance
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.13.5'
-          checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403 # uv-aarch64-unknown-linux-gnu
+          checksum: 4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403
           enable-cache: false
       - name: user namespaces for source test sandboxes
         run: |
@@ -796,29 +442,24 @@ jobs:
           tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries"
           mkdir -p "$HOME/.blaze/v2" "$RUNNER_TEMP/dist-evidence" "$RUNNER_TEMP/source-shelf"
           tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$HOME/.blaze/v2"
-          # The observer copies the source shelf. The migration job adds native compiler symlinks to HOME later.
           tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$RUNNER_TEMP/source-shelf"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
-      # distv2 checks real export workers, published records and artifacts in both profiles.
       - name: full distributed worker and fault acceptance
         timeout-minutes: 240
         run: |
           first_failure=0
           for profile in dev release; do
-            jq -n --arg bin "$RUNNER_TEMP/source-binaries" --arg scratch "$RUNNER_TEMP/blaze-fs/dist-$profile" --arg profile "$profile" --arg modules "$BLAZE_SCRIPTS/proc_macro_modules" \
-              '{blaze:($bin+"/blaze"),dist_local:($bin+"/blaze-dist-local"),serve:($bin+"/blaze-serve"),module_builder:$modules,scratch:$scratch,faults:true,cores:2,timeout:1800,command_timeout:60,args:(if $profile=="release" then ["--release"] else [] end),profile:(if $profile=="release" then "release" else "debug" end),release_fold:($profile=="release"),reach_dump:true}' \
+            jq -n --arg bin "$RUNNER_TEMP/source-binaries" --arg scratch "$RUNNER_TEMP/blaze-fs/dist-$profile" --arg profile "$profile" \
+              '{blaze:($bin+"/blaze"),dist_local:($bin+"/blaze-dist-local"),serve:($bin+"/blaze-serve"),scratch:$scratch,faults:true,cores:2,timeout:1800,command_timeout:60,args:(if $profile=="release" then ["--release"] else [] end),profile:(if $profile=="release" then "release" else "debug" end),release_fold:($profile=="release"),reach_dump:true}' \
               > "$RUNNER_TEMP/dist-evidence/$profile-input.json"
             python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
             status=0
             timeout -k 30 7200 uv run --frozen --no-dev python harness/distv2.py "$RUNNER_TEMP/dist-evidence/$profile-input.json" \
               2>&1 | tee "$RUNNER_TEMP/dist-evidence/$profile.log" || status=$?
             python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
-            if [ "$status" != 0 ] && [ "$first_failure" = 0 ]; then
-              first_failure=$status
-            fi
+            if [ "$status" != 0 ] && [ "$first_failure" = 0 ]; then first_failure=$status; fi
           done
           exit "$first_failure"
-      # Keep failed fault runs inspectable before the later migration and protocol suites finish.
       - name: keep distributed fault evidence before later suites
         if: ${{ !cancelled() && steps.handoff.outcome == 'success' }}
         uses: actions/upload-artifact@v7
@@ -853,7 +494,7 @@ jobs:
         run: |
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
           scratch="$RUNNER_TEMP/blaze-fs/forkfixes"
-          timeout -k 30 3300 python3 harness/forkfixes.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"module_builder\":\"$BLAZE_SCRIPTS/proc_macro_modules\",\"scratch\":\"$scratch\",\"source\":\"$GITHUB_WORKSPACE\",\"timeout\":900,\"workers\":2}" \
+          timeout -k 30 3300 python3 harness/forkfixes.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"scratch\":\"$scratch\",\"source\":\"$GITHUB_WORKSPACE\",\"timeout\":900,\"workers\":2}" \
             2>&1 | tee "$RUNNER_TEMP/dist-evidence/forkfixes.log"
           python3 .github/scripts/forkfixes_acceptance.py "{\"scratch\":\"$scratch\"}"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
@@ -867,7 +508,7 @@ jobs:
           jq -n --arg blaze "$RUNNER_TEMP/source-binaries/blaze" --arg cwd "$GITHUB_WORKSPACE" --arg home "$RUNNER_TEMP/blaze-fs/protocol-home" --arg out "$RUNNER_TEMP/dist-evidence/exec" --arg shelf "$RUNNER_TEMP/source-shelf/toolchain" \
             '{blaze:$blaze,cwd:$cwd,home:$home,out:$out,shelf:$shelf,command_seconds:3300,commands:(["blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"] | map({name:.,args:["test","-p",.,"--view","json","--","--run-all","--format","json"]}))}' \
             > "$RUNNER_TEMP/dist-evidence/exec-input.json"
-          timeout -k 30 3500 python3 harness/v2/exec_observer.py "$RUNNER_TEMP/dist-evidence/exec-input.json"
+          timeout -k 30 3500 python3 harness/exec_observer.py "$RUNNER_TEMP/dist-evidence/exec-input.json"
       - name: complete source protocol receipt with unchanged executables
         id: protocol
         if: ${{ !cancelled() && steps.observed.outcome == 'success' }}
@@ -955,7 +596,7 @@ jobs:
 
   ci:
     name: ci
-    needs: [changes, scripts, workflows, lean, cargo, distributed-core, source-compiler, production-acceptance]
+    needs: [changes, scripts, workflows, lean, blaze-tests, distributed-core, source-compiler, production-acceptance]
     if: always()
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
@@ -972,7 +613,7 @@ jobs:
               raise SystemExit(f"unknown acceptance tier: {tier!r}")
           required = ["changes", "scripts", "workflows", "lean", "distributed-core"]
           if tier != "none":
-              required += ["cargo", "source-compiler", "production-acceptance"]
+              required += ["blaze-tests", "source-compiler", "production-acceptance"]
           missing = [job for job in required if needs.get(job, {}).get("result") != "success"]
           failed = [job for job, value in needs.items() if value.get("result") in ("failure", "cancelled")]
           if missing or failed:

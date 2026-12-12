@@ -20,7 +20,8 @@
 //! - a file the check planned no body task of (a features-skipped target's): its place in the
 //!   root (`Root::places`, engine_check.rs `PLACE_SKIPPED`), so the walk does not open it.
 
-use blaze_drive::{Cell, Key, Name, Tool};
+use blaze_drive::{Cell, Key, Kind, Name, Tool, WireError, WireWhy};
+use blaze_drive::record::{Stored as DriveRecord, WholeView};
 use blaze_engine::last::{LastAnswer, LastError};
 use blaze_engine::pages::{Kept, PagesError};
 use blaze_engine::CellId;
@@ -29,8 +30,52 @@ use bstd::cx::Cx;
 
 use crate::engine_answer::Stored;
 use crate::engine_body_facts::Class;
-use crate::run_ids::{Answer, BodyFacts, BodyReads, BodyScratch, Checked, Missing, Proof, ProofFold, RunIdsError, Seen, Today, Unread, cell_fact, open_record};
-use crate::store::Store;
+use crate::run_ids::{
+    Answer, BodyFacts, BodyReads, BodyScratch, Checked, Missing, Proof, ProofFold, RunIdsError,
+    Seen, SyncAnswer, SyncWalkError, Today, Unread, cell_fact, open_record,
+};
+use crate::store::{Store, StoreSnapshot};
+use crate::units::WorkspaceUnits;
+
+#[derive(Clone, Copy)]
+struct UnitsRecord<'a> {
+    root: WholeView<'a>,
+    members: WorkspaceUnits<'a>,
+}
+
+impl<'a> UnitsRecord<'a> {
+    fn open(bytes: &'a [u8]) -> Result<Self, WireError> {
+        let DriveRecord::Whole(root) = blaze_drive::record::open(bytes)? else {
+            return Err(Self::error(WireWhy::Magic));
+        };
+        if root.name != Name::units() {
+            return Err(Self::error(WireWhy::Magic));
+        }
+        Ok(Self { root, members: WorkspaceUnits::open(root.payload)? })
+    }
+
+    fn row(self, name: Name) -> Result<WholeView<'a>, WireError> {
+        if name == self.root.name {
+            return Ok(self.root);
+        }
+        let idx = self.members.index(name).ok_or_else(|| Self::error(WireWhy::Count(0)))?;
+        self.members.member(idx)
+    }
+
+    fn error(why: WireWhy) -> WireError {
+        WireError { what: "workspace units", at: 0, why }
+    }
+
+    fn visit<E>(self, name: Name, seen: &mut dyn FnMut(Seen<'_>) -> Result<(), E>, refused: impl FnOnce(WireError) -> E) -> Result<bool, E> {
+        let row = self.row(name).map_err(refused)?;
+        for part in row.parts() {
+            seen(Seen::Part(part))?;
+        }
+        let payload = if name == self.root.name { &[][..] } else { row.payload };
+        seen(Seen::Payload(payload))?;
+        Ok(true)
+    }
+}
 
 /// Where the record of a row is: the key the driver put it under.
 pub(crate) trait Records: Sync {
@@ -41,6 +86,24 @@ pub(crate) trait Records: Sync {
     /// Whether the file `file`'s place carries engine_check.rs `PLACE_SKIPPED`: reached only from
     /// a target its features skip, outlined, with no body task (run_ids.rs `Answer::skipped`).
     fn skipped(&self, file: Name) -> bool;
+
+    /// Fast bulk lookup of `name`'s `RowFacts` and stored record key in a single page lookup with
+    /// zero `note_ask` lock overhead. Returns `Some(res)` when supported (e.g. [`Stored`]), or
+    /// `None` when callers should use the serial [`EngineAnswer`] path.
+    fn row_facts_and_record(&self, _name: Name) -> Option<Result<Option<(blaze_engine::RowFacts, Option<Key>)>, PagesError>> {
+        None
+    }
+
+    /// Fast bulk lookup of `name`'s stored record key with zero `note_ask` lock overhead.
+    fn record_fast(&self, name: Name) -> Result<Option<Key>, PagesError> {
+        self.record(name)
+    }
+
+    /// Whether this `Records` implementation supports lock-free parallel [`SyncEngineAnswer`]
+    /// walks via [`Records::row_facts_and_record`].
+    fn supports_sync_walk(&self) -> bool {
+        false
+    }
 }
 
 /// Whether `place` is a features-skipped target's file (engine_check.rs `PLACE_SKIPPED`).
@@ -53,12 +116,27 @@ fn place_skipped(place: Option<&blaze_engine::pages::FilePlace>) -> bool {
 impl Records for Stored<'_> {
     /// The page `engine_ready_edit.rs` `page` reads (an unsaid ask), its refusal returned as is.
     fn record(&self, name: Name) -> Result<Option<Key>, PagesError> {
-        Ok(self.named_page(name, blaze_engine::Ask::Unsaid)?.and_then(|page| page.record(name)))
+        match self.named_page(name, blaze_engine::Ask::Unsaid)? {
+            Some(page) => self.record_on(page, name),
+            None => Ok(None),
+        }
     }
 
     /// The root's place of the file (the root holds every planned file's place, D187).
     fn skipped(&self, file: Name) -> bool {
         place_skipped(self.root.places.get(&file))
+    }
+
+    fn row_facts_and_record(&self, name: Name) -> Option<Result<Option<(blaze_engine::RowFacts, Option<Key>)>, PagesError>> {
+        Some(Stored::row_facts_and_record(self, name))
+    }
+
+    fn record_fast(&self, name: Name) -> Result<Option<Key>, PagesError> {
+        Stored::record_fast(self, name)
+    }
+
+    fn supports_sync_walk(&self) -> bool {
+        true
     }
 }
 
@@ -83,11 +161,12 @@ pub(crate) struct EngineAnswer<'q, 'a, 's, 'm> {
     answer: &'q blaze_engine::Answer<'a>,
     records: &'q dyn Records,
     store: &'s mut dyn Store<'m>,
+    units: Option<(Key, UnitsRecord<'m>)>,
 }
 
 impl<'q, 'a, 's, 'm> EngineAnswer<'q, 'a, 's, 'm> {
     pub(crate) fn new(answer: &'q blaze_engine::Answer<'a>, records: &'q dyn Records, store: &'s mut dyn Store<'m>) -> Self {
-        EngineAnswer { answer, records, store }
+        EngineAnswer { answer, records, store, units: None }
     }
 
     /// A page the stored answer refused while a point read answered `None`: stops the question
@@ -123,6 +202,26 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             self.refused(name)?;
             return Ok(false);
         };
+        if name.kind == Kind::Units {
+            let refused = |why| RunIdsError::AnswerRecord { name, why };
+            let (key, units) = match self.units {
+                Some(cached) => cached,
+                None => {
+                    let held = match self.store.get(cx, at) {
+                        Ok(Some(held)) => held,
+                        Ok(None) => return Err(RunIdsError::AnswerGone { name }),
+                        Err(why) => return Err(RunIdsError::AnswerStore { name, why }),
+                    };
+                    let cached = (at, UnitsRecord::open(held.bytes).map_err(refused)?);
+                    self.units = Some(cached);
+                    cached
+                }
+            };
+            if key != at {
+                return Err(refused(UnitsRecord::error(WireWhy::Magic)));
+            }
+            return units.visit(name, seen, refused);
+        }
         open_record(cx, &mut *self.store, name, at, seen)
     }
 
@@ -187,18 +286,39 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             }
             Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
         };
-        let seen = match self.answer.observations(scope) {
-            Ok(Some(seen)) => seen,
-            Ok(None) => {
-                self.refused(scope)?;
-                return Ok(None);
+        let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = match self.answer.observations(scope) {
+            Ok(Some(seen)) => {
+                let mut v = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
+                for (id, saw) in seen {
+                    v.push((id.of, id.cell, saw));
+                }
+                v
             }
+            Ok(None) => match self.answer.read_cells(scope) {
+                Ok(Some(reads)) => {
+                    let row_serial = blaze_answer::Serial(row.serial.0);
+                    let mut v = blaze_own::Vec::with_capacity_in(reads.len(), alloc);
+                    for id in reads {
+                        let now = self.answer.cell(&id);
+                        let saw = if LastAnswer::moved(self.answer, id) <= row_serial {
+                            now
+                        } else if now == blaze_drive::key::ABSENT {
+                            ContentId([0xFF; 32])
+                        } else {
+                            blaze_drive::key::ABSENT
+                        };
+                        v.push((id.of, id.cell, saw));
+                    }
+                    v
+                }
+                Ok(None) => {
+                    self.refused(scope)?;
+                    return Ok(None);
+                }
+                Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
+            },
             Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
         };
-        let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
-        for (id, saw) in seen {
-            rows.push((id.of, id.cell, saw));
-        }
         rows.sort_unstable();
         let mut h = blaze_ids::Hasher::new(crate::run_ids::CHECKOUT_DEP_DIGEST_DOMAIN);
         h.id(&row.out);
@@ -213,6 +333,142 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
         }
         self.refused(scope)?;
         Ok(Some(h.finish().0))
+    }
+}
+
+/// Lock-free `Sync` answer read path backed by a paged [`Records`] implementation (typically
+/// [`Stored`]) and a committed [`StoreSnapshot`]: performs 1 page lookup per body with zero
+/// `note_ask` lock overhead so cold `workspace_of_scoped_sync` walks scale across `cx.workers()`.
+pub(crate) struct SyncEngineAnswer<'r, 's> {
+    records: &'r dyn Records,
+    snapshot: &'s StoreSnapshot,
+    units: std::sync::OnceLock<(Key, Result<UnitsRecord<'s>, UnitsReadError>)>,
+}
+
+enum UnitsReadError {
+    Missing,
+    Store(blaze_cas::plain::SnapshotError),
+    Record(WireError),
+}
+
+impl<'r, 's> SyncEngineAnswer<'r, 's> {
+    /// Lock-free `Sync` answer over `Standing::records()` and a committed [`StoreSnapshot`];
+    /// returns `None` when `records` does not support fast bulk `row_facts_and_record` lookups.
+    pub(crate) fn from_records(records: &'r dyn Records, snapshot: &'s StoreSnapshot) -> Option<Self> {
+        records.supports_sync_walk().then_some(SyncEngineAnswer { records, snapshot, units: std::sync::OnceLock::new() })
+    }
+}
+
+impl SyncAnswer for SyncEngineAnswer<'_, '_> {
+    fn open(
+        &self,
+        name: Name,
+        seen: &mut dyn FnMut(Seen<'_>) -> Result<(), SyncWalkError>,
+    ) -> Result<bool, SyncWalkError> {
+        let record = self
+            .records
+            .record_fast(name)
+            .map_err(|why| SyncWalkError::EngineAnswer { name, why: LastError::Pages(why) })?;
+        let Some(at) = record else {
+            return Ok(false);
+        };
+        if name.kind == Kind::Units {
+            let refused = |why| SyncWalkError::AnswerRecord { name, why };
+            let (key, units) = self.units.get_or_init(|| {
+                let record = match self.snapshot.get(at) {
+                    Ok(Some(bytes)) => UnitsRecord::open(bytes).map_err(UnitsReadError::Record),
+                    Ok(None) => Err(UnitsReadError::Missing),
+                    Err(why) => Err(UnitsReadError::Store(why)),
+                };
+                (at, record)
+            });
+            if *key != at {
+                return Err(refused(UnitsRecord::error(WireWhy::Magic)));
+            }
+            return match units {
+                Ok(units) => units.visit(name, seen, refused),
+                Err(UnitsReadError::Missing) => Err(SyncWalkError::AnswerGone { name }),
+                Err(UnitsReadError::Store(why)) => Err(SyncWalkError::SnapshotStore { name, key: at, why: why.clone() }),
+                Err(UnitsReadError::Record(why)) => Err(refused(*why)),
+            };
+        }
+        let bytes = self
+            .snapshot
+            .get(at)
+            .map_err(|why| SyncWalkError::SnapshotStore { name, key: at, why })?;
+        let Some(bytes) = bytes else {
+            return Err(SyncWalkError::AnswerGone { name });
+        };
+        match blaze_drive::record::open(bytes).map_err(|why| SyncWalkError::AnswerRecord { name, why })? {
+            blaze_drive::record::Stored::Whole(whole) => {
+                for part in whole.parts() {
+                    seen(Seen::Part(part))?;
+                }
+                seen(Seen::Payload(whole.payload))?;
+                Ok(true)
+            }
+            blaze_drive::record::Stored::Shape(_) => Err(SyncWalkError::AnswerShape { name }),
+        }
+    }
+
+    fn skipped(&self, file: Name) -> bool {
+        self.records.skipped(file)
+    }
+
+    fn body(
+        &self,
+        check: Name,
+        _tool: Tool,
+        on_cover: &mut dyn FnMut(blaze_typeck::ItemKey),
+    ) -> Result<Option<BodyFacts>, SyncWalkError> {
+        let Some(res) = self.records.row_facts_and_record(check) else {
+            return Ok(None);
+        };
+        let Some((row, record)) =
+            res.map_err(|why| SyncWalkError::EngineAnswer { name: check, why: LastError::Pages(why) })?
+        else {
+            return Ok(None);
+        };
+        let held = BodyFacts {
+            key: row.key.0,
+            checked: Checked::Absent(Missing::NoRecord),
+            text: row.source,
+            file: row.file,
+        };
+        let Some(at) = record else {
+            return Ok(Some(held));
+        };
+        let bytes = self
+            .snapshot
+            .get(at)
+            .map_err(|why| SyncWalkError::SnapshotStore { name: check, key: at, why })?;
+        let Some(bytes) = bytes else {
+            return Err(SyncWalkError::AnswerGone { name: check });
+        };
+        let whole = match blaze_drive::record::open(bytes).map_err(|why| SyncWalkError::AnswerRecord { name: check, why })? {
+            blaze_drive::record::Stored::Whole(whole) => whole,
+            blaze_drive::record::Stored::Shape(_) => {
+                return Err(SyncWalkError::EngineBody {
+                    check,
+                    what: "its facts record is a shape record, which holds no payload",
+                });
+            }
+        };
+        let facts = facts_of(check, whole.payload).map_err(|what| SyncWalkError::EngineBody { check, what })?;
+        let facts = crate::engine_body_facts::read(facts).map_err(|_| SyncWalkError::EngineBody {
+            check,
+            what: "its facts record does not read (engine_body_facts.rs)",
+        })?;
+        let checked = match facts.class {
+            Class::Clean => Checked::Clean,
+            Class::Errors { errors, first } => Checked::Errors { errors, first },
+            Class::Typed { rule } => Checked::Typed { rule },
+            Class::Untyped { rule } => Checked::Incomplete { rule },
+        };
+        for item in facts.covered() {
+            on_cover(item);
+        }
+        Ok(Some(BodyFacts { checked, ..held }))
     }
 }
 
@@ -235,19 +491,47 @@ pub(crate) fn facts_of(check: Name, payload: &[u8]) -> Result<&[u8], &'static st
 impl BodyReads for blaze_engine::Answer<'_> {
     fn proof(&self, check: Name, most: u32) -> Result<Proof, Unread> {
         let refused = |answer: &Self| LastAnswer::refusal(answer).is_some();
-        let seen = match self.observations(check) {
-            Ok(Some(seen)) => seen,
-            Ok(None) if refused(self) => return Err(Unread::Refused { check }),
-            Ok(None) => return Err(Unread::NoRow { check }),
-            Err(_) => return Err(Unread::Refused { check }),
-        };
-        let count = seen.len();
-        if count > most as usize {
-            return Err(Unread::TooManyReads { check, count, most });
-        }
         let mut fold = ProofFold::new(check);
-        for (id, saw) in seen {
-            fold.read(&cell_fact(id.of, id.cell), &saw, &self.cell(&id));
+        let most_usize = usize::try_from(most).unwrap_or(usize::MAX);
+        match self.observations(check) {
+            Ok(Some(seen)) => {
+                let count = seen.len();
+                if count > most_usize {
+                    return Err(Unread::TooManyReads { check, count, most });
+                }
+                for (id, saw) in seen {
+                    fold.read(&cell_fact(id.of, id.cell), &saw, &self.cell(&id));
+                }
+            }
+            Ok(None) => match self.read_cells(check) {
+                Ok(Some(reads)) => {
+                    let count = reads.len();
+                    if count > most_usize {
+                        return Err(Unread::TooManyReads { check, count, most });
+                    }
+                    let row_serial = match self.row_facts(check) {
+                        Ok(Some(facts)) => blaze_answer::Serial(facts.serial.0),
+                        Ok(None) if refused(self) => return Err(Unread::Refused { check }),
+                        Ok(None) => return Err(Unread::NoRow { check }),
+                        Err(_) => return Err(Unread::Refused { check }),
+                    };
+                    for id in reads {
+                        let now = self.cell(&id);
+                        let saw = if LastAnswer::moved(self, id) <= row_serial {
+                            now
+                        } else if now == blaze_drive::key::ABSENT {
+                            ContentId([0xFF; 32])
+                        } else {
+                            blaze_drive::key::ABSENT
+                        };
+                        fold.read(&cell_fact(id.of, id.cell), &saw, &now);
+                    }
+                }
+                Ok(None) if refused(self) => return Err(Unread::Refused { check }),
+                Ok(None) => return Err(Unread::NoRow { check }),
+                Err(_) => return Err(Unread::Refused { check }),
+            },
+            Err(_) => return Err(Unread::Refused { check }),
         }
         // A page refused while a digest was read answered `ABSENT` for it: never folded as one.
         if refused(self) {

@@ -53,6 +53,14 @@ pub type JOBOBJECTINFOCLASS = i32;
 ///
 /// replaces windows_sys::Win32::System::Threading::CREATE_SUSPENDED
 pub const CREATE_SUSPENDED: PROCESS_CREATION_FLAGS = 4u32;
+/// `DETACHED_PROCESS` (`0x8`): the child does not inherit the parent's console.
+///
+/// replaces windows_sys::Win32::System::Threading::DETACHED_PROCESS
+pub const DETACHED_PROCESS: PROCESS_CREATION_FLAGS = 8u32;
+/// `CREATE_NEW_PROCESS_GROUP` (`0x200`): the child is the root of a new console process group.
+///
+/// replaces windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+pub const CREATE_NEW_PROCESS_GROUP: PROCESS_CREATION_FLAGS = 512u32;
 /// `CREATE_UNICODE_ENVIRONMENT` (`0x400`): the environment block is UTF-16.
 ///
 /// replaces windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT
@@ -73,10 +81,19 @@ pub const STARTF_USESTDHANDLES: STARTUPINFOW_FLAGS = 256u32;
 ///
 /// replaces windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST
 pub const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u32 = 131074u32;
+/// `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` (`0x20009`): binds an AppContainer
+/// [`super::confine::SECURITY_CAPABILITIES`] record to a spawned child process.
+///
+/// replaces windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
+pub const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 /// `WT_EXECUTEONLYONCE` (8): the wait's callback runs once.
 ///
 /// replaces windows_sys::Win32::System::Threading::WT_EXECUTEONLYONCE
 pub const WT_EXECUTEONLYONCE: WORKER_THREAD_FLAGS = 8u32;
+/// `STILL_ACTIVE` (`STATUS_PENDING` = 259): what `GetExitCodeProcess` writes while a process is
+/// still running.
+pub const STILL_ACTIVE: u32 = 259u32;
+
 /// `INFINITE` (`0xFFFFFFFF`): a wait with no timeout.
 ///
 /// replaces windows_sys::Win32::System::Threading::INFINITE
@@ -315,6 +332,14 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::Threading::GetCurrentProcess
     pub fn GetCurrentProcess() -> Handle;
+    /// `GetCurrentProcessId` (processthreadsapi.h): the calling process's PID.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetCurrentProcessId
+    pub fn GetCurrentProcessId() -> u32;
+    /// `ExitProcess` (processthreadsapi.h): terminates the calling process and all its threads.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::ExitProcess
+    pub fn ExitProcess(uexitcode: u32) -> !;
     /// `GetExitCodeProcess` (processthreadsapi.h).
     ///
     /// replaces windows_sys::Win32::System::Threading::GetExitCodeProcess
@@ -364,6 +389,12 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::Threading::Sleep
     pub fn Sleep(dwmilliseconds: u32);
+    /// `SwitchToThread` (processthreadsapi.h): yields execution to another thread ready to run on
+    /// the current processor; returns nonzero if execution switched, zero if none was ready
+    /// (does not set last error).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::SwitchToThread
+    pub fn SwitchToThread() -> Bool;
     /// `RegisterWaitForSingleObject` (winbase.h): a thread-pool wait on `hobject`.
     ///
     /// replaces windows_sys::Win32::System::Threading::RegisterWaitForSingleObject
@@ -476,6 +507,85 @@ unsafe extern "system" {
     ///
     /// replaces windows_sys::Win32::System::Threading::OpenProcess
     pub fn OpenProcess(dwdesiredaccess: PROCESS_ACCESS_RIGHTS, binherithandle: Bool, dwprocessid: u32) -> Handle;
+    /// `GetProcessTimes` (processthreadsapi.h): creation, exit, kernel, and user times in 100 ns ticks.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetProcessTimes
+    pub fn GetProcessTimes(
+        hprocess: Handle,
+        lpcreationtime: *mut super::foundation::FILETIME,
+        lpexittime: *mut super::foundation::FILETIME,
+        lpkerneltime: *mut super::foundation::FILETIME,
+        lpusertime: *mut super::foundation::FILETIME,
+    ) -> Bool;
+    /// `GetSystemTimes` (processthreadsapi.h): aggregate system idle, kernel (includes idle), and user times.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetSystemTimes
+    pub fn GetSystemTimes(
+        lpidletime: *mut super::foundation::FILETIME,
+        lpkerneltime: *mut super::foundation::FILETIME,
+        lpusertime: *mut super::foundation::FILETIME,
+    ) -> Bool;
+    /// `GetCurrentThreadStackLimits` (processthreadsapi.h): low and high bounds of the calling thread's stack.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits
+    pub fn GetCurrentThreadStackLimits(pulowlimit: *mut usize, puhighlimit: *mut usize);
+    /// `AcquireSRWLockExclusive` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::AcquireSRWLockExclusive
+    pub fn AcquireSRWLockExclusive(srwlock: *mut SRWLOCK);
+    /// `ReleaseSRWLockExclusive` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::ReleaseSRWLockExclusive
+    pub fn ReleaseSRWLockExclusive(srwlock: *mut SRWLOCK);
+    /// `SleepConditionVariableSRW` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::SleepConditionVariableSRW
+    pub fn SleepConditionVariableSRW(
+        conditionvariable: *mut CONDITION_VARIABLE,
+        srwlock: *mut SRWLOCK,
+        dwmilliseconds: u32,
+        flags: u32,
+    ) -> Bool;
+    /// `WakeConditionVariable` (synchapi.h).
+    ///
+    /// replaces windows_sys::Win32::System::Threading::WakeConditionVariable
+    pub fn WakeConditionVariable(conditionvariable: *mut CONDITION_VARIABLE);
+}
+
+/// `SRWLOCK` (synchapi.h): pointer-sized zero-initialized slim reader/writer lock.
+///
+/// replaces windows_sys::Win32::System::Threading::SRWLOCK
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SRWLOCK {
+    pub Ptr: *mut c_void,
+}
+
+/// Zero-initializer for [`SRWLOCK`] (`SRWLOCK_INIT`).
+pub const SRWLOCK_INIT: SRWLOCK = SRWLOCK { Ptr: core::ptr::null_mut() };
+
+/// `CONDITION_VARIABLE` (synchapi.h): pointer-sized zero-initialized condition variable.
+///
+/// replaces windows_sys::Win32::System::Threading::CONDITION_VARIABLE
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CONDITION_VARIABLE {
+    pub Ptr: *mut c_void,
+}
+
+/// Zero-initializer for [`CONDITION_VARIABLE`] (`CONDITION_VARIABLE_INIT`).
+pub const CONDITION_VARIABLE_INIT: CONDITION_VARIABLE =
+    CONDITION_VARIABLE { Ptr: core::ptr::null_mut() };
+
+/// `GetCurrentThreadStackLimits`: returns `(low, high)` stack bounds for the calling thread.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn current_thread_stack_limits() -> (usize, usize) {
+    let mut low = 0usize;
+    let mut high = 0usize;
+    // SAFETY: `low` and `high` are live stack outputs written by `GetCurrentThreadStackLimits`.
+    unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    (low, high)
 }
 
 // windows-sys links these through the API set the Win32 reference names (kernelbase's exports).
@@ -491,6 +601,10 @@ unsafe extern "system" {
         addresssize: usize,
         dwmilliseconds: u32,
     ) -> Bool;
+    /// `WakeByAddressSingle` (synchapi.h): wakes one thread waiting in `WaitOnAddress` on `address`.
+    ///
+    /// replaces windows_sys::Win32::System::Threading::WakeByAddressSingle
+    pub fn WakeByAddressSingle(address: *const c_void);
     /// `WakeByAddressAll` (synchapi.h): wakes every thread in `WaitOnAddress` on `address`.
     ///
     /// replaces windows_sys::Win32::System::Threading::WakeByAddressAll
@@ -547,12 +661,279 @@ pub fn get_current_process() -> Handle {
     unsafe { GetCurrentProcess() }
 }
 
+/// `GetCurrentProcessId`: the calling process's numeric PID.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_current_process_id() -> u32 {
+    // SAFETY: `GetCurrentProcessId` reads the calling process's TEB/PEB PID and takes no arguments.
+    unsafe { GetCurrentProcessId() }
+}
+
+/// `GetCurrentThreadId`: the calling thread's OS thread identifier.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_current_thread_id() -> u32 {
+    // SAFETY: `GetCurrentThreadId` reads the calling thread's TEB TID and takes no arguments.
+    unsafe { GetCurrentThreadId() }
+}
+
+/// Immediately aborts the calling process without running destructors or DLL unload handlers
+/// (Windows counterpart to POSIX `abort(3)`).
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn abort() -> ! {
+    // `STATUS_FATAL_APP_EXIT` / CRT abort exit code `3`.
+    const ABORT_EXIT_CODE: u32 = 3;
+    // SAFETY: `GetCurrentProcess()` returns the current-process pseudo-handle and
+    // `TerminateProcess` terminates the calling process immediately; `ExitProcess` is an
+    // unreachable fallback to satisfy the `!` return type.
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), ABORT_EXIT_CODE);
+        ExitProcess(ABORT_EXIT_CODE)
+    }
+}
+
+/// `ExitProcess`: immediately terminates the calling process with exit code `code`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn exit_process(code: u32) -> ! {
+    // SAFETY: terminates the process cleanly without returning.
+    unsafe { ExitProcess(code) }
+}
+
+/// `GetExitCodeProcess`: returns `Ok(None)` while `process` is still running (`STILL_ACTIVE`),
+/// or `Ok(Some(code))` once it has terminated.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn process_exit_code(process: Handle) -> Result<Option<u32>, WinError> {
+    let mut code = 0u32;
+    // SAFETY: `code` is a live `u32` written by `GetExitCodeProcess`.
+    unsafe { GetExitCodeProcess(process, &raw mut code) }.ok()?;
+    if code == STILL_ACTIVE { Ok(None) } else { Ok(Some(code)) }
+}
+
+/// `TerminateProcess`: forcibly ends `process` with `exit_code`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn terminate_process(process: Handle, exit_code: u32) -> Result<(), WinError> {
+    // SAFETY: `TerminateProcess` takes only a process handle and an integer exit code.
+    super::foundation::check_bool(unsafe { TerminateProcess(process, exit_code) })
+}
+
+/// `ResumeThread`: decrements `thread`'s suspend count and returns the previous count.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn resume_thread(thread: Handle) -> Result<u32, WinError> {
+    // SAFETY: `ResumeThread` takes only a thread handle; `u32::MAX` signals failure.
+    let prev = unsafe { ResumeThread(thread) };
+    if prev == u32::MAX { Err(WinError::last()) } else { Ok(prev) }
+}
+
+/// Parameters for [`spawn_with_stdio`]: `CreateProcessW` with explicit standard handles,
+/// optional `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` inheritance allowlist, Unicode environment block,
+/// and working directory.
+pub struct SpawnStdio<'a> {
+    pub application: Option<super::fs::WideCStr<'a>>,
+    /// Mutable NUL-terminated UTF-16 command line (`CreateProcessW` may edit it in place).
+    pub command_line: &'a mut [u16],
+    /// Optional Unicode environment block terminated by two NUL code units.
+    pub environment: Option<&'a [u16]>,
+    pub current_dir: Option<super::fs::WideCStr<'a>>,
+    pub flags: PROCESS_CREATION_FLAGS,
+    /// Explicit `(stdin, stdout, stderr)` handles when `STARTF_USESTDHANDLES` is desired.
+    pub std_handles: Option<[Handle; 3]>,
+    /// Exact handles the child may inherit (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). When empty,
+    /// `bInheritHandles` is `FALSE`.
+    pub inherit_handles: &'a [Handle],
+}
+
+/// Stack guard that always runs `DeleteProcThreadAttributeList` once initialized.
+struct AttrListGuard(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttrListGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `InitializeProcThreadAttributeList` in
+        // `spawn_with_stdio` and has not been deleted yet.
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+/// Safe, zero-allocation `CreateProcessW` wrapper with explicit standard handles and an optional
+/// stack-allocated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so no unrelated parent handles leak.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, WinError> {
+    if spec.command_line.last() != Some(&0) {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    }
+    let env_ptr: *const c_void = match spec.environment {
+        Some(block) => {
+            if !matches!(block.last_chunk::<2>(), Some(&[0, 0])) {
+                return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+            }
+            block.as_ptr().cast()
+        }
+        None => core::ptr::null(),
+    };
+    let app_ptr = match spec.application {
+        Some(p) => p.as_ptr(),
+        None => core::ptr::null(),
+    };
+    let dir_ptr = match spec.current_dir {
+        Some(p) => p.as_ptr(),
+        None => core::ptr::null(),
+    };
+
+    let mut flags = spec.flags;
+    if spec.environment.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+
+    let (std_flags, h_in, h_out, h_err) = match spec.std_handles {
+        Some([stdin, stdout, stderr]) => (STARTF_USESTDHANDLES, stdin, stdout, stderr),
+        None => (0, Handle::NULL, Handle::NULL, Handle::NULL),
+    };
+
+    // Stack-allocated attribute list storage for 1 attribute (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`:
+    // 48 bytes on 64-bit Windows; 128 bytes leaves generous headroom with zero heap allocation).
+    let mut attr_buf = [0usize; 16];
+    let mut _attr_guard: Option<AttrListGuard> = None;
+    let use_inherit = !spec.inherit_handles.is_empty();
+    let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = if use_inherit {
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+        let mut needed = 0usize;
+        // SAFETY: size query with null list writes only `needed`.
+        unsafe { InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &raw mut needed) };
+        if needed == 0 || needed > size_of_val(&attr_buf) {
+            return Err(WinError(super::foundation::ERROR_INSUFFICIENT_BUFFER));
+        }
+        let list_ptr: LPPROC_THREAD_ATTRIBUTE_LIST = attr_buf.as_mut_ptr().cast();
+        // SAFETY: `attr_buf` is 8-byte aligned and at least `needed` bytes long.
+        super::foundation::check_bool(unsafe {
+            InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut needed)
+        })?;
+        _attr_guard = Some(AttrListGuard(list_ptr));
+        // SAFETY: `list_ptr` is initialized with 1 attribute slot and `spec.inherit_handles`
+        // outlives the `CreateProcessW` call below.
+        super::foundation::check_bool(unsafe {
+            UpdateProcThreadAttribute(
+                list_ptr,
+                0,
+                super::u32_to_usize(PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
+                spec.inherit_handles.as_ptr().cast(),
+                size_of_val(spec.inherit_handles),
+                core::ptr::null_mut(),
+                core::ptr::null(),
+            )
+        })?;
+        list_ptr
+    } else {
+        core::ptr::null_mut()
+    };
+
+    let cb = if use_inherit {
+        match u32::try_from(size_of::<STARTUPINFOEXW>()) {
+            Ok(n) => n,
+            Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+        }
+    } else {
+        match u32::try_from(size_of::<STARTUPINFOW>()) {
+            Ok(n) => n,
+            Err(_) => return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER)),
+        }
+    };
+    let startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb,
+            lpReserved: core::ptr::null_mut(),
+            lpDesktop: core::ptr::null_mut(),
+            lpTitle: core::ptr::null_mut(),
+            dwX: 0,
+            dwY: 0,
+            dwXSize: 0,
+            dwYSize: 0,
+            dwXCountChars: 0,
+            dwYCountChars: 0,
+            dwFillAttribute: 0,
+            dwFlags: std_flags,
+            wShowWindow: 0,
+            cbReserved2: 0,
+            lpReserved2: core::ptr::null_mut(),
+            hStdInput: h_in,
+            hStdOutput: h_out,
+            hStdError: h_err,
+        },
+        lpAttributeList: attr_list,
+    };
+    let mut pi = PROCESS_INFORMATION {
+        hProcess: Handle::NULL,
+        hThread: Handle::NULL,
+        dwProcessId: 0,
+        dwThreadId: 0,
+    };
+    // SAFETY: `app_ptr` and `dir_ptr` are valid `WideCStr` or null; `command_line` is mutable and
+    // NUL-terminated; `env_ptr` is double-NUL-terminated UTF-16 or null; `startup` matches
+    // `EXTENDED_STARTUPINFO_PRESENT` iff `use_inherit`; `pi` is a live output record.
+    super::foundation::check_bool(unsafe {
+        CreateProcessW(
+            app_ptr,
+            spec.command_line.as_mut_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            Bool::from(use_inherit),
+            flags,
+            env_ptr,
+            dir_ptr,
+            core::ptr::from_ref(&startup).cast::<STARTUPINFOW>(),
+            &raw mut pi,
+        )
+    })?;
+    // SAFETY: `CreateProcessW` succeeded and returned newly created process and thread handles.
+    let process = unsafe { super::OwnedHandle::from_raw(pi.hProcess) };
+    // SAFETY: as above.
+    let thread = unsafe { super::OwnedHandle::from_raw(pi.hThread) };
+    Ok(super::SpawnedProcess { process, thread, pid: pi.dwProcessId, tid: pi.dwThreadId })
+}
+
+/// Probes whether a Windows process with `pid` is currently alive via
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn is_process_alive(pid: u32) -> Result<bool, WinError> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    // SAFETY: `OpenProcess` takes only plain integers; invalid PIDs return `Handle::NULL`.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, Bool::FALSE, pid) };
+    if handle.is_null() {
+        let err = WinError::last();
+        return match err.code() {
+            super::foundation::ERROR_INVALID_PARAMETER => Ok(false),
+            super::foundation::ERROR_ACCESS_DENIED => Ok(true),
+            _ => Err(err),
+        };
+    }
+    let result = process_exit_code(handle).map(|code| code.is_none());
+    // SAFETY: `handle` was just opened by `OpenProcess` above and has no other owner.
+    let _ = unsafe { super::foundation::close_handle(handle) };
+    result
+}
+
 /// `Sleep` for `ms` milliseconds ([`INFINITE`] never returns).
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn sleep(ms: u32) {
     // SAFETY: the call takes a number and touches no memory of ours.
     unsafe { Sleep(ms) }
+}
+
+/// `SwitchToThread`: yields execution to another thread ready to run on the current processor,
+/// if one waits.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn switch_to_thread() {
+    // SAFETY: `SwitchToThread` takes no arguments and touches no memory of ours.
+    let _ = unsafe { SwitchToThread() };
 }
 
 /// `GetNumaHighestNodeNumber`: the highest NUMA node number (0 on a machine with one node).
@@ -563,4 +944,68 @@ pub fn numa_highest_node() -> Result<u32, WinError> {
     // SAFETY: `highest` is a live `u32` the call writes; it keeps no pointer.
     unsafe { GetNumaHighestNodeNumber(&raw mut highest) }.ok()?;
     Ok(highest)
+}
+
+/// Cumulative CPU times of a process in 100-nanosecond ticks (`GetProcessTimes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ProcessTimes {
+    pub creation_100ns: u64,
+    pub exit_100ns: u64,
+    pub kernel_100ns: u64,
+    pub user_100ns: u64,
+}
+
+/// Cumulative aggregate CPU times of the system in 100-nanosecond ticks (`GetSystemTimes`).
+/// Note: Win32 `kernel_100ns` INCLUDES `idle_100ns`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SystemTimes {
+    pub idle_100ns: u64,
+    pub kernel_100ns: u64,
+    pub user_100ns: u64,
+}
+
+/// `GetProcessTimes`: queries creation, exit, kernel, and user times for `process`.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_process_times(process: Handle) -> Result<ProcessTimes, WinError> {
+    let zero = super::foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut creation = zero;
+    let mut exit = zero;
+    let mut kernel = zero;
+    let mut user = zero;
+    // SAFETY: all four `FILETIME` pointers are live stack outputs written by `GetProcessTimes`.
+    super::foundation::check_bool(unsafe {
+        GetProcessTimes(
+            process,
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    })?;
+    Ok(ProcessTimes {
+        creation_100ns: crate::win_pure::filetime_to_u64(creation.dwLowDateTime, creation.dwHighDateTime),
+        exit_100ns: crate::win_pure::filetime_to_u64(exit.dwLowDateTime, exit.dwHighDateTime),
+        kernel_100ns: crate::win_pure::filetime_to_u64(kernel.dwLowDateTime, kernel.dwHighDateTime),
+        user_100ns: crate::win_pure::filetime_to_u64(user.dwLowDateTime, user.dwHighDateTime),
+    })
+}
+
+/// `GetSystemTimes`: queries aggregate system idle, kernel (including idle), and user times.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn get_system_times() -> Result<SystemTimes, WinError> {
+    let zero = super::foundation::FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut idle = zero;
+    let mut kernel = zero;
+    let mut user = zero;
+    // SAFETY: all three `FILETIME` pointers are live stack outputs written by `GetSystemTimes`.
+    super::foundation::check_bool(unsafe {
+        GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user)
+    })?;
+    Ok(SystemTimes {
+        idle_100ns: crate::win_pure::filetime_to_u64(idle.dwLowDateTime, idle.dwHighDateTime),
+        kernel_100ns: crate::win_pure::filetime_to_u64(kernel.dwLowDateTime, kernel.dwHighDateTime),
+        user_100ns: crate::win_pure::filetime_to_u64(user.dwLowDateTime, user.dwHighDateTime),
+    })
 }

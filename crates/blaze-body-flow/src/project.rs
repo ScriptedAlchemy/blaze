@@ -205,6 +205,17 @@ impl<A: Allocator + Copy> Projected<A> {
         }
         Ok(out)
     }
+
+    /// Runs `blaze_flow::moves::inits` on the projected flow and returns the full dataflow state
+    /// for callers that inspect partial-move sub-places directly.
+    pub fn moves_inits(&self, alloc: A) -> Result<fl::moves::Inits<A>, Bound> {
+        fl::moves::inits(&self.flow, fl::record::Plant::None, alloc)
+    }
+
+    /// Every projected `Drop` statement together with its flow statement and flow place.
+    pub fn drop_sites(&self) -> &[(bd::Stmt, fl::Stmt, fl::Place)] {
+        &self.drops
+    }
 }
 
 fn filled<A: Allocator>(n: usize, alloc: A) -> Vec<u32, A> {
@@ -219,6 +230,7 @@ fn borrow_kind(k: bd::BorrowKind) -> fl::BorrowKind {
         bd::BorrowKind::Mut => fl::BorrowKind::Mut,
         bd::BorrowKind::TwoPhase => fl::BorrowKind::TwoPhase,
         bd::BorrowKind::Shallow => fl::BorrowKind::Shallow,
+        bd::BorrowKind::Out => fl::BorrowKind::Out,
     }
 }
 
@@ -228,6 +240,16 @@ fn span(s: bd::Span) -> fl::Span {
 
 /// Projects `body` to its flow (the module doc gives each row's form).
 pub fn project<A: Allocator + Copy>(body: Verified<'_>, alloc: A) -> Result<Projected<A>, ProjectError> {
+    project_with_out_params(body, &[], alloc)
+}
+
+/// Projects `body` to its flow, marking any parameter in `out_params` as an `&out T` parameter
+/// whose dereferenced pointee `(*arg)` starts uninitialized at function entry.
+pub fn project_with_out_params<A: Allocator + Copy>(
+    body: Verified<'_>,
+    out_params: &[bd::Local],
+    alloc: A,
+) -> Result<Projected<A>, ProjectError> {
     let locals = body.locals();
     let args = body.args();
     for i in 1..=args {
@@ -237,6 +259,9 @@ pub fn project<A: Allocator + Copy>(body: Verified<'_>, alloc: A) -> Result<Proj
         }
     }
     let mut b = FlowBuilder::new_in(locals, args, alloc);
+    for &l in out_params {
+        b.mark_out_param(fl::Local(l.0));
+    }
     for o in 0..body.origins() {
         b.origin(body.placeholder(bd::Origin(o)));
     }
@@ -508,6 +533,17 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                 self.primary(row);
                 self.b.assign(q, fl::Operand::Const, sp);
             }
+            StmtKind::Defer(_) => {
+                let k = self.scratch();
+                self.primary(row);
+                self.b.assign(k, fl::Operand::Const, sp);
+            }
+            StmtKind::Assume(cond) => {
+                let op = self.op(cond);
+                let k = self.scratch();
+                self.primary(row);
+                self.b.assign(k, op, sp);
+            }
             StmtKind::Goto(t) => {
                 let t = self.block(row, t)?;
                 self.primary(row);
@@ -584,6 +620,17 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                 let (resume, cancel) = (self.block(row, resume)?, self.block(row, cancel)?);
                 self.primary(row);
                 self.b.stmt(fl::StmtKind::Suspend { resume, cancel }, sp);
+            }
+            StmtKind::Do { operand, dest, resume, cancel } => {
+                let op = self.op(operand);
+                let d = self.place(dest);
+                let (resume, cancel) = (self.block(row, resume)?, self.block(row, cancel)?);
+                self.primary(row);
+                self.b.assign(d, op, sp);
+                self.subsets_at(row);
+                self.extra(row);
+                self.b.stmt(fl::StmtKind::Suspend { resume, cancel }, sp);
+                return Ok(1);
             }
             StmtKind::Return => {
                 self.primary(row);
@@ -704,9 +751,21 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                     self.b.aggregate(d, &self.ops, sp);
                 }
             }
-            Value::SizeOf(_) | Value::AlignOf(_) | Value::ThreadLocalAddr(_) => {
+            Value::SizeOf(_) | Value::AlignOf(_) | Value::ThreadLocalAddr(_) | Value::OffsetOf { .. } => {
                 self.primary(row);
                 self.b.assign(d, fl::Operand::Const, sp);
+            }
+            Value::FormatArgs { args, .. } => {
+                for o in body.ops(args) {
+                    let o = self.op(o);
+                    self.ops.push(o);
+                }
+                self.primary(row);
+                if self.ops.is_empty() {
+                    self.b.assign(d, fl::Operand::Const, sp);
+                } else {
+                    self.b.aggregate(d, &self.ops, sp);
+                }
             }
             Value::Discriminant(p) => {
                 // `d = discr p; switch d`: blaze-flow-lower's switch on the matched place, whose

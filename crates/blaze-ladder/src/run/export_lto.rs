@@ -1,12 +1,14 @@
-//! Shared pieces of whole-program export LTO; the driver is `all_crates`
-//! (`export_lto_all.rs`, [`optimize_export_all_par_cached`]), re-exported here.
+//! Shared pieces of whole-program cross-function LIR inlining and LTO for `blaze build --release`;
+//! the driver is `all_crates` (`export_lto_all.rs`, [`optimize_export_all_par_cached`]), re-exported here.
 //!
 //! This file holds what the driver and `blaze-cli` share: the options ([`ExportLtoOpts`]), the
-//! typed error ([`ExportLtoError`]), the cache and clock seam ([`ExportLtoCache`]) and timings
-//! ([`ExportLtoTimes`]), the `BLZLIR02` pre-LTO [`BuiltLir`] codec and its key
-//! ([`built_lir_cache_key`]), the IEEE libm call lowering run before inlining, static loop-heat
-//! scoring for hot-body ranking, and the non-seed keep/expand filters.
+//! typed error ([`ExportLtoError`]), the cache and progress/clock seams ([`ExportLtoCache`],
+//! [`LtoProgressSink`]) and timings ([`ExportLtoTimes`]), the `BLZLIR02` pre-LTO [`BuiltLir`]
+//! codec ([`encode_built_lir`], [`decode_built_lir`]) and its key ([`built_lir_cache_key`]), the
+//! IEEE-754 libm call lowering run before inlining ([`prepare_built_lir_in_place`]), static
+//! loop-heat scoring for hot-body ranking, and the non-seed keep/expand filters.
 
+use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_code::record::{Subject, Symbol, Target as CodeTarget, TrapKind, TrapSource};
@@ -22,7 +24,8 @@ use blaze_lir::{
     simplify::SimplifyError,
     verify,
 };
-use blaze_own::{AVec, Alloc, SharedAlloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, SharedAlloc, Vec};
 use blaze_tier::{Arch, Machine};
 use blaze_typeck::ItemKey;
 
@@ -30,6 +33,7 @@ use blaze_typeck::ItemKey;
 use super::{BuiltCallee, BuiltForeignStatic, BuiltLir, Maker, RecordsProgram, Typing};
 pub use crate::code_records::export_machine;
 use crate::code_records::CodeRecordError;
+use crate::guarded::{dedup_sorted, guard};
 use crate::run::RunError;
 
 #[path = "export_lto_all.rs"]
@@ -37,9 +41,14 @@ mod all_crates;
 pub use all_crates::{
     CachedLtoStatus, CachedLtoView, ExportAllLtoOut, ExportLirBuilder, LtoRowResult,
     MakerLirBuilder, decode_lto_scc_header, extract_direct_calls, optimize_export_all_par_cached,
+    optimize_export_all_par_with_calls,
 };
 
-pub use blaze_lir::lto::LtoRunner as ExportLtoRunner;
+pub use blaze_lir::lto::{
+    DagOutputs as ExportLtoDagOutputs, DagReadyHeap as ExportLtoDagReadyHeap,
+    LtoNodeWatch as ExportLtoNodeWatch, LtoRunner as ExportLtoRunner,
+    run_dag_sequential as export_lto_run_dag_sequential,
+};
 pub use blaze_lir::simplify::SimplifyError as ExportLtoSimplifyError;
 pub use blaze_tier::Machine as ExportLtoMachine;
 
@@ -49,10 +58,10 @@ const MAX_IMPORT_HOPS: usize = 32;
 /// cross-worktree `BPG1` PGO record into export LTO (Rule 86).
 const PGO_DECAY_NUM: u64 = 3;
 const PGO_DECAY_DEN: u64 = 4;
-/// Baseline static weight assigned by [`PgoSiteTable::estimate_static`] to non-cold straight-line
+/// Baseline static weight assigned by `PgoSiteTable::estimate_static` to non-cold straight-line
 /// bodies without loops. Only bodies strictly hotter than this baseline (either containing loops,
 /// observed hot in a persisted `BPG1` profile, or directly calling a hot leaf kernel) enter
-/// the hot-symbol ranking.
+/// [`ExportAllLtoOut::hot_symbols`].
 const STATIC_STRAIGHT_LINE_WEIGHT: u64 = 10;
 /// Minimum own ranking heat (`loop_score + pgo_weight`) for a 0-call leaf body to qualify as a
 /// hot leaf kernel that propagates 1-hop heat to its direct callers. A depth-1 leaf with `>= 2`
@@ -68,6 +77,77 @@ const MAX_LOOP_HEADERS: usize = 256;
 /// Hash domain for deterministic export PGO profile digests (`blaze_export::Profile::digest`).
 const EXPORT_PGO_PROFILE_DOMAIN: &str = "blaze v2 export pgo profile 1";
 
+/// Explicit policy for [`AotTierPolicy::PgoGated`] when no persisted `BPG1` PGO profile is
+/// loaded (`pgo_bytes.is_none()`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoPgoBehavior {
+    /// Explicit `--opt-all` behavior without PGO: optimize every non-`#[cold]`,
+    /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt`.
+    OptAll,
+    /// Default for unprofiled `--aot-experimental` / `--release`: route loop-bearing functions to
+    /// [`blaze_emit::EmitProfile::MidOpt`] (`aegraph` + LICM + BCE + `mra` — 2.64× faster than
+    /// full 25-pass `Opt`, zero `superopt_a64`/mach-egraph/GEMM/SMS) while emitting loop-free
+    /// straight-line bodies (including loop-free `#[inline(always)]` and large-frame bodies) with
+    /// [`blaze_emit::EmitProfile::Fast`] (`mra_fast`, Rule 16).
+    StaticLoopsOnly,
+    /// Keep all unprofiled functions at `EmitProfile::Fast`.
+    FastOnly,
+}
+
+/// Tiering policy for standalone `--aot-experimental` / `--release` export codegen and ThinLTO.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AotTierPolicy {
+    /// Default `--aot-experimental` / `--release`:
+    /// - When a persisted `BPG1` PGO profile IS loaded (`pgo_bytes.is_some()`): runs full
+    ///   ThinLTO + Zero-ABI + `EmitProfile::Opt` strictly for PGO-hot symbols
+    ///   (`weight >= min_pgo_weight`), routes unprofiled loop functions (`pgo_w == 0` when
+    ///   `promote_unprofiled_loops` is true) to `EmitProfile::MidOpt`, and emits genuinely cold
+    ///   and loop-free bodies with `EmitProfile::Fast`.
+    /// - When NO PGO profile is loaded (`pgo_bytes.is_none()`): governed explicitly by
+    ///   `without_pgo` (default [`NoPgoBehavior::StaticLoopsOnly`], routing loop-bearing bodies
+    ///   to `EmitProfile::MidOpt` and keeping loop-free cold bodies on `EmitProfile::Fast`; pass
+    ///   `--opt-all` to opt every non-cold body with `EmitProfile::Opt`).
+    PgoGated {
+        /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
+        /// to promote to `EmitProfile::Opt` when a PGO profile is loaded (default: `100`,
+        /// matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        min_pgo_weight: u64,
+        /// Under a partial persisted PGO profile (`pgo_bytes.is_some()`), route unprofiled
+        /// loop-bearing functions (`pgo_w == 0` and `loop_heat.max_depth > 0`) to
+        /// `EmitProfile::MidOpt` (keeping `EmitProfile::Opt` strictly on PGO-hot functions).
+        promote_unprofiled_loops: bool,
+        /// Explicit policy when no persisted PGO profile is loaded (`pgo_bytes.is_none()`).
+        without_pgo: NoPgoBehavior,
+    },
+    /// `--opt-all`: run full ThinLTO + Zero-ABI + `EmitProfile::Opt` on every non-`#[cold]`,
+    /// non-`#[noreturn]` function regardless of PGO weights.
+    OptAll,
+}
+
+impl AotTierPolicy {
+    pub const fn pgo_gated_default() -> Self {
+        Self::PgoGated {
+            min_pgo_weight: 100,
+            promote_unprofiled_loops: true,
+            without_pgo: NoPgoBehavior::StaticLoopsOnly,
+        }
+    }
+
+    /// Resolves the effective tiering policy given whether a persisted `BPG1` PGO profile is
+    /// loaded.
+    ///
+    /// When `!has_pgo` and `without_pgo == NoPgoBehavior::OptAll`, canonicalizes to
+    /// [`Self::OptAll`] so explicit `NoPgoBehavior::OptAll` and `--opt-all` execute identically
+    /// and share 100% of `BLZOLT01` SCC cache keys (Rule 21).
+    pub const fn resolve(self, has_pgo: bool) -> Self {
+        match self {
+            Self::OptAll => Self::OptAll,
+            Self::PgoGated { without_pgo: NoPgoBehavior::OptAll, .. } if !has_pgo => Self::OptAll,
+            other => other,
+        }
+    }
+}
+
 /// Configuration for [`optimize_export_all_par_cached`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
 pub struct ExportLtoOpts<'b> {
@@ -80,13 +160,20 @@ pub struct ExportLtoOpts<'b> {
     /// Maximum LIR instruction count for keeping a reachable non-cold library caller (e.g.
     /// `serde_json::Deserializer::parse_value`, derived `Visitor::visit_map`,
     /// `core::slice::sort::drift::sort`, `hashbrown::RawTable::find`) in the LTO module so its
-    /// own small callees inline bottom-up into it and it emits with host-ISA SOTA codegen.
+    /// own small callees inline bottom-up into it and it emits with host-ISA opt codegen.
     pub max_caller_insts: usize,
     /// Cross-function inlining policy handed to `blaze_lir::lto::lto_optimize_module_par`.
     pub policy: InlinePolicy,
     /// Optional persisted `BPG1` PGO binary record merged with static cold-start estimates
     /// via exponential decay before LTO inlining and hot-function layout ranking.
     pub pgo_bytes: Option<&'b [u8]>,
+    /// Tiering policy selecting `EmitProfile::Fast` vs full ThinLTO + Zero-ABI +
+    /// `EmitProfile::Opt` per body (default: [`AotTierPolicy::pgo_gated_default`]).
+    pub tier_policy: AotTierPolicy,
+    /// Optional direct in-memory [`BuiltLir`] slab handed off from an in-process lowering pass so
+    /// continuous Kahn LTO workers consume pre-lowered LIR directly with zero `BLZLIR02`
+    /// serialization/decode round-trip. Transport-only: never hashed into `BLZOLT01` keys.
+    pub in_memory_lir: Option<&'b InMemoryLirSlab>,
 }
 
 impl ExportLtoOpts<'static> {
@@ -111,6 +198,8 @@ impl ExportLtoOpts<'static> {
                 allow_loops: true,
             },
             pgo_bytes: None,
+            tier_policy: AotTierPolicy::pgo_gated_default(),
+            in_memory_lir: None,
         }
     }
 }
@@ -150,6 +239,9 @@ pub enum ExportLtoError {
     /// A post-LTO emitted body or vtable referenced a target neither in `Walk` nor in any LTO
     /// origin's declared tables (Rule 3: export never leaves a hole).
     MissingDeclared { from: [u8; 32], target: CodeTarget },
+    /// A walked instance row lacked its pre-LTO `BLZLIR02` payload in both the store and
+    /// [`ExportLtoCache::unkeyed_lir`] (Rule 3: export LTO never silently re-lowers on a miss).
+    MissingBuiltLir { symbol: [u8; 32] },
 }
 
 impl fmt::Display for ExportLtoError {
@@ -218,13 +310,19 @@ impl fmt::Display for ExportLtoError {
                 target.space,
                 target.symbol
             ),
+            ExportLtoError::MissingBuiltLir { symbol } => write!(
+                f,
+                "export LTO: missing pre-LTO BLZLIR02 payload for {} — export_walk did not persist it (export_lto.rs)",
+                Hex(symbol)
+            ),
         }
     }
 }
 
 impl core::error::Error for ExportLtoError {}
 
-/// Fine-grained sub-phase timings and cache hit counters for [`optimize_export_all_par_cached`].
+/// Fine-grained sub-phase timings, cache hit counters, tier breakdown, and pre-emit LIR dedup
+/// counters for [`optimize_export_all_par_cached`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExportLtoTimes {
     pub bfs_ns: u64,
@@ -236,14 +334,191 @@ pub struct ExportLtoTimes {
     pub lir_misses: usize,
     pub emit_hits: usize,
     pub emit_misses: usize,
+    /// Bodies emitted through full 25-pass `EmitProfile::Opt` (PGO-hot or `--opt-all`).
+    pub hot_pgo_opt_bodies: usize,
+    /// Bodies emitted through lean `EmitProfile::MidOpt` (`aegraph` + LICM + BCE + `mra`).
+    pub mid_opt_bodies: usize,
+    /// Bodies emitted through `EmitProfile::Fast` (`mra_fast`).
+    pub cold_fast_bodies: usize,
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies emitted directly through `DirectFastIselSink`
+    /// (`allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified`, Unlock #3 Phase 2).
+    pub direct_isel_hits: usize,
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies that fell through from `DirectFastIselSink` to
+    /// standard `misel_fast` (`UnsupportedOp`, forward-ref block order, soft-float, or `internal_fast_callees`).
+    pub direct_isel_unsupported: usize,
+    /// Singleton SCC duplicates folded before SCC optimization & codegen via canonical BLAKE3
+    /// pre-emit LIR content hashing (Unlock #1 Phase 1).
+    pub pre_emit_lir_dedup_folded: usize,
+}
+
+/// Lock-free live progress sink for whole-program all-crate ThinLTO (Rule 14, Rule 30).
+/// Workers stamp active walk rows with zero locks and emit throttled `Step::Activity` snapshots
+/// (`verb: "lto"`) with live `(done/total)` and top-3 active function names.
+pub trait LtoProgressSink: Sync {
+    /// Announces the total number of eligible LTO nodes for the progress bar denominator.
+    fn set_total(&self, _total: usize) {}
+    /// Records `count` nodes completed directly (e.g. `BLZOLT01` cache hits or skipped rows).
+    fn add_completed(&self, _count: usize) {}
+    /// Marks a worker starting LTO emission on walk `row`, returning an opaque active-slot id.
+    fn begin_row(&self, _row: usize) -> Option<usize> {
+        None
+    }
+    /// Marks the worker finished with `slot`, incrementing completed count when `completed`.
+    fn end_row(&self, _slot: Option<usize>, _completed: bool) {}
+}
+
+/// Pre-lowered in-memory [`BuiltLir`] + walk declarations handed directly into export LTO without
+/// serializing to or decoding from `BLZLIR02` bytes.
+pub struct InMemoryBuiltLir {
+    pub built: BuiltLir<SharedAlloc<'static>>,
+    pub declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+}
+
+/// Deterministic approximate byte-weight estimate for one [`BuiltLir`] body used to rank
+/// heaviest straggler SCCs first in upfront LPT critical-path scheduling.
+#[inline]
+pub fn built_lir_size_hint(built: &BuiltLir<SharedAlloc<'static>>) -> usize {
+    let v = built.func.view();
+    v.len()
+        .saturating_mul(16)
+        .saturating_add(v.blocks().saturating_mul(32))
+        .max(1)
+}
+
+/// Uncontended per-row `Sync` slab of pre-lowered [`InMemoryBuiltLir`] bodies for direct
+/// zero-decode handoff into continuous Kahn LTO workers (Rule 16, Rule 100).
+///
+/// Each walk row owns an independent [`bstd::sync::Lock`] slot so parallel SCC workers consume
+/// their assigned rows via non-blocking `try_lock().take()` with zero contention and zero `unsafe`,
+/// while `size_hints` exposes O(1) lock-free pre-LTO body size estimates for LPT priority ordering.
+pub struct InMemoryLirSlab {
+    slots: Vec<bstd::sync::Lock<Option<InMemoryBuiltLir>>, SharedAlloc<'static>>,
+    size_hints: Vec<u32, SharedAlloc<'static>>,
+    hits: core::sync::atomic::AtomicUsize,
+}
+
+impl fmt::Debug for InMemoryLirSlab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryLirSlab")
+            .field("rows", &self.slots.len())
+            .field("hits", &self.hits.load(core::sync::atomic::Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl InMemoryLirSlab {
+    /// Allocates an empty slab sized for `row_count` walk rows.
+    pub fn with_rows_in(row_count: usize, shared: SharedAlloc<'static>) -> Self {
+        let mut slots = Vec::with_capacity_in(row_count, shared);
+        for _ in 0..row_count {
+            slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+        }
+        let mut size_hints = Vec::with_capacity_in(row_count, shared);
+        size_hints.resize(row_count, 0);
+        Self {
+            slots,
+            size_hints,
+            hits: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Inserts a pre-lowered [`BuiltLir`] and its declarations at walk `row`, recording its O(1)
+    /// LPT size hint.
+    pub fn insert(
+        &mut self,
+        row: usize,
+        built: BuiltLir<SharedAlloc<'static>>,
+        declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+    ) {
+        if row >= self.slots.len() {
+            let needed = row.saturating_add(1);
+            while self.slots.len() < needed {
+                self.slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+                self.size_hints.push(0);
+            }
+        }
+        let hint = u32::try_from(built_lir_size_hint(&built)).unwrap_or(u32::MAX).max(1);
+        if let Some(h) = self.size_hints.get_mut(row) {
+            *h = hint;
+        }
+        if let Some(slot) = self.slots.get_mut(row) {
+            *slot.get_mut() = Some(InMemoryBuiltLir { built, declared });
+        }
+    }
+
+    /// Returns `true` iff walk `row` was populated in this slab (O(1), lock-free).
+    #[inline]
+    pub fn has_row(&self, row: usize) -> bool {
+        self.size_hints.get(row).copied().unwrap_or(0) > 0
+    }
+
+    /// Returns the O(1) lock-free approximate byte-size hint for walk `row`, if populated.
+    #[inline]
+    pub fn size_hint(&self, row: usize) -> Option<usize> {
+        let h = self.size_hints.get(row).copied().unwrap_or(0);
+        (h > 0).then(|| usize::try_from(h).unwrap_or(usize::MAX))
+    }
+
+    /// Borrows the in-memory [`InMemoryBuiltLir`] for walk `row` without consuming or cloning it
+    /// (used by parallel pre-emit BLAKE3 LIR content-hash dedup before Kahn DAG execution).
+    pub fn with_ref<R>(&self, row: usize, f: impl FnOnce(&InMemoryBuiltLir) -> R) -> Option<R> {
+        if !self.has_row(row) {
+            return None;
+        }
+        let slot = self.slots.get(row)?;
+        let guard = slot.try_lock()?;
+        guard.as_ref().map(f)
+    }
+
+    /// Consumes the in-memory [`InMemoryBuiltLir`] for walk `row` without cloning or decoding
+    /// `BLZLIR02` bytes. Safe to call concurrently from distinct SCC workers.
+    pub fn take(&self, row: usize) -> Option<InMemoryBuiltLir> {
+        if !self.has_row(row) {
+            return None;
+        }
+        let slot = self.slots.get(row)?;
+        let item = slot.try_lock()?.take()?;
+        self.hits.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(item)
+    }
+
+    /// Number of direct zero-decode in-memory handoffs served by this slab (Rule 23 telemetry).
+    #[inline]
+    pub fn hits(&self) -> usize {
+        self.hits.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Lock-free `Sync` read-only cache view for parallel LTO workers (`BLZOLT01` SCC hit probing,
+/// `BLZLIR02` zero-copy parallel decode, and `InlineBody` parallel frontier reloads; Rule 16,
+/// Rule 51).
+///
+/// Production implementations (`HomeLtoCache` backed by `blaze_cas::plain::Snapshot`) serve
+/// committed and sealed-arena segments directly from memory-mapped pages with zero locks, zero
+/// copies, and zero syscalls. Records written later in the same LTO run that are absent from the
+/// snapshot return `false` here and fall back to the coordinator's [`ExportLtoCache`].
+pub trait ExportLtoSyncReader: Sync {
+    /// Probes `key` in parallel; if found, invokes `on_hit(bytes)` with the borrowed record bytes
+    /// and returns `true`, else returns `false`.
+    fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool;
+    /// Optional `Sync` direct in-memory [`BuiltLir`] handoff for walk `row`, bypassing `BLZLIR02`
+    /// decode when the caller already lowered LIR in this process.
+    fn take_in_memory_lir(&self, _row: usize) -> Option<InMemoryBuiltLir> {
+        None
+    }
+    /// Optional `Sync` O(1) pre-LTO LIR size hint (in bytes) for walk `row` used for upfront LPT
+    /// critical-path priority computation before decoding `BLZLIR02`.
+    fn lir_size_hint(&self, _row: usize) -> Option<usize> {
+        None
+    }
 }
 
 /// Content-addressed local cache and monotonic clock seam for whole-program export LTO
 /// (Rule 14, Rule 21, Rule 51, Rule 75).
 ///
-/// All cache lookups and writes occur on the caller's thread (between parallel worker phases),
-/// so implementations can borrow a single-threaded store handle (`Lent`) directly with zero
-/// mutex contention or `unsafe`. Entries live strictly in local host storage (`Namespace::LOCAL`).
+/// Read-only snapshot lookups fan out in parallel across workers via [`ExportLtoCache::sync_reader`]
+/// when available, while mutations and batched persistence ([`ExportLtoCache::put_batch`]) run on
+/// the coordinator seam. Entries live strictly in local host storage (`Namespace::LOCAL`).
 pub trait ExportLtoCache {
     /// Returns the content-addressed key for the pre-LTO lowered `BuiltLir` of walk `row` under
     /// `machine` (covering body inputs, `content_key`, `machine`, `blaze_lir::persist::SCHEMA`,
@@ -251,9 +526,31 @@ pub trait ExportLtoCache {
     fn lir_key(&self, _row: usize, _machine: Machine) -> Option<[u8; 32]> {
         None
     }
-    /// Producer identity digest hashed into every post-LTO emit cache key so compiler/emitter
-    /// changes invalidate cached host-ISA LTO records (Rule 21). `None` disables emit caching.
-    fn producer_digest(&self) -> Option<[u8; 32]> {
+    /// Returns walk-captured `BLZLIR02` bytes for an unkeyed row (`lir_key(...) == None`),
+    /// avoiding any fallback re-lowering during export LTO (Rule 3).
+    fn unkeyed_lir(&self, _row: usize) -> Option<&[u8]> {
+        None
+    }
+    /// Optional direct in-memory [`BuiltLir`] handoff for walk `row` when the caller just lowered
+    /// LIR in the same run, bypassing `BLZLIR02` serialization and decoding.
+    fn take_in_memory_lir(&self, _row: usize) -> Option<InMemoryBuiltLir> {
+        None
+    }
+    /// Optional O(1) pre-LTO LIR size hint (in bytes) for walk `row` for LPT critical-path
+    /// scheduling.
+    fn lir_size_hint(&self, _row: usize) -> Option<usize> {
+        None
+    }
+    /// Canonical compiler producer + ABI/format identity hashed into every `BLZOLT01` post-LTO
+    /// emit cache key so different `blaze` versions or emitter/driver builds sharing
+    /// `~/.blaze/store` can never collide on one key (Rule 21, Rule 54). `None` disables emit
+    /// caching.
+    fn producer_digest(&self) -> Option<LtoProducerId> {
+        None
+    }
+    /// Optional lock-free `Sync` read-only snapshot view for parallel worker reads (`BLZOLT01`
+    /// SCC hit probes, zero-copy `BLZLIR02` parallel decode, and `InlineBody` frontier reloads).
+    fn sync_reader(&self) -> Option<&dyn ExportLtoSyncReader> {
         None
     }
     /// Fetches a previously stored LTO cache payload by its 32-byte key.
@@ -273,26 +570,125 @@ pub trait ExportLtoCache {
     fn put_with_class(&self, _is_toolchain: bool, key: [u8; 32], bytes: &[u8]) {
         self.put(key, bytes);
     }
+    /// Batched persistence hook for a wavefront batch's encoded `BLZOLT01` / `BLZLIR02` payloads
+    /// (`(is_toolchain, key, bytes)`), enabling parallel CRC-32C + parallel `TwoValues` probing
+    /// and coarse commits without coordinator stalls. Defaults to looping [`Self::put_with_class`].
+    fn put_batch(&self, items: &[(bool, [u8; 32], &[u8])]) {
+        for &(is_toolchain, key, bytes) in items {
+            self.put_with_class(is_toolchain, key, bytes);
+        }
+    }
     /// Records a cache-hit key under its crate class's GC root (`is_toolchain`).
     fn touch_with_class(&self, _is_toolchain: bool, _key: [u8; 32]) {}
     /// Monotonic timestamp in nanoseconds for sub-phase timings (`0` when timing is disabled).
     fn now_ns(&self) -> u64 {
         0
     }
+    /// Optional `Sync` live progress sink for parallel LTO wavefront & worker reporting.
+    fn progress_sink(&self) -> Option<&dyn LtoProgressSink> {
+        None
+    }
 }
 
-/// Magic + format version for cached pre-LTO [`BuiltLir`] payloads (v2 persists `declared`
-/// instance `(ItemKey, name_bytes)` rows so cache hits never drop walk declarations across
-/// binaries or incremental rebuilds).
-const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR02";
-/// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21).
-const EXPORT_LTO_BUILT_LIR_KEY_DOMAIN: &str = "blaze v2 export lto built lir 1";
+/// Magic + format version for cached pre-LTO [`BuiltLir`] payloads (v3 uses a 16-byte-aligned
+/// 10-section table via `blaze_lir::persist::SectionTableView` so [`BuiltLirView::open`] reads
+/// `blaze_lir::View` and all 9 metadata sections directly from `mmap` with zero `Vec` allocs).
+pub const BUILT_LIR_CACHE_MAGIC: &[u8; 8] = b"BLZLIR03";
+
+/// Number of 16-byte-aligned sections in a `BLZLIR03` record.
+pub const BUILT_LIR_SECTIONS: usize = 10;
+const SEC_FUNC: usize = 0;
+const SEC_FUNCS: usize = 1;
+const SEC_STATICS: usize = 2;
+const SEC_C_STATICS: usize = 3;
+const SEC_VTABLES: usize = 4;
+const SEC_VTABLE_DATA: usize = 5;
+const SEC_TLS: usize = 6;
+const SEC_TRAPS: usize = 7;
+const SEC_C_TEXT: usize = 8;
+const SEC_DECLARED: usize = 9;
+pub use all_crates::LTO_SCC_CACHE_MAGIC;
+/// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
+const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 1";
+/// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed
+/// [`LtoProducerId`] and `blaze_tier::record::MAGIC` so cross-version `HomeLtoCache` records can
+/// never collide).
+const EXPORT_LTO_BUILT_LIR_KEY_DOMAIN: &str = "blaze v2 export lto built lir 2";
+
+/// Strongly-typed compiler producer + ABI/format version identity for `HomeLtoCache` (`BLZLIR02`
+/// and `BLZOLT01`) keys (Rule 21, Rule 54).
+///
+/// By construction, [`LtoProducerId::derive`] binds together:
+/// - the `Builder`'s codegen identity (`ProducerId<CodeBuilder>`, ISA/LSE, tier,
+///   overflow/debug/panic settings, toolchain id, package edition, `ENTRY_FORM`, `bzcent01`),
+/// - the sealed code-record & LTO binary format identities (`blaze_tier::record::MAGIC`
+///   `bzcode10`, `BUILT_LIR_CACHE_MAGIC` `BLZLIR02`, `LTO_SCC_CACHE_MAGIC` `BLZOLT01`,
+///   `blaze_lir::persist::SCHEMA`), and
+/// - the caller's LTO driver source closure (`driver_identity`) and compiler package version
+///   (`compiler_version`).
+///
+/// Because [`built_lir_cache_key`] and [`ExportLtoCache::producer_digest`] require an
+/// `LtoProducerId` rather than a raw `[u8; 32]`, two different `blaze` versions sharing
+/// `~/.blaze/store` derive strictly disjoint `HomeLtoCache` keys by construction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct LtoProducerId([u8; 32]);
+
+impl LtoProducerId {
+    /// Derives the canonical [`LtoProducerId`] from a codegen [`Builder`], the caller's LTO
+    /// driver source digest, and the compiler's version string.
+    pub fn derive(
+        builder: &crate::code_records::Builder,
+        driver_identity: &[u8],
+        compiler_version: &[u8],
+    ) -> Self {
+        let builder_key = crate::code_records::code_key(
+            &crate::code_records::KeyParts {
+                symbol: Symbol([0u8; 32]),
+                body: blaze_ids::ContentId([0u8; 32]),
+                ground: blaze_ids::ContentId([0u8; 32]),
+            },
+            builder,
+        );
+        Self::from_parts(builder_key.0.0, driver_identity, compiler_version)
+    }
+
+    /// Derives an [`LtoProducerId`] from an explicit builder/codegen digest, driver identity, and
+    /// compiler version, always mixing in the binary ABI/format version magics.
+    pub fn from_parts(
+        builder_digest: [u8; 32],
+        driver_identity: &[u8],
+        compiler_version: &[u8],
+    ) -> Self {
+        let mut h = blaze_ids::Hasher::new(LTO_ID_DOMAIN);
+        h.part(&builder_digest);
+        h.part(&blaze_tier::record::MAGIC);
+        h.part(BUILT_LIR_CACHE_MAGIC);
+        h.part(LTO_SCC_CACHE_MAGIC);
+        h.part(&blaze_lir::persist::SCHEMA.0.0);
+        h.part(driver_identity);
+        h.part(compiler_version);
+        Self(h.finish().0)
+    }
+
+    /// Deterministic test constructor binding `label` with all binary ABI/format version magics.
+    pub fn for_tests(label: &[u8]) -> Self {
+        let seed = blaze_ids::ContentId::of("blaze v2 lto producer test seed 1", label).0;
+        Self::from_parts(seed, b"test-driver", b"0.0.0-test")
+    }
+
+    /// Returns the 32-byte digest of this producer identity.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
 
 /// Computes a deterministic, input-complete content-addressed cache key for one pre-LTO lowered
-/// [`BuiltLir`] body (Rule 21), covering `producer`, host `machine`, `blaze_lir::persist::SCHEMA`,
-/// `symbol`, verified `content_key`, and the body's `BodyId` (`body_key` + `reads`).
+/// [`BuiltLir`] body (Rule 21, Rule 54), covering canonical `producer` ([`LtoProducerId`]),
+/// `blaze_tier::record::MAGIC`, host `machine`, `blaze_lir::persist::SCHEMA`, `symbol`, verified
+/// `content_key`, and the body's `BodyId` (`body_key` + `reads`).
 pub fn built_lir_cache_key(
-    producer: [u8; 32],
+    producer: LtoProducerId,
     machine: Machine,
     symbol: Symbol,
     content_key: [u8; 32],
@@ -301,15 +697,19 @@ pub fn built_lir_cache_key(
 ) -> [u8; 32] {
     let mut h = blaze_ids::Hasher::new(EXPORT_LTO_BUILT_LIR_KEY_DOMAIN);
     h.update(BUILT_LIR_CACHE_MAGIC);
+    h.update(&blaze_tier::record::MAGIC);
     h.update(&blaze_lir::persist::SCHEMA.0.0);
-    h.update(&producer);
+    h.update(producer.as_bytes());
     let arch_byte: u8 = match machine.arch {
         Arch::Arm64 => 1,
         Arch::X86_64 => 2,
+        Arch::Nvptx64 => 3,
+        Arch::Amdgpu => 4,
     };
     let os_byte: u8 = match machine.os {
         blaze_tier::Os::MacOs => 1,
         blaze_tier::Os::Linux => 2,
+        blaze_tier::Os::Device => 3,
     };
     h.update(&[arch_byte, os_byte]);
     h.update(&machine.features.to_le_bytes());
@@ -457,7 +857,7 @@ pub fn prepare_built_lir_in_place<A: core::alloc::Allocator>(
     machine: Machine,
     scratch: Alloc<'_>,
 ) -> Result<bool, VerifyError> {
-    let lowered = lower_ieee_libm_calls(built, machine, scratch);
+    let lowered = with alloc = scratch { lower_ieee_libm_calls(built, machine) };
     if lowered {
         verify(built.func.view())?;
     }
@@ -479,13 +879,157 @@ pub(crate) fn prepare_and_encode_built_lir(
     encode_built_lir(built, declared, shared)
 }
 
-fn encode_built_lir(
-    built: &BuiltLir<SharedAlloc<'static>>,
-    declared: &[DeclaredRow],
-    alloc: SharedAlloc<'static>,
-) -> Option<Vec<u8, SharedAlloc<'static>>> {
-    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), alloc);
-    let est = 64usize
+/// Zero-copy verified view over a 16-byte-aligned `BLZLIR03` mapped record (zero `Vec` allocs).
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltLirView<'m> {
+    table: blaze_lir::persist::SectionTableView<'m, BUILT_LIR_SECTIONS>,
+}
+
+impl<'m> BuiltLirView<'m> {
+    /// Opens and strictly verifies the `BLZLIR03` 16-byte-aligned section table header in O(1)
+    /// with zero heap allocations.
+    pub fn open(bytes: &'m [u8]) -> Result<Self, BuiltLirDecodeError> {
+        let table = blaze_lir::persist::SectionTableView::<BUILT_LIR_SECTIONS>::open(
+            bytes,
+            BUILT_LIR_CACHE_MAGIC,
+        )
+        .map_err(|err| match err {
+            blaze_lir::persist::SectionTableError::BadMagic => BuiltLirDecodeError::BadMagic,
+            blaze_lir::persist::SectionTableError::Short { at, len } => BuiltLirDecodeError::Framing { at, len },
+            blaze_lir::persist::SectionTableError::BadHeader { .. } => BuiltLirDecodeError::Framing { at: 8, len: bytes.len() },
+            blaze_lir::persist::SectionTableError::Misaligned { offset, .. } => {
+                BuiltLirDecodeError::Framing { at: usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len()), len: bytes.len() }
+            }
+            blaze_lir::persist::SectionTableError::OutOfBounds { end, len, .. } => {
+                BuiltLirDecodeError::Framing { at: usize::try_from(end).unwrap_or(len).min(len), len }
+            }
+            blaze_lir::persist::SectionTableError::Trailing { end, len } => {
+                BuiltLirDecodeError::Framing { at: usize::try_from(end).unwrap_or(len).min(len), len }
+            }
+        })?;
+        Ok(Self { table })
+    }
+
+    #[inline]
+    pub fn func_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_FUNC)
+    }
+
+    /// Opens the persisted `blaze_lir::View<'m>` directly in place over 16-byte-aligned `mmap`
+    /// bytes (zero copy, zero `Vec` allocations).
+    #[inline]
+    pub fn func_view(&self) -> Result<blaze_lir::View<'m>, BuiltLirDecodeError> {
+        blaze_lir::persist::read(self.func_bytes()).map_err(BuiltLirDecodeError::Func)
+    }
+
+    #[inline]
+    pub fn funcs_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_FUNCS)
+    }
+
+    #[inline]
+    pub fn statics_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_STATICS)
+    }
+
+    #[inline]
+    pub fn c_statics_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_C_STATICS)
+    }
+
+    #[inline]
+    pub fn vtables_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_VTABLES)
+    }
+
+    #[inline]
+    pub fn vtable_data_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_VTABLE_DATA)
+    }
+
+    #[inline]
+    pub fn tls_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_TLS)
+    }
+
+    #[inline]
+    pub fn traps_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_TRAPS)
+    }
+
+    #[inline]
+    pub fn c_text_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_C_TEXT)
+    }
+
+    #[inline]
+    pub fn declared_bytes(&self) -> &'m [u8] {
+        self.table.section(SEC_DECLARED)
+    }
+
+    /// Zero-copy scan of direct `BuiltCallee::Symbol` targets in `SEC_FUNCS` without touching
+    /// `func_bytes` or allocating any intermediate `Vec`.
+    pub fn scan_direct_callees(&self, limit: usize, mut push: impl FnMut(Symbol)) {
+        if limit == 0 {
+            return;
+        }
+        let mut r = ByteReader::new(self.funcs_bytes());
+        let Some(funcs_len) = r.len() else { return };
+        let mut count = 0usize;
+        for _ in 0..funcs_len {
+            let Some(tag) = r.u8() else { return };
+            match tag {
+                0 => {
+                    let Some(sym) = r.sym() else { return };
+                    push(sym);
+                    count += 1;
+                    if count >= limit {
+                        return;
+                    }
+                }
+                1 => {
+                    if r.u32().is_none() || r.u32().is_none() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// Canonical `BLZLIR03` encoder writing all 10 sections 16-byte-aligned into `out` (Rule 30:
+/// the single home shared by `export_lto`, `code_pool`, and `run_parent`).
+pub fn encode_built_lir_with_declared_into<'d, A: Allocator, B: Allocator>(
+    built: &BuiltLir<A>,
+    declared_len: usize,
+    mut declared_row: impl FnMut(usize) -> (ItemKey, &'d [u8]),
+    scratch: Alloc<'_>,
+    out: &mut Vec<u8, B>,
+) -> Option<()> {
+    #[inline]
+    fn put_u32<B: Allocator>(buf: &mut Vec<u8, B>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn put_u64<B: Allocator>(buf: &mut Vec<u8, B>, v: u64) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn put_u128<B: Allocator>(buf: &mut Vec<u8, B>, v: u128) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn put_len<B: Allocator>(buf: &mut Vec<u8, B>, len: usize) -> Option<()> {
+        let len_u32 = u32::try_from(len).ok()?;
+        buf.extend_from_slice(&len_u32.to_le_bytes());
+        Some(())
+    }
+
+    out.clear();
+    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
+    let est = blaze_lir::persist::section_header_len(BUILT_LIR_SECTIONS)
+        .saturating_add(160)
         .saturating_add(func_bytes.len())
         .saturating_add(built.funcs.len().saturating_mul(33))
         .saturating_add(built.statics.len().saturating_mul(16))
@@ -494,14 +1038,22 @@ fn encode_built_lir(
         .saturating_add(built.tls.len().saturating_mul(16))
         .saturating_add(built.traps.len().saturating_mul(112))
         .saturating_add(built.c_text.len())
-        .saturating_add(declared.len().saturating_mul(48));
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(est, alloc);
-    out.extend_from_slice(BUILT_LIR_CACHE_MAGIC);
-    // 8-byte length after 8-byte magic places `func_bytes` at offset 16 (matching `blaze_format::ALIGN`).
-    push_u64(&mut out, u64::try_from(func_bytes.len()).ok()?);
-    out.extend_from_slice(func_bytes.as_slice());
+        .saturating_add(declared_len.saturating_mul(48));
+    out.reserve(est);
 
-    push_len(&mut out, built.funcs.len())?;
+    let mut w = blaze_lir::persist::SectionTableWriter::<BUILT_LIR_SECTIONS>::begin(
+        out,
+        BUILT_LIR_CACHE_MAGIC,
+    )?;
+
+    // Section 0: persisted LIR function (`blaze_lir::persist` — 16B aligned).
+    w.start_section(out, SEC_FUNC)?;
+    out.extend_from_slice(func_bytes.as_slice());
+    w.end_section(out, SEC_FUNC)?;
+
+    // Section 1: funcs table.
+    w.start_section(out, SEC_FUNCS)?;
+    put_len(out, built.funcs.len())?;
     for f in built.funcs.iter() {
         match *f {
             BuiltCallee::Symbol(sym) => {
@@ -510,76 +1062,119 @@ fn encode_built_lir(
             }
             BuiltCallee::C { start, len } => {
                 out.push(1);
-                push_u32(&mut out, start);
-                push_u32(&mut out, len);
+                put_u32(out, start);
+                put_u32(out, len);
             }
         }
     }
+    w.end_section(out, SEC_FUNCS)?;
 
-    push_len(&mut out, built.statics.len())?;
+    // Section 2: statics table.
+    w.start_section(out, SEC_STATICS)?;
+    put_len(out, built.statics.len())?;
     for &item in built.statics.iter() {
-        push_u128(&mut out, item.0);
+        put_u128(out, item.0);
     }
+    w.end_section(out, SEC_STATICS)?;
 
-    push_len(&mut out, built.c_statics.len())?;
+    // Section 3: c_statics table.
+    w.start_section(out, SEC_C_STATICS)?;
+    put_len(out, built.c_statics.len())?;
     for cs in built.c_statics.iter() {
-        push_u128(&mut out, cs.item.0);
-        push_u32(&mut out, cs.start);
-        push_u32(&mut out, cs.len);
+        put_u128(out, cs.item.0);
+        put_u32(out, cs.start);
+        put_u32(out, cs.len);
         out.push(u8::from(cs.weak));
     }
+    w.end_section(out, SEC_C_STATICS)?;
 
-    push_len(&mut out, built.vtables.len())?;
+    // Section 4: vtables table.
+    w.start_section(out, SEC_VTABLES)?;
+    put_len(out, built.vtables.len())?;
     for &vsym in built.vtables.iter() {
         out.extend_from_slice(&vsym.0);
     }
+    w.end_section(out, SEC_VTABLES)?;
 
-    push_len(&mut out, built.vtable_data.len())?;
+    // Section 5: vtable_data table.
+    w.start_section(out, SEC_VTABLE_DATA)?;
+    put_len(out, built.vtable_data.len())?;
     for (vsym, bytes) in built.vtable_data.iter() {
         out.extend_from_slice(&vsym.0);
-        push_len(&mut out, bytes.len())?;
+        put_len(out, bytes.len())?;
         out.extend_from_slice(bytes.as_slice());
     }
+    w.end_section(out, SEC_VTABLE_DATA)?;
 
-    push_len(&mut out, built.tls.len())?;
+    // Section 6: tls table.
+    w.start_section(out, SEC_TLS)?;
+    put_len(out, built.tls.len())?;
     for &item in built.tls.iter() {
-        push_u128(&mut out, item.0);
+        put_u128(out, item.0);
     }
+    w.end_section(out, SEC_TLS)?;
 
-    push_len(&mut out, built.traps.len())?;
+    // Section 7: traps table.
+    w.start_section(out, SEC_TRAPS)?;
+    put_len(out, built.traps.len())?;
     for t in built.traps.iter() {
-        push_u32(&mut out, t.ordinal);
+        put_u32(out, t.ordinal);
         out.push(trap_kind_to_byte(t.kind));
         match t.site {
             Some((item, at)) => {
                 out.push(1);
-                push_u128(&mut out, item);
-                push_u32(&mut out, at);
+                put_u128(out, item);
+                put_u32(out, at);
             }
             None => out.push(0),
         }
         match t.subject {
             Some(subj) => {
                 out.push(1);
-                push_u128(&mut out, subj.item);
-                push_u32(&mut out, subj.count);
+                put_u128(out, subj.item);
+                put_u32(out, subj.count);
                 for &d in subj.discriminants.iter() {
-                    push_u64(&mut out, d);
+                    put_u64(out, d);
                 }
             }
             None => out.push(0),
         }
     }
+    w.end_section(out, SEC_TRAPS)?;
 
-    push_len(&mut out, built.c_text.len())?;
+    // Section 8: c_text raw bytes (no extra length prefix; section descriptor carries exact len).
+    w.start_section(out, SEC_C_TEXT)?;
     out.extend_from_slice(built.c_text.as_slice());
+    w.end_section(out, SEC_C_TEXT)?;
 
-    push_len(&mut out, declared.len())?;
-    for (item, name) in declared.iter() {
-        push_u128(&mut out, item.0);
-        push_len(&mut out, name.len())?;
-        out.extend_from_slice(name.as_slice());
+    // Section 9: declared rows.
+    w.start_section(out, SEC_DECLARED)?;
+    put_len(out, declared_len)?;
+    for i in 0..declared_len {
+        let (item, name) = declared_row(i);
+        put_u128(out, item.0);
+        put_len(out, name.len())?;
+        out.extend_from_slice(name);
     }
+    w.end_section(out, SEC_DECLARED)?;
+
+    w.finish(out);
+    Some(())
+}
+
+pub fn encode_built_lir(
+    built: &BuiltLir<SharedAlloc<'static>>,
+    declared: &[DeclaredRow],
+    alloc: SharedAlloc<'static>,
+) -> Option<Vec<u8, SharedAlloc<'static>>> {
+    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::new_in(alloc);
+    encode_built_lir_with_declared_into(
+        built,
+        declared.len(),
+        |i| (declared[i].0, declared[i].1.as_slice()),
+        alloc.local(),
+        &mut out,
+    )?;
     Some(out)
 }
 
@@ -605,30 +1200,16 @@ impl fmt::Display for BuiltLirDecodeError {
     }
 }
 
-fn decode_built_lir(
-    bytes: &[u8],
-    alloc: SharedAlloc<'static>,
-) -> Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), BuiltLirDecodeError> {
-    let mut r = ByteReader::new(bytes);
-    let framing = |r: &ByteReader<'_>| BuiltLirDecodeError::Framing { at: r.at, len: bytes.len() };
-    if r.take(8).ok_or(BuiltLirDecodeError::BadMagic)? != BUILT_LIR_CACHE_MAGIC {
-        return Err(BuiltLirDecodeError::BadMagic);
-    }
-    let func_len = r.u64().and_then(|len| usize::try_from(len).ok()).ok_or_else(|| framing(&r))?;
-    let func_bytes = r.take(func_len).ok_or_else(|| framing(&r))?;
-    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).map_err(BuiltLirDecodeError::Func)?;
-    decode_built_lir_rest(&mut r, func, alloc).ok_or_else(|| framing(&r))
-}
+fn decode_built_lir_sections_in<A: Allocator + Copy>(
+    view: BuiltLirView<'_>,
+    alloc: A,
+    decode_declared: bool,
+) -> Option<(BuiltLir<A>, Vec<(ItemKey, Vec<u8, A>), A>)> {
+    let func = blaze_lir::persist::read_to_func_in(view.func_bytes(), alloc).ok()?;
 
-/// [`decode_built_lir`] after the function: the framed tables, `None` where the framing breaks
-/// (the caller names the byte it stopped at).
-fn decode_built_lir_rest(
-    r: &mut ByteReader<'_>,
-    func: blaze_lir::Func<SharedAlloc<'static>>,
-    alloc: SharedAlloc<'static>,
-) -> Option<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>)> {
+    let mut r = ByteReader::new(view.funcs_bytes());
     let funcs_len = r.len()?;
-    let mut funcs: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::with_capacity_in(funcs_len, alloc);
+    let mut funcs: Vec<BuiltCallee, A> = if funcs_len > 0 { Vec::with_capacity_in(funcs_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..funcs_len {
         match r.u8()? {
             0 => funcs.push(BuiltCallee::Symbol(r.sym()?)),
@@ -640,16 +1221,24 @@ fn decode_built_lir_rest(
             _ => return None,
         }
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.statics_bytes());
     let statics_len = r.len()?;
-    let mut statics: Vec<ItemKey, SharedAlloc<'static>> = Vec::with_capacity_in(statics_len, alloc);
+    let mut statics: Vec<ItemKey, A> = if statics_len > 0 { Vec::with_capacity_in(statics_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..statics_len {
         statics.push(ItemKey(r.u128()?));
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.c_statics_bytes());
     let c_statics_len = r.len()?;
-    let mut c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>> =
-        Vec::with_capacity_in(c_statics_len, alloc);
+    let mut c_statics: Vec<BuiltForeignStatic, A> =
+        if c_statics_len > 0 { Vec::with_capacity_in(c_statics_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..c_statics_len {
         let item = ItemKey(r.u128()?);
         let start = r.u32()?;
@@ -661,33 +1250,49 @@ fn decode_built_lir_rest(
         };
         c_statics.push(BuiltForeignStatic { item, start, len, weak });
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.vtables_bytes());
     let vtables_len = r.len()?;
-    let mut vtables: Vec<Symbol, SharedAlloc<'static>> = Vec::with_capacity_in(vtables_len, alloc);
+    let mut vtables: Vec<Symbol, A> = if vtables_len > 0 { Vec::with_capacity_in(vtables_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..vtables_len {
         vtables.push(r.sym()?);
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.vtable_data_bytes());
     let vtable_data_len = r.len()?;
-    let mut vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::with_capacity_in(vtable_data_len, alloc);
+    let mut vtable_data: Vec<(Symbol, Vec<u8, A>), A> =
+        if vtable_data_len > 0 { Vec::with_capacity_in(vtable_data_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..vtable_data_len {
         let vsym = r.sym()?;
         let dlen = r.len()?;
         let dbytes = r.take(dlen)?;
-        let mut copy: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(dlen, alloc);
+        let mut copy: Vec<u8, A> = if dlen > 0 { Vec::with_capacity_in(dlen, alloc) } else { Vec::new_in(alloc) };
         copy.extend_from_slice(dbytes);
         vtable_data.push((vsym, copy));
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.tls_bytes());
     let tls_len = r.len()?;
-    let mut tls: Vec<ItemKey, SharedAlloc<'static>> = Vec::with_capacity_in(tls_len, alloc);
+    let mut tls: Vec<ItemKey, A> = if tls_len > 0 { Vec::with_capacity_in(tls_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..tls_len {
         tls.push(ItemKey(r.u128()?));
     }
+    if !r.at_end() {
+        return None;
+    }
 
+    let mut r = ByteReader::new(view.traps_bytes());
     let traps_len = r.len()?;
-    let mut traps: Vec<TrapSource, SharedAlloc<'static>> = Vec::with_capacity_in(traps_len, alloc);
+    let mut traps: Vec<TrapSource, A> = if traps_len > 0 { Vec::with_capacity_in(traps_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..traps_len {
         let ordinal = r.u32()?;
         let kind = trap_kind_from_byte(r.u8()?)?;
@@ -711,27 +1316,340 @@ fn decode_built_lir_rest(
         };
         traps.push(TrapSource { ordinal, kind, site, subject });
     }
+    if !r.at_end() {
+        return None;
+    }
 
-    let c_text_len = r.len()?;
-    let c_text_slice = r.take(c_text_len)?;
-    let mut c_text: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(c_text_len, alloc);
+    let c_text_slice = view.c_text_bytes();
+    let mut c_text: Vec<u8, A> = if !c_text_slice.is_empty() { Vec::with_capacity_in(c_text_slice.len(), alloc) } else { Vec::new_in(alloc) };
     c_text.extend_from_slice(c_text_slice);
 
+    let mut r = ByteReader::new(view.declared_bytes());
     let declared_len = r.len()?;
-    let mut declared: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::with_capacity_in(declared_len, alloc);
+    let mut declared: Vec<(ItemKey, Vec<u8, A>), A> =
+        if decode_declared && declared_len > 0 { Vec::with_capacity_in(declared_len, alloc) } else { Vec::new_in(alloc) };
     for _ in 0..declared_len {
         let item = ItemKey(r.u128()?);
         let nlen = r.len()?;
         let nslice = r.take(nlen)?;
-        let mut name: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(nlen, alloc);
-        name.extend_from_slice(nslice);
-        declared.push((item, name));
+        if decode_declared {
+            let mut name: Vec<u8, A> = if nlen > 0 { Vec::with_capacity_in(nlen, alloc) } else { Vec::new_in(alloc) };
+            name.extend_from_slice(nslice);
+            declared.push((item, name));
+        }
     }
     if !r.at_end() {
         return None;
     }
 
     Some((BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text }, declared))
+}
+
+/// Decodes a `BLZLIR03` cached LIR payload (skipping `declared` allocations) into any allocator `A`.
+pub fn decode_built_lir_body_in<A: Allocator + Copy>(
+    bytes: &[u8],
+    alloc: A,
+) -> Option<BuiltLir<A>> {
+    let view = BuiltLirView::open(bytes).ok()?;
+    decode_built_lir_sections_in(view, alloc, false).map(|(built, _)| built)
+}
+
+pub fn decode_built_lir(
+    bytes: &[u8],
+    alloc: SharedAlloc<'static>,
+) -> Result<(BuiltLir<SharedAlloc<'static>>, Vec<DeclaredRow, SharedAlloc<'static>>), BuiltLirDecodeError> {
+    let view = BuiltLirView::open(bytes)?;
+    // Verify `func` first so malformed LIR reports `BuiltLirDecodeError::Func` explicitly.
+    let _ = blaze_lir::persist::read_to_func_in(view.func_bytes(), alloc).map_err(BuiltLirDecodeError::Func)?;
+    decode_built_lir_sections_in(view, alloc, true)
+        .ok_or(BuiltLirDecodeError::Framing { at: bytes.len(), len: bytes.len() })
+}
+
+/// Hash domain for canonical pre-emit LIR content-hash dedup (Unlock #1 Phase 1).
+const PRE_EMIT_LIR_DEDUP_DOMAIN: &str = "blaze v2 pre-emit lir dedup 1";
+
+/// Result of canonical pre-emit LIR content hashing for one singleton missed SCC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct PreEmitLirHash {
+    pub(super) digest: [u8; 32],
+    /// `true` iff `built.funcs` contains at least one self-recursive reference to `self_sym`.
+    pub(super) is_self_recursive: bool,
+    /// `true` iff at least one callee/edge was rewritten through the Pass-1 alias map.
+    pub(super) used_alias: bool,
+}
+
+fn hash_adj_callees_into(
+    h: &mut blaze_ids::Hasher,
+    self_sym: Symbol,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+) -> bool using alloc: Alloc<'_> {
+    let mut mapped = guard(CapVec::with_capacity(adj_callee_syms.len()), alloc);
+    let mut used_alias = false;
+    for &csym in adj_callee_syms {
+        if csym == self_sym {
+            continue;
+        }
+        let eff = if let Some(map) = alias_map
+            && let Some(&rep) = map.get(&csym.0)
+        {
+            if rep != csym {
+                used_alias = true;
+            }
+            rep
+        } else {
+            csym
+        };
+        mapped.0.push(eff.0);
+    }
+    mapped.0.sort_unstable();
+    dedup_sorted(&mut mapped.0);
+    h.update(&u32::try_from(mapped.0.len()).unwrap_or(u32::MAX).to_le_bytes());
+    for sym in mapped.0.iter() {
+        h.update(sym);
+    }
+    used_alias
+}
+
+/// Computes the canonical BLAKE3 pre-emit dedup hash of an in-memory [`BuiltLir`] (bit-identical
+/// to [`hash_blzlir02_bytes_for_dedup`] on its `BLZLIR02` wire encoding).
+///
+/// Covers `(is_workspace, is_lir_only, func_bytes [including FnAttrs/Conv/sigs/ops/data],
+/// funcs [self-recursion -> sentinel tag 2, optional alias_map rewrite], statics, c_statics,
+/// vtables, vtable_data, tls, traps, and sorted non-self adj callee symbols)`.
+#[expect(clippy::too_many_arguments, reason = "canonical pre-emit LIR content hash over in-memory BuiltLir, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
+pub(super) fn hash_built_lir_for_dedup(
+    built: &BuiltLir<SharedAlloc<'static>>,
+    self_sym: Symbol,
+    is_workspace: bool,
+    is_lir_only: bool,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
+    let mut h = blaze_ids::Hasher::new(PRE_EMIT_LIR_DEDUP_DOMAIN);
+    h.update(&[u8::from(is_workspace), u8::from(is_lir_only)]);
+    h.update(&u64::try_from(func_bytes.len()).ok()?.to_le_bytes());
+    h.update(func_bytes.as_slice());
+
+    let mut is_self_recursive = false;
+    let mut used_alias = false;
+
+    h.update(&u32::try_from(built.funcs.len()).ok()?.to_le_bytes());
+    for f in built.funcs.iter() {
+        match *f {
+            BuiltCallee::Symbol(sym) => {
+                if sym == self_sym {
+                    h.update(&[2u8]);
+                    is_self_recursive = true;
+                } else {
+                    h.update(&[0u8]);
+                    if let Some(map) = alias_map
+                        && let Some(&rep) = map.get(&sym.0)
+                    {
+                        if rep != sym {
+                            used_alias = true;
+                        }
+                        h.update(&rep.0);
+                    } else {
+                        h.update(&sym.0);
+                    }
+                }
+            }
+            BuiltCallee::C { start, len } => {
+                let s = usize::try_from(start).ok()?;
+                let l = usize::try_from(len).ok()?;
+                let text = built.c_text.get(s..s.checked_add(l)?)?;
+                h.update(&[1u8]);
+                h.update(&len.to_le_bytes());
+                h.update(text);
+            }
+        }
+    }
+
+    h.update(&u32::try_from(built.statics.len()).ok()?.to_le_bytes());
+    for &item in built.statics.iter() {
+        h.update(&item.0.to_le_bytes());
+    }
+
+    h.update(&u32::try_from(built.c_statics.len()).ok()?.to_le_bytes());
+    for cs in built.c_statics.iter() {
+        let s = usize::try_from(cs.start).ok()?;
+        let l = usize::try_from(cs.len).ok()?;
+        let text = built.c_text.get(s..s.checked_add(l)?)?;
+        h.update(&cs.item.0.to_le_bytes());
+        h.update(&cs.len.to_le_bytes());
+        h.update(text);
+        h.update(&[u8::from(cs.weak)]);
+    }
+
+    h.update(&u32::try_from(built.vtables.len()).ok()?.to_le_bytes());
+    for &vsym in built.vtables.iter() {
+        h.update(&vsym.0);
+    }
+
+    h.update(&u32::try_from(built.vtable_data.len()).ok()?.to_le_bytes());
+    for (vsym, bytes) in built.vtable_data.iter() {
+        h.update(&vsym.0);
+        h.update(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
+        h.update(bytes.as_slice());
+    }
+
+    h.update(&u32::try_from(built.tls.len()).ok()?.to_le_bytes());
+    for &item in built.tls.iter() {
+        h.update(&item.0.to_le_bytes());
+    }
+
+    h.update(&u32::try_from(built.traps.len()).ok()?.to_le_bytes());
+    for t in built.traps.iter() {
+        h.update(&t.ordinal.to_le_bytes());
+        h.update(&[trap_kind_to_byte(t.kind)]);
+        match t.site {
+            Some((item, at)) => {
+                h.update(&[1u8]);
+                h.update(&item.to_le_bytes());
+                h.update(&at.to_le_bytes());
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        match t.subject {
+            Some(subj) => {
+                h.update(&[1u8]);
+                h.update(&subj.item.to_le_bytes());
+                h.update(&subj.count.to_le_bytes());
+                for &d in subj.discriminants.iter() {
+                    h.update(&d.to_le_bytes());
+                }
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+    }
+
+    let adj_used_alias = with alloc = scratch {
+        hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map)
+    };
+    if adj_used_alias {
+        used_alias = true;
+    }
+
+    Some(PreEmitLirHash {
+        digest: h.finish().0,
+        is_self_recursive,
+        used_alias,
+    })
+}
+
+/// Zero-copy, zero-`BuiltLir`-decode canonical BLAKE3 pre-emit dedup hash directly over raw
+/// `BLZLIR03` 16-byte-aligned mmap section slices (bit-identical to [`hash_built_lir_for_dedup`]).
+#[expect(clippy::too_many_arguments, reason = "zero-copy BLZLIR03 pre-emit content hash over raw mmap slice, flags, self symbol, adj callees, optional Pass-2 alias map, and bump scratch")]
+pub(super) fn hash_blzlir02_bytes_for_dedup(
+    bytes: &[u8],
+    self_sym: Symbol,
+    is_workspace: bool,
+    is_lir_only: bool,
+    adj_callee_syms: &[Symbol],
+    alias_map: Option<&Map<[u8; 32], Symbol, FixedState, SharedAlloc<'static>>>,
+    scratch: Alloc<'_>,
+) -> Option<PreEmitLirHash> {
+    let view = BuiltLirView::open(bytes).ok()?;
+    let func_bytes = view.func_bytes();
+    let func_len_u64 = u64::try_from(func_bytes.len()).ok()?;
+    let c_text = view.c_text_bytes();
+
+    let mut h = blaze_ids::Hasher::new(PRE_EMIT_LIR_DEDUP_DOMAIN);
+    h.update(&[u8::from(is_workspace), u8::from(is_lir_only)]);
+    h.update(&func_len_u64.to_le_bytes());
+    h.update(func_bytes);
+
+    let mut is_self_recursive = false;
+    let mut used_alias = false;
+
+    let mut fr = ByteReader::new(view.funcs_bytes());
+    let flen_u32 = fr.u32()?;
+    let funcs_len = usize::try_from(flen_u32).ok()?;
+    h.update(&flen_u32.to_le_bytes());
+    for _ in 0..funcs_len {
+        match fr.u8()? {
+            0 => {
+                let sym = fr.sym()?;
+                if sym == self_sym {
+                    h.update(&[2u8]);
+                    is_self_recursive = true;
+                } else {
+                    h.update(&[0u8]);
+                    if let Some(map) = alias_map
+                        && let Some(&rep) = map.get(&sym.0)
+                    {
+                        if rep != sym {
+                            used_alias = true;
+                        }
+                        h.update(&rep.0);
+                    } else {
+                        h.update(&sym.0);
+                    }
+                }
+            }
+            1 => {
+                let start = usize::try_from(fr.u32()?).ok()?;
+                let len_u32 = fr.u32()?;
+                let len = usize::try_from(len_u32).ok()?;
+                let text = c_text.get(start..start.checked_add(len)?)?;
+                h.update(&[1u8]);
+                h.update(&len_u32.to_le_bytes());
+                h.update(text);
+            }
+            _ => return None,
+        }
+    }
+    if !fr.at_end() {
+        return None;
+    }
+
+    h.update(view.statics_bytes());
+
+    let mut csr = ByteReader::new(view.c_statics_bytes());
+    let cslen_u32 = csr.u32()?;
+    let c_statics_len = usize::try_from(cslen_u32).ok()?;
+    h.update(&cslen_u32.to_le_bytes());
+    for _ in 0..c_statics_len {
+        let item_bytes = csr.take(16)?;
+        let start = usize::try_from(csr.u32()?).ok()?;
+        let len_u32 = csr.u32()?;
+        let len = usize::try_from(len_u32).ok()?;
+        let weak = csr.u8()?;
+        let text = c_text.get(start..start.checked_add(len)?)?;
+        h.update(item_bytes);
+        h.update(&len_u32.to_le_bytes());
+        h.update(text);
+        h.update(&[weak]);
+    }
+    if !csr.at_end() {
+        return None;
+    }
+
+    // `vtables`, `vtable_data`, `tls`, and `traps` are already in exact canonical wire order!
+    h.update(view.vtables_bytes());
+    h.update(view.vtable_data_bytes());
+    h.update(view.tls_bytes());
+    h.update(view.traps_bytes());
+
+    let adj_used_alias = with alloc = scratch {
+        hash_adj_callees_into(&mut h, self_sym, adj_callee_syms, alias_map)
+    };
+    if adj_used_alias {
+        used_alias = true;
+    }
+
+    Some(PreEmitLirHash {
+        digest: h.finish().0,
+        is_self_recursive,
+        used_alias,
+    })
 }
 
 /// One LTO-optimized and re-emitted function record for `blaze export`.
@@ -817,9 +1735,9 @@ fn op_byte(op: Op) -> Option<u8> {
 }
 
 /// Maps an IEEE-754 C libm symbol name (with or without a leading `_`) to its exact hardware LIR
-/// op, gated strictly to ops supported by `blaze-emit`'s `sota` backend for `machine`.
+/// op, gated strictly to ops supported by `blaze-emit`'s `opt` backend for `machine`.
 ///
-/// (`Op::Fcopysign` is intentionally omitted because neither `sota/isel.rs` nor `sota/x86_64.rs`
+/// (`Op::Fcopysign` is intentionally omitted because neither `opt/isel.rs` nor `opt/x86_64.rs`
 /// supports it yet.)
 fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
     let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
@@ -845,12 +1763,13 @@ fn match_ieee_libm(raw_name: &str, machine: Machine) -> Option<LibmOp> {
     let supported = match machine.arch {
         Arch::Arm64 => true,
         Arch::X86_64 => candidate.op == Op::Fma && (machine.features & Machine::FMA) != 0,
+        Arch::Nvptx64 | Arch::Amdgpu => false,
     };
     if supported { Some(candidate) } else { None }
 }
 
 /// Checks whether instruction `inst` is a non-variadic `Conv::C` `Op::Call` or `Op::Invoke` to an
-/// exact IEEE-754 libm function supported by `sota` on `machine` with matching signature and types.
+/// exact IEEE-754 libm function supported by `opt` on `machine` with matching signature and types.
 fn detect_libm_call<A: core::alloc::Allocator>(built: &BuiltLir<A>, inst: usize, machine: Machine) -> Option<LoweredLibmCall> {
     let view = built.func.view();
     let op = Op::from_byte(*view.ops.get(inst)?)?;
@@ -944,12 +1863,12 @@ fn remap_val(val_map: &[u32], old: u32) -> Option<u32> {
     val_map.get(idx).copied()
 }
 
-fn copy_remapped_target<'a>(
+fn copy_remapped_target(
     old_extra: &[u32],
     at: &mut usize,
     val_map: &[u32],
-    out_extra: &mut AVec<'a, u32>,
-) -> Option<()> {
+    out_extra: &mut CapVec<u32>,
+) -> Option<()> using alloc: Alloc<'_> {
     let block = *old_extra.get(*at)?;
     *at = at.checked_add(1)?;
     out_extra.push(block);
@@ -965,15 +1884,15 @@ fn copy_remapped_target<'a>(
     Some(())
 }
 
-fn copy_remapped_extra<'a>(
+fn copy_remapped_extra(
     old_extra: &[u32],
     start: usize,
     fields: &[Field],
     ty: Ty,
     old_tys: &[u16],
     val_map: &[u32],
-    out_extra: &mut AVec<'a, u32>,
-) -> Option<()> {
+    out_extra: &mut CapVec<u32>,
+) -> Option<()> using alloc: Alloc<'_> {
     let mut at = start;
     let mut last_value: Option<u32> = None;
     for &field in fields {
@@ -1056,14 +1975,14 @@ fn copy_remapped_extra<'a>(
 }
 
 /// Lowers hardware-exact IEEE-754 libm `Op::Call` / `Op::Invoke` instructions in `built` to native
-/// LIR float ops supported by `sota` on `machine`, rebuilding `extra` contiguously and preserving
+/// LIR float ops supported by `opt` on `machine`, rebuilding `extra` contiguously and preserving
 /// SSA numbering across `Op::Invoke -> [Op::Fma/Sqrt/..., Op::Jump(normal)]` expansions.
 ///
 /// Running this immediately after `maker.build_lir` turns `std::f32::mul_add` / `std::f64::mul_add`
 /// / `sqrt` wrappers into tiny unwind-free pure leaves that `lto_optimize_module` inlines directly
 /// into caller loops (exposing `Op::Fma` to `gemm.rs` SME2 `FMOPA.S`/`FMOPA.D`).
 /// Returns `true` iff at least one call/invoke was lowered.
-fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, machine: Machine, alloc: Alloc<'_>) -> bool {
+fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, machine: Machine) -> bool using alloc: Alloc<'_> {
     let n = built.func.ops.len();
     if n == 0 || built.funcs.is_empty() || built.c_text.is_empty() {
         return false;
@@ -1081,9 +2000,8 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
         return false;
     };
 
-    let mut rewrites: AVec<'_, Option<LoweredLibmCall>> = Vec::with_capacity_in(n, alloc);
-    rewrites.resize(n, None);
-    if let Some(slot) = rewrites.get_mut(first_idx) {
+    let mut rewrites = guard(CapVec::from_elem(None, n), alloc);
+    if let Some(slot) = rewrites.0.get_mut(first_idx) {
         *slot = Some(first_hit);
     }
     let mut extra_insts = usize::from(first_hit.invoke_normal.is_some());
@@ -1092,21 +2010,21 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
             if hit.invoke_normal.is_some() {
                 extra_insts = extra_insts.saturating_add(1);
             }
-            if let Some(slot) = rewrites.get_mut(i) {
+            if let Some(slot) = rewrites.0.get_mut(i) {
                 *slot = Some(hit);
             }
         }
     }
 
-    let mut val_map: AVec<'_, u32> = Vec::with_capacity_in(n, alloc);
+    let mut val_map = guard(CapVec::with_capacity(n), alloc);
     let mut next_inst = 0u32;
     for i in 0..n {
-        val_map.push(next_inst);
+        val_map.0.push(next_inst);
         let Some(step1) = next_inst.checked_add(1) else {
             return false;
         };
         next_inst = step1;
-        if matches!(rewrites.get(i), Some(Some(r)) if r.invoke_normal.is_some()) {
+        if matches!(rewrites.0.get(i), Some(Some(r)) if r.invoke_normal.is_some()) {
             let Some(step2) = next_inst.checked_add(1) else {
                 return false;
             };
@@ -1118,13 +2036,13 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
         return false;
     };
     let new_cap = n.saturating_add(extra_insts);
-    let mut new_ops: AVec<'_, u8> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_flags: AVec<'_, u8> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_tys: AVec<'_, u16> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_data: AVec<'_, u32> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_extra: AVec<'_, u32> = Vec::with_capacity_in(built.func.extra.len(), alloc);
-    let mut new_attrs: AVec<'_, u32> = Vec::with_capacity_in(new_cap, alloc);
-    let mut new_locs: AVec<'_, u32> = Vec::with_capacity_in(new_cap, alloc);
+    let mut new_ops = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_flags = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_tys = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_data = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_extra = guard(CapVec::with_capacity(built.func.extra.len()), alloc);
+    let mut new_attrs = guard(CapVec::with_capacity(new_cap), alloc);
+    let mut new_locs = guard(CapVec::with_capacity(new_cap), alloc);
 
     {
         let view = built.func.view();
@@ -1132,50 +2050,50 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
             let Some(&old_loc) = view.locs.get(i) else {
                 return false;
             };
-            if let Some(Some(hit)) = rewrites.get(i).copied() {
+            if let Some(Some(hit)) = rewrites.0.get(i).copied() {
                 let Some(byte) = op_byte(hit.op) else {
                     return false;
                 };
                 let data_word = if hit.arity == 1 {
                     let [a0_old, ..] = hit.args;
-                    let Some(a0) = remap_val(val_map.as_slice(), a0_old) else {
+                    let Some(a0) = remap_val(val_map.0.as_slice(), a0_old) else {
                         return false;
                     };
                     a0
                 } else {
-                    let Ok(pos) = u32::try_from(new_extra.len()) else {
+                    let Ok(pos) = u32::try_from(new_extra.0.len()) else {
                         return false;
                     };
                     for k in 0..usize::from(hit.arity) {
                         let Some(&arg) = hit.args.get(k) else {
                             return false;
                         };
-                        let Some(mapped) = remap_val(val_map.as_slice(), arg) else {
+                        let Some(mapped) = remap_val(val_map.0.as_slice(), arg) else {
                             return false;
                         };
-                        new_extra.push(mapped);
+                        new_extra.0.push(mapped);
                     }
                     pos
                 };
-                new_ops.push(byte);
-                new_flags.push(Flags::NONE.0);
-                new_tys.push(hit.ty.0);
-                new_data.push(data_word);
-                new_attrs.push(0);
-                new_locs.push(old_loc);
+                new_ops.0.push(byte);
+                new_flags.0.push(Flags::NONE.0);
+                new_tys.0.push(hit.ty.0);
+                new_data.0.push(data_word);
+                new_attrs.0.push(0);
+                new_locs.0.push(old_loc);
 
                 if let Some(normal_blk) = hit.invoke_normal {
-                    let Ok(jump_pos) = u32::try_from(new_extra.len()) else {
+                    let Ok(jump_pos) = u32::try_from(new_extra.0.len()) else {
                         return false;
                     };
-                    new_ops.push(jump_byte);
-                    new_flags.push(Flags::NONE.0);
-                    new_tys.push(Ty::NONE.0);
-                    new_data.push(jump_pos);
-                    new_attrs.push(0);
-                    new_locs.push(old_loc);
-                    new_extra.push(normal_blk);
-                    new_extra.push(0);
+                    new_ops.0.push(jump_byte);
+                    new_flags.0.push(Flags::NONE.0);
+                    new_tys.0.push(Ty::NONE.0);
+                    new_data.0.push(jump_pos);
+                    new_attrs.0.push(0);
+                    new_locs.0.push(old_loc);
+                    new_extra.0.push(normal_blk);
+                    new_extra.0.push(0);
                 }
                 continue;
             }
@@ -1202,14 +2120,14 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
             let new_data_word = match old_op.info().layout {
                 Layout::None => 0,
                 Layout::Data(Field::Value) => {
-                    let Some(mapped) = remap_val(val_map.as_slice(), old_data) else {
+                    let Some(mapped) = remap_val(val_map.0.as_slice(), old_data) else {
                         return false;
                     };
                     mapped
                 }
                 Layout::Data(_) => old_data,
                 Layout::Extra(fields) => {
-                    let Ok(pos) = u32::try_from(new_extra.len()) else {
+                    let Ok(pos) = u32::try_from(new_extra.0.len()) else {
                         return false;
                     };
                     let Ok(old_start) = usize::try_from(old_data) else {
@@ -1221,8 +2139,8 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
                         fields,
                         Ty(old_ty_raw),
                         view.tys,
-                        val_map.as_slice(),
-                        &mut new_extra,
+                        val_map.0.as_slice(),
+                        &mut new_extra.0,
                     )
                     .is_none()
                     {
@@ -1232,39 +2150,39 @@ fn lower_ieee_libm_calls<A: core::alloc::Allocator>(built: &mut BuiltLir<A>, mac
                 }
             };
 
-            new_ops.push(old_op_byte);
-            new_flags.push(old_flag);
-            new_tys.push(old_ty_raw);
-            new_data.push(new_data_word);
-            new_attrs.push(old_attr);
-            new_locs.push(old_loc);
+            new_ops.0.push(old_op_byte);
+            new_flags.0.push(old_flag);
+            new_tys.0.push(old_ty_raw);
+            new_data.0.push(new_data_word);
+            new_attrs.0.push(old_attr);
+            new_locs.0.push(old_loc);
         }
     }
 
-    let mut new_block_starts: AVec<'_, u32> = Vec::with_capacity_in(built.func.block_starts.len(), alloc);
+    let mut new_block_starts = guard(CapVec::with_capacity(built.func.block_starts.len()), alloc);
     for &old_start in built.func.block_starts.iter() {
-        let Some(mapped) = remap_val(val_map.as_slice(), old_start) else {
+        let Some(mapped) = remap_val(val_map.0.as_slice(), old_start) else {
             return false;
         };
-        new_block_starts.push(mapped);
+        new_block_starts.0.push(mapped);
     }
 
     built.func.ops.clear();
-    built.func.ops.extend_from_slice(new_ops.as_slice());
+    built.func.ops.extend_from_slice(new_ops.0.as_slice());
     built.func.flags.clear();
-    built.func.flags.extend_from_slice(new_flags.as_slice());
+    built.func.flags.extend_from_slice(new_flags.0.as_slice());
     built.func.tys.clear();
-    built.func.tys.extend_from_slice(new_tys.as_slice());
+    built.func.tys.extend_from_slice(new_tys.0.as_slice());
     built.func.data.clear();
-    built.func.data.extend_from_slice(new_data.as_slice());
+    built.func.data.extend_from_slice(new_data.0.as_slice());
     built.func.extra.clear();
-    built.func.extra.extend_from_slice(new_extra.as_slice());
+    built.func.extra.extend_from_slice(new_extra.0.as_slice());
     built.func.attrs.clear();
-    built.func.attrs.extend_from_slice(new_attrs.as_slice());
+    built.func.attrs.extend_from_slice(new_attrs.0.as_slice());
     built.func.locs.clear();
-    built.func.locs.extend_from_slice(new_locs.as_slice());
+    built.func.locs.extend_from_slice(new_locs.0.as_slice());
     built.func.block_starts.clear();
-    built.func.block_starts.extend_from_slice(new_block_starts.as_slice());
+    built.func.block_starts.extend_from_slice(new_block_starts.0.as_slice());
     true
 }
 
@@ -1362,128 +2280,128 @@ fn is_dfs_descendant(dfs_in: &[u32], dfs_out: &[u32], ancestor: usize, node: usi
 
 /// Computes static loop nesting depth and loop block count over reachable `BlockKind::Normal`
 /// blocks of `view` using iterative DFS back-edge detection and bounded natural-loop reverse BFS.
-fn compute_loop_heat<'s>(view: blaze_lir::View<'_>, scratch: Alloc<'s>) -> LoopHeat {
+fn compute_loop_heat(view: blaze_lir::View<'_>) -> LoopHeat using alloc: Alloc<'_> {
     let blocks = view.blocks();
     if blocks == 0 || view.block_kind(Block(0)) != BlockKind::Normal {
         return LoopHeat { max_depth: 0, loop_blocks: 0 };
     }
 
     // 1. Build deduplicated forward CSR adjacency over normal blocks.
-    let mut succ_head: AVec<'s, usize> = Vec::with_capacity_in(blocks.saturating_add(1), scratch);
-    let mut succ_edges: AVec<'s, usize> = Vec::with_capacity_in(blocks.saturating_mul(2), scratch);
-    succ_head.push(0);
+    let mut succ_head = guard(CapVec::with_capacity(blocks.saturating_add(1)), alloc);
+    let mut succ_edges = guard(CapVec::with_capacity(blocks.saturating_mul(2)), alloc);
+    succ_head.0.push(0);
     for b in 0..blocks {
-        let edge_start = succ_edges.len();
-        for_each_normal_succ(view, b, |to| succ_edges.push(to));
-        if let Some(slice) = succ_edges.get_mut(edge_start..) {
+        let edge_start = succ_edges.0.len();
+        for_each_normal_succ(view, b, |to| succ_edges.0.push(to));
+        if let Some(slice) = succ_edges.0.get_mut(edge_start..) {
             slice.sort_unstable();
         }
         let mut write = edge_start;
-        for read in edge_start..succ_edges.len() {
-            let Some(&edge) = succ_edges.get(read) else {
+        for read in edge_start..succ_edges.0.len() {
+            let Some(&edge) = succ_edges.0.get(read) else {
                 break;
             };
             let is_dup = write > edge_start
-                && write.checked_sub(1).and_then(|prev| succ_edges.get(prev)).copied() == Some(edge);
+                && write.checked_sub(1).and_then(|prev| succ_edges.0.get(prev)).copied() == Some(edge);
             if !is_dup {
-                if let Some(slot) = succ_edges.get_mut(write) {
+                if let Some(slot) = succ_edges.0.get_mut(write) {
                     *slot = edge;
                 }
                 write = write.saturating_add(1);
             }
         }
-        succ_edges.truncate(write);
-        succ_head.push(succ_edges.len());
+        succ_edges.0.truncate(write);
+        succ_head.0.push(succ_edges.0.len());
     }
 
     // 2. Iterative DFS from entry block `0` to compute `(dfs_in, dfs_out)` intervals.
-    let mut dfs_in: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    dfs_in.resize(blocks, u32::MAX);
-    let mut dfs_out: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    dfs_out.resize(blocks, 0);
-    let mut stack: AVec<'s, (usize, usize)> = Vec::with_capacity_in(blocks, scratch);
+    let mut dfs_in = guard(CapVec::with_capacity(blocks), alloc);
+    dfs_in.0.resize(blocks, u32::MAX);
+    let mut dfs_out = guard(CapVec::with_capacity(blocks), alloc);
+    dfs_out.0.resize(blocks, 0);
+    let mut stack = guard(CapVec::with_capacity(blocks), alloc);
     let mut time = 0u32;
-    if let Some(slot) = dfs_in.get_mut(0) {
+    if let Some(slot) = dfs_in.0.get_mut(0) {
         *slot = time;
         time = time.saturating_add(1);
     }
-    stack.push((0usize, succ_head.first().copied().unwrap_or(0)));
-    while let Some((u, edge_idx)) = stack.last().copied() {
-        let end = succ_head.get(u.saturating_add(1)).copied().unwrap_or(0);
+    stack.0.push((0usize, succ_head.0.first().copied().unwrap_or(0)));
+    while let Some((u, edge_idx)) = stack.0.last().copied() {
+        let end = succ_head.0.get(u.saturating_add(1)).copied().unwrap_or(0);
         if edge_idx < end {
-            if let Some(top) = stack.last_mut() {
+            if let Some(top) = stack.0.last_mut() {
                 top.1 = edge_idx.saturating_add(1);
             }
-            if let Some(&v) = succ_edges.get(edge_idx)
-                && dfs_in.get(v).copied() == Some(u32::MAX)
+            if let Some(&v) = succ_edges.0.get(edge_idx)
+                && dfs_in.0.get(v).copied() == Some(u32::MAX)
             {
-                if let Some(slot) = dfs_in.get_mut(v) {
+                if let Some(slot) = dfs_in.0.get_mut(v) {
                     *slot = time;
                     time = time.saturating_add(1);
                 }
-                let v_start = succ_head.get(v).copied().unwrap_or(0);
-                stack.push((v, v_start));
+                let v_start = succ_head.0.get(v).copied().unwrap_or(0);
+                stack.0.push((v, v_start));
             }
         } else {
-            if let Some(slot) = dfs_out.get_mut(u) {
+            if let Some(slot) = dfs_out.0.get_mut(u) {
                 *slot = time;
                 time = time.saturating_add(1);
             }
-            stack.pop();
+            stack.0.pop();
         }
     }
 
     // 3. Gather DFS back-edges `(header, latch)` sorted by header for deterministic merging.
-    let mut back_edges: AVec<'s, (usize, usize)> = Vec::new_in(scratch);
+    let mut back_edges = guard(CapVec::new(), alloc);
     for u in 0..blocks {
-        if dfs_in.get(u).copied().unwrap_or(u32::MAX) == u32::MAX {
+        if dfs_in.0.get(u).copied().unwrap_or(u32::MAX) == u32::MAX {
             continue;
         }
-        let start = succ_head.get(u).copied().unwrap_or(0);
-        let end = succ_head.get(u.saturating_add(1)).copied().unwrap_or(start);
-        if let Some(slice) = succ_edges.get(start..end) {
+        let start = succ_head.0.get(u).copied().unwrap_or(0);
+        let end = succ_head.0.get(u.saturating_add(1)).copied().unwrap_or(start);
+        if let Some(slice) = succ_edges.0.get(start..end) {
             for &h in slice {
-                if is_dfs_descendant(dfs_in.as_slice(), dfs_out.as_slice(), h, u) {
-                    back_edges.push((h, u));
+                if is_dfs_descendant(dfs_in.0.as_slice(), dfs_out.0.as_slice(), h, u) {
+                    back_edges.0.push((h, u));
                 }
             }
         }
     }
-    if back_edges.is_empty() {
+    if back_edges.0.is_empty() {
         return LoopHeat { max_depth: 0, loop_blocks: 0 };
     }
-    back_edges.sort_unstable();
+    back_edges.0.sort_unstable();
 
     // 4. Build reverse CSR predecessor table for bounded natural-loop discovery.
-    let mut pred_count: AVec<'s, usize> = Vec::with_capacity_in(blocks, scratch);
-    pred_count.resize(blocks, 0);
-    for &v in succ_edges.iter() {
-        if let Some(c) = pred_count.get_mut(v) {
-            *c = c.saturating_add(1);
+    let mut pred_count = guard(CapVec::with_capacity(blocks), alloc);
+    pred_count.0.resize(blocks, 0);
+    for &v in succ_edges.0.iter() {
+        if let Some(c) = pred_count.0.get_mut(v) {
+            *c = usize::saturating_add(*c, 1);
         }
     }
-    let mut pred_head: AVec<'s, usize> = Vec::with_capacity_in(blocks.saturating_add(1), scratch);
+    let mut pred_head = guard(CapVec::with_capacity(blocks.saturating_add(1)), alloc);
     let mut running = 0usize;
-    pred_head.push(0);
-    for &c in pred_count.iter() {
+    pred_head.0.push(0);
+    for &c in pred_count.0.iter() {
         running = running.saturating_add(c);
-        pred_head.push(running);
+        pred_head.0.push(running);
     }
-    let mut pred_cursor: AVec<'s, usize> = Vec::with_capacity_in(blocks, scratch);
-    if let Some(starts) = pred_head.get(..blocks) {
-        pred_cursor.extend_from_slice(starts);
+    let mut pred_cursor = guard(CapVec::with_capacity(blocks), alloc);
+    if let Some(starts) = pred_head.0.get(..blocks) {
+        pred_cursor.0.extend_from_slice(starts);
     }
-    let mut pred_edges: AVec<'s, usize> = Vec::with_capacity_in(succ_edges.len(), scratch);
-    pred_edges.resize(succ_edges.len(), 0);
+    let mut pred_edges = guard(CapVec::with_capacity(succ_edges.0.len()), alloc);
+    pred_edges.0.resize(succ_edges.0.len(), 0);
     for u in 0..blocks {
-        let start = succ_head.get(u).copied().unwrap_or(0);
-        let end = succ_head.get(u.saturating_add(1)).copied().unwrap_or(start);
-        if let Some(slice) = succ_edges.get(start..end) {
+        let start = succ_head.0.get(u).copied().unwrap_or(0);
+        let end = succ_head.0.get(u.saturating_add(1)).copied().unwrap_or(start);
+        if let Some(slice) = succ_edges.0.get(start..end) {
             for &v in slice {
-                if let Some(cur) = pred_cursor.get_mut(v) {
+                if let Some(cur) = pred_cursor.0.get_mut(v) {
                     let pos = *cur;
                     *cur = pos.saturating_add(1);
-                    if let Some(slot) = pred_edges.get_mut(pos) {
+                    if let Some(slot) = pred_edges.0.get_mut(pos) {
                         *slot = u;
                     }
                 }
@@ -1492,63 +2410,63 @@ fn compute_loop_heat<'s>(view: blaze_lir::View<'_>, scratch: Alloc<'s>) -> LoopH
     }
 
     // 5. Accumulate per-block natural loop nesting depth across distinct loop headers.
-    let mut depth: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    depth.resize(blocks, 0);
-    let mut seen_stamp: AVec<'s, u32> = Vec::with_capacity_in(blocks, scratch);
-    seen_stamp.resize(blocks, 0);
-    let mut worklist: AVec<'s, usize> = Vec::with_capacity_in(blocks, scratch);
+    let mut depth = guard(CapVec::with_capacity(blocks), alloc);
+    depth.0.resize(blocks, 0);
+    let mut seen_stamp = guard(CapVec::with_capacity(blocks), alloc);
+    seen_stamp.0.resize(blocks, 0);
+    let mut worklist = guard(CapVec::with_capacity(blocks), alloc);
 
     let mut stamp = 0u32;
     let mut idx = 0usize;
     let mut headers_done = 0usize;
-    while idx < back_edges.len() && headers_done < MAX_LOOP_HEADERS {
-        let Some((h, _)) = back_edges.get(idx).copied() else {
+    while idx < back_edges.0.len() && headers_done < MAX_LOOP_HEADERS {
+        let Some((h, _)) = back_edges.0.get(idx).copied() else {
             break;
         };
         stamp = stamp.saturating_add(1);
         headers_done = headers_done.saturating_add(1);
-        worklist.clear();
+        worklist.0.clear();
 
-        if let Some(s) = seen_stamp.get_mut(h) {
+        if let Some(s) = seen_stamp.0.get_mut(h) {
             *s = stamp;
         }
-        if let Some(d) = depth.get_mut(h) {
-            *d = d.saturating_add(1);
+        if let Some(d) = depth.0.get_mut(h) {
+            *d = u32::saturating_add(*d, 1);
         }
 
-        while let Some((bh, latch)) = back_edges.get(idx).copied() {
+        while let Some((bh, latch)) = back_edges.0.get(idx).copied() {
             if bh != h {
                 break;
             }
             idx = idx.saturating_add(1);
-            if seen_stamp.get(latch).copied() != Some(stamp) {
-                if let Some(s) = seen_stamp.get_mut(latch) {
+            if seen_stamp.0.get(latch).copied() != Some(stamp) {
+                if let Some(s) = seen_stamp.0.get_mut(latch) {
                     *s = stamp;
                 }
-                if let Some(d) = depth.get_mut(latch) {
-                    *d = d.saturating_add(1);
+                if let Some(d) = depth.0.get_mut(latch) {
+                    *d = u32::saturating_add(*d, 1);
                 }
-                worklist.push(latch);
+                worklist.0.push(latch);
             }
         }
 
         let mut wl_head = 0usize;
-        while let Some(cur) = worklist.get(wl_head).copied() {
+        while let Some(cur) = worklist.0.get(wl_head).copied() {
             wl_head = wl_head.saturating_add(1);
-            let p_start = pred_head.get(cur).copied().unwrap_or(0);
-            let p_end = pred_head.get(cur.saturating_add(1)).copied().unwrap_or(p_start);
-            if let Some(preds) = pred_edges.get(p_start..p_end) {
+            let p_start = pred_head.0.get(cur).copied().unwrap_or(0);
+            let p_end = pred_head.0.get(cur.saturating_add(1)).copied().unwrap_or(p_start);
+            if let Some(preds) = pred_edges.0.get(p_start..p_end) {
                 for &p in preds {
-                    if seen_stamp.get(p).copied() != Some(stamp)
-                        && is_dfs_descendant(dfs_in.as_slice(), dfs_out.as_slice(), h, p)
+                    if seen_stamp.0.get(p).copied() != Some(stamp)
+                        && is_dfs_descendant(dfs_in.0.as_slice(), dfs_out.0.as_slice(), h, p)
                     {
-                        if let Some(s) = seen_stamp.get_mut(p) {
+                        if let Some(s) = seen_stamp.0.get_mut(p) {
                             *s = stamp;
                         }
-                        if let Some(d) = depth.get_mut(p) {
-                            *d = d.saturating_add(1);
+                        if let Some(d) = depth.0.get_mut(p) {
+                            *d = u32::saturating_add(*d, 1);
                         }
-                        worklist.push(p);
+                        worklist.0.push(p);
                     }
                 }
             }
@@ -1557,7 +2475,7 @@ fn compute_loop_heat<'s>(view: blaze_lir::View<'_>, scratch: Alloc<'s>) -> LoopH
 
     let mut max_depth = 0u32;
     let mut loop_blocks = 0u64;
-    for &d in depth.iter() {
+    for &d in depth.0.iter() {
         if d > 0 {
             loop_blocks = loop_blocks.saturating_add(1);
             if d > max_depth {
@@ -1646,7 +2564,7 @@ fn should_expand_non_seed(attrs: u32) -> bool {
 /// the LTO module. Non-cold, non-noreturn library callers up to `opts.max_caller_insts` (including
 /// `#[inline(never)]` hot algorithms such as `core::slice::sort::drift::sort` and derived
 /// `serde::de::Visitor::visit_map`) are kept so their own small callees inline bottom-up into them
-/// and they emit with host-ISA SOTA codegen, while `lto_optimize_module_par` continues enforcing
+/// and they emit with host-ISA opt codegen, while `lto_optimize_module_par` continues enforcing
 /// `Inline::Never` and `opts.policy.max_callee_insts` when deciding whether to inline them into
 /// their own callers. Cold and noreturn bodies stay out unless explicitly `#[inline(always)]`.
 fn should_keep_non_seed(
@@ -1676,13 +2594,13 @@ fn should_keep_non_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_emit::{ScratchOrder, SotaRecordAbiOpts};
+    use blaze_emit::{ScratchOrder, OptRecordAbiOpts};
     use blaze_lir::{
         Builder, Full,
         builder::{Param, Variadic},
     };
+    use blaze_own::AVec;
     use blaze_tier::{CallClobbers, Os as TierOs};
-
     use crate::code_records::{InstanceNames, emit_code_record_for_machine_with_abi};
 
     fn arm64_machine() -> Machine {
@@ -1757,7 +2675,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for (name, ty) in [("fmaf", Ty::F32), ("_fmaf", Ty::F32), ("fma", Ty::F64), ("_fma", Ty::F64)] {
             let mut built = build_c_call_fn(name, &[ty, ty, ty], ty, Variadic::No, alloc);
-            assert!(lower_ieee_libm_calls(&mut built, arm64_machine(), alloc), "{name} should lower");
+            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
+            assert!(lowered, "{name} should lower");
             verify(built.func.view()).expect("lowered LIR must verify");
 
             let view = built.func.view();
@@ -1796,7 +2715,8 @@ mod tests {
         ];
         for (name, ty, expected_op) in cases {
             let mut built = build_c_call_fn(name, &[ty], ty, Variadic::No, alloc);
-            assert!(lower_ieee_libm_calls(&mut built, arm64_machine(), alloc), "{name} should lower");
+            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
+            assert!(lowered, "{name} should lower");
             verify(built.func.view()).expect("lowered unary libm LIR must verify");
 
             let view = built.func.view();
@@ -1860,7 +2780,8 @@ mod tests {
         let func = b.finish_checked().expect("valid initial invoke LIR");
         let mut built = make_built_with_c_callees(func, &["fmaf", "sqrtf"], alloc);
 
-        assert!(lower_ieee_libm_calls(&mut built, arm64_machine(), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
+        assert!(lowered);
         verify(built.func.view()).expect("lowered invoke LIR must verify");
 
         let view = built.func.view();
@@ -1886,7 +2807,7 @@ mod tests {
     fn leaves_unknown_mismatched_variadic_and_unsupported_targets_untouched() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        // Unknown C functions and ops unsupported by `sota` (`copysignf`/`copysign`) stay untouched.
+        // Unknown C functions and ops unsupported by `opt` (`copysignf`/`copysign`) stay untouched.
         for (name, params, ret, variadic) in [
             ("sinf", &[Ty::F32][..], Ty::F32, Variadic::No),
             ("printf", &[Ty::PTR][..], Ty::I32, Variadic::Yes),
@@ -1901,8 +2822,9 @@ mod tests {
             ("fmaf", &[Ty::F32, Ty::F32, Ty::F32][..], Ty::F32, Variadic::Yes),
         ] {
             let mut built = build_c_call_fn(name, params, ret, variadic, alloc);
+            let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut built, arm64_machine()) };
             assert!(
-                !lower_ieee_libm_calls(&mut built, arm64_machine(), alloc),
+                !lowered,
                 "{name} ({params:?} -> {ret:?}, {variadic:?}) must not lower"
             );
             verify(built.func.view()).expect("untouched LIR must verify");
@@ -1912,16 +2834,19 @@ mod tests {
             );
         }
 
-        // x86-64 gating: `Op::Fma` requires `Machine::FMA`; `Op::Sqrt` is unsupported on x86-64 sota.
+        // x86-64 gating: `Op::Fma` requires `Machine::FMA`; `Op::Sqrt` is unsupported on x86-64 opt.
         let mut fma_no_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
-        assert!(!lower_ieee_libm_calls(&mut fma_no_feat, x64_machine(0), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_no_feat, x64_machine(0)) };
+        assert!(!lowered);
 
         let mut fma_with_feat = build_c_call_fn("fmaf", &[Ty::F32, Ty::F32, Ty::F32], Ty::F32, Variadic::No, alloc);
-        assert!(lower_ieee_libm_calls(&mut fma_with_feat, x64_machine(Machine::FMA), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut fma_with_feat, x64_machine(Machine::FMA)) };
+        assert!(lowered);
         verify(fma_with_feat.func.view()).expect("x86-64 FMA lowered LIR must verify");
 
         let mut sqrt_x64 = build_c_call_fn("sqrtf", &[Ty::F32], Ty::F32, Variadic::No, alloc);
-        assert!(!lower_ieee_libm_calls(&mut sqrt_x64, x64_machine(Machine::FMA | Machine::AVX2), alloc));
+        let lowered = with alloc = alloc { lower_ieee_libm_calls(&mut sqrt_x64, x64_machine(Machine::FMA | Machine::AVX2)) };
+        assert!(!lowered);
     }
 
     fn build_straight_line_fn(is_cold: bool, alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
@@ -1974,6 +2899,69 @@ mod tests {
         b.finish_checked().expect("valid single-loop leaf LIR")
     }
 
+    fn build_nested_loop_leaf(alloc: Alloc<'static>) -> blaze_lir::Func<Alloc<'static>> {
+        let mut b: Builder<Alloc<'static>, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+
+        let entry = b.create_block(BlockKind::Normal);
+        let outer_h = b.create_block(BlockKind::Normal);
+        let inner_h = b.create_block(BlockKind::Normal);
+        let inner_b = b.create_block(BlockKind::Normal);
+        let outer_latch = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        b.jump((outer_h, &[zero, zero]));
+
+        b.begin(outer_h);
+        let i = b.param(Ty::I64);
+        let outer_acc = b.param(Ty::I64);
+        let outer_cond = b.icmp(blaze_lir::IntCond::Ult, i, n);
+        b.br(Flags::NONE, outer_cond, (inner_h, &[zero, outer_acc]), (exit, &[outer_acc]));
+
+        b.begin(inner_h);
+        let j = b.param(Ty::I64);
+        let inner_acc = b.param(Ty::I64);
+        let inner_cond = b.icmp(blaze_lir::IntCond::Ult, j, n);
+        b.br(Flags::NONE, inner_cond, (inner_b, &[]), (outer_latch, &[inner_acc]));
+
+        b.begin(inner_b);
+        let one = b.iconst(Ty::I64, 1);
+        let next_j = b.binary(Op::Add, Flags::NONE, j, one);
+        let next_acc = b.binary(Op::Add, Flags::NONE, inner_acc, j);
+        b.jump((inner_h, &[next_j, next_acc]));
+
+        b.begin(outer_latch);
+        let after_inner = b.param(Ty::I64);
+        let one2 = b.iconst(Ty::I64, 1);
+        let next_i = b.binary(Op::Add, Flags::NONE, i, one2);
+        b.jump((outer_h, &[next_i, after_inner]));
+
+        b.begin(exit);
+        let res = b.param(Ty::I64);
+        b.ret(&[res]);
+
+        b.finish_checked().expect("valid nested-loop leaf LIR")
+    }
+
+    #[test]
+    fn compute_loop_heat_distinguishes_straight_line_single_and_nested_loops() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let fn_init = build_straight_line_fn(false, alloc);
+        let fn_shallow = build_single_loop_leaf(alloc);
+        let fn_nested = build_nested_loop_leaf(alloc);
+
+        let heat = with alloc = alloc { compute_loop_heat(fn_init.view()) };
+        assert_eq!(heat, LoopHeat { max_depth: 0, loop_blocks: 0 });
+        let heat = with alloc = alloc { compute_loop_heat(fn_shallow.view()) };
+        assert_eq!(heat, LoopHeat { max_depth: 1, loop_blocks: 2 });
+        let heat = with alloc = alloc { compute_loop_heat(fn_nested.view()) };
+        assert_eq!(heat, LoopHeat { max_depth: 2, loop_blocks: 4 });
+    }
     #[test]
     fn emit_code_record_with_abi_narrows_leaf_clobbers_and_supports_hot_and_cold_tiers() {
         let alloc = blaze_own::testing::heap().alloc();
@@ -1991,7 +2979,7 @@ mod tests {
             &names,
             crate::front2::builtins_shim::Routines::NONE,
             &[],
-            SotaRecordAbiOpts {
+            OptRecordAbiOpts {
                 machine,
                 is_hot: false,
                 scratch_order: Some(ScratchOrder::DEFAULT),
@@ -2008,7 +2996,7 @@ mod tests {
             &names,
             crate::front2::builtins_shim::Routines::NONE,
             &[],
-            SotaRecordAbiOpts {
+            OptRecordAbiOpts {
                 machine,
                 is_hot: true,
                 scratch_order: None,
@@ -2023,10 +3011,10 @@ mod tests {
 
         assert!(cold_decl.is_empty());
         assert!(hot_decl.is_empty());
-        let cold_view = blaze_code::record::CodeView::read(cold_bytes.as_slice())
-            .expect("cold-fast record must decode as valid sealed CodeRecord");
-        let hot_view = blaze_code::record::CodeView::read(hot_bytes.as_slice())
-            .expect("hot record must decode as valid sealed CodeRecord");
+        let cold_view = blaze_tier::record::read(cold_bytes.as_slice())
+            .expect("cold-fast record must decode as valid sealed bzcode10 record");
+        let hot_view = blaze_tier::record::read(hot_bytes.as_slice())
+            .expect("hot record must decode as valid sealed bzcode10 record");
         assert!(!cold_view.code().is_empty());
         assert!(!hot_view.code().is_empty());
 
@@ -2041,7 +3029,7 @@ mod tests {
             &names,
             crate::front2::builtins_shim::Routines::NONE,
             &[],
-            SotaRecordAbiOpts {
+            OptRecordAbiOpts {
                 machine,
                 is_hot: false,
                 scratch_order: Some(ScratchOrder::DEFAULT),
@@ -2053,8 +3041,8 @@ mod tests {
             alloc,
         )
         .expect("ColdPreserveAll cold leaf emission must succeed");
-        let preserve_view = blaze_code::record::CodeView::read(preserve_bytes.as_slice())
-            .expect("ColdPreserveAll record must decode as valid sealed CodeRecord");
+        let preserve_view = blaze_tier::record::read(preserve_bytes.as_slice())
+            .expect("ColdPreserveAll record must decode as valid sealed bzcode10 record");
         assert!(!preserve_view.code().is_empty());
         assert_ne!(
             CallClobbers::C_ABI_ARM64.clobbered.0 & !preserve_clobbers.clobbered.0,
@@ -2065,7 +3053,7 @@ mod tests {
 
     #[test]
     fn non_seed_filter_keeps_non_cold_library_callers_and_excludes_cold_and_noreturn() {
-        let opts = ExportLtoOpts::for_export(Isa { lse: true, os: blaze_emit::Os::Linux });
+        let opts = ExportLtoOpts::for_export(Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::Linux });
         let no_inline = FnAttrs(0).with_inline(Inline::Never).0;
         let always_inline = FnAttrs(0).with_inline(Inline::Always).0;
         let hint_inline = FnAttrs(0).with_inline(Inline::Hint).0;
@@ -2157,6 +3145,10 @@ mod tests {
         assert_eq!(dec_declared[0].0, declared[0].0);
         assert_eq!(dec_declared[0].1.as_slice(), declared[0].1.as_slice());
 
+        // Verify zero-copy `BuiltLirView::open` directly over the 16-byte-aligned sections.
+        let view = BuiltLirView::open(encoded.as_slice()).expect("BuiltLirView::open succeeds");
+        assert_eq!(view.c_text_bytes(), built.c_text.as_slice());
+
         // Rule 3: truncated or corrupted payloads are refused with their cause named.
         let short = encoded.len() - 1;
         assert!(matches!(
@@ -2169,7 +3161,7 @@ mod tests {
         // The function's own refusal is kept: its record's first header byte flipped reads as
         // `Func` (blaze-format's `open_as` refuses it), not as framing.
         let mut bad_func = encoded.as_slice().to_vec();
-        bad_func[16] ^= 0xFF;
+        bad_func[blaze_lir::persist::section_header_len(BUILT_LIR_SECTIONS)] ^= 0xFF;
         assert!(matches!(decode_built_lir(&bad_func, shared), Err(BuiltLirDecodeError::Func(_))));
     }
 }

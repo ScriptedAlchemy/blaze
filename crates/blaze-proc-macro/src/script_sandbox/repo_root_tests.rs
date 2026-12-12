@@ -1,5 +1,5 @@
 //! A git dependency's build script sees its repository (decision D230,
-//! docs/v2/plan/design/git-dep-root.md): the repository is served at `/repo`, the package at
+//! docs/plan/design/git-dep-root.md): the repository is served at `/repo`, the package at
 //! `/repo/<dir>`, so `CARGO_MANIFEST_DIR/../..` reads a file of the repository (flecs-c's
 //! `../../vendor/flecs/distr/flecs.c`, a submodule's file), as Cargo's checkout allows, while a
 //! path that leaves the repository is refused by name. And [`fetched_tree`], the one mount plan
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use blaze_build_script::key::{CMode, RunLimits};
 use blaze_fetch::pack::{Builder, Kind, Limits, Mode, PackView};
 use blaze_ids::ContentId;
-use blaze_wasi::{Errno, Open, ROOT_FD, System};
+use crate::vfs::{Errno, Open, ROOT_FD, System};
 
 use super::{FetchedTreeError, Populated, Script, ScriptRoot, ScriptSandbox, Tree, fetched_tree, mem_tree};
 use crate::script_sandbox::dep_mount::DepViews;

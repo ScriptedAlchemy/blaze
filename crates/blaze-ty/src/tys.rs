@@ -27,7 +27,9 @@
 
 use blaze_id::ItemKey;
 use blaze_int::Cast;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::flags::Flags;
 use crate::hash;
@@ -75,14 +77,14 @@ pub(crate) const INTERN_BATCH: usize = 16;
 
 /// One class's rows.
 pub(crate) struct Rows<'a> {
-    rows: Vec<Row, Alloc<'a>>,
+    rows: GuardedVec<'a, Row>,
     pub(crate) index: Index<'a>,
     name: &'static str,
 }
 
 impl<'a> Rows<'a> {
     fn with_capacity_in(rows: usize, name: &'static str, alloc: Alloc<'a>) -> Rows<'a> {
-        Rows { rows: Vec::with_capacity_in(rows, alloc), index: Index::with_capacity_in(rows, alloc), name }
+        Rows { rows: GuardedVec::with_capacity_in(rows, alloc), index: Index::with_capacity_in(rows, alloc), name }
     }
 
     #[inline(always)]
@@ -200,12 +202,12 @@ impl AliasKind {
 /// | 8       | `unsafe`                                                           |
 /// | 9       | C variadic                                                         |
 /// | 10      | an effect row is declared (`expect(..)` / `pure` on the type)      |
-/// | 11..17  | the row: the six [`crate::effect_ty::EffectSet`] words             |
-/// | 17..32  | late-bound variables (at most `0x7fff`)                            |
+/// | 11..21  | the row: the ten [`crate::effect_ty::EffectSet`] words             |
+/// | 21..32  | late-bound variables (at most `0x07ff`)                            |
 ///
-/// An unmarked Rust `fn` keeps bits 10..17 zero. The sixth word (`suspend`, D234) moved the
-/// late-bound count from bit 16 to bit 17, so a header with bound variables written before it
-/// reads differently: records holding a `FnHeader` need their schema version bumped.
+/// An unmarked Rust `fn` keeps bits 10..21 zero. Adding `fs` and `net` moved the
+/// late-bound count from bit 19 to bit 21, so records holding a `FnHeader` need their schema
+/// version bumped.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FnHeader(pub u32);
 
@@ -221,27 +223,27 @@ const EFFECTS_FIELD: u32 = EFFECTS_DECLARED | (EFFECTS_MASK << EFFECTS_SHIFT);
 const ABI_FIELD: u32 = 0xff;
 const UNSAFE_FIELD: u32 = 1 << 8;
 const VARIADIC_FIELD: u32 = 1 << 9;
-const BOUND_VARS_SHIFT: u32 = 17;
+const BOUND_VARS_SHIFT: u32 = 21;
 /// The most late-bound variables a header holds.
-const BOUND_VARS_MAX: u16 = 0x7fff;
+const BOUND_VARS_MAX: u16 = 0x07ff;
 const BOUND_VARS_FIELD: u32 = Cast::<u16, u32>::widen(BOUND_VARS_MAX) << BOUND_VARS_SHIFT;
 
-// The fields are disjoint and cover the word: a seventh effect word would run into the bound
+// The fields are disjoint and cover the word: an extra effect word would run into the bound
 // variables and stop the build here, not shift them silently.
 const _: () = assert!(EFFECTS_FIELD & (ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
 const _: () = assert!(ABI_FIELD & (UNSAFE_FIELD | VARIADIC_FIELD | BOUND_VARS_FIELD) == 0);
 const _: () = assert!((UNSAFE_FIELD | VARIADIC_FIELD) & BOUND_VARS_FIELD == 0);
 const _: () = assert!(ABI_FIELD | UNSAFE_FIELD | VARIADIC_FIELD | EFFECTS_FIELD | BOUND_VARS_FIELD == u32::MAX);
-const _: () = assert!(EFFECTS_MASK == Cast::<u8, u32>::widen(crate::effect_ty::EffectSet::ALL.bits()));
+const _: () = assert!(EFFECTS_MASK == Cast::<u16, u32>::widen(crate::effect_ty::EffectSet::ALL_HOST_AND_DEVICE.bits()));
 
 impl FnHeader {
     /// The safe, non-variadic Rust ABI with no bound variables.
     pub const RUST: FnHeader = FnHeader(0);
 
     pub const fn new(abi: u8, is_unsafe: bool, c_variadic: bool, bound_vars: u16) -> FnHeader {
-        // Invariant `fn_header_bound_vars_fit`: a binder of more than 0x7fff late-bound
-        // variables does not fit the header's 15 bits (bit 16 is the sixth effect word).
-        assert!(bound_vars <= BOUND_VARS_MAX, "fn_header_bound_vars_fit: more than 0x7fff late-bound variables");
+        // Invariant `fn_header_bound_vars_fit`: a binder of more than 0x07ff late-bound
+        // variables does not fit the header's 11 bits (bits 11..21 hold the 10 effect words).
+        assert!(bound_vars <= BOUND_VARS_MAX, "fn_header_bound_vars_fit: more than 0x07ff late-bound variables");
         let mut bits = Cast::<u8, u32>::widen(abi);
         if is_unsafe {
             bits |= UNSAFE_FIELD;
@@ -270,10 +272,10 @@ impl FnHeader {
     }
 
     /// The header with `effects` as its declared row (`expect(..)`, `pure`): bit 10 set, bits
-    /// 11..17 the six words; a row declared before is replaced whole.
+    /// 11..21 the ten words; a row declared before is replaced whole.
     pub const fn with_effects(self, effects: crate::effect_ty::EffectSet) -> FnHeader {
         let cleared = self.0 & !EFFECTS_FIELD;
-        let row = (Cast::<u8, u32>::widen(effects.bits()) & EFFECTS_MASK) << EFFECTS_SHIFT;
+        let row = (Cast::<u16, u32>::widen(effects.bits()) & EFFECTS_MASK) << EFFECTS_SHIFT;
         FnHeader(cleared | EFFECTS_DECLARED | row)
     }
 
@@ -282,16 +284,16 @@ impl FnHeader {
         if self.0 & EFFECTS_DECLARED == 0 {
             None
         } else {
-            let bits = Cast::<u32, u8>::truncate((self.0 >> EFFECTS_SHIFT) & EFFECTS_MASK);
+            let bits = Cast::<u32, u16>::truncate((self.0 >> EFFECTS_SHIFT) & EFFECTS_MASK);
             Some(crate::effect_ty::EffectSet::from_bits(bits))
         }
     }
 
-    /// Effective effects of this function pointer (`EffectSet::ALL` when unmarked).
+    /// Effective effects of this function pointer (`EffectSet::HOST_ALL` when unmarked).
     pub const fn effective_effects(self) -> crate::effect_ty::EffectSet {
         match self.declared_effects() {
             Some(e) => e,
-            None => crate::effect_ty::EffectSet::ALL,
+            None => crate::effect_ty::EffectSet::HOST_ALL,
         }
     }
 }
@@ -304,6 +306,10 @@ pub enum TyKind {
     Int(IntTy),
     Uint(UintTy),
     Float(FloatTy),
+    /// Sub-byte or arbitrary-width integer (`u1..u7`, `i1..i7`, `u9..u127`, `i9..i127`).
+    SubByteInt(crate::quant_ty::SubByteInt),
+    /// Quantized low-precision float (`bf16`, `f8e4m3`, `f8e5m2`; `f16` canonically uses `Float(FloatTy::F16)`).
+    SmallFloat(crate::quant_ty::SmallFloat),
     Str,
     Never,
     Adt(Def, List),
@@ -314,6 +320,8 @@ pub enum TyKind {
     Pat(Ty, List),
     RawPtr(Ty, Mutability),
     Ref(Region, Ty, Mutability),
+    /// `&'r out T` or `&'r out [T]`: write-only definite-initialization output reference.
+    OutRef(Region, Ty),
     FnDef(Def, List),
     /// The signature (inputs, then the output) under the binder, and the header.
     FnPtr(List, FnHeader),
@@ -397,17 +405,17 @@ pub enum PredKind {
 pub struct Tys<'a> {
     alloc: Alloc<'a>,
     pub(crate) ty: Rows<'a>,
-    markers: Vec<u32, Alloc<'a>>,
+    markers: GuardedVec<'a, u32>,
     pub(crate) re: Rows<'a>,
     pub(crate) ct: Rows<'a>,
-    pub(crate) list_start: Vec<u32, Alloc<'a>>,
-    pub(crate) list_len: Vec<u32, Alloc<'a>>,
-    pub(crate) list_flags: Vec<Flags, Alloc<'a>>,
-    pub(crate) pool: Vec<Arg, Alloc<'a>>,
+    pub(crate) list_start: GuardedVec<'a, u32>,
+    pub(crate) list_len: GuardedVec<'a, u32>,
+    pub(crate) list_flags: GuardedVec<'a, Flags>,
+    pub(crate) pool: GuardedVec<'a, Arg>,
     list_index: Index<'a>,
-    items: Vec<ItemKey, Alloc<'a>>,
+    items: GuardedVec<'a, ItemKey>,
     item_index: Index<'a>,
-    scalars: Vec<u128, Alloc<'a>>,
+    scalars: GuardedVec<'a, u128>,
     scalar_index: Index<'a>,
 }
 
@@ -435,17 +443,17 @@ impl<'a> Tys<'a> {
         let mut t = Tys {
             alloc,
             ty: Rows::with_capacity_in(types, "type", alloc),
-            markers: Vec::with_capacity_in(types, alloc),
+            markers: GuardedVec::with_capacity_in(types, alloc),
             re: Rows::with_capacity_in(types / 4, "region", alloc),
             ct: Rows::with_capacity_in(16, "const", alloc),
-            list_start: Vec::with_capacity_in(types / 2, alloc),
-            list_len: Vec::with_capacity_in(types / 2, alloc),
-            list_flags: Vec::with_capacity_in(types / 2, alloc),
-            pool: Vec::with_capacity_in(types, alloc),
+            list_start: GuardedVec::with_capacity_in(types / 2, alloc),
+            list_len: GuardedVec::with_capacity_in(types / 2, alloc),
+            list_flags: GuardedVec::with_capacity_in(types / 2, alloc),
+            pool: GuardedVec::with_capacity_in(types, alloc),
             list_index: Index::with_capacity_in(types / 2, alloc),
-            items: Vec::with_capacity_in(types / 4, alloc),
+            items: GuardedVec::with_capacity_in(types / 4, alloc),
             item_index: Index::with_capacity_in(types / 4, alloc),
-            scalars: Vec::with_capacity_in(16, alloc),
+            scalars: GuardedVec::with_capacity_in(16, alloc),
             scalar_index: Index::with_capacity_in(16, alloc),
         };
         // The empty list is row 0 and never in the index: `list_finish` answers it first.
@@ -582,6 +590,23 @@ impl<'a> Tys<'a> {
             for (i, w) in chunk.iter().enumerate() {
                 got(c * INTERN_BATCH + i, self.intern_node(w.tag, w.kind, w.a, w.b));
             }
+        }
+    }
+
+    /// Interns a sub-byte or arbitrary-width integer (`u1`, `u4`, `i4`, `u12`, `u24`, ...).
+    #[inline]
+    pub fn sub_byte_int(&mut self, sb: crate::quant_ty::SubByteInt) -> Ty {
+        self.intern_ty(ty::SUB_BYTE_INT, sb.code(), 0)
+    }
+
+    /// Interns a quantized low-precision float (`bf16`, `f8e4m3`, `f8e5m2`; `f16` returns the
+    /// canonical preset `Ty::float(FloatTy::F16)`).
+    #[inline]
+    pub fn small_float(&mut self, sf: crate::quant_ty::SmallFloat) -> Ty {
+        if matches!(sf, crate::quant_ty::SmallFloat::F16) {
+            Ty::float(FloatTy::F16)
+        } else {
+            self.intern_ty(ty::SMALL_FLOAT, sf.code(), 0)
         }
     }
 
@@ -862,6 +887,14 @@ impl<'a> Tys<'a> {
                 Some(x) => TyKind::Float(x),
                 None => TyKind::NotAType,
             },
+            ty::SUB_BYTE_INT => match crate::quant_ty::SubByteInt::of_code(a) {
+                Some(x) => TyKind::SubByteInt(x),
+                None => TyKind::NotAType,
+            },
+            ty::SMALL_FLOAT => match crate::quant_ty::SmallFloat::of_code(a) {
+                Some(x) => TyKind::SmallFloat(x),
+                None => TyKind::NotAType,
+            },
             ty::STR => TyKind::Str,
             ty::NEVER => TyKind::Never,
             ty::ADT => TyKind::Adt(Def(a), nb.list()),
@@ -873,6 +906,7 @@ impl<'a> Tys<'a> {
             ty::PTR_MUT => TyKind::RawPtr(na.ty(), Mutability::Mut),
             ty::REF => TyKind::Ref(nb.region(), na.ty(), Mutability::Not),
             ty::REF_MUT => TyKind::Ref(nb.region(), na.ty(), Mutability::Mut),
+            ty::OUT_REF => TyKind::OutRef(nb.region(), na.ty()),
             ty::FN_DEF => TyKind::FnDef(Def(a), nb.list()),
             ty::FN_PTR => TyKind::FnPtr(na.list(), FnHeader(b)),
             ty::DYNAMIC => TyKind::Dynamic(na.list(), nb.region()),
@@ -1009,6 +1043,11 @@ impl<'a> Tys<'a> {
             Mutability::Mut => ty::REF_MUT,
         };
         self.intern_ty(k, pointee.node().bits(), r.node().bits())
+    }
+
+    /// `&'r out pointee`: write-only definite-initialization output reference.
+    pub fn out_ref(&mut self, r: Region, pointee: Ty) -> Ty {
+        self.intern_ty(ty::OUT_REF, pointee.node().bits(), r.node().bits())
     }
 
     pub fn fn_def(&mut self, def: Def, args: List) -> Ty {
@@ -1272,21 +1311,19 @@ mod fn_header_tests {
     use super::FnHeader;
     use crate::effect_ty::EffectSet;
 
-    /// Every row round-trips, a row replaces the one before it whole (the fifth and sixth bits,
-    /// `state` and `suspend`, included: a 4-bit clear left bit 15 set), and no other field moves.
+    /// Every one of the 1024 rows round-trips, a row replaces the one before it whole (bits
+    /// 11..21 including `device`, `convergent`, `fs`, and `net`), and no other field moves.
     #[test]
     fn every_row_round_trips_and_replaces_the_last() {
-        let base = FnHeader::new(0xA5, true, true, 0x7EEF);
-        let mut bits = 0u8;
-        while bits < 64 {
+        let base = FnHeader::new(0xA5, true, true, 0x06EF);
+        for bits in 0u16..=EffectSet::ALL_HOST_AND_DEVICE.bits() {
             let row = EffectSet::from_bits(bits);
-            let h = base.with_effects(EffectSet::ALL).with_effects(row);
-            assert_eq!(h.declared_effects(), Some(row), "row {bits:#08b}");
-            assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0x7EEF));
-            bits += 1;
+            let h = base.with_effects(EffectSet::ALL_HOST_AND_DEVICE).with_effects(row);
+            assert_eq!(h.declared_effects(), Some(row), "row {bits:#012b}");
+            assert_eq!((h.abi(), h.is_unsafe(), h.c_variadic(), h.bound_vars()), (0xA5, true, true, 0x06EF));
         }
         // An unmarked header is the word it always was.
-        assert_eq!(FnHeader::new(0xA5, true, true, 0x7EEF).declared_effects(), None);
+        assert_eq!(FnHeader::new(0xA5, true, true, 0x06EF).declared_effects(), None);
         assert_eq!(FnHeader::RUST.with_effects(EffectSet::PURE).0, 1 << 10);
     }
 }

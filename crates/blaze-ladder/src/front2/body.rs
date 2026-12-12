@@ -26,12 +26,13 @@ use blaze_lower::form as lf;
 use blaze_lower::scoped::Prepares;
 use blaze_lower::typeck::{ArgAt, ClosureRegions, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
 use blaze_lower::{Lowered, View};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_scope::crate_roots::TextMarks;
 use blaze_surface::Range;
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
 
 use super::check::{BodyScope, MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
+use super::const_words::identifiers;
 use super::heads::{CrateCfg, FnHead, HeadError, Maps, Store, Want};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::scoped::ScopedBy;
@@ -39,6 +40,7 @@ use super::source::NamesSource;
 use super::spell::Spelling;
 use super::type_miss::TypeMiss;
 use super::types::{Bounds, Builder, ContainerParamBound, Env, HeadsArity, ParamBound, SelfGiven, SelfTy, Why};
+use crate::guarded::Covariant;
 use crate::resolve::Paths;
 
 /// What a body's lowering did not take, by its range in the item's text (or past it, in an
@@ -234,6 +236,23 @@ impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
             Some(CtorKind::Braces) | None => V::Nothing,
         })
     }
+    /// Maps a resolved value target to the pattern lowering's [`blaze_lower::ValueName`], loading
+    /// an ADT head if needed for unit vs tuple constructors.
+    fn target_value_name(&mut self, target: crate::resolve::Target) -> blaze_lower::ValueName {
+        use crate::resolve::Kind;
+        use blaze_lower::ValueName as V;
+        let answer = match target.kind {
+            Kind::Const => Ok(V::Const),
+            Kind::Static => Ok(V::Static),
+            Kind::Struct if super::source::NamesSource::is_ctor(self.names, target.key) => self.shape(target.key, 0, V::UnitStruct),
+            Kind::Variant { adt, index } => self.shape(adt, index, V::UnitVariant),
+            _ => Ok(V::Nothing),
+        };
+        answer.unwrap_or_else(|fail| {
+            self.failed = Some(fail);
+            V::Need
+        })
+    }
 }
 
 impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S> {
@@ -242,7 +261,6 @@ impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S>
     /// [`super::glob_uses::by_uses`], where the rules are quoted; its shape as
     /// [`Self::value_name`] gives a module's. A refusal there is the body's, by its name.
     fn value_name_by_uses(&mut self, view: &blaze_lower::View<'_>, name: &str, uses: &[blaze_lower::block_uses::BlockUse<'_>], locals: &[&str]) -> Option<blaze_lower::ValueName> {
-        use crate::resolve::Kind;
         use blaze_lower::ValueName as V;
         if self.failed.is_some() {
             return Some(V::Need);
@@ -261,24 +279,107 @@ impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S>
                 return Some(V::Need);
             }
         };
-        let answer = match target.kind {
-            Kind::Const => Ok(V::Const),
-            Kind::Static => Ok(V::Static),
-            Kind::Struct if super::source::NamesSource::is_ctor(self.names, target.key) => self.shape(target.key, 0, V::UnitStruct),
-            Kind::Variant { adt, index } => self.shape(adt, index, V::UnitVariant),
-            _ => Ok(V::Nothing),
-        };
-        Some(answer.unwrap_or_else(|fail| {
-            self.failed = Some(fail);
-            V::Need
-        }))
+        Some(self.target_value_name(target))
     }
 
     fn value_name(&mut self, name: &str) -> blaze_lower::ValueName {
-        use crate::resolve::{Kind, Ns, ResolveError};
+        use super::locals::LocalKind;
+        use crate::resolve::{Ns, ResolveError};
         use blaze_lower::ValueName as V;
         if self.failed.is_some() {
             return V::Need;
+        }
+        // A nested fn/const/static's own CST contains no enclosing block `use`s or local items,
+        // so `block_uses::ask` falls through here for bare identifier patterns (e.g. `CurDir`
+        // inside a nested `fn` under `use std::path::Component::{CurDir, Normal};`). Search
+        // enclosing blocks (named `use`, glob `use`, local `const`/`static`/ctor/`fn`) before
+        // falling back to `self.module`.
+        if let Some((enclosing, scope)) = self.store.locals.head(self.owner).map(|h| (h.enclosing, h.scope)) {
+            let alloc = self.store.work_alloc();
+            let prefix = super::scope_table::value_prefix(
+                &Paths { names: self.names },
+                &self.store.locals,
+                enclosing,
+                self.module,
+                Some(scope),
+                name,
+                true,
+                Ns::Value,
+                None,
+                alloc,
+            );
+            enum Found<'n> {
+                None,
+                Target(crate::resolve::Target),
+                Row(super::locals::Row<'n>),
+                Gap(super::locals::LocalGap),
+            }
+            let found = match prefix {
+                Err(gap) => Found::Gap(gap),
+                Ok((_, Some(hit))) => Found::Target(hit.target),
+                Ok((Some(row), None)) => Found::Row(row),
+                Ok((None, None)) => Found::None,
+            };
+            match found {
+                Found::Gap(gap) => {
+                    self.failed = Some(ValuesFail::Head(HeadError::Item(gap.item, Why::Unsupported(gap.form, gap.range))));
+                    return V::Need;
+                }
+                Found::Target(target) => return self.target_value_name(target),
+                Found::Row(row) => match row.kind {
+                    LocalKind::Const => return V::Const,
+                    LocalKind::Static => return V::Static,
+                    LocalKind::Fn => return V::Nothing,
+                    LocalKind::Struct => {
+                        if let Some(m) = row.module {
+                            match (Paths { names: self.names }).path(m, false, &[name], Ns::Value) {
+                                Ok(t) if super::source::NamesSource::is_ctor(self.names, t.key) => {
+                                    return self.target_value_name(t);
+                                }
+                                Ok(_) | Err(ResolveError::Path(_)) => {}
+                                Err(e @ ResolveError::NoText { .. }) => {
+                                    self.failed = Some(ValuesFail::Resolve(e));
+                                    return V::Need;
+                                }
+                            }
+                        }
+                    }
+                    LocalKind::Use => {
+                        let resolved = match super::world_paths::expand_local_use(
+                            self.names,
+                            &self.store.locals,
+                            enclosing,
+                            self.module,
+                            row,
+                            &[],
+                            alloc,
+                        ) {
+                            Err(gap) => Err(ValuesFail::Head(HeadError::Item(gap.item, Why::Unsupported(gap.form, gap.range)))),
+                            Ok(expanded) => match (Paths { names: self.names }).path_with(
+                                expanded.module,
+                                expanded.dollar,
+                                expanded.abs,
+                                &expanded.segments,
+                                Ns::Value,
+                            ) {
+                                Ok(t) if t.consumed as usize == expanded.segments.len() => Ok(Some(t)),
+                                Ok(_) | Err(ResolveError::Path(_)) => Ok(None),
+                                Err(e @ ResolveError::NoText { .. }) => Err(ValuesFail::Resolve(e)),
+                            },
+                        };
+                        match resolved {
+                            Ok(Some(t)) => return self.target_value_name(t),
+                            Ok(None) => return V::Nothing,
+                            Err(fail) => {
+                                self.failed = Some(fail);
+                                return V::Need;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Found::None => {}
+            }
         }
         let target = match (Paths { names: self.names }).path(self.module, false, &[name], Ns::Value) {
             Ok(t) => t,
@@ -289,17 +390,7 @@ impl<'n, S: NamesSource<'n>> blaze_lower::ValueNames for ModuleValues<'n, '_, S>
                 return V::Need;
             }
         };
-        let answer = match target.kind {
-            Kind::Const => Ok(V::Const),
-            Kind::Static => Ok(V::Static),
-            Kind::Struct if super::source::NamesSource::is_ctor(self.names, target.key) => self.shape(target.key, 0, V::UnitStruct),
-            Kind::Variant { adt, index } => self.shape(adt, index, V::UnitVariant),
-            _ => Ok(V::Nothing),
-        };
-        answer.unwrap_or_else(|fail| {
-            self.failed = Some(fail);
-            V::Need
-        })
+        self.target_value_name(target)
     }
 }
 
@@ -409,7 +500,7 @@ struct BodyTypes<'b, S> {
     text: &'b str,
     /// Each written type that names nothing (E0412), converted as the error type so the rest of
     /// the body is checked.
-    misses: blaze_own::Vec<TypeMiss, Alloc<'static>>,
+    misses: Covariant<'static, CapVec<TypeMiss>>,
     /// The items declared in bodies, and whose body this is: a path through a type alias is
     /// expanded only where no item of the body takes its first segment
     /// ([`super::world_paths::AliasPaths`]).
@@ -441,14 +532,14 @@ struct BodyTypes<'b, S> {
     /// `BodyTypes::ty` succeed on a seeded `Head::Adt` without loading that head). Ensured by
     /// `lower_at` before accepting the round so `closure_param_regions` never silently drops
     /// shared elided regions.
-    region_needs: blaze_own::Vec<LibKey, Alloc<'static>>,
+    region_needs: Covariant<'static, CapVec<LibKey>>,
     /// A const evaluation (`Why::NeedConst`) requested by [`Self::closure_param_regions`].
     region_need_const: Option<Why>,
     /// Heads requested via `Why::Need` by [`Self::ty`] during a round that can ensure heads
     /// (`batch_needs == true`): collected across the whole body in one pass instead of aborting
     /// at the first missing head (so large generated bodies naming hundreds of distinct types,
     /// like `syntax/tests/view/accessors.rs::check`, convert in ~2 rounds instead of O(N) rounds).
-    head_needs: blaze_own::Vec<LibKey, Alloc<'static>>,
+    head_needs: Covariant<'static, CapVec<LibKey>>,
     /// Whether [`Self::ty`] may record `Why::Need` in `head_needs` and continue scanning the body.
     /// False on `lower_again` (`into.is_some()`), where missing heads cannot be added to the table.
     batch_needs: bool,
@@ -491,7 +582,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
             Ok(ty) => Ok(ty),
             Err(Why::Need(k)) if self.batch_needs => {
                 if !self.head_needs.iter().any(|&seen| seen == k) {
-                    self.head_needs.push(k);
+                    with alloc = self.mark_alloc { self.head_needs.push(k); }
                 }
                 tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from)
             }
@@ -525,7 +616,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         TypeMiss::of(names, self.text, *e, *r, tys.alloc())
                     };
                     if let Some(miss) = miss {
-                        self.misses.push(miss);
+                        with alloc = self.mark_alloc { self.misses.push(miss); }
                         return tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from);
                     }
                 }
@@ -1052,7 +1143,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             Ok(made) => made,
             Err(Why::Need(k)) => {
                 if !self.region_needs.iter().any(|&seen| seen == k) {
-                    self.region_needs.push(k);
+                    with alloc = self.mark_alloc { self.region_needs.push(k); }
                 }
                 return false;
             }
@@ -1545,13 +1636,13 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         }
         let abs = text.starts_with("::");
         let rest = text.strip_prefix("::").unwrap_or(text);
-        let mut segments = blaze_own::AVec::new_in(self.mark_alloc);
+        let mut segments = Covariant::new(CapVec::new(), self.mark_alloc);
         for word in rest.split("::").map(str::trim) {
             let ident = word.strip_prefix("r#").unwrap_or(word);
             if word != "$crate" && (ident.is_empty() || !ident.chars().all(|c| c == '_' || c.is_alphanumeric())) {
                 return Ok(None);
             }
-            segments.push(word);
+            with alloc = self.mark_alloc { segments.push(word); }
         }
         let first = segments[0];
         let offset = blaze_scope::expansion_origins::offset_in(source, first)
@@ -1561,14 +1652,15 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let mut module = site.module;
         let mut dollar = site.dollar_crate;
         let mut absolute = abs;
+        let mut through = None;
         if !abs {
             let (row, hit) = super::scope_table::value_prefix(
                 &self.builder.resolver, self.locals, self.owner, self.env.module, scope.map(|s| s.0), first, false, crate::resolve::Ns::Value, mark, self.mark_alloc,
             ).map_err(|gap| Why::Unsupported(gap.form, range))?;
             if let Some(hit) = hit {
-                let mut through = hit.path;
-                through.extend_from_slice(&segments[1..]);
-                segments = through;
+                let mut path = hit.path;
+                path.extend_from_slice(&segments[1..]);
+                through = Some(path);
                 module = hit.at;
                 absolute = hit.abs;
                 dollar = hit.dollar;
@@ -1577,7 +1669,8 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 module = at;
             }
         }
-        let found = self.builder.resolver.path_with(module, dollar, absolute, &segments, crate::resolve::Ns::Value);
+        let segments = through.as_deref().unwrap_or_else(|| segments.as_slice());
+        let found = self.builder.resolver.path_with(module, dollar, absolute, segments, crate::resolve::Ns::Value);
         Ok(match found {
             Ok(crate::resolve::Target { consumed, kind: crate::resolve::Kind::Variant { adt, index }, .. }) if consumed as usize == segments.len() => Some((adt, index)),
             _ => None,
@@ -1588,17 +1681,18 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
     /// item declared in the body ([`super::locals::Locals::find`] in either namespace, from
     /// that block outwards). Each identifier is asked (a number's digits and suffix are one
     /// token, never an identifier); one that only a block's glob `use` gives is not seen.
-    fn names_body_item(&self, text: &str, scope: u32) -> bool {
+    fn names_body_item(&self, edition: parser::Edition, text: &str, scope: u32) -> bool {
         use super::locals::LocalNs;
-        identifiers(text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
+        identifiers(edition, text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
     }
 
     /// File a constant with its enclosing scope when it refers to a block item or carries
     /// expansion marks. The marks start relative to `source`, including its whitespace.
     fn body_anon(&self, source: &str, mut marks: blaze_own::AVec<'static, (u32, blaze_lower::mark_site::TextMark)>, scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
+        let edition = super::const_words::module_edition(self.builder.resolver.names, self.env.module);
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
-        let local = scope.is_some_and(|scope| self.names_body_item(inner, scope.0));
+        let local = scope.is_some_and(|scope| self.names_body_item(edition, inner, scope.0));
         if !local && marks.is_empty() {
             return None;
         }
@@ -1608,7 +1702,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             let digits = inner.strip_prefix('-').map_or(inner, str::trim_start);
             if matches!(inner, "_" | "true" | "false")
                 || self.env.params.iter().any(|(n, _)| *n == Name::of(inner))
-                || parser::LexedStr::single_token(parser::Edition::CURRENT, digits).is_some_and(|(kind, _)| kind.is_literal())
+                || parser::LexedStr::single_token(edition, digits).is_some_and(|(kind, _)| kind.is_literal())
             {
                 return None;
             }
@@ -1618,7 +1712,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             // is about where names resolve. Before (tempo t1935d, 7 lines; ladder
             // legacy_const_anon_arg_run), such an argument had no path to take a block from
             // (`scope_within`) and was refused "whose enclosing block is missing".
-            if identifiers(inner).next().is_none() {
+            if identifiers(edition, inner).next().is_none() {
                 return None;
             }
         }
@@ -1637,11 +1731,11 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         // `Self` where it is a ground type (`Self::BITS` in `impl DecodeValue for u128`) is no
         // parameter: the constant is filed with it in scope. A generic parameter, or a `Self`
         // that is not ground, leaves the expression with no value here.
-        let self_ = super::const_open::ground_self(tys.view(), &self.env, text);
-        if self_.is_none() && super::anon::mentions(text, self.env.params) {
+        let self_ = super::const_open::ground_self(tys.view(), &self.env, edition, text);
+        if self_.is_none() && super::anon::named(edition, text, self.env.params).any() {
             return Some(Err(Why::Unsupported("a constant expression over a generic parameter", range)));
         }
-        let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, text, self.owner, scope.0, self_) else {
+        let Some(ask) = super::anon::Ask::in_body(self.env.module, ty, edition, text, self.owner, scope.0, self_) else {
             // A type with no written name (not `bool`, `char` or an integer): no item text
             // can be made of it, refused by the expression's name.
             return Some(Err(Why::ConstPath(Box::from(text), range)));
@@ -1782,35 +1876,6 @@ fn gat_segment(view: &View<'_>, at: ArgAt) -> Result<Option<(blaze_typeck::PathI
 /// The block of the first path written inside `at` (an expression's range), which is the
 /// block the expression's names are read in; `None` when no path is written there (the
 /// expression names nothing).
-/// The words of the constant expression `text` that may be names: each run of identifier
-/// bytes not starting with a digit (a number's digits and suffix are one token, never an
-/// identifier). A word inside a string literal is one too: a superset, never short of a name.
-pub(super) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    let bytes = text.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
-    let mut i = 0;
-    core::iter::from_fn(move || {
-        while i < bytes.len() {
-            if !word(bytes[i]) {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < bytes.len() && word(bytes[i]) {
-                i += 1;
-            }
-            if bytes[start].is_ascii_digit() {
-                continue;
-            }
-            // `word` splits only at ASCII bytes, so both ends are char boundaries.
-            if let Some(ident) = text.get(start..i) {
-                return Some(ident);
-            }
-        }
-        None
-    })
-}
-
 fn scope_within(view: &View<'_>, at: blaze_lower::BodyRange) -> Result<Option<lf::ScopeId>, Refused> {
     for p in 0..view.paths.len() {
         let p = blaze_typeck::PathIdx(p as u32);
@@ -1863,6 +1928,10 @@ fn copy_slice<T: Copy>(src: &[T], alloc: Alloc<'static>) -> blaze_own::Vec<T, Al
     out
 }
 
+fn copy_scratch<'a, T: Copy>(src: &[T]) -> Covariant<'a, CapVec<T>> using alloc: Alloc<'a> {
+    Covariant::new(CapVec::from_slice(src), alloc)
+}
+
 /// Lowers `owner`'s body from rewritten item text `text` (produced by `inline for` unrolling),
 /// optionally substituting generic parameter indices with concrete `subst` arguments from `orig`.
 #[allow(clippy::too_many_arguments)]
@@ -1892,10 +1961,10 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
         text,
         marks: None,
         params: copy_slice(&head.params, alloc),
-        consts: copy_slice(&head.consts, alloc),
-        bounds: copy_slice(&head.bounds, alloc),
+        consts: with alloc = alloc { copy_scratch(&head.consts) },
+        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
         self_: head.self_,
-        self_assoc: copy_slice(&head.self_assoc, alloc),
+        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
     };
     let subst_slice = param_subst.map(|(_, args)| args);
     let mut body = lower_at(names, prepared, keys, store, site, into, subst_slice, parser::Extensions::RECORDS)?;
@@ -1910,9 +1979,23 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
             body.self_ = spec_head.self_;
         }
     }
-    if let Some(own) = super::own_trait::of_member(store, container).map_err(|e| BodyError::NoHead(e.0))? {
+    if let Some(c) = container
+        && matches!(store.trait_defs.probe(c), super::heads::CacheHit::Unknown)
+        && store.impl_or_provisional(c).is_none()
+        && let Some(lib) = keys.library_in(names, c)
+    {
+        let parent_want = match names.detail_of(lib) {
+            Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
+            Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
+            _ => None,
+        };
+        if let Some(parent_want) = parent_want {
+            store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
+        }
+    }
+    if let Some(own) = super::own_trait::of_member(names, keys, store, container).map_err(|e| BodyError::NoHead(e.0))? {
         if let Err(at) = body.traits.binary_search(&own) {
-            body.traits.insert(at, own);
+            body.traits.insert_shift(at, own);
             body.blocks.add(own, store.work_alloc());
         }
     }
@@ -1947,10 +2030,10 @@ fn lower_fn_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys
         text,
         marks,
         params: copy_slice(&head.params, alloc),
-        consts: copy_slice(&head.consts, alloc),
-        bounds: copy_slice(&head.bounds, alloc),
+        consts: with alloc = alloc { copy_scratch(&head.consts) },
+        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
         self_: head.self_,
-        self_assoc: copy_slice(&head.self_assoc, alloc),
+        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
     };
     lower_at(names, prepared, keys, store, site, into, None, parser::Extensions::NONE)
 }
@@ -2032,18 +2115,32 @@ fn lower_member_into<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, 
         text: head.text,
         marks,
         params: copy_slice(&head.params, alloc),
-        consts: copy_slice(&head.consts, alloc),
-        bounds: copy_slice(&head.bounds, alloc),
+        consts: with alloc = alloc { copy_scratch(&head.consts) },
+        bounds: with alloc = alloc { copy_scratch(&head.bounds) },
         self_: head.self_,
-        self_assoc: copy_slice(&head.self_assoc, alloc),
+        self_assoc: with alloc = alloc { copy_scratch(&head.self_assoc) },
     };
     let container = head.container;
     let mut body = lower_at(names, prepared, keys, store, site, into, None, parser::Extensions::NONE)?;
     // The body's own trait is in scope in it, imported or not (own_trait.rs: `impl
     // core::hash::Hash for X { .. self.field.hash(state) .. }`); `traits` stays sorted.
-    if let Some(own) = super::own_trait::of_member(store, container).map_err(|e| BodyError::NoHead(e.0))? {
+    if let Some(c) = container
+        && matches!(store.trait_defs.probe(c), super::heads::CacheHit::Unknown)
+        && store.impl_or_provisional(c).is_none()
+        && let Some(lib) = keys.library_in(names, c)
+    {
+        let parent_want = match names.detail_of(lib) {
+            Some(blaze_surface::ItemDetail::Impl) => Some(Want::Impl(lib)),
+            Some(blaze_surface::ItemDetail::Trait) => Some(Want::Head(lib)),
+            _ => None,
+        };
+        if let Some(parent_want) = parent_want {
+            store.ensure(names, keys, parent_want).map_err(|error| BodyError::Head { item: lib, error })?;
+        }
+    }
+    if let Some(own) = super::own_trait::of_member(names, keys, store, container).map_err(|e| BodyError::NoHead(e.0))? {
         if let Err(at) = body.traits.binary_search(&own) {
-            body.traits.insert(at, own);
+            body.traits.insert_shift(at, own);
             body.blocks.add(own, store.work_alloc());
         }
     }
@@ -2082,10 +2179,10 @@ struct Site<'n> {
     marks: Option<blaze_scope::crate_roots::TextMarks<'n>>,
     params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
     /// The const generic parameters among `params` ([`Env::consts`]).
-    consts: blaze_own::Vec<(u32, PTy), Alloc<'static>>,
-    bounds: blaze_own::Vec<ParamBound, Alloc<'static>>,
+    consts: Covariant<'static, CapVec<(u32, PTy)>>,
+    bounds: Covariant<'static, CapVec<ParamBound>>,
     self_: SelfTy,
-    self_assoc: blaze_own::Vec<(Name, PTy), Alloc<'static>>,
+    self_assoc: Covariant<'static, CapVec<(Name, PTy)>>,
 }
 
 /// The gate of a base-less struct expression `S { a: 1, .. }` (RFC 3681,
@@ -2336,7 +2433,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let mut last = item;
     let mut typeck = None;
     let mut given_param_bounds: blaze_own::Vec<ContainerParamBound, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let mut seen_needs: blaze_own::Vec<LibKey, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let mut seen_needs = Covariant::new(CapVec::new(), alloc);
     // The owner's lifetimes by name, as its head numbers them (heads.rs `fn_head`'s `fn_scope`):
     // `text` (the fn's or member's own) lowered as an item, only when a `let` names one
     // (`BodyTypes::owner_lifetimes`).
@@ -2354,21 +2451,17 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         })?
     };
     for round in 0..MOST_PROGRESS_ROUNDS {
-        let mut given_self: Option<blaze_own::Vec<blaze_typeck::regions::Region, Alloc<'static>>> = None;
-        let mut given_impl_trait: Option<blaze_own::Vec<blaze_typeck::regions::Region, Alloc<'static>>> = None;
+        let mut given_self = None;
+        let mut given_impl_trait = None;
         given_param_bounds.clear();
         if let Some(c) = container {
             if let Some(cr) = store.container_regions.get(&c) {
                 if matches!(self_, SelfTy::Ty(..)) {
                     if let Some(sr) = cr.self_regions.as_deref() {
-                        let mut v = blaze_own::Vec::with_capacity_in(sr.len(), alloc);
-                        v.extend_from_slice(sr);
-                        given_self = Some(v);
+                        given_self = Some(with alloc = alloc { copy_scratch(sr) });
                     }
                     if let Some(tr) = cr.trait_regions.as_deref() {
-                        let mut v = blaze_own::Vec::with_capacity_in(tr.len(), alloc);
-                        v.extend_from_slice(tr);
-                        given_impl_trait = Some(v);
+                        given_impl_trait = Some(with alloc = alloc { copy_scratch(tr) });
                     }
                 }
                 if let Some(filed) = store.regions.made(c) {
@@ -2398,13 +2491,9 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                     && let Some((self_col, trait_col)) = h.impl_header.as_ref()
                     && self_col.ty() == self_ty
                 {
-                    let mut v = blaze_own::Vec::with_capacity_in(self_col.as_slice().len(), alloc);
-                    v.extend_from_slice(self_col.as_slice());
-                    given_self = Some(v);
+                    given_self = Some(with alloc = alloc { copy_scratch(self_col.as_slice()) });
                     if let Some(tc) = trait_col.as_ref() {
-                        let mut tv = blaze_own::Vec::with_capacity_in(tc.as_slice().len(), alloc);
-                        tv.extend_from_slice(tc.as_slice());
-                        given_impl_trait = Some(tv);
+                        given_impl_trait = Some(with alloc = alloc { copy_scratch(tc.as_slice()) });
                     }
                 }
                 let arity = HeadsArity { heads: &store.maps, opaques: &[], names };
@@ -2430,8 +2519,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             );
         }
         let self_given = SelfGiven {
-            self_: given_self.as_deref(),
-            impl_trait: given_impl_trait.as_deref(),
+            self_: given_self.as_ref().map(|regions| regions.as_slice()),
+            impl_trait: given_impl_trait.as_ref().map(|regions| regions.as_slice()),
             param_bounds: &given_param_bounds,
         };
         let mut types = BodyTypes {
@@ -2455,7 +2544,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             failed: None,
             expanded_type: None,
             text,
-            misses: blaze_own::Vec::new_in(alloc),
+            misses: Covariant::new(CapVec::new(), alloc),
             locals: &store.locals,
             owner,
             async_ret,
@@ -2465,9 +2554,9 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             read_lifetimes: &read_lifetimes,
             lifetimes: None,
             lifetime_error: None,
-            region_needs: blaze_own::Vec::new_in(alloc),
+            region_needs: Covariant::new(CapVec::new(), alloc),
             region_need_const: None,
-            head_needs: blaze_own::Vec::new_in(alloc),
+            head_needs: Covariant::new(CapVec::new(), alloc),
             batch_needs: into.is_none(),
         };
         // Each round converts into a fresh overlay of the records' table (read in place, never
@@ -2534,7 +2623,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             for k in extra.into_iter().chain(head_needs.iter().copied()).chain(region_needs.iter().copied()) {
                 *last = k;
                 if !seen_needs.iter().any(|&s| s == k) {
-                    seen_needs.push(k);
+                    with alloc = alloc { seen_needs.push(k); }
                     any_new = true;
                 }
                 let need = want_of(store, k);
@@ -2604,7 +2693,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             },
         }
     }
-    let Some((typeck, tys, type_misses)) = typeck else { return Err(BodyError::Rounds { item, last }) };
+    let Some((typeck, tys, mut misses)) = typeck else { return Err(BodyError::Rounds { item, last }) };
     defaults_gate(names, krate, &typeck).map_err(|why| BodyError::Record { item, owner, why })?;
     let in_scope = names.traits_in_scope(module, alloc).map_err(|error| BodyError::Traits { item, error })?;
     let mut traits = blaze_own::Vec::with_capacity_in(in_scope.len(), alloc);
@@ -2629,6 +2718,11 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     }
 
     drop(view);
+    let mut type_misses = blaze_own::Vec::with_capacity_in(misses.len(), alloc);
+    while let Some(miss) = misses.pop() {
+        type_misses.push(miss);
+    }
+    type_misses.reverse();
     Ok(Body { item, owner, module, lowered, typeck, tys, params, self_, traits, blocks, type_misses, expanded_text: None, param_subst: None })
 }
 
@@ -2974,8 +3068,9 @@ mod closure_param_regions_tests {
     use blaze_typeck::{ClosureParamRegion, WrittenRegion};
     use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
-    use super::{Store, lower_fn, lower_member};
+    use super::{CapVec, Store, TypeckBody, lower_fn, lower_member};
     use crate::front2::Front2;
+    use crate::guarded::Covariant;
     use crate::refusal::SourceFile;
 
     struct OneFile<'a>(&'a str);
@@ -2985,14 +3080,18 @@ mod closure_param_regions_tests {
         }
     }
 
-    fn lower_regions<'a>(source: &str, fn_name: &str, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(u32, u64, u32, WrittenRegion), blaze_own::Alloc<'a>> {
-        let mut out = blaze_own::Vec::new_in(alloc);
-        with_lowered_body(source, fn_name, |body| {
-            for r in body.expect("lower_fn").typeck.closure_param_regions.iter() {
-                out.push((r.param, r.path, r.own, r.kind));
-            }
-        });
+    type RegionRow = (u32, u64, u32, WrittenRegion);
+
+    fn region_rows<'a>(body: &TypeckBody<'_>) -> Covariant<'a, CapVec<RegionRow>> using alloc: blaze_own::Alloc<'a> {
+        let mut out = Covariant::new(CapVec::with_capacity(body.closure_param_regions.len()), alloc);
+        for r in body.closure_param_regions.iter() {
+            out.push((r.param, r.path, r.own, r.kind));
+        }
         out
+    }
+
+    fn lower_regions<'a>(source: &str, fn_name: &str, alloc: blaze_own::Alloc<'a>) -> Covariant<'a, CapVec<RegionRow>> {
+        with_lowered_body(source, fn_name, |body| with alloc = alloc { region_rows(&body.expect("lower_fn").typeck) })
     }
 
     fn with_lowered_body<R>(source: &str, fn_name: &str, read: impl FnOnce(Result<super::Body<'_>, super::BodyError>) -> R) -> R {
@@ -3083,9 +3182,9 @@ fn ambiguous() {
                 refused: blaze_lower::typeck::Refused::Form { what: "a `let`'s trait object whose default lifetime is not decided", .. }, ..
             })));
         });
-    }
 
-    fn lower_member_regions<'a>(source: &str, method_name: &str, alloc: blaze_own::Alloc<'a>) -> blaze_own::Vec<(u32, u64, u32, WrittenRegion), blaze_own::Alloc<'a>> {
+
+    fn lower_member_regions<'a>(source: &str, method_name: &str, alloc: blaze_own::Alloc<'a>) -> Covariant<'a, CapVec<RegionRow>> {
         let frame = Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -3121,11 +3220,7 @@ fn ambiguous() {
         }
         let key = target.expect("target member fn");
         let body = lower_member(&names, &prepared, &mut front.keys, &mut store, key).expect("lower_member");
-        let mut out = blaze_own::Vec::new_in(alloc);
-        for r in body.typeck.closure_param_regions.iter() {
-            out.push((r.param, r.path, r.own, r.kind));
-        }
-        out
+        with alloc = alloc { region_rows(&body.typeck) }
     }
 
     #[test]
@@ -3368,11 +3463,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: Pool<'a>> Machine<'w, 'l, 'g, 't, 'wk, 'a, W> {
             }
             let key = target.expect("target member");
             let body = lower_member(&names, &prepared, &mut front.keys, &mut store, key).expect("lower_member");
-            let mut out = blaze_own::Vec::new_in(alloc);
-            for r in body.typeck.closure_param_regions.iter() {
-                out.push((r.param, r.path, r.own, r.kind));
-            }
-            out
+            with alloc = alloc { region_rows(&body.typeck) }
         };
 
         let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
@@ -3477,10 +3568,7 @@ pub fn make_from() {
 
         let body = lower_fn(&names, &prepared, &mut front.keys, &mut store, fn_key).expect("lower_fn");
         assert!(store.maps.generics.contains_key(&names_key), "lower_at must ensure Names for closure_param_regions");
-        let mut out = blaze_own::Vec::new_in(alloc);
-        for r in body.typeck.closure_param_regions.iter() {
-            out.push((r.param, r.path, r.own, r.kind));
-        }
+        let out = with alloc = alloc { region_rows(&body.typeck) };
 
         let step = |p: u64, c: u32| ClosureParamRegion::push_step(p, c).expect("step");
         let root = ClosureParamRegion::ROOT;

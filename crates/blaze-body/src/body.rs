@@ -9,13 +9,14 @@
 //! row is its terminator; a loan is one borrow statement's borrow; an origin is a set of loans.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith};
+
+use crate::guarded::Owned;
 use core::alloc::Allocator;
 use core::fmt;
 
-pub use blaze_typeck::{ExprId, ItemKey, List, Mutbl, PTy, PatId};
-
-use blaze_typeck::{PNode, PTys};
+pub use blaze_typeck::{ExprId, ItemKey, List, Mutbl, PNode, PTy, PTys, PatId, UintTy};
 
 use crate::code::{
     AsmOpWords, AsmPieceWords, AsmWords, BlockWords, CalleeWords, CaseWords, ConstWords, LoanWords,
@@ -212,6 +213,9 @@ pub enum ConstKind {
     Anon(ExprId),
     /// The item's const generic parameter at this index (`N` in `[T; N]`).
     Param(u32),
+    /// A NUL-terminated C string literal (`c"..."`): bytes `start..start + len` of the data table
+    /// (the trailing NUL byte is included in `len` and no interior NUL is permitted).
+    CStr { start: u32, len: u32 },
 }
 
 /// One constant's row: what it is and its type.
@@ -240,6 +244,8 @@ pub enum BorrowKind {
     TwoPhase,
     /// A guard's fake borrow: shallow, conflicts only with writes.
     Shallow,
+    /// `&out place`: write-only definite-initialization borrow.
+    Out,
 }
 
 /// A binary operator on primitive operands (an overloaded operator is a call).
@@ -350,6 +356,12 @@ pub enum Value {
     /// The address of a `#[thread_local]` static (a [`ConstKind::StaticAddr`] constant) on
     /// this thread.
     ThreadLocalAddr(Const),
+    /// `offset_of!(ty, f0.f1...)`: `fields_len` little-endian `u64` field `Name` words starting
+    /// at byte offset `fields_start` in the body's `data` table.
+    OffsetOf { ty: PTy, fields_start: u32, fields_len: u32 },
+    /// `format_args!(..)`: template ordinal (indexing `UnifiedBodyRoot::fmt_templates` or the
+    /// body's `format_args!` list) and evaluated argument reference operands.
+    FormatArgs { template: u32, args: Ops },
 }
 
 /// Where a terminator goes when what it runs panics.
@@ -417,6 +429,11 @@ pub enum StmtKind {
     /// The place's bytes become uninitialized (its value moved out whole, nothing dropped):
     /// MIR's `Deinit`, which an aggregate's field-by-field build starts with.
     Deinit(Place),
+    /// Registers a lexical `defer { body }` cleanup block on the current scope.
+    Defer(Block),
+    /// Static proof hint (`cond == true`, e.g. `SoaLenEnv` or `requires`/`ensures` contracts),
+    /// lowered to LIR `Op::Assume` (zero runtime check).
+    Assume(Operand),
     /// Terminator: go to a block.
     Goto(Block),
     /// Terminator: on `on`'s value, go to the case's block (a range of the case table,
@@ -449,6 +466,9 @@ pub enum StmtKind {
     /// Terminator: explicit tail call (`become <call_expr>`, RFC 3407) after all local scopes
     /// have already been dropped.
     TailCall { callee: CalleeId, args: Ops },
+    /// Terminator: lexical algebraic effect suspension (`operand.do`): yields `operand`, writes
+    /// the resumed answer to `dest` on `resume`, or runs cancellation cleanup at `cancel`.
+    Do { operand: Operand, dest: Place, resume: Block, cancel: Block },
 }
 
 /// Target architecture of an inline `asm!` block.
@@ -530,6 +550,8 @@ impl StmtKind {
                 | StmtKind::FakeRead(_)
                 | StmtKind::SetDiscriminant { .. }
                 | StmtKind::Deinit(_)
+                | StmtKind::Defer(_)
+                | StmtKind::Assume(_)
         )
     }
 }
@@ -624,50 +646,70 @@ pub struct BadRow {
 
 /// One body: every table flat, every id an index into one of them, every row fixed-width.
 pub struct Body<A: Allocator> {
-    pub(crate) locals: Vec<LocalWords, A>,
-    /// Each local's own place (depth 0).
-    pub(crate) local_places: Vec<u32, A>,
-    pub(crate) places: Vec<PlaceWords, A>,
-    pub(crate) consts: Vec<ConstWords, A>,
-    /// The bytes of the string and byte-string constants.
-    pub(crate) data: Vec<u8, A>,
-    pub(crate) callees: Vec<CalleeWords, A>,
-    pub(crate) stmts: Vec<StmtWords, A>,
-    pub(crate) spans: Vec<Span, A>,
-    pub(crate) stmt_block: Vec<u32, A>,
-    pub(crate) blocks: Vec<BlockWords, A>,
-    pub(crate) operands: Vec<OperandWords, A>,
-    pub(crate) cases: Vec<CaseWords, A>,
-    pub(crate) loans: Vec<LoanWords, A>,
-    /// In statement order.
-    pub(crate) subsets: Vec<SubsetWords, A>,
-    /// One byte per origin: 1 for a placeholder (a lifetime of the signature), else 0.
-    pub(crate) placeholder: Vec<u8, A>,
-    /// `(local, origin)`: the local's type mentions the origin. Sorted, each once.
-    pub(crate) local_origins: Vec<PairWords, A>,
-    /// Known `from: into` between placeholders (the signature's bounds).
-    pub(crate) known: Vec<PairWords, A>,
+    pub(crate) columns: Owned<BodyColumns, A>,
     /// The record's type count: the overlay's first type is `PTy(ty_base)`. [`NONE`] when the
     /// body has no overlay, every handle then the record's.
     pub(crate) ty_base: u32,
     /// The record's list-entry count: the overlay's first list entry is at `list_base`.
     /// [`NONE`] with `ty_base`.
     pub(crate) list_base: u32,
-    /// The overlay: types the record's table lacks, each made once, children before parents.
-    pub(crate) tys: Vec<TyWords, A>,
-    /// The overlay's list entries (type handles), the lists its types name.
-    pub(crate) ty_lists: Vec<u32, A>,
-    /// Inline assembly block descriptors, indexed by `StmtKind::InlineAsm::asm`.
-    pub(crate) asms: Vec<AsmWords, A>,
-    /// Template pieces of all `asm!` blocks in the body.
-    pub(crate) asm_pieces: Vec<AsmPieceWords, A>,
-    /// Operand descriptors of all `asm!` blocks in the body.
-    pub(crate) asm_ops: Vec<AsmOpWords, A>,
     /// The record table this body's type handles index, as [`crate::kept::TableId::of`]
     /// names it: set by [`crate::BodyBuilder::new_with_types_in`], `None` for a body built
     /// or parsed without one. Not part of the body record's bytes (record.rs): the kept
     /// record (kept.rs) writes it beside the table, and refuses a body against another.
     pub(crate) table: Option<crate::kept::TableId>,
+}
+
+#[blaze::linear]
+pub(crate) struct BodyColumns {
+    pub(crate) locals: Vec<LocalWords>,
+    /// Each local's own place (depth 0).
+    pub(crate) local_places: Vec<u32>,
+    pub(crate) places: Vec<PlaceWords>,
+    pub(crate) consts: Vec<ConstWords>,
+    /// The bytes of the string and byte-string constants.
+    pub(crate) data: Vec<u8>,
+    pub(crate) callees: Vec<CalleeWords>,
+    pub(crate) stmts: Vec<StmtWords>,
+    pub(crate) spans: Vec<Span>,
+    pub(crate) stmt_block: Vec<u32>,
+    pub(crate) blocks: Vec<BlockWords>,
+    pub(crate) operands: Vec<OperandWords>,
+    pub(crate) cases: Vec<CaseWords>,
+    pub(crate) loans: Vec<LoanWords>,
+    /// In statement order.
+    pub(crate) subsets: Vec<SubsetWords>,
+    /// One byte per origin: 1 for a placeholder (a lifetime of the signature), else 0.
+    pub(crate) placeholder: Vec<u8>,
+    /// `(local, origin)`: the local's type mentions the origin. Sorted, each once.
+    pub(crate) local_origins: Vec<PairWords>,
+    /// Known `from: into` between placeholders (the signature's bounds).
+    pub(crate) known: Vec<PairWords>,
+    /// The overlay: types the record's table lacks, each made once, children before parents.
+    pub(crate) tys: Vec<TyWords>,
+    /// The overlay's list entries (type handles), the lists its types name.
+    pub(crate) ty_lists: Vec<u32>,
+    /// Inline assembly block descriptors, indexed by `StmtKind::InlineAsm::asm`.
+    pub(crate) asms: Vec<AsmWords>,
+    /// Template pieces of all `asm!` blocks in the body.
+    pub(crate) asm_pieces: Vec<AsmPieceWords>,
+    /// Operand descriptors of all `asm!` blocks in the body.
+    pub(crate) asm_ops: Vec<AsmOpWords>,
+}
+
+impl DropWith<Alloc<'_>> for BodyColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self {
+            locals, local_places, places, consts, data, callees, stmts, spans,
+            stmt_block, blocks, operands, cases, loans, subsets, placeholder,
+            local_origins, known, tys, ty_lists, asms, asm_pieces, asm_ops,
+        } = self;
+        (
+            ((((locals, local_places), places), ((consts, data), callees)), (((stmts, spans), stmt_block), (blocks, operands))),
+            ((((cases, loans), subsets), ((placeholder, local_origins), known)), (((tys, ty_lists), asms), (asm_pieces, asm_ops))),
+        ).drop_with(alloc);
+    }
 }
 
 impl<A: Allocator> Body<A> {
@@ -679,31 +721,32 @@ impl<A: Allocator> Body<A> {
 
     /// The body's reader.
     pub fn view(&self) -> BodyRef<'_> {
+        let columns = &*self.columns;
         BodyRef {
-            locals: &self.locals,
-            local_places: &self.local_places,
-            places: &self.places,
-            consts: &self.consts,
-            data: &self.data,
-            callees: &self.callees,
-            stmts: &self.stmts,
-            spans: &self.spans,
-            stmt_block: &self.stmt_block,
-            blocks: &self.blocks,
-            operands: &self.operands,
-            cases: &self.cases,
-            loans: &self.loans,
-            subsets: &self.subsets,
-            placeholder: &self.placeholder,
-            local_origins: &self.local_origins,
-            known: &self.known,
+            locals: &columns.locals,
+            local_places: &columns.local_places,
+            places: &columns.places,
+            consts: &columns.consts,
+            data: &columns.data,
+            callees: &columns.callees,
+            stmts: &columns.stmts,
+            spans: &columns.spans,
+            stmt_block: &columns.stmt_block,
+            blocks: &columns.blocks,
+            operands: &columns.operands,
+            cases: &columns.cases,
+            loans: &columns.loans,
+            subsets: &columns.subsets,
+            placeholder: &columns.placeholder,
+            local_origins: &columns.local_origins,
+            known: &columns.known,
             ty_base: self.ty_base,
             list_base: self.list_base,
-            tys: &self.tys,
-            ty_lists: &self.ty_lists,
-            asms: &self.asms,
-            asm_pieces: &self.asm_pieces,
-            asm_ops: &self.asm_ops,
+            tys: &columns.tys,
+            ty_lists: &columns.ty_lists,
+            asms: &columns.asms,
+            asm_pieces: &columns.asm_pieces,
+            asm_ops: &columns.asm_ops,
         }
     }
 }
@@ -845,17 +888,37 @@ impl<'b> BodyRef<'b> {
         decode_const(w).ok_or(BadRow { table: Table::Consts, row: c.0, code: w.kind })
     }
 
-    /// The bytes of a [`ConstKind::Bytes`] constant.
+    /// The bytes of a [`ConstKind::Bytes`] or [`ConstKind::CStr`] constant.
     pub fn bytes(&self, c: Const) -> Result<&'b [u8], BadRow> {
         let w = row(Table::Consts, self.consts, c.0)?;
         let decl = decode_const(w).ok_or(BadRow { table: Table::Consts, row: c.0, code: w.kind })?;
         match decl.kind {
-            ConstKind::Bytes { start, len } => {
-                let end = start as usize + len as usize;
-                self.data.get(start as usize..end).ok_or(BadRow { table: Table::Data, row: start, code: len })
+            ConstKind::Bytes { start, len } | ConstKind::CStr { start, len } => {
+                let s = usize::try_from(start).map_err(|_| BadRow { table: Table::Data, row: start, code: len })?;
+                let l = usize::try_from(len).map_err(|_| BadRow { table: Table::Data, row: start, code: len })?;
+                let end = s.checked_add(l).ok_or(BadRow { table: Table::Data, row: start, code: len })?;
+                self.data.get(s..end).ok_or(BadRow { table: Table::Data, row: start, code: len })
             }
             _ => Err(BadRow { table: Table::Consts, row: c.0, code: w.kind }),
         }
+    }
+
+    /// Reads step `step` (`0..fields_len`) of a [`Value::OffsetOf`] field-name path stored as
+    /// little-endian `u64` words at `fields_start` in `data`.
+    pub fn offset_of_field(&self, fields_start: u32, fields_len: u32, step: u32) -> Result<blaze_typeck::Name, BadRow> {
+        if step >= fields_len {
+            return Err(BadRow { table: Table::Data, row: fields_start, code: step });
+        }
+        let s = usize::try_from(fields_start).map_err(|_| BadRow { table: Table::Data, row: fields_start, code: step })?;
+        let off = usize::try_from(step)
+            .ok()
+            .and_then(|k| k.checked_mul(8))
+            .and_then(|k| s.checked_add(k))
+            .ok_or(BadRow { table: Table::Data, row: fields_start, code: step })?;
+        let slice = self.data.get(off..off + 8).ok_or(BadRow { table: Table::Data, row: fields_start, code: step })?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(slice);
+        Ok(blaze_typeck::Name(u64::from_le_bytes(arr)))
     }
 
     /// The data table: every string and byte-string constant's bytes.
@@ -1098,7 +1161,7 @@ impl<'b> BodyRef<'b> {
                 f(target, Edge::Normal);
                 unwind(u, &mut f);
             }
-            StmtKind::Suspend { resume, cancel } => {
+            StmtKind::Suspend { resume, cancel } | StmtKind::Do { resume, cancel, .. } => {
                 f(resume, Edge::Normal);
                 f(cancel, Edge::Normal);
             }
@@ -1114,7 +1177,9 @@ impl<'b> BodyRef<'b> {
             | StmtKind::Activate(_)
             | StmtKind::FakeRead(_)
             | StmtKind::SetDiscriminant { .. }
-            | StmtKind::Deinit(_) => {}
+            | StmtKind::Deinit(_)
+            | StmtKind::Defer(_)
+            | StmtKind::Assume(_) => {}
         }
         Ok(())
     }

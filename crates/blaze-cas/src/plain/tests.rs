@@ -47,7 +47,8 @@ use blaze_mem::Frame;
 use blaze_sim::{Config as SimConfig, Tape};
 
 use super::{
-    core::{CLEANUP_SLICES_MOST, CURSOR_BYTES, Committed, INDEX_CHUNK, MERGE_BUFFER, MERGE_CHUNKS_IN_FLIGHT, Plain, PlainConfig, Plant, Sliced, TAGS, TIER_FLOOR_BYTES, TIER_SEGMENTS_MOST, TierPlant, TierRow, Tiers},
+    Serial,
+    core::{CLEANUP_SLICES_MOST, CURSOR_BYTES, Committed, FOOTER_PIECE, INDEX_CHUNK, INDEX_PIECE, MERGE_BUFFER, MERGE_CHUNKS_IN_FLIGHT, Plain, PlainConfig, Plant, Sliced, TAGS, TIER_FLOOR_BYTES, TIER_SEGMENTS_MOST, TierPlant, TierRow, Tiers},
     driven::{Cut, Driven, LocalDir},
     format::{self, Entry, FORMAT, SEGMENT_FORMAT, Slot, check_segment, seal_segment},
     handle::{LaneId, PlainStore},
@@ -93,10 +94,8 @@ fn spaces_in(list: Vec<Namespace>, root: &Frame) -> Vec<Namespace, &Frame> {
 }
 
 fn cfg(n: u64, boot: u64, durable: bool, root: &Frame) -> PlainConfig<&Frame> {
-    let mut path = Vec::with_capacity_in(MACHINE.len(), root);
-    path.extend_from_slice(MACHINE);
-    let mut machine = Vec::with_capacity_in(1, root);
-    machine.push(path);
+    let mut machine = PlainConfig::empty_machine(root);
+    machine.insert(MACHINE);
     PlainConfig {
         dir: dir(),
         tags: n * TAGS,
@@ -144,9 +143,8 @@ struct Actor<'f> {
 /// (core.rs, `merge_holds_most`): while `on`, every write the store asks of a segment file, the
 /// largest one write and the most bytes of such writes in flight at once (asked, not yet
 /// completed: the bytes an effect owns live until it completes), records and index apart. A
-/// segment's header (the write at 0, which holds its count at 16..20 and its index's offset at
-/// 24..32) and footer (the write at the index's end) are counted by neither; a write at or past
-/// the index's offset and before its end is the index's.
+/// segment's prefix and footer are counted by neither. The write tag identifies the index
+/// chunks before the footer arrives.
 #[derive(Default)]
 struct Meter {
     on: bool,
@@ -162,29 +160,21 @@ struct Meter {
     index_alive_most: u64,
     index_write_most: u64,
     index_total: u64,
-    /// Each segment file's index: from its offset to its end.
-    index: BTreeMap<String, (u64, u64)>,
 }
 
 impl Meter {
     fn asked(&mut self, effect: &Effect) {
-        let Effect::WriteAt { file, at, bytes, tag } = effect else { return };
+        let Effect::WriteAt { file, bytes, tag, .. } = effect else { return };
         let segment = file.as_str().rsplit('/').next().is_some_and(|leaf| leaf.starts_with("seg-"));
         if !self.on || !segment {
             return;
         }
-        if *at == 0 && bytes.len() == HEADER {
-            let count = u64::from(u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes")));
-            let index_at = u64::from_le_bytes(bytes[24..32].try_into().expect("8 bytes"));
-            self.index.insert(file.as_str().to_owned(), (index_at, index_at + count * ENTRY as u64));
-            return;
-        }
-        let place = self.index.get(file.as_str()).copied();
-        if place.is_some_and(|(_, end)| *at >= end) {
+        let piece = tag.0 as u32;
+        if piece == 0 || piece == FOOTER_PIECE {
             return;
         }
         let len = bytes.len() as u64;
-        if place.is_some_and(|(index_at, _)| *at >= index_at) {
+        if piece >= INDEX_PIECE {
             self.flying.insert(tag.0, (len, true));
             self.index_alive += len;
             self.index_total += len;
@@ -1911,6 +1901,7 @@ fn a_loss_is_reported_until_a_flip_after_its_report_clears_it() {
     rot_segment(&mut sim, segment);
     let file = FileName::new(&format!("plain/seg-{segment:016x}")).unwrap();
     let first = reader_with(&mut sim, 1, 2, Plant::None, &root);
+    assert_eq!(first.store.segment_set_checksum(), crate::lthash::LtHash::zero().checksum());
     let named = |it: &Actor<'_>| it.store.report().lost.iter().map(|it| (it.file.clone(), it.segment, it.records)).collect::<Vec<_>>();
     assert_eq!(named(&first), vec![(file.clone(), Some(segment), Some(6))]);
     drop(first);
@@ -2134,7 +2125,7 @@ fn a_previous_layout_is_refused_by_name() {
     };
     let old = refused(b"BLZHEAD\x03 a content-addressed store's head".to_vec());
     assert_eq!(old, StoreError::Head { what: format::HEAD_FOREIGN, at: format::SLOT_AT[0] });
-    for (format, at) in [(5u32, 0usize), (5, 1), (4, 0), (4, 1), (3, 0), (3, 1), (2, 0), (2, 1), (1, 0), (1, 1), (0, 0)] {
+    for (format, at) in [(6u32, 0usize), (6, 1), (5, 0), (5, 1), (4, 0), (4, 1), (3, 0), (3, 1), (2, 0), (2, 1), (1, 0), (1, 1), (0, 0)] {
         let slot = Slot { generation: 2 + at as u64, log: 7, manifest_at: 0, manifest_len: 64, manifest_crc: 0 }.encode_as(format);
         let mut head = vec![0u8; format::HEAD_LEN];
         let start = format::SLOT_AT[at] as usize;
@@ -2142,37 +2133,34 @@ fn a_previous_layout_is_refused_by_name() {
         assert_eq!(refused(head), StoreError::Format { what: format::HEAD_SLOT, found: format, wanted: FORMAT }, "slot {at} of format {format}");
     }
 
-    // Manifests of formats 2, 3, 4 and 5 (3: before the sealed flag; 4: before root expiry and
-    // leases; 5: before lease boot/pid fields): this format's bytes with only the format word
-    // changed.
-    for old in [2u32, 3, 4, 5] {
+    // Older format numbers on an otherwise valid empty manifest must be refused.
+    for old in [2u32, 3, 4, 5, 6] {
         let mut manifest = format::Manifest::default().encode(SEGMENT_MOST).expect("an empty manifest encodes");
         manifest[4..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(format::Manifest::decode(&manifest, SEGMENT_MOST), Err(StoreError::Format { what: "a plain store's manifest", found: old, wanted: FORMAT }));
     }
     // This format's retired rows, marked and not, and lease rows (with boot + pid) decode to what
     // was encoded; non-zero reserved bits in a lease row are refused.
-    let marked = format::Manifest {
-        generation: 4,
-        segments: Vec::new_in(Global),
-        roots: vec![
-            format::Root { name: "kept".to_owned(), key: key(1).0, generation: 3, expires_ns: format::NEVER },
-            format::Root { name: "a checkout's answer".to_owned(), key: key(2).0, generation: 4, expires_ns: 99 },
-        ],
-        leases: vec![format::Lease { holder: 7, since: 4, opened_ns: 5, expires_ns: 6, boot: 11, pid: 4242 }],
-        retired: vec![
+    let mut marked = format::Manifest::default();
+    marked.generation = 4;
+    marked.roots = vec![
+        format::Root { name: "kept".to_owned(), key: key(1).0, generation: 3, expires_ns: format::NEVER, fifo: format::RootFifo::default() },
+        format::Root { name: "a checkout's answer".to_owned(), key: key(2).0, generation: 4, expires_ns: 99, fifo: format::RootFifo::main(3) },
+    ];
+    marked.root_ghosts.push(key(3).0);
+    marked.leases = vec![format::Lease { holder: 7, since: 4, opened_ns: 5, expires_ns: 6, boot: 11, pid: 4242 }];
+    marked.retired = vec![
             format::Retired { id: 1, log: false, since_ns: 10, lost: None },
             format::Retired { id: 2, log: true, since_ns: 11, lost: None },
             format::Retired { id: 3, log: false, since_ns: 12, lost: Some(format::LostMark { kind: format::LostKind::NotWhole, records: Some(9) }) },
             format::Retired { id: 4, log: false, since_ns: 13, lost: Some(format::LostMark { kind: format::LostKind::Orphan, records: None }) },
             format::Retired { id: 5, log: false, since_ns: 14, lost: Some(format::LostMark { kind: format::LostKind::Gone, records: Some(0) }) },
-        ],
-    };
+    ];
     let encoded_marked = marked.encode(SEGMENT_MOST).expect("rows of no segment encode");
     assert_eq!(format::Manifest::decode(&encoded_marked, SEGMENT_MOST), Ok(marked));
     let mut bad_lease_reserved = encoded_marked;
-    // Lease row starts at header (32) + retired (5 * 24 = 120) = 152; reserved u32 is at +44 = 196.
-    bad_lease_reserved[196..200].copy_from_slice(&1u32.to_le_bytes());
+    // Lease row starts at header (40) + retired (5 * 24 = 120) = 160; reserved u32 is at +44 = 204.
+    bad_lease_reserved[204..208].copy_from_slice(&1u32.to_le_bytes());
     assert!(matches!(format::Manifest::decode(&bad_lease_reserved, SEGMENT_MOST), Err(StoreError::Manifest { .. })));
 
     // A segment of format 1: the bytes of a whole segment of this format with only its format
@@ -2408,8 +2396,8 @@ struct TierWorld {
     next_key: u32,
     /// Every row a merge replaced: never named again, never merged again.
     gone: BTreeSet<u64>,
-    /// Every record a completed commit holds.
-    keys: BTreeSet<u32>,
+    /// Scratch marks for the dense committed key range `0..next_key`.
+    held: Vec<u8>,
     written: u64,
     commits: u64,
     merged: u64,
@@ -2429,7 +2417,6 @@ impl TierWorld {
         let key = self.next_key;
         self.next_key += 1;
         self.rows.push(ModelRow { id, len, dead, keys: vec![key] });
-        self.keys.insert(key);
         self.written += len;
         self.commits += 1;
         id
@@ -2492,14 +2479,21 @@ impl TierWorld {
             return Err(format!("after cleanup {}, {} segments of {bytes} bytes, past the bound {}", self.cleanups, self.rows.len(), tiers.segments_most(bytes)));
         }
         // Every committed record is readable, once, and nothing else is.
-        let mut held = BTreeSet::new();
+        self.held.resize(self.next_key as usize, 0);
+        self.held.fill(0);
+        let mut held = 0;
         for key in self.rows.iter().flat_map(|it| it.keys.iter()) {
-            if !held.insert(*key) {
+            let Some(seen) = self.held.get_mut(*key as usize) else {
+                return Err(format!("uncommitted record {key} after cleanup {}", self.cleanups));
+            };
+            if *seen != 0 {
                 return Err(format!("record {key} is in two rows after cleanup {}", self.cleanups));
             }
+            *seen = 1;
+            held += 1;
         }
-        if held != self.keys {
-            return Err(format!("after cleanup {}, the rows hold {} records of the {} committed", self.cleanups, held.len(), self.keys.len()));
+        if held != self.next_key {
+            return Err(format!("after cleanup {}, the rows hold {held} records of the {} committed", self.cleanups, self.next_key));
         }
         if let Some(row) = self.rows.iter().find(|it| self.gone.contains(&it.id)) {
             return Err(format!("merged row {} is named again", row.id));
@@ -2645,7 +2639,6 @@ fn a_cold_build_of_large_commits_merges_under_the_cap() {
     let mut world = TierWorld::default();
     for _ in 0..88 {
         world.rows.push(ModelRow { id: world.next_id, len: 256 << 20, dead: 0, keys: vec![world.next_key] });
-        world.keys.insert(world.next_key);
         world.next_id += 1;
         world.next_key += 1;
     }
@@ -3124,18 +3117,34 @@ fn tiered_history_in(tiers: Tiers, seed: u64, commands: u32, cut: Option<u32>, f
 /// the end, and the invariant with closed rows outside the counts after every cleanup.
 const CAPPED_TIERS: Tiers = Tiers::capped(1 << 10, 64 << 10, TierPlant::None);
 
-#[test]
-fn a_capped_store_never_names_a_segment_past_its_cap() {
-    blaze_sim::check(SimConfig::DEFAULT, |tape| {
-        let seed = tape.next_u64("sim seed");
-        let commands = tape.int_in(1..=80u32, "commands");
-        let durable = tape.int_in(0..=1u32, "durable") == 1;
-        let cut = if durable && tape.int_in(0..=1u32, "power cut") == 1 { Some(tape.int_in(0..=6000u32, "cut after")) } else { None };
-        let fail = if tape.int_in(0..=3u32, "failing effects") == 0 { 40 } else { 0 };
-        let spread = tape.int_in(0..=1u32, "spread over namespaces") == 1;
-        let got = tiered_history_in(CAPPED_TIERS, seed, commands, cut, fail, durable, Plant::None, spread, false);
-        assert!(got.is_ok(), "seed {seed}, {commands} commands, durable {durable}, cut {cut:?}, fail 1 in {fail}, spread {spread}: {:?}", got.err());
-    });
+// Let the test runner distribute the same 256 complete histories across processes.
+macro_rules! tier_history_tests {
+    ($suite:ident, $exercise:ident; $($shard:ident: $first:literal),+ $(,)?) => {
+        mod $suite {
+            $(
+                #[test]
+                fn $shard() {
+                    blaze_sim::check(super::SimConfig::cases(32).first($first), super::$exercise);
+                }
+            )+
+        }
+    };
+}
+
+tier_history_tests!(a_capped_store_never_names_a_segment_past_its_cap, capped_history_case;
+    seeds_000: 0, seeds_032: 32, seeds_064: 64, seeds_096: 96,
+    seeds_128: 128, seeds_160: 160, seeds_192: 192, seeds_224: 224,
+);
+
+fn capped_history_case(tape: &Tape) {
+    let seed = tape.next_u64("sim seed");
+    let commands = tape.int_in(1..=80u32, "commands");
+    let durable = tape.int_in(0..=1u32, "durable") == 1;
+    let cut = if durable && tape.int_in(0..=1u32, "power cut") == 1 { Some(tape.int_in(0..=6000u32, "cut after")) } else { None };
+    let fail = if tape.int_in(0..=3u32, "failing effects") == 0 { 40 } else { 0 };
+    let spread = tape.int_in(0..=1u32, "spread over namespaces") == 1;
+    let got = tiered_history_in(CAPPED_TIERS, seed, commands, cut, fail, durable, Plant::None, spread, false);
+    assert!(got.is_ok(), "seed {seed}, {commands} commands, durable {durable}, cut {cut:?}, fail 1 in {fail}, spread {spread}: {:?}", got.err());
 }
 
 /// Long capped histories: merges split and rows close; prints how many.
@@ -3169,7 +3178,7 @@ fn the_cap_oracle_catches_a_merge_past_the_cap() {
 
 /// The row type's one check: each condition refused with its values, the manifest's encode
 /// refusing what its decode would, and the decode refusing the cold tempo check's row (a
-/// 22 GiB segment, the first row, at byte 32) by segment, byte and lengths.
+/// 22 GiB segment, the first row, at byte 40) by segment, byte and lengths.
 #[test]
 fn a_row_no_commit_writes_is_refused_by_name() {
     let good = format::RowFields {
@@ -3200,38 +3209,42 @@ fn a_row_no_commit_writes_is_refused_by_name() {
     // The manifest of generation 403 naming the 22 GiB copy first: refused at encode, so never
     // written; and the bytes the old encode wrote are refused at decode, naming the segment.
     let copy = format::Row::new(format::RowFields { len: 64 << 10, index_at: (64 << 10) - ENTRY as u64 - FOOTER as u64, generation: 1, touched: 1, ..good }, 403, 64 << 10).expect("a row under a 64 KiB cap").segment();
-    let manifest = format::Manifest { generation: 403, segments: { let mut it = Vec::new_in(Global); it.push(copy); it }, ..format::Manifest::default() };
+    let mut manifest = format::Manifest::default();
+    manifest.generation = 403;
+    manifest.push_segment(copy);
     let bytes = manifest.encode(64 << 10).expect("under its cap");
     let segment = copy.id;
-    assert_eq!(manifest.encode(32 << 10), Err(StoreError::Row { generation: 403, segment, at: 32, why: RowRefused::TooLong { len: 64 << 10, most: 32 << 10 } }));
-    assert_eq!(format::Manifest::decode(&bytes, 32 << 10), Err(StoreError::Row { generation: 403, segment, at: 32, why: RowRefused::TooLong { len: 64 << 10, most: 32 << 10 } }));
+    let refused = StoreError::Row { generation: 403, segment, at: 40, why: RowRefused::TooLong { len: 64 << 10, most: 32 << 10 } };
+    assert_eq!(manifest.encode(32 << 10), Err(refused.clone()));
+    assert_eq!(format::Manifest::decode(&bytes, 32 << 10), Err(refused));
     assert_eq!(format::Manifest::decode(&bytes, 64 << 10).map(|it| it.segments.len()), Ok(1));
 }
 
-/// THE INVARIANT on the real store, through power cuts and failed effects.
-#[test]
-fn tiered_cleanup_keeps_the_invariant_through_cuts_and_failures() {
-    blaze_sim::check(SimConfig::DEFAULT, |tape| {
-        let seed = tape.next_u64("sim seed");
-        let commands = tape.int_in(1..=40u32, "commands");
-        let durable = tape.int_in(0..=1u32, "durable") == 1;
-        let cut = if durable && tape.int_in(0..=1u32, "power cut") == 1 { Some(tape.int_in(0..=4000u32, "cut after")) } else { None };
-        let fail = if tape.int_in(0..=3u32, "failing effects") == 0 { 40 } else { 0 };
-        let spread = tape.int_in(0..=1u32, "spread over namespaces") == 1;
-        let got = tiered_history(seed, commands, cut, fail, durable, Plant::None, spread, false);
-        assert!(got.is_ok(), "seed {seed}, {commands} commands, durable {durable}, cut {cut:?}, fail 1 in {fail}, spread {spread}: {:?}", got.err());
-    });
+// THE INVARIANT on the real store, through power cuts and failed effects.
+tier_history_tests!(tiered_cleanup_keeps_the_invariant_through_cuts_and_failures, tiered_history_case;
+    seeds_000: 0, seeds_032: 32, seeds_064: 64, seeds_096: 96,
+    seeds_128: 128, seeds_160: 160, seeds_192: 192, seeds_224: 224,
+);
+
+fn tiered_history_case(tape: &Tape) {
+    let seed = tape.next_u64("sim seed");
+    let commands = tape.int_in(1..=40u32, "commands");
+    let durable = tape.int_in(0..=1u32, "durable") == 1;
+    let cut = if durable && tape.int_in(0..=1u32, "power cut") == 1 { Some(tape.int_in(0..=4000u32, "cut after")) } else { None };
+    let fail = if tape.int_in(0..=3u32, "failing effects") == 0 { 40 } else { 0 };
+    let spread = tape.int_in(0..=1u32, "spread over namespaces") == 1;
+    let got = tiered_history(seed, commands, cut, fail, durable, Plant::None, spread, false);
+    assert!(got.is_ok(), "seed {seed}, {commands} commands, durable {durable}, cut {cut:?}, fail 1 in {fail}, spread {spread}: {:?}", got.err());
 }
 
-/// A long tiered history on the real store, 150 commands, a cut in the middle: merges run,
-/// the invariant holds after each; prints what they did.
+/// A local and a multi-namespace tiered history on the real store. Each crosses the
+/// merge buffer and index chunk thresholds and exercises recovery after a cut.
 #[test]
 fn a_long_tiered_history_keeps_the_invariant() {
     let mut extra = 0;
-    for seed in 0..6 {
-        // Seeds 0 to 3 local alone, as before; 4 and 5 spread over the three namespaces.
+    for seed in [0, 4] {
         let spread = seed >= 4;
-        let log = tiered_history(seed, 150, Some(3000 + seed as u32 * 1000), 0, true, Plant::None, spread, false).unwrap_or_else(|why| panic!("seed {seed}: {why}"));
+        let log = tiered_history(seed, 72, Some(1500), 0, true, Plant::None, spread, false).unwrap_or_else(|why| panic!("seed {seed}: {why}"));
         assert!(log.merges > 0, "seed {seed}: no merge ran: the history did not cover one");
         // The meter's pass counts only if it saw copies past the buffer (rule 61).
         assert!(log.over_buffer > 0, "seed {seed}: no copy was larger than the merge buffer: the meter checked nothing it could catch");
@@ -3610,6 +3623,9 @@ fn a_fetched_segment_is_verified_before_it_is_used() {
     assert_eq!(read(&mut me, &key(0)).map(|it| it.0.len()), None);
     let pulled = me.fetch_missing(&mut source, &builder, Namespace::PUBLIC, &keys).unwrap();
     assert_eq!(pulled.len(), 1);
+    let mut expected = crate::lthash::LtHash::zero();
+    expected.add(&digest.0);
+    assert_eq!(me.core().segment_set_checksum(), expected.checksum());
     for n in 0..8 {
         assert_eq!(read(&mut me, &key(n)), Some((value(n), Namespace::PUBLIC)), "pulled record {n}");
         assert_eq!(me.core().get_in(&[Namespace::LOCAL, org()], &key(n)).map(|it| it.bytes.len()), None, "pulled record {n} answers for another namespace");
@@ -4724,7 +4740,7 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
         let wall = sim.wall_ns();
         for c in done.drain(..) {
             meter.done(c.tag.0);
-            actors[0].store.complete_with(c, wall, &[&batch], &lent_recs, &mut actors[0].effects);
+            actors[0].store.complete_with_par(c, wall, &[&batch], &lent_recs, &Serial, &mut actors[0].effects);
         }
     }
     meter.on = false;

@@ -140,9 +140,31 @@ pub struct Fx {
     /// `#[rustc_legacy_const_generics(..)]` of a fn ([`Fx::legacy_const_generics`]): its
     /// argument positions; a fn not named here has none.
     legacy: Vec<(ItemKey, Vec<u32>)>,
+    /// Declared partial-borrow field views `(param_idx, FieldView)` per fn ([`Fx::set_param_views`]).
+    param_views: Vec<(ItemKey, Vec<(u16, blaze_ty::view_ty::FieldView)>)>,
+    /// Declared `using` capability parameters per fn ([`Fx::set_using_params`]).
+    fn_using: Vec<(ItemKey, Vec<crate::world::UsingParam>)>,
+    /// Declared return region `-> T in r` per fn ([`Fx::set_return_region`]).
+    fn_return_region: Vec<(ItemKey, Name)>,
     /// The members (a struct's field, an inherent impl's fn) the checked body may not name
     /// ([`Fx::hide_member`]), what `member_visible` answers `false` for; every other is visible.
     hidden_members: Vec<(ItemKey, Name)>,
+    /// When `true`, `World::const_call` refuses any fn not in `const_fns` (and not a tuple ctor)
+    /// as `NotConst` (`E0015`); default `false` keeps existing non-const-check suite fixtures
+    /// permissive.
+    const_strict: bool,
+    /// Functions marked `const fn` in this fixture (`Fx::set_const_fn`).
+    const_fns: blaze_own::Vec<ItemKey, Alloc<'static>>,
+    /// Functions explicitly marked non-`const` in this fixture (`Fx::set_non_const_fn`).
+    non_const_fns: blaze_own::Vec<ItemKey, Alloc<'static>>,
+    /// `#[rustc_const_unstable(feature = .., implied_by = ..)]` entries on callees.
+    const_unstable: blaze_own::Vec<(ItemKey, Name, Option<Name>), Alloc<'static>>,
+    /// `#[rustc_allow_const_fn_unstable(..)]` entries on caller `const fn`s.
+    allow_const_fn_unstable: blaze_own::Vec<(ItemKey, Name), Alloc<'static>>,
+    /// Crate-level `#![feature(..)]` names enabled in this fixture.
+    crate_features: blaze_own::Vec<Name, Alloc<'static>>,
+    /// Whether this fixture crate enables `#![feature(staged_api)]`.
+    staged_api: bool,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -159,6 +181,7 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
         PNode::Record(s, l) => Shape::Record(s.0, l.len),
         PNode::Union(l) => Shape::Union(l.len),
         PNode::Ref(m, _) => Shape::Ref(m),
+        PNode::OutRef(_) => Shape::Ref(Mutbl::Mut),
         PNode::Ptr(m, _) => Shape::Ptr(m),
         PNode::Array(..) => Shape::Array,
         PNode::Slice(_) => Shape::Slice,
@@ -184,8 +207,9 @@ fn shape_of(t: PTys<'_>, p: PTy) -> Option<Shape> {
 
 impl Fx {
     pub fn new() -> Fx {
+        let alloc = blaze_own::testing::heap().alloc();
         Fx {
-            t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
+            t: PortableTys::new_in(alloc),
             next: 0x5157_0000,
             names: Vec::new(),
             withheld: Vec::new(),
@@ -216,7 +240,17 @@ impl Fx {
             assoc_generics: Vec::new(),
             attrs: Vec::new(),
             legacy: Vec::new(),
+            param_views: Vec::new(),
+            fn_using: Vec::new(),
+            fn_return_region: Vec::new(),
             hidden_members: Vec::new(),
+            const_strict: false,
+            const_fns: blaze_own::Vec::new_in(alloc),
+            non_const_fns: blaze_own::Vec::new_in(alloc),
+            const_unstable: blaze_own::Vec::new_in(alloc),
+            allow_const_fn_unstable: blaze_own::Vec::new_in(alloc),
+            crate_features: blaze_own::Vec::new_in(alloc),
+            staged_api: false,
         }
     }
 
@@ -241,10 +275,15 @@ impl Fx {
         self.hidden_members.push((container, Name::of(name)));
     }
 
-    /// Answers `q` with `Missing` (only `Question::Attrs` and `Question::Predicates` read
-    /// this list): the world has not computed it yet, so the checker must ask and come back.
+    /// Answers `q` with `Missing` (`Question::Attrs`, `Question::Predicates`, and `Question::Adt`
+    /// read this list): the world has not computed it yet, so the checker must ask and come back.
     pub fn withhold(&mut self, q: crate::world::Question) {
         self.withheld.push(q);
+    }
+
+    /// Clears all withheld questions so subsequent rounds answer them normally.
+    pub fn clear_withheld(&mut self) {
+        self.withheld.clear();
     }
 
     /// Gives fn `f` `#[rustc_legacy_const_generics(at..)]`: its own const parameters may be
@@ -258,11 +297,87 @@ impl Fx {
         self.legacy.iter().find(|(k, _)| *k == f).map_or(&[] as &[u32], |(_, at)| at.as_slice())
     }
 
+    /// Declares partial-borrow parameter views on `f` (`&self.{a, mut b}`, `&T.{...}`).
+    pub fn set_param_views(&mut self, f: ItemKey, views: &[(u16, blaze_ty::view_ty::FieldView)]) {
+        self.param_views.retain(|(k, _)| *k != f);
+        self.param_views.push((f, views.to_vec()));
+    }
+
+    /// Declares a single parameter partial-borrow field view by field index slices.
+    pub fn set_param_field_view(&mut self, f: ItemKey, param_idx: u16, readable: &[u16], writable: &[u16]) {
+        use blaze_ty::view_ty::{FieldSet, FieldView};
+        let view = FieldView::new(FieldSet::from_fields(readable), FieldSet::from_fields(writable));
+        self.set_param_views(f, &[(param_idx, view)]);
+    }
+
+    fn param_views_of(&self, f: ItemKey) -> &[(u16, blaze_ty::view_ty::FieldView)] {
+        self.param_views.iter().find(|(k, _)| *k == f).map_or(&[], |(_, v)| v.as_slice())
+    }
+
     /// Sets `item`'s typing attributes (`#[repr(u8)]` is
     /// `TypeAttrs(0).with_discr(DiscrRepr::Uint(UintTy::U8))`).
     pub fn set_attrs(&mut self, item: ItemKey, a: TypeAttrs) {
         self.attrs.retain(|(k, _)| *k != item);
         self.attrs.push((item, a));
+    }
+
+    /// Enables strict const-call checking (`E0015` for any fn not marked via [`Fx::set_const_fn`]
+    /// and not a tuple constructor).
+    pub fn set_const_strict(&mut self, strict: bool) {
+        self.const_strict = strict;
+    }
+
+    /// Marks `item` as a const-checked body (`const`, `static`, or `const fn`).
+    pub fn set_const_body(&mut self, item: ItemKey) {
+        let cur = self.attrs.iter().find(|(k, _)| *k == item).map_or(TypeAttrs(0), |&(_, a)| a);
+        self.set_attrs(item, TypeAttrs(cur.0 | TypeAttrs::CONST_BODY));
+    }
+
+    /// Marks `item` with `#[rustc_do_not_const_check]`.
+    pub fn set_do_not_const_check(&mut self, item: ItemKey) {
+        let cur = self.attrs.iter().find(|(k, _)| *k == item).map_or(TypeAttrs(0), |&(_, a)| a);
+        self.set_attrs(item, TypeAttrs(cur.0 | TypeAttrs::DO_NOT_CONST_CHECK));
+    }
+
+    /// Marks `item` as a `const fn` (callable in const contexts and checked as a const body).
+    pub fn set_const_fn(&mut self, item: ItemKey) {
+        self.non_const_fns.retain(|&k| k != item);
+        if !self.const_fns.contains(&item) {
+            self.const_fns.push(item);
+        }
+        self.set_const_body(item);
+    }
+
+    /// Explicitly marks `item` as NOT a `const fn`.
+    pub fn set_non_const_fn(&mut self, item: ItemKey) {
+        self.const_fns.retain(|&k| k != item);
+        if !self.non_const_fns.contains(&item) {
+            self.non_const_fns.push(item);
+        }
+    }
+
+    /// Marks `callee` with `#[rustc_const_unstable(feature = feature, implied_by = implied_by)]`.
+    pub fn set_const_unstable(&mut self, callee: ItemKey, feature: &str, implied_by: Option<&str>) {
+        self.const_unstable.retain(|(k, _, _)| *k != callee);
+        self.const_unstable.push((callee, Name::of(feature), implied_by.map(Name::of)));
+    }
+
+    /// Adds `#[rustc_allow_const_fn_unstable(feature)]` to `caller`.
+    pub fn allow_const_fn_unstable(&mut self, caller: ItemKey, feature: &str) {
+        self.allow_const_fn_unstable.push((caller, Name::of(feature)));
+    }
+
+    /// Enables `#![feature(feature)]` on this fixture's crate.
+    pub fn enable_feature(&mut self, feature: &str) {
+        let n = Name::of(feature);
+        if !self.crate_features.contains(&n) {
+            self.crate_features.push(n);
+        }
+    }
+
+    /// Enables or disables `#![feature(staged_api)]` on this fixture's crate.
+    pub fn set_staged_api(&mut self, staged_api: bool) {
+        self.staged_api = staged_api;
     }
 
     /// Declares generic parameter `index` of `item` (over all its generics, the parent's
@@ -419,6 +534,49 @@ impl Fx {
         self.ty(PNode::Tuple(l))
     }
 
+    /// A closed structural record `{ a: A, b: B }` (fields sorted canonically by name bytes).
+    pub fn record(&mut self, fields: &[(&str, PTy)]) -> PTy {
+        let alloc = self.t.alloc();
+        let mut sorted = blaze_own::Vec::with_capacity_in(fields.len(), alloc);
+        sorted.extend_from_slice(fields);
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut names = blaze_own::Vec::with_capacity_in(sorted.len(), alloc);
+        let mut tys = blaze_own::Vec::with_capacity_in(sorted.len(), alloc);
+        for &(n, t) in sorted.iter() {
+            names.push(Name::of(n));
+            tys.push(t);
+        }
+        let schema = crate::ids::RecordSchema::of_sorted_names(&names);
+        assert!(self.t.register_record_schema(schema, &names).is_ok());
+        let l = self.list(&tys);
+        self.ty(PNode::Record(schema, l))
+    }
+
+    /// An open row-polymorphic record `{ a: A, b: B, ..tail }` (explicit fields sorted canonically,
+    /// `tail` stored as the final element of the field list).
+    pub fn open_record(&mut self, fields: &[(&str, PTy)], tail: PTy) -> PTy {
+        let alloc = self.t.alloc();
+        let mut sorted = blaze_own::Vec::with_capacity_in(fields.len(), alloc);
+        sorted.extend_from_slice(fields);
+        sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut names = blaze_own::Vec::with_capacity_in(sorted.len(), alloc);
+        let mut tys = blaze_own::Vec::with_capacity_in(sorted.len() + 1, alloc);
+        for &(n, t) in sorted.iter() {
+            names.push(Name::of(n));
+            tys.push(t);
+        }
+        tys.push(tail);
+        let schema = crate::ids::RecordSchema::of_open_sorted_names(&names);
+        assert!(self.t.register_record_schema(schema, &names).is_ok());
+        let l = self.list(&tys);
+        self.ty(PNode::Record(schema, l))
+    }
+
+    /// A row-polymorphism `where row: Lacks<field>` predicate.
+    pub fn row_lacks(&mut self, row: PTy, field: &str) -> PClause {
+        PClause::RowLacks { row, field: Name::of(field) }
+    }
+
     /// `<args[0] as trait_<args[1..]>>::name`.
     /// Makes `trait_`'s associated type `name` generic with `own` type and const parameters of
     /// its own (`type Out<T>;` is 1): a projection then lists them after the trait's
@@ -454,6 +612,24 @@ impl Fx {
         self.adts.push(AdtRow { key, kind: AdtKind::Struct, generics, variants: std::vec![v], fields });
         self.paths.push((std::vec![Name::of(name)], Def::Adt(key)));
         key
+    }
+
+    /// Replaces the fields of a previously created struct (enabling self-referential / recursive
+    /// struct fixtures such as `struct Node<'a> { next: &'a Node<'a> }`).
+    pub fn set_struct_fields(&mut self, key: ItemKey, fields: &[(&str, PTy)]) {
+        if let Some(row) = self.adts.iter_mut().find(|a| a.key == key) {
+            let mut len = 0u32;
+            row.fields = fields
+                .iter()
+                .map(|&(n, ty)| {
+                    len = len.saturating_add(1);
+                    Field { name: Name::of(n), ty }
+                })
+                .collect();
+            if let Some(v) = row.variants.first_mut() {
+                v.fields = List { start: 0, len };
+            }
+        }
     }
 
     /// A unit struct (`fields` empty) or a tuple struct (generics `generics`); NO path is put
@@ -821,11 +997,33 @@ impl Fx {
         self.adt_row(item).map(|a| Adt { kind: a.kind, generics: a.generics, variants: &a.variants, fields: &a.fields, types: self.t.view() })
     }
 
+    pub fn set_using_params(&mut self, item: ItemKey, params: &[crate::world::UsingParam]) {
+        self.fn_using.push((item, params.to_vec()));
+    }
+
+    pub fn set_return_region(&mut self, item: ItemKey, name: &str) {
+        self.fn_return_region.push((item, Name::of(name)));
+    }
+
+    fn using_of(&self, item: ItemKey) -> &[crate::world::UsingParam] {
+        self.fn_using.iter().find(|(k, _)| *k == item).map_or(&[], |(_, v)| v.as_slice())
+    }
+
+    fn return_region_of(&self, item: ItemKey) -> Option<Name> {
+        self.fn_return_region.iter().find(|(k, _)| *k == item).map(|&(_, n)| n)
+    }
+
     pub fn sig_of(&self, item: ItemKey) -> Option<FnSig<'_>> {
         self.fn_row(item).map(|f| FnSig { parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
+        using_params: self.using_of(item),
+        explicit_empty_using: false,
+        return_region: self.return_region_of(item),
+        return_regions: &[],
+        param_regions: &[],
+        param_views: self.param_views_of(item),
         inputs: &f.inputs,
         output: f.output,
         types: self.t.view(), })
@@ -1048,6 +1246,12 @@ impl World for Fx {
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
+        using_params: self.using_of(item),
+        explicit_empty_using: false,
+        return_region: self.return_region_of(item),
+        return_regions: &[],
+        param_regions: &[],
+        param_views: self.param_views_of(item),
         inputs: &f.inputs,
         output: f.output,
         types: self.t.view(), }))
@@ -1072,6 +1276,9 @@ impl World for Fx {
     }
 
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {
+        if self.withheld.contains(&crate::world::Question::Adt(item)) {
+            return Err(Missing);
+        }
         Ok(self.adt_row(item).map(|a| Adt {
             kind: a.kind,
             generics: a.generics,
@@ -1147,6 +1354,31 @@ impl World for Fx {
     /// Visible unless [`Fx::hide_member`] hid it.
     fn member_visible(&self, _: Seal, container: ItemKey, name: Name) -> Fetch<bool> {
         Ok(!self.hidden_members.contains(&(container, name)))
+    }
+
+    fn const_call(&self, _: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<crate::world::ConstCallStatus> {
+        use crate::world::ConstCallStatus;
+        if self.withheld.contains(&crate::world::Question::ConstCall(callee)) {
+            return Err(Missing);
+        }
+        // Tuple struct and tuple variant constructors are always const.
+        if self.adts.iter().any(|a| a.variants.iter().any(|v| v.key == callee && v.ctor == CtorKind::Tuple)) {
+            return Ok(ConstCallStatus::Allowed);
+        }
+        if self.non_const_fns.contains(&callee) || (self.const_strict && !self.const_fns.contains(&callee)) {
+            return Ok(ConstCallStatus::NotConst);
+        }
+        if let Some(&(_, feat, implied)) = self.const_unstable.iter().find(|(k, _, _)| *k == callee) {
+            let allows_owner = self.allow_const_fn_unstable.contains(&(caller, feat))
+                || implied.is_some_and(|g| self.allow_const_fn_unstable.contains(&(caller, g)));
+            let allows_crate = self.crate_features.contains(&feat)
+                || implied.is_some_and(|g| self.crate_features.contains(&g));
+            if allows_owner || allows_crate || self.staged_api {
+                return Ok(ConstCallStatus::Allowed);
+            }
+            return Ok(ConstCallStatus::Unstable(feat));
+        }
+        Ok(ConstCallStatus::Allowed)
     }
 
     fn opaque_hidden(&self, _: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
@@ -1251,6 +1483,7 @@ pub struct Bb {
     params: Vec<PatId>,
     arms: Vec<Arm>,
     field_inits: Vec<crate::body::FieldInit>,
+    field_pats: Vec<crate::body::FieldPat>,
     fmt_uses: Vec<FmtUse>,
     coroutine: Option<CoroutineKind>,
     /// `BodyView::call_arg_ints`, ascending (each pushed as its literal is made).
@@ -1270,8 +1503,15 @@ pub struct Bb {
     pat_editions: Vec<(PatId, Edition)>,
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`), sorted by `ExprId`.
     loop_marks: Vec<(ExprId, crate::body::LoopCost)>,
+    /// `for pat in col_root.indices()` loop descriptors, sorted by `loop_expr`.
+    for_indices_loops: Vec<crate::body::ForIndicesLoop>,
+    /// `<field>_mut` method call base names, sorted by `ExprId`.
+    mut_method_bases: Vec<(ExprId, Name)>,
     /// `BodyView::record_expr_schemas`, ascending (each pushed as [`Bb::record_lit`] makes it).
     record_expr_schemas: Vec<(ExprId, crate::ids::RecordSchema)>,
+    region_stmts: Vec<StmtId>,
+    with_stmts: Vec<StmtId>,
+    pat_regions: Vec<(PatId, Name)>,
     pub t: PortableTys<'static>,
 }
 
@@ -1296,6 +1536,7 @@ impl Bb {
             params: Vec::new(),
             arms: Vec::new(),
             field_inits: Vec::new(),
+            field_pats: Vec::new(),
             fmt_uses: Vec::new(),
             coroutine: None,
             call_arg_ints: Vec::new(),
@@ -1306,7 +1547,12 @@ impl Bb {
             pat_marks: Vec::new(),
             pat_editions: Vec::new(),
             loop_marks: Vec::new(),
+            for_indices_loops: Vec::new(),
+            mut_method_bases: Vec::new(),
             record_expr_schemas: Vec::new(),
+            region_stmts: Vec::new(),
+            with_stmts: Vec::new(),
+            pat_regions: Vec::new(),
             t: PortableTys::new_in(blaze_own::testing::heap().alloc()),
         }
     }
@@ -1331,11 +1577,35 @@ impl Bb {
         e
     }
 
+    /// A structural record pattern `{ a: pat, .. }`.
+    pub fn record_pat(&mut self, fields: &[(&str, PatId)], rest: bool) -> PatId {
+        use blaze_own::blaze_int::Int;
+        // Fixture body builders hold far fewer than `u32::MAX` patterns and field patterns.
+        let start: u32 = self.field_pats.len().narrow_or_stop();
+        for &(name, pat) in fields {
+            self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
+        }
+        let list = List { start, len: fields.len().narrow_or_stop() };
+        let at: u32 = self.pats.len().narrow_or_stop();
+        self.pats.push(Pat::Record { fields: list, rest });
+        self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
+        PatId(at)
+    }
+
     /// Marks loop expression `e` with `cost` (`BodyView::loop_marks`, kept sorted by `ExprId`).
     pub fn loop_mark(&mut self, e: ExprId, cost: crate::body::LoopCost) {
         match self.loop_marks.binary_search_by_key(&e, |&(x, _)| x) {
             Ok(i) => self.loop_marks[i].1 = cost,
             Err(i) => self.loop_marks.insert(i, (e, cost)),
+        }
+    }
+
+    /// Marks loop expression `loop_expr` as `for pat in col_root.indices()` (`BodyView::for_indices_loops`).
+    pub fn mark_for_indices(&mut self, loop_expr: ExprId, pat: PatId, col_root: PatId) {
+        let entry = crate::body::ForIndicesLoop { loop_expr, pat, col_root };
+        match self.for_indices_loops.binary_search_by_key(&loop_expr, |r| r.loop_expr) {
+            Ok(i) => self.for_indices_loops[i] = entry,
+            Err(i) => self.for_indices_loops.insert(i, entry),
         }
     }
 
@@ -1605,11 +1875,31 @@ impl Bb {
 
     pub fn method(&mut self, receiver: ExprId, name: &str, args: &[ExprId]) -> ExprId {
         let args = self.exprs_list(args);
-        self.e(Expr::MethodCall { receiver, name: Name::of(name), generic_args: List::EMPTY, args, scope: ScopeId(0) })
+        let e = self.e(Expr::MethodCall { receiver, name: Name::of(name), generic_args: List::EMPTY, args, scope: ScopeId(0) });
+        if let Some(base) = name.strip_suffix("_mut") && !base.is_empty() {
+            self.mut_method_bases.push((e, Name::of(base)));
+        }
+        e
     }
 
     pub fn borrow(&mut self, mutbl: Mutbl, operand: ExprId) -> ExprId {
         self.e(Expr::Ref { mutbl, operand })
+    }
+
+    pub fn index(&mut self, base: ExprId, index: ExprId) -> ExprId {
+        self.e(Expr::Index { base, index })
+    }
+
+    pub fn bin(&mut self, op: crate::body::BinOp, lhs: ExprId, rhs: ExprId) -> ExprId {
+        self.e(Expr::Binary { op, lhs, rhs })
+    }
+
+    pub fn if_(&mut self, cond: ExprId, then: ExprId, else_: Option<ExprId>) -> ExprId {
+        self.e(Expr::If { cond, then, else_ })
+    }
+
+    pub fn loop_(&mut self, body: ExprId) -> ExprId {
+        self.e(Expr::Loop { body })
     }
 
     pub fn array(&mut self, elems: &[ExprId]) -> ExprId {
@@ -1636,6 +1926,24 @@ impl Bb {
         self.e(Expr::Struct { path, fields: flist, base })
     }
 
+    pub fn struct_pat(&mut self, segments: &[&str], fields: &[(&str, PatId)], rest: bool) -> PatId {
+        let start = self.segments.len() as u32;
+        for s in segments {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        let fstart = self.field_pats.len() as u32;
+        for &(name, pat) in fields {
+            self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let at = self.pats.len() as u32;
+        self.pats.push(Pat::Struct { path, fields: flist, rest });
+        self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
+        PatId(at)
+    }
+
     /// `|params| body`, parameters unannotated.
     pub fn closure(&mut self, params: &[PatId], body: ExprId) -> ExprId {
         let start = self.pat_lists.len() as u32;
@@ -1651,6 +1959,12 @@ impl Bb {
     pub fn let_(&mut self, pat: PatId, ty: Option<PTy>, init: ExprId) -> StmtId {
         let at = self.stmts.len() as u32;
         self.stmts.push(Stmt::Let { pat, ty, init: Some(init), else_: None });
+        StmtId(at)
+    }
+
+    pub fn let_uninit(&mut self, pat: PatId, ty: Option<PTy>) -> StmtId {
+        let at = self.stmts.len() as u32;
+        self.stmts.push(Stmt::Let { pat, ty, init: None, else_: None });
         StmtId(at)
     }
 
@@ -1702,6 +2016,24 @@ impl Bb {
         self.e(Expr::ConstBlock { stmts: List { start, len: stmts.len() as u32 }, tail, scope: ScopeId(0) })
     }
 
+    /// Marks `let` statement `s` as a lexical `region [mut] r = init;` statement.
+    pub fn mark_region(&mut self, s: StmtId) {
+        self.region_stmts.push(s);
+        self.region_stmts.sort_unstable();
+    }
+
+    /// Marks `let` statement `s` as a lexical `with cap = init;` statement.
+    pub fn mark_with(&mut self, s: StmtId) {
+        self.with_stmts.push(s);
+        self.with_stmts.sort_unstable();
+    }
+
+    /// Attaches an explicit `T in r` region annotation to pattern `p`.
+    pub fn pat_in_region(&mut self, p: PatId, region: &str) {
+        self.pat_regions.push((p, Name::of(region)));
+        self.pat_regions.sort_unstable_by_key(|&(pat, _)| pat);
+    }
+
     pub fn view(&self, owner: ItemKey, root: ExprId) -> BodyView<'_> {
         BodyView {
             owner,
@@ -1718,7 +2050,7 @@ impl Bb {
             stmt_lists: &self.stmt_lists,
             arms: &self.arms,
             field_inits: &self.field_inits,
-            field_pats: &[],
+            field_pats: &self.field_pats,
             paths: &self.paths,
             segments: &self.segments,
             segment_ranges: &self.segment_ranges,
@@ -1746,6 +2078,16 @@ impl Bb {
             let_regions: &[],
             let_region_ties: &[],
             loop_marks: &self.loop_marks,
+            for_indices_loops: &self.for_indices_loops,
+            mut_method_bases: &self.mut_method_bases,
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
+            region_stmts: &self.region_stmts,
+            with_stmts: &self.with_stmts,
+            with_blocks: &[],
+            pat_regions: &self.pat_regions,
+            expr_regions: &[],
         }
     }
 
@@ -1972,6 +2314,10 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
                 }
                 PNode::Ref(Mutbl::Mut, x) => {
                     out.push_str("&mut ");
+                    stack.push(Task::Ty(x));
+                }
+                PNode::OutRef(x) => {
+                    out.push_str("&out ");
                     stack.push(Task::Ty(x));
                 }
                 PNode::Ptr(Mutbl::Not, x) => {

@@ -49,10 +49,13 @@ pub use members::Members;
 use core::cell::{Cell, OnceCell, RefCell};
 
 use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{ABTreeMap, ABox, ARc, AVec, Alloc, Box, Bump, Rc};
+use blaze_own::cap::Vec;
+use blaze_own::{ABTreeMap, ABox, ARc, AVec, Alloc, Box, BrandedAlloc, Bump, LinearGuard, Rc, with_brand};
 use blaze_surface::{CallShape, Edition, FileItemsView, ImplFlags, ItemDetail, ItemIndex, ItemKind, ProcKind, RecordBytes};
 
+use crate::guarded::{Guarded, dedup_sorted, guard};
 use crate::package_path::{NotPackagePath, PackagePath};
 use crate::resolve::{At, CrateNames};
 use crate::task::{MacroBody, MacroSrc};
@@ -106,7 +109,12 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// carrying `#[link(wasm_import_module = ...)]` so same-program `export_shim` binding never binds
 /// WebAssembly host imports (e.g. `blaze_seed::unlink`) to same-program POSIX `#[no_mangle]`
 /// definitions; a version-19 record is refused the same way.
-const VERSION: u32 = 20;
+/// 21: D189 persists each macro row's `MacroEffect` (`0..=3`: bit 0 = `emits_surface`, bit 1 =
+/// `binds_at_top`) in byte 67 of `MACRO_ROW` (zero row growth); a version-20 record is refused
+/// the same way.
+/// 22: `#[blaze::drop_with]` traits are indexed in `langs` as `"blaze_drop_with"`.
+/// 23: `#[blaze::provide]` traits are indexed in `langs` as `"blaze_provide"`.
+pub const VERSION: u32 = 23;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = 16;
 const HEADER: usize = 256;
@@ -561,7 +569,7 @@ pub fn foreign_abi<'t>(names: &CrateNames<'t>, at: At, idx: ItemIndex, item: Ite
 /// The ABI of the `extern` block enclosing macro call `call` in `names`, if any (walking out
 /// through enclosing macro calls via `CallSrc::place`). Used by `blaze-ladder`'s native-link
 /// collector (`front2/links.rs`) when walking attribute-macro expansions whose input item was
-/// skipped inside an `extern` block (e.g. `wasmtime`'s `#[versioned_link]`).
+/// skipped inside an `extern` block (e.g. a `#[versioned_link]` attribute macro).
 pub fn call_foreign_abi<'t>(names: &CrateNames<'t>, call: ItemKey) -> Result<Option<&'t str>, ItemsRecordError> {
     let Some(place) = names.tables.calls.get(&call).and_then(|src| src.place) else {
         return Ok(None);
@@ -625,23 +633,12 @@ fn scan_attr_bracket(s: &str) -> Option<(&str, &str)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut depth = 1usize;
-    let mut in_str = false;
-    let mut escape = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
+        if let Some(next_i) = crate::task::skip_attr_token_or_comment(bytes, i) {
+            i = next_i;
             continue;
         }
-        match b {
-            b'"' => in_str = true,
+        match bytes[i] {
             b'[' => depth += 1,
             b']' => {
                 depth -= 1;
@@ -678,75 +675,28 @@ fn has_leading_inner_sans_io(mut text: &str) -> bool {
 }
 
 /// Scans `text[..target_offset]` with a tiny stack of enclosing `{` offsets (skipping comments,
-/// strings, and char literals) and returns `true` iff any enclosing `{ ... }` block starts with
-/// `#![blaze::sans_io]` (e.g. `mod core_mod { #![blaze::sans_io] ... }`).
+/// strings, raw strings, and char literals) and returns `true` iff any enclosing `{ ... }` block
+/// starts with `#![blaze::sans_io]` (e.g. `mod core_mod { #![blaze::sans_io] ... }`).
 fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     let limit = target_offset.min(text.len());
     if !text[..limit].contains("sans_io") {
         return false;
     }
-    let bytes = text.as_bytes();
+    let bytes = &text.as_bytes()[..limit];
     let mut stack = [0usize; 64];
     let mut depth = 0usize;
     let mut i = 0usize;
-    while i < limit {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < limit && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < limit && bytes[i] != b'\n' {
-                i += 1;
-            }
+    while i < bytes.len() {
+        if let Some(next_i) = crate::task::skip_attr_token_or_comment(bytes, i) {
+            i = next_i;
             continue;
         }
-        if b == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut cdepth = 1usize;
-            while i < limit && cdepth > 0 {
-                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
-                    cdepth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < limit && bytes[i + 1] == b'/' {
-                    cdepth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < limit {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'\'' {
-            if i + 2 < limit && bytes[i + 1] == b'\\' {
-                if i + 3 < limit && bytes[i + 3] == b'\'' {
-                    i += 4;
-                    continue;
-                }
-            } else if i + 2 < limit && bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'{' {
+        if bytes[i] == b'{' {
             if depth < stack.len() {
                 stack[depth] = i;
             }
             depth += 1;
-        } else if b == b'}' && depth > 0 {
+        } else if bytes[i] == b'}' && depth > 0 {
             depth -= 1;
         }
         i += 1;
@@ -1066,14 +1016,46 @@ pub fn encode_with<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>, hea
 }
 
 pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>, heads: &H, include_grain: bool, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, ItemsRecordError> {
+    encode_with_effects(names, heads, include_grain, None, alloc)
+}
+
+/// [`encode_with_opts`], optionally supplying precomputed sorted `(def, MacroEffect)` pairs (D189,
+/// e.g. resolved against dependency `DepRecord`s). When `None`, effects are computed from `names`
+/// alone (conservative `ANY` for cross-crate `$crate` calls).
+pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
+    names: &'n CrateNames<'_>,
+    heads: &H,
+    include_grain: bool,
+    effects: Option<&[(ItemKey, blaze_file_items::nested::MacroEffect)]>,
+    alloc: Alloc<'b>,
+) -> Result<RecordBytes<'b>, ItemsRecordError> {
+    with alloc = alloc {
+        encode_in(names, heads, include_grain, effects)
+    }
+}
+
+fn sorted_keys<'b>(keys: impl ExactSizeIterator<Item = ItemKey>) -> Guarded<'b, Vec<ItemKey>> using alloc: Alloc<'b> {
+    let mut sorted = guard(Vec::with_capacity(keys.len()), alloc);
+    sorted.0.extend_from_iter(keys);
+    sorted.0.sort_unstable();
+    sorted
+}
+
+fn encode_in<'n, 'b, H: buckets::HeadNames>(
+    names: &'n CrateNames<'_>,
+    heads: &H,
+    include_grain: bool,
+    effects: Option<&[(ItemKey, blaze_file_items::nested::MacroEffect)]>,
+) -> Result<RecordBytes<'b>, ItemsRecordError> using alloc: Alloc<'b> {
     let tables = &names.tables;
     if names.files.len() >= EXPANSION as usize {
         return Err(ItemsRecordError::TooBig { what: "a crate's files" });
     }
     let made_calls = names.expansions.values().filter(|e| e.made.is_some()).count();
-    let mut calls = AVec::with_capacity_in(made_calls, alloc);
-    calls.extend(names.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
-    calls.sort_unstable_by_key(|c| c.0);
+    let mut calls = guard(Vec::with_capacity(made_calls), alloc);
+    calls.0.extend_from_iter(names.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
+    calls.0.sort_unstable_by_key(|c| c.0);
+    let calls = calls.0.as_slice();
     if calls.len() >= EXPANSION as usize {
         return Err(ItemsRecordError::TooBig { what: "a crate's expansions" });
     }
@@ -1089,7 +1071,7 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
     impls.sort_by(|a, b| (a.trait_path.as_bytes(), a.module, a.key).cmp(&(b.trait_path.as_bytes(), b.module, b.key)));
     #[cfg(test)]
     if plant::is(plant::Plant::DropImpl) && !impls.is_empty() {
-        impls.remove(0);
+        impls.remove_shift(0);
     }
 
     // The modules: those `Names::modules` lists (walked, then made), and any other key a row
@@ -1103,20 +1085,21 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
         .saturating_add(tables.texts.len())
         .saturating_add(tables.macros.len())
         .saturating_add(impls.len());
-    let mut modules: AVec<'b, ItemKey> = AVec::with_capacity_in(modules_cap, alloc);
+    let mut modules = guard(Vec::with_capacity(modules_cap), alloc);
     for m in names.tree.modules.iter() {
-        modules.push(m.key);
-        modules.extend(m.parent.map(|p| names.tree.modules[p].key));
+        modules.0.push(m.key);
+        modules.0.extend_from_iter(m.parent.map(|p| names.tree.modules[p].key));
     }
     for (k, m) in names.made.iter() {
-        modules.push(*k);
-        modules.extend(m.info.parent);
+        modules.0.push(*k);
+        modules.0.extend_from_iter(m.info.parent);
     }
-    modules.extend(tables.texts.values().map(|t| t.0.module));
-    modules.extend(tables.macros.values().map(|m| m.module));
-    modules.extend(impls.iter().map(|i| i.module));
-    modules.sort_unstable();
-    modules.dedup();
+    modules.0.extend_from_iter(tables.texts.values().map(|t| t.0.module));
+    modules.0.extend_from_iter(tables.macros.values().map(|m| m.module));
+    modules.0.extend_from_iter(impls.iter().map(|i| i.module));
+    modules.0.sort_unstable();
+    dedup_sorted(&mut modules.0);
+    let modules = modules.0.as_slice();
     let module_at = |m: ItemKey| -> Result<u32, ItemsRecordError> {
         modules.binary_search(&m).map(|i| i as u32).map_err(|_| ItemsRecordError::NotListed { module: m })
     };
@@ -1125,16 +1108,18 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
     // Collect and sort all remaining table keys up front so `Strings` can pre-intern every string
     // in exact deterministic first-use order and materialize `strings.bytes` once at its exact
     // deduplicated byte length before any row buffer sits above it on the bump allocator.
-    let mut items: AVec<'b, ItemKey> = AVec::from_iter_in(tables.texts.keys().copied(), alloc);
-    items.sort_unstable();
-    let mut owners: AVec<'b, ItemKey> = AVec::from_iter_in(tables.members.keys().copied(), alloc);
-    owners.sort_unstable();
+    let items = sorted_keys(tables.texts.keys().copied());
+    let items = items.0.as_slice();
+    let owners = sorted_keys(tables.members.keys().copied());
+    let owners = owners.0.as_slice();
     let total_members: usize = tables.members.values().map(|list| list.len()).sum();
-    let mut langs: AVec<'b, (&'n str, ItemKey)> = AVec::from_iter_in(tables.langs.iter().map(|l| (l.name, l.key)), alloc);
-    langs.sort_unstable_by(|a, b| (a.0.as_bytes(), a.1).cmp(&(b.0.as_bytes(), b.1)));
-    langs.dedup();
-    let mut macros: AVec<'b, ItemKey> = AVec::from_iter_in(tables.macros.keys().copied(), alloc);
-    macros.sort_unstable();
+    let mut langs = guard(Vec::with_capacity(tables.langs.len()), alloc);
+    langs.0.extend_from_iter(tables.langs.iter().map(|l| (l.name, l.key)));
+    langs.0.sort_unstable_by(|a, b| (a.0.as_bytes(), a.1).cmp(&(b.0.as_bytes(), b.1)));
+    dedup_sorted(&mut langs.0);
+    let langs = langs.0.as_slice();
+    let macros = sorted_keys(tables.macros.keys().copied());
+    let macros = macros.0.as_slice();
     let atoms = names.cfg.atoms();
 
     let mut strings: Strings<'b, 'n> = Strings::new(alloc);
@@ -1301,42 +1286,49 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             .next_multiple_of(ALIGN)
     };
     let mut impl_rows = RecordBytes::with_capacity_in(impl_rows_cap, alloc);
-    let mut impl_row_of: HashMap<ItemKey, u32, Alloc<'b>> = HashMap::with_capacity_in(impls.len(), alloc);
+    let mut impl_row_of = guard(Map::with_capacity(impls.len()), alloc);
     if !impls.is_empty() {
         let dir_at = impl_rows.len();
         for _ in 0..9 {
             put32(&mut impl_rows, 0);
         }
-        let mut buf = cols::ImplColsBuf::with_capacity_in(impls.len(), alloc);
-        for (at, i) in impls.iter().enumerate() {
-            impl_row_of.insert(i.key, u32_of(at, "a crate's impls")?);
-            let (trait_path, self_path) = (strings.put(i.trait_path)?, strings.put(i.self_path)?);
-            let (head, arity) = i.head.byte();
-            let roots = (if i.trait_root.is_some() { ROOT_TRAIT } else { 0 }) | (if i.self_root.is_some() { ROOT_SELF } else { 0 });
-            debug_assert_eq!(i.key.0.0[..8], names.key.prefix());
-            impl_rows.extend_from_slice(&i.key.0.0[8..]);
-            buf.push(cols::ImplCol {
-                module: u64::from(module_at(i.module)?),
-                trait_at: u64::from(trait_path.0),
-                trait_len: u64::from(trait_path.1),
-                self_at: u64::from(self_path.0),
-                self_len: u64::from(self_path.1),
-                meta: u64::from(i.flags) | (u64::from(head) << 32) | (u64::from(i.marks) << 40) | (u64::from(arity) << 48),
-                roots: u64::from(roots),
-                trait_root: i.trait_root.map_or([0; 32], |k| k.0.0),
-                self_root: i.self_root.map_or([0; 32], |k| k.0.0),
-            });
-        }
-        let l0 = cols::encode_opt_u64(buf.modules(), 0, "impl modules", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l1 = cols::encode_opt_u64(buf.trait_ats(), 0, "impl trait paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l2 = cols::encode_opt_u64(buf.trait_lens(), 0, "impl trait lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l3 = cols::encode_opt_u64(buf.self_ats(), 0, "impl self paths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l4 = cols::encode_opt_u64(buf.self_lens(), 0, "impl self lengths", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l5 = cols::encode_opt_u64(buf.metas(), 0, "impl meta", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l6 = cols::encode_opt_u64(buf.roots(), 0, "impl roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l7 = cols::encode_opt_id(buf.trait_roots(), "impl trait roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        let l8 = cols::encode_opt_id(buf.self_roots(), "impl self roots", alloc, &mut col_scratch, &mut impl_rows)?;
-        cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8]);
+        with_brand(|brand| -> Result<(), ItemsRecordError> {
+            let balloc = BrandedAlloc::new(alloc, brand);
+            let mut buf = LinearGuard::new(
+                cols::ImplColsBuf::with_capacity_in(&balloc, impls.len()),
+                move |b| b.free(&balloc),
+            );
+            for (at, i) in impls.iter().enumerate() {
+                impl_row_of.0.insert(i.key, u32_of(at, "a crate's impls")?);
+                let (trait_path, self_path) = (strings.put(i.trait_path)?, strings.put(i.self_path)?);
+                let (head, arity) = i.head.byte();
+                let roots = (if i.trait_root.is_some() { ROOT_TRAIT } else { 0 }) | (if i.self_root.is_some() { ROOT_SELF } else { 0 });
+                debug_assert_eq!(i.key.0.0[..8], names.key.prefix());
+                impl_rows.extend_from_slice(&i.key.0.0[8..]);
+                buf.push(&balloc, cols::ImplCol {
+                    module: u64::from(module_at(i.module)?),
+                    trait_at: u64::from(trait_path.0),
+                    trait_len: u64::from(trait_path.1),
+                    self_at: u64::from(self_path.0),
+                    self_len: u64::from(self_path.1),
+                    meta: u64::from(i.flags) | (u64::from(head) << 32) | (u64::from(i.marks) << 40) | (u64::from(arity) << 48),
+                    roots: u64::from(roots),
+                    trait_root: i.trait_root.map_or([0; 32], |k| k.0.0),
+                    self_root: i.self_root.map_or([0; 32], |k| k.0.0),
+                });
+            }
+            let l0 = cols::encode_opt_u64(buf.modules(), 0, "impl modules", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l1 = cols::encode_opt_u64(buf.trait_ats(), 0, "impl trait paths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l2 = cols::encode_opt_u64(buf.trait_lens(), 0, "impl trait lengths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l3 = cols::encode_opt_u64(buf.self_ats(), 0, "impl self paths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l4 = cols::encode_opt_u64(buf.self_lens(), 0, "impl self lengths", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l5 = cols::encode_opt_u64(buf.metas(), 0, "impl meta", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l6 = cols::encode_opt_u64(buf.roots(), 0, "impl roots", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l7 = cols::encode_opt_id(buf.trait_roots(), "impl trait roots", alloc, &mut col_scratch, &mut impl_rows)?;
+            let l8 = cols::encode_opt_id(buf.self_roots(), "impl self roots", alloc, &mut col_scratch, &mut impl_rows)?;
+            cols::patch_dir(&mut impl_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8]);
+            Ok(())
+        })?;
     }
 
     // The items, by key (columnar, single-allocation SoA buffer).
@@ -1361,9 +1353,13 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
         for _ in 0..13 {
             put32(&mut item_rows, 0);
         }
-        let mut buf = cols::ItemColsBuf::with_capacity_in(items.len(), alloc);
-        let mut file_counts: AVec<'b, u32> = AVec::with_capacity_in(names.files.len(), alloc);
-        file_counts.resize(names.files.len(), 0);
+        with_brand(|brand| -> Result<(), ItemsRecordError> {
+        let balloc = BrandedAlloc::new(alloc, brand);
+        let mut buf = LinearGuard::new(
+            cols::ItemColsBuf::with_capacity_in(&balloc, items.len()),
+            move |b| b.free(&balloc),
+        );
+        let mut file_counts = guard(Vec::from_elem(0u32, names.files.len()), alloc);
         for key in items.iter() {
             let (it, at) = &tables.texts[key];
             if matches!(at, At::Expansion(_)) {
@@ -1380,7 +1376,7 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             let (code, start, len) = place(Some(*at), it.text);
             if code < EXPANSION
                 && let Ok(file_idx) = usize::try_from(code)
-                && let Some(slot) = file_counts.get_mut(file_idx)
+                && let Some(slot) = file_counts.0.get_mut(file_idx)
             {
                 *slot = slot.checked_add(1).ok_or(ItemsRecordError::TooBig { what: "a file's items" })?;
             }
@@ -1426,7 +1422,7 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             let lifetimes = lifetimes_field(*key, detail, it.text, names.edition)?;
             debug_assert_eq!(key.0.0[..8], names.key.prefix());
             item_rows.extend_from_slice(&key.0.0[8..]);
-            buf.push(cols::ItemCol {
+            buf.push(&balloc, cols::ItemCol {
                 module: u64::from(module_at(it.module)?),
                 code: u64::from(code),
                 outline: u64::from(it.item.0),
@@ -1439,7 +1435,7 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
                 len: u64::from(len),
                 header_start: u64::from(header.0),
                 header_len: u64::from(header.1),
-                impl_row: u64::from(impl_row_of.get(key).copied().unwrap_or(NONE)),
+                impl_row: u64::from(impl_row_of.0.get(key).copied().unwrap_or(NONE)),
                 abi_at: u64::from(abi.0),
                 abi_len: u64::from(abi.1),
             });
@@ -1457,37 +1453,36 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
         let l10 = cols::encode_opt_u64(buf.abi_ats(), 0, "item ABI offsets", alloc, &mut col_scratch, &mut item_rows)?;
         let l11 = cols::encode_opt_u64(buf.abi_lens(), 0, "item ABI lengths", alloc, &mut col_scratch, &mut item_rows)?;
         let l12 = if !names.files.is_empty() {
-            let mut offsets: AVec<'b, u32> = AVec::with_capacity_in(names.files.len().saturating_add(1), alloc);
+            let mut offsets = guard(Vec::with_capacity(names.files.len().saturating_add(1)), alloc);
             let mut total = 0u32;
-            offsets.push(0);
-            for &count in file_counts.iter() {
+            offsets.0.push(0);
+            for &count in file_counts.0.iter() {
                 total = total.checked_add(count).ok_or(ItemsRecordError::TooBig { what: "item file index" })?;
-                offsets.push(total);
+                offsets.0.push(total);
             }
             let total_usize = usize::try_from(total).map_err(|_| ItemsRecordError::TooBig { what: "item file index" })?;
-            let mut cursors: AVec<'b, u32> = AVec::with_capacity_in(names.files.len(), alloc);
-            if let Some(prefix) = offsets.get(..names.files.len()) {
-                cursors.extend_from_slice(prefix);
+            let mut cursors = guard(Vec::with_capacity(names.files.len()), alloc);
+            if let Some(prefix) = offsets.0.get(..names.files.len()) {
+                cursors.0.extend_from_slice(prefix);
             }
-            let mut indices: AVec<'b, u32> = AVec::with_capacity_in(total_usize, alloc);
-            indices.resize(total_usize, 0);
+            let mut indices = guard(Vec::from_elem(0u32, total_usize), alloc);
             for (idx, &code_u64) in buf.codes().iter().enumerate() {
                 if let Ok(code) = u32::try_from(code_u64)
                     && code < EXPANSION
                     && let Ok(file_idx) = usize::try_from(code)
-                    && let Some(cursor) = cursors.get_mut(file_idx)
+                    && let Some(cursor) = cursors.0.get_mut(file_idx)
                     && let Ok(pos) = usize::try_from(*cursor)
-                    && let Some(dst) = indices.get_mut(pos)
+                    && let Some(dst) = indices.0.get_mut(pos)
                 {
                     *dst = u32_of(idx, "item file index row")?;
                     *cursor = cursor.saturating_add(1);
                 }
             }
             let start_len = item_rows.len();
-            for &off in offsets.iter() {
+            for &off in offsets.0.iter() {
                 put32(&mut item_rows, off);
             }
-            for &row_idx in indices.iter() {
+            for &row_idx in indices.0.iter() {
                 put32(&mut item_rows, row_idx);
             }
             u32_of(item_rows.len().saturating_sub(start_len), "item file index")?
@@ -1495,6 +1490,8 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             0
         };
         cols::patch_dir(&mut item_rows, dir_at, [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12]);
+        Ok(())
+        })?;
     }
 
     // Each trait's and impl's members, in declaration order (columnar, single-allocation SoA buffer).
@@ -1514,11 +1511,16 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             put32(&mut member_rows, 0);
         }
     }
-    let mut member_buf = cols::MemberColsBuf::with_capacity_in(total_members, alloc);
     let mut members = 0usize;
     // Each named member's key, its owner's row and its own row: the member owners section
     // ([`owners`]), written after everything else.
     let mut owned: AVec<'b, (ItemKey, u32, u32)> = AVec::with_capacity_in(total_members, alloc);
+    with_brand(|brand| -> Result<(), ItemsRecordError> {
+    let balloc = BrandedAlloc::new(alloc, brand);
+    let mut member_buf = LinearGuard::new(
+        cols::MemberColsBuf::with_capacity_in(&balloc, total_members),
+        move |b| b.free(&balloc),
+    );
     #[cfg(test)]
     let mut cut = plant::is(plant::Plant::ShortMembers);
     for (owner_idx, owner) in owners.iter().enumerate() {
@@ -1555,7 +1557,7 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             let lifetimes = lifetimes_field(m.key, m.detail, m.text, names.edition)?;
             debug_assert_eq!(m.key.0.0[..8], names.key.prefix());
             member_rows.extend_from_slice(&m.key.0.0[8..]);
-            member_buf.push(cols::MemberCol {
+            member_buf.push(&balloc, cols::MemberCol {
                 code: u64::from(code),
                 outline: u64::from(m.item.0),
                 name_at: u64::from(name.0),
@@ -1583,6 +1585,8 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
     } else {
         member_rows.clear();
     }
+    Ok(())
+    })?;
 
     // Lang items by (name, key).
     let mut lang_rows = RecordBytes::with_capacity_in(langs.len().saturating_mul(LANG_ROW).next_multiple_of(ALIGN), alloc);
@@ -1593,7 +1597,17 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
         put32(&mut lang_rows, name.1);
     }
 
-    // Macro definitions by key: where the body is, never its bytes.
+    // Macro definitions by key: where the body is, never its bytes, plus persisted `MacroEffect`.
+    let computed_effects = if effects.is_none() && !macros.is_empty() {
+        Some(crate::macro_effect::compute_crate_effects(names, None, alloc))
+    } else {
+        None
+    };
+    let effects_slice: &[(ItemKey, blaze_file_items::nested::MacroEffect)] = match (effects, computed_effects.as_ref()) {
+        (Some(e), _) => e,
+        (None, Some(c)) => c.as_slice(),
+        (None, None) => &[],
+    };
     let mut macro_rows = RecordBytes::with_capacity_in(macros.len().saturating_mul(MACRO_ROW).next_multiple_of(ALIGN), alloc);
     for key in macros.iter() {
         let m = &tables.macros[key];
@@ -1628,11 +1642,16 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
             MacroBody::Proc { kind, helpers } => ((NONE, 0, 0), strings.put(helpers)?, BODY_PROC, kind.byte()),
             MacroBody::BuiltinDerive { helpers } => ((NONE, 0, 0), strings.put(helpers)?, BODY_BUILTIN_DERIVE, 0),
         };
+        let effect = effects_slice
+            .binary_search_by_key(key, |e| e.0)
+            .ok()
+            .map_or(blaze_file_items::nested::MacroEffect::ANY, |ix| effects_slice[ix].1);
+        let effect_byte = crate::macro_effect::encode_effect(effect);
         macro_rows.extend_from_slice(&key.0.0);
         for n in [module_at(m.module)?, name.0, name.1, body.0, body.1, body.2, second.0, second.1] {
             put32(&mut macro_rows, n);
         }
-        macro_rows.extend_from_slice(&[kind, flags, sub, 0]);
+        macro_rows.extend_from_slice(&[kind, flags, sub, effect_byte]);
         let outline = match at {
             Some(At::File(_)) => tables.texts[key].0.item.0,
             _ => 0,
@@ -1724,7 +1743,7 @@ pub fn encode_with_opts<'n, 'b, H: buckets::HeadNames>(names: &'n CrateNames<'_>
     }
     out.extend_from_slice(&strings.bytes);
     if include_grain {
-        grain::append(&mut out, names, &items)?;
+        grain::append(&mut out, names, items)?;
     }
     owners::append(&mut out, &mut owned)?;
     variants::append(&mut out, &tables.enums, alloc)?;
@@ -2155,7 +2174,7 @@ pub enum MacroBodyAt<'a> {
     BuiltinDerive { helpers: &'a str },
 }
 
-/// A macro definition: [`MacroSrc`] with its body's place for its text.
+/// A macro definition: [`MacroSrc`] with its body's place for its text and persisted [`MacroEffect`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MacroRow<'a> {
     pub key: ItemKey,
@@ -2164,6 +2183,7 @@ pub struct MacroRow<'a> {
     pub export: bool,
     pub local_inner: bool,
     pub dollar_crate: Option<CrateItemKey>,
+    pub effect: blaze_file_items::nested::MacroEffect,
     pub body: MacroBodyAt<'a>,
 }
 
@@ -2893,7 +2913,8 @@ impl<'a> ItemsRecord<'a> {
         Ok(Some(FileRow { path: row.path, shown: row.shown, id: file.view.file(), len: u32_of(file.text.len(), "a file's length")? }))
     }
 
-    fn current_file(&self, index: u32) -> Result<CurrentFile<'a>, ItemsRecordError> {
+    /// Returns the checked file snapshot without consulting the expansion memo.
+    pub fn current_file(&self, index: u32) -> Result<CurrentFile<'a>, ItemsRecordError> {
         if let Some(file) = self.current.borrow().get(&index) {
             return file.clone();
         }
@@ -3238,12 +3259,23 @@ impl<'a> ItemsRecord<'a> {
         self.macro_row(key_at(self.bytes, self.row(T_MACROS, i)))
     }
 
+    /// The persisted [`blaze_file_items::nested::MacroEffect`] of macro `def` (D189, `ItemsRecord`
+    /// v21), read in O(log M) without opening any source file or re-lexing macro text.
+    pub fn macro_effect(&self, def: ItemKey) -> Result<Option<blaze_file_items::nested::MacroEffect>, ItemsRecordError> {
+        let Some(i) = self.find(T_MACROS, def) else { return Ok(None) };
+        let (b, r) = (self.bytes, self.row(T_MACROS, i));
+        let byte = b[r + 67];
+        let effect = crate::macro_effect::decode_effect(byte).ok_or(ItemsRecordError::Byte { what: "a macro effect", byte })?;
+        Ok(Some(effect))
+    }
+
     /// The macro definition `def` (question 21): its name, module, export marks and where its
     /// body is.
     pub fn macro_row(&self, def: ItemKey) -> Result<Option<MacroRow<'a>>, ItemsRecordError> {
         let Some(i) = self.find(T_MACROS, def) else { return Ok(None) };
         let (b, r) = (self.bytes, self.row(T_MACROS, i));
-        let (kind, flags, sub) = (b[r + 64], b[r + 65], b[r + 66]);
+        let (kind, flags, sub, effect_byte) = (b[r + 64], b[r + 65], b[r + 66], b[r + 67]);
+        let effect = crate::macro_effect::decode_effect(effect_byte).ok_or(ItemsRecordError::Byte { what: "a macro effect", byte: effect_byte })?;
         let code = le32(b, r + 44);
         let (second_at, second_len) = (le32(b, r + 56), le32(b, r + 60));
         let (first, params) = match self.at_of(code)? {
@@ -3287,6 +3319,7 @@ impl<'a> ItemsRecord<'a> {
             export: flags & EXPORT != 0,
             local_inner: flags & LOCAL_INNER != 0,
             dollar_crate: if flags & HAS_DOLLAR_CRATE != 0 { Some(CrateItemKey(id_at(b, r + 72))) } else { None },
+            effect,
             body,
         }))
     }
@@ -3311,6 +3344,21 @@ impl<'a> ItemsRecord<'a> {
             MacroBodyAt::BuiltinDerive { helpers } => MacroBody::BuiltinDerive { helpers },
         };
         Ok(Some(MacroSrc { name: row.name, body, module: row.module, export: row.export, local_inner: row.local_inner, dollar_crate: row.dollar_crate }))
+    }
+
+    /// Whether a definition can shadow this builtin name, without opening any macro bodies.
+    pub(crate) fn has_shadowing_macro(&self, name: &str) -> Result<bool, ItemsRecordError> {
+        let b = self.bytes;
+        for i in 0..self.counts[T_MACROS] {
+            let r = self.row(T_MACROS, i);
+            if self.str_at("a macro's name", le32(b, r + 36), le32(b, r + 40))? == name
+                && (b[r + 64] != BODY_BUILTIN_FN
+                    || self.str_at("a builtin macro's name", le32(b, r + 56), le32(b, r + 60))? != name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// How many module rows the record has (listed or not).
@@ -3886,7 +3934,7 @@ mod twins {
             for row in krate.values.iter() {
                 match record.attr_value(row.item, row.attr).expect("read attr value").expect("present") {
                     Ok(s) if s.len() > 240 => ok_long += 1,
-                    Err(w) if w.len() > 240 => err_long += 1,
+                    Err(crate::attr_values::RowRefusal::Recorded(w)) if w.len() > 240 => err_long += 1,
                     other => panic!("unexpected attr value round-trip: {other:?}"),
                 }
             }

@@ -4,7 +4,7 @@
 //!   edit moves the units' source and with it the certificate. [`Lockfile::read`] plans it once
 //!   a command, and only when the layout was read. Each unit's key is a `Fetch` subject, asked
 //!   for by the `UnitGraph` task only once the graph reaches it (graph.rs).
-//! - **The records.** One file a unit, `<home>/.blaze/v2/sources/<64 hex key>`, outside the
+//! - **The records.** One file a unit, `<home>/.blaze/sources/<64 hex key>`, outside the
 //!   packs: tempo's are hundreds of MiB, and a pack is merged and read whole. One store a
 //!   machine, so a second project or worktree fetches and adopts nothing another holds.
 //!   Whichever place gave the bytes (cargo's archive or the registry), the record is written
@@ -56,7 +56,7 @@ pub const CANNOT_FETCH: u16 = 13;
 /// `HOME_FOLDER`). One record a unit, keyed from the lock's text alone, so every project and
 /// every worktree on the machine reads the same bytes in place and none fetches or adopts a
 /// unit another already holds. Never under a checkout.
-pub const SOURCES: &str = ".blaze/v2/sources";
+pub const SOURCES: &str = blaze_paths::home::SOURCES;
 
 /// The sources store ([`SOURCES`] beneath the home main.rs read, rule 75), through the effect
 /// layer's second tree (`Fs::home`). No home is a typed stop, never a folder chosen instead.
@@ -119,7 +119,7 @@ impl From<SourcesDirError> for CliError {
     }
 }
 
-/// The sources store's folder as the machine names it, `<home>/.blaze/v2/sources`, in `frame`:
+/// The sources store's folder as the machine names it, `<home>/.blaze/sources`, in `frame`:
 /// for the readers that map a record in place (graph.rs `Mapped`) and the reservations' driver.
 /// `None` when no home is set.
 pub(crate) fn sources_native<'f>(env: &FetchEnv<'_>, frame: &'f Frame) -> Option<bstd::mem::String<&'f Frame>> {
@@ -282,6 +282,11 @@ pub struct FetchEnv<'f> {
     /// scripts' keys its identity (scripts.rs); a refusal fails only a script placed native,
     /// with its words.
     pub sdk: Result<blaze_apple_sdk::Sdk<'f>, blaze_apple_sdk::SdkRefused<'f>>,
+    /// The Linux host C library sysroot and its 32-byte content digest, resolved once at the edge
+    /// on demand when build scripts run on a `Sysroot::LinuxHost` target (rule 75; sdk.rs).
+    /// `Ok(None)` on macOS, pure-Rust commands, or when no Linux sysroot is present; `Err` when
+    /// probing or hashing a concrete host path failed.
+    pub(crate) linux_sysroot: Result<Option<crate::sdk::ResolvedLinuxHost<'f>>, &'f str>,
     /// The folder of the running blaze, read once at the edge (rule 75; main's ruling for N7):
     /// the fact shim (`blaze-fact-shim`) is looked for beside it (scripts.rs). A native script
     /// is refused naming why when it is not known.
@@ -289,6 +294,17 @@ pub struct FetchEnv<'f> {
     /// Optional LAN UDP peer-to-peer `.crate` fetch configuration, read at the edge (rule 75:
     /// `BLAZE_NO_LAN_PEER=1` disables it; disabled in offline unit tests).
     pub lan_peer: LanPeerConfig,
+    /// Whether on-demand pinned clang shelf fetch may access the network (`--offline` / simulated
+    /// worlds set `Offline`, rule 75).
+    pub shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    /// Runtime compilation target (`--target <TRIPLE>`), defaulting to the host target triple.
+    pub(crate) target: crate::graph::TargetTriple,
+    /// Whether `--target <TRIPLE>` was passed explicitly on the CLI (affecting cargo's rustflags
+    /// resolution and target cfg selection).
+    pub(crate) target_given: bool,
+    /// Optional explicit pinned cross-sysroot override read once at the CLI edge from
+    /// `BLAZE_SYSROOT_<TARGET_TRIPLE>` (Rule 75).
+    pub(crate) target_sysroot_env: Option<&'f str>,
     /// The process's heap, handed from `main` (D102, D120; never reached for deeper): what the
     /// command keeps beyond a task's frame (the lock, its plan, the fetch machine) and what a
     /// task hands to the store is made on it.
@@ -379,7 +395,13 @@ pub(crate) fn run<'b>(
         // what they gave is named beside the network's outcome when no place gave the unit.
         match net.outcome(&cx, root, &mut lockfile.cargo, env, units, &lockfile.index, at)? {
             Ok(outcome) => {
-                let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or(CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
+                let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or_else(|| CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
+                if let fetch_task::Made::Failed { message, .. } = &mut made
+                    && let Some(info) = net.unauthorized(at)
+                {
+                    message.str("; ");
+                    blaze_text::Show::show(info, message);
+                }
                 if let fetch_task::Made::Failed { message, .. } = &mut made
                     && let Some(tried) = net.tried(at)
                 {
@@ -1088,12 +1110,16 @@ fn adopt_local_git<'c>(
             continue;
         };
         let objects_dir = db.join(&folder_path).join(&objects);
-        let mut tables: blaze_own::Vec<(&[u8], u64), Alloc<'static>> = blaze_own::Vec::new_in(env.heap.alloc());
-        for entry in packs.iter() {
+        let alloc = env.heap.alloc();
+        let tables = with alloc = alloc {
+            let mut tables = crate::guarded::Scratch::new();
+            for entry in packs.iter() {
+                tables
+                    .try_push((entry.idx_bytes.as_slice(), entry.pack_len))
+                    .map_err(|_| CliError::Text { what: "a cargo git pack table could not be allocated" })?;
+            }
             tables
-                .try_push((entry.idx_bytes.as_slice(), entry.pack_len))
-                .map_err(|_| CliError::Text { what: "a cargo git pack table could not be allocated" })?;
-        }
+        };
         let unpack_limits = if cx.is_simulated() {
             // Simulated `MappingWrite` backs reservations with a heap buffer, so bound simulation
             // reservations while keeping the exact same `Dir::reserve` + `pack::Fixed` path.
@@ -1138,6 +1164,317 @@ fn adopt_local_git<'c>(
         tries.push(Try { place: db_shown.as_str(), miss: Miss::Absent });
     }
     Ok(false)
+}
+
+/// Explicit `bstd::env::Env` adapter for [`blaze_fetch::auth::EnvLookup`] (rule 75: zero ambient
+/// `std::env::var`).
+pub(crate) struct BstdEnvLookup<'e>(pub Option<&'e bstd::env::Env>);
+
+impl blaze_fetch::auth::EnvLookup for BstdEnvLookup<'_> {
+    fn get(&self, name: &str) -> Result<Option<&str>, blaze_fetch::auth::EnvReadError> {
+        let Some(env) = self.0 else { return Ok(None) };
+        let key = match bstd::env::VarName::new(name) {
+            Ok(key) => key,
+            Err(_) => return Err(blaze_fetch::auth::EnvReadError::InvalidName),
+        };
+        match env.get(&key) {
+            Ok(val) => Ok(val),
+            Err(_) => Err(blaze_fetch::auth::EnvReadError::NotAllowed),
+        }
+    }
+}
+
+/// Typed error returned by [`resolve_registry_credentials`]; guaranteed secret-free.
+pub(crate) enum RegistryAuthError {
+    Io(CliError),
+    Auth(blaze_fetch::auth::AuthError),
+}
+
+impl blaze_text::Show for RegistryAuthError {
+    fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
+        match self {
+            RegistryAuthError::Io(err) => {
+                blaze_text::PutDisplay::put_display(out, err);
+            }
+            RegistryAuthError::Auth(err) => {
+                out.show(err);
+            }
+        }
+    }
+}
+
+/// Explicit ignore reasons for non-fatal credential-process driver edge cases.
+#[derive(Clone, Copy)]
+enum AuthIgnore {
+    BaseEnvDenied,
+    StderrUtf8Truncate,
+}
+
+impl bstd::error::Why for AuthIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            AuthIgnore::BaseEnvDenied => "credential-process: optional base env var denied or invalid in narrowed Env",
+            AuthIgnore::StderrUtf8Truncate => "credential-process: truncated stderr slice was not valid UTF-8",
+        }
+    }
+}
+
+/// Opens `<cargo_home>` read-only through `bstd::fs::Fs::home` (works in both `SimWorld` and
+/// native hosts without creating directories or calling `std::fs`).
+fn open_cargo_home_dir(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    cargo_home: &str,
+) -> Result<Option<Dir<ReadOnly>>, CliError> {
+    let trimmed = cargo_home.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let Some(slash) = trimmed.rfind(['/', '\\']) else {
+        return Ok(None);
+    };
+    let (parent, leaf) = match trimmed.split_at_checked(slash) {
+        Some((head, tail)) => (if head.is_empty() { "/" } else { head }, tail.strip_prefix(['/', '\\']).unwrap_or("")),
+        None => return Ok(None),
+    };
+    if leaf.is_empty() {
+        return Ok(None);
+    }
+    let folder = Path::new(leaf)?;
+    match fs.home(cx, parent, &folder) {
+        Ok(dir) => Ok(Some(dir.read_only())),
+        Err(bstd::fs::HomeError { why: bstd::fs::HomeWhy::Fs(err), .. }) if err.kind == FsKind::NotFound => Ok(None),
+        Err(bstd::fs::HomeError { why: bstd::fs::HomeWhy::Fs(err), .. }) => Err(CliError::Fs(err)),
+        Err(_) => Err(CliError::Text {
+            what: "CARGO_HOME could not be opened for registry credentials (not absolute, dotted, or no second tree)",
+        }),
+    }
+}
+
+/// Reads an optional file from `dir` (such as `credentials.toml`, `credentials`, `config.toml`, or
+/// `config`) into `frame`, bounded by [`blaze_fetch::auth::MAX_CREDENTIALS_BYTES`].
+fn read_optional_cargo_file<'f>(
+    cx: &Cx,
+    dir: &Dir<ReadOnly>,
+    file_name: &str,
+    frame: &'f Frame,
+) -> Result<Option<Bytes<'f>>, CliError> {
+    let path = Path::new(file_name)?;
+    let Some(meta) = dir.stat(cx, &path)? else {
+        return Ok(None);
+    };
+    if meta.dir {
+        return Ok(None);
+    }
+    if meta.len > blaze_own::Int::widen_to::<u64>(blaze_fetch::auth::MAX_CREDENTIALS_BYTES) {
+        return Err(CliError::Text { what: "a cargo credentials/config file exceeds the 1 MiB safety limit" });
+    }
+    let mut bytes = Bytes::new_in(frame, "cargo registry credentials/config file");
+    match dir.read_all(cx, &path, &mut bytes) {
+        Ok(_) => {}
+        Err(err) if err.kind == FsKind::NotFound => return Ok(None),
+        Err(err) => return Err(CliError::Fs(err)),
+    }
+    Ok(Some(bytes))
+}
+
+/// Bounded-timeout [`blaze_fetch::auth::CredentialProcess`] driver backed by any
+/// `blaze_core::Driver` (`blaze_core::Native` in production, `blaze_core::sim::Sim` in DSTs).
+///
+/// Enforces an absolute deadline on the driver's clock (`blaze_core::wait::Deadline`), sends
+/// `Effect::Kill` on timeout, caps stdout at `max_output_bytes`, and passes ONLY explicit
+/// environment variables (zero ambient `std::env::vars`, zero `std::process::Command::new`).
+pub(crate) struct CoreCredentialProcess<'d, 'e, D: blaze_core::Driver> {
+    driver: &'d mut D,
+    env: Option<&'e bstd::env::Env>,
+    dir: &'e str,
+    next_tag: u64,
+}
+
+impl<'d, 'e, D: blaze_core::Driver> CoreCredentialProcess<'d, 'e, D> {
+    pub(crate) fn new(driver: &'d mut D, env: Option<&'e bstd::env::Env>, dir: &'e str) -> Self {
+        Self { driver, env, dir, next_tag: 1 }
+    }
+}
+
+impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredentialProcess<'_, '_, D> {
+    fn run<'id>(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        stdin: &[u8],
+        extra_env: &[(&str, &str)],
+        timeout_ms: u64,
+        max_output_bytes: usize,
+        alloc: &blaze_own::BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<blaze_fetch::auth::ProcessOutput<'id>, blaze_fetch::auth::ProcessFailure> {
+        use core::time::Duration;
+
+        use blaze_core::wait::Deadline;
+        use blaze_core::{Command, Done, Effect, Sandbox, Tag};
+        use blaze_fetch::auth::{MAX_STDERR_SNIPPET_BYTES, ProcessFailure, ProcessOutput};
+
+        let mut command = Command {
+            program: program.into(),
+            args: args.iter().map(|a| (*a).into()).collect(),
+            env: Default::default(),
+            dir: self.dir.into(),
+            stdin: stdin.iter().copied().collect(),
+            sandbox: Sandbox::Off,
+            memory: None,
+        };
+        // Forward only minimal explicit base env vars from `self.env` (never ambient `std::env`).
+        if let Some(env) = self.env {
+            for base in ["PATH", "HOME", "CARGO_HOME", "USER", "TMPDIR"] {
+                match bstd::env::VarName::new(base) {
+                    Ok(key) => match env.get(&key) {
+                        Ok(Some(val)) => command.env.push((base.into(), val.into())),
+                        Ok(None) => {}
+                        Err(err) => bstd::error::ignored(err, AuthIgnore::BaseEnvDenied),
+                    },
+                    Err(err) => bstd::error::ignored(err, AuthIgnore::BaseEnvDenied),
+                }
+            }
+        }
+        for (k, v) in extra_env {
+            command.env.push(((*k).into(), (*v).into()));
+        }
+        let tag = Tag(self.next_tag);
+        self.next_tag = self.next_tag.wrapping_add(1).max(1);
+
+        let deadline = Deadline::after(self.driver.now(), Duration::from_millis(timeout_ms));
+        let mut effects = core::iter::once(Effect::Spawn { command: command.into(), tag }).collect();
+        self.driver.submit(&mut effects);
+
+        let mut completions = Default::default();
+        for _ in 0..4096 {
+            let now = self.driver.now();
+            if deadline.passed(now) {
+                let mut kill = core::iter::once(Effect::Kill { tag }).collect();
+                self.driver.submit(&mut kill);
+                // Reap best-effort within a short grace window.
+                let grace = Deadline::after(now, Duration::from_millis(50));
+                self.driver.poll(&mut completions, grace);
+                return Err(ProcessFailure::TimedOut { timeout_ms });
+            }
+            self.driver.poll(&mut completions, deadline);
+            for c in completions.drain(..) {
+                if c.tag != tag {
+                    continue;
+                }
+                match c.done {
+                    Done::Exited(exit) => {
+                        if exit.stdout.len() > max_output_bytes {
+                            return Err(ProcessFailure::OutputTooLarge { most_bytes: max_output_bytes });
+                        }
+                        let Some(code) = exit.code else {
+                            return Err(ProcessFailure::Signaled { signal: exit.signal });
+                        };
+                        let mut stdout = blaze_own::UnmanagedVec::with_capacity_in(alloc, exit.stdout.len());
+                        stdout.extend_from_slice(alloc, exit.stdout.as_slice());
+                        let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
+                        let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
+                        let stderr_str = match core::str::from_utf8(stderr_slice) {
+                            Ok(s) => s,
+                            Err(e) => match stderr_slice.get(..e.valid_up_to()) {
+                                Some(valid) => match core::str::from_utf8(valid) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        bstd::error::ignored(err, AuthIgnore::StderrUtf8Truncate);
+                                        ""
+                                    }
+                                },
+                                None => "",
+                            },
+                        };
+                        let mut stderr = blaze_own::FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
+                        match stderr.try_push_str(stderr_str) {
+                            Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
+                        }
+                        return Ok(ProcessOutput { exit_code: code, stdout, stderr });
+                    }
+                    Done::Failed(_) => return Err(ProcessFailure::SpawnFailed),
+                    _ => {}
+                }
+            }
+        }
+        let mut kill = core::iter::once(Effect::Kill { tag }).collect();
+        self.driver.submit(&mut kill);
+        Err(ProcessFailure::TimedOut { timeout_ms })
+    }
+}
+
+/// Resolves Cargo registry credentials using explicit `bstd::env::Env`, confined `bstd::fs::Fs`
+/// reads of `$CARGO_HOME/{credentials.toml,credentials,config.toml,config}`, optional project
+/// `.cargo/config.toml`, and an explicit [`blaze_fetch::auth::CredentialProcess`] runner (rules
+/// 14 and 75: zero ambient `std::env::var` or `std::fs`).
+#[expect(clippy::too_many_arguments, reason = "explicit capabilities for non-ambient registry auth resolution")]
+pub(crate) fn resolve_registry_credentials(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    cargo_home: Option<&str>,
+    project_config_toml: Option<&str>,
+    registry_name: &str,
+    index_url: &str,
+    process: &mut impl blaze_fetch::auth::CredentialProcess,
+    alloc: Alloc<'_>,
+) -> Result<blaze_fetch::auth::ResolveOutcome, RegistryAuthError> {
+    let scratch = Frame::with_reserve(4 << 20, bstd::mem::Tag::Other).map_err(|_| {
+        RegistryAuthError::Io(CliError::Text {
+            what: "the frame for reading cargo credentials could not be reserved",
+        })
+    })?;
+    let (credentials_bytes, legacy_bytes, config_bytes) = match cargo_home {
+        Some(home) => match open_cargo_home_dir(cx, fs, home).map_err(RegistryAuthError::Io)? {
+            Some(dir) => {
+                let creds_toml =
+                    read_optional_cargo_file(cx, &dir, "credentials.toml", &scratch).map_err(RegistryAuthError::Io)?;
+                let legacy_creds = if creds_toml.is_none() {
+                    read_optional_cargo_file(cx, &dir, "credentials", &scratch).map_err(RegistryAuthError::Io)?
+                } else {
+                    None
+                };
+                let cfg_toml = match read_optional_cargo_file(cx, &dir, "config.toml", &scratch)
+                    .map_err(RegistryAuthError::Io)?
+                {
+                    Some(bytes) => Some(bytes),
+                    None => read_optional_cargo_file(cx, &dir, "config", &scratch).map_err(RegistryAuthError::Io)?,
+                };
+                (creds_toml, legacy_creds, cfg_toml)
+            }
+            None => (None, None, None),
+        },
+        None => (None, None, None),
+    };
+
+    let utf8_err = || {
+        RegistryAuthError::Io(CliError::Text {
+            what: "a cargo credentials/config file is not valid UTF-8",
+        })
+    };
+    let credentials_toml = match credentials_bytes.as_ref() {
+        Some(b) => Some(core::str::from_utf8(b.as_slice()).map_err(|_| utf8_err())?),
+        None => None,
+    };
+    let legacy_credentials = match legacy_bytes.as_ref() {
+        Some(b) => Some(core::str::from_utf8(b.as_slice()).map_err(|_| utf8_err())?),
+        None => None,
+    };
+    let cargo_config_toml = match config_bytes.as_ref() {
+        Some(b) => Some(core::str::from_utf8(b.as_slice()).map_err(|_| utf8_err())?),
+        None => None,
+    };
+
+    let files = blaze_fetch::auth::CredentialsFiles {
+        credentials_toml,
+        legacy_credentials,
+        cargo_config_toml,
+        project_config_toml,
+    };
+    let input = blaze_fetch::auth::ResolveInput::new(registry_name, index_url, files);
+    let env_lookup = BstdEnvLookup(env);
+    blaze_fetch::auth::resolve_credential(&input, &env_lookup, process, alloc).map_err(RegistryAuthError::Auth)
 }
 
 /// The command adopts: cargo's archive taken by the lock's pin only (fetch.md piece 2; D78);
@@ -1187,11 +1524,11 @@ mod net {
     const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
     /// How long one step waits when no deadline is due: the machine's own bound.
     const STEP_MOST_NS: u64 = 1_000_000_000;
-    /// Steps past which a unit that has not settled is a hang (rule 18): the machine's requests
-    /// each end by their deadline (`Limits::REAL.ask_ns`, each tried once, D172), so a unit
-    /// settles within that many seconds' steps: the advert's and the pack's for a git unit, a
-    /// resized ask past `most` at most twice.
-    const STEPS_MOST: u64 = 4 * 120;
+    /// Steps without any unit settling past which the current unit is considered hung (rule 18):
+    /// the machine's requests each end by their deadline (`Limits::REAL.ask_ns`, each tried once,
+    /// D172), so a unit settles within that many seconds' steps: the advert's and the pack's for
+    /// a git unit, a resized ask past `most` at most twice.
+    pub(super) const STEPS_MOST: u64 = 4 * 120;
 
     /// Why the fetch IO drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
     #[derive(Clone, Copy)]
@@ -1256,7 +1593,6 @@ mod net {
     pub(super) struct Net<'f> {
         machine: Machine<'f, 'f, 'static>,
         io: Io,
-        steps: u64,
     }
 
     impl<'f> Net<'f> {
@@ -1301,7 +1637,6 @@ mod net {
                     tried: blaze_own::Vec::new_in(alloc),
                     peer_off: None,
                 },
-                steps: 0,
             }
         }
 
@@ -1321,6 +1656,11 @@ mod net {
             self.io.tried.iter().find(|(unit, _)| *unit == at).map(|(_, words)| words.as_str())
         }
 
+        /// Structured, secret-free 401 diagnostic for unit `at` when its request returned HTTP 401.
+        pub(super) fn unauthorized(&self, at: u32) -> Option<&blaze_fetch::auth::UnauthorizedInfo> {
+            self.machine.unauthorized(at)
+        }
+
         /// Steps the machine until unit `at` has its outcome; `Err` with the words when HTTPS
         /// could not be set up and the unit needs a request (every such unit after the first).
         #[expect(clippy::too_many_arguments, reason = "the task's handles: each one the machine's IO needs")]
@@ -1336,6 +1676,7 @@ mod net {
         ) -> Result<Result<Outcome, Untrusted>, CliError> {
             self.machine.want(at);
             let mut scope = Scope { io: &mut self.io, cx, root, cargo, env, units, index, failed: None };
+            let mut budget = StepBudget::new(&self.machine, STEPS_MOST);
             loop {
                 if !matches!(self.machine.outcome(at), Outcome::Pending) {
                     return Ok(Ok(self.machine.outcome(at).clone()));
@@ -1343,15 +1684,78 @@ mod net {
                 if let Some(Err(untrusted)) = &scope.io.client {
                     return Ok(Err(untrusted.clone()));
                 }
-                if self.steps >= STEPS_MOST {
-                    return Err(CliError::Text { what: "the fetch machine did not settle a unit within its steps (rule 18)" });
-                }
-                self.steps += 1;
+                budget.check(&self.machine, at, env.heap)?;
                 blaze_fetch::drive::step(&mut self.machine, &mut scope, STEP_MOST_NS);
-                if let Some(error) = scope.failed.take() {
-                    return Err(error);
+                budget.after_step(&self.machine);
+                match scope.failed {
+                    Some(error) => return Err(error),
+                    None => scope.failed = None,
                 }
             }
+        }
+    }
+
+    /// Per-unit / forward-progress step bound for driving [`Machine`] (rule 18).
+    ///
+    /// Progress is tracked by [`Machine::settled`]: every time any unit transitions to a terminal
+    /// outcome, `stalled_steps` resets to zero. A large workspace fetching hundreds or thousands
+    /// of units therefore never exhausts a single-unit budget across unrelated units, while a
+    /// genuinely stuck unit that fails to advance fails loudly naming the stuck unit.
+    pub(super) struct StepBudget {
+        stalled_steps: u64,
+        last_settled: u64,
+        limit: u64,
+    }
+
+    impl StepBudget {
+        pub(super) fn new(machine: &Machine<'_, '_, '_>, limit: u64) -> Self {
+            Self { stalled_steps: 0, last_settled: machine.settled(), limit }
+        }
+
+        pub(super) fn check(
+            &self,
+            machine: &Machine<'_, '_, '_>,
+            at: u32,
+            heap: &'static blaze_own::Heap,
+        ) -> Result<(), CliError> {
+            if self.stalled_steps >= self.limit {
+                let mut unit = blaze_own::String::new_in(heap.shared());
+                blaze_text::Writes::show(&mut unit, machine.unit(at));
+                return Err(CliError::FetchStalled { unit, steps: self.stalled_steps });
+            }
+            Ok(())
+        }
+
+        pub(super) fn after_step(&mut self, machine: &Machine<'_, '_, '_>) {
+            let now_settled = machine.settled();
+            if now_settled > self.last_settled {
+                self.last_settled = now_settled;
+                self.stalled_steps = 0;
+            } else {
+                self.stalled_steps += 1;
+            }
+        }
+    }
+
+    /// Drives `machine` over `io` until unit `at` settles using [`StepBudget`] (rule 18).
+    #[cfg(test)]
+    pub(super) fn settle_unit<I: FetchIo + ?Sized>(
+        machine: &mut Machine<'_, '_, '_>,
+        io: &mut I,
+        at: u32,
+        wait_most_ns: u64,
+        limit: u64,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<Outcome, CliError> {
+        machine.want(at);
+        let mut budget = StepBudget::new(machine, limit);
+        loop {
+            if !matches!(machine.outcome(at), Outcome::Pending) {
+                return Ok(machine.outcome(at).clone());
+            }
+            budget.check(machine, at, heap)?;
+            blaze_fetch::drive::step(machine, io, wait_most_ns);
+            budget.after_step(machine);
         }
     }
 
@@ -1371,7 +1775,7 @@ mod net {
         kept: HashMap<u32, blaze_own::Vec<u8, SharedAlloc<'static>>>,
         /// The records' driver for reservations, made at the first.
         disk: Option<blaze_core::Native>,
-        /// The sources store's folder as the machine names it (`<home>/.blaze/v2/sources`).
+        /// The sources store's folder as the machine names it (`<home>/.blaze/sources`).
         sources: std::string::String,
         /// `SSL_CERT_FILE` and `SSL_CERT_DIR` as the command was given them (rule 75).
         cert_file: Option<std::ffi::OsString>,
@@ -1670,41 +2074,45 @@ mod net {
             let tag = Tag((u64::from(process::id()) << 32) | u64::from(unit));
             let (mut reserve, first) = Reserve::new(name, room, tag);
             let mut done = ask_disk(disk, first);
-            loop {
+            let mut pending_mapping = None;
+            let mut notify_write_err = false;
+            let outcome = loop {
                 let Some(answer) = done else {
-                    return Reserved::Unkept(StoreFailure::Io);
+                    break Reserved::Unkept(StoreFailure::Io);
                 };
                 match reserve.answer(answer) {
                     Ok(Next::Write(mut mapping)) => match write(&body, Ok(mapping.bytes_mut())) {
                         Some(len) => match reserve.finish(mapping, len) {
                             Ok(effect) => done = ask_disk(disk, effect),
-                            Err(_) => return Reserved::Unkept(StoreFailure::Io),
+                            Err(_) => break Reserved::Unkept(StoreFailure::Io),
                         },
                         None => {
-                            if let Some(effect) = reserve.abandon(Some(mapping)) {
-                                _ = ask_disk(disk, effect);
-                            }
-                            return Reserved::Abandoned;
+                            pending_mapping = Some(mapping);
+                            break Reserved::Abandoned;
                         }
                     },
                     Ok(Next::Ask(effect)) => done = ask_disk(disk, effect),
-                    Ok(Next::Stored) => return Reserved::Kept,
-                    Ok(Next::Abandoned) => return Reserved::Abandoned,
+                    Ok(Next::Stored) => break Reserved::Kept,
+                    Ok(Next::Abandoned) => break Reserved::Abandoned,
                     Err(_) => {
-                        let mapped = reserve.step() != Reserving::Mapping;
-                        if let Some(effect) = reserve.abandon(None) {
-                            _ = ask_disk(disk, effect);
+                        if reserve.step() == Reserving::Mapping {
+                            notify_write_err = true;
+                            break Reserved::Abandoned;
                         }
-                        return match mapped {
-                            false => {
-                                _ = write(&body, Err(StoreFailure::Io));
-                                Reserved::Abandoned
-                            }
-                            true => Reserved::Unkept(StoreFailure::Io),
-                        };
+                        break Reserved::Unkept(StoreFailure::Io);
                     }
                 }
+            };
+            // Single cleanup exit (Stage-1-safe until Stage-2 enables `defer` in `blaze-cli`):
+            // `Reserve::abandon` returns `None` once `Stored`/`Abandoned`, otherwise drops any held
+            // mapping and unlinks the `.part-<tag>` scratch file on every abnormal exit.
+            if let Some(effect) = reserve.abandon(pending_mapping) {
+                _ = ask_disk(disk, effect);
             }
+            if notify_write_err {
+                _ = write(&body, Err(StoreFailure::Io));
+            }
+            outcome
         }
     }
 

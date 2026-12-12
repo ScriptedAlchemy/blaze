@@ -17,6 +17,7 @@ doctest = false
 blaze-core.workspace = true
 blaze-format.workspace = true
 blaze-hash.workspace = true
+blaze-hex.workspace = true
 blaze-ids.workspace = true
 # Integer conversions that say what they do, in place of `try_from(..).unwrap_or(..)`.
 blaze-int.workspace = true
@@ -24,7 +25,7 @@ blaze-keyed.workspace = true
 blaze-machine.workspace = true
 blaze-mem.workspace = true
 blaze-own.workspace = true
-libc.workspace = true
+blaze-sys.workspace = true
 # `store.json`, read as JSON into its typed value.
 blaze-data.workspace = true
 blaze-json.workspace = true

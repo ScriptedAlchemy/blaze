@@ -1,4 +1,4 @@
-//! blaze's constant evaluator (docs/v2/plan/design/consteval.md): the values the language
+//! blaze's constant evaluator (docs/plan/design/consteval.md): the values the language
 //! requires at compile time (`const` items, `static` initialisers, array lengths and const
 //! generic arguments, enum discriminants, inline `const` blocks) and the `const fn` calls in
 //! them.
@@ -10,7 +10,7 @@
 //! ([`ConstRecord`]), keyed from text before the work ([`RecordKey`]).
 //!
 //! Every entry point is a pure function of its inputs that returns its result or the record
-//! it lacks ([`Outcome::Need`]; docs/v2/plan/design/bottom.md, section 2): the driver gets it
+//! it lacks ([`Outcome::Need`]; docs/plan/design/bottom.md, section 2): the driver gets it
 //! and enters again from the top. [`Settle`] is the sans-IO loop a driver runs for that, which
 //! names a cycle between constants.
 //!
@@ -133,6 +133,10 @@ pub struct Typed<'b> {
     /// Structural union pattern bindings (`UnionPat::Variant` / `UnionPat::Residual`), sorted by
     /// pattern id.
     pub union_pats: (&'b [PatId], &'b [UnionPat]),
+    /// An expression whose rows in `adjusts` are skipped during evaluation (e.g. a `const { .. }`
+    /// block or promoted autoref/index base whose adjustments belong to its enclosing expression
+    /// in the owner's body, so one immutable `Checked` is shared across all roots of the owner).
+    pub skip_adjusts: Option<ExprId>,
 }
 
 impl<'b> Typed<'b> {
@@ -156,7 +160,20 @@ impl<'b> Typed<'b> {
             default_fields: (checked.default_fields.column::<0>(), checked.default_fields.column::<1>(), checked.default_fields.column::<2>()),
             fru_fields: (checked.fru_fields.column::<0>(), checked.fru_fields.column::<1>(), checked.fru_fields.column::<2>()),
             union_pats: (checked.union_pats.column::<0>(), checked.union_pats.column::<1>()),
+            skip_adjusts: None,
         }
+    }
+
+    /// The index range of `e`'s rows in `self.adjusts`, empty when `self.skip_adjusts == Some(e)`.
+    #[inline]
+    pub fn adjust_rows(&self, e: ExprId) -> core::ops::Range<usize> {
+        if self.skip_adjusts == Some(e) {
+            return 0..0;
+        }
+        let col = self.adjusts.0;
+        let lo = col.partition_point(|&k| k < e);
+        let hi = col.partition_point(|&k| k <= e);
+        lo..hi
     }
 }
 
@@ -256,6 +273,14 @@ pub trait ConstWorld: LayoutFacts {
     fn entered_body(&self, _item: ItemKey) {}
     /// What a call of fn item `item` does.
     fn fn_kind(&self, item: ItemKey) -> FnKind;
+    /// Checks `#[rustc_const_unstable]` stability when `caller` calls `callee` in const-eval.
+    /// Returns `Some(feature)` when `callee` is `#[rustc_const_unstable(feature = ..)]` and
+    /// `caller` does not enable that feature (via `#![feature(..)]`,
+    /// `#[rustc_allow_const_fn_unstable(..)]`, or `staged_api`). Mirrors `World::const_call`
+    /// in `blaze-typeck` so check-time and eval-time enforce the exact same stability gate.
+    fn const_unstable_denied(&self, _caller: ItemKey, _callee: ItemKey) -> Option<blaze_typeck::Name> {
+        None
+    }
     /// The item that runs for an associated fn or const at ground arguments `args` (impl
     /// selection: `blaze_typeck::resolve_instance`); an inherent item resolves to itself.
     fn resolve(&self, item: ItemKey, args: List, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<(ItemKey, List)> {

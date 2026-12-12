@@ -101,6 +101,7 @@ impl Types for Names<'_> {
         enum Step {
             Visit(TypeId),
             FinishRef(Mutbl),
+            FinishOutRef,
             FinishPtr(Mutbl),
             FinishTuple(usize),
             FinishArray(u64),
@@ -135,6 +136,11 @@ impl Types for Names<'_> {
                             work.push(Step::Visit(inner));
                             continue;
                         }
+                        TypeRef::OutRef { inner, .. } => {
+                            work.push(Step::FinishOutRef);
+                            work.push(Step::Visit(inner));
+                            continue;
+                        }
                         TypeRef::Ptr { mutbl, inner } => {
                             work.push(Step::FinishPtr(mutbl));
                             work.push(Step::Visit(inner));
@@ -161,35 +167,46 @@ impl Types for Names<'_> {
                             continue;
                         }
                         TypeRef::Never => PNode::Never,
-                        // A fn pointer (not C-variadic): the inputs, then the output last (unit when none
-                        // is written), its header as blaze-ladder's front reads one (`extern` alone is
-                        // "C", a written ABI by its name).
-                        TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic: false } => {
+                        // `[unsafe] [extern "abi"] fn(A, B) -> R`: the inputs, then the output last (unit when none is
+                        // written), as blaze-ladder's front reads one (`front2/types.rs`).
+                        TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, .. } => {
                             let abi = match (abi, extern_) {
                                 (None, false) => blaze_typeck::Abi::Rust,
                                 (None, true) => blaze_typeck::Abi::C,
                                 (Some(at), _) => {
                                     let written = v.text_at(at)?;
-                                    let name = written.trim().strip_prefix('"').and_then(|t| t.strip_suffix('"')).ok_or(refuse("an ABI that is no plain string"))?;
+                                    let name = written
+                                        .trim()
+                                        .strip_prefix('"')
+                                        .and_then(|t| t.strip_suffix('"'))
+                                        .ok_or(refuse("an ABI that is no plain string"))?;
                                     blaze_typeck::Abi::of_name(name).ok_or(refuse("an ABI name the pinned nightly does not have"))?
                                 }
                             };
                             let safety = if unsafety { blaze_typeck::Safety::Unsafe } else { blaze_typeck::Safety::Safe };
-                            let header = blaze_typeck::FnPtrHeader { abi, safety, c_variadic: false };
+                            let header = blaze_typeck::FnPtrHeader { abi, safety, c_variadic: variadic };
                             let rows = v.rows(params)?;
+                            let mut named = 0usize;
                             for &n in rows {
                                 let p = Param::decode(n)?;
+                                if p.variadic {
+                                    continue;
+                                }
                                 if p.ty.is_none() {
                                     return Err(refuse("a fn pointer parameter with no type"));
                                 }
+                                named += 1;
                             }
-                            let count = rows.len() + usize::from(ret.is_some());
+                            let count = named + usize::from(ret.is_some());
                             work.push(Step::FinishFnPtr { count, has_ret: ret.is_some(), header });
                             if let Some(r) = ret {
                                 work.push(Step::Visit(r));
                             }
                             for &n in rows.iter().rev() {
                                 let p = Param::decode(n)?;
+                                if p.variadic {
+                                    continue;
+                                }
                                 let pt = p.ty.ok_or(refuse("a fn pointer parameter with no type"))?;
                                 work.push(Step::Visit(pt));
                             }
@@ -202,6 +219,10 @@ impl Types for Names<'_> {
                 Step::FinishRef(mutbl) => {
                     let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
                     vals.push(tys.intern(PNode::Ref(mutbl, inner))?);
+                }
+                Step::FinishOutRef => {
+                    let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
+                    vals.push(tys.intern(PNode::OutRef(inner))?);
                 }
                 Step::FinishPtr(mutbl) => {
                     let inner = vals.pop().ok_or(refuse("type stack underflow"))?;
@@ -353,6 +374,14 @@ pub struct World {
     /// Whether [`TypeNames::field_name`](blaze_build::type_name::TypeNames::field_name) answers
     /// (default `true`); `false` stands for a world that holds no field text.
     pub field_names_known: bool,
+    /// `#[rustc_const_unstable(feature = .., implied_by = ..)]` gates on callees.
+    const_unstable: Vec<(ItemKey, Name, Option<Name>)>,
+    /// `#[rustc_allow_const_fn_unstable(..)]` allowances on caller bodies.
+    allow_const_fn_unstable: Vec<(ItemKey, Name)>,
+    /// Crate-level `#![feature(..)]` names enabled in this world.
+    crate_features: Vec<Name>,
+    /// Whether this fixture crate enables `#![feature(staged_api)]`.
+    staged_api: bool,
 }
 
 /// A const or a static.
@@ -422,6 +451,10 @@ impl World {
             cells: Vec::new_in(heap()),
             name_texts: Vec::new_in(heap()),
             field_names_known: true,
+            const_unstable: Vec::new_in(heap()),
+            allow_const_fn_unstable: Vec::new_in(heap()),
+            crate_features: Vec::new_in(heap()),
+            staged_api: false,
         }
     }
 
@@ -441,6 +474,30 @@ impl World {
     /// ADT `adt` is core's `ManuallyDrop` (`#[lang = "manually_drop"]`) in this world.
     pub fn manually_drop_is(&mut self, adt: ItemKey) {
         self.manually_drop = Some(adt);
+    }
+
+    /// Marks `callee` with `#[rustc_const_unstable(feature = feature, implied_by = implied_by)]`.
+    pub fn set_const_unstable(&mut self, callee: ItemKey, feature: &str, implied_by: Option<&str>) {
+        self.const_unstable.retain(|(k, _, _)| *k != callee);
+        self.const_unstable.push((callee, Name::of(feature), implied_by.map(Name::of)));
+    }
+
+    /// Adds `#[rustc_allow_const_fn_unstable(feature)]` to `caller`.
+    pub fn allow_const_fn_unstable(&mut self, caller: ItemKey, feature: &str) {
+        self.allow_const_fn_unstable.push((caller, Name::of(feature)));
+    }
+
+    /// Enables `#![feature(feature)]` on this world's crate.
+    pub fn enable_feature(&mut self, feature: &str) {
+        let n = Name::of(feature);
+        if !self.crate_features.contains(&n) {
+            self.crate_features.push(n);
+        }
+    }
+
+    /// Enables or disables `#![feature(staged_api)]` on this world's crate.
+    pub fn set_staged_api(&mut self, staged_api: bool) {
+        self.staged_api = staged_api;
     }
 
     /// ADT `adt` is core's `UnsafeCell` (`#[lang = "unsafe_cell"]`) in this world: its repr
@@ -1101,6 +1158,18 @@ impl LayoutFacts for World {
     }
 }
 
+impl World {
+    fn lookup_name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        match self.name_texts.iter().find(|(n, _)| *n == name) {
+            Some((_, text)) => {
+                out(text);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// The fixture's names: an item's path is its declared name (the world is one flat module),
 /// a variant's and a named field's text the one [`World::strukt`] or [`World::enum_`] wrote.
 impl blaze_build::type_name::TypeNames for World {
@@ -1114,14 +1183,8 @@ impl blaze_build::type_name::TypeNames for World {
         }
     }
 
-    fn name_text(&self, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        match self.name_texts.iter().find(|(n, _)| *n == name) {
-            Some((_, text)) => {
-                out(text);
-                true
-            }
-            None => false,
-        }
+    fn assoc_type_name(&self, _trait: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
+        self.lookup_name_text(name, out)
     }
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
@@ -1131,7 +1194,7 @@ impl blaze_build::type_name::TypeNames for World {
         let Some(v) = row.variants.get(variant as usize) else {
             return false;
         };
-        self.name_text(v.name, out)
+        self.lookup_name_text(v.name, out)
     }
 
     fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
@@ -1150,7 +1213,7 @@ impl blaze_build::type_name::TypeNames for World {
         let Some(f) = row.fields.get((v.fields.start + field) as usize) else {
             return false;
         };
-        self.name_text(f.name, out)
+        self.lookup_name_text(f.name, out)
     }
 }
 
@@ -1161,6 +1224,19 @@ impl ConstWorld for World {
 
     fn fn_kind(&self, item: ItemKey) -> FnKind {
         self.kinds.iter().find(|(k, _)| *k == item).map_or(FnKind::NotConst, |&(_, f)| f)
+    }
+
+    fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<Name> {
+        let &(_, feat, implied) = self.const_unstable.iter().find(|(k, _, _)| *k == callee)?;
+        let allows_owner = self.allow_const_fn_unstable.contains(&(caller, feat))
+            || implied.is_some_and(|g| self.allow_const_fn_unstable.contains(&(caller, g)));
+        let allows_crate = self.crate_features.contains(&feat)
+            || implied.is_some_and(|g| self.crate_features.contains(&g));
+        if allows_owner || allows_crate || self.staged_api {
+            None
+        } else {
+            Some(feat)
+        }
     }
 
     fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {

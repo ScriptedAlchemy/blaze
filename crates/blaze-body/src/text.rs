@@ -61,7 +61,10 @@
 //! order of their rows.
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased};
+
+use crate::guarded::{Guarded, guard};
 use blaze_typeck::{FnPtrHeader, Name, PNode};
 use core::alloc::Allocator;
 use core::fmt::{self, Write};
@@ -153,6 +156,13 @@ pub fn print<W: Write>(body: &BodyRef<'_>, w: &mut W) -> Result<(), PrintError> 
             ConstKind::Scalar { bits } => write!(w, "scalar 0x{bits:x}")?,
             ConstKind::Bytes { .. } => {
                 write!(w, "bytes \"{}\"", blaze_hex::Hex(b.bytes(Const(c))?))?;
+            }
+            ConstKind::CStr { .. } => {
+                w.write_str("cstr \"")?;
+                for byte in b.bytes(Const(c))? {
+                    write!(w, "{byte:02x}")?;
+                }
+                w.write_str("\"")?;
             }
             ConstKind::Item { key, args } => item(w, "item", key, args)?,
             ConstKind::Promoted(i) => write!(w, "promoted {i}")?,
@@ -267,6 +277,7 @@ fn ty_node<W: Write>(w: &mut W, n: PNode) -> fmt::Result {
             list(w, l)
         }
         PNode::Ref(m, t) => write!(w, "ref {}t{}", if m == Mutbl::Mut { "mut " } else { "" }, t.0),
+        PNode::OutRef(t) => write!(w, "outref t{}", t.0),
         PNode::Ptr(m, t) => write!(w, "ptr {} t{}", if m == Mutbl::Mut { "mut" } else { "const" }, t.0),
         PNode::Array(t, n) => write!(w, "array t{} t{}", t.0, n.0),
         PNode::Slice(t) => write!(w, "slice t{}", t.0),
@@ -496,6 +507,21 @@ fn value<W: Write>(b: &BodyRef<'_>, v: Value, w: &mut W) -> Result<(), PrintErro
         Value::SizeOf(t) => write!(w, "size t{}", t.0)?,
         Value::AlignOf(t) => write!(w, "align t{}", t.0)?,
         Value::ThreadLocalAddr(c) => write!(w, "tls {c}")?,
+        Value::OffsetOf { ty, fields_start, fields_len } => {
+            write!(w, "offset_of t{} (", ty.0)?;
+            for step in 0..fields_len {
+                if step != 0 {
+                    w.write_str(", ")?;
+                }
+                let name = b.offset_of_field(fields_start, fields_len, step)?;
+                write!(w, "n{:x}", name.0)?;
+            }
+            w.write_str(")")?;
+        }
+        Value::FormatArgs { template, args } => {
+            write!(w, "format_args {template}")?;
+            ops(b, args, w)?;
+        }
     }
     Ok(())
 }
@@ -534,6 +560,11 @@ fn stmt<W: Write>(b: &BodyRef<'_>, kind: StmtKind, w: &mut W) -> Result<(), Prin
         StmtKind::Deinit(p) => {
             w.write_str("deinit ")?;
             place(b, p, w)?;
+        }
+        StmtKind::Defer(target) => write!(w, "defer {target}")?,
+        StmtKind::Assume(cond) => {
+            w.write_str("assume ")?;
+            operand(b, cond, w)?;
         }
         StmtKind::Goto(t) => write!(w, "goto {t}")?,
         StmtKind::Switch { on, cases, otherwise } => {
@@ -586,6 +617,13 @@ fn stmt<W: Write>(b: &BodyRef<'_>, kind: StmtKind, w: &mut W) -> Result<(), Prin
             unwind(u, w)?;
         }
         StmtKind::Suspend { resume, cancel } => write!(w, "suspend resume {resume} cancel {cancel}")?,
+        StmtKind::Do { operand: o, dest, resume, cancel } => {
+            w.write_str("do ")?;
+            operand(b, o, w)?;
+            w.write_str(" -> ")?;
+            place(b, dest, w)?;
+            write!(w, " resume {resume} cancel {cancel}")?;
+        }
         StmtKind::Cancelled => w.write_str("cancelled")?,
         StmtKind::Return => w.write_str("return")?,
         StmtKind::Unreachable => w.write_str("unreachable")?,
@@ -743,25 +781,33 @@ enum Row {
     Borrow { dest: Place, kind: BorrowKind, place: Place, loan: Loan, origin: Origin },
 }
 
-struct Parser<A: Allocator + Copy> {
+struct Parser<'a, A: Allocator + Copy> {
     b: BodyBuilder<A>,
-    ops: Vec<Operand, A>,
-    cases: Vec<(u128, Block), A>,
-    bytes: Vec<u8, A>,
+    ops: Guarded<'a, Vec<Operand>>,
+    cases: Guarded<'a, Vec<(u128, Block)>>,
+    bytes: Guarded<'a, Vec<u8>>,
 }
 
 /// Reads a body in the text form, its tables in `alloc`.
 pub fn parse<A: Allocator + Copy>(text: &str, alloc: A) -> Result<Body<A>, ParseError> {
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        parse_body(text, backing)
+    }
+}
+
+fn parse_body<A: Allocator + Copy>(text: &str, backing: A) -> Result<Body<A>, ParseError> using alloc: Alloc<'_> {
     let mut p = Parser {
-        b: BodyBuilder::new_in(alloc),
-        ops: Vec::new_in(alloc),
-        cases: Vec::new_in(alloc),
-        bytes: Vec::new_in(alloc),
+        b: BodyBuilder::new_in(backing),
+        ops: guard(Vec::new(), alloc),
+        cases: guard(Vec::new(), alloc),
+        bytes: guard(Vec::new(), alloc),
     };
     // Blocks first, by id, so a row may name a block written after it.
     let n = text.lines().filter(|l| is_header(l)).count();
-    let mut kinds: Vec<u8, A> = Vec::new_in(alloc);
-    kinds.resize(n, 0);
+    let mut kinds = guard(Vec::from_elem(0u8, n), alloc);
     for (i, line) in text.lines().enumerate() {
         if !is_header(line) {
             continue;
@@ -769,13 +815,13 @@ pub fn parse<A: Allocator + Copy>(text: &str, alloc: A) -> Result<Body<A>, Parse
         let mut c = Cur::new(line, i);
         let (id, kind) = header(&mut c)?;
         let blocks = n as u32;
-        let slot = kinds.get_mut(id as usize).ok_or_else(|| c.err(ParseWhat::BlockId { id, blocks }))?;
+        let slot = kinds.0.get_mut(id as usize).ok_or_else(|| c.err(ParseWhat::BlockId { id, blocks }))?;
         if *slot != 0 {
             return Err(c.err(ParseWhat::DuplicateBlock(id)));
         }
         *slot = 1 + kind.code() as u8;
     }
-    for (id, k) in kinds.iter().enumerate() {
+    for (id, k) in kinds.0.iter().enumerate() {
         match BlockKind::from_code(u32::from(*k).wrapping_sub(1)) {
             Some(kind) => {
                 p.b.new_block(kind);
@@ -805,7 +851,7 @@ pub fn parse<A: Allocator + Copy>(text: &str, alloc: A) -> Result<Body<A>, Parse
     p.b.finish().map_err(|e| ParseError { line: last as u32 + 1, col: 1, what: ParseWhat::Build(e) })
 }
 
-impl<A: Allocator + Copy> Parser<A> {
+impl<A: Allocator + Copy> Parser<'_, A> {
     fn next_id(c: &Cur<'_>, table: Table, want: u32, found: u32) -> Result<(), ParseError> {
         match want == found {
             true => Ok(()),
@@ -889,6 +935,7 @@ impl<A: Allocator + Copy> Parser<A> {
                 };
                 PNode::Ref(m, Self::ty(c)?)
             }
+            "outref" => PNode::OutRef(Self::ty(c)?),
             "ptr" => {
                 let m = match c.word() {
                     "mut" => Mutbl::Mut,
@@ -943,7 +990,7 @@ impl<A: Allocator + Copy> Parser<A> {
         Ok(n)
     }
 
-    fn decl(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> {
+    fn decl(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> using alloc: Alloc<'_> {
         let view = self.b.body().view();
         let (locals, consts, origins) = (view.locals(), view.consts(), view.origins());
         match c.word() {
@@ -979,19 +1026,21 @@ impl<A: Allocator + Copy> Parser<A> {
                 let k = c.prefixed("c")?;
                 Self::next_id(c, Table::Consts, consts, k)?;
                 c.need("=")?;
+                let mut is_cstr = false;
                 let kind = match c.word() {
                     "scalar" => {
                         c.need("0x")?;
                         Some(ConstKind::Scalar { bits: c.digits(16)? })
                     }
-                    "bytes" => {
+                    "bytes" | "cstr" => {
+                        is_cstr = c.line.get(..c.at).is_some_and(|s| s.ends_with("cstr"));
                         c.need("\"")?;
-                        self.bytes.clear();
+                        self.bytes.0.clear();
                         while !c.tight("\"") {
                             let start = c.at;
                             let pair = c.rest().as_bytes().get(..2).and_then(|h| blaze_hex::decode_array::<1>(h).ok()).map(|[byte]| byte);
                             let byte = pair.ok_or_else(|| Cur { at: start, ..*c }.err(ParseWhat::Expected("a hex byte")))?;
-                            self.bytes.push(byte);
+                            self.bytes.0.push(byte);
                             c.at += 2;
                         }
                         None
@@ -1019,7 +1068,8 @@ impl<A: Allocator + Copy> Parser<A> {
                 // Appended as written: a text may repeat a constant, and each keeps its number.
                 match kind {
                     Some(kind) => self.b.push_const(ConstDecl { kind, ty }),
-                    None => self.b.push_bytes(&self.bytes, ty),
+                    None if is_cstr => self.b.push_c_str(&self.bytes.0, ty),
+                    None => self.b.push_bytes(&self.bytes.0, ty),
                 };
             }
             "types" => {
@@ -1132,20 +1182,20 @@ impl<A: Allocator + Copy> Parser<A> {
         }
     }
 
-    fn ops(&mut self, c: &mut Cur<'_>) -> Result<Ops, ParseError> {
+    fn ops(&mut self, c: &mut Cur<'_>) -> Result<Ops, ParseError> using alloc: Alloc<'_> {
         c.need("(")?;
-        self.ops.clear();
+        self.ops.0.clear();
         if !c.eat(")") {
             loop {
                 let o = self.operand(c)?;
-                self.ops.push(o);
+                self.ops.0.push(o);
                 if c.eat(")") {
                     break;
                 }
                 c.need(",")?;
             }
         }
-        Ok(self.b.operands(&self.ops))
+        Ok(self.b.operands(&self.ops.0))
     }
 
     fn two(&mut self, c: &mut Cur<'_>) -> Result<(Operand, Operand), ParseError> {
@@ -1183,7 +1233,7 @@ impl<A: Allocator + Copy> Parser<A> {
         Self::then(c)?.ok_or_else(|| c.err(ParseWhat::Expected("then")))
     }
 
-    fn value(&mut self, c: &mut Cur<'_>, dest: Place) -> Result<Row, ParseError> {
+    fn value(&mut self, c: &mut Cur<'_>, dest: Place) -> Result<Row, ParseError> using alloc: Alloc<'_> {
         let start = *c;
         let w = c.word();
         let v = match w {
@@ -1245,6 +1295,34 @@ impl<A: Allocator + Copy> Parser<A> {
             "size" => Value::SizeOf(Self::ty(c)?),
             "align" => Value::AlignOf(Self::ty(c)?),
             "tls" => Value::ThreadLocalAddr(Const(c.prefixed("c")?)),
+            "offset_of" => {
+                let ty = Self::ty(c)?;
+                c.need("(")?;
+                let mut names: [Name; 16] = [Name(0); 16];
+                let mut count: usize = 0;
+                if !c.eat(")") {
+                    loop {
+                        let raw = u64::try_from(Self::hex(c, "n")?).map_err(|_| c.err(ParseWhat::Number))?;
+                        if let Some(slot) = names.get_mut(count) {
+                            *slot = Name(raw);
+                            count += 1;
+                        } else {
+                            return Err(c.err(ParseWhat::Number));
+                        }
+                        if c.eat(")") {
+                            break;
+                        }
+                        c.need(",")?;
+                    }
+                }
+                let (fields_start, fields_len) = self.b.new_offset_of_fields(names.get(..count).unwrap_or(&[]));
+                Value::OffsetOf { ty, fields_start, fields_len }
+            }
+            "format_args" => {
+                let template = c.num()?;
+                let args = self.ops(c)?;
+                Value::FormatArgs { template, args }
+            }
             _ => {
                 if let Some(op) = BinOp::from_name(w) {
                     let (lhs, rhs) = self.two(c)?;
@@ -1278,7 +1356,7 @@ impl<A: Allocator + Copy> Parser<A> {
         k.ok_or_else(|| c.err(ParseWhat::Expected("an assert kind")))
     }
 
-    fn row(&mut self, c: &mut Cur<'_>) -> Result<Row, ParseError> {
+    fn row(&mut self, c: &mut Cur<'_>) -> Result<Row, ParseError> using alloc: Alloc<'_> {
         c.ws();
         if c.rest().starts_with('_') {
             let dest = self.place(c)?;
@@ -1298,25 +1376,27 @@ impl<A: Allocator + Copy> Parser<A> {
                 StmtKind::SetDiscriminant { place, variant: c.num()? }
             }
             "deinit" => StmtKind::Deinit(self.place(c)?),
+            "defer" => StmtKind::Defer(Self::block(c)?),
+            "assume" => StmtKind::Assume(self.operand(c)?),
             "goto" => StmtKind::Goto(Self::block(c)?),
             "switch" => {
                 let on = self.operand(c)?;
                 c.need("[")?;
-                self.cases.clear();
+                self.cases.0.clear();
                 if !c.eat("]") {
                     loop {
                         c.ws();
                         let v = c.digits(10)?;
                         c.need("->")?;
                         let t = Self::block(c)?;
-                        self.cases.push((v, t));
+                        self.cases.0.push((v, t));
                         if c.eat("]") {
                             break;
                         }
                         c.need(",")?;
                     }
                 }
-                let cases = self.b.cases(&self.cases);
+                let cases = self.b.cases(&self.cases.0);
                 if !c.keyword("else") {
                     return Err(c.err(ParseWhat::Expected("else")));
                 }
@@ -1368,6 +1448,19 @@ impl<A: Allocator + Copy> Parser<A> {
                 }
                 StmtKind::Suspend { resume, cancel: Self::block(c)? }
             }
+            "do" => {
+                let operand = self.operand(c)?;
+                c.need("->")?;
+                let dest = self.place(c)?;
+                if !c.keyword("resume") {
+                    return Err(c.err(ParseWhat::Expected("resume")));
+                }
+                let resume = Self::block(c)?;
+                if !c.keyword("cancel") {
+                    return Err(c.err(ParseWhat::Expected("cancel")));
+                }
+                StmtKind::Do { operand, dest, resume, cancel: Self::block(c)? }
+            }
             "cancelled" => StmtKind::Cancelled,
             "return" => StmtKind::Return,
             "unreachable" => StmtKind::Unreachable,
@@ -1396,7 +1489,7 @@ impl<A: Allocator + Copy> Parser<A> {
         Ok(Row::Kind(k))
     }
 
-    fn stmt(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> {
+    fn stmt(&mut self, c: &mut Cur<'_>) -> Result<(), ParseError> using alloc: Alloc<'_> {
         let row = self.row(c)?;
         let span = match c.eat("@") {
             true => {

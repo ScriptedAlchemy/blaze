@@ -50,6 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # shellcheck disable=SC2016
           input=$(timeout 10 jq -nc \
             --arg repository "$GITHUB_REPOSITORY" --arg event_name "$GITHUB_EVENT_NAME" \
             --arg event_file "$GITHUB_EVENT_PATH" --arg workflow_sha "$GITHUB_SHA" \
@@ -82,6 +83,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ needs.prepare.outputs.plan }}
         run: |
+          # shellcheck disable=SC2016
           input=$(timeout 10 jq -nc --argjson plan "$PLAN" --arg work "$RUNNER_TEMP/fmt-work" \
             --arg out "$RUNNER_TEMP/fmt-evidence" --arg outputs "$GITHUB_OUTPUT" \
             '{kind:"fmt-run",plan:$plan,work:$work,out:$out,outputs:$outputs,token_env:"GH_TOKEN"}')

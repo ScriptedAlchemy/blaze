@@ -19,15 +19,23 @@
 //!   `verify_theorem`): universe-stratified typing (`Sort u : Sort (u + 1)`), impredicative `Prop`
 //!   (`IMax`), and transitive axiom auditing against an allowlist (catching `sorryAx` and rogue
 //!   axioms).
-//! - **Lean 4 `.export` certificate loader** (`load_export`): parses standard line-based Lean 4
-//!   kernel export certificates (`#NS`, `#NI`, `#US`, `#UM`, `#UIM`, `#UP`, `#EV`, `#ES`, `#EC`,
-//!   `#EA`, `#EL`, `#EP`, `#EZ`, `#EJ`, `#AX`, `#DEF`, `#THM`, `#QUOT`) and type-checks every
-//!   declaration directly in Rust with zero external Lean installation.
+//! - **Lean 4 `.export` certificate loader & exporter** (`load_export`, `export_env`,
+//!   `export_theorem_cert`): parses and emits standard line-based Lean 4 kernel export
+//!   certificates (`#NS`, `#NI`, `#US`, `#UM`, `#UIM`, `#UP`, `#EV`, `#ES`, `#EC`, `#EA`, `#EL`,
+//!   `#EP`, `#EZ`, `#EJ`, `#ELN`, `#ELS`, `#IND`, `#CTOR`, `#REC`, `#AX`, `#DEF`, `#THM`,
+//!   `#QUOT`) and type-checks every declaration directly in Rust with zero external Lean
+//!   installation.
 
+use core::borrow::Borrow;
+use core::cmp::Ordering;
 use core::fmt;
+use core::ops::Range;
 
 use blaze_int::{Int, idx, len32};
+use blaze_own::cap::{String, Vec};
 use blaze_own::{ABTreeMap, ABTreeSet, AString, AVec, Alloc};
+
+use crate::guarded::{Guarded, guard};
 
 /// Default allowed classical axioms for [`KernelEnv::verify_theorem`].
 ///
@@ -380,21 +388,51 @@ enum SubstOp {
     AbstractFVar { target_fvar: u32 },
 }
 
+struct InternedName<'a>(Guarded<'a, String>);
+
+impl Borrow<str> for InternedName<'_> {
+    fn borrow(&self) -> &str {
+        self.0.0.as_str()
+    }
+}
+
+impl PartialEq for InternedName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for InternedName<'_> {}
+
+impl PartialOrd for InternedName<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for InternedName<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.0.as_str().cmp(other.0.0.as_str())
+    }
+}
+
 /// Self-contained Lean 4 Dependent Type Theory kernel environment and arena.
 pub struct KernelEnv<'a> {
     alloc: Alloc<'a>,
-    names: AVec<'a, AString<'a>>,
-    name_intern: ABTreeMap<'a, AString<'a>, NameId>,
-    levels: AVec<'a, Level>,
+    name_ranges: Guarded<'a, Vec<Range<usize>>>,
+    name_text: Guarded<'a, String>,
+    name_intern: ABTreeMap<'a, InternedName<'a>, NameId>,
+    levels: Guarded<'a, Vec<Level>>,
     level_intern: ABTreeMap<'a, Level, LevelId>,
-    level_lists: AVec<'a, LevelId>,
+    level_lists: Guarded<'a, Vec<LevelId>>,
     level_list_intern_1: ABTreeMap<'a, LevelId, LevelRange>,
     level_list_intern_2: ABTreeMap<'a, (LevelId, LevelId), LevelRange>,
-    name_lists: AVec<'a, NameId>,
-    rec_rules: AVec<'a, RecRule>,
-    exprs: AVec<'a, Expr>,
+    name_lists: Guarded<'a, Vec<NameId>>,
+    rec_rules: Guarded<'a, Vec<RecRule>>,
+    exprs: Guarded<'a, Vec<Expr>>,
     expr_intern: ABTreeMap<'a, Expr, ExprId>,
     decls: ABTreeMap<'a, NameId, StoredDecl>,
+    decl_order: Guarded<'a, Vec<NameId>>,
     next_fvar: u32,
     next_def_height: u32,
     max_depth: u32,
@@ -405,26 +443,30 @@ pub struct KernelEnv<'a> {
 impl<'a> KernelEnv<'a> {
     /// Create a fresh empty kernel environment backed by `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        let mut levels = AVec::new_in(alloc);
+        let mut levels = guard(Vec::new(), alloc);
         let mut level_intern = ABTreeMap::new_in(alloc);
-        levels.push(Level::Zero);
+        with alloc = alloc {
+            levels.0.push(Level::Zero);
+        }
         let zero_level = LevelId(0);
         level_intern.insert(Level::Zero, zero_level);
 
         let mut env = Self {
             alloc,
-            names: AVec::new_in(alloc),
+            name_ranges: guard(Vec::new(), alloc),
+            name_text: guard(String::new(), alloc),
             name_intern: ABTreeMap::new_in(alloc),
             levels,
             level_intern,
-            level_lists: AVec::new_in(alloc),
+            level_lists: guard(Vec::new(), alloc),
             level_list_intern_1: ABTreeMap::new_in(alloc),
             level_list_intern_2: ABTreeMap::new_in(alloc),
-            name_lists: AVec::new_in(alloc),
-            rec_rules: AVec::new_in(alloc),
-            exprs: AVec::new_in(alloc),
+            name_lists: guard(Vec::new(), alloc),
+            rec_rules: guard(Vec::new(), alloc),
+            exprs: guard(Vec::new(), alloc),
             expr_intern: ABTreeMap::new_in(alloc),
             decls: ABTreeMap::new_in(alloc),
+            decl_order: guard(Vec::new(), alloc),
             next_fvar: 0,
             next_def_height: 1,
             max_depth: DEFAULT_MAX_DEPTH,
@@ -468,11 +510,14 @@ impl<'a> KernelEnv<'a> {
         if let Some(&id) = self.name_intern.get(name) {
             return id;
         }
-        let id = NameId(len32(self.names.len()).unwrap_or_else(|e| e.stop()));
-        let owned = AString::from_str_in(name, self.alloc);
-        let key = AString::from_str_in(name, self.alloc);
-        self.names.push(owned);
-        self.name_intern.insert(key, id);
+        let id = NameId(len32(self.name_ranges.0.len()).unwrap_or_else(|e| e.stop()));
+        let start = self.name_text.0.len();
+        with alloc = self.alloc {
+            self.name_text.0.push_str(name);
+            self.name_ranges.0.push(start..self.name_text.0.len());
+            let key = InternedName(guard(String::from_str(name), alloc));
+            self.name_intern.insert(key, id);
+        }
         id
     }
 
@@ -484,7 +529,7 @@ impl<'a> KernelEnv<'a> {
     /// Borrow the string representation of `id`.
     #[inline]
     pub fn name_str(&self, id: NameId) -> &str {
-        self.names[idx(id.0)].as_str()
+        &self.name_text.0.as_str()[self.name_ranges.0[idx(id.0)].clone()]
     }
 
     // -------------------------------------------------------------------------
@@ -500,15 +545,17 @@ impl<'a> KernelEnv<'a> {
     /// Inspect the [`Level`] stored at `id`.
     #[inline]
     pub fn level(&self, id: LevelId) -> Level {
-        self.levels[idx(id.0)]
+        self.levels.0[idx(id.0)]
     }
 
     fn intern_level(&mut self, lvl: Level) -> LevelId {
         if let Some(&id) = self.level_intern.get(&lvl) {
             return id;
         }
-        let id = LevelId(len32(self.levels.len()).unwrap_or_else(|e| e.stop()));
-        self.levels.push(lvl);
+        let id = LevelId(len32(self.levels.0.len()).unwrap_or_else(|e| e.stop()));
+        with alloc = self.alloc {
+            self.levels.0.push(lvl);
+        }
         self.level_intern.insert(lvl, id);
         id
     }
@@ -828,7 +875,7 @@ impl<'a> KernelEnv<'a> {
     /// Inspect the [`Expr`] node stored at `id`.
     #[inline]
     pub fn expr(&self, id: ExprId) -> Expr {
-        self.exprs[idx(id.0)]
+        self.exprs.0[idx(id.0)]
     }
 
     /// Return the universe level arguments slice referenced by a [`LevelRange`].
@@ -836,21 +883,21 @@ impl<'a> KernelEnv<'a> {
     pub fn const_levels(&self, range: LevelRange) -> &[LevelId] {
         let start = idx(range.start);
         let end = start + idx(range.len);
-        &self.level_lists[start..end]
+        &self.level_lists.0[start..end]
     }
 
     #[inline]
     fn name_slice(&self, range: NameRange) -> &[NameId] {
         let start = idx(range.start);
         let end = start + idx(range.len);
-        &self.name_lists[start..end]
+        &self.name_lists.0[start..end]
     }
 
     #[inline]
     fn rule_slice(&self, range: RuleRange) -> &[RecRule] {
         let start = idx(range.start);
         let end = start + idx(range.len);
-        &self.rec_rules[start..end]
+        &self.rec_rules.0[start..end]
     }
 
     fn push_level_range(&mut self, lvls: &[LevelId]) -> LevelRange {
@@ -860,8 +907,10 @@ impl<'a> KernelEnv<'a> {
                 if let Some(&r) = self.level_list_intern_1.get(&l0) {
                     return r;
                 }
-                let start = len32(self.level_lists.len()).unwrap_or_else(|e| e.stop());
-                self.level_lists.push(l0);
+                let start = len32(self.level_lists.0.len()).unwrap_or_else(|e| e.stop());
+                with alloc = self.alloc {
+                    self.level_lists.0.push(l0);
+                }
                 let r = LevelRange { start, len: 1 };
                 self.level_list_intern_1.insert(l0, r);
                 r
@@ -870,22 +919,24 @@ impl<'a> KernelEnv<'a> {
                 if let Some(&r) = self.level_list_intern_2.get(&(l0, l1)) {
                     return r;
                 }
-                let start = len32(self.level_lists.len()).unwrap_or_else(|e| e.stop());
-                self.level_lists.push(l0);
-                self.level_lists.push(l1);
+                let start = len32(self.level_lists.0.len()).unwrap_or_else(|e| e.stop());
+                with alloc = self.alloc {
+                    self.level_lists.0.push(l0);
+                    self.level_lists.0.push(l1);
+                }
                 let r = LevelRange { start, len: 2 };
                 self.level_list_intern_2.insert((l0, l1), r);
                 r
             }
             _ => {
-                if let Some(pos) = self.level_lists.as_slice().windows(lvls.len()).position(|w| w == lvls) {
+                if let Some(pos) = self.level_lists.0.as_slice().windows(lvls.len()).position(|w| w == lvls) {
                     let start = len32(pos).unwrap_or_else(|e| e.stop());
                     let len = len32(lvls.len()).unwrap_or_else(|e| e.stop());
                     return LevelRange { start, len };
                 }
-                let start = len32(self.level_lists.len()).unwrap_or_else(|e| e.stop());
-                for &l in lvls {
-                    self.level_lists.push(l);
+                let start = len32(self.level_lists.0.len()).unwrap_or_else(|e| e.stop());
+                with alloc = self.alloc {
+                    self.level_lists.0.extend_from_slice(lvls);
                 }
                 let len = len32(lvls.len()).unwrap_or_else(|e| e.stop());
                 LevelRange { start, len }
@@ -897,9 +948,9 @@ impl<'a> KernelEnv<'a> {
         if names.is_empty() {
             return NameRange { start: 0, len: 0 };
         }
-        let start = len32(self.name_lists.len()).unwrap_or_else(|e| e.stop());
-        for &n in names {
-            self.name_lists.push(n);
+        let start = len32(self.name_lists.0.len()).unwrap_or_else(|e| e.stop());
+        with alloc = self.alloc {
+            self.name_lists.0.extend_from_slice(names);
         }
         let len = len32(names.len()).unwrap_or_else(|e| e.stop());
         NameRange { start, len }
@@ -909,9 +960,9 @@ impl<'a> KernelEnv<'a> {
         if rules.is_empty() {
             return RuleRange { start: 0, len: 0 };
         }
-        let start = len32(self.rec_rules.len()).unwrap_or_else(|e| e.stop());
-        for &r in rules {
-            self.rec_rules.push(r);
+        let start = len32(self.rec_rules.0.len()).unwrap_or_else(|e| e.stop());
+        with alloc = self.alloc {
+            self.rec_rules.0.extend_from_slice(rules);
         }
         let len = len32(rules.len()).unwrap_or_else(|e| e.stop());
         RuleRange { start, len }
@@ -921,8 +972,10 @@ impl<'a> KernelEnv<'a> {
         if let Some(&id) = self.expr_intern.get(&e) {
             return id;
         }
-        let id = ExprId(len32(self.exprs.len()).unwrap_or_else(|e| e.stop()));
-        self.exprs.push(e);
+        let id = ExprId(len32(self.exprs.0.len()).unwrap_or_else(|e| e.stop()));
+        with alloc = self.alloc {
+            self.exprs.0.push(e);
+        }
         self.expr_intern.insert(e, id);
         id
     }
@@ -1171,17 +1224,22 @@ impl<'a> KernelEnv<'a> {
                 if levels.len == 0 {
                     return Ok(expr);
                 }
-                let mut new_lvls = AVec::with_capacity_in(idx(levels.len), self.alloc);
-                let mut changed = false;
-                for i in 0..levels.len {
-                    let old = self.level_lists[idx(levels.start) + idx(i)];
-                    let new = self.subst_level(old, params, args);
-                    if new != old {
-                        changed = true;
+                let alloc = self.alloc;
+                with alloc = alloc {
+                    let mut new_lvls = Vec::with_capacity(idx(levels.len));
+                    let mut changed = false;
+                    for i in 0..levels.len {
+                        let old = self.level_lists.0[idx(levels.start) + idx(i)];
+                        let new = self.subst_level(old, params, args);
+                        if new != old {
+                            changed = true;
+                        }
+                        new_lvls.push(new);
                     }
-                    new_lvls.push(new);
+                    let result = if !changed { expr } else { self.mk_const(name, new_lvls.as_slice()) };
+                    new_lvls.free();
+                    Ok(result)
                 }
-                if !changed { Ok(expr) } else { Ok(self.mk_const(name, new_lvls.as_slice())) }
             }
             Expr::App(f, a) => {
                 let f2 = self.instantiate_levels_rec(f, params, args, depth + 1, budget)?;
@@ -1226,11 +1284,11 @@ impl<'a> KernelEnv<'a> {
         if param_range.len == 0 {
             return Ok(expr);
         }
-        let mut params = AVec::with_capacity_in(idx(param_range.len), self.alloc);
-        params.extend_from_slice(self.name_slice(param_range));
-        let mut args = AVec::with_capacity_in(idx(arg_range.len), self.alloc);
-        args.extend_from_slice(self.const_levels(arg_range));
-        self.instantiate_levels_rec(expr, params.as_slice(), args.as_slice(), depth, budget)
+        with alloc = self.alloc {
+            let params = guard(Vec::from_slice(self.name_slice(param_range)), alloc);
+            let args = guard(Vec::from_slice(self.const_levels(arg_range)), alloc);
+            self.instantiate_levels_rec(expr, params.0.as_slice(), args.0.as_slice(), depth, budget)
+        }
     }
 
     /// Check that `expr` has no unbound de Bruijn variables and all universe parameters
@@ -1336,14 +1394,16 @@ impl<'a> KernelEnv<'a> {
     // -------------------------------------------------------------------------
 
     /// Unpack an application spine `(((head a_0) a_1) ... a_{n-1})` into `(head, [a_0, ..., a_{n-1}])`.
-    fn unpack_app_spine(&self, mut e: ExprId) -> (ExprId, AVec<'a, ExprId>) {
-        let mut rev_args = AVec::new_in(self.alloc);
-        while let Expr::App(f, a) = self.expr(e) {
-            rev_args.push(a);
-            e = f;
+    fn unpack_app_spine(&self, mut e: ExprId) -> (ExprId, Guarded<'a, Vec<ExprId>>) {
+        with alloc = self.alloc {
+            let mut rev_args = guard(Vec::new(), alloc);
+            while let Expr::App(f, a) = self.expr(e) {
+                rev_args.0.push(a);
+                e = f;
+            }
+            rev_args.0.reverse();
+            (e, rev_args)
         }
-        rev_args.reverse();
-        (e, rev_args)
     }
 
     /// Reduce `e` to Weak Head Normal Form (beta, zeta, delta, iota, projection).
@@ -1363,7 +1423,8 @@ impl<'a> KernelEnv<'a> {
     ) -> Result<ExprId, KernelError> {
         loop {
             budget.tick(depth)?;
-            let (head, args) = self.unpack_app_spine(e);
+            let (head, args_storage) = self.unpack_app_spine(e);
+            let args = &args_storage.0;
             match self.expr(head) {
                 Expr::Lam { body, .. } if !args.is_empty() => {
                     // Beta-reduction.
@@ -1378,7 +1439,8 @@ impl<'a> KernelEnv<'a> {
                 Expr::Proj { struct_name, field_idx, expr: target } => {
                     // Structure projection reduction.
                     let target_whnf = self.whnf_impl(target, true, depth + 1, budget)?;
-                    let (t_head, t_args) = self.unpack_app_spine(target_whnf);
+                    let (t_head, t_args_storage) = self.unpack_app_spine(target_whnf);
+                    let t_args = &t_args_storage.0;
                     if let Expr::Const { name: ctor_name, .. } = self.expr(t_head)
                         && let Some(&StoredDecl::Ctor {
                             ind_name,
@@ -1469,7 +1531,8 @@ impl<'a> KernelEnv<'a> {
                             if self.name_str(name) == "Quot.lift" && args.len() >= 6 {
                                 let major_whnf =
                                     self.whnf_impl(args[5], true, depth + 1, budget)?;
-                                let (m_head, m_args) = self.unpack_app_spine(major_whnf);
+                                let (m_head, m_args_storage) = self.unpack_app_spine(major_whnf);
+                                let m_args = &m_args_storage.0;
                                 if let Expr::Const { name: mk_name, .. } = self.expr(m_head)
                                     && self.name_str(mk_name) == "Quot.mk"
                                     && m_args.len() >= 3
@@ -1534,7 +1597,8 @@ impl<'a> KernelEnv<'a> {
             return Ok(None);
         }
 
-        let (m_head, m_args) = self.unpack_app_spine(major_whnf);
+        let (m_head, m_args_storage) = self.unpack_app_spine(major_whnf);
+        let m_args = &m_args_storage.0;
         let Expr::Const { name: ctor_name, .. } = self.expr(m_head) else {
             return Ok(None);
         };
@@ -1779,8 +1843,10 @@ impl<'a> KernelEnv<'a> {
         depth: u32,
         budget: &mut Budget,
     ) -> Result<Option<bool>, KernelError> {
-        let (h1, args1) = self.unpack_app_spine(a);
-        let (h2, args2) = self.unpack_app_spine(b);
+        let (h1, args1_storage) = self.unpack_app_spine(a);
+        let args1 = &args1_storage.0;
+        let (h2, args2_storage) = self.unpack_app_spine(b);
+        let args2 = &args2_storage.0;
 
         let d1 = self.def_height(h1);
         let d2 = self.def_height(h2);
@@ -1794,8 +1860,8 @@ impl<'a> KernelEnv<'a> {
             ) if n1 == n2 && l1.len == l2.len => {
                 let mut ok = true;
                 for i in 0..l1.len {
-                    let u = self.level_lists[idx(l1.start) + idx(i)];
-                    let v = self.level_lists[idx(l2.start) + idx(i)];
+                    let u = self.level_lists.0[idx(l1.start) + idx(i)];
+                    let v = self.level_lists.0[idx(l2.start) + idx(i)];
                     if !self.level_eq(u, v) {
                         ok = false;
                         break;
@@ -1829,23 +1895,23 @@ impl<'a> KernelEnv<'a> {
         match (d1, d2) {
             (Some((n1, l1, lp1, v1, ht1)), Some((n2, l2, lp2, v2, ht2))) => {
                 if ht1 > ht2 {
-                    let a_unf = self.unfold_const_app(n1, l1, lp1, v1, &args1, depth + 1, budget)?;
+                    let a_unf = self.unfold_const_app(n1, l1, lp1, v1, args1.as_slice(), depth + 1, budget)?;
                     Ok(Some(self.is_def_eq_impl(a_unf, b, depth + 1, budget)?))
                 } else if ht2 > ht1 {
-                    let b_unf = self.unfold_const_app(n2, l2, lp2, v2, &args2, depth + 1, budget)?;
+                    let b_unf = self.unfold_const_app(n2, l2, lp2, v2, args2.as_slice(), depth + 1, budget)?;
                     Ok(Some(self.is_def_eq_impl(a, b_unf, depth + 1, budget)?))
                 } else {
-                    let a_unf = self.unfold_const_app(n1, l1, lp1, v1, &args1, depth + 1, budget)?;
-                    let b_unf = self.unfold_const_app(n2, l2, lp2, v2, &args2, depth + 1, budget)?;
+                    let a_unf = self.unfold_const_app(n1, l1, lp1, v1, args1.as_slice(), depth + 1, budget)?;
+                    let b_unf = self.unfold_const_app(n2, l2, lp2, v2, args2.as_slice(), depth + 1, budget)?;
                     Ok(Some(self.is_def_eq_impl(a_unf, b_unf, depth + 1, budget)?))
                 }
             }
             (Some((n1, l1, lp1, v1, _)), None) => {
-                let a_unf = self.unfold_const_app(n1, l1, lp1, v1, &args1, depth + 1, budget)?;
+                let a_unf = self.unfold_const_app(n1, l1, lp1, v1, args1.as_slice(), depth + 1, budget)?;
                 Ok(Some(self.is_def_eq_impl(a_unf, b, depth + 1, budget)?))
             }
             (None, Some((n2, l2, lp2, v2, _))) => {
-                let b_unf = self.unfold_const_app(n2, l2, lp2, v2, &args2, depth + 1, budget)?;
+                let b_unf = self.unfold_const_app(n2, l2, lp2, v2, args2.as_slice(), depth + 1, budget)?;
                 Ok(Some(self.is_def_eq_impl(a, b_unf, depth + 1, budget)?))
             }
             (None, None) => Ok(None),
@@ -2029,7 +2095,8 @@ impl<'a> KernelEnv<'a> {
     ) -> Result<ExprId, KernelError> {
         let inner_ty = self.infer_type_impl(inner, infer_only, depth + 1, budget)?;
         let inner_ty_whnf = self.whnf_impl(inner_ty, true, depth + 1, budget)?;
-        let (ind_head, ind_args) = self.unpack_app_spine(inner_ty_whnf);
+        let (ind_head, ind_args_storage) = self.unpack_app_spine(inner_ty_whnf);
+        let ind_args = &ind_args_storage.0;
 
         let Expr::Const { name: ind_name, levels: ind_levels } = self.expr(ind_head) else {
             return Err(KernelError::InvalidProjection { struct_name, field_idx });
@@ -2046,7 +2113,7 @@ impl<'a> KernelEnv<'a> {
         if ctors.len != 1 {
             return Err(KernelError::InvalidProjection { struct_name, field_idx });
         }
-        let ctor_name = self.name_lists[idx(ctors.start)];
+        let ctor_name = self.name_lists.0[idx(ctors.start)];
         let Some(&StoredDecl::Ctor {
             num_fields,
             level_params: ctor_level_params,
@@ -2136,6 +2203,9 @@ impl<'a> KernelEnv<'a> {
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
                 let lp_range = self.push_name_range(level_params.as_slice());
                 self.decls.insert(name, StoredDecl::Axiom { level_params: lp_range, ty });
+                with alloc = self.alloc {
+                    self.decl_order.0.push(name);
+                }
                 Ok(())
             }
             Decl::Def { name, level_params, ty, value, is_theorem } => {
@@ -2166,6 +2236,9 @@ impl<'a> KernelEnv<'a> {
                     name,
                     StoredDecl::Def { level_params: lp_range, ty, value, is_theorem, height },
                 );
+                with alloc = self.alloc {
+                    self.decl_order.0.push(name);
+                }
                 Ok(())
             }
             Decl::Inductive { name, level_params, num_params, ty, ctors } => {
@@ -2186,6 +2259,9 @@ impl<'a> KernelEnv<'a> {
                         ctors: ctors_range,
                     },
                 );
+                with alloc = self.alloc {
+                    self.decl_order.0.push(name);
+                }
                 Ok(())
             }
             Decl::Ctor { name, ind_name, ctor_idx, num_params, num_fields, level_params, ty } => {
@@ -2210,6 +2286,9 @@ impl<'a> KernelEnv<'a> {
                         ty,
                     },
                 );
+                with alloc = self.alloc {
+                    self.decl_order.0.push(name);
+                }
                 Ok(())
             }
             Decl::Recursor {
@@ -2266,6 +2345,9 @@ impl<'a> KernelEnv<'a> {
                         return Err(err);
                     }
                 }
+                with alloc = self.alloc {
+                    self.decl_order.0.push(name);
+                }
                 Ok(())
             }
             Decl::Quot { name, level_params, ty } => {
@@ -2277,6 +2359,9 @@ impl<'a> KernelEnv<'a> {
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
                 let lp_range = self.push_name_range(level_params.as_slice());
                 self.decls.insert(name, StoredDecl::Quot { level_params: lp_range, ty });
+                with alloc = self.alloc {
+                    self.decl_order.0.push(name);
+                }
                 Ok(())
             }
         }
@@ -2341,7 +2426,7 @@ impl<'a> KernelEnv<'a> {
                 let r = d.level_params();
                 let start = idx(r.start);
                 let len = idx(r.len);
-                &self.name_lists.as_slice()[start..start + len]
+                &self.name_lists.0.as_slice()[start..start + len]
             }
             None => &[],
         }
@@ -2354,7 +2439,7 @@ impl<'a> KernelEnv<'a> {
             Some(StoredDecl::Inductive { ctors, .. }) => {
                 let start = idx(ctors.start);
                 let len = idx(ctors.len);
-                Some(&self.name_lists.as_slice()[start..start + len])
+                Some(&self.name_lists.0.as_slice()[start..start + len])
             }
             _ => None,
         }
@@ -2389,92 +2474,94 @@ impl<'a> KernelEnv<'a> {
         name: NameId,
         allowed_axioms: &[&str],
     ) -> Result<VerifiedTheorem<'a>, KernelError> {
-        let Some(&decl) = self.decls.get(&name) else {
-            return Err(KernelError::UnknownConst(name));
-        };
-        let StoredDecl::Def { ty, value, .. } = decl else {
-            return Err(KernelError::NotATheorem(name));
-        };
-
-        let mut budget = self.budget();
-        let ty_sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
-        if !self.level_eq(ty_sort, self.zero_level) {
-            return Err(KernelError::NotAProp { name, sort: ty_sort });
-        }
-        let val_ty = self.infer_type_impl(value, false, 0, &mut budget)?;
-        if !self.is_def_eq_impl(val_ty, ty, 0, &mut budget)? {
-            return Err(KernelError::TypeMismatch { expected: ty, got: val_ty });
-        }
-
-        // Iteratively collect all transitively referenced declarations.
-        let mut visited: ABTreeSet<'a, NameId> = ABTreeSet::new_in(self.alloc);
-        let mut worklist: AVec<'a, NameId> = AVec::new_in(self.alloc);
-        let mut used_axioms: AVec<'a, NameId> = AVec::new_in(self.alloc);
-        let mut expr_stack: AVec<'a, ExprId> = AVec::new_in(self.alloc);
-
-        visited.insert(name);
-        self.collect_expr_consts(ty, &mut expr_stack, &mut worklist, &mut visited);
-        self.collect_expr_consts(value, &mut expr_stack, &mut worklist, &mut visited);
-
-        while let Some(dep) = worklist.pop() {
-            let Some(&dep_decl) = self.decls.get(&dep) else {
-                return Err(KernelError::UnknownConst(dep));
+        with alloc = self.alloc {
+            let Some(&decl) = self.decls.get(&name) else {
+                return Err(KernelError::UnknownConst(name));
             };
-            match dep_decl {
-                StoredDecl::Axiom { ty: ax_ty, .. } => {
-                    let ax_name = self.name_str(dep);
-                    if !allowed_axioms.contains(&ax_name) {
-                        return Err(KernelError::DisallowedAxiom { theorem: name, axiom: dep });
+            let StoredDecl::Def { ty, value, .. } = decl else {
+                return Err(KernelError::NotATheorem(name));
+            };
+
+            let mut budget = self.budget();
+            let ty_sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
+            if !self.level_eq(ty_sort, self.zero_level) {
+                return Err(KernelError::NotAProp { name, sort: ty_sort });
+            }
+            let val_ty = self.infer_type_impl(value, false, 0, &mut budget)?;
+            if !self.is_def_eq_impl(val_ty, ty, 0, &mut budget)? {
+                return Err(KernelError::TypeMismatch { expected: ty, got: val_ty });
+            }
+
+            // Iteratively collect all transitively referenced declarations.
+            let mut visited: ABTreeSet<'a, NameId> = ABTreeSet::new_in(self.alloc);
+            let mut worklist = guard(Vec::new(), alloc);
+            let mut used_axioms: AVec<'a, NameId> = AVec::new_in(self.alloc);
+            let mut expr_stack = guard(Vec::new(), alloc);
+
+            visited.insert(name);
+            self.collect_expr_consts(ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
+            self.collect_expr_consts(value, &mut expr_stack.0, &mut worklist.0, &mut visited);
+
+            while let Some(dep) = worklist.0.pop() {
+                let Some(&dep_decl) = self.decls.get(&dep) else {
+                    return Err(KernelError::UnknownConst(dep));
+                };
+                match dep_decl {
+                    StoredDecl::Axiom { ty: ax_ty, .. } => {
+                        let ax_name = self.name_str(dep);
+                        if !allowed_axioms.contains(&ax_name) {
+                            return Err(KernelError::DisallowedAxiom { theorem: name, axiom: dep });
+                        }
+                        used_axioms.push(dep);
+                        self.collect_expr_consts(ax_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
                     }
-                    used_axioms.push(dep);
-                    self.collect_expr_consts(ax_ty, &mut expr_stack, &mut worklist, &mut visited);
-                }
-                StoredDecl::Def { ty: d_ty, value: d_val, .. } => {
-                    self.collect_expr_consts(d_ty, &mut expr_stack, &mut worklist, &mut visited);
-                    self.collect_expr_consts(d_val, &mut expr_stack, &mut worklist, &mut visited);
-                }
-                StoredDecl::Inductive { ty: i_ty, ctors, .. } => {
-                    self.collect_expr_consts(i_ty, &mut expr_stack, &mut worklist, &mut visited);
-                    for i in 0..ctors.len {
-                        let c = self.name_lists[idx(ctors.start) + idx(i)];
-                        if visited.insert(c) {
-                            worklist.push(c);
+                    StoredDecl::Def { ty: d_ty, value: d_val, .. } => {
+                        self.collect_expr_consts(d_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
+                        self.collect_expr_consts(d_val, &mut expr_stack.0, &mut worklist.0, &mut visited);
+                    }
+                    StoredDecl::Inductive { ty: i_ty, ctors, .. } => {
+                        self.collect_expr_consts(i_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
+                        for i in 0..ctors.len {
+                            let c = self.name_lists.0[idx(ctors.start) + idx(i)];
+                            if visited.insert(c) {
+                                worklist.0.push(c);
+                            }
                         }
                     }
-                }
-                StoredDecl::Ctor { ind_name, ty: c_ty, .. } => {
-                    if visited.insert(ind_name) {
-                        worklist.push(ind_name);
+                    StoredDecl::Ctor { ind_name, ty: c_ty, .. } => {
+                        if visited.insert(ind_name) {
+                            worklist.0.push(ind_name);
+                        }
+                        self.collect_expr_consts(c_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
                     }
-                    self.collect_expr_consts(c_ty, &mut expr_stack, &mut worklist, &mut visited);
-                }
-                StoredDecl::Recursor { ind_name, ty: r_ty, rules, .. } => {
-                    if visited.insert(ind_name) {
-                        worklist.push(ind_name);
+                    StoredDecl::Recursor { ind_name, ty: r_ty, rules, .. } => {
+                        if visited.insert(ind_name) {
+                            worklist.0.push(ind_name);
+                        }
+                        self.collect_expr_consts(r_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
+                        for i in 0..rules.len {
+                            let rhs = self.rec_rules.0[idx(rules.start) + idx(i)].rhs;
+                            self.collect_expr_consts(rhs, &mut expr_stack.0, &mut worklist.0, &mut visited);
+                        }
                     }
-                    self.collect_expr_consts(r_ty, &mut expr_stack, &mut worklist, &mut visited);
-                    for i in 0..rules.len {
-                        let rhs = self.rec_rules[idx(rules.start) + idx(i)].rhs;
-                        self.collect_expr_consts(rhs, &mut expr_stack, &mut worklist, &mut visited);
+                    StoredDecl::Quot { ty: q_ty, .. } => {
+                        self.collect_expr_consts(q_ty, &mut expr_stack.0, &mut worklist.0, &mut visited);
                     }
-                }
-                StoredDecl::Quot { ty: q_ty, .. } => {
-                    self.collect_expr_consts(q_ty, &mut expr_stack, &mut worklist, &mut visited);
                 }
             }
-        }
 
-        Ok(VerifiedTheorem { name, used_axioms })
+            Ok(VerifiedTheorem { name, used_axioms })
+        }
     }
 
     /// Iterative traversal of `root` to enqueue all referenced declaration [`NameId`]s.
     fn collect_expr_consts(
         &self,
         root: ExprId,
-        stack: &mut AVec<'a, ExprId>,
-        worklist: &mut AVec<'a, NameId>,
+        stack: &mut Vec<ExprId>,
+        worklist: &mut Vec<NameId>,
         visited: &mut ABTreeSet<'a, NameId>,
-    ) {
+    ) using alloc: Alloc<'_> {
         let mut seen_exprs: ABTreeSet<'a, ExprId> = ABTreeSet::new_in(self.alloc);
         stack.clear();
         stack.push(root);
@@ -2514,7 +2601,7 @@ impl<'a> KernelEnv<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Lean 4 `.export` Certificate Loader
+    // Lean 4 `.export` Certificate Loader & Exporter
     // -------------------------------------------------------------------------
 
     /// Parse and type-check a Lean 4 line-based `.export` kernel certificate.
@@ -2523,7 +2610,7 @@ impl<'a> KernelEnv<'a> {
     /// - Names: `#NS`, `#NI`
     /// - Universe levels: `#US`, `#UM`, `#UIM`, `#UP`
     /// - Expressions: `#EV`, `#ES`, `#EC`, `#EA`, `#EL`, `#EP`, `#EZ`, `#EJ`, `#ELN`, `#ELS`
-    /// - Declarations: `#AX`, `#DEF`, `#THM`, `#QUOT`
+    /// - Declarations: `#IND`, `#CTOR`, `#REC`, `#AX`, `#DEF`, `#THM`, `#QUOT`
     pub fn load_export(&mut self, src: &str) -> Result<ExportSummary, KernelError> {
         let mut exp_names: ABTreeMap<'a, u32, NameId> = ABTreeMap::new_in(self.alloc);
         let mut exp_levels: ABTreeMap<'a, u32, LevelId> = ABTreeMap::new_in(self.alloc);
@@ -2555,8 +2642,90 @@ impl<'a> KernelEnv<'a> {
             };
 
             if first.starts_with('#') {
-                // Declaration line: `#AX`, `#DEF`, `#THM`, `#QUOT`.
+                // Declaration line: `#IND`, `#CTOR`, `#REC`, `#AX`, `#DEF`, `#THM`, `#QUOT`.
                 match first {
+                    "#IND" => {
+                        let nidx = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_params = parse_u32_tok(&mut tokens, line_no)?;
+                        let ty_idx = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_ctors = parse_u32_tok(&mut tokens, line_no)?;
+                        let name = lookup_export_name(&exp_names, nidx, line_no)?;
+                        let ty = lookup_export_expr(&exp_exprs, ty_idx, line_no)?;
+                        let mut ctors = AVec::with_capacity_in(idx(num_ctors), self.alloc);
+                        for _ in 0..num_ctors {
+                            let cidx = parse_u32_tok(&mut tokens, line_no)?;
+                            ctors.push(lookup_export_name(&exp_names, cidx, line_no)?);
+                        }
+                        let level_params =
+                            parse_export_name_list(&mut tokens, &exp_names, line_no, self.alloc)?;
+                        self.check_decl(Decl::Inductive {
+                            name,
+                            level_params,
+                            num_params,
+                            ty,
+                            ctors,
+                        })?;
+                        summary.decls += 1;
+                    }
+                    "#CTOR" => {
+                        let nidx = parse_u32_tok(&mut tokens, line_no)?;
+                        let ind_nidx = parse_u32_tok(&mut tokens, line_no)?;
+                        let ctor_idx = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_params = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_fields = parse_u32_tok(&mut tokens, line_no)?;
+                        let ty_idx = parse_u32_tok(&mut tokens, line_no)?;
+                        let name = lookup_export_name(&exp_names, nidx, line_no)?;
+                        let ind_name = lookup_export_name(&exp_names, ind_nidx, line_no)?;
+                        let ty = lookup_export_expr(&exp_exprs, ty_idx, line_no)?;
+                        let level_params =
+                            parse_export_name_list(&mut tokens, &exp_names, line_no, self.alloc)?;
+                        self.check_decl(Decl::Ctor {
+                            name,
+                            ind_name,
+                            ctor_idx,
+                            num_params,
+                            num_fields,
+                            level_params,
+                            ty,
+                        })?;
+                        summary.decls += 1;
+                    }
+                    "#REC" => {
+                        let nidx = parse_u32_tok(&mut tokens, line_no)?;
+                        let ind_nidx = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_params = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_indices = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_motives = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_minors = parse_u32_tok(&mut tokens, line_no)?;
+                        let ty_idx = parse_u32_tok(&mut tokens, line_no)?;
+                        let num_rules = parse_u32_tok(&mut tokens, line_no)?;
+                        let name = lookup_export_name(&exp_names, nidx, line_no)?;
+                        let ind_name = lookup_export_name(&exp_names, ind_nidx, line_no)?;
+                        let ty = lookup_export_expr(&exp_exprs, ty_idx, line_no)?;
+                        let mut rules = AVec::with_capacity_in(idx(num_rules), self.alloc);
+                        for _ in 0..num_rules {
+                            let ctor_nidx = parse_u32_tok(&mut tokens, line_no)?;
+                            let nfields = parse_u32_tok(&mut tokens, line_no)?;
+                            let rhs_eidx = parse_u32_tok(&mut tokens, line_no)?;
+                            let ctor_name = lookup_export_name(&exp_names, ctor_nidx, line_no)?;
+                            let rhs = lookup_export_expr(&exp_exprs, rhs_eidx, line_no)?;
+                            rules.push(RecRule { ctor_name, nfields, rhs });
+                        }
+                        let level_params =
+                            parse_export_name_list(&mut tokens, &exp_names, line_no, self.alloc)?;
+                        self.check_decl(Decl::Recursor {
+                            name,
+                            ind_name,
+                            num_params,
+                            num_indices,
+                            num_motives,
+                            num_minors,
+                            level_params,
+                            ty,
+                            rules,
+                        })?;
+                        summary.decls += 1;
+                    }
                     "#AX" => {
                         let nidx = parse_u32_tok(&mut tokens, line_no)?;
                         let eidx = parse_u32_tok(&mut tokens, line_no)?;
@@ -2716,12 +2885,15 @@ impl<'a> KernelEnv<'a> {
                     "#EC" => {
                         let nidx = parse_u32_tok(&mut tokens, line_no)?;
                         let name = lookup_export_name(&exp_names, nidx, line_no)?;
-                        let mut lvls = AVec::new_in(self.alloc);
-                        for tok in tokens {
-                            let uidx = parse_u32_str(tok, line_no)?;
-                            lvls.push(lookup_export_level(&exp_levels, uidx, line_no)?);
-                        }
-                        let expr = self.mk_const(name, lvls.as_slice());
+                        let lvls = with alloc = self.alloc {
+                            let mut lvls = guard(Vec::new(), alloc);
+                            for tok in tokens {
+                                let uidx = parse_u32_str(tok, line_no)?;
+                                lvls.0.push(lookup_export_level(&exp_levels, uidx, line_no)?);
+                            }
+                            lvls
+                        };
+                        let expr = self.mk_const(name, lvls.0.as_slice());
                         exp_exprs.insert(id, expr);
                         summary.exprs += 1;
                     }
@@ -2789,17 +2961,20 @@ impl<'a> KernelEnv<'a> {
                         summary.exprs += 1;
                     }
                     "#ELS" => {
-                        let mut bytes = AVec::new_in(self.alloc);
-                        for hex_tok in tokens {
-                            let b = u8::from_str_radix(hex_tok, 16).map_err(|_| {
-                                KernelError::ExportParseError {
-                                    line: line_no,
-                                    kind: ExportParseKind::InvalidHexString,
-                                }
-                            })?;
-                            bytes.push(b);
-                        }
-                        let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| {
+                        let bytes = with alloc = self.alloc {
+                            let mut bytes = guard(Vec::new(), alloc);
+                            for hex_tok in tokens {
+                                let b = u8::from_str_radix(hex_tok, 16).map_err(|_| {
+                                    KernelError::ExportParseError {
+                                        line: line_no,
+                                        kind: ExportParseKind::InvalidHexString,
+                                    }
+                                })?;
+                                bytes.0.push(b);
+                            }
+                            bytes
+                        };
+                        let text = core::str::from_utf8(bytes.0.as_slice()).map_err(|_| {
                             KernelError::ExportParseError {
                                 line: line_no,
                                 kind: ExportParseKind::InvalidHexString,
@@ -2823,16 +2998,167 @@ impl<'a> KernelEnv<'a> {
         Ok(summary)
     }
 
-    fn join_name_str(&mut self, parent: NameId, seg: &str) -> NameId {
-        if parent.0 == 0 {
-            return self.intern_name(seg);
+    /// Serialize the entire kernel environment in canonical insertion order as a deterministic
+    /// Lean 4 `.export` certificate (header `3.0.0`, `#NS`, `#US/#UM/#UIM/#UP`,
+    /// `#EV/#ES/#EC/#EA/#EL/#EP/#EZ/#EJ/#ELN/#ELS`, and
+    /// `#IND/#CTOR/#REC/#AX/#DEF/#THM/#QUOT`).
+    pub fn export_env(&self) -> Result<AString<'a>, KernelError> {
+        let mut writer = ExportWriter::new(self);
+        for &name in self.decl_order.0.as_slice() {
+            writer.emit_decl(name)?;
         }
-        let parent_str = self.name_str(parent);
-        let mut buf = AString::with_capacity_in(parent_str.len() + 1 + seg.len(), self.alloc);
-        buf.push_str(parent_str);
-        buf.push('.');
-        buf.push_str(seg);
-        self.intern_name(buf.as_str())
+        Ok(writer.finish())
+    }
+
+    /// Serialize a self-contained Lean 4 `.export` certificate for `theorem_name`, containing the
+    /// exact transitive dependency closure of `theorem_name` in topological insertion order.
+    ///
+    /// A fresh `KernelEnv::new_in(alloc)` loading the returned certificate via `load_export` and
+    /// calling `verify_theorem` will independently re-check the theorem and all its dependencies.
+    pub fn export_theorem_cert(&self, theorem_name: NameId) -> Result<AString<'a>, KernelError> {
+        with alloc = self.alloc {
+            if !self.decls.contains_key(&theorem_name) {
+                return Err(KernelError::UnknownConst(theorem_name));
+            }
+
+            let mut needed: ABTreeSet<'a, NameId> = ABTreeSet::new_in(self.alloc);
+            let mut worklist = guard(Vec::new(), alloc);
+            let mut expr_stack = guard(Vec::new(), alloc);
+
+            needed.insert(theorem_name);
+            worklist.0.push(theorem_name);
+
+            while let Some(dep) = worklist.0.pop() {
+                let Some(&dep_decl) = self.decls.get(&dep) else {
+                    return Err(KernelError::UnknownConst(dep));
+                };
+                match dep_decl {
+                    StoredDecl::Axiom { ty, .. } | StoredDecl::Quot { ty, .. } => {
+                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
+                    }
+                    StoredDecl::Def { ty, value, .. } => {
+                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
+                        self.collect_expr_consts_for_export(value, &mut expr_stack.0, &mut worklist.0, &mut needed);
+                    }
+                    StoredDecl::Inductive { ty, ctors, .. } => {
+                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
+                        for &c in self.name_slice(ctors) {
+                            if needed.insert(c) {
+                                worklist.0.push(c);
+                            }
+                        }
+                    }
+                    StoredDecl::Ctor { ind_name, ty, .. } => {
+                        if needed.insert(ind_name) {
+                            worklist.0.push(ind_name);
+                        }
+                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
+                    }
+                    StoredDecl::Recursor { ind_name, ty, rules, .. } => {
+                        if needed.insert(ind_name) {
+                            worklist.0.push(ind_name);
+                        }
+                        self.collect_expr_consts_for_export(ty, &mut expr_stack.0, &mut worklist.0, &mut needed);
+                        for &rule in self.rule_slice(rules) {
+                            if needed.insert(rule.ctor_name) {
+                                worklist.0.push(rule.ctor_name);
+                            }
+                            self.collect_expr_consts_for_export(
+                                rule.rhs,
+                                &mut expr_stack.0,
+                                &mut worklist.0,
+                                &mut needed,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let mut writer = ExportWriter::new(self);
+            for &name in self.decl_order.0.as_slice() {
+                if needed.contains(&name) {
+                    writer.emit_decl(name)?;
+                }
+            }
+            Ok(writer.finish())
+        }
+    }
+
+    /// Iterative traversal of `root` to enqueue all referenced declarations, including `Nat` and
+    /// `String` when primitive literals appear so exported certificates are self-contained.
+    fn collect_expr_consts_for_export(
+        &self,
+        root: ExprId,
+        stack: &mut Vec<ExprId>,
+        worklist: &mut Vec<NameId>,
+        visited: &mut ABTreeSet<'a, NameId>,
+    ) using alloc: Alloc<'_> {
+        let mut seen_exprs: ABTreeSet<'a, ExprId> = ABTreeSet::new_in(self.alloc);
+        stack.clear();
+        stack.push(root);
+        while let Some(cur) = stack.pop() {
+            if !seen_exprs.insert(cur) {
+                continue;
+            }
+            match self.expr(cur) {
+                Expr::BVar(_) | Expr::Sort(_) => {}
+                Expr::Lit(Literal::Nat(_)) => {
+                    if let Some(nat_n) = self.lookup_name("Nat")
+                        && self.decls.contains_key(&nat_n)
+                        && visited.insert(nat_n)
+                    {
+                        worklist.push(nat_n);
+                    }
+                }
+                Expr::Lit(Literal::Str(_)) => {
+                    if let Some(str_n) = self.lookup_name("String")
+                        && self.decls.contains_key(&str_n)
+                        && visited.insert(str_n)
+                    {
+                        worklist.push(str_n);
+                    }
+                }
+                Expr::FVar { ty, .. } => stack.push(ty),
+                Expr::Const { name, .. } => {
+                    if visited.insert(name) {
+                        worklist.push(name);
+                    }
+                }
+                Expr::App(f, a) => {
+                    stack.push(f);
+                    stack.push(a);
+                }
+                Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
+                    stack.push(binder_ty);
+                    stack.push(body);
+                }
+                Expr::LetE { ty, val, body } => {
+                    stack.push(ty);
+                    stack.push(val);
+                    stack.push(body);
+                }
+                Expr::Proj { struct_name, expr: inner, .. } => {
+                    if visited.insert(struct_name) {
+                        worklist.push(struct_name);
+                    }
+                    stack.push(inner);
+                }
+            }
+        }
+    }
+
+    fn join_name_str(&mut self, parent: NameId, seg: &str) -> NameId {
+        with alloc = self.alloc {
+            if parent.0 == 0 {
+                return self.intern_name(seg);
+            }
+            let parent_str = self.name_str(parent);
+            let mut buf = guard(String::with_capacity(parent_str.len() + 1 + seg.len()), alloc);
+            buf.0.push_str(parent_str);
+            buf.0.push('.');
+            buf.0.push_str(seg);
+            self.intern_name(buf.0.as_str())
+        }
     }
 
     fn join_name_num(&mut self, parent: NameId, mut num: u64) -> NameId {
@@ -2852,6 +3178,516 @@ impl<'a> KernelEnv<'a> {
         let num_str = core::str::from_utf8(&digits[pos..]).unwrap_or("0");
         self.join_name_str(parent, num_str)
     }
+}
+
+/// Deterministic serializer emitting Lean 4 `.export` lines on demand in topological DAG order.
+struct ExportWriter<'env, 'a> {
+    env: &'env KernelEnv<'a>,
+    // Built directly in the public export result type.
+    out: AString<'a>,
+    name_ids: ABTreeMap<'a, &'env str, u32>,
+    name_id_cache: ABTreeMap<'a, NameId, u32>,
+    level_ids: ABTreeMap<'a, LevelId, u32>,
+    expr_ids: ABTreeMap<'a, ExprId, u32>,
+    next_name: u32,
+    next_level: u32,
+    next_expr: u32,
+}
+
+impl<'env, 'a> ExportWriter<'env, 'a> {
+    fn new(env: &'env KernelEnv<'a>) -> Self {
+        let alloc = env.alloc;
+        let mut out = AString::new_in(alloc);
+        out.push_str("3.0.0\n");
+
+        let mut name_ids = ABTreeMap::new_in(alloc);
+        name_ids.insert("", 0);
+
+        let mut name_id_cache = ABTreeMap::new_in(alloc);
+        name_id_cache.insert(NameId(0), 0);
+
+        let mut level_ids = ABTreeMap::new_in(alloc);
+        level_ids.insert(env.zero_level, 0);
+
+        Self {
+            env,
+            out,
+            name_ids,
+            name_id_cache,
+            level_ids,
+            expr_ids: ABTreeMap::new_in(alloc),
+            next_name: 1,
+            next_level: 1,
+            next_expr: 0,
+        }
+    }
+
+    fn finish(self) -> AString<'a> {
+        self.out
+    }
+
+    fn emit_name_str(&mut self, name: &'env str) -> u32 {
+        if name.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.name_ids.get(name) {
+            return id;
+        }
+        let (parent_id, seg) = match name.rsplit_once('.') {
+            Some((parent, seg)) => (self.emit_name_str(parent), seg),
+            None => (0, name),
+        };
+        let id = self.next_name;
+        self.next_name = self.next_name.saturating_add(1);
+        push_u32(&mut self.out, id);
+        self.out.push_str(" #NS ");
+        push_u32(&mut self.out, parent_id);
+        self.out.push(' ');
+        self.out.push_str(seg);
+        self.out.push('\n');
+        self.name_ids.insert(name, id);
+        id
+    }
+
+    fn emit_name(&mut self, id: NameId) -> u32 {
+        if let Some(&exp_id) = self.name_id_cache.get(&id) {
+            return exp_id;
+        }
+        let env = self.env;
+        let text = env.name_str(id);
+        let exp_id = self.emit_name_str(text);
+        self.name_id_cache.insert(id, exp_id);
+        exp_id
+    }
+
+    fn emit_level(&mut self, lvl: LevelId, depth: u32) -> Result<u32, KernelError> {
+        if depth > self.env.max_depth {
+            return Err(KernelError::DepthExceeded);
+        }
+        if let Some(&exp_id) = self.level_ids.get(&lvl) {
+            return Ok(exp_id);
+        }
+        let exp_id = match self.env.level(lvl) {
+            Level::Zero => 0,
+            Level::Succ(u) => {
+                let u_id = self.emit_level(u, depth + 1)?;
+                let id = self.next_level;
+                self.next_level = self.next_level.saturating_add(1);
+                push_u32(&mut self.out, id);
+                self.out.push_str(" #US ");
+                push_u32(&mut self.out, u_id);
+                self.out.push('\n');
+                id
+            }
+            Level::Max(u, v) => {
+                let u_id = self.emit_level(u, depth + 1)?;
+                let v_id = self.emit_level(v, depth + 1)?;
+                let id = self.next_level;
+                self.next_level = self.next_level.saturating_add(1);
+                push_u32(&mut self.out, id);
+                self.out.push_str(" #UM ");
+                push_u32(&mut self.out, u_id);
+                self.out.push(' ');
+                push_u32(&mut self.out, v_id);
+                self.out.push('\n');
+                id
+            }
+            Level::IMax(u, v) => {
+                let u_id = self.emit_level(u, depth + 1)?;
+                let v_id = self.emit_level(v, depth + 1)?;
+                let id = self.next_level;
+                self.next_level = self.next_level.saturating_add(1);
+                push_u32(&mut self.out, id);
+                self.out.push_str(" #UIM ");
+                push_u32(&mut self.out, u_id);
+                self.out.push(' ');
+                push_u32(&mut self.out, v_id);
+                self.out.push('\n');
+                id
+            }
+            Level::Param(p) => {
+                let p_id = self.emit_name(p);
+                let id = self.next_level;
+                self.next_level = self.next_level.saturating_add(1);
+                push_u32(&mut self.out, id);
+                self.out.push_str(" #UP ");
+                push_u32(&mut self.out, p_id);
+                self.out.push('\n');
+                id
+            }
+        };
+        self.level_ids.insert(lvl, exp_id);
+        Ok(exp_id)
+    }
+
+    fn alloc_expr_id(&mut self) -> u32 {
+        let id = self.next_expr;
+        self.next_expr = self.next_expr.saturating_add(1);
+        id
+    }
+
+    fn emit_expr(&mut self, root: ExprId) -> Result<u32, KernelError> {
+        with alloc = self.env.alloc {
+            if let Some(&id) = self.expr_ids.get(&root) {
+                return Ok(id);
+            }
+            let mut stack = guard(Vec::new(), alloc);
+            stack.0.push((root, false));
+
+            while let Some((cur, ready)) = stack.0.pop() {
+                if self.expr_ids.contains_key(&cur) {
+                    continue;
+                }
+                if !ready {
+                    stack.0.push((cur, true));
+                    match self.env.expr(cur) {
+                        Expr::BVar(_) | Expr::Sort(_) | Expr::Const { .. } | Expr::Lit(_) => {}
+                        Expr::FVar { .. } => return Err(KernelError::LooseBVar(0)),
+                        Expr::App(f, a) => {
+                            stack.0.push((a, false));
+                            stack.0.push((f, false));
+                        }
+                        Expr::Lam { binder_ty, body } | Expr::ForallE { binder_ty, body } => {
+                            stack.0.push((body, false));
+                            stack.0.push((binder_ty, false));
+                        }
+                        Expr::LetE { ty, val, body } => {
+                            stack.0.push((body, false));
+                            stack.0.push((val, false));
+                            stack.0.push((ty, false));
+                        }
+                        Expr::Proj { expr: inner, .. } => {
+                            stack.0.push((inner, false));
+                        }
+                    }
+                    continue;
+                }
+
+                let id = match self.env.expr(cur) {
+                    Expr::BVar(i) => {
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #EV ");
+                        push_u32(&mut self.out, i);
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::FVar { .. } => return Err(KernelError::LooseBVar(0)),
+                    Expr::Sort(l) => {
+                        let l_id = self.emit_level(l, 0)?;
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #ES ");
+                        push_u32(&mut self.out, l_id);
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::Const { name, levels } => {
+                        let n_id = self.emit_name(name);
+                        let mut lvl_ids = guard(Vec::with_capacity(idx(levels.len)), alloc);
+                        for &l in self.env.const_levels(levels) {
+                            lvl_ids.0.push(self.emit_level(l, 0)?);
+                        }
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #EC ");
+                        push_u32(&mut self.out, n_id);
+                        for &li in lvl_ids.0.as_slice() {
+                            self.out.push(' ');
+                            push_u32(&mut self.out, li);
+                        }
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::App(f, a) => {
+                        let f_id = self.expr_ids.get(&f).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let a_id = self.expr_ids.get(&a).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #EA ");
+                        push_u32(&mut self.out, f_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, a_id);
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::Lam { binder_ty, body } => {
+                        let t_id =
+                            self.expr_ids.get(&binder_ty).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let b_id =
+                            self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #EL #BD 0 ");
+                        push_u32(&mut self.out, t_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, b_id);
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::ForallE { binder_ty, body } => {
+                        let t_id =
+                            self.expr_ids.get(&binder_ty).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let b_id =
+                            self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #EP #BD 0 ");
+                        push_u32(&mut self.out, t_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, b_id);
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::LetE { ty, val, body } => {
+                        let t_id = self.expr_ids.get(&ty).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let v_id = self.expr_ids.get(&val).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let b_id =
+                            self.expr_ids.get(&body).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #EZ 0 ");
+                        push_u32(&mut self.out, t_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, v_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, b_id);
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::Lit(Literal::Nat(n)) => {
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #ELN ");
+                        push_u64(&mut self.out, n);
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::Lit(Literal::Str(s)) => {
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #ELS");
+                        for &b in self.env.name_str(s).as_bytes() {
+                            self.out.push(' ');
+                            push_hex_byte(&mut self.out, b);
+                        }
+                        self.out.push('\n');
+                        id
+                    }
+                    Expr::Proj { struct_name, field_idx, expr: inner } => {
+                        let s_id = self.emit_name(struct_name);
+                        let inner_id =
+                            self.expr_ids.get(&inner).copied().ok_or(KernelError::LooseBVar(0))?;
+                        let id = self.alloc_expr_id();
+                        push_u32(&mut self.out, id);
+                        self.out.push_str(" #EJ ");
+                        push_u32(&mut self.out, s_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, field_idx);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, inner_id);
+                        self.out.push('\n');
+                        id
+                    }
+                };
+                self.expr_ids.insert(cur, id);
+            }
+
+            self.expr_ids.get(&root).copied().ok_or(KernelError::LooseBVar(0))
+        }
+    }
+
+    fn emit_name_list(&mut self, range: NameRange) -> Guarded<'a, Vec<u32>> {
+        with alloc = self.env.alloc {
+            let mut ids = guard(Vec::with_capacity(idx(range.len)), alloc);
+            for &n in self.env.name_slice(range) {
+                ids.0.push(self.emit_name(n));
+            }
+            ids
+        }
+    }
+
+    fn push_trailing_ids(&mut self, ids: &[u32]) {
+        for &id in ids {
+            self.out.push(' ');
+            push_u32(&mut self.out, id);
+        }
+    }
+
+    fn emit_decl(&mut self, name: NameId) -> Result<(), KernelError> {
+        with alloc = self.env.alloc {
+            let Some(&decl) = self.env.decls.get(&name) else {
+                return Err(KernelError::UnknownConst(name));
+            };
+            match decl {
+                StoredDecl::Axiom { level_params, ty } => {
+                    let n_id = self.emit_name(name);
+                    let ty_id = self.emit_expr(ty)?;
+                    let lp_ids = self.emit_name_list(level_params);
+                    self.out.push_str("#AX ");
+                    push_u32(&mut self.out, n_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ty_id);
+                    self.push_trailing_ids(lp_ids.0.as_slice());
+                    self.out.push('\n');
+                }
+                StoredDecl::Def { level_params, ty, value, is_theorem, height } => {
+                    let n_id = self.emit_name(name);
+                    let ty_id = self.emit_expr(ty)?;
+                    let val_id = self.emit_expr(value)?;
+                    let lp_ids = self.emit_name_list(level_params);
+                    if is_theorem {
+                        self.out.push_str("#THM ");
+                        push_u32(&mut self.out, n_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, ty_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, val_id);
+                        self.push_trailing_ids(lp_ids.0.as_slice());
+                        self.out.push('\n');
+                    } else {
+                        self.out.push_str("#DEF ");
+                        push_u32(&mut self.out, n_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, ty_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, val_id);
+                        self.out.push_str(" R ");
+                        push_u32(&mut self.out, height);
+                        self.push_trailing_ids(lp_ids.0.as_slice());
+                        self.out.push('\n');
+                    }
+                }
+                StoredDecl::Inductive { level_params, num_params, ty, ctors } => {
+                    let n_id = self.emit_name(name);
+                    let ty_id = self.emit_expr(ty)?;
+                    let ctor_ids = self.emit_name_list(ctors);
+                    let lp_ids = self.emit_name_list(level_params);
+                    self.out.push_str("#IND ");
+                    push_u32(&mut self.out, n_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, num_params);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ty_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ctors.len);
+                    self.push_trailing_ids(ctor_ids.0.as_slice());
+                    self.push_trailing_ids(lp_ids.0.as_slice());
+                    self.out.push('\n');
+                }
+                StoredDecl::Ctor { ind_name, ctor_idx, num_params, num_fields, level_params, ty } => {
+                    let n_id = self.emit_name(name);
+                    let ind_id = self.emit_name(ind_name);
+                    let ty_id = self.emit_expr(ty)?;
+                    let lp_ids = self.emit_name_list(level_params);
+                    self.out.push_str("#CTOR ");
+                    push_u32(&mut self.out, n_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ind_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ctor_idx);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, num_params);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, num_fields);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ty_id);
+                    self.push_trailing_ids(lp_ids.0.as_slice());
+                    self.out.push('\n');
+                }
+                StoredDecl::Recursor {
+                    ind_name,
+                    num_params,
+                    num_indices,
+                    num_motives,
+                    num_minors,
+                    level_params,
+                    ty,
+                    rules,
+                } => {
+                    let n_id = self.emit_name(name);
+                    let ind_id = self.emit_name(ind_name);
+                    let ty_id = self.emit_expr(ty)?;
+                    let mut rule_ids = guard(Vec::with_capacity(idx(rules.len)), alloc);
+                    for &r in self.env.rule_slice(rules) {
+                        let c_id = self.emit_name(r.ctor_name);
+                        let rhs_id = self.emit_expr(r.rhs)?;
+                        rule_ids.0.push((c_id, r.nfields, rhs_id));
+                    }
+                    let lp_ids = self.emit_name_list(level_params);
+                    self.out.push_str("#REC ");
+                    push_u32(&mut self.out, n_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ind_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, num_params);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, num_indices);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, num_motives);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, num_minors);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ty_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, rules.len);
+                    for &(c_id, nfields, rhs_id) in rule_ids.0.as_slice() {
+                        self.out.push(' ');
+                        push_u32(&mut self.out, c_id);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, nfields);
+                        self.out.push(' ');
+                        push_u32(&mut self.out, rhs_id);
+                    }
+                    self.push_trailing_ids(lp_ids.0.as_slice());
+                    self.out.push('\n');
+                }
+                StoredDecl::Quot { level_params, ty } => {
+                    let n_id = self.emit_name(name);
+                    let ty_id = self.emit_expr(ty)?;
+                    let lp_ids = self.emit_name_list(level_params);
+                    self.out.push_str("#QUOT ");
+                    push_u32(&mut self.out, n_id);
+                    self.out.push(' ');
+                    push_u32(&mut self.out, ty_id);
+                    self.push_trailing_ids(lp_ids.0.as_slice());
+                    self.out.push('\n');
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn push_u64(out: &mut AString<'_>, mut num: u64) {
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    if num == 0 {
+        pos -= 1;
+        digits[pos] = b'0';
+    } else {
+        while num > 0 {
+            pos -= 1;
+            let rem: u8 = (num % 10).narrow_or_stop();
+            digits[pos] = b'0' + rem;
+            num /= 10;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&digits[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_u32(out: &mut AString<'_>, num: u32) {
+    push_u64(out, u64::from(num));
+}
+
+fn push_hex_byte(out: &mut AString<'_>, b: u8) {
+    const HEX: [u8; 16] = *b"0123456789abcdef";
+    let hi = HEX[usize::from(b >> 4)];
+    let lo = HEX[usize::from(b & 0x0f)];
+    out.push(char::from(hi));
+    out.push(char::from(lo));
 }
 
 fn parse_u32_str(s: &str, line: u32) -> Result<u32, KernelError> {
@@ -2941,9 +3777,7 @@ mod tests {
     where
         T: Copy,
     {
-        let mut out = AVec::with_capacity_in(items.len(), alloc());
-        out.extend_from_slice(items);
-        out
+        AVec::from_slice_in(items, alloc())
     }
 
     /// Populate `Eq`, `Eq.refl`, `Eq.rec`, `True`, `True.intro`, `False`, `False.rec`.
@@ -4281,5 +5115,112 @@ mod tests {
         env.set_max_depth(DEFAULT_MAX_DEPTH);
         env.set_fuel_budget(3);
         assert_eq!(env.infer_type(deep), Err(KernelError::FuelExhausted));
+    }
+
+    #[test]
+    fn export_env_and_theorem_cert_full_inductive_round_trip() {
+        let mut env = KernelEnv::new_in(alloc());
+        add_core_logic(&mut env);
+        add_nat(&mut env);
+
+        let one_lvl = env.mk_level_nat(1);
+        let nat_c = env.mk_const(env.lookup_name("Nat").unwrap(), &[]);
+        let add_c = env.mk_const(env.lookup_name("Nat.add").unwrap(), &[]);
+        let eq_1 = env.mk_const(env.lookup_name("Eq").unwrap(), &[one_lvl]);
+        let eq_refl_1 = env.mk_const(env.lookup_name("Eq.refl").unwrap(), &[one_lvl]);
+        let eq_rec_01 =
+            env.mk_const(env.lookup_name("Eq.rec").unwrap(), &[env.level_zero(), one_lvl]);
+
+        // 1. Nat numeral addition theorem: `Nat.add 2 2 = 4`.
+        let lit2 = env.mk_lit_nat(2);
+        let lit4 = env.mk_lit_nat(4);
+        let add_2_2 = env.mk_apps(add_c, &[lit2, lit2]);
+        let add_thm_n = env.intern_name("Nat.add_two_two");
+        let add_thm_ty = env.mk_apps(eq_1, &[nat_c, add_2_2, lit4]);
+        let add_thm_pf = env.mk_apps(eq_refl_1, &[nat_c, lit4]);
+        env.check_decl(Decl::Def {
+            name: add_thm_n,
+            level_params: avec(&[]),
+            ty: add_thm_ty,
+            value: add_thm_pf,
+            is_theorem: true,
+        })
+        .unwrap();
+
+        // 2. `Eq.symm_nat` theorem exercising `Eq.rec`.
+        let b0 = env.mk_bvar(0);
+        let b1 = env.mk_bvar(1);
+        let b2 = env.mk_bvar(2);
+        let b3 = env.mk_bvar(3);
+        let b4 = env.mk_bvar(4);
+        let symm_n = env.intern_name("Eq.symm_nat");
+        let eq_a_b = env.mk_apps(eq_1, &[nat_c, b1, b0]);
+        let eq_b_a = env.mk_apps(eq_1, &[nat_c, b1, b2]);
+        let symm_t2 = env.mk_forall(eq_a_b, eq_b_a);
+        let symm_t1 = env.mk_forall(nat_c, symm_t2);
+        let symm_ty = env.mk_forall(nat_c, symm_t1);
+
+        let eq_a_x = env.mk_apps(eq_1, &[nat_c, b3, b0]);
+        let eq_x_a = env.mk_apps(eq_1, &[nat_c, b1, b4]);
+        let motive_inner = env.mk_lam(eq_a_x, eq_x_a);
+        let motive = env.mk_lam(nat_c, motive_inner);
+        let minor = env.mk_apps(eq_refl_1, &[nat_c, b2]);
+        let symm_body = env.mk_apps(eq_rec_01, &[nat_c, b2, motive, minor, b1, b0]);
+        let symm_l2 = env.mk_lam(eq_a_b, symm_body);
+        let symm_l1 = env.mk_lam(nat_c, symm_l2);
+        let symm_val = env.mk_lam(nat_c, symm_l1);
+        env.check_decl(Decl::Def {
+            name: symm_n,
+            level_params: avec(&[]),
+            ty: symm_ty,
+            value: symm_val,
+            is_theorem: true,
+        })
+        .unwrap();
+
+        // 3. Unrelated rogue axiom — should NOT leak into `export_theorem_cert` for pure theorems.
+        let prop = env.mk_prop();
+        let rogue_n = env.intern_name("rogueAx");
+        env.check_decl(Decl::Axiom { name: rogue_n, level_params: avec(&[]), ty: prop }).unwrap();
+
+        // Full environment export is deterministic and round-trips through a fresh kernel.
+        let full_export = env.export_env().unwrap();
+        let full_export_2 = env.export_env().unwrap();
+        assert_eq!(full_export.as_str(), full_export_2.as_str());
+        assert!(full_export.as_str().starts_with("3.0.0\n"));
+        assert!(full_export.as_str().contains("#IND "));
+        assert!(full_export.as_str().contains("#CTOR "));
+        assert!(full_export.as_str().contains("#REC "));
+
+        let mut fresh_full = KernelEnv::new_in(alloc());
+        let summary = fresh_full.load_export(full_export.as_str()).unwrap();
+        assert_eq!(summary.decls, len32(env.decl_order.0.len()).unwrap());
+        let fresh_add_id = fresh_full.lookup_name("Nat.add_two_two").unwrap();
+        let fresh_symm_id = fresh_full.lookup_name("Eq.symm_nat").unwrap();
+        assert!(fresh_full.verify_theorem(fresh_add_id, &[]).unwrap().used_axioms.is_empty());
+        assert!(fresh_full.verify_theorem(fresh_symm_id, &[]).unwrap().used_axioms.is_empty());
+
+        // Self-contained theorem cert for `Nat.add_two_two` excludes `rogueAx` and `Eq.symm_nat`.
+        let add_cert = env.export_theorem_cert(add_thm_n).unwrap();
+        assert!(!add_cert.as_str().contains("rogueAx"));
+        assert!(!add_cert.as_str().contains("symm_nat"));
+
+        let mut fresh_add = KernelEnv::new_in(alloc());
+        fresh_add.load_export(add_cert.as_str()).unwrap();
+        let id = fresh_add.lookup_name("Nat.add_two_two").unwrap();
+        let verified = fresh_add.verify_theorem(id, &DEFAULT_ALLOWED_AXIOMS).unwrap();
+        assert!(verified.used_axioms.is_empty());
+
+        // Self-contained theorem cert for `Eq.symm_nat` round-trips and re-verifies with 0 axioms.
+        let symm_cert = env.export_theorem_cert(symm_n).unwrap();
+        assert!(!symm_cert.as_str().contains("rogueAx"));
+        let mut fresh_symm = KernelEnv::new_in(alloc());
+        fresh_symm.load_export(symm_cert.as_str()).unwrap();
+        let symm_id = fresh_symm.lookup_name("Eq.symm_nat").unwrap();
+        assert!(fresh_symm.verify_theorem(symm_id, &[]).unwrap().used_axioms.is_empty());
+
+        // Unknown constant returns `KernelError::UnknownConst`.
+        let missing = env.intern_name("Does.Not.Exist");
+        assert_eq!(env.export_theorem_cert(missing), Err(KernelError::UnknownConst(missing)));
     }
 }

@@ -25,10 +25,12 @@
 use blaze_flow_lower::FieldRegion;
 use blaze_lower::{View, form as lf, head};
 use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
 use blaze_typeck as tc;
 use blaze_typeck::region_facts::RegionFacts;
 use blaze_typeck::regions::{Arity, Region, RegionError, Unknown, region_arity};
 
+use crate::front2::adt_outlives::{OutlivesRefusal, Required as _};
 use crate::front2::borrow_reads::{
     drop_adt_read, field_alias_blanket_read, field_alias_super_read, inst_drop_adt_read, inst_drop_impl_read,
     inst_drop_trait_read,
@@ -43,6 +45,7 @@ use crate::front2::reads::Read;
 use crate::front2::source::NamesSource;
 use crate::front2::tables::view::BodyHeadFacts;
 use crate::front2::types::{HeadsArity, Why};
+use crate::guarded::{Covariant, dedup_sorted};
 
 /// A field with no row in `at` (its regions not known).
 pub const NO_ROW: (u32, u32) = (u32::MAX, 0);
@@ -82,18 +85,18 @@ pub(crate) fn freeze_field_regions<'n, 'a, S: NamesSource<'n>>(
     // Each field's (variant, field within it, written type), in the erased fields' order: the
     // key its column is filed under (heads_regions.rs `FieldAt`; a struct's and a union's
     // fields are variant 0's).
-    let mut written: AVec<'a, (u32, u32, lf::TypeId)> = AVec::new_in(alloc);
+    let mut written = Covariant::new(Vec::new(), alloc);
     let rows = v.rows(v.list(head::FIELDS))?;
     let key = |i: usize| u32::try_from(i).map_err(|_| Why::Unsupported("the ADT has more fields than a region column is keyed by", blaze_surface::Range::new(0, v.item().len() as u32)));
     if kind == tc::AdtKind::Enum {
         for (vi, &row) in rows.iter().enumerate() {
             for (fi, &f) in v.rows(lf::Variant::decode(row)?.fields)?.iter().enumerate() {
-                written.push((key(vi)?, key(fi)?, lf::Field::decode(f)?.ty));
+                with alloc = alloc { written.push((key(vi)?, key(fi)?, lf::Field::decode(f)?.ty)) };
             }
         }
     } else {
         for (fi, &f) in rows.iter().enumerate() {
-            written.push((0, key(fi)?, lf::Field::decode(f)?.ty));
+            with alloc = alloc { written.push((0, key(fi)?, lf::Field::decode(f)?.ty)) };
         }
     }
     if written.len() != fields.len() {
@@ -115,7 +118,10 @@ pub(crate) fn freeze_field_regions<'n, 'a, S: NamesSource<'n>>(
         if col.ty() != field.ty {
             return Err(Why::Unsupported("a field's region column is not laid over the field's erased type", v.site(v.type_range(written_ty)?)?));
         }
-        match field_row(tys, field.ty, &arity, col.as_slice(), lifetimes, &mut list, alloc) {
+        let row = with alloc = alloc {
+            field_row(tys, field.ty, &arity, col.as_slice(), lifetimes, |region| list.push(region))
+        };
+        match row {
             Ok(()) => {
                 if list.len() >= u32::MAX as usize {
                     return Err(Why::Unsupported("the ADT has too many field region positions for its frozen head", v.site(v.type_range(written_ty)?)?));
@@ -171,10 +177,10 @@ impl From<tc::regions::NotKnown> for Unlaid {
 /// `lifetimes`); a lifetime bound by a fn pointer of the field's type, numbered within the
 /// field by first appearance of its `(binder, var)` (`late`), so two binders' variables are
 /// two existentials.
-fn take<'a>(col: &[Region], taken: &mut usize, lifetimes: u32, late: &mut AVec<'a, (u32, u32)>, out: &mut AVec<'a, FieldRegion>) -> Result<(), Unlaid> {
+fn take(col: &[Region], taken: &mut usize, lifetimes: u32, late: &mut Vec<(u32, u32)>, out: &mut impl FnMut(FieldRegion)) -> Result<(), Unlaid> using alloc: Alloc<'_> {
     let &r = col.get(*taken).ok_or(Unlaid::Shape("a field's region column has fewer slots than its type has positions"))?;
     *taken += 1;
-    out.push(match r {
+    out(match r {
         Region::Static => FieldRegion::Static,
         Region::Param(i) if i < lifetimes => FieldRegion::Lifetime(i),
         Region::Param(_) => return Err(Unlaid::Shape("a field's region column names a lifetime parameter its ADT does not declare")),
@@ -196,10 +202,12 @@ fn take<'a>(col: &[Region], taken: &mut usize, lifetimes: u32, late: &mut AVec<'
 /// own positions before its children's, children left to right; an ADT's lifetimes before its
 /// arguments), the order the column `col` is laid in: each node's own slots (the one counter,
 /// `region_arity`) become its positions' regions, each type parameter `p` pushes `Arg(p)`,
-/// onto `out`. Every slot must be taken, none past the column.
-fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F, col: &[Region], lifetimes: u32, out: &mut AVec<'a, FieldRegion>, alloc: Alloc<'a>) -> Result<(), Unlaid> {
-    let mut stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    let mut late: AVec<'a, (u32, u32)> = AVec::new_in(alloc);
+/// onto `out`. A trait object's one position is its own slot; its traits' slots and a fn
+/// item's arguments' are no position of the lowering's and are stepped over by the counter
+/// (`slots`). Every slot must be taken, none past the column.
+fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F, col: &[Region], lifetimes: u32, mut out: impl FnMut(FieldRegion)) -> Result<(), Unlaid> using alloc: Alloc<'a> {
+    let mut stack = Covariant::new(Vec::new(), alloc);
+    let mut late = Covariant::new(Vec::new(), alloc);
     stack.push(root);
     let (mut taken, mut steps) = (0usize, 0u32);
     let table = |e| Unlaid::Count(RegionError::Table(e));
@@ -226,10 +234,10 @@ fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F,
             return Err(Unlaid::Unnamed);
         }
         for _ in 0..region_arity(t, node, arity)? {
-            take(col, &mut taken, lifetimes, &mut late, out)?;
+            take(col, &mut taken, lifetimes, &mut late, &mut out)?;
         }
         match node {
-            tc::PNode::Ref(_, inner) | tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Pat(inner, _) | tc::PNode::Array(inner, _) => stack.push(inner),
+            tc::PNode::Ref(_, inner) | tc::PNode::OutRef(inner) | tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Pat(inner, _) | tc::PNode::Array(inner, _) => stack.push(inner),
             // Pre-order child walk matching `RegionCol` / `RegionSlots` (`blaze_borrow::Columns`).
             tc::PNode::Tuple(l)
             | tc::PNode::Record(_, l)
@@ -250,7 +258,7 @@ fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F,
                     stack.push(a);
                 }
             }
-            tc::PNode::Param(p) => out.push(FieldRegion::Arg(p)),
+            tc::PNode::Param(p) => out(FieldRegion::Arg(p)),
             tc::PNode::Bool
             | tc::PNode::Char
             | tc::PNode::Int(_)
@@ -292,40 +300,47 @@ pub fn copy_args_of<'n, 'a, S: NamesSource<'n>>(
     need: &mut AVec<'a, bool>,
     alloc: Alloc<'a>,
 ) -> Result<Option<(u32, u32)>, FactUnread> {
-    if copy_answered != Some(true) {
+    let mut scratch = Covariant::new(Vec::new(), alloc);
+    let known = with alloc = alloc {
+        copy_requirements(r, langs, adt, copy_answered, &mut scratch)?
+    };
+    if !known {
         return Ok(None);
     }
-    let Some(copy) = langs.copy else { return Ok(None) };
-    let Some(impls) = answer_impls(r, copy, tc::Shape::Adt(adt)) else { return Ok(None) };
-    let &[imp] = &impls[..] else { return Ok(None) };
+    let start = need.len();
+    need.extend_from_slice(&scratch);
+    Ok(Some((start as u32, scratch.len() as u32)))
+}
+
+fn copy_requirements<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    langs: super::BorrowLangs,
+    adt: tc::ItemKey,
+    copy_answered: Option<bool>,
+    need: &mut Vec<bool>,
+) -> Result<bool, FactUnread> using alloc: Alloc<'_> {
+    if copy_answered != Some(true) {
+        return Ok(false);
+    }
+    let Some(copy) = langs.copy else { return Ok(false) };
+    let Some(impls) = answer_impls(r, copy, tc::Shape::Adt(adt)) else { return Ok(false) };
+    let &[imp] = &impls[..] else { return Ok(false) };
     if !r.store.impls.contains_key(&imp) {
         let lib = r.keys.library_in(r.names, imp).ok_or(FactUnread::Unmade { item: imp, why: AdtUnmade::NoLibraryKey, what: "a `Copy` impl's head" })?;
         super::ensure_fact(r, imp, Want::Impl(lib), "a `Copy` impl's head")?;
     }
-    let start = need.len();
-    match read_copy_impl(&*r.store, langs, adt, imp, need, alloc) {
-        Ok(Some(())) => Ok(Some((start as u32, (need.len() - start) as u32))),
-        Ok(None) => {
-            need.truncate(start);
-            Ok(None)
-        }
-        Err(why) => {
-            need.truncate(start);
-            Err(why)
-        }
-    }
+    Ok(read_copy_impl(&*r.store, langs, adt, imp, need)?.is_some())
 }
 
 /// [`copy_args_of`]'s read of `Copy` impl `imp` of `adt`: `Ok(None)` for a form the rule does
 /// not read, the error for a row or column that did not read.
-fn read_copy_impl<'a>(
+fn read_copy_impl(
     store: &Store<'_>,
     langs: super::BorrowLangs,
     adt: tc::ItemKey,
     imp: tc::ItemKey,
-    need: &mut AVec<'a, bool>,
-    alloc: Alloc<'a>,
-) -> Result<Option<()>, FactUnread> {
+    need: &mut Vec<bool>,
+) -> Result<Option<()>, FactUnread> using alloc: Alloc<'_> {
     let Some(copy) = langs.copy else { return Ok(None) };
     let tys = store.tys.view();
     let table = |error| FactUnread::Table { item: Some(imp), what: "a `Copy` impl's header and clauses", error };
@@ -337,8 +352,8 @@ fn read_copy_impl<'a>(
     }
     let args = tys.list(l).map_err(table)?;
     // Per argument: the impl's type or const parameter it is (distinct).
-    let mut param_of: AVec<'a, Option<u32>> = AVec::new_in(alloc);
-    let mut const_of: AVec<'a, Option<u32>> = AVec::new_in(alloc);
+    let mut param_of = Covariant::new(Vec::new(), alloc);
+    let mut const_of = Covariant::new(Vec::new(), alloc);
     for &a in args {
         match tys.node(a).map_err(table)? {
             tc::PNode::Param(p) => {
@@ -363,52 +378,53 @@ fn read_copy_impl<'a>(
     for _ in args {
         need.push(false);
     }
-    let mut cloned: AVec<'a, usize> = AVec::new_in(alloc);
+    let mut cloned = Covariant::new(Vec::new(), alloc);
     let [sized, meta_sized, pointee_sized, destruct] = langs.relates_nothing;
     let sized = sized.or_else(|| store.sized.map(checker_of));
     let adt_preds = store.preds.get(&adt).ok_or(unmade(adt, "the predicates of an ADT with a `Copy` impl"))?;
-    // Lazily populated mapping from impl lifetime param index to ADT lifetime param index,
-    // read from `imp`'s self_ty region column when `imp` has a `RegionOutlives` clause.
-    let mut lt_map: Option<AVec<'a, Option<u32>>> = None;
+    // Always verify that `imp`'s self-type ADT lifetime slots are unconstrained (distinct
+    // `Region::Param`s). If the impl fixes `'static` (e.g. `Copy for StaticToken<'static, T>`),
+    // equates two lifetimes (e.g. `Copy for SamePair<'a, 'a, T>`), or constrains lifetimes nested
+    // inside type arguments (e.g. `Copy for NestedRef<'a, &'a u8>`), return `Ok(None)` so
+    // region-aware `inst_is_copy` enforces the exact lifetime obligations.
+    let adt_lts = store.adts.get(&adt).ok_or(unmade(adt, "an ADT with a `Copy` impl"))?.lifetimes as usize;
+    let mut lt_map = Covariant::new(Vec::new(), alloc);
+    {
+        let reader = store.regions.reader(store.work_alloc());
+        match reader.impl_header(imp) {
+            Ok((self_col, _)) => {
+                let self_slice = self_col.as_slice();
+                if self_slice.len() != adt_lts {
+                    return Ok(None);
+                }
+                for (j, &r) in self_slice.iter().enumerate() {
+                    let Region::Param(imp_p) = r else {
+                        return Ok(None);
+                    };
+                    let pi = imp_p as usize;
+                    if lt_map.len() <= pi {
+                        lt_map.resize(pi + 1, None);
+                    }
+                    if let Some(entry) = lt_map.as_mut_slice().get_mut(pi) {
+                        if entry.is_some() {
+                            return Ok(None);
+                        }
+                        *entry = Some(j as u32);
+                    }
+                }
+            }
+            Err(unread) if adt_lts > 0 => {
+                return Err(FactUnread::Regions { what: "a `Copy` impl's self type, for its lifetime bounds", unread });
+            }
+            Err(_) => {}
+        }
+    }
     for c in store.preds.get(&imp).ok_or(unmade(imp, "a `Copy` impl's predicates"))?.clauses.iter() {
         if let tc::PClause::RegionOutlives { long, short } = *c {
-            let map = match &mut lt_map {
-                Some(m) => m,
-                slot @ None => {
-                    let reader = store.regions.reader(store.work_alloc());
-                    let adt_lts = store.adts.get(&adt).ok_or(unmade(adt, "an ADT with a `Copy` impl"))?.lifetimes as usize;
-                    // The impl's self column is its header's regions: one not read is the
-                    // read's error, never "no row" (head_record.rs `RegionReader::impl_header`).
-                    let (self_col, _) = reader
-                        .impl_header(imp)
-                        .map_err(|unread| FactUnread::Regions { what: "a `Copy` impl's self type, for its lifetime bounds", unread })?;
-                    let self_slice = self_col.as_slice();
-                    let Some(adt_slots) = self_slice.get(..adt_lts) else {
-                        return Err(FactUnread::Malformed { item: imp, what: "a `Copy` impl's self column has fewer slots than its ADT has lifetimes" });
-                    };
-                    let mut m: AVec<'a, Option<u32>> = AVec::new_in(alloc);
-                    for (j, &r) in adt_slots.iter().enumerate() {
-                        if let Region::Param(imp_p) = r {
-                            let pi = imp_p as usize;
-                            if m.len() <= pi {
-                                m.resize(pi + 1, None);
-                            }
-                            if let Some(entry) = m.get_mut(pi) {
-                                if entry.is_some() {
-                                    // Same impl lifetime bound twice on the ADT: cannot invert uniquely.
-                                    return Ok(None);
-                                }
-                                *entry = Some(j as u32);
-                            }
-                        }
-                    }
-                    slot.insert(m)
-                }
-            };
             let map_reg = |r: Region| -> Option<Region> {
                 match r {
                     Region::Static => Some(Region::Static),
-                    Region::Param(p) => map.get(p as usize).copied().flatten().map(Region::Param),
+                    Region::Param(p) => lt_map.as_slice().get(p as usize).copied().flatten().map(Region::Param),
                     Region::Late { .. } => None,
                 }
             };
@@ -627,16 +643,14 @@ fn is_uncond_copy<'n, 'a, S: NamesSource<'n>>(
     langs: super::BorrowLangs,
     adt: tc::ItemKey,
     copy_answered: Option<bool>,
-    scratch: &mut AVec<'a, bool>,
+    scratch: &mut Vec<bool>,
     alloc: Alloc<'a>,
 ) -> Result<bool, FactUnread> {
     scratch.clear();
-    let Some((start, len)) = copy_args_of(r, langs, adt, copy_answered, scratch, alloc)? else {
-        return Ok(false);
-    };
-    let s = start as usize;
-    let e = s.saturating_add(len as usize);
-    Ok(scratch.get(s..e).is_some_and(|need| need.iter().all(|&b| !b)))
+    with alloc = alloc {
+        Ok(copy_requirements(r, langs, adt, copy_answered, scratch)?
+            && scratch.iter().all(|&needs_copy| !needs_copy))
+    }
 }
 
 /// Structural drop summary for an ADT ([`drop_facts_of`]).
@@ -721,8 +735,8 @@ fn collect_strict_params(
     root: tc::PTy,
     generics: u32,
     strict_params: &mut u64,
-    scratch: &mut AVec<'_, tc::PTy>,
-) -> bool {
+    scratch: &mut Vec<tc::PTy>,
+) -> bool using alloc: Alloc<'_> {
     scratch.clear();
     scratch.push(root);
     let mut steps = 0u32;
@@ -785,7 +799,7 @@ fn mark_region_params(slice: &[Region], lifetimes: u32, mask: &mut u64) {
 
 /// Counts total region slots occupied by `root` in pre-order (matching `RegionCol`), using
 /// `region_arity` per node. Returns `None` if any node cannot be counted or exceeds `MOST_DROP_NODES`.
-fn subtree_region_count(tys: tc::PTys<'_>, root: tc::PTy, arity: &impl Arity, scratch: &mut AVec<'_, tc::PTy>) -> Option<usize> {
+fn subtree_region_count(tys: tc::PTys<'_>, root: tc::PTy, arity: &impl Arity, scratch: &mut Vec<tc::PTy>) -> Option<usize> using alloc: Alloc<'_> {
     scratch.clear();
     scratch.push(root);
     let mut total = 0usize;
@@ -820,6 +834,18 @@ fn subtree_region_count(tys: tc::PTys<'_>, root: tc::PTy, arity: &impl Arity, sc
         }
     }
     Some(total)
+}
+
+struct DropNode {
+    key: tc::ItemKey,
+    fixed: Option<(bool, u64)>,
+    generics: u32,
+    lifetimes: u32,
+    uncond: bool,
+    params: u64,
+    has_drop_impl: bool,
+    strict_params: u64,
+    drop_lts: u64,
 }
 
 /// Structural drop summary for `adt`: `needs_drop`, `drop_args`, `drop_strict` (RFC 1327), and
@@ -872,39 +898,30 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
     }
 
     // Discover reachable ADTs in dropping positions (BFS, bounded by MOST_DROP_ADTS).
-    struct DropNode {
-        key: tc::ItemKey,
-        fixed: Option<(bool, u64)>,
-        generics: u32,
-        lifetimes: u32,
-        uncond: bool,
-        params: u64,
-        has_drop_impl: bool,
-        strict_params: u64,
-        drop_lts: u64,
+    let mut nodes = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc {
+        nodes.push(DropNode {
+            key: adt,
+            fixed: None,
+            generics: root_generics,
+            lifetimes: root_lifetimes,
+            uncond: false,
+            params: 0,
+            has_drop_impl: false,
+            strict_params: 0,
+            drop_lts: 0,
+        });
     }
-    let mut nodes: AVec<'a, DropNode> = AVec::new_in(alloc);
-    nodes.push(DropNode {
-        key: adt,
-        fixed: None,
-        generics: root_generics,
-        lifetimes: root_lifetimes,
-        uncond: false,
-        params: 0,
-        has_drop_impl: false,
-        strict_params: 0,
-        drop_lts: 0,
-    });
     let mut cursor = 0usize;
     let mut capped = false;
-    let mut field_tys: AVec<'a, (tc::PTy, u32, u32)> = AVec::new_in(alloc);
-    let mut field_spans: AVec<'a, (usize, usize)> = AVec::new_in(alloc);
-    let mut ty_stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    let mut lt_stack: AVec<'a, (tc::PTy, usize, usize)> = AVec::new_in(alloc);
-    let mut strict_stack: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-    let mut copy_scratch: AVec<'a, bool> = AVec::new_in(alloc);
+    let mut field_tys = Covariant::new(Vec::new(), alloc);
+    let mut field_spans = Covariant::new(Vec::new(), alloc);
+    let mut ty_stack = Covariant::new(Vec::new(), alloc);
+    let mut lt_stack = Covariant::new(Vec::new(), alloc);
+    let mut strict_stack = Covariant::new(Vec::new(), alloc);
+    let mut copy_scratch = Covariant::new(Vec::new(), alloc);
 
-    while let Some(key) = nodes.get(cursor).map(|n| n.key) {
+    while let Some(key) = nodes.as_slice().get(cursor).map(|n| n.key) {
         let is_root = cursor == 0;
         let inert = is_inert(key);
         // A nested ADT's head and its `Copy` and `Drop` answers: one not read is the body's
@@ -969,9 +986,11 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                 for (fi, f) in row.fields.get(v.fields.range()).unwrap_or(&[]).iter().enumerate() {
                     let v_idx = u32::try_from(vi).unwrap_or(u32::MAX);
                     let f_idx = u32::try_from(fi).unwrap_or(u32::MAX);
-                    field_tys.push((f.ty, v_idx, f_idx));
+                    with alloc = alloc { field_tys.push((f.ty, v_idx, f_idx)) };
                     let mut hb = MOST_DROP_NODES;
-                    hash_pty_for_drop(tys, f.ty, &mut fhash, &mut hb, &mut ty_stack);
+                    with alloc = alloc {
+                        hash_pty_for_drop(tys, f.ty, &mut fhash, &mut hb, &mut ty_stack);
+                    }
                     if lifetimes > 0 {
                         match reader.field(key, v_idx, f_idx) {
                             Ok(col) if col.ty() == f.ty => {
@@ -999,7 +1018,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
             }
         }
         let fields_end = field_tys.len();
-        field_spans.push((fields_start, fields_end));
+        with alloc = alloc { field_spans.push((fields_start, fields_end)) };
         if !is_root {
             reads.push(drop_adt_read(key.0, made, union, inert, uncond_copy, drop_impl, generics, fhash.finish()));
         }
@@ -1020,7 +1039,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
         } else {
             0
         };
-        if let Some(node) = nodes.get_mut(cursor) {
+        if let Some(node) = nodes.as_mut_slice().get_mut(cursor) {
             node.generics = generics;
             node.lifetimes = lifetimes;
             node.fixed = fixed;
@@ -1036,9 +1055,9 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
             // Enqueue ADTs mentioned in this node's fields (stopping at Ref / Ptr).
             let tys = r.store.tys.view();
             ty_stack.clear();
-            if let Some(slice) = field_tys.get(fields_start..fields_end) {
+            if let Some(slice) = field_tys.as_slice().get(fields_start..fields_end) {
                 for &(fty, _, _) in slice {
-                    ty_stack.push(fty);
+                    with alloc = alloc { ty_stack.push(fty) };
                 }
             }
             let mut steps = 0u32;
@@ -1051,30 +1070,32 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                 match tys.node(t) {
                     Ok(tc::PNode::Tuple(l)) => {
                         if let Ok(es) = tys.list(l) {
-                            ty_stack.extend_from_slice(es);
+                            with alloc = alloc { ty_stack.extend_from_slice(es) };
                         }
                     }
-                    Ok(tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _)) => ty_stack.push(elem),
+                    Ok(tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _)) => with alloc = alloc { ty_stack.push(elem) },
                     Ok(tc::PNode::Adt(nested, args)) => {
                         if !nodes.iter().any(|n| n.key == nested) {
                             if nodes.len() >= MOST_DROP_ADTS {
                                 capped = true;
                                 break;
                             }
-                            nodes.push(DropNode {
-                                key: nested,
-                                fixed: None,
-                                generics: 0,
-                                lifetimes: 0,
-                                uncond: false,
-                                params: 0,
-                                has_drop_impl: false,
-                                strict_params: 0,
-                                drop_lts: 0,
-                            });
+                            with alloc = alloc {
+                                nodes.push(DropNode {
+                                    key: nested,
+                                    fixed: None,
+                                    generics: 0,
+                                    lifetimes: 0,
+                                    uncond: false,
+                                    params: 0,
+                                    has_drop_impl: false,
+                                    strict_params: 0,
+                                    drop_lts: 0,
+                                });
+                            }
                         }
                         if let Ok(es) = tys.list(args) {
-                            ty_stack.extend_from_slice(es);
+                            with alloc = alloc { ty_stack.extend_from_slice(es) };
                         }
                     }
                     _ => {}
@@ -1108,22 +1129,22 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
         let mut changed = false;
         for idx in 0..nodes.len() {
             let Some((node_key, fixed, generics, lifetimes, old_uncond, old_params, old_strict, old_lts)) =
-                nodes.get(idx).map(|n| (n.key, n.fixed, n.generics, n.lifetimes, n.uncond, n.params, n.strict_params, n.drop_lts))
+                nodes.as_slice().get(idx).map(|n| (n.key, n.fixed, n.generics, n.lifetimes, n.uncond, n.params, n.strict_params, n.drop_lts))
             else {
                 continue;
             };
             if fixed.is_some() {
                 continue;
             }
-            let Some(&(fs, fe)) = field_spans.get(idx) else { continue };
+            let Some(&(fs, fe)) = field_spans.as_slice().get(idx) else { continue };
             let mut uncond = old_uncond;
             let mut params = old_params;
             let mut strict_params = old_strict;
             let mut drop_lts = old_lts;
             ty_stack.clear();
-            if let Some(slice) = field_tys.get(fs..fe) {
+            if let Some(slice) = field_tys.as_slice().get(fs..fe) {
                 for &(fty, _, _) in slice {
-                    ty_stack.push(fty);
+                    with alloc = alloc { ty_stack.push(fty) };
                 }
             }
             let mut steps = 0u32;
@@ -1157,7 +1178,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                         }
                     }
                     Ok(tc::PNode::Tuple(l)) => match tys.list(l) {
-                        Ok(es) => ty_stack.extend_from_slice(es),
+                        Ok(es) => with alloc = alloc { ty_stack.extend_from_slice(es) },
                         Err(error) => {
                             // A list of the store's table not read: the body's refusal; the
                             // conservative answer only keeps the walk going (rule 21).
@@ -1167,11 +1188,13 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                             break;
                         }
                     },
-                    Ok(tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _)) => ty_stack.push(elem),
+                    Ok(tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _)) => with alloc = alloc { ty_stack.push(elem) },
                     Ok(tc::PNode::Adt(nested, args)) => {
                         let Some(target) = nodes.iter().find(|n| n.key == nested) else {
                             uncond = true;
-                            collect_strict_params(tys, t, generics, &mut strict_params, &mut strict_stack);
+                            with alloc = alloc {
+                                collect_strict_params(tys, t, generics, &mut strict_params, &mut strict_stack);
+                            }
                             continue;
                         };
                         let target_uncond = target.uncond;
@@ -1193,23 +1216,27 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                         for (j, &arg) in es.iter().enumerate() {
                             let is_strict = j >= 64 || (target_strict & (1u64 << j)) != 0;
                             if is_strict {
-                                collect_strict_params(tys, arg, generics, &mut strict_params, &mut strict_stack);
+                                with alloc = alloc {
+                                    collect_strict_params(tys, arg, generics, &mut strict_params, &mut strict_stack);
+                                }
                             } else if target_has_drop || target_uncond || (target_params & (1u64 << j)) != 0 {
                                 // `#[may_dangle]` on `Drop` or structural glue: recurse into `arg`.
-                                ty_stack.push(arg);
+                                with alloc = alloc { ty_stack.push(arg) };
                             }
                         }
                     }
                     _ => {
                         uncond = true;
-                        collect_strict_params(tys, t, generics, &mut strict_params, &mut strict_stack);
+                        with alloc = alloc {
+                            collect_strict_params(tys, t, generics, &mut strict_params, &mut strict_stack);
+                        }
                     }
                 }
             }
             // Per-lifetime drop liveness: walk each field in lockstep with its region column,
             // stopping at non-dropping types (`&T`, `*const T`, `fn(..)`, scalars, inert args).
             if lifetimes > 0 && lifetimes <= 64 && drop_lts != all_param_bits(lifetimes) {
-                for &(fty, v_idx, f_idx) in field_tys.get(fs..fe).unwrap_or(&[]) {
+                for &(fty, v_idx, f_idx) in field_tys.as_slice().get(fs..fe).unwrap_or(&[]) {
                     if drop_lts == all_param_bits(lifetimes) {
                         break;
                     }
@@ -1223,7 +1250,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                     }
                     let regs = col.as_slice();
                     lt_stack.clear();
-                    lt_stack.push((fty, 0, regs.len()));
+                    with alloc = alloc { lt_stack.push((fty, 0, regs.len())) };
                     let mut lt_steps = 0u32;
                     while let Some((t, c_start, c_len)) = lt_stack.pop() {
                         lt_steps += 1;
@@ -1252,7 +1279,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                                 | tc::PNode::Param(_),
                             ) => {}
                             Ok(tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _)) => {
-                                lt_stack.push((elem, c_start, c_len));
+                                with alloc = alloc { lt_stack.push((elem, c_start, c_len)) };
                             }
                             Ok(tc::PNode::Tuple(l)) => {
                                 let es = match tys.list(l) {
@@ -1266,7 +1293,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                                 let mut cur = c_start;
                                 let mut ok = true;
                                 for &el in es {
-                                    let Some(n) = subtree_region_count(tys, el, &arity, &mut strict_stack) else {
+                                    let Some(n) = (with alloc = alloc { subtree_region_count(tys, el, &arity, &mut strict_stack) }) else {
                                         ok = false;
                                         break;
                                     };
@@ -1274,7 +1301,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                                         ok = false;
                                         break;
                                     }
-                                    lt_stack.push((el, cur, n));
+                                    with alloc = alloc { lt_stack.push((el, cur, n)) };
                                     cur += n;
                                 }
                                 if !ok {
@@ -1314,7 +1341,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                                 let mut cur = c_start + t_lts;
                                 let mut ok = true;
                                 for (j, &arg) in es.iter().enumerate() {
-                                    let Some(n) = subtree_region_count(tys, arg, &arity, &mut strict_stack) else {
+                                    let Some(n) = (with alloc = alloc { subtree_region_count(tys, arg, &arity, &mut strict_stack) }) else {
                                         ok = false;
                                         break;
                                     };
@@ -1328,7 +1355,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                                             mark_region_params(arg_regs, lifetimes, &mut drop_lts);
                                         }
                                     } else if target.has_drop_impl || target.uncond || (target.params & (1u64 << j)) != 0 {
-                                        lt_stack.push((arg, cur, n));
+                                        with alloc = alloc { lt_stack.push((arg, cur, n)) };
                                     }
                                     cur += n;
                                 }
@@ -1344,7 +1371,7 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
                 }
             }
             if (uncond != old_uncond || params != old_params || strict_params != old_strict || drop_lts != old_lts)
-                && let Some(node) = nodes.get_mut(idx)
+                && let Some(node) = nodes.as_mut_slice().get_mut(idx)
             {
                 node.uncond = uncond;
                 node.params = params;
@@ -1396,7 +1423,7 @@ fn push_drop_mask(generics: u32, mask: u64, need: &mut AVec<'_, bool>) -> (bool,
     }
 }
 
-fn hash_pty_for_drop(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHasher, budget: &mut u32, stack: &mut AVec<'_, tc::PTy>) {
+fn hash_pty_for_drop(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHasher, budget: &mut u32, stack: &mut Vec<tc::PTy>) using alloc: Alloc<'_> {
     stack.clear();
     stack.push(root);
     while let Some(ty) = stack.pop() {
@@ -1473,37 +1500,127 @@ struct InstAdtInfo {
     drop_impl: Option<bool>,
 }
 
+/// Owned result of [`InstDropEval::eval_body_copy`].
+pub(super) enum InstCopyOwned<'a> {
+    Yes,
+    No,
+    IfOutlives(AVec<'a, blaze_flow_lower::CopyOutlives>),
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum ReqRegs<'r> {
+    Exact(&'r [Region]),
+    Mapped { mapped: &'r [Option<u32>], self_slot_base: Option<u32> },
+    Unchecked,
+}
+
 enum ImplMatch<'a> {
-    Selected { imp: tc::ItemKey, subst: AVec<'a, tc::PTy>, trait_arg_count: usize },
+    Selected {
+        imp: tc::ItemKey,
+        subst: Covariant<'a, Vec<tc::PTy>>,
+        trait_arg_count: usize,
+        imp_lt_map: Covariant<'a, Vec<Option<Option<u32>>>>,
+    },
+    SelectedIfOutlives {
+        imp: tc::ItemKey,
+        subst: Covariant<'a, Vec<tc::PTy>>,
+        trait_arg_count: usize,
+        outlives: Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>,
+        imp_lt_map: Covariant<'a, Vec<Option<Option<u32>>>>,
+    },
     None,
+    OutlivesUnproven,
     Unknown,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Truth {
+fn push_slot_eq(obs: &mut Vec<blaze_flow_lower::CopyOutlives>, a: Option<u32>, b: Option<u32>) using alloc: Alloc<'_> {
+    match (a, b) {
+        (None, None) => {}
+        (None, Some(s)) | (Some(s), None) => {
+            let ob = blaze_flow_lower::CopyOutlives::SlotEqOwner { slot: s, owner_region: u32::MAX };
+            if !obs.contains(&ob) {
+                obs.push(ob);
+            }
+        }
+        (Some(s1), Some(s2)) if s1 != s2 => {
+            let ob1 = blaze_flow_lower::CopyOutlives::Region { long: s1, short: s2 };
+            let ob2 = blaze_flow_lower::CopyOutlives::Region { long: s2, short: s1 };
+            if !obs.contains(&ob1) {
+                obs.push(ob1);
+            }
+            if !obs.contains(&ob2) {
+                obs.push(ob2);
+            }
+        }
+        (Some(_), Some(_)) => {}
+    }
+}
+
+fn bind_imp_lt_slot(
+    imp_lt_map: &mut Vec<Option<Option<u32>>>,
+    obs: &mut Vec<blaze_flow_lower::CopyOutlives>,
+    imp_p: u32,
+    slot: Option<u32>,
+) -> bool using alloc: Alloc<'_> {
+    let Ok(pi) = usize::try_from(imp_p) else {
+        return false;
+    };
+    if imp_lt_map.len() <= pi {
+        imp_lt_map.resize(pi + 1, None);
+    }
+    if let Some(entry) = imp_lt_map.as_mut_slice().get_mut(pi) {
+        match *entry {
+            None => *entry = Some(slot),
+            Some(prev) => push_slot_eq(obs, prev, slot),
+        }
+        true
+    } else {
+        false
+    }
+}
+
+enum Truth<'a> {
     True,
+    TrueIfOutlives(Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>),
     False,
+    OutlivesUnproven,
     Unknown,
 }
 
-/// Bounded, sound instantiated drop-glue evaluator for concrete `PTy`s whose ADT summary was
-/// conservatively `needs_drop && !drop_impl` (e.g. `Flatten<...>`, `Split<'_, &str>`,
-/// `SplitWhitespace<'_>` whose fields hold `PNode::Alias`).
-///
-/// Substitutes ADT generic parameters into fields, normalizes `PNode::Alias` projections through
-/// `front2`'s impl index with strict `where`-clause verification (disqualifying non-matching
-/// blanket impls only when a clause is proven false), and proves `Some(false)` ONLY when every
-/// dropping field has zero drop glue. Returns `Some(true)` when any field or explicit `Drop` impl
-/// drops, or `None` when uncertain/generic — never unsoundly returning `Some(false)`.
-pub(super) struct InstDropEval<'a> {
+fn hash_region(h: &mut tc::StableHasher, r: Region) {
+    match r {
+        Region::Static => h.tag(0),
+        Region::Param(p) => {
+            h.tag(1);
+            h.u32(p);
+        }
+        Region::Late { binder, var } => {
+            h.tag(2);
+            h.u32(binder);
+            h.u32(var);
+        }
+    }
+}
+
+/// Bounded, sound instantiated drop-glue and conditional-`Copy` evaluator for concrete `PTy`s.
+pub(super) struct InstDropEval<'a, 'f> {
     tys: tc::PortableTys<'a>,
-    memo: AVec<'a, (tc::PTy, Option<bool>)>,
-    active: AVec<'a, tc::PTy>,
-    active_goals: AVec<'a, (tc::ItemKey, tc::PTy)>,
-    adt_cache: AVec<'a, (tc::ItemKey, InstAdtInfo)>,
-    read_adts: AVec<'a, (u128, u64)>,
-    read_impls: AVec<'a, (u128, u64)>,
-    read_queries: AVec<'a, (u128, u64, u64)>,
+    memo: Covariant<'a, Vec<(tc::PTy, Option<bool>)>>,
+    active: Covariant<'a, Vec<tc::PTy>>,
+    active_goals: Covariant<'a, Vec<(tc::ItemKey, tc::PTy)>>,
+    adt_cache: Covariant<'a, Vec<(tc::ItemKey, InstAdtInfo)>>,
+    adt_facts: Option<&'f crate::front2::adt_facts::AdtFactsTable<'a>>,
+    strict_outlives: bool,
+    owner_loaded: Option<tc::ItemKey>,
+    owner_clauses_incomplete: bool,
+    owner_traits: Covariant<'a, Vec<(tc::ItemKey, Covariant<'a, Vec<tc::PTy>>, Option<Covariant<'a, Vec<Region>>>)>>,
+    owner_projs: Covariant<'a, Vec<(tc::ItemKey, tc::Name, Covariant<'a, Vec<tc::PTy>>, tc::PTy, Option<Covariant<'a, Vec<Region>>>)>>,
+    read_adts: Covariant<'a, Vec<(u128, u64)>>,
+    read_impls: Covariant<'a, Vec<(u128, u64)>>,
+    read_queries: Covariant<'a, Vec<(u128, u64, u64)>>,
+    /// Cached `(imp, has_no_default)` results from structural lowering (`blaze_lower::sig::DEFAULT`).
+    impl_no_default: Covariant<'a, Vec<(tc::ItemKey, bool)>>,
     /// The first fact the evaluation could not read (a head not made, a `Copy`/`Drop` answer
     /// not given, a type table's node or list not read, an intern past its limit): the body's
     /// refusal ([`InstDropEval::unread`]). An `Unknown` from a stated bound, a cycle or an
@@ -1523,17 +1640,58 @@ fn tabled<T>(slot: &mut Option<FactUnread>, what: &'static str, result: Result<T
     super::noted(slot, result.map_err(|error| FactUnread::Table { item: None, what, error }))
 }
 
-impl<'a> InstDropEval<'a> {
-    pub(super) fn new_in(alloc: Alloc<'a>) -> InstDropEval<'a> {
+/// Region slot written inside a composite `TypeOutlives` predicate's pattern type.
+#[derive(Clone, Copy)]
+enum OutlivesSlot {
+    Static,
+    Slot(u32),
+    Late,
+}
+
+enum InstClause<'a> {
+    Trait(tc::ItemKey, Covariant<'a, Vec<tc::PTy>>, Option<Covariant<'a, Vec<Region>>>),
+    /// Trait clause on a top-level `Copy` impl whose region column mentions impl lifetime
+    /// parameters mapped through `lt_map` (`None` = `'static`, `Some(slot)` = ADT lifetime slot).
+    TraitMapped(tc::ItemKey, Covariant<'a, Vec<tc::PTy>>, Covariant<'a, Vec<Option<u32>>>, Option<u32>),
+    Proj(tc::ItemKey, tc::Name, Covariant<'a, Vec<tc::PTy>>, tc::PTy),
+    /// Projection clause on a conditional `Copy` impl whose region column mentions
+    /// `'static` or impl lifetime parameters mapped through `lt_map`, paired with the
+    /// pattern `term` in `r.store.tys` (for splitting trait vs term slots) and the
+    /// concrete origin base of its `Self` type in the outer ADT.
+    ProjMapped(tc::ItemKey, tc::Name, Covariant<'a, Vec<tc::PTy>>, tc::PTy, Covariant<'a, Vec<Option<u32>>>, tc::PTy, Option<u32>),
+    TypeOutlives(tc::PTy, Option<blaze_flow_lower::CopyOutlives>),
+    /// `pat_ty: region` where `pat_ty` is a nested impl type parameter (e.g. `T: 'a` for
+    /// `Tok<'a, Vec<T>>`) or composite predicate type (e.g. `Vec<T>: 'a`, `(&'b T, U): 'a`),
+    /// paired with its instantiated concrete `inst_ty`, mapped written clause region column,
+    /// and concrete target region index (`u32::MAX` for `'static`).
+    TypeOutlivesComposite(tc::PTy, tc::PTy, Covariant<'a, Vec<OutlivesSlot>>, u32),
+    RegionOutlives(blaze_flow_lower::CopyOutlives),
+    OutlivesUnproven,
+    Unknown,
+}
+
+const DROP_EVAL_ADT: &str = "an ADT the instantiated drop evaluation reaches";
+const DROP_EVAL_IMPL: &str = "a candidate impl the drop evaluator selects from";
+const LAST_FIELD_SIZED_ADT: &str = "an ADT proved `Sized` by its last field";
+
+impl<'a, 'f> InstDropEval<'a, 'f> {
+    pub(super) fn new_in(adt_facts: Option<&'f crate::front2::adt_facts::AdtFactsTable<'a>>, alloc: Alloc<'a>) -> InstDropEval<'a, 'f> {
         InstDropEval {
             tys: tc::PortableTys::new_in(alloc),
-            memo: AVec::new_in(alloc),
-            active: AVec::new_in(alloc),
-            active_goals: AVec::new_in(alloc),
-            adt_cache: AVec::new_in(alloc),
-            read_adts: AVec::new_in(alloc),
-            read_impls: AVec::new_in(alloc),
-            read_queries: AVec::new_in(alloc),
+            memo: Covariant::new(Vec::new(), alloc),
+            active: Covariant::new(Vec::new(), alloc),
+            active_goals: Covariant::new(Vec::new(), alloc),
+            adt_cache: Covariant::new(Vec::new(), alloc),
+            adt_facts,
+            strict_outlives: false,
+            owner_loaded: None,
+            owner_clauses_incomplete: false,
+            owner_traits: Covariant::new(Vec::new(), alloc),
+            owner_projs: Covariant::new(Vec::new(), alloc),
+            read_adts: Covariant::new(Vec::new(), alloc),
+            read_impls: Covariant::new(Vec::new(), alloc),
+            read_queries: Covariant::new(Vec::new(), alloc),
+            impl_no_default: Covariant::new(Vec::new(), alloc),
             unread: None,
             param_copy: AVec::new_in(alloc),
             rigid: AVec::new_in(alloc),
@@ -1566,17 +1724,510 @@ impl<'a> InstDropEval<'a> {
         self.unread
     }
 
-    /// Evaluates whether the body type `ty` (in `body_tys`) needs drop glue.
+    /// Evaluates whether the body type `ty` (in `body_tys`) needs drop glue under `owner`'s
+    /// `where` clauses (including elaborated supertraits and associated type bounds).
     pub(super) fn eval_body_ty<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
         langs: super::BorrowLangs,
+        owner: tc::ItemKey,
         body_tys: tc::PTys<'_>,
         ty: tc::PTy,
     ) -> Option<bool> {
+        self.strict_outlives = false;
+        self.ensure_owner_clauses(r, owner);
         let mut budget = MOST_INST_DROP_STEPS;
         let root = self.copy_from_table(body_tys, ty, None, 0, &mut budget)?;
         self.eval_inst_ty(r, langs, root, 0, &mut budget)
+    }
+
+    /// Evaluates whether the instantiated body type `ty` (in `body_tys`) implements `Copy`,
+    /// solving conditional `Copy` impls (including associated-type projection clauses like
+    /// `I: Invariants<Aliasing = Shared>`) under `owner`'s `where` clauses (with region columns
+    /// preserved) and returning any extra `TypeOutlives`/`RegionOutlives` obligations not
+    /// guaranteed by the ADT's well-formedness (`adt_facts`) or trivial `'static`-ness for
+    /// region-aware verification in `blaze-flow-lower`.
+    pub(super) fn eval_body_copy<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        owner: tc::ItemKey,
+        body_tys: tc::PTys<'_>,
+        ty: tc::PTy,
+    ) -> Option<InstCopyOwned<'a>> {
+        let copy = langs.copy?;
+        self.strict_outlives = true;
+        self.ensure_owner_clauses(r, owner);
+        let mut budget = MOST_INST_DROP_STEPS;
+        let Some(root) = self.copy_from_table(body_tys, ty, None, 0, &mut budget) else {
+            self.strict_outlives = false;
+            return Some(InstCopyOwned::Unknown);
+        };
+        let res = match self.prove_trait(r, langs, copy, &[root], Some(&[]), 0, &mut budget) {
+            Truth::True => Some(InstCopyOwned::Yes),
+            Truth::TrueIfOutlives(obs) => Some(InstCopyOwned::IfOutlives(AVec::from_slice_in(&obs, self.alloc))),
+            Truth::False | Truth::OutlivesUnproven if !self.owner_clauses_incomplete => Some(InstCopyOwned::No),
+            Truth::False | Truth::OutlivesUnproven | Truth::Unknown => Some(InstCopyOwned::Unknown),
+        };
+        self.strict_outlives = false;
+        res
+    }
+
+    fn ensure_owner_clauses<'n, S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, owner: tc::ItemKey) {
+        if self.owner_loaded == Some(owner) {
+            return;
+        }
+        self.owner_loaded = Some(owner);
+        self.owner_clauses_incomplete = false;
+        self.owner_traits.clear();
+        self.owner_projs.clear();
+        let mut budget = MOST_INST_DROP_STEPS;
+        if let Some(preds) = r.store.preds.get(&owner) {
+            let stys = r.store.tys.view();
+            let reader = r.store.regions.reader(r.store.work_alloc());
+            let owner_cregs = reader.clauses(owner).ok();
+            let alloc = self.alloc;
+            let clause_regs = |nth: usize| -> Option<Covariant<'a, Vec<Region>>> {
+                let nth32 = u32::try_from(nth).ok()?;
+                let cv = owner_cregs?.iter().find(|c| c.nth == nth32)?;
+                let mut v = Covariant::new(with alloc = alloc { Vec::with_capacity(cv.col.as_slice().len()) }, alloc);
+                with alloc = self.alloc {
+                    v.extend_from_slice(cv.col.as_slice());
+                }
+                Some(v)
+            };
+            for (nth, c) in preds.clauses.iter().enumerate() {
+                match *c {
+                    tc::PClause::Trait { trait_, args } => {
+                        if let Ok(al) = stys.list(args) {
+                            let mut inst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
+                            let mut ok = true;
+                            for &a in al {
+                                match self.copy_from_table(stys, a, None, 0, &mut budget) {
+                                    Some(t) => with alloc = self.alloc { inst.push(t) },
+                                    None => {
+                                        ok = false;
+                                        self.owner_clauses_incomplete = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            let regs = clause_regs(nth);
+                            if ok
+                                && !self.owner_traits.iter().any(|(ot, oa, or)| {
+                                    *ot == trait_
+                                        && oa.as_slice() == inst.as_slice()
+                                        && or.as_ref().map(|values| values.as_slice()) == regs.as_ref().map(|values| values.as_slice())
+                                })
+                            {
+                                with alloc = self.alloc {
+                                    self.owner_traits.push((trait_, inst, regs));
+                                }
+                            }
+                        } else {
+                            self.owner_clauses_incomplete = true;
+                        }
+                    }
+                    tc::PClause::Projection { trait_, name, args, term } => {
+                        if let Ok(al) = stys.list(args) {
+                            let mut inst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
+                            let mut ok = true;
+                            for &a in al {
+                                match self.copy_from_table(stys, a, None, 0, &mut budget) {
+                                    Some(t) => with alloc = self.alloc { inst.push(t) },
+                                    None => {
+                                        ok = false;
+                                        self.owner_clauses_incomplete = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            let regs = clause_regs(nth);
+                            if ok {
+                                if let Some(iterm) = self.copy_from_table(stys, term, None, 0, &mut budget) {
+                                    if !self.owner_projs.iter().any(|(pt, pn, pa, _, pr)| {
+                                        *pt == trait_
+                                            && *pn == name
+                                            && pa.as_slice() == inst.as_slice()
+                                            && pr.as_ref().map(|values| values.as_slice()) == regs.as_ref().map(|values| values.as_slice())
+                                    }) {
+                                        with alloc = self.alloc {
+                                            self.owner_projs.push((trait_, name, inst, iterm, regs));
+                                        }
+                                    }
+                                } else {
+                                    self.owner_clauses_incomplete = true;
+                                }
+                            }
+                        } else {
+                            self.owner_clauses_incomplete = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Elaborate all reachable supertraits of `owner`'s trait clauses (deduplicated to break
+        // cycles; bounded by `budget` and flagging `owner_clauses_incomplete` if truncated or if a
+        // supertrait definition is unread) and record Rule 21 digests for each trait inspected.
+        let super_shape_digest = tc::StableHasher::new("blaze-ladder front2 inst drop super shape v1").finish();
+        let mut cursor = 0usize;
+        while cursor < self.owner_traits.len() {
+            if budget == 0 {
+                self.owner_clauses_incomplete = true;
+                break;
+            }
+            let Some((tr, tr_args, tr_regs_opt)) = self.owner_traits.as_slice().get(cursor) else { break };
+            let tr = *tr;
+            let mut subst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(tr_args.len()) }, self.alloc);
+            with alloc = self.alloc {
+                subst.extend_from_slice(tr_args);
+            }
+            let tr_regs: Option<Covariant<'a, Vec<Region>>> = tr_regs_opt.as_ref().map(|v| {
+                let mut copy = Covariant::new(with alloc = self.alloc { Vec::with_capacity(v.len()) }, self.alloc);
+                with alloc = self.alloc {
+                    copy.extend_from_slice(v);
+                }
+                copy
+            });
+            cursor += 1;
+            let tr_lib = r.keys.library_in(r.names, tr);
+            if let Some(lib) = tr_lib {
+                if matches!(r.store.trait_defs.probe(tr), crate::front2::heads::CacheHit::Unknown) {
+                    if let Ok(()) = super::ensure_fact(r, tr, Want::Members(lib), "a supertrait inspected for conditional Copy") {
+                    } else {
+                        self.owner_clauses_incomplete = true;
+                    }
+                }
+                r.store.ensure_assoc_regions(r.names, r.keys, lib);
+            }
+            let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop super v2");
+            if let Some(def) = r.store.trait_defs.probe(tr).loaded() {
+                h.tag(1);
+                h.u32(u32::try_from(def.supertraits.len()).unwrap_or(u32::MAX));
+                let stys = r.store.tys.view();
+                let reader = r.store.regions.reader(r.store.work_alloc());
+                let tr_own_lts = reader.lifetime_params(tr).ok().map(|p| p.count());
+                if let Some(n) = tr_own_lts {
+                    h.tag(1);
+                    h.u32(n);
+                } else {
+                    h.tag(0);
+                }
+                let tr_cregs = reader.clauses(tr).ok();
+                if let Some(cls) = tr_cregs {
+                    h.tag(1);
+                    h.u32(u32::try_from(cls.len()).unwrap_or(u32::MAX));
+                    for cv in cls {
+                        h.u32(cv.nth);
+                        h.u32(u32::try_from(cv.col.as_slice().len()).unwrap_or(u32::MAX));
+                        for &reg in cv.col.as_slice() {
+                            hash_region(&mut h, reg);
+                        }
+                    }
+                } else {
+                    h.tag(0);
+                }
+                let alloc = self.alloc;
+                let mut hstack = Covariant::new(Vec::new(), alloc);
+                for (s_nth, sc) in def.supertraits.iter().enumerate() {
+                    let s_regs = || -> Option<Covariant<'a, Vec<Region>>> {
+                        let nth32 = u32::try_from(s_nth).ok()?;
+                        let cv = tr_cregs?.iter().find(|c| c.nth == nth32)?;
+                        let sl = cv.col.as_slice();
+                        if sl.is_empty() {
+                            return Some(Covariant::new(Vec::new(), alloc));
+                        }
+                        let mut v = Covariant::new(with alloc = alloc { Vec::with_capacity(sl.len()) }, alloc);
+                        for &reg in sl {
+                            match reg {
+                                Region::Static => with alloc = self.alloc { v.push(Region::Static) },
+                                Region::Param(p) => {
+                                    let own_n = tr_own_lts?;
+                                    if p >= own_n {
+                                        return None;
+                                    }
+                                    let pi = usize::try_from(p).ok()?;
+                                    let &owner_r = tr_regs.as_ref().map(|values| values.as_slice())?.get(pi)?;
+                                    with alloc = self.alloc {
+                                        v.push(owner_r);
+                                    }
+                                }
+                                Region::Late { .. } => return None,
+                            }
+                        }
+                        Some(v)
+                    };
+                    match *sc {
+                        tc::PClause::Trait { trait_: sup, args: sargs } => {
+                            h.tag(1);
+                            h.u128(sup.0);
+                            if let Ok(al) = stys.list(sargs) {
+                                h.u32(u32::try_from(al.len()).unwrap_or(u32::MAX));
+                                let mut inst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
+                                let mut ok = true;
+                                for &a in al {
+                                    let mut hb = MOST_DROP_NODES;
+                                    with alloc = self.alloc {
+                                        hash_pty_structural(stys, a, &mut h, &mut hb, &mut hstack);
+                                    }
+                                    if ok {
+                                        match self.copy_from_table(stys, a, Some(&subst), 0, &mut budget) {
+                                            Some(t) => with alloc = self.alloc { inst.push(t) },
+                                            None => {
+                                                ok = false;
+                                                self.owner_clauses_incomplete = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                let regs = s_regs();
+                                if ok
+                                    && !self.owner_traits.iter().any(|(ot, oa, or)| {
+                                        *ot == sup
+                                            && oa.as_slice() == inst.as_slice()
+                                            && or.as_ref().map(|values| values.as_slice()) == regs.as_ref().map(|values| values.as_slice())
+                                    })
+                                {
+                                    with alloc = self.alloc {
+                                        self.owner_traits.push((sup, inst, regs));
+                                    }
+                                }
+                            } else {
+                                self.owner_clauses_incomplete = true;
+                            }
+                        }
+                        tc::PClause::Projection { trait_: sup, name, args: sargs, term } => {
+                            h.tag(2);
+                            h.u128(sup.0);
+                            h.u64(name.0);
+                            if let Ok(al) = stys.list(sargs) {
+                                h.u32(u32::try_from(al.len()).unwrap_or(u32::MAX));
+                                let mut inst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
+                                let mut ok = true;
+                                for &a in al {
+                                    let mut hb = MOST_DROP_NODES;
+                                    with alloc = self.alloc {
+                                        hash_pty_structural(stys, a, &mut h, &mut hb, &mut hstack);
+                                    }
+                                    if ok {
+                                        match self.copy_from_table(stys, a, Some(&subst), 0, &mut budget) {
+                                            Some(t) => with alloc = self.alloc { inst.push(t) },
+                                            None => {
+                                                ok = false;
+                                                self.owner_clauses_incomplete = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut hb = MOST_DROP_NODES;
+                                with alloc = self.alloc {
+                                    hash_pty_structural(stys, term, &mut h, &mut hb, &mut hstack);
+                                }
+                                let regs = s_regs();
+                                if ok {
+                                    if let Some(iterm) = self.copy_from_table(stys, term, Some(&subst), 0, &mut budget) {
+                                        if !self.owner_projs.iter().any(|(pt, pn, pa, _, pr)| {
+                                            *pt == sup
+                                                && *pn == name
+                                                && pa.as_slice() == inst.as_slice()
+                                                && pr.as_ref().map(|values| values.as_slice()) == regs.as_ref().map(|values| values.as_slice())
+                                        }) {
+                                            with alloc = self.alloc {
+                                                self.owner_projs.push((sup, name, inst, iterm, regs));
+                                            }
+                                        }
+                                    } else {
+                                        self.owner_clauses_incomplete = true;
+                                    }
+                                }
+                            } else {
+                                self.owner_clauses_incomplete = true;
+                            }
+                        }
+                        _ => h.tag(0),
+                    }
+                }
+                // Elaborate non-GAT associated type item bounds (`type Len: Copy + ...`) so
+                // conditional `Copy` impls constraining `<T as Trait>::Assoc: Copy` (e.g.
+                // `#[derive(Copy)]` on `Slice<T, O: Offset>`) and `eval_inst_ty` see them,
+                // hashed into `h` for Rule 21 invalidation.
+                let sat_u32 = |n: usize| if let Ok(v) = u32::try_from(n) { v } else { u32::MAX };
+                h.u32(sat_u32(def.assoc.len()));
+                for a in def.assoc.iter() {
+                    let own_g = tr_lib
+                        .and_then(|lib| r.store.maps.assoc_generics.get(&(lib, a.name)).copied())
+                        .unwrap_or(0);
+                    h.u128(a.item.0);
+                    h.u32(own_g);
+                    if own_g > 0 {
+                        continue;
+                    }
+                    let a_own_lts = if let Ok(p) = reader.lifetime_params(a.item) { Some(p.count()) } else { None };
+                    if let Some(n) = a_own_lts {
+                        h.tag(1);
+                        h.u32(n);
+                    } else {
+                        h.tag(0);
+                    }
+                    let a_cregs = if let Ok(cls) = reader.clauses(a.item) { Some(cls) } else { None };
+                    if let Some(cls) = a_cregs {
+                        h.tag(1);
+                        h.u32(sat_u32(cls.len()));
+                        for cv in cls {
+                            h.u32(cv.nth);
+                            h.u32(sat_u32(cv.col.as_slice().len()));
+                            for &reg in cv.col.as_slice() {
+                                hash_region(&mut h, reg);
+                            }
+                        }
+                    } else {
+                        h.tag(0);
+                    }
+                    let same_lts = a_own_lts.is_some() && a_own_lts == tr_own_lts;
+                    if let Some(ap) = r.store.preds.get(&a.item) {
+                        h.tag(1);
+                        h.u32(sat_u32(ap.clauses.len()));
+                        for (a_nth, ac) in ap.clauses.iter().enumerate() {
+                            let a_regs = || -> Option<Covariant<'a, Vec<Region>>> {
+                                if !same_lts {
+                                    return None;
+                                }
+                                let Ok(nth32) = u32::try_from(a_nth) else {
+                                    return None;
+                                };
+                                let cv = a_cregs?.iter().find(|c| c.nth == nth32)?;
+                                let sl = cv.col.as_slice();
+                                if sl.is_empty() {
+                                    return Some(Covariant::new(Vec::new(), alloc));
+                                }
+                                let mut v = Covariant::new(with alloc = alloc { Vec::with_capacity(sl.len()) }, alloc);
+                                for &reg in sl {
+                                    match reg {
+                                        Region::Static => with alloc = self.alloc { v.push(Region::Static) },
+                                        Region::Param(p) => {
+                                            let own_n = tr_own_lts?;
+                                            if p >= own_n {
+                                                return None;
+                                            }
+                                            let Ok(pi) = usize::try_from(p) else {
+                                                return None;
+                                            };
+                                            let &owner_r = tr_regs.as_ref().map(|values| values.as_slice())?.get(pi)?;
+                                            with alloc = self.alloc {
+                                                v.push(owner_r);
+                                            }
+                                        }
+                                        Region::Late { .. } => return None,
+                                    }
+                                }
+                                Some(v)
+                            };
+                            match *ac {
+                                tc::PClause::Trait { trait_: sup, args: sargs } => {
+                                    h.tag(1);
+                                    h.u128(sup.0);
+                                    if let Ok(al) = stys.list(sargs) {
+                                        h.u32(sat_u32(al.len()));
+                                        let mut inst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
+                                        let mut ok = true;
+                                        for &arg in al {
+                                            let mut hb = MOST_DROP_NODES;
+                                            with alloc = self.alloc {
+                                                hash_pty_structural(stys, arg, &mut h, &mut hb, &mut hstack);
+                                            }
+                                            if ok {
+                                                match self.copy_from_table(stys, arg, Some(&subst), 0, &mut budget) {
+                                                    Some(t) => with alloc = self.alloc { inst.push(t) },
+                                                    None => {
+                                                        ok = false;
+                                                        self.owner_clauses_incomplete = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let regs = a_regs();
+                                        if ok
+                                            && !self.owner_traits.iter().any(|(ot, oa, or)| {
+                                                *ot == sup
+                                                    && oa.as_slice() == inst.as_slice()
+                                                    && or.as_ref().map(|values| values.as_slice()) == regs.as_ref().map(|values| values.as_slice())
+                                            })
+                                        {
+                                            with alloc = self.alloc {
+                                                self.owner_traits.push((sup, inst, regs));
+                                            }
+                                        }
+                                    } else {
+                                        self.owner_clauses_incomplete = true;
+                                    }
+                                }
+                                tc::PClause::Projection { trait_: sup, name, args: sargs, term } => {
+                                    h.tag(2);
+                                    h.u128(sup.0);
+                                    h.u64(name.0);
+                                    if let Ok(al) = stys.list(sargs) {
+                                        h.u32(sat_u32(al.len()));
+                                        let mut inst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
+                                        let mut ok = true;
+                                        for &arg in al {
+                                            let mut hb = MOST_DROP_NODES;
+                                            with alloc = self.alloc {
+                                                hash_pty_structural(stys, arg, &mut h, &mut hb, &mut hstack);
+                                            }
+                                            if ok {
+                                                match self.copy_from_table(stys, arg, Some(&subst), 0, &mut budget) {
+                                                    Some(t) => with alloc = self.alloc { inst.push(t) },
+                                                    None => {
+                                                        ok = false;
+                                                        self.owner_clauses_incomplete = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let mut hb = MOST_DROP_NODES;
+                                        with alloc = self.alloc {
+                                            hash_pty_structural(stys, term, &mut h, &mut hb, &mut hstack);
+                                        }
+                                        let regs = a_regs();
+                                        if ok {
+                                            if let Some(iterm) = self.copy_from_table(stys, term, Some(&subst), 0, &mut budget) {
+                                                if !self.owner_projs.iter().any(|(pt, pn, pa, _, pr)| {
+                                                    *pt == sup
+                                                        && *pn == name
+                                                        && pa.as_slice() == inst.as_slice()
+                                                        && pr.as_ref().map(|values| values.as_slice()) == regs.as_ref().map(|values| values.as_slice())
+                                                }) {
+                                                    with alloc = self.alloc {
+                                                        self.owner_projs.push((sup, name, inst, iterm, regs));
+                                                    }
+                                                }
+                                            } else {
+                                                self.owner_clauses_incomplete = true;
+                                            }
+                                        }
+                                    } else {
+                                        self.owner_clauses_incomplete = true;
+                                    }
+                                }
+                                _ => h.tag(0),
+                            }
+                        }
+                    } else {
+                        h.tag(0);
+                    }
+                }
+            } else {
+                h.tag(0);
+                self.owner_clauses_incomplete = true;
+            }
+            let super_digest = h.finish();
+            if !self.read_queries.iter().any(|&(t, sd, _)| t == tr.0 && sd == super_shape_digest) {
+                with alloc = self.alloc {
+                    self.read_queries.push((tr.0, super_shape_digest, super_digest));
+                }
+            }
+        }
     }
 
     /// Flushes deduplicated Rule 21 read rows for every ADT, impl, and trait query inspected.
@@ -1588,10 +2239,12 @@ impl<'a> InstDropEval<'a> {
             reads.push(inst_drop_impl_read(imp, digest));
         }
         if !self.read_queries.is_empty() {
-            let mut sorted: AVec<'a, (u128, u64, u64)> = AVec::with_capacity_in(self.read_queries.len(), self.alloc);
-            sorted.extend_from_slice(&self.read_queries);
+            let mut sorted = Covariant::new(with alloc = self.alloc { Vec::with_capacity(self.read_queries.len()) }, self.alloc);
+            with alloc = self.alloc {
+                sorted.extend_from_slice(&self.read_queries);
+            }
             sorted.sort_unstable();
-            sorted.dedup();
+            dedup_sorted(&mut sorted);
             let mut i = 0;
             while i < sorted.len() {
                 let tr = sorted[i].0;
@@ -1640,6 +2293,7 @@ impl<'a> InstDropEval<'a> {
             | tc::PNode::ExAuto(_)
             | tc::PNode::Foreign(_) => node,
             tc::PNode::Ref(m, i) => tc::PNode::Ref(m, self.copy_from_table(src, i, subst, depth + 1, budget)?),
+            tc::PNode::OutRef(i) => tc::PNode::OutRef(self.copy_from_table(src, i, subst, depth + 1, budget)?),
             tc::PNode::Ptr(m, i) => tc::PNode::Ptr(m, self.copy_from_table(src, i, subst, depth + 1, budget)?),
             tc::PNode::Slice(i) => tc::PNode::Slice(self.copy_from_table(src, i, subst, depth + 1, budget)?),
             tc::PNode::Array(elem, len) => tc::PNode::Array(
@@ -1702,9 +2356,11 @@ impl<'a> InstDropEval<'a> {
         budget: &mut u32,
     ) -> Option<tc::List> {
         let items = tabled(&mut self.unread, "a list copied into the drop evaluator", src.list(list))?;
-        let mut out: AVec<'a, tc::PTy> = AVec::with_capacity_in(items.len(), self.alloc);
+        let mut out = Covariant::new(with alloc = self.alloc { Vec::with_capacity(items.len()) }, self.alloc);
         for &it in items {
-            out.push(self.copy_from_table(src, it, subst, depth, budget)?);
+            with alloc = self.alloc {
+                out.push(self.copy_from_table(src, it, subst, depth, budget)?);
+            }
         }
         tabled(&mut self.unread, "a list interned by the drop evaluator", self.tys.intern_list(&out))
     }
@@ -1722,19 +2378,18 @@ impl<'a> InstDropEval<'a> {
         // The ADT's head and its `Copy`/`Drop` answers: one not read is the body's refusal
         // (`self.unread`); before, each was dropped (`ensure_one`, `has_impl(..).ok()`) and the
         // ADT taken as "not made" or "drop unknown".
-        const WHAT: &str = "an ADT the instantiated drop evaluation reaches";
         if !r.store.adts.contains_key(&adt) {
             match r.keys.library_in(r.names, adt) {
                 Some(lib) => {
-                    super::noted(&mut self.unread, super::ensure_fact(r, adt, Want::Adt(lib), WHAT));
+                    super::noted(&mut self.unread, super::ensure_fact(r, adt, Want::Adt(lib), DROP_EVAL_ADT));
                 }
-                None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: adt, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: adt, why: AdtUnmade::NoLibraryKey, what: DROP_EVAL_ADT }),
             }
         }
         let uncond_copy = if inert {
             false
         } else {
-            let mut scratch: AVec<'a, bool> = AVec::new_in(self.alloc);
+            let mut scratch = Covariant::new(Vec::new(), self.alloc);
             let copy_impl = match super::has_impl(r, langs.copy, adt) {
                 Ok(has) => Some(has),
                 Err(super::ImplsUnknown::NoLangItem) => Some(false),
@@ -1756,11 +2411,11 @@ impl<'a> InstDropEval<'a> {
                 }
             }
         };
-        let (made, is_union, generics) = match BodyHeadFacts::new(&*r.store, r.names).adt(adt) {
-            Some(row) => (true, row.kind == tc::AdtKind::Union, row.generics),
-            None => (false, false, 0),
+        let (made, is_union, generics, lifetimes) = match BodyHeadFacts::new(&*r.store, r.names).adt(adt) {
+            Some(row) => (true, row.kind == tc::AdtKind::Union, row.generics, row.lifetimes),
+            None => (false, false, 0, 0),
         };
-        let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop adt v1");
+        let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop adt v2");
         h.tag(u8::from(made));
         h.tag(u8::from(is_union));
         h.tag(u8::from(inert));
@@ -1771,21 +2426,69 @@ impl<'a> InstDropEval<'a> {
             Some(true) => h.tag(2),
         }
         h.u32(generics);
+        h.u32(lifetimes);
         if let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(adt) {
             let stys = r.store.tys.view();
-            let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+            let mut stack = Covariant::new(Vec::new(), self.alloc);
             h.u32(u32::try_from(row.fields.len()).unwrap_or(u32::MAX));
             for f in row.fields.iter() {
                 let mut hb = MOST_DROP_NODES;
-                hash_pty_structural(stys, f.ty, &mut h, &mut hb, &mut stack);
+                with alloc = self.alloc {
+                    hash_pty_structural(stys, f.ty, &mut h, &mut hb, &mut stack);
+                }
+            }
+        }
+        // Hash `adt_facts.required(adt)` (including refusal state) so adding or removing `where`
+        // outlives clauses on an ADT invalidates cached conditional-`Copy` facts (Rule 21).
+        {
+            match self.adt_facts {
+                None => h.tag(0),
+                Some(table) => match table.required(adt.0) {
+                    Ok(req) => {
+                        h.tag(1);
+                        h.u32(u32::try_from(req.params.len()).unwrap_or(u32::MAX));
+                        for &(p, reg) in req.params {
+                            h.u32(p);
+                            hash_region(&mut h, reg);
+                        }
+                        h.u32(u32::try_from(req.regions.len()).unwrap_or(u32::MAX));
+                        for &(a, b) in req.regions {
+                            hash_region(&mut h, a);
+                            hash_region(&mut h, b);
+                        }
+                    }
+                    Err(refusal) => {
+                        h.tag(2);
+                        match refusal {
+                            OutlivesRefusal::ParamPast { adt: k, index, count } => {
+                                h.tag(0);
+                                h.u128(k);
+                                h.u32(index);
+                                h.u32(count);
+                            }
+                            OutlivesRefusal::Unsolved { adt: k } => {
+                                h.tag(1);
+                                h.u128(k);
+                            }
+                            OutlivesRefusal::Rounds { rounds } => {
+                                h.tag(2);
+                                h.u32(rounds);
+                            }
+                        }
+                    }
+                },
             }
         }
         let digest = h.finish();
         if !self.read_adts.iter().any(|&(k, _)| k == adt.0) {
-            self.read_adts.push((adt.0, digest));
+            with alloc = self.alloc {
+                self.read_adts.push((adt.0, digest));
+            }
         }
         let info = InstAdtInfo { made, is_union, inert, uncond_copy, drop_impl };
-        self.adt_cache.push((adt, info));
+        with alloc = self.alloc {
+            self.adt_cache.push((adt, info));
+        }
         info
     }
 
@@ -1804,14 +2507,18 @@ impl<'a> InstDropEval<'a> {
         if let Some(&(_, res)) = self.memo.iter().find(|&&(t, _)| t == ty) {
             return res;
         }
-        if self.active.scan_for(&ty).is_some() {
+        if self.active.contains(&ty) {
             return None;
         }
-        self.active.push(ty);
+        with alloc = self.alloc {
+            self.active.push(ty);
+        }
         let res = self.eval_inst_ty_inner(r, langs, ty, depth, budget);
         self.active.pop();
         if res.is_some() {
-            self.memo.push((ty, res));
+            with alloc = self.alloc {
+                self.memo.push((ty, res));
+            }
         }
         res
     }
@@ -1831,6 +2538,7 @@ impl<'a> InstDropEval<'a> {
             | tc::PNode::Int(_)
             | tc::PNode::Uint(_)
             | tc::PNode::Float(_)
+            | tc::PNode::Str
             | tc::PNode::Never
             | tc::PNode::Ptr(..)
             | tc::PNode::Ref(..)
@@ -1838,9 +2546,10 @@ impl<'a> InstDropEval<'a> {
             | tc::PNode::FnPtr(..)
             | tc::PNode::ConstValue { .. }
             | tc::PNode::ConstParam(_) => Some(false),
-            tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _) => {
+            tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _) | tc::PNode::Slice(elem) => {
                 self.eval_inst_ty(r, langs, elem, depth + 1, budget)
             }
+            tc::PNode::Dynamic(_) => Some(true),
             tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
                 let elems = self.copy_own_list(l)?;
                 let mut any_unknown = false;
@@ -1853,19 +2562,52 @@ impl<'a> InstDropEval<'a> {
                 }
                 if any_unknown { None } else { Some(false) }
             }
-            // A type parameter drops unless it is `Copy` ([`InstDropEval::set_generics`]).
-            tc::PNode::Param(p) => Some(self.param_copy.scan_for(&p).is_none()),
-            tc::PNode::Alias { .. } => {
-                // A projection the body keeps rigid on a type parameter: its where clause is
-                // the candidate, never an impl (rustc prefers the param-env candidate).
+            tc::PNode::Param(p) => {
+                if let Some(copy) = langs.copy
+                    && self.owner_traits.iter().any(|(ot, oargs, _)| *ot == copy && oargs.as_slice() == [ty])
+                {
+                    return Some(false);
+                }
+                if self.owner_clauses_incomplete || self.unread.is_some() {
+                    return None;
+                }
+                // A type parameter drops unless it is known `Copy`
+                // ([`InstDropEval::set_generics`]).
+                Some(self.param_copy.scan_for(&p).is_none())
+            }
+            tc::PNode::Alias { trait_: at, name: an, args } => {
+                // Normalization first applies elaborated owner projection equalities and impl
+                // candidates. Only a projection that remains rigid on a type parameter uses the
+                // owner's direct `P: Tr` candidate and its Copy-derived drop answer.
+                if let Some(norm) = self.normalize_alias(r, langs, ty, 0, budget)
+                    && norm != ty
+                {
+                    return self.eval_inst_ty(r, langs, norm, depth + 1, budget);
+                }
+                if *budget == 0 || self.unread.is_some() || self.owner_clauses_incomplete {
+                    return None;
+                }
+                if let Some(copy) = langs.copy
+                    && self.owner_traits.iter().any(|(ot, oargs, _)| *ot == copy && oargs.as_slice() == [ty])
+                {
+                    return Some(false);
+                }
                 if let Some(&(_, drops)) = self.rigid.iter().find(|&&(t, _)| t == ty) {
                     return Some(drops);
                 }
-                let norm = self.normalize_alias(r, langs, ty, 0, budget)?;
-                if norm == ty {
+                // A non-GAT rigid unnormalizable projection (`P::Searcher` for generic `P`, or over
+                // a rigid alias/opaque/dyn) not bounded by `Copy` definitively requires drop glue
+                // in Rust's polymorphic dropck, rather than being an unread fact.
+                if !self.is_non_gat_assoc(r, at, an) {
                     return None;
                 }
-                self.eval_inst_ty(r, langs, norm, depth + 1, budget)
+                let raw_args = self.copy_own_list(args)?;
+                let &self_ty = raw_args.first()?;
+                let norm_self = self.normalize_deep(r, langs, self_ty, 0, budget)?;
+                match tabled(&mut self.unread, "a rigid alias self type in the drop evaluator", self.tys.view().node(norm_self))? {
+                    tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Dynamic(_) => Some(true),
+                    _ => None,
+                }
             }
             tc::PNode::Adt(adt, args_list) => {
                 let info = self.adt_info(r, langs, adt);
@@ -1884,15 +2626,19 @@ impl<'a> InstDropEval<'a> {
                 let args = self.copy_own_list(args_list)?;
                 // Snapshot field types from `r.store.tys` into `self.tys` with `args` substituted
                 // before recursing (which borrows `r` mutably).
-                let mut field_insts: AVec<'a, Option<tc::PTy>> = AVec::new_in(self.alloc);
+                let mut field_insts = Covariant::new(Vec::new(), self.alloc);
                 {
                     let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(adt) else {
                         return None;
                     };
                     let stys = r.store.tys.view();
-                    field_insts.reserve(row.fields.len());
+                    with alloc = self.alloc {
+                        field_insts.reserve(row.fields.len());
+                    }
                     for f in row.fields.iter() {
-                        field_insts.push(self.copy_from_table(stys, f.ty, Some(&args), 0, budget));
+                        with alloc = self.alloc {
+                            field_insts.push(self.copy_from_table(stys, f.ty, Some(&args), 0, budget));
+                        }
                     }
                 }
                 let mut any_unknown = false;
@@ -1913,10 +2659,12 @@ impl<'a> InstDropEval<'a> {
         }
     }
 
-    fn copy_own_list(&mut self, list: tc::List) -> Option<AVec<'a, tc::PTy>> {
+    fn copy_own_list(&mut self, list: tc::List) -> Option<Covariant<'a, Vec<tc::PTy>>> {
         let slice = tabled(&mut self.unread, "a list of the drop evaluator's types", self.tys.view().list(list))?;
-        let mut out = AVec::with_capacity_in(slice.len(), self.alloc);
-        out.extend_from_slice(slice);
+        let mut out = Covariant::new(with alloc = self.alloc { Vec::with_capacity(slice.len()) }, self.alloc);
+        with alloc = self.alloc {
+            out.extend_from_slice(slice);
+        }
         Some(out)
     }
 
@@ -1999,13 +2747,15 @@ impl<'a> InstDropEval<'a> {
     ) -> Option<tc::List> {
         let items = self.copy_own_list(list)?;
         let mut changed = false;
-        let mut out: AVec<'a, tc::PTy> = AVec::with_capacity_in(items.len(), self.alloc);
+        let mut out = Covariant::new(with alloc = self.alloc { Vec::with_capacity(items.len()) }, self.alloc);
         for &it in items.iter() {
             let nit = self.normalize_deep(r, langs, it, norm_depth, budget)?;
             if nit != it {
                 changed = true;
             }
-            out.push(nit);
+            with alloc = self.alloc {
+                out.push(nit);
+            }
         }
         if !changed { Some(list) } else { tabled(&mut self.unread, "a list the drop evaluator normalizes", self.tys.intern_list(&out)) }
     }
@@ -2026,11 +2776,21 @@ impl<'a> InstDropEval<'a> {
             return None;
         };
         let raw_args = self.copy_own_list(args)?;
-        let mut norm_args: AVec<'a, tc::PTy> = AVec::with_capacity_in(raw_args.len(), self.alloc);
+        let mut norm_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(raw_args.len()) }, self.alloc);
         for &a in raw_args.iter() {
-            norm_args.push(self.normalize_deep(r, langs, a, norm_depth + 1, budget)?);
+            with alloc = self.alloc {
+                norm_args.push(self.normalize_deep(r, langs, a, norm_depth + 1, budget)?);
+            }
         }
         let &self_ty = norm_args.first()?;
+        if let Some(&(_, _, _, pterm, _)) = self.owner_projs.iter().find(|(pt, pn, pa, _, pr)| {
+            *pt == trait_
+                && *pn == name
+                && pa.as_slice() == norm_args.as_slice()
+                && (!self.strict_outlives || pr.as_ref().map(|values| values.as_slice()) == Some(&[]))
+        }) {
+            return self.normalize_deep(r, langs, pterm, norm_depth + 1, budget);
+        }
         // Builtin `FnOnce::Output` on `FnPtr` or `FnDef`.
         if langs.fn_traits.contains(&Some(trait_)) && name == tc::Name::of("Output") {
             match tabled(&mut self.unread, "a fn type whose `Output` the drop evaluator reads", self.tys.view().node(self_ty))? {
@@ -2048,28 +2808,39 @@ impl<'a> InstDropEval<'a> {
                 _ => {}
             }
         }
-        let ImplMatch::Selected { imp, subst, trait_arg_count } = self.select_impl(r, langs, trait_, &norm_args, norm_depth + 1, budget) else {
+        let ImplMatch::Selected { imp, subst, trait_arg_count, .. } =
+            self.select_impl(r, langs, trait_, &norm_args, ReqRegs::Exact(&[]), norm_depth + 1, budget)
+        else {
             return None;
         };
         let assoc_ty = {
             let head = r.store.impls.get(&imp)?;
             head.assoc.iter().find(|&&(n, _)| n == name).map(|&(_, t)| t)?
         };
-        let mut full_subst: AVec<'a, tc::PTy> = AVec::with_capacity_in(subst.len() + norm_args.len(), self.alloc);
-        full_subst.extend_from_slice(&subst);
-        if let Some(gat_args) = norm_args.get(1 + trait_arg_count..) {
-            full_subst.extend_from_slice(gat_args);
+        let mut full_subst = Covariant::new(with alloc = self.alloc { Vec::with_capacity(subst.len() + norm_args.len()) }, self.alloc);
+        with alloc = self.alloc {
+            full_subst.extend_from_slice(&subst);
+        }
+        if let Some(gat_args) = norm_args.as_slice().get(1 + trait_arg_count..) {
+            with alloc = self.alloc {
+                full_subst.extend_from_slice(gat_args);
+            }
         }
         let stys = r.store.tys.view();
         let inst = self.copy_from_table(stys, assoc_ty, Some(&full_subst), 0, budget)?;
         self.normalize_deep(r, langs, inst, norm_depth + 1, budget)
     }
 
-    fn record_impl_read(&mut self, store: &Store<'_>, imp: tc::ItemKey) {
+    fn record_impl_read<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) {
         if self.read_impls.iter().any(|&(k, _)| k == imp.0) {
             return;
         }
-        let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop impl v1");
+        let no_default = self.impl_has_no_default_cached(r, imp);
+        let store = &*r.store;
+        let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop impl v4");
+        // Hash structural specialization defaultness (`blaze_lower::sig::DEFAULT`) so
+        // `type` <-> `default type` invalidates cached conditional-`Copy` selection (Rule 21).
+        h.tag(u8::from(no_default));
         if let Some(head) = store.impls.get(&imp) {
             h.tag(1);
             h.u32(head.generics);
@@ -2079,21 +2850,72 @@ impl<'a> InstDropEval<'a> {
                 tc::ImplPolarity::Reservation => 2,
             });
             let stys = store.tys.view();
-            let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+            let mut stack = Covariant::new(Vec::new(), self.alloc);
             let mut hb = MOST_DROP_NODES;
-            hash_pty_structural(stys, head.self_ty, &mut h, &mut hb, &mut stack);
+            with alloc = self.alloc {
+                hash_pty_structural(stys, head.self_ty, &mut h, &mut hb, &mut stack);
+            }
             if let Ok(ta) = stys.list(head.trait_args.list()) {
                 h.u32(u32::try_from(ta.len()).unwrap_or(u32::MAX));
                 for &t in ta {
                     let mut hb = MOST_DROP_NODES;
-                    hash_pty_structural(stys, t, &mut h, &mut hb, &mut stack);
+                    with alloc = self.alloc {
+                        hash_pty_structural(stys, t, &mut h, &mut hb, &mut stack);
+                    }
                 }
             }
             h.u32(u32::try_from(head.assoc.len()).unwrap_or(u32::MAX));
+            let reader = store.regions.reader(store.work_alloc());
             for &(name, ty) in head.assoc.iter() {
                 h.u64(name.0);
                 let mut hb = MOST_DROP_NODES;
-                hash_pty_structural(stys, ty, &mut h, &mut hb, &mut stack);
+                with alloc = self.alloc {
+                    hash_pty_structural(stys, ty, &mut h, &mut hb, &mut stack);
+                }
+                if let Ok(acol) = reader.impl_assoc(imp, name) {
+                    h.tag(1);
+                    let asl = acol.as_slice();
+                    h.u32(u32::try_from(asl.len()).unwrap_or(u32::MAX));
+                    for &r in asl {
+                        hash_region(&mut h, r);
+                    }
+                } else {
+                    h.tag(0);
+                }
+            }
+            if let Ok((self_col, trait_col)) = reader.impl_header(imp) {
+                h.tag(1);
+                let sl = self_col.as_slice();
+                h.u32(u32::try_from(sl.len()).unwrap_or(u32::MAX));
+                for &r in sl {
+                    hash_region(&mut h, r);
+                }
+                if let Some(tcol) = trait_col {
+                    h.tag(1);
+                    let tsl = tcol.as_slice();
+                    h.u32(u32::try_from(tsl.len()).unwrap_or(u32::MAX));
+                    for &r in tsl {
+                        hash_region(&mut h, r);
+                    }
+                } else {
+                    h.tag(0);
+                }
+            } else {
+                h.tag(0);
+            }
+            if let Ok(cls) = reader.clauses(imp) {
+                h.tag(1);
+                h.u32(u32::try_from(cls.len()).unwrap_or(u32::MAX));
+                for cv in cls {
+                    h.u32(cv.nth);
+                    let sl = cv.col.as_slice();
+                    h.u32(u32::try_from(sl.len()).unwrap_or(u32::MAX));
+                    for &r in sl {
+                        hash_region(&mut h, r);
+                    }
+                }
+            } else {
+                h.tag(0);
             }
             if let Some(preds) = store.preds.get(&imp) {
                 h.tag(1);
@@ -2107,7 +2929,9 @@ impl<'a> InstDropEval<'a> {
                                 h.u32(u32::try_from(al.len()).unwrap_or(u32::MAX));
                                 for &a in al {
                                     let mut hb = MOST_DROP_NODES;
-                                    hash_pty_structural(stys, a, &mut h, &mut hb, &mut stack);
+                                    with alloc = self.alloc {
+                                        hash_pty_structural(stys, a, &mut h, &mut hb, &mut stack);
+                                    }
                                 }
                             }
                         }
@@ -2119,11 +2943,28 @@ impl<'a> InstDropEval<'a> {
                                 h.u32(u32::try_from(al.len()).unwrap_or(u32::MAX));
                                 for &a in al {
                                     let mut hb = MOST_DROP_NODES;
-                                    hash_pty_structural(stys, a, &mut h, &mut hb, &mut stack);
+                                    with alloc = self.alloc {
+                                        hash_pty_structural(stys, a, &mut h, &mut hb, &mut stack);
+                                    }
                                 }
                             }
                             let mut hb = MOST_DROP_NODES;
-                            hash_pty_structural(stys, term, &mut h, &mut hb, &mut stack);
+                            with alloc = self.alloc {
+                                hash_pty_structural(stys, term, &mut h, &mut hb, &mut stack);
+                            }
+                        }
+                        tc::PClause::TypeOutlives { ty, region } => {
+                            h.tag(4);
+                            let mut hb = MOST_DROP_NODES;
+                            with alloc = self.alloc {
+                                hash_pty_structural(stys, ty, &mut h, &mut hb, &mut stack);
+                            }
+                            hash_region(&mut h, region);
+                        }
+                        tc::PClause::RegionOutlives { long, short } => {
+                            h.tag(5);
+                            hash_region(&mut h, long);
+                            hash_region(&mut h, short);
                         }
                         _ => h.tag(3),
                     }
@@ -2134,7 +2975,9 @@ impl<'a> InstDropEval<'a> {
         } else {
             h.tag(0);
         }
-        self.read_impls.push((imp.0, h.finish()));
+        with alloc = self.alloc {
+            self.read_impls.push((imp.0, h.finish()));
+        }
     }
 
     fn select_impl<'n, S: NamesSource<'n>>(
@@ -2143,6 +2986,7 @@ impl<'a> InstDropEval<'a> {
         langs: super::BorrowLangs,
         trait_: tc::ItemKey,
         args: &[tc::PTy],
+        req_regs: ReqRegs<'_>,
         norm_depth: u32,
         budget: &mut u32,
     ) -> ImplMatch<'a> {
@@ -2151,20 +2995,26 @@ impl<'a> InstDropEval<'a> {
         }
         *budget -= 1;
         let Some(&self_ty) = args.first() else { return ImplMatch::Unknown };
-        if self.active_goals.scan_for(&(trait_, self_ty)).is_some() {
+        if self.active_goals.contains(&(trait_, self_ty)) {
             return ImplMatch::Unknown;
         }
-        let Some(shape) = shape_of(self.tys.view(), self_ty) else {
-            return ImplMatch::Unknown;
+        let shape = match shape_of(self.tys.view(), self_ty) {
+            Some(s) => s,
+            None if matches!(self.tys.view().node(self_ty), Ok(tc::PNode::Param(_))) => tc::Shape::Param,
+            None => return ImplMatch::Unknown,
         };
-        let (impls, has_gap) = if let Some(v) = answer_impls(r, trait_, shape) {
-            (v, false)
+        let answered = answer_impls(r, trait_, shape);
+        let copied;
+        let (impls, has_gap) = if let Some(v) = &answered {
+            (v.as_slice(), false)
         } else if let Some(got) = r.buckets.as_ref().and_then(|b| b.impls_of(trait_, shape))
             && !got.is_empty()
         {
-            let mut v = blaze_own::Vec::with_capacity_in(got.len(), r.store.work_alloc());
-            v.extend_from_slice(got);
-            (v, true)
+            let alloc = r.store.work_alloc();
+            copied = with alloc = alloc {
+                Covariant::new(Vec::from_slice(got), alloc)
+            };
+            (copied.as_slice(), true)
         } else {
             return ImplMatch::Unknown;
         };
@@ -2181,25 +3031,36 @@ impl<'a> InstDropEval<'a> {
             }
             let impls_digest = ih.finish();
             if !self.read_queries.iter().any(|&(t, sd, _)| t == trait_.0 && sd == shape_digest) {
-                self.read_queries.push((trait_.0, shape_digest, impls_digest));
+                with alloc = self.alloc {
+                    self.read_queries.push((trait_.0, shape_digest, impls_digest));
+                }
             }
         }
         if impls.len() > MOST_INST_DROP_CANDIDATES {
             return ImplMatch::Unknown;
         }
-        self.active_goals.push((trait_, self_ty));
-        let mut matched: Option<(tc::ItemKey, AVec<'a, tc::PTy>, usize)> = None;
+        with alloc = self.alloc {
+            self.active_goals.push((trait_, self_ty));
+        }
+        let mut matched: Option<(tc::ItemKey, Covariant<'a, Vec<tc::PTy>>, usize, Covariant<'a, Vec<Option<Option<u32>>>>)> = None;
+        let mut matched_outlives: Option<(
+            tc::ItemKey,
+            Covariant<'a, Vec<tc::PTy>>,
+            usize,
+            Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>,
+            Covariant<'a, Vec<Option<Option<u32>>>>,
+        )> = None;
         let mut saw_unknown = false;
+        let mut saw_outlives_unproven = false;
         let after_self = &args[1..];
         for &imp in impls.iter() {
             if !r.store.impls.contains_key(&imp) {
                 // A candidate impl's head not made is the body's refusal (before, a dropped
                 // `bool`); the candidate stays unknown so the selection still answers no impl.
-                const WHAT: &str = "a candidate impl the drop evaluator selects from";
                 let made = match r.keys.library_in(r.names, imp) {
-                    Some(lib) => super::noted(&mut self.unread, super::ensure_fact(r, imp, Want::Impl(lib), WHAT)).is_some(),
+                    Some(lib) => super::noted(&mut self.unread, super::ensure_fact(r, imp, Want::Impl(lib), DROP_EVAL_IMPL)).is_some(),
                     None => {
-                        super::note_unread(&mut self.unread, FactUnread::Unmade { item: imp, why: AdtUnmade::NoLibraryKey, what: WHAT });
+                        super::note_unread(&mut self.unread, FactUnread::Unmade { item: imp, why: AdtUnmade::NoLibraryKey, what: DROP_EVAL_IMPL });
                         false
                     }
                 };
@@ -2208,7 +3069,7 @@ impl<'a> InstDropEval<'a> {
                     continue;
                 }
             }
-            self.record_impl_read(&*r.store, imp);
+            self.record_impl_read(r, imp);
             let (generics, polarity, header_ok, trait_arg_count, subst_opt) = {
                 let Some(head) = r.store.impls.get(&imp) else {
                     saw_unknown = true;
@@ -2245,10 +3106,12 @@ impl<'a> InstDropEval<'a> {
                 }
                 let all_bound = subst_buf[..g_usize].iter().all(Option::is_some);
                 let subst_opt = if all_bound {
-                    let mut v: AVec<'a, tc::PTy> = AVec::with_capacity_in(g_usize, self.alloc);
+                    let mut v = Covariant::new(with alloc = self.alloc { Vec::with_capacity(g_usize) }, self.alloc);
                     for s in &subst_buf[..g_usize] {
                         if let Some(t) = *s {
-                            v.push(t);
+                            with alloc = self.alloc {
+                                v.push(t);
+                            }
                         }
                     }
                     Some(v)
@@ -2262,127 +3125,1835 @@ impl<'a> InstDropEval<'a> {
                 saw_unknown = true;
                 continue;
             };
-            match self.check_impl_clauses(r, langs, imp, &subst, norm_depth + 1, budget) {
+            // When checking a trait goal under `strict_outlives`, verify the candidate impl's
+            // header regions. For a top-level `Copy` impl (`norm_depth == 1`, `req_regs == Some(&[])`),
+            // map every slot of `self_col` (both top-level ADT lifetimes and lifetimes nested
+            // inside type arguments, e.g. `Copy for NestedRef<'a, &'a u8>` or
+            // `Copy for TwoArgs<'a, T, &'a u8>`) to its exact concrete origin index in `self_ty`,
+            // translating `'static` and repeated lifetime params into `CopyOutlives` obligations.
+            let mut header_obs = Covariant::new(Vec::new(), self.alloc);
+            let mut imp_lt_map = Covariant::new(Vec::new(), self.alloc);
+            if self.strict_outlives {
+                let slot_base = match req_regs {
+                    ReqRegs::Exact(&[]) if norm_depth == 1 => Some(0u32),
+                    ReqRegs::Mapped { self_slot_base, .. } => self_slot_base,
+                    _ => None,
+                };
+                let mapped_self_pos = if let Some(base) = slot_base
+                    && let Some(pat_self) = r.store.impls.get(&imp).map(|h| h.self_ty)
+                {
+                    let mut pos = Covariant::new(Vec::new(), self.alloc);
+                    let mut param_slots = Covariant::new(Vec::new(), self.alloc);
+                    let mut next_concrete = base;
+                    if self.map_self_col_slots(
+                        r,
+                        langs,
+                        pat_self,
+                        self_ty,
+                        &mut pos,
+                        Some(&mut param_slots),
+                        Some(&mut header_obs),
+                        &mut next_concrete,
+                        0,
+                        budget,
+                    ) {
+                        Some(pos)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let alloc = self.alloc;
+                let check_self_col = |sc: &[Region],
+                                      obs: &mut Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>,
+                                      lt_map: &mut Covariant<'a, Vec<Option<Option<u32>>>>,
+                                      used_fallback: &mut bool|
+                 -> bool {
+                    if let Some(slot_pos) = &mapped_self_pos
+                        && slot_pos.len() == sc.len()
+                    {
+                        for (j, &reg) in sc.iter().enumerate() {
+                            let Some(&cj) = slot_pos.as_slice().get(j) else { return false };
+                            match reg {
+                                Region::Static => with alloc = alloc { push_slot_eq(obs, None, Some(cj)) },
+                                Region::Param(p) => {
+                                    if !(with alloc = alloc { bind_imp_lt_slot(lt_map, obs, p, Some(cj)) }) {
+                                        return false;
+                                    }
+                                }
+                                Region::Late { .. } => return false,
+                            }
+                        }
+                        true
+                    } else {
+                        *used_fallback = true;
+                        sc.iter().enumerate().all(|(i, reg)| {
+                            matches!(*reg, Region::Param(_))
+                                && sc.get(..i).is_some_and(|prev| !prev.contains(reg))
+                        })
+                    }
+                };
+                let regs_ok = match req_regs {
+                    ReqRegs::Exact(rr) => {
+                        let reader = r.store.regions.reader(r.store.work_alloc());
+                        let mut used_fallback = false;
+                        match reader.impl_header(imp) {
+                            Ok((self_col, Some(tcol))) => {
+                                let sc = self_col.as_slice();
+                                let tc = tcol.as_slice();
+                                check_self_col(sc, &mut header_obs, &mut imp_lt_map, &mut used_fallback)
+                                    && tc.len() == rr.len().saturating_add(sc.len())
+                                    && tc.get(..rr.len()) == Some(rr)
+                                    && tc.get(rr.len()..) == Some(sc)
+                            }
+                            Ok((self_col, None)) => {
+                                let sc = self_col.as_slice();
+                                rr.is_empty() && check_self_col(sc, &mut header_obs, &mut imp_lt_map, &mut used_fallback)
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    ReqRegs::Mapped { mapped, .. } => {
+                        let reader = r.store.regions.reader(r.store.work_alloc());
+                        let mut used_fallback = false;
+                        match reader.impl_header(imp) {
+                            Ok((self_col, Some(tcol))) => {
+                                let sc = self_col.as_slice();
+                                let tc = tcol.as_slice();
+                                if !check_self_col(sc, &mut header_obs, &mut imp_lt_map, &mut used_fallback)
+                                    || tc.len() != mapped.len().saturating_add(sc.len())
+                                    || tc.get(mapped.len()..) != Some(sc)
+                                {
+                                    false
+                                } else {
+                                    let trait_regs = tc.get(..mapped.len()).unwrap_or(&[]);
+                                    let mut ok = true;
+                                    for (&imp_r, &req_slot) in trait_regs.iter().zip(mapped.iter()) {
+                                        match imp_r {
+                                            Region::Static => with alloc = self.alloc { push_slot_eq(&mut header_obs, None, req_slot) },
+                                            Region::Param(p) => {
+                                                if used_fallback && sc.contains(&imp_r) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                                if !(with alloc = self.alloc { bind_imp_lt_slot(&mut imp_lt_map, &mut header_obs, p, req_slot) }) {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            Region::Late { .. } => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    ok
+                                }
+                            }
+                            Ok((self_col, None)) => {
+                                let sc = self_col.as_slice();
+                                mapped.is_empty() && check_self_col(sc, &mut header_obs, &mut imp_lt_map, &mut used_fallback)
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    ReqRegs::Unchecked => false,
+                };
+                if !regs_ok {
+                    saw_outlives_unproven = true;
+                    continue;
+                }
+            }
+            match self.check_impl_clauses(r, langs, imp, self_ty, &subst, norm_depth + 1, budget) {
                 Truth::True => {
-                    if matched.is_some() {
+                    if matched.is_some() || matched_outlives.is_some() {
                         // Two distinct impls both proved: ambiguous, refuse conservatively.
                         self.active_goals.pop();
                         return ImplMatch::Unknown;
                     }
-                    matched = Some((imp, subst, trait_arg_count));
+                    if header_obs.is_empty() {
+                        matched = Some((imp, subst, trait_arg_count, imp_lt_map));
+                    } else {
+                        matched_outlives = Some((imp, subst, trait_arg_count, header_obs, imp_lt_map));
+                    }
+                }
+                Truth::TrueIfOutlives(mut obs) => {
+                    if matched.is_some() || matched_outlives.is_some() {
+                        self.active_goals.pop();
+                        return ImplMatch::Unknown;
+                    }
+                    for &ob in header_obs.iter() {
+                        if !obs.contains(&ob) {
+                            with alloc = self.alloc {
+                                obs.push(ob);
+                            }
+                        }
+                    }
+                    matched_outlives = Some((imp, subst, trait_arg_count, obs, imp_lt_map));
                 }
                 Truth::False => {}
+                Truth::OutlivesUnproven => saw_outlives_unproven = true,
                 Truth::Unknown => saw_unknown = true,
             }
         }
         self.active_goals.pop();
-        match (matched, saw_unknown || has_gap) {
-            (Some((imp, subst, trait_arg_count)), false) => ImplMatch::Selected { imp, subst, trait_arg_count },
+        match (matched, matched_outlives, saw_unknown || has_gap) {
+            (Some((imp, subst, trait_arg_count, imp_lt_map)), None, false) => {
+                ImplMatch::Selected { imp, subst, trait_arg_count, imp_lt_map }
+            }
             // By Rust coherence (E0119) + RFC 1210, a positive impl with no `default` items cannot
             // be overlapped or specialized by another impl, so an unrelated candidate gap or
             // unknown clause in a large bucket (e.g. `IntoIterator for &T`) cannot override it.
             // Conversely, `ImplMatch::None` still requires `!saw_unknown && !has_gap`.
-            (Some((imp, subst, trait_arg_count)), true) if self.impl_has_no_default(r, imp) => {
-                ImplMatch::Selected { imp, subst, trait_arg_count }
+            (Some((imp, subst, trait_arg_count, imp_lt_map)), None, true) if self.impl_has_no_default(r, imp) => {
+                ImplMatch::Selected { imp, subst, trait_arg_count, imp_lt_map }
             }
-            (None, false) => ImplMatch::None,
+            (None, Some((imp, subst, trait_arg_count, outlives, imp_lt_map)), false) => {
+                ImplMatch::SelectedIfOutlives { imp, subst, trait_arg_count, outlives, imp_lt_map }
+            }
+            (None, Some((imp, subst, trait_arg_count, outlives, imp_lt_map)), true) if self.impl_has_no_default(r, imp) => {
+                ImplMatch::SelectedIfOutlives { imp, subst, trait_arg_count, outlives, imp_lt_map }
+            }
+            (None, None, false) if saw_outlives_unproven => ImplMatch::OutlivesUnproven,
+            (None, None, false) if shape != tc::Shape::Param => ImplMatch::None,
+            (None, None, _) if self.strict_outlives && !matches!(req_regs, ReqRegs::Exact(&[])) => ImplMatch::OutlivesUnproven,
             _ => ImplMatch::Unknown,
         }
     }
 
-    fn impl_has_no_default<'n, S: NamesSource<'n>>(&self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
+    /// Flattened region-slot count (`npos`) of concrete `ty` in `self.tys` (for skipping over
+    /// concrete type arguments substituted into impl `Param` positions).
+    fn concrete_npos<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<u32> {
+        if depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        match self.tys.view().node(ty).ok()? {
+            tc::PNode::Bool
+            | tc::PNode::Char
+            | tc::PNode::Int(_)
+            | tc::PNode::Uint(_)
+            | tc::PNode::Float(_)
+            | tc::PNode::Str
+            | tc::PNode::Never
+            | tc::PNode::ConstValue { .. }
+            | tc::PNode::ConstParam(_)
+            | tc::PNode::Param(_)
+            | tc::PNode::Foreign(_) => Some(0),
+            tc::PNode::Ref(_, inner) => Some(1u32.checked_add(self.concrete_npos(r, langs, inner, depth + 1, budget)?)?),
+            tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Array(inner, _) | tc::PNode::Pat(inner, _) => {
+                self.concrete_npos(r, langs, inner, depth + 1, budget)
+            }
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) | tc::PNode::FnPtr(l, _) => {
+                let elems = self.copy_own_list(l)?;
+                let mut n = 0u32;
+                for &el in elems.iter() {
+                    n = n.checked_add(self.concrete_npos(r, langs, el, depth + 1, budget)?)?;
+                }
+                Some(n)
+            }
+            tc::PNode::Adt(adt, l) => {
+                let info = self.adt_info(r, langs, adt);
+                if !info.made {
+                    return None;
+                }
+                let mut n = r.store.adts.get(&adt)?.lifetimes;
+                let args = self.copy_own_list(l)?;
+                for &a in args.iter() {
+                    n = n.checked_add(self.concrete_npos(r, langs, a, depth + 1, budget)?)?;
+                }
+                Some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// Maps every region slot in impl header pattern `pat_ty` (in `r.store.tys`) to its exact
+    /// flattened concrete origin offset in `concrete_ty` (in `self.tys`), optionally recording
+    /// every matched `Param(p)`'s concrete `(base_slot, slot_count)` and equating repeated
+    /// occurrences of the same `Param(p)`.
+    #[allow(clippy::too_many_arguments)]
+    fn map_self_col_slots<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        pat_ty: tc::PTy,
+        concrete_ty: tc::PTy,
+        out_pos: &mut Covariant<'a, Vec<u32>>,
+        mut param_slots: Option<&mut Covariant<'a, Vec<Option<(u32, u32)>>>>,
+        mut dup_param_obs: Option<&mut Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>>,
+        next_concrete: &mut u32,
+        depth: u32,
+        budget: &mut u32,
+    ) -> bool {
+        if depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let Ok(pat_node) = r.store.tys.view().node(pat_ty) else { return false };
+        let Ok(conc_node) = self.tys.view().node(concrete_ty) else { return false };
+        match (pat_node, conc_node) {
+            (tc::PNode::Param(p), _) => {
+                let Some(n) = self.concrete_npos(r, langs, concrete_ty, depth + 1, budget) else {
+                    return false;
+                };
+                let base = *next_concrete;
+                let Some(next) = base.checked_add(n) else { return false };
+                if let Some(ps) = param_slots.as_deref_mut()
+                    && let Ok(pi) = usize::try_from(p)
+                {
+                    if ps.len() <= pi {
+                        with alloc = self.alloc {
+                            ps.resize(pi + 1, None);
+                        }
+                    }
+                    if let Some(entry) = ps.as_mut_slice().get_mut(pi) {
+                        match *entry {
+                            None => *entry = Some((base, n)),
+                            Some((prev_base, prev_n)) => {
+                                if prev_n != n {
+                                    return false;
+                                }
+                                if let Some(obs) = dup_param_obs.as_deref_mut() {
+                                    for k in 0..n {
+                                        let Some(s0) = prev_base.checked_add(k) else { return false };
+                                        let Some(s1) = base.checked_add(k) else { return false };
+                                        with alloc = self.alloc {
+                                            push_slot_eq(obs, Some(s0), Some(s1));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                *next_concrete = next;
+                true
+            }
+            (
+                tc::PNode::Bool
+                | tc::PNode::Char
+                | tc::PNode::Int(_)
+                | tc::PNode::Uint(_)
+                | tc::PNode::Float(_)
+                | tc::PNode::Str
+                | tc::PNode::Never
+                | tc::PNode::ConstValue { .. }
+                | tc::PNode::ConstParam(_)
+                | tc::PNode::Foreign(_),
+                _,
+            ) => true,
+            (tc::PNode::Ref(_, pi), tc::PNode::Ref(_, ci)) => {
+                with alloc = self.alloc {
+                    out_pos.push(*next_concrete);
+                }
+                let Some(next) = next_concrete.checked_add(1) else { return false };
+                *next_concrete = next;
+                self.map_self_col_slots(r, langs, pi, ci, out_pos, param_slots, dup_param_obs, next_concrete, depth + 1, budget)
+            }
+            (tc::PNode::Ptr(_, pi), tc::PNode::Ptr(_, ci))
+            | (tc::PNode::Slice(pi), tc::PNode::Slice(ci))
+            | (tc::PNode::Array(pi, _), tc::PNode::Array(ci, _))
+            | (tc::PNode::Pat(pi, _), tc::PNode::Pat(ci, _)) => {
+                self.map_self_col_slots(r, langs, pi, ci, out_pos, param_slots, dup_param_obs, next_concrete, depth + 1, budget)
+            }
+            (tc::PNode::Tuple(pl), tc::PNode::Tuple(cl))
+            | (tc::PNode::Record(_, pl), tc::PNode::Record(_, cl))
+            | (tc::PNode::Union(pl), tc::PNode::Union(cl)) => {
+                let Ok(ps) = r.store.tys.view().list(pl) else { return false };
+                let mut pat_elems = Covariant::new(with alloc = self.alloc { Vec::with_capacity(ps.len()) }, self.alloc);
+                with alloc = self.alloc {
+                    pat_elems.extend_from_slice(ps);
+                }
+                let Some(conc_elems) = self.copy_own_list(cl) else { return false };
+                if pat_elems.len() != conc_elems.len() {
+                    return false;
+                }
+                for (&pe, &ce) in pat_elems.iter().zip(conc_elems.iter()) {
+                    if !self.map_self_col_slots(
+                        r,
+                        langs,
+                        pe,
+                        ce,
+                        out_pos,
+                        param_slots.as_deref_mut(),
+                        dup_param_obs.as_deref_mut(),
+                        next_concrete,
+                        depth + 1,
+                        budget,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (tc::PNode::Adt(padt, pl), tc::PNode::Adt(cadt, cl)) if padt == cadt => {
+                let info = self.adt_info(r, langs, padt);
+                if !info.made {
+                    return false;
+                }
+                let Some(lts) = r.store.adts.get(&padt).map(|row| row.lifetimes) else {
+                    return false;
+                };
+                for _ in 0..lts {
+                    with alloc = self.alloc {
+                        out_pos.push(*next_concrete);
+                    }
+                    let Some(next) = next_concrete.checked_add(1) else { return false };
+                    *next_concrete = next;
+                }
+                let Ok(ps) = r.store.tys.view().list(pl) else { return false };
+                let mut pat_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(ps.len()) }, self.alloc);
+                with alloc = self.alloc {
+                    pat_args.extend_from_slice(ps);
+                }
+                let Some(conc_args) = self.copy_own_list(cl) else { return false };
+                if pat_args.len() != conc_args.len() {
+                    return false;
+                }
+                for (&pa, &ca) in pat_args.iter().zip(conc_args.iter()) {
+                    if !self.map_self_col_slots(
+                        r,
+                        langs,
+                        pa,
+                        ca,
+                        out_pos,
+                        param_slots.as_deref_mut(),
+                        dup_param_obs.as_deref_mut(),
+                        next_concrete,
+                        depth + 1,
+                        budget,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Expands a projection clause's pattern term `pat_term` (in `r.store.tys`) and its written
+    /// region slots `pat_term_mapped` against its concrete substitution `inst_term` (in
+    /// `self.tys`), filling any `Param(p)`'s concrete slots from `param_slot_base[p]`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_inst_term_mapped<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        pat_term: tc::PTy,
+        inst_term: tc::PTy,
+        pat_term_mapped: &[Option<u32>],
+        pat_cursor: &mut usize,
+        param_slot_base: &[Option<(u32, u32)>],
+        out: &mut Covariant<'a, Vec<Option<u32>>>,
+        depth: u32,
+        budget: &mut u32,
+    ) -> bool {
+        if depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let Ok(pat_node) = r.store.tys.view().node(pat_term) else { return false };
+        let Ok(inst_node) = self.tys.view().node(inst_term) else { return false };
+        match (pat_node, inst_node) {
+            (tc::PNode::Param(p), _) => {
+                let Some((base, n)) = usize::try_from(p).ok().and_then(|pi| param_slot_base.get(pi).copied().flatten()) else {
+                    return false;
+                };
+                if self.concrete_npos(r, langs, inst_term, depth + 1, budget) != Some(n) {
+                    return false;
+                }
+                for k in 0..n {
+                    let Some(slot) = base.checked_add(k) else { return false };
+                    with alloc = self.alloc {
+                        out.push(Some(slot));
+                    }
+                }
+                true
+            }
+            (
+                tc::PNode::Bool
+                | tc::PNode::Char
+                | tc::PNode::Int(_)
+                | tc::PNode::Uint(_)
+                | tc::PNode::Float(_)
+                | tc::PNode::Str
+                | tc::PNode::Never
+                | tc::PNode::ConstValue { .. }
+                | tc::PNode::ConstParam(_)
+                | tc::PNode::Foreign(_),
+                _,
+            ) => true,
+            (tc::PNode::Ref(_, pi), tc::PNode::Ref(_, ci)) => {
+                let Some(&slot) = pat_term_mapped.get(*pat_cursor) else { return false };
+                *pat_cursor += 1;
+                with alloc = self.alloc {
+                    out.push(slot);
+                }
+                self.build_inst_term_mapped(r, langs, pi, ci, pat_term_mapped, pat_cursor, param_slot_base, out, depth + 1, budget)
+            }
+            (tc::PNode::Ptr(_, pi), tc::PNode::Ptr(_, ci))
+            | (tc::PNode::Slice(pi), tc::PNode::Slice(ci))
+            | (tc::PNode::Array(pi, _), tc::PNode::Array(ci, _))
+            | (tc::PNode::Pat(pi, _), tc::PNode::Pat(ci, _)) => {
+                self.build_inst_term_mapped(r, langs, pi, ci, pat_term_mapped, pat_cursor, param_slot_base, out, depth + 1, budget)
+            }
+            (tc::PNode::Tuple(pl), tc::PNode::Tuple(cl))
+            | (tc::PNode::Record(_, pl), tc::PNode::Record(_, cl))
+            | (tc::PNode::Union(pl), tc::PNode::Union(cl)) => {
+                let Ok(ps) = r.store.tys.view().list(pl) else { return false };
+                let mut pat_elems = Covariant::new(with alloc = self.alloc { Vec::with_capacity(ps.len()) }, self.alloc);
+                with alloc = self.alloc {
+                    pat_elems.extend_from_slice(ps);
+                }
+                let Some(inst_elems) = self.copy_own_list(cl) else { return false };
+                if pat_elems.len() != inst_elems.len() {
+                    return false;
+                }
+                for (&pe, &ie) in pat_elems.iter().zip(inst_elems.iter()) {
+                    if !self.build_inst_term_mapped(
+                        r,
+                        langs,
+                        pe,
+                        ie,
+                        pat_term_mapped,
+                        pat_cursor,
+                        param_slot_base,
+                        out,
+                        depth + 1,
+                        budget,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
+            (tc::PNode::Adt(padt, pl), tc::PNode::Adt(cadt, cl)) if padt == cadt => {
+                let info = self.adt_info(r, langs, padt);
+                if !info.made {
+                    return false;
+                }
+                let Some(lts) = r.store.adts.get(&padt).map(|row| row.lifetimes) else {
+                    return false;
+                };
+                for _ in 0..lts {
+                    let Some(&slot) = pat_term_mapped.get(*pat_cursor) else { return false };
+                    *pat_cursor += 1;
+                    with alloc = self.alloc {
+                        out.push(slot);
+                    }
+                }
+                let Ok(ps) = r.store.tys.view().list(pl) else { return false };
+                let mut pat_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(ps.len()) }, self.alloc);
+                with alloc = self.alloc {
+                    pat_args.extend_from_slice(ps);
+                }
+                let Some(inst_args) = self.copy_own_list(cl) else { return false };
+                if pat_args.len() != inst_args.len() {
+                    return false;
+                }
+                for (&pa, &ia) in pat_args.iter().zip(inst_args.iter()) {
+                    if !self.build_inst_term_mapped(
+                        r,
+                        langs,
+                        pa,
+                        ia,
+                        pat_term_mapped,
+                        pat_cursor,
+                        param_slot_base,
+                        out,
+                        depth + 1,
+                        budget,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Counts the region slots of a pattern type `ty` in `r.store.tys` (where `Param(_)` carries
+    /// `0` slots in a clause's `RegionCol`).
+    fn store_ty_slots<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        depth: u32,
+        budget: &mut u32,
+    ) -> Option<usize> {
+        if depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        let node = r.store.tys.view().node(ty).ok()?;
+        match node {
+            tc::PNode::Param(_)
+            | tc::PNode::Bool
+            | tc::PNode::Char
+            | tc::PNode::Int(_)
+            | tc::PNode::Uint(_)
+            | tc::PNode::Float(_)
+            | tc::PNode::Str
+            | tc::PNode::Never
+            | tc::PNode::ConstValue { .. }
+            | tc::PNode::ConstParam(_)
+            | tc::PNode::Foreign(_) => Some(0),
+            tc::PNode::Ref(_, inner) => self.store_ty_slots(r, langs, inner, depth + 1, budget)?.checked_add(1),
+            tc::PNode::Ptr(_, inner)
+            | tc::PNode::Slice(inner)
+            | tc::PNode::Array(inner, _)
+            | tc::PNode::Pat(inner, _) => self.store_ty_slots(r, langs, inner, depth + 1, budget),
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+                let elems = r.store.tys.view().list(l).ok()?;
+                let mut copy = Covariant::new(with alloc = self.alloc { Vec::with_capacity(elems.len()) }, self.alloc);
+                with alloc = self.alloc {
+                    copy.extend_from_slice(elems);
+                }
+                let mut total = 0usize;
+                for &el in copy.iter() {
+                    total = total.checked_add(self.store_ty_slots(r, langs, el, depth + 1, budget)?)?;
+                }
+                Some(total)
+            }
+            tc::PNode::Adt(adt, l) => {
+                let info = self.adt_info(r, langs, adt);
+                if !info.made {
+                    return None;
+                }
+                let lts = usize::try_from(r.store.adts.get(&adt)?.lifetimes).ok()?;
+                let args = r.store.tys.view().list(l).ok()?;
+                let mut copy = Covariant::new(with alloc = self.alloc { Vec::with_capacity(args.len()) }, self.alloc);
+                with alloc = self.alloc {
+                    copy.extend_from_slice(args);
+                }
+                let mut total = lts;
+                for &a in copy.iter() {
+                    total = total.checked_add(self.store_ty_slots(r, langs, a, depth + 1, budget)?)?;
+                }
+                Some(total)
+            }
+            _ => None,
+        }
+    }
+
+    /// Structurally checks whether `imp` has neither a `default impl` header nor any active
+    /// `default` member (`default fn`, `default type`, `default const`) by inspecting lowered
+    /// signature flags (`blaze_lower::sig::DEFAULT`), ignoring comments, identifiers, and
+    /// expressions.
+    fn compute_impl_has_no_default<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
         let Some(lib) = r.keys.library_in(r.names, imp) else {
             return false;
         };
         let Some(item) = r.names.text_of(lib) else {
             return false;
         };
-        !item.text.contains("default")
+        let header_has_default = match crate::front2::heads::with_lowered(r.names, lib, item.text, |v| {
+            v.head.get(blaze_lower::head::FLAGS).is_some_and(|&f| f & blaze_lower::machine::sig::DEFAULT != 0)
+        }) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        if header_has_default {
+            return false;
+        }
+        let mut ok = true;
+        r.names.each_member(lib, &mut |m| {
+            if !ok || m.kind == blaze_surface::ItemKind::MacroCall {
+                return;
+            }
+            if m.detail.is_none() {
+                ok = false;
+                return;
+            }
+            match crate::front2::heads::with_lowered(r.names, lib, m.text, |mv| {
+                if mv.cfg_out() {
+                    return false;
+                }
+                mv.head.get(blaze_lower::head::FLAGS).is_some_and(|&f| f & blaze_lower::machine::sig::DEFAULT != 0)
+            }) {
+                Ok(true) | Err(_) => ok = false,
+                Ok(false) => {}
+            }
+        });
+        ok
     }
 
+    fn impl_has_no_default_cached<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
+        if let Some(&(_, cached)) = self.impl_no_default.iter().find(|&&(k, _)| k == imp) {
+            return cached;
+        }
+        let v = Self::compute_impl_has_no_default(r, imp);
+        with alloc = self.alloc {
+            self.impl_no_default.push((imp, v));
+        }
+        v
+    }
+
+    fn impl_has_no_default<'n, S: NamesSource<'n>>(&self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
+        if let Some(&(_, cached)) = self.impl_no_default.iter().find(|&&(k, _)| k == imp) {
+            return cached;
+        }
+        Self::compute_impl_has_no_default(r, imp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_impl_clauses<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
         langs: super::BorrowLangs,
         imp: tc::ItemKey,
+        self_ty: tc::PTy,
         subst: &[tc::PTy],
         norm_depth: u32,
         budget: &mut u32,
-    ) -> Truth {
-        // Snapshot instantiated clauses from `r.store.preds` before recursively querying `r`.
-        enum InstClause<'a> {
-            Trait(tc::ItemKey, AVec<'a, tc::PTy>),
-            Proj(tc::ItemKey, tc::Name, AVec<'a, tc::PTy>, tc::PTy),
-            Unknown,
+    ) -> Truth<'a> {
+        // Ensure `adt_info` records the Rule 21 read digest (including `adt_facts.required(adt)`)
+        // and recursively map every impl lifetime slot and type parameter's concrete `(base, npos)`
+        // in the outer ADT before borrowing `r.store`.
+        let mut self_slot_pos = Covariant::new(Vec::new(), self.alloc);
+        let mut param_slot_base = Covariant::new(Vec::new(), self.alloc);
+        let mut dup_param_obs = Covariant::new(Vec::new(), self.alloc);
+        let mut mapped_self_ok = false;
+        if self.strict_outlives {
+            let head_info: Option<(Option<tc::ItemKey>, tc::PTy)> = r.store.impls.get(&imp).map(|head| {
+                let stys = r.store.tys.view();
+                let adt = match stys.node(head.self_ty) {
+                    Ok(tc::PNode::Adt(adt, _)) => Some(adt),
+                    _ => None,
+                };
+                (adt, head.self_ty)
+            });
+            if let Some((adt_opt, pat_self)) = head_info {
+                if let Some(adt) = adt_opt {
+                    let _ = self.adt_info(r, langs, adt);
+                }
+                if norm_depth == 2 {
+                    let mut next_concrete = 0u32;
+                    mapped_self_ok = self.map_self_col_slots(
+                        r,
+                        langs,
+                        pat_self,
+                        self_ty,
+                        &mut self_slot_pos,
+                        Some(&mut param_slot_base),
+                        Some(&mut dup_param_obs),
+                        &mut next_concrete,
+                        0,
+                        budget,
+                    );
+                }
+            }
         }
-        let mut clauses: AVec<'a, InstClause<'a>> = AVec::new_in(self.alloc);
+        // Snapshot instantiated clauses from `r.store.preds` before recursively querying `r`.
+        let mut clauses = Covariant::new(Vec::new(), self.alloc);
         {
             let Some(preds) = r.store.preds.get(&imp) else {
                 return Truth::Unknown;
             };
             let stys = r.store.tys.view();
-            for c in preds.clauses.iter() {
+            let reader = r.store.regions.reader(r.store.work_alloc());
+            let imp_cregs = if self.strict_outlives { reader.clauses(imp).ok() } else { None };
+            // When checking a `Copy` impl under `strict_outlives`, map impl lifetime params to
+            // concrete outer-ADT origin slots (preserving mappings even when sibling self args
+            // are constrained/nested like `Token<'a, Vec<T>, U>`) and record bare type-parameter
+            // positions for `adt_facts.required(adt)` and `CopyOutlives::Arg`.
+            let mut adt_req: Option<(Option<crate::front2::adt_outlives::Requirements<'_>>, Covariant<'a, Vec<Option<u32>>>, Covariant<'a, Vec<Option<u32>>>, u32)> =
+                None;
+            if self.strict_outlives
+                && let Some(head) = r.store.impls.get(&imp)
+                && let Ok(tc::PNode::Adt(adt, l)) = stys.node(head.self_ty)
+                && let Ok(self_args) = stys.list(l)
+            {
+                let mut param_of = Covariant::new(with alloc = self.alloc { Vec::with_capacity(self_args.len()) }, self.alloc);
+                for &a in self_args {
+                    match stys.node(a) {
+                        Ok(tc::PNode::Param(p)) => with alloc = self.alloc { param_of.push(Some(p)) },
+                        _ => with alloc = self.alloc { param_of.push(None) },
+                    }
+                }
+                if let Some(adt_row) = r.store.adts.get(&adt)
+                    && let Ok(adt_lts_usize) = usize::try_from(adt_row.lifetimes)
+                    && let Ok((self_col, _)) = reader.impl_header(imp)
+                {
+                    let sc = self_col.as_slice();
+                    let mut lt_map = Covariant::new(Vec::new(), self.alloc);
+                    let mut lt_ok = true;
+                    if mapped_self_ok && self_slot_pos.len() == sc.len() {
+                        for (j, &reg) in sc.iter().enumerate() {
+                            if let Region::Param(imp_p) = reg {
+                                let Ok(pi) = usize::try_from(imp_p) else {
+                                    lt_ok = false;
+                                    break;
+                                };
+                                if lt_map.len() <= pi {
+                                    with alloc = self.alloc {
+                                        lt_map.resize(pi + 1, None);
+                                    }
+                                }
+                                if let Some(slot) = lt_map.as_mut_slice().get_mut(pi)
+                                    && slot.is_none()
+                                {
+                                    *slot = self_slot_pos.as_slice().get(j).copied();
+                                }
+                            }
+                        }
+                    } else if let Some(self_prefix) = sc.get(..adt_lts_usize) {
+                        for (j, &reg) in self_prefix.iter().enumerate() {
+                            if let Region::Param(imp_p) = reg {
+                                let Ok(pi) = usize::try_from(imp_p) else {
+                                    lt_ok = false;
+                                    break;
+                                };
+                                if lt_map.len() <= pi {
+                                    with alloc = self.alloc {
+                                        lt_map.resize(pi + 1, None);
+                                    }
+                                }
+                                if let Some(slot) = lt_map.as_mut_slice().get_mut(pi)
+                                    && slot.is_none()
+                                {
+                                    *slot = u32::try_from(j).ok();
+                                }
+                            }
+                        }
+                    } else {
+                        lt_ok = false;
+                    }
+                    if lt_ok {
+                        let req = self.adt_facts.and_then(|table| table.required(adt.0).ok());
+                        adt_req = Some((req, param_of, lt_map, adt_row.lifetimes));
+                    }
+                }
+            }
+            // `eval_body_copy` calls `prove_trait(norm_depth = 0)` -> `select_impl(1)` ->
+            // `check_impl_clauses(2)`. Only emit concrete `CopyOutlives` obligations at that
+            // top-level `Copy` impl, where `param_of`/`lt_map` map directly to the ADT's own args.
+            let can_emit_copy_ob = self.strict_outlives && norm_depth == 2;
+            for (nth, c) in preds.clauses.iter().enumerate() {
                 match *c {
-                    tc::PClause::TypeOutlives { .. } | tc::PClause::RegionOutlives { .. } => {}
+                    tc::PClause::RegionOutlives { long, short } => {
+                        if !self.strict_outlives || long == Region::Static || long == short {
+                            continue;
+                        }
+                        if let Some((req_opt, _, lt_map, adt_lts)) = &adt_req {
+                            let map_reg = |reg: Region| -> Option<Region> {
+                                match reg {
+                                    Region::Static => Some(Region::Static),
+                                    Region::Param(p) => usize::try_from(p).ok().and_then(|pi| lt_map.as_slice().get(pi).copied().flatten()).map(Region::Param),
+                                    Region::Late { .. } => None,
+                                }
+                            };
+                            let in_adt_lts = |reg: Region| match reg {
+                                Region::Static => true,
+                                Region::Param(j) => j < *adt_lts,
+                                Region::Late { .. } => false,
+                            };
+                            if let (Some(al), Some(as_)) = (map_reg(long), map_reg(short)) {
+                                if al == Region::Static
+                                    || al == as_
+                                    || (in_adt_lts(al)
+                                        && in_adt_lts(as_)
+                                        && req_opt.is_some_and(|req| req.regions.contains(&(al, as_))))
+                                {
+                                    continue;
+                                }
+                                if can_emit_copy_ob {
+                                    let to_idx = |reg: Region| match reg {
+                                        Region::Static => Some(u32::MAX),
+                                        Region::Param(j) => Some(j),
+                                        Region::Late { .. } => None,
+                                    };
+                                    if let (Some(li), Some(si)) = (to_idx(al), to_idx(as_)) {
+                                        with alloc = self.alloc {
+                                            clauses.push(InstClause::RegionOutlives(blaze_flow_lower::CopyOutlives::Region { long: li, short: si }));
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        with alloc = self.alloc {
+                            clauses.push(if adt_req.is_some() { InstClause::OutlivesUnproven } else { InstClause::Unknown });
+                        }
+                    }
+                    tc::PClause::TypeOutlives { ty, region } => {
+                        if !self.strict_outlives {
+                            continue;
+                        }
+                        let mut copy_ob: Option<blaze_flow_lower::CopyOutlives> = None;
+                        let mut composite_ob: Option<(Covariant<'a, Vec<OutlivesSlot>>, u32)> = None;
+                        if let Some((req_opt, param_of, lt_map, adt_lts)) = &adt_req {
+                            let mapped_reg = match region {
+                                Region::Static => Some(Region::Static),
+                                Region::Param(p) => usize::try_from(p).ok().and_then(|pi| lt_map.as_slice().get(pi).copied().flatten()).map(Region::Param),
+                                Region::Late { .. } => None,
+                            };
+                            let in_adt_lts = |reg: Region| match reg {
+                                Region::Static => true,
+                                Region::Param(j) => j < *adt_lts,
+                                Region::Late { .. } => false,
+                            };
+                            if let Some(ar) = mapped_reg {
+                                let r_idx = match ar {
+                                    Region::Static => Some(u32::MAX),
+                                    Region::Param(k) => Some(k),
+                                    Region::Late { .. } => None,
+                                };
+                                let mut handled_bare = false;
+                                if let Ok(tc::PNode::Param(p)) = stys.node(ty)
+                                    && let Some(j) = param_of.iter().position(|&q| q == Some(p))
+                                    && let Ok(j32) = u32::try_from(j)
+                                {
+                                    handled_bare = true;
+                                    if in_adt_lts(ar)
+                                        && req_opt.is_some_and(|req| {
+                                            param_of.iter().enumerate().any(|(ix, &q)| {
+                                                q == Some(p)
+                                                    && u32::try_from(ix).ok().is_some_and(|ix32| req.params.contains(&(ix32, ar)))
+                                            })
+                                        })
+                                    {
+                                        continue;
+                                    }
+                                    if can_emit_copy_ob
+                                        && let Some(ri) = r_idx
+                                    {
+                                        copy_ob = Some(blaze_flow_lower::CopyOutlives::Arg { arg: j32, region: ri });
+                                    }
+                                }
+                                if !handled_bare
+                                    && can_emit_copy_ob
+                                    && let Some(ri) = r_idx
+                                    && let Some(nth32) = u32::try_from(nth).ok()
+                                    && let Some(cv) = imp_cregs.and_then(|cls| cls.iter().find(|cv| cv.nth == nth32))
+                                {
+                                    let sl = cv.col.as_slice();
+                                    let mut mapped_col = Covariant::new(with alloc = self.alloc { Vec::with_capacity(sl.len()) }, self.alloc);
+                                    let mut all_mapped = true;
+                                    for &reg in sl {
+                                        match reg {
+                                            Region::Static => with alloc = self.alloc { mapped_col.push(OutlivesSlot::Static) },
+                                            Region::Param(p) => {
+                                                if let Some(slot) =
+                                                    usize::try_from(p).ok().and_then(|pi| lt_map.as_slice().get(pi).copied().flatten())
+                                                {
+                                                    with alloc = self.alloc {
+                                                        mapped_col.push(OutlivesSlot::Slot(slot));
+                                                    }
+                                                } else {
+                                                    all_mapped = false;
+                                                    break;
+                                                }
+                                            }
+                                            Region::Late { .. } => with alloc = self.alloc { mapped_col.push(OutlivesSlot::Late) },
+                                        }
+                                    }
+                                    if all_mapped {
+                                        composite_ob = Some((mapped_col, ri));
+                                    }
+                                }
+                            }
+                        }
+                        match self.copy_from_table(stys, ty, Some(subst), 0, budget) {
+                            Some(inst_ty) => {
+                                if let Some((mapped_col, ri)) = composite_ob {
+                                    with alloc = self.alloc {
+                                        clauses.push(InstClause::TypeOutlivesComposite(ty, inst_ty, mapped_col, ri));
+                                    }
+                                } else {
+                                    with alloc = self.alloc {
+                                        clauses.push(InstClause::TypeOutlives(inst_ty, copy_ob));
+                                    }
+                                }
+                            }
+                            None => with alloc = self.alloc { clauses.push(if adt_req.is_some() { InstClause::OutlivesUnproven } else { InstClause::Unknown }) },
+                        }
+                    }
                     tc::PClause::Trait { trait_, args } => {
                         let Some(al) = tabled(&mut self.unread, "an impl's trait clause arguments", stys.list(args)) else {
-                            clauses.push(InstClause::Unknown);
+                            with alloc = self.alloc {
+                                clauses.push(InstClause::Unknown);
+                            }
                             continue;
                         };
-                        let mut inst_args: AVec<'a, tc::PTy> = AVec::with_capacity_in(al.len(), self.alloc);
+                        let mut inst_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
                         let mut ok = true;
                         for &a in al {
                             match self.copy_from_table(stys, a, Some(subst), 0, budget) {
-                                Some(t) => inst_args.push(t),
+                                Some(t) => with alloc = self.alloc { inst_args.push(t) },
                                 None => {
                                     ok = false;
                                     break;
                                 }
                             }
                         }
-                        if ok {
-                            clauses.push(InstClause::Trait(trait_, inst_args));
+                        let mut mapped_regs: Option<Covariant<'a, Vec<Option<u32>>>> = None;
+                        let req_regs = if self.strict_outlives {
+                            u32::try_from(nth)
+                                .ok()
+                                .and_then(|nth32| imp_cregs.and_then(|cls| cls.iter().find(|cv| cv.nth == nth32)))
+                                .and_then(|cv| {
+                                    let sl = cv.col.as_slice();
+                                    if sl.is_empty() || sl.iter().all(|reg| *reg == Region::Static) {
+                                        let mut v = Covariant::new(with alloc = self.alloc { Vec::with_capacity(sl.len()) }, self.alloc);
+                                        with alloc = self.alloc {
+                                            v.extend_from_slice(sl);
+                                        }
+                                        Some(v)
+                                    } else {
+                                        if can_emit_copy_ob
+                                            && let Some((_, _, lt_map, _)) = &adt_req
+                                        {
+                                            let mut mv = Covariant::new(with alloc = self.alloc { Vec::with_capacity(sl.len()) }, self.alloc);
+                                            let mut all_mapped = true;
+                                            for &reg in sl {
+                                                match reg {
+                                                    Region::Static => with alloc = self.alloc { mv.push(None) },
+                                                    Region::Param(p) => {
+                                                        if let Some(slot) = usize::try_from(p).ok().and_then(|pi| lt_map.as_slice().get(pi).copied().flatten()) {
+                                                            with alloc = self.alloc {
+                                                                mv.push(Some(slot));
+                                                            }
+                                                        } else {
+                                                            all_mapped = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                    Region::Late { .. } => {
+                                                        all_mapped = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if all_mapped {
+                                                mapped_regs = Some(mv);
+                                            }
+                                        }
+                                        None
+                                    }
+                                })
                         } else {
-                            clauses.push(InstClause::Unknown);
+                            Some(Covariant::new(Vec::new(), self.alloc))
+                        };
+                        if ok {
+                            if let Some(mv) = mapped_regs {
+                                let self_base = al
+                                    .first()
+                                    .and_then(|&a0| match stys.node(a0) {
+                                        Ok(tc::PNode::Param(p)) => usize::try_from(p)
+                                            .ok()
+                                            .and_then(|pi| param_slot_base.as_slice().get(pi).copied().flatten().map(|(b, _)| b)),
+                                        _ => None,
+                                    });
+                                with alloc = self.alloc {
+                                    clauses.push(InstClause::TraitMapped(trait_, inst_args, mv, self_base));
+                                }
+                            } else {
+                                with alloc = self.alloc {
+                                    clauses.push(InstClause::Trait(trait_, inst_args, req_regs));
+                                }
+                            }
+                        } else {
+                            with alloc = self.alloc {
+                                clauses.push(InstClause::Unknown);
+                            }
                         }
                     }
                     tc::PClause::Projection { trait_, name, args, term } => {
                         let Some(al) = tabled(&mut self.unread, "an impl's projection clause arguments", stys.list(args)) else {
-                            clauses.push(InstClause::Unknown);
+                            with alloc = self.alloc {
+                                clauses.push(InstClause::Unknown);
+                            }
                             continue;
                         };
-                        let mut inst_args: AVec<'a, tc::PTy> = AVec::with_capacity_in(al.len(), self.alloc);
+                        let mut inst_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(al.len()) }, self.alloc);
                         let mut ok = true;
                         for &a in al {
                             match self.copy_from_table(stys, a, Some(subst), 0, budget) {
-                                Some(t) => inst_args.push(t),
+                                Some(t) => with alloc = self.alloc { inst_args.push(t) },
                                 None => {
                                     ok = false;
                                     break;
                                 }
                             }
                         }
+                        let mut proj_mapped: Option<Covariant<'a, Vec<Option<u32>>>> = None;
+                        let proj_regs_ok = if self.strict_outlives {
+                            u32::try_from(nth)
+                                .ok()
+                                .and_then(|nth32| imp_cregs.and_then(|cls| cls.iter().find(|cv| cv.nth == nth32)))
+                                .is_some_and(|cv| {
+                                    let sl = cv.col.as_slice();
+                                    if sl.is_empty() {
+                                        return true;
+                                    }
+                                    if sl.iter().all(|reg| *reg == Region::Static) {
+                                        let mut mv = Covariant::new(with alloc = self.alloc { Vec::with_capacity(sl.len()) }, self.alloc);
+                                        with alloc = self.alloc {
+                                            mv.resize(sl.len(), None);
+                                        }
+                                        proj_mapped = Some(mv);
+                                        return false;
+                                    }
+                                    if can_emit_copy_ob
+                                        && let Some((_, _, lt_map, _)) = &adt_req
+                                    {
+                                        let mut mv = Covariant::new(with alloc = self.alloc { Vec::with_capacity(sl.len()) }, self.alloc);
+                                        let mut all_mapped = true;
+                                        for &reg in sl {
+                                            match reg {
+                                                Region::Static => with alloc = self.alloc { mv.push(None) },
+                                                Region::Param(p) => {
+                                                    if let Some(slot) = usize::try_from(p).ok().and_then(|pi| lt_map.as_slice().get(pi).copied().flatten()) {
+                                                        with alloc = self.alloc {
+                                                            mv.push(Some(slot));
+                                                        }
+                                                    } else {
+                                                        all_mapped = false;
+                                                        break;
+                                                    }
+                                                }
+                                                Region::Late { .. } => {
+                                                    all_mapped = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if all_mapped {
+                                            proj_mapped = Some(mv);
+                                        }
+                                    }
+                                    false
+                                })
+                        } else {
+                            true
+                        };
                         let inst_term = self.copy_from_table(stys, term, Some(subst), 0, budget);
-                        match (ok, inst_term) {
-                            (true, Some(t)) => clauses.push(InstClause::Proj(trait_, name, inst_args, t)),
-                            _ => clauses.push(InstClause::Unknown),
+                        let self_base = al.first().and_then(|&a0| match stys.node(a0) {
+                            Ok(tc::PNode::Param(p)) => usize::try_from(p)
+                                .ok()
+                                .and_then(|pi| param_slot_base.as_slice().get(pi).copied().flatten().map(|(b, _)| b)),
+                            _ => None,
+                        });
+                        // If a top-level `Copy` impl writes a projection `T: Has<Out = U>` whose
+                        // pattern column is empty (`sl.is_empty()`) yet `term` mentions a type
+                        // parameter whose concrete substitution carries lifetime slots (e.g.
+                        // `U = &'short u8`), route through `ProjMapped` so the impl's associated
+                        // type region column is still checked against `U`'s concrete slots.
+                        let term_has_param_slots = can_emit_copy_ob && proj_regs_ok && {
+                            let mut stack = Covariant::new(Vec::new(), self.alloc);
+                            with alloc = self.alloc {
+                                stack.push(term);
+                            }
+                            let mut found = false;
+                            let mut steps = 0u32;
+                            while let Some(cur) = stack.pop() {
+                                steps += 1;
+                                if steps > MOST_DROP_NODES {
+                                    found = true;
+                                    break;
+                                }
+                                match stys.node(cur) {
+                                    Ok(tc::PNode::Param(p)) => {
+                                        if usize::try_from(p)
+                                            .ok()
+                                            .and_then(|pi| param_slot_base.as_slice().get(pi).copied().flatten())
+                                            .is_some_and(|(_, n)| n > 0)
+                                        {
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(
+                                        tc::PNode::Ref(_, i)
+                                        | tc::PNode::Ptr(_, i)
+                                        | tc::PNode::Slice(i)
+                                        | tc::PNode::Array(i, _)
+                                        | tc::PNode::Pat(i, _),
+                                    ) => with alloc = self.alloc { stack.push(i) },
+                                    Ok(
+                                        tc::PNode::Tuple(l)
+                                        | tc::PNode::Record(_, l)
+                                        | tc::PNode::Union(l)
+                                        | tc::PNode::Adt(_, l),
+                                    ) => {
+                                        if let Ok(es) = stys.list(l) {
+                                            with alloc = self.alloc {
+                                                stack.extend_from_slice(es);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            found
+                        };
+                        match (ok, proj_regs_ok, proj_mapped, inst_term) {
+                            (true, true, _, Some(t)) if term_has_param_slots => {
+                                with alloc = self.alloc {
+                                    clauses.push(InstClause::ProjMapped(
+                                        trait_,
+                                        name,
+                                        inst_args,
+                                        t,
+                                        Covariant::new(Vec::new(), self.alloc),
+                                        term,
+                                        self_base,
+                                    ));
+                                }
+                            }
+                            (true, true, _, Some(t)) => with alloc = self.alloc { clauses.push(InstClause::Proj(trait_, name, inst_args, t)) },
+                            (true, false, Some(mv), Some(t)) => {
+                                with alloc = self.alloc {
+                                    clauses.push(InstClause::ProjMapped(trait_, name, inst_args, t, mv, term, self_base));
+                                }
+                            }
+                            (true, false, None, Some(_)) => with alloc = self.alloc { clauses.push(InstClause::OutlivesUnproven) },
+                            _ => with alloc = self.alloc { clauses.push(InstClause::Unknown) },
                         }
                     }
-                    tc::PClause::Const { .. } | tc::PClause::ForFields { .. } => {
-                        clauses.push(InstClause::Unknown);
+                    tc::PClause::Const { .. } | tc::PClause::ForFields { .. } | tc::PClause::RowLacks { .. } => {
+                        with alloc = self.alloc {
+                            clauses.push(InstClause::Unknown);
+                        }
                     }
                 }
             }
         }
         let mut any_unknown = false;
+        let mut any_outlives_unproven = false;
+        let mut extra_outlives = Covariant::new(Vec::new(), self.alloc);
+        for &ob in dup_param_obs.iter() {
+            if !extra_outlives.contains(&ob) {
+                with alloc = self.alloc {
+                    extra_outlives.push(ob);
+                }
+            }
+        }
         for cl in clauses.iter() {
             match cl {
                 InstClause::Unknown => any_unknown = true,
-                InstClause::Trait(ct, cargs) => {
-                    match self.prove_trait(r, langs, *ct, cargs, norm_depth, budget) {
+                InstClause::OutlivesUnproven => any_outlives_unproven = true,
+                InstClause::RegionOutlives(ob) => {
+                    if !extra_outlives.contains(ob) {
+                        with alloc = self.alloc {
+                            extra_outlives.push(*ob);
+                        }
+                    }
+                }
+                InstClause::TypeOutlives(inst_ty, copy_ob) => {
+                    if !self.is_trivially_static(r, langs, *inst_ty, 0, budget) {
+                        if let Some(ob) = *copy_ob {
+                            if !extra_outlives.contains(&ob) {
+                                with alloc = self.alloc {
+                                    extra_outlives.push(ob);
+                                }
+                            }
+                        } else if self.adt_facts.is_some() {
+                            any_outlives_unproven = true;
+                        } else {
+                            any_unknown = true;
+                        }
+                    }
+                }
+                InstClause::TypeOutlivesComposite(pat_ty, inst_ty, mapped_col, region) => {
+                    if !self.is_trivially_static(r, langs, *inst_ty, 0, budget) {
+                        let mut comp_obs = Covariant::new(Vec::new(), self.alloc);
+                        let mut pat_cursor = 0usize;
+                        let mut stack = Covariant::new(Vec::new(), self.alloc);
+                        with alloc = self.alloc {
+                            stack.push((*pat_ty, *inst_ty, 0, false));
+                        }
+                        let mut comp_ok = true;
+                        let mut steps = 0u32;
+                        while let Some((pcur, icur, depth, in_fn_ptr)) = stack.pop() {
+                            steps += 1;
+                            if depth > MOST_INST_NORM_DEPTH || steps > MOST_DROP_NODES || *budget == 0 {
+                                comp_ok = false;
+                                break;
+                            }
+                            *budget -= 1;
+                            let Ok(pnode) = r.store.tys.view().node(pcur) else {
+                                comp_ok = false;
+                                break;
+                            };
+                            let Ok(inode) = self.tys.view().node(icur) else {
+                                comp_ok = false;
+                                break;
+                            };
+                            match (pnode, inode) {
+                                (tc::PNode::Param(p), _) => {
+                                    let Some((base, npos)) =
+                                        usize::try_from(p).ok().and_then(|pi| param_slot_base.as_slice().get(pi).copied().flatten())
+                                    else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if !self.collect_nested_outlives(
+                                        r,
+                                        langs,
+                                        icur,
+                                        base,
+                                        npos,
+                                        *region,
+                                        in_fn_ptr,
+                                        depth,
+                                        &mut comp_obs,
+                                        budget,
+                                    ) {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                }
+                                (
+                                    tc::PNode::Bool
+                                    | tc::PNode::Char
+                                    | tc::PNode::Int(_)
+                                    | tc::PNode::Uint(_)
+                                    | tc::PNode::Float(_)
+                                    | tc::PNode::Str
+                                    | tc::PNode::Never
+                                    | tc::PNode::ConstValue { .. }
+                                    | tc::PNode::ConstParam(_)
+                                    | tc::PNode::Foreign(_),
+                                    _,
+                                ) => {}
+                                (tc::PNode::Ref(_, pi), tc::PNode::Ref(_, ci)) => {
+                                    let Some(&slot) = mapped_col.as_slice().get(pat_cursor) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    pat_cursor += 1;
+                                    match slot {
+                                        OutlivesSlot::Static => {}
+                                        OutlivesSlot::Late if in_fn_ptr => {}
+                                        OutlivesSlot::Late => {
+                                            comp_ok = false;
+                                            break;
+                                        }
+                                        OutlivesSlot::Slot(s) => {
+                                            if s != *region {
+                                                let ob = if in_fn_ptr {
+                                                    blaze_flow_lower::CopyOutlives::FnPtrRegion { long: s, short: *region }
+                                                } else {
+                                                    blaze_flow_lower::CopyOutlives::Region { long: s, short: *region }
+                                                };
+                                                if !comp_obs.contains(&ob) {
+                                                    with alloc = self.alloc {
+                                                        comp_obs.push(ob);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    with alloc = self.alloc {
+                                        stack.push((pi, ci, depth + 1, in_fn_ptr));
+                                    }
+                                }
+                                (tc::PNode::Ptr(_, pi), tc::PNode::Ptr(_, ci))
+                                | (tc::PNode::Slice(pi), tc::PNode::Slice(ci))
+                                | (tc::PNode::Array(pi, _), tc::PNode::Array(ci, _))
+                                | (tc::PNode::Pat(pi, _), tc::PNode::Pat(ci, _)) => {
+                                    with alloc = self.alloc {
+                                        stack.push((pi, ci, depth + 1, in_fn_ptr));
+                                    }
+                                }
+                                (tc::PNode::Tuple(pl), tc::PNode::Tuple(cl))
+                                | (tc::PNode::Record(_, pl), tc::PNode::Record(_, cl))
+                                | (tc::PNode::Union(pl), tc::PNode::Union(cl)) => {
+                                    let Ok(ps) = r.store.tys.view().list(pl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    let mut pat_elems = Covariant::new(with alloc = self.alloc { Vec::with_capacity(ps.len()) }, self.alloc);
+                                    with alloc = self.alloc {
+                                        pat_elems.extend_from_slice(ps);
+                                    }
+                                    let Some(inst_elems) = self.copy_own_list(cl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if pat_elems.len() != inst_elems.len() {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    for (&pe, &ie) in pat_elems.iter().zip(inst_elems.iter()).rev() {
+                                        with alloc = self.alloc {
+                                            stack.push((pe, ie, depth + 1, in_fn_ptr));
+                                        }
+                                    }
+                                }
+                                (tc::PNode::FnPtr(pl, _), tc::PNode::FnPtr(cl, _)) => {
+                                    let Ok(ps) = r.store.tys.view().list(pl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    let mut pat_elems = Covariant::new(with alloc = self.alloc { Vec::with_capacity(ps.len()) }, self.alloc);
+                                    with alloc = self.alloc {
+                                        pat_elems.extend_from_slice(ps);
+                                    }
+                                    let Some(inst_elems) = self.copy_own_list(cl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if pat_elems.len() != inst_elems.len() {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    for (&pe, &ie) in pat_elems.iter().zip(inst_elems.iter()).rev() {
+                                        with alloc = self.alloc {
+                                            stack.push((pe, ie, depth + 1, true));
+                                        }
+                                    }
+                                }
+                                (tc::PNode::Adt(padt, pl), tc::PNode::Adt(cadt, cl)) if padt == cadt => {
+                                    let info = self.adt_info(r, langs, padt);
+                                    if !info.made {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    let Some(lts) = r.store.adts.get(&padt).map(|row| row.lifetimes) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    for _ in 0..lts {
+                                        let Some(&slot) = mapped_col.as_slice().get(pat_cursor) else {
+                                            comp_ok = false;
+                                            break;
+                                        };
+                                        pat_cursor += 1;
+                                        match slot {
+                                            OutlivesSlot::Static => {}
+                                            OutlivesSlot::Late if in_fn_ptr => {}
+                                            OutlivesSlot::Late => {
+                                                comp_ok = false;
+                                                break;
+                                            }
+                                            OutlivesSlot::Slot(s) => {
+                                                if s != *region {
+                                                    let ob = if in_fn_ptr {
+                                                        blaze_flow_lower::CopyOutlives::FnPtrRegion { long: s, short: *region }
+                                                    } else {
+                                                        blaze_flow_lower::CopyOutlives::Region { long: s, short: *region }
+                                                    };
+                                                    if !comp_obs.contains(&ob) {
+                                                        with alloc = self.alloc {
+                                                            comp_obs.push(ob);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !comp_ok {
+                                        break;
+                                    }
+                                    let Ok(ps) = r.store.tys.view().list(pl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    let mut pat_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(ps.len()) }, self.alloc);
+                                    with alloc = self.alloc {
+                                        pat_args.extend_from_slice(ps);
+                                    }
+                                    let Some(inst_args) = self.copy_own_list(cl) else {
+                                        comp_ok = false;
+                                        break;
+                                    };
+                                    if pat_args.len() != inst_args.len() {
+                                        comp_ok = false;
+                                        break;
+                                    }
+                                    for (&pa, &ia) in pat_args.iter().zip(inst_args.iter()).rev() {
+                                        with alloc = self.alloc {
+                                            stack.push((pa, ia, depth + 1, in_fn_ptr));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    comp_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if comp_ok && pat_cursor == mapped_col.len() {
+                            for &ob in comp_obs.iter() {
+                                if !extra_outlives.contains(&ob) {
+                                    with alloc = self.alloc {
+                                        extra_outlives.push(ob);
+                                    }
+                                }
+                            }
+                        } else if self.adt_facts.is_some() {
+                            any_outlives_unproven = true;
+                        } else {
+                            any_unknown = true;
+                        }
+                    }
+                }
+                InstClause::Trait(ct, cargs, req_regs) => {
+                    match self.prove_trait(r, langs, *ct, cargs, req_regs.as_ref().map(|values| values.as_slice()), norm_depth, budget) {
                         Truth::True => {}
+                        Truth::TrueIfOutlives(_) => any_outlives_unproven = true,
                         Truth::False => return Truth::False,
+                        Truth::OutlivesUnproven => any_outlives_unproven = true,
                         Truth::Unknown => any_unknown = true,
+                    }
+                }
+                InstClause::TraitMapped(ct, cargs, mapped, self_slot_base) => {
+                    let mut norm_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(cargs.len()) }, self.alloc);
+                    let mut norm_ok = true;
+                    for &a in cargs.iter() {
+                        match self.normalize_deep(r, langs, a, norm_depth + 1, budget) {
+                            Some(na) => with alloc = self.alloc { norm_args.push(na) },
+                            None => {
+                                norm_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !norm_ok {
+                        any_unknown = true;
+                        continue;
+                    }
+                    // Match `owner_traits` for `(ct, norm_args)` and translate each mapped ADT
+                    // lifetime slot into a `CopyOutlives::SlotEqOwner` obligation to be verified
+                    // against the concrete place's origins in `blaze-flow-lower`.
+                    let mut matched_obs: Option<Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>> = None;
+                    let mut ambiguous = false;
+                    for (ot, oargs, oregs) in self.owner_traits.iter() {
+                        let Some(or) = oregs.as_ref().map(|values| values.as_slice()) else { continue };
+                        if *ot != *ct || oargs.as_slice() != norm_args.as_slice() || or.len() != mapped.len() {
+                            continue;
+                        }
+                        let mut obs = Covariant::new(Vec::new(), self.alloc);
+                        let mut row_ok = true;
+                        for (&m_slot, &owner_r) in mapped.iter().zip(or.iter()) {
+                            match (m_slot, owner_r) {
+                                (None, Region::Static) => {}
+                                (Some(slot), Region::Static) => {
+                                    let ob = blaze_flow_lower::CopyOutlives::SlotEqOwner { slot, owner_region: u32::MAX };
+                                    if !obs.contains(&ob) {
+                                        with alloc = self.alloc {
+                                            obs.push(ob);
+                                        }
+                                    }
+                                }
+                                (Some(slot), Region::Param(k)) => {
+                                    let ob = blaze_flow_lower::CopyOutlives::SlotEqOwner { slot, owner_region: k };
+                                    if !obs.contains(&ob) {
+                                        with alloc = self.alloc {
+                                            obs.push(ob);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    row_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if row_ok {
+                            match &matched_obs {
+                                None => matched_obs = Some(obs),
+                                Some(prev) if prev.as_slice() == obs.as_slice() => {}
+                                Some(_) => {
+                                    ambiguous = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !ambiguous && let Some(obs) = matched_obs {
+                        for &ob in obs.iter() {
+                            if !extra_outlives.contains(&ob) {
+                                with alloc = self.alloc {
+                                    extra_outlives.push(ob);
+                                }
+                            }
+                        }
+                    } else if ambiguous {
+                        any_unknown = true;
+                    } else {
+                        // Also consult concrete trait impls when no owner clause matched (e.g.
+                        // `impl<'a> Marker<'a> for Concrete` or `impl<'x> Marker<'x> for Inner<'x>`).
+                        let req = ReqRegs::Mapped { mapped, self_slot_base: *self_slot_base };
+                        match self.select_impl(r, langs, *ct, &norm_args, req, norm_depth + 1, budget) {
+                            ImplMatch::Selected { .. } => {}
+                            ImplMatch::SelectedIfOutlives { outlives, .. } => {
+                                for &ob in outlives.iter() {
+                                    if !extra_outlives.contains(&ob) {
+                                        with alloc = self.alloc {
+                                            extra_outlives.push(ob);
+                                        }
+                                    }
+                                }
+                            }
+                            ImplMatch::None => return Truth::False,
+                            ImplMatch::OutlivesUnproven => any_outlives_unproven = true,
+                            ImplMatch::Unknown => any_unknown = true,
+                        }
+                    }
+                }
+                InstClause::ProjMapped(pt, pn, pargs, pterm, mapped, pat_term, self_slot_base) => {
+                    let mut norm_args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(pargs.len()) }, self.alloc);
+                    let mut norm_ok = true;
+                    for &a in pargs.iter() {
+                        match self.normalize_deep(r, langs, a, norm_depth + 1, budget) {
+                            Some(na) => with alloc = self.alloc { norm_args.push(na) },
+                            None => {
+                                norm_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let Some(norm_term) = self.normalize_deep(r, langs, *pterm, norm_depth + 1, budget) else {
+                        any_unknown = true;
+                        continue;
+                    };
+                    if !norm_ok {
+                        any_unknown = true;
+                        continue;
+                    }
+                    // Split `mapped` into `(trait_mapped, pat_term_mapped)` and expand
+                    // `pat_term_mapped` against the substituted term `*pterm` (filling any
+                    // `Param(p)`'s concrete slots from `param_slot_base[p]`).
+                    let split_opt = self
+                        .store_ty_slots(r, langs, *pat_term, 0, budget)
+                        .and_then(|ts| mapped.len().checked_sub(ts));
+                    let mut inst_term_mapped_opt: Option<Covariant<'a, Vec<Option<u32>>>> = None;
+                    let mut full_mapped_opt: Option<Covariant<'a, Vec<Option<u32>>>> = None;
+                    if let Some(split) = split_opt
+                        && *pterm == norm_term
+                    {
+                        let (trait_mapped, pat_term_mapped) = mapped.split_at(split);
+                        let mut inst_tm = Covariant::new(Vec::new(), self.alloc);
+                        let mut cursor = 0usize;
+                        if self.build_inst_term_mapped(
+                            r,
+                            langs,
+                            *pat_term,
+                            *pterm,
+                            pat_term_mapped,
+                            &mut cursor,
+                            &param_slot_base,
+                            &mut inst_tm,
+                            0,
+                            budget,
+                        ) && cursor == pat_term_mapped.len()
+                        {
+                            let mut full: Covariant<'a, Vec<Option<u32>>> =
+                                Covariant::new(with alloc = self.alloc { Vec::with_capacity(trait_mapped.len() + inst_tm.len()) }, self.alloc);
+                            with alloc = self.alloc {
+                                full.extend_from_slice(trait_mapped);
+                            }
+                            with alloc = self.alloc {
+                                full.extend_from_slice(&inst_tm);
+                            }
+                            inst_term_mapped_opt = Some(inst_tm);
+                            full_mapped_opt = Some(full);
+                        }
+                    }
+                    let owner_mapped: &[Option<u32>] = full_mapped_opt.as_ref().map(|values| values.as_slice()).unwrap_or(mapped);
+                    let mut matched_obs: Option<Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>> = None;
+                    let mut ambiguous = false;
+                    let mut saw_owner_unknown = false;
+                    for op_ix in 0..self.owner_projs.len() {
+                        let Some((opt, opn, opargs, opterm, oregs)) = self.owner_projs.as_slice().get(op_ix) else { break };
+                        let Some(or) = oregs.as_ref().map(|values| values.as_slice()) else { continue };
+                        if *opt != *pt || *opn != *pn || opargs.as_slice() != norm_args.as_slice() || or.len() != owner_mapped.len() {
+                            continue;
+                        }
+                        let opterm = *opterm;
+                        let mut obs = Covariant::new(Vec::new(), self.alloc);
+                        let mut row_ok = true;
+                        for (&m_slot, &owner_r) in owner_mapped.iter().zip(or.iter()) {
+                            match (m_slot, owner_r) {
+                                (None, Region::Static) => {}
+                                (Some(slot), Region::Static) => {
+                                    let ob = blaze_flow_lower::CopyOutlives::SlotEqOwner { slot, owner_region: u32::MAX };
+                                    if !obs.contains(&ob) {
+                                        with alloc = self.alloc {
+                                            obs.push(ob);
+                                        }
+                                    }
+                                }
+                                (Some(slot), Region::Param(k)) => {
+                                    let ob = blaze_flow_lower::CopyOutlives::SlotEqOwner { slot, owner_region: k };
+                                    if !obs.contains(&ob) {
+                                        with alloc = self.alloc {
+                                            obs.push(ob);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    row_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !row_ok {
+                            continue;
+                        }
+                        let Some(norm_opterm) = self.normalize_deep(r, langs, opterm, norm_depth + 1, budget) else {
+                            saw_owner_unknown = true;
+                            continue;
+                        };
+                        if norm_opterm != norm_term {
+                            continue;
+                        }
+                        match &matched_obs {
+                            None => matched_obs = Some(obs),
+                            Some(prev) if prev.as_slice() == obs.as_slice() => {}
+                            Some(_) => {
+                                ambiguous = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !ambiguous && let Some(obs) = matched_obs {
+                        for &ob in obs.iter() {
+                            if !extra_outlives.contains(&ob) {
+                                with alloc = self.alloc {
+                                    extra_outlives.push(ob);
+                                }
+                            }
+                        }
+                    } else if ambiguous || saw_owner_unknown {
+                        any_unknown = true;
+                    } else {
+                        // Consult concrete impls when no owner projection matched (e.g.
+                        // `impl<'a> Has<'a> for Concrete { type Out = u8; }` or `type Out = &'a u8;`).
+                        let Some(split) = split_opt else {
+                            any_outlives_unproven = true;
+                            continue;
+                        };
+                        let (trait_mapped, pat_term_mapped) = mapped.split_at(split);
+                        let term_mapped: &[Option<u32>] = inst_term_mapped_opt.as_ref().map(|values| values.as_slice()).unwrap_or(pat_term_mapped);
+                        let req = ReqRegs::Mapped { mapped: trait_mapped, self_slot_base: *self_slot_base };
+                        match self.select_impl(r, langs, *pt, &norm_args, req, norm_depth + 1, budget) {
+                            sel @ (ImplMatch::Selected { .. } | ImplMatch::SelectedIfOutlives { .. }) => {
+                                let (imp, subst, trait_arg_count, outlives, imp_lt_map) = match sel {
+                                    ImplMatch::Selected { imp, subst, trait_arg_count, imp_lt_map } => {
+                                        (imp, subst, trait_arg_count, None, imp_lt_map)
+                                    }
+                                    ImplMatch::SelectedIfOutlives { imp, subst, trait_arg_count, outlives, imp_lt_map } => {
+                                        (imp, subst, trait_arg_count, Some(outlives), imp_lt_map)
+                                    }
+                                    _ => continue,
+                                };
+                                let assoc_ty = r.store.impls.get(&imp).and_then(|head| {
+                                    head.assoc.iter().find(|&&(n, _)| n == *pn).map(|&(_, t)| t)
+                                });
+                                let Some(aty) = assoc_ty else {
+                                    any_unknown = true;
+                                    continue;
+                                };
+                                let mut full_subst: Covariant<'a, Vec<tc::PTy>> =
+                                    Covariant::new(with alloc = self.alloc { Vec::with_capacity(subst.len() + norm_args.len()) }, self.alloc);
+                                with alloc = self.alloc {
+                                    full_subst.extend_from_slice(&subst);
+                                }
+                                if let Some(gat_args) = norm_args.as_slice().get(1 + trait_arg_count..) {
+                                    with alloc = self.alloc {
+                                        full_subst.extend_from_slice(gat_args);
+                                    }
+                                }
+                                let stys = r.store.tys.view();
+                                let norm_assoc = self
+                                    .copy_from_table(stys, aty, Some(&full_subst), 0, budget)
+                                    .and_then(|inst| self.normalize_deep(r, langs, inst, norm_depth + 1, budget));
+                                let Some(na) = norm_assoc else {
+                                    any_unknown = true;
+                                    continue;
+                                };
+                                if na != norm_term {
+                                    if self.is_concrete_normalized(na) && self.is_concrete_normalized(norm_term) {
+                                        return Truth::False;
+                                    }
+                                    any_unknown = true;
+                                    continue;
+                                }
+                                // Equate the impl's associated-type region column (substituted
+                                // through `imp_lt_map`) against `term_mapped` (which includes
+                                // concrete slots of substituted `Param`s when `inst_term_mapped_opt`
+                                // succeeded).
+                                let mut assoc_regs: Option<Covariant<'a, Vec<Region>>> = None;
+                                if let Ok(acol) = r.store.regions.reader(r.store.work_alloc()).impl_assoc(imp, *pn) {
+                                    let asl = acol.as_slice();
+                                    let mut v = Covariant::new(with alloc = self.alloc { Vec::with_capacity(asl.len()) }, self.alloc);
+                                    with alloc = self.alloc {
+                                        v.extend_from_slice(asl);
+                                    }
+                                    assoc_regs = Some(v);
+                                }
+                                let assoc_npos = self.concrete_npos(r, langs, na, 0, budget);
+                                if let Some(asl) = assoc_regs
+                                    && (inst_term_mapped_opt.is_some() || asl.is_empty())
+                                    && asl.len() == term_mapped.len()
+                                    && assoc_npos == u32::try_from(asl.len()).ok()
+                                {
+                                    let mut assoc_obs = Covariant::new(Vec::new(), self.alloc);
+                                    let mut assoc_ok = true;
+                                    for (&ar, &want_slot) in asl.iter().zip(term_mapped.iter()) {
+                                        match ar {
+                                            Region::Static => with alloc = self.alloc { push_slot_eq(&mut assoc_obs, None, want_slot) },
+                                            Region::Param(p) => {
+                                                if let Some(mapped_slot) =
+                                                    usize::try_from(p).ok().and_then(|pi| imp_lt_map.as_slice().get(pi).copied().flatten())
+                                                {
+                                                    with alloc = self.alloc { push_slot_eq(&mut assoc_obs, mapped_slot, want_slot) };
+                                                } else {
+                                                    assoc_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            Region::Late { .. } => {
+                                                assoc_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if assoc_ok {
+                                        if let Some(obs) = outlives {
+                                            for &ob in obs.iter() {
+                                                if !extra_outlives.contains(&ob) {
+                                                    with alloc = self.alloc {
+                                                        extra_outlives.push(ob);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for &ob in assoc_obs.iter() {
+                                            if !extra_outlives.contains(&ob) {
+                                                with alloc = self.alloc {
+                                                    extra_outlives.push(ob);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        any_outlives_unproven = true;
+                                    }
+                                } else {
+                                    any_outlives_unproven = true;
+                                }
+                            }
+                            ImplMatch::None => return Truth::False,
+                            ImplMatch::OutlivesUnproven => any_outlives_unproven = true,
+                            ImplMatch::Unknown => any_unknown = true,
+                        }
                     }
                 }
                 InstClause::Proj(pt, pn, pargs, pterm) => {
@@ -2412,7 +4983,198 @@ impl<'a> InstDropEval<'a> {
                 }
             }
         }
-        if any_unknown { Truth::Unknown } else { Truth::True }
+        if any_outlives_unproven {
+            Truth::OutlivesUnproven
+        } else if any_unknown {
+            Truth::Unknown
+        } else if !extra_outlives.is_empty() {
+            Truth::TrueIfOutlives(extra_outlives)
+        } else {
+            Truth::True
+        }
+    }
+
+    /// Emits exact `CopyOutlives::Region` / `CopyOutlives::FnPtrRegion` (for concrete lifetime
+    /// slots `base..base + npos`) and `CopyOutlives::Param` (for enclosing owner type parameters)
+    /// obligations proving `ty: region` for a nested impl type parameter discovered by
+    /// `map_self_col_slots`. Bounded by recursion `depth <= MOST_INST_NORM_DEPTH` and total
+    /// visited nodes `<= MOST_DROP_NODES` (so wide shallow tuples succeed cleanly). Returns
+    /// `false` on unsupported nodes (`Alias`, `Opaque`, `Dynamic`, etc.) or slot-count mismatch
+    /// so callers stay conservatively `OutlivesUnproven`.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_nested_outlives<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        base: u32,
+        npos: u32,
+        region: u32,
+        start_in_fn_ptr: bool,
+        start_depth: u32,
+        out: &mut Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>,
+        budget: &mut u32,
+    ) -> bool {
+        let mut cur_slot = base;
+        let mut stack = Covariant::new(Vec::new(), self.alloc);
+        with alloc = self.alloc {
+            stack.push((ty, start_depth, start_in_fn_ptr));
+        }
+        let mut steps = 0u32;
+        while let Some((cur, depth, in_fn_ptr)) = stack.pop() {
+            steps += 1;
+            if depth > MOST_INST_NORM_DEPTH || steps > MOST_DROP_NODES || *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let Ok(node) = self.tys.view().node(cur) else {
+                return false;
+            };
+            match node {
+                tc::PNode::Bool
+                | tc::PNode::Char
+                | tc::PNode::Int(_)
+                | tc::PNode::Uint(_)
+                | tc::PNode::Float(_)
+                | tc::PNode::Str
+                | tc::PNode::Never
+                | tc::PNode::ConstValue { .. }
+                | tc::PNode::ConstParam(_)
+                | tc::PNode::Foreign(_) => {}
+                tc::PNode::Param(owner_u) => {
+                    let ob = blaze_flow_lower::CopyOutlives::Param { param: owner_u, region };
+                    if !out.contains(&ob) {
+                        with alloc = self.alloc {
+                            out.push(ob);
+                        }
+                    }
+                }
+                tc::PNode::Ref(_, inner) => {
+                    if cur_slot != region {
+                        let ob = if in_fn_ptr {
+                            blaze_flow_lower::CopyOutlives::FnPtrRegion { long: cur_slot, short: region }
+                        } else {
+                            blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region }
+                        };
+                        if !out.contains(&ob) {
+                            with alloc = self.alloc {
+                                out.push(ob);
+                            }
+                        }
+                    }
+                    let Some(next) = cur_slot.checked_add(1) else { return false };
+                    cur_slot = next;
+                    with alloc = self.alloc {
+                        stack.push((inner, depth + 1, in_fn_ptr));
+                    }
+                }
+                tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Array(inner, _) | tc::PNode::Pat(inner, _) => {
+                    with alloc = self.alloc {
+                        stack.push((inner, depth + 1, in_fn_ptr));
+                    }
+                }
+                tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+                    let Some(elems) = self.copy_own_list(l) else { return false };
+                    for &el in elems.iter().rev() {
+                        with alloc = self.alloc {
+                            stack.push((el, depth + 1, in_fn_ptr));
+                        }
+                    }
+                }
+                tc::PNode::FnPtr(l, _) => {
+                    let Some(elems) = self.copy_own_list(l) else { return false };
+                    for &el in elems.iter().rev() {
+                        with alloc = self.alloc {
+                            stack.push((el, depth + 1, true));
+                        }
+                    }
+                }
+                tc::PNode::Adt(adt, l) => {
+                    let info = self.adt_info(r, langs, adt);
+                    if !info.made {
+                        return false;
+                    }
+                    let Some(lts) = r.store.adts.get(&adt).map(|row| row.lifetimes) else {
+                        return false;
+                    };
+                    for _ in 0..lts {
+                        if cur_slot != region {
+                            let ob = if in_fn_ptr {
+                                blaze_flow_lower::CopyOutlives::FnPtrRegion { long: cur_slot, short: region }
+                            } else {
+                                blaze_flow_lower::CopyOutlives::Region { long: cur_slot, short: region }
+                            };
+                            if !out.contains(&ob) {
+                                with alloc = self.alloc {
+                                    out.push(ob);
+                                }
+                            }
+                        }
+                        let Some(next) = cur_slot.checked_add(1) else { return false };
+                        cur_slot = next;
+                    }
+                    let Some(args) = self.copy_own_list(l) else { return false };
+                    for &a in args.iter().rev() {
+                        with alloc = self.alloc {
+                            stack.push((a, depth + 1, in_fn_ptr));
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        base.checked_add(npos) == Some(cur_slot)
+    }
+
+    /// Whether `ty` in `self.tys` is provably `'static` (contains no references, no lifetime-bearing
+    /// ADTs, and no generic/alias/opaque/dyn/closure nodes), so `ty: 'r` holds for every region `'r`.
+    fn is_trivially_static<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        langs: super::BorrowLangs,
+        ty: tc::PTy,
+        depth: u32,
+        budget: &mut u32,
+    ) -> bool {
+        if depth > MOST_INST_NORM_DEPTH || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let Ok(node) = self.tys.view().node(ty) else {
+            return false;
+        };
+        match node {
+            tc::PNode::Bool
+            | tc::PNode::Char
+            | tc::PNode::Int(_)
+            | tc::PNode::Uint(_)
+            | tc::PNode::Float(_)
+            | tc::PNode::Str
+            | tc::PNode::Never
+            | tc::PNode::ConstValue { .. }
+            | tc::PNode::ConstParam(_)
+            | tc::PNode::Foreign(_) => true,
+            tc::PNode::Ptr(_, inner) | tc::PNode::Slice(inner) | tc::PNode::Array(inner, _) | tc::PNode::Pat(inner, _) => {
+                self.is_trivially_static(r, langs, inner, depth + 1, budget)
+            }
+            tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
+                let Some(elems) = self.copy_own_list(l) else { return false };
+                elems.iter().all(|&el| self.is_trivially_static(r, langs, el, depth + 1, budget))
+            }
+            tc::PNode::Adt(adt, args_list) => {
+                let info = self.adt_info(r, langs, adt);
+                if !info.made {
+                    return false;
+                }
+                let lts = BodyHeadFacts::new(&*r.store, r.names).adt(adt).map(|row| row.lifetimes);
+                if lts != Some(0) {
+                    return false;
+                }
+                let Some(args) = self.copy_own_list(args_list) else { return false };
+                args.iter().all(|&a| self.is_trivially_static(r, langs, a, depth + 1, budget))
+            }
+            _ => false,
+        }
     }
 
     /// Whether `ty` is a type no further normalization or inference changes; a node not read
@@ -2430,9 +5192,10 @@ impl<'a> InstDropEval<'a> {
         langs: super::BorrowLangs,
         trait_: tc::ItemKey,
         raw_args: &[tc::PTy],
+        req_regs: Option<&[Region]>,
         norm_depth: u32,
         budget: &mut u32,
-    ) -> Truth {
+    ) -> Truth<'a> {
         if norm_depth > MOST_INST_NORM_DEPTH || *budget == 0 {
             return Truth::Unknown;
         }
@@ -2441,16 +5204,33 @@ impl<'a> InstDropEval<'a> {
         if Some(trait_) == pointee_sized || Some(trait_) == destruct {
             return Truth::True;
         }
-        let mut args: AVec<'a, tc::PTy> = AVec::with_capacity_in(raw_args.len(), self.alloc);
+        let mut args = Covariant::new(with alloc = self.alloc { Vec::with_capacity(raw_args.len()) }, self.alloc);
         for &a in raw_args {
             match self.normalize_deep(r, langs, a, norm_depth + 1, budget) {
-                Some(na) => args.push(na),
+                Some(na) => with alloc = self.alloc { args.push(na) },
                 None => return Truth::Unknown,
             }
         }
         let Some(&self_ty) = args.first() else { return Truth::Unknown };
+        let owner_matches = |want_tr: tc::ItemKey| -> bool {
+            self.owner_traits.iter().any(|(ot, oargs, oregs)| {
+                *ot == want_tr
+                    && oargs.as_slice() == args.as_slice()
+                    && (!self.strict_outlives
+                        || matches!((req_regs, oregs.as_ref().map(|values| values.as_slice())), (Some(rr), Some(or)) if rr == or))
+            })
+        };
+        if owner_matches(trait_) {
+            return Truth::True;
+        }
+        if Some(trait_) == meta_sized
+            && let Some(sz) = sized
+            && owner_matches(sz)
+        {
+            return Truth::True;
+        }
         if Some(trait_) == sized || Some(trait_) == meta_sized {
-            return match self.is_known_sized(r, self_ty, 0, budget) {
+            return match self.is_known_sized(r, sized, self_ty, 0, budget) {
                 Some(true) => Truth::True,
                 Some(false) if Some(trait_) == sized => Truth::False,
                 _ => Truth::Unknown,
@@ -2468,7 +5248,7 @@ impl<'a> InstDropEval<'a> {
         if langs.fn_traits.contains(&Some(trait_)) {
             match self.tys.view().node(self_ty) {
                 Ok(tc::PNode::FnPtr(l, _)) => {
-                    if let (Ok(fp_elems), Some(&arg_tuple)) = (self.tys.view().list(l), args.get(1))
+                    if let (Ok(fp_elems), Some(&arg_tuple)) = (self.tys.view().list(l), args.as_slice().get(1))
                         && let Ok(tc::PNode::Tuple(tl)) = self.tys.view().node(arg_tuple)
                         && let Ok(t_elems) = self.tys.view().list(tl)
                     {
@@ -2479,16 +5259,16 @@ impl<'a> InstDropEval<'a> {
                 }
                 Ok(tc::PNode::FnDef(fn_key, fn_args)) => {
                     let Some(fn_args_vec) = self.copy_own_list(fn_args) else { return Truth::Unknown };
-                    let Some(&arg_tuple) = args.get(1) else { return Truth::Unknown };
+                    let Some(&arg_tuple) = args.as_slice().get(1) else { return Truth::Unknown };
                     let Ok(tc::PNode::Tuple(tl)) = self.tys.view().node(arg_tuple) else { return Truth::Unknown };
                     let Some(t_elems) = self.copy_own_list(tl) else { return Truth::Unknown };
-                    let mut fn_inputs: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+                    let mut fn_inputs = Covariant::new(Vec::new(), self.alloc);
                     {
                         let Some(f) = r.store.fns.get(&fn_key) else { return Truth::Unknown };
                         let stys = r.store.tys.view();
                         for &inp in f.inputs.iter() {
                             match self.copy_from_table(stys, inp, Some(&fn_args_vec), 0, budget) {
-                                Some(t) => fn_inputs.push(t),
+                                Some(t) => with alloc = self.alloc { fn_inputs.push(t) },
                                 None => return Truth::Unknown,
                             }
                         }
@@ -2498,16 +5278,122 @@ impl<'a> InstDropEval<'a> {
                 _ => {}
             }
         }
-        match self.select_impl(r, langs, trait_, &args, norm_depth + 1, budget) {
+        if Some(trait_) == langs.copy {
+            match self.tys.view().node(self_ty) {
+                Ok(
+                    tc::PNode::Bool
+                    | tc::PNode::Char
+                    | tc::PNode::Int(_)
+                    | tc::PNode::Uint(_)
+                    | tc::PNode::Float(_)
+                    | tc::PNode::Never
+                    | tc::PNode::Ptr(..)
+                    | tc::PNode::Ref(tc::Mutbl::Not, _)
+                    | tc::PNode::FnDef(..)
+                    | tc::PNode::FnPtr(..)
+                    | tc::PNode::ConstValue { .. }
+                    | tc::PNode::ConstParam(_),
+                ) => return Truth::True,
+                Ok(
+                    tc::PNode::Ref(tc::Mutbl::Mut, _)
+                    | tc::PNode::Str
+                    | tc::PNode::Slice(_)
+                    | tc::PNode::Dynamic(_)
+                    | tc::PNode::Foreign(_),
+                ) => return Truth::False,
+                Ok(tc::PNode::Array(elem, _) | tc::PNode::Pat(elem, _)) => {
+                    return self.prove_trait(r, langs, trait_, &[elem], Some(&[]), norm_depth + 1, budget);
+                }
+                Ok(tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l)) => {
+                    let Some(elems) = self.copy_own_list(l) else { return Truth::Unknown };
+                    let mut any_unknown = false;
+                    let mut any_outlives_unproven = false;
+                    for &el in elems.iter() {
+                        match self.prove_trait(r, langs, trait_, &[el], Some(&[]), norm_depth + 1, budget) {
+                            Truth::True => {}
+                            Truth::TrueIfOutlives(_) => any_outlives_unproven = true,
+                            Truth::False => return Truth::False,
+                            Truth::OutlivesUnproven => any_outlives_unproven = true,
+                            Truth::Unknown => any_unknown = true,
+                        }
+                    }
+                    return if any_outlives_unproven {
+                        Truth::OutlivesUnproven
+                    } else if any_unknown {
+                        Truth::Unknown
+                    } else {
+                        Truth::True
+                    };
+                }
+                Ok(tc::PNode::Adt(..)) => {}
+                Ok(tc::PNode::Param(_)) => {
+                    return if self.strict_outlives { Truth::False } else { Truth::Unknown };
+                }
+                Ok(tc::PNode::Alias { trait_: at, name: an, args: al })
+                    if self.strict_outlives && !self.owner_clauses_incomplete && self.unread.is_none() && *budget > 0 =>
+                {
+                    // Already normalized via `normalize_deep` and checked against `owner_traits`
+                    // (which includes elaborated non-GAT associated type bounds). A non-GAT rigid
+                    // projection over a generic parameter (`O::Len`) not bounded by `Copy` is
+                    // definitively `!Copy` (`Truth::False`), reporting a real move error instead
+                    // of `Form::Bound`.
+                    if self.is_non_gat_assoc(r, at, an)
+                        && let Ok(list) = self.tys.view().list(al)
+                        && let Some(&a0) = list.first()
+                        && matches!(
+                            self.tys.view().node(a0),
+                            Ok(tc::PNode::Param(_) | tc::PNode::Alias { .. } | tc::PNode::Opaque(..) | tc::PNode::Dynamic(_))
+                        )
+                    {
+                        return Truth::False;
+                    }
+                    return Truth::Unknown;
+                }
+                Ok(_) | Err(_) => return Truth::Unknown,
+            }
+        }
+        let req = match req_regs {
+            Some(rr) => ReqRegs::Exact(rr),
+            None => ReqRegs::Unchecked,
+        };
+        match self.select_impl(r, langs, trait_, &args, req, norm_depth + 1, budget) {
             ImplMatch::Selected { .. } => Truth::True,
+            ImplMatch::SelectedIfOutlives { outlives, .. } => Truth::TrueIfOutlives(outlives),
             ImplMatch::None => Truth::False,
+            ImplMatch::OutlivesUnproven => Truth::OutlivesUnproven,
             ImplMatch::Unknown => Truth::Unknown,
         }
+    }
+
+    fn is_non_gat_assoc<'n, S: NamesSource<'n>>(&self, r: &Records<'_, 'n, S>, trait_: tc::ItemKey, name: tc::Name) -> bool {
+        let is_gat = r
+            .keys
+            .library_in(r.names, trait_)
+            .and_then(|lib| r.store.maps.assoc_generics.get(&(lib, name)).copied())
+            .unwrap_or(0)
+            > 0;
+        if is_gat {
+            return false;
+        }
+        let Some(a_item) = r
+            .store
+            .trait_defs
+            .probe(trait_)
+            .loaded()
+            .and_then(|def| def.assoc.iter().find(|a| a.name == name).map(|a| a.item))
+        else {
+            return false;
+        };
+        let reader = r.store.regions.reader(r.store.work_alloc());
+        let t_lts = if let Ok(p) = reader.lifetime_params(trait_) { Some(p.count()) } else { None };
+        let a_lts = if let Ok(p) = reader.lifetime_params(a_item) { Some(p.count()) } else { None };
+        t_lts.is_some() && t_lts == a_lts
     }
 
     fn is_known_sized<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
+        sized: Option<tc::ItemKey>,
         ty: tc::PTy,
         depth: u32,
         budget: &mut u32,
@@ -2531,11 +5417,20 @@ impl<'a> InstDropEval<'a> {
             | tc::PNode::ConstValue { .. }
             | tc::PNode::ConstParam(_) => Some(true),
             tc::PNode::Str | tc::PNode::Slice(_) | tc::PNode::Dynamic(_) | tc::PNode::Foreign(_) => Some(false),
-            tc::PNode::Pat(inner, _) => self.is_known_sized(r, inner, depth + 1, budget),
+            tc::PNode::Pat(inner, _) => self.is_known_sized(r, sized, inner, depth + 1, budget),
+            tc::PNode::Param(_) => {
+                if let Some(sz) = sized
+                    && self.owner_traits.iter().any(|(ot, oargs, _)| *ot == sz && oargs.as_slice() == [ty])
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
             tc::PNode::Tuple(l) | tc::PNode::Record(_, l) | tc::PNode::Union(l) => {
                 let elems = self.copy_own_list(l)?;
                 for &e in elems.iter() {
-                    if !self.is_known_sized(r, e, depth + 1, budget)? {
+                    if !self.is_known_sized(r, sized, e, depth + 1, budget)? {
                         return Some(false);
                     }
                 }
@@ -2545,12 +5440,11 @@ impl<'a> InstDropEval<'a> {
                 // The ADT's head not made is the body's refusal (before, a dropped `bool` and
                 // the row read as absent).
                 if !r.store.adts.contains_key(&adt) {
-                    const WHAT: &str = "an ADT proved `Sized` by its last field";
                     match r.keys.library_in(r.names, adt) {
                         Some(lib) => {
-                            super::noted(&mut self.unread, super::ensure_fact(r, adt, Want::Adt(lib), WHAT));
+                            super::noted(&mut self.unread, super::ensure_fact(r, adt, Want::Adt(lib), LAST_FIELD_SIZED_ADT));
                         }
-                        None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: adt, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                        None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: adt, why: AdtUnmade::NoLibraryKey, what: LAST_FIELD_SIZED_ADT }),
                     }
                 }
                 let args = self.copy_own_list(args_list)?;
@@ -2565,7 +5459,7 @@ impl<'a> InstDropEval<'a> {
                     let stys = r.store.tys.view();
                     self.copy_from_table(stys, last.ty, Some(&args), 0, budget)?
                 };
-                self.is_known_sized(r, last_field, depth + 1, budget)
+                self.is_known_sized(r, sized, last_field, depth + 1, budget)
             }
             _ => None,
         }
@@ -2652,10 +5546,10 @@ pub(super) fn adt_has_alias_field(tys: tc::PTys<'_>, fields: &[tc::Field]) -> bo
 /// `PNode::Alias` is not provably unnormalized in the body, while leaving sibling fields and
 /// provably unnormalized alias fields intact.
 pub(super) struct FieldAliasGuard<'a> {
-    owner_projs: Option<(AVec<'a, (tc::ItemKey, tc::Name)>, bool)>,
-    blanket_cache: AVec<'a, (tc::ItemKey, bool)>,
-    read_blankets: AVec<'a, (u128, u64)>,
-    read_supers: AVec<'a, (u128, u64)>,
+    owner_projs: Option<(Covariant<'a, Vec<(tc::ItemKey, tc::Name)>>, bool)>,
+    blanket_cache: Covariant<'a, Vec<(tc::ItemKey, bool)>>,
+    read_blankets: Covariant<'a, Vec<(u128, u64)>>,
+    read_supers: Covariant<'a, Vec<(u128, u64)>>,
     /// The first fact the guard could not read (a trait's members not made, a field type's
     /// node or list not read): the body's refusal ([`FieldAliasGuard::unread`]). The field is
     /// still suppressed, so nothing is read from a row the guard did not see whole.
@@ -2663,13 +5557,23 @@ pub(super) struct FieldAliasGuard<'a> {
     alloc: Alloc<'a>,
 }
 
+const FIELD_ALIAS_TRAIT: &str = "a trait whose projections a field alias may name";
+const FIELD_ALIAS_TYPE: &str = "a field type the alias guard walks";
+
+struct FieldAliases {
+    field_idx: u32,
+    start: usize,
+    len: usize,
+    incomplete: bool,
+}
+
 impl<'a> FieldAliasGuard<'a> {
     pub(super) fn new_in(alloc: Alloc<'a>) -> FieldAliasGuard<'a> {
         FieldAliasGuard {
             owner_projs: None,
-            blanket_cache: AVec::new_in(alloc),
-            read_blankets: AVec::new_in(alloc),
-            read_supers: AVec::new_in(alloc),
+            blanket_cache: Covariant::new(Vec::new(), alloc),
+            read_blankets: Covariant::new(Vec::new(), alloc),
+            read_supers: Covariant::new(Vec::new(), alloc),
             unread: None,
             alloc,
         }
@@ -2693,21 +5597,25 @@ impl<'a> FieldAliasGuard<'a> {
         &mut self,
         r: &mut Records<'_, 'n, S>,
         item: tc::ItemKey,
-        out: &mut AVec<'a, (tc::ItemKey, tc::Name)>,
+        out: &mut Covariant<'a, Vec<(tc::ItemKey, tc::Name)>>,
     ) -> bool {
-        let mut queue: AVec<'a, tc::ItemKey> = AVec::new_in(self.alloc);
-        let mut visited: AVec<'a, tc::ItemKey> = AVec::new_in(self.alloc);
+        let mut queue = Covariant::new(Vec::new(), self.alloc);
+        let mut visited = Covariant::new(Vec::new(), self.alloc);
         if let Some(preds) = r.store.preds.get(&item) {
             for c in preds.clauses.iter() {
                 match *c {
                     tc::PClause::Projection { trait_, name, .. } => {
                         if !out.iter().any(|&(t, n)| t == trait_ && n == name) {
-                            out.push((trait_, name));
+                            with alloc = self.alloc {
+                                out.push((trait_, name));
+                            }
                         }
                     }
                     tc::PClause::Trait { trait_, .. } => {
-                        if queue.scan_for(&trait_).is_none() {
-                            queue.push(trait_);
+                        if !queue.contains(&trait_) {
+                            with alloc = self.alloc {
+                                queue.push(trait_);
+                            }
                         }
                     }
                     _ => {}
@@ -2715,31 +5623,34 @@ impl<'a> FieldAliasGuard<'a> {
             }
         }
         let mut cursor = 0usize;
-        while let Some(&tr) = queue.get(cursor) {
+        while let Some(&tr) = queue.as_slice().get(cursor) {
             cursor += 1;
-            if visited.scan_for(&tr).is_some() {
+            if visited.contains(&tr) {
                 continue;
             }
             if visited.len() >= 64 {
                 return false;
             }
-            visited.push(tr);
+            with alloc = self.alloc {
+                visited.push(tr);
+            }
             // The trait's members not made is the body's refusal (before, a dropped `bool`;
             // the projections stay incomplete either way, so the fields are suppressed).
-            if !r.store.trait_defs.contains_key(&tr) {
-                const WHAT: &str = "a trait whose projections a field alias may name";
+            if matches!(r.store.trait_defs.probe(tr), crate::front2::heads::CacheHit::Unknown) {
                 match r.keys.library_in(r.names, tr) {
                     Some(lib) => {
-                        super::noted(&mut self.unread, super::ensure_fact(r, tr, Want::Members(lib), WHAT));
+                        super::noted(&mut self.unread, super::ensure_fact(r, tr, Want::Members(lib), FIELD_ALIAS_TRAIT));
                     }
-                    None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: tr, why: AdtUnmade::NoLibraryKey, what: WHAT }),
+                    None => super::note_unread(&mut self.unread, FactUnread::Unmade { item: tr, why: AdtUnmade::NoLibraryKey, what: FIELD_ALIAS_TRAIT }),
                 }
             }
-            let Some(def) = r.store.trait_defs.get(&tr) else {
+            let Some(def) = r.store.trait_defs.probe(tr).loaded() else {
                 if !self.read_supers.iter().any(|&(k, _)| k == tr.0) {
                     let mut h = tc::StableHasher::new("blaze-ladder front2 field alias super v1");
                     h.tag(0);
-                    self.read_supers.push((tr.0, h.finish()));
+                    with alloc = self.alloc {
+                        self.read_supers.push((tr.0, h.finish()));
+                    }
                 }
                 return false;
             };
@@ -2753,21 +5664,27 @@ impl<'a> FieldAliasGuard<'a> {
                         h.u128(pt.0);
                         h.u64(pn.0);
                         if !out.iter().any(|&(t, n)| t == pt && n == pn) {
-                            out.push((pt, pn));
+                            with alloc = self.alloc {
+                                out.push((pt, pn));
+                            }
                         }
                     }
                     tc::PClause::Trait { trait_: st, .. } => {
                         h.tag(2);
                         h.u128(st.0);
-                        if queue.scan_for(&st).is_none() {
-                            queue.push(st);
+                        if !queue.contains(&st) {
+                            with alloc = self.alloc {
+                                queue.push(st);
+                            }
                         }
                     }
                     _ => h.tag(0),
                 }
             }
             if !self.read_supers.iter().any(|&(k, _)| k == tr.0) {
-                self.read_supers.push((tr.0, h.finish()));
+                with alloc = self.alloc {
+                    self.read_supers.push((tr.0, h.finish()));
+                }
             }
         }
         true
@@ -2795,9 +5712,13 @@ impl<'a> FieldAliasGuard<'a> {
                     }
                 }
             }
-            self.read_blankets.push((trait_.0, h.finish()));
+            with alloc = self.alloc {
+                self.read_blankets.push((trait_.0, h.finish()));
+            }
         }
-        self.blanket_cache.push((trait_, no_blanket));
+        with alloc = self.alloc {
+            self.blanket_cache.push((trait_, no_blanket));
+        }
         no_blanket
     }
 
@@ -2812,44 +5733,42 @@ impl<'a> FieldAliasGuard<'a> {
         out: &mut AVec<'a, u32>,
     ) -> Option<(u32, u32)> {
         if self.owner_projs.is_none() {
-            let mut projs: AVec<'a, (tc::ItemKey, tc::Name)> = AVec::new_in(self.alloc);
+            let mut projs = Covariant::new(Vec::new(), self.alloc);
             let complete = self.collect_projs_from(r, owner, &mut projs);
             self.owner_projs = Some((projs, complete));
         }
-        let mut adt_projs: AVec<'a, (tc::ItemKey, tc::Name)> = AVec::new_in(self.alloc);
+        let mut adt_projs = Covariant::new(Vec::new(), self.alloc);
         let adt_complete = self.collect_projs_from(r, adt, &mut adt_projs);
 
         // Snapshot every instantiation `PNode::Adt(adt, inst_list)` appearing in `body_tys`.
-        let mut insts: AVec<'a, tc::List> = AVec::new_in(self.alloc);
+        let mut insts = Covariant::new(Vec::new(), self.alloc);
         for node in body_tys.nodes() {
             if let tc::PNode::Adt(k, args) = *node
                 && k == adt
             {
-                insts.push(args);
+                with alloc = self.alloc {
+                    insts.push(args);
+                }
             }
         }
 
         // Snapshot each field's `PNode::Alias` occurrences from `r.store.tys` before querying
         // `answer_impls` (which borrows `r` mutably).
-        struct FieldAliases {
-            field_idx: u32,
-            start: usize,
-            len: usize,
-            incomplete: bool,
-        }
-        let mut field_entries: AVec<'a, FieldAliases> = AVec::new_in(self.alloc);
-        let mut aliases: AVec<'a, (tc::ItemKey, tc::Name, Option<u32>)> = AVec::new_in(self.alloc);
+        let mut field_entries = Covariant::new(Vec::new(), self.alloc);
+        let mut aliases = Covariant::new(Vec::new(), self.alloc);
         {
             let Some(row) = BodyHeadFacts::new(&*r.store, r.names).adt(adt) else {
                 return None;
             };
             let stys = r.store.tys.view();
-            let mut stack: AVec<'a, tc::PTy> = AVec::new_in(self.alloc);
+            let mut stack = Covariant::new(Vec::new(), self.alloc);
             for (fi, f) in row.fields.iter().enumerate() {
                 let Ok(fi_u32) = u32::try_from(fi) else { continue };
                 let a_start = aliases.len();
                 stack.clear();
-                stack.push(f.ty);
+                with alloc = self.alloc {
+                    stack.push(f.ty);
+                }
                 let mut steps = 0u32;
                 let mut incomplete = false;
                 while let Some(ty) = stack.pop() {
@@ -2860,11 +5779,10 @@ impl<'a> FieldAliasGuard<'a> {
                     }
                     // A node or list not read: the body's refusal (`self.unread`), the field
                     // suppressed as incomplete (before, suppressed silently).
-                    const WHAT: &str = "a field type the alias guard walks";
                     let node = match stys.node(ty) {
                         Ok(node) => node,
                         Err(error) => {
-                            super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                            super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: FIELD_ALIAS_TYPE, error });
                             incomplete = true;
                             break;
                         }
@@ -2874,7 +5792,7 @@ impl<'a> FieldAliasGuard<'a> {
                             let es = match stys.list(args) {
                                 Ok(es) => es,
                                 Err(error) => {
-                                    super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                                    super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: FIELD_ALIAS_TYPE, error });
                                     incomplete = true;
                                     break;
                                 }
@@ -2883,14 +5801,18 @@ impl<'a> FieldAliasGuard<'a> {
                                 Ok(tc::PNode::Param(p)) => Some(p),
                                 _ => None,
                             });
-                            aliases.push((trait_, name, self_param));
-                            stack.extend_from_slice(es);
+                            with alloc = self.alloc {
+                                aliases.push((trait_, name, self_param));
+                            }
+                            with alloc = self.alloc {
+                                stack.extend_from_slice(es);
+                            }
                         }
                         tc::PNode::Ref(_, i)
                         | tc::PNode::Ptr(_, i)
                         | tc::PNode::Slice(i)
                         | tc::PNode::Array(i, _)
-                        | tc::PNode::Pat(i, _) => stack.push(i),
+                        | tc::PNode::Pat(i, _) => with alloc = self.alloc { stack.push(i) },
                         tc::PNode::Tuple(l)
                         | tc::PNode::Record(_, l)
                         | tc::PNode::Union(l)
@@ -2900,19 +5822,21 @@ impl<'a> FieldAliasGuard<'a> {
                         | tc::PNode::FnDef(_, l)
                         | tc::PNode::Opaque(_, l)
                         | tc::PNode::ExTrait(_, l) => match stys.list(l) {
-                            Ok(es) => stack.extend_from_slice(es),
+                            Ok(es) => with alloc = self.alloc { stack.extend_from_slice(es) },
                             Err(error) => {
-                                super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                                super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: FIELD_ALIAS_TYPE, error });
                                 incomplete = true;
                                 break;
                             }
                         },
                         tc::PNode::ExProj { args, term, .. } => {
-                            stack.push(term);
+                            with alloc = self.alloc {
+                                stack.push(term);
+                            }
                             match stys.list(args) {
-                                Ok(es) => stack.extend_from_slice(es),
+                                Ok(es) => with alloc = self.alloc { stack.extend_from_slice(es) },
                                 Err(error) => {
-                                    super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: WHAT, error });
+                                    super::note_unread(&mut self.unread, FactUnread::Table { item: Some(adt), what: FIELD_ALIAS_TYPE, error });
                                     incomplete = true;
                                     break;
                                 }
@@ -2923,7 +5847,9 @@ impl<'a> FieldAliasGuard<'a> {
                 }
                 let a_len = aliases.len() - a_start;
                 if a_len > 0 || incomplete {
-                    field_entries.push(FieldAliases { field_idx: fi_u32, start: a_start, len: a_len, incomplete });
+                    with alloc = self.alloc {
+                        field_entries.push(FieldAliases { field_idx: fi_u32, start: a_start, len: a_len, incomplete });
+                    }
                 }
             }
         }
@@ -3123,6 +6049,7 @@ fn hash_shape(h: &mut tc::StableHasher, shape: tc::Shape) {
             h.tag(10);
             h.tag(u8::from(m == tc::Mutbl::Mut));
         }
+        tc::Shape::OutRef => h.tag(25),
         tc::Shape::Ptr(m) => {
             h.tag(11);
             h.tag(u8::from(m == tc::Mutbl::Mut));
@@ -3167,7 +6094,7 @@ fn hash_shape(h: &mut tc::StableHasher, shape: tc::Shape) {
     }
 }
 
-fn hash_pty_structural(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHasher, budget: &mut u32, stack: &mut AVec<'_, tc::PTy>) {
+fn hash_pty_structural(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHasher, budget: &mut u32, stack: &mut Vec<tc::PTy>) using alloc: Alloc<'_> {
     stack.clear();
     stack.push(root);
     while let Some(ty) = stack.pop() {
@@ -3354,8 +6281,15 @@ mod field_row_tests {
     }
 
     fn row(t: &PortableTys<'_>, ty: tc::PTy, col: &[Region], lifetimes: u32) -> Result<std::vec::Vec<FieldRegion>, Unlaid> {
-        let mut out: AVec<'static, FieldRegion> = AVec::new_in(a());
-        field_row(t.view(), ty, &Toy, col, lifetimes, &mut out, a())?;
+        let alloc = a();
+        let mut out = Covariant::new(Vec::new(), alloc);
+        with alloc = alloc {
+            field_row(t.view(), ty, &Toy, col, lifetimes, |region| {
+                with alloc = alloc {
+                    out.push(region);
+                }
+            })?;
+        }
         Ok(out.iter().copied().collect())
     }
 

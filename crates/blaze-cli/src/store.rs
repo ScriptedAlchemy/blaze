@@ -13,8 +13,8 @@
 //! the request computes the record locally. That is not a fallback (remote-read.md, "Not
 //! fetched"): the local computation is the record's definition and the origin a cache of it.
 //!
-//! THE OLD HOME. The stand-in's folders (the home's `.blaze/v2/shared` and `.blaze/v2/own`, a
-//! checkout's `.blaze/v2/packs`) are an old form: looked for once (a root records the look),
+//! THE OLD HOME. The stand-in's folders (the home's `.blaze/shared` and `.blaze/own`, a
+//! checkout's `.blaze/packs`) are an old form: looked for once (a root records the look),
 //! reported by name ([`old_home`]), never read, migrated or deleted; their records are made
 //! again (rule 26).
 
@@ -71,8 +71,18 @@ pub(crate) mod take;
 pub(crate) mod scope_cache;
 mod scope_directory;
 
+/// Cross-worktree singleflight for remote/pack fetches (`fetch.<scope_hex16>.lock`).
+pub(crate) mod singleflight;
+
 /// `blaze store publish <folder> --signer <key file>`: a trusted builder's (D136).
 pub(crate) mod publish_command;
+
+/// Per-install 32-byte `0600` secret under `<BLAZE_HOME>/env-secret` for keying local env-var
+/// store digests against offline rainbow-table guessing (issue #1623).
+pub(crate) mod env_secret;
+
+/// Zero-tarball streaming Remote CAS (`BLZBLM01` + 1-RTT `BLZBAT01` + keyless OIDC delta push).
+pub(crate) mod remote_cas_client;
 
 /// Whether this blaze is a trusted builder's (CI's: blaze-cli's `publish` feature, D136): its
 /// store is opened as a trusted writer's, so a record every name of which is public (the
@@ -124,6 +134,12 @@ pub trait Store<'m> {
     fn contains(&mut self, cx: &Cx, key: Key) -> Result<bool, CliError> {
         Ok(self.get(cx, key)?.is_some())
     }
+    /// Batched remote prefetch: fetches any keys in `keys` absent locally from the configured
+    /// origin in chunks up to `Limits::PUBLISHED.keys_most` (4096) instead of 1 GET per key,
+    /// verifying and storing each found record locally. Returns the number of records fetched.
+    fn prefetch(&mut self, _cx: &Cx, _keys: &[Key]) -> Result<u32, CliError> {
+        Ok(0)
+    }
     /// Number of commits completed through this store so far (used to drop stale snapshots).
     fn commits(&self) -> u32 {
         0
@@ -142,6 +158,19 @@ pub trait Store<'m> {
     /// `bytes` at `key`. A key already held with equal bytes is left as it is (rule 25); other
     /// bytes are refused (rule 21).
     fn put(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError>;
+    /// Batched local-namespace put with precomputed CRC-32C checksums (`blaze_cas::plain::record_crc`).
+    /// Workers compute checksums in parallel; the store probes existing segments and commits in
+    /// parallel via `CxPar` when writing to the local namespace.
+    fn put_local_batch_with_crc(
+        &mut self,
+        cx: &Cx,
+        items: &[(Key, blaze_keyed::kind::Tag, &[u8], u32)],
+    ) -> Result<(), CliError> {
+        for &(key, _tag, bytes, _crc) in items {
+            self.put(cx, key, bytes)?;
+        }
+        Ok(())
+    }
     /// [`Store::put`] of the concatenation of `parts` (a record's head and payload), never
     /// joined first: the bytes go to the store from where their writer made them.
     fn put_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError>;
@@ -446,10 +475,10 @@ pub struct StoreKept {
 }
 
 /// blaze's folder in the user's home, made by the first file made in it.
-pub(crate) const HOME_FOLDER: &str = ".blaze";
+pub(crate) const HOME_FOLDER: &str = blaze_paths::ROOT;
 
 /// The stand-in's folders under blaze's folder in the home: an old home when either is there.
-pub(crate) const OLD_HOME: [&str; 2] = ["v2/shared", "v2/own"];
+pub(crate) const OLD_HOME: [&str; 2] = ["shared", "own"];
 /// The stand-in's forms under a checkout: its packs folder and its `last` pointer file (the
 /// last answer and leaf table are now a root of the one store, drive.md).
 /// Named from clean.rs's one list of a checkout's entries, so `blaze clean` removes them.
@@ -495,6 +524,8 @@ pub enum StoreFailure {
     /// A published set named by `--origin` could not be taken (store/take.rs): the command
     /// stops, and nothing is made in its place (rule 3).
     Take(take::TakeError),
+    /// The per-install `<BLAZE_HOME>/env-secret` file could not be loaded or created (issue #1623).
+    EnvSecret(env_secret::EnvSecretError),
 }
 
 /// A drive record's form, as [`record::open`](blaze_drive::record::open) reads it.
@@ -769,7 +800,11 @@ impl Clash {
 impl fmt::Display for StoreFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreFailure::NoHome => write!(f, "HOME is not set: blaze's one store is under the home's .blaze/{} (rule: store.rs)", plain_place::STORE_DIR),
+            StoreFailure::NoHome => write!(
+                f,
+                "BLAZE_HOME and HOME are not set: blaze's one store is under $BLAZE_HOME/{0} or $HOME/.blaze/{0} (rule: store.rs)",
+                plain_place::STORE_DIR
+            ),
             StoreFailure::OtherForms { most } => write!(
                 f,
                 "the home's .blaze/{} holds more than {most} stores of other forms; blaze lists at most {most} (rule 18): remove them with `blaze clean`",
@@ -785,6 +820,7 @@ impl fmt::Display for StoreFailure {
             }
             StoreFailure::Published(error) => write!(f, "{error}"),
             StoreFailure::Take(error) => write!(f, "{error}"),
+            StoreFailure::EnvSecret(error) => write!(f, "{error}"),
             StoreFailure::TwoValues { key, lent, clash } => {
                 write!(f, "the store under the home's .blaze/{}: two values under one key {key}: the record of ", plain_place::STORE_DIR)?;
                 clash.write_subject(f)?;
@@ -832,26 +868,144 @@ impl From<PlaceError> for CliError {
     }
 }
 
+/// Where blaze's `.blaze` home root lives, resolved at the command's edge (rule 75, rule 30):
+/// - [`HomeRoot::BlazeHome`]: explicit non-empty `$BLAZE_HOME`, used directly as the `.blaze` root
+///   (matching `docs/plan/design/caches.md` and `site/install.sh`).
+/// - [`HomeRoot::UserHome`]: user `$HOME` (`%USERPROFILE%` / `%LOCALAPPDATA%` on Windows),
+///   opening `<home>/.blaze`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HomeRoot<'a> {
+    BlazeHome(&'a str),
+    UserHome(&'a str),
+}
+
+impl<'a> HomeRoot<'a> {
+    /// Resolves the canonical `.blaze` root: non-empty `blaze_home` (`$BLAZE_HOME`) overrides
+    /// `user_home` (`$HOME`); otherwise falls back to `<user_home>/.blaze`.
+    pub fn resolve(blaze_home: Option<&'a str>, user_home: Option<&'a str>) -> Option<Self> {
+        if let Some(bh) = blaze_home.filter(|s| !s.is_empty()) {
+            return Some(Self::BlazeHome(bh));
+        }
+        user_home.filter(|s| !s.is_empty()).map(Self::UserHome)
+    }
+
+    /// Resolves the canonical `.blaze` root from the command's environment capability (rule 75):
+    /// `$BLAZE_HOME` first (when set and non-empty), else `user_home(env)` (`$HOME`).
+    pub fn from_env(env: Option<&'a bstd::env::Env>) -> Result<Option<Self>, CliError> {
+        if let Some(bh) = crate::blaze_home(env)? {
+            return Ok(Some(Self::BlazeHome(bh)));
+        }
+        Ok(crate::user_home(env)?.filter(|s| !s.is_empty()).map(Self::UserHome))
+    }
+
+    /// Splits this root into `(parent_abs, leaf_folder)` for `Fs::home` / `Fs::private_home`.
+    pub(crate) fn split_for_fs(self) -> Result<(&'a str, &'a str), bstd::fs::HomeError> {
+        match self {
+            HomeRoot::UserHome(home) => Ok((home, HOME_FOLDER)),
+            HomeRoot::BlazeHome(raw) => {
+                let refused = |why| bstd::fs::HomeError { home: raw.into(), why };
+                if blaze_paths::strip_absolute_prefix(raw).is_none() {
+                    return Err(refused(bstd::fs::HomeWhy::NotAbsolute));
+                }
+                let trimmed = raw.trim_end_matches(['/', '\\']);
+                let Some((parent, leaf)) = blaze_paths::split_parent(trimmed) else {
+                    return Err(refused(bstd::fs::HomeWhy::Dotted));
+                };
+                if leaf == "." || leaf == ".." {
+                    return Err(refused(bstd::fs::HomeWhy::Dotted));
+                }
+                let parent_root = if parent.is_empty() {
+                    "/"
+                } else if parent.len() == 2
+                    && parent.as_bytes()[0].is_ascii_alphabetic()
+                    && parent.as_bytes()[1] == b':'
+                {
+                    // Preserve Windows drive root separator (`C:\` or `C:/`) for `Fs::home`.
+                    &trimmed[..3]
+                } else {
+                    parent
+                };
+                Ok((parent_root, leaf))
+            }
+        }
+    }
+
+    /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`.
+    pub(crate) fn format_subpath<'f>(
+        self,
+        rel: &str,
+        frame: &'f bstd::mem::Frame,
+    ) -> blaze_own::String<&'f bstd::mem::Frame> {
+        match self {
+            HomeRoot::BlazeHome(bh) => bstd::mem::format_in!(frame, "{}/{rel}", bh.trim_end_matches(['/', '\\'])),
+            HomeRoot::UserHome(uh) => bstd::mem::format_in!(frame, "{}/{}/{rel}", uh.trim_end_matches(['/', '\\']), HOME_FOLDER),
+        }
+    }
+
+    /// Returns the user `$HOME` path when rooted under `$HOME/.blaze`, or `None` for `$BLAZE_HOME`.
+    pub(crate) fn user_home_dir(self) -> Option<&'a str> {
+        match self {
+            HomeRoot::UserHome(uh) => Some(uh),
+            HomeRoot::BlazeHome(_) => None,
+        }
+    }
+}
+
 /// blaze's folder in the home, passed in from the command's start (rule 75) and reached
 /// through the effect layer as a second tree ([`Fs::home`]), wherever it is.
 pub struct Home {
     dir: Dir<ReadWrite>,
     bg_gc: crate::gc::BgGc,
+    #[cfg(target_os = "macos")]
+    host_store_root: Option<std::path::PathBuf>,
 }
 
 impl Home {
-    /// From `HOME` as main.rs read it (absolute). No home is a typed refusal: the one store is
-    /// under it.
-    pub fn of(cx: &Cx, fs: &Fs, home: Option<&str>) -> Result<Home, CliError> {
-        let Some(home) = home else { return Err(CliError::Store(StoreFailure::NoHome)) };
-        match fs.home(cx, home, &Path::new(HOME_FOLDER)?) {
-            Ok(dir) => Ok(Home { dir, bg_gc: crate::gc::BgGc::None }),
+    /// Opens blaze's `.blaze` home directory: honors `$BLAZE_HOME` directly when set and non-empty
+    /// ([`HomeRoot::BlazeHome`]), otherwise falls back to `<HOME>/.blaze` ([`HomeRoot::UserHome`]).
+    /// No home is a typed refusal ([`StoreFailure::NoHome`]): the one store lives under it.
+    pub fn of(cx: &Cx, fs: &Fs, root: Option<HomeRoot<'_>>) -> Result<Home, CliError> {
+        let Some(root) = root else { return Err(CliError::Store(StoreFailure::NoHome)) };
+        let (parent, folder) = root.split_for_fs().map_err(|error| CliError::Store(StoreFailure::Home(error)))?;
+        match fs.private_home(cx, parent, &Path::new(folder)?) {
+            Ok(dir) => Ok(Home {
+                dir,
+                bg_gc: crate::gc::BgGc::None,
+                #[cfg(target_os = "macos")]
+                host_store_root: (!cx.is_simulated()).then(|| {
+                    let base = root.format_subpath(blaze_paths::home::names::STORE, cx.frame());
+                    std::path::PathBuf::from(base.as_str())
+                }),
+            }),
             Err(error) => Err(CliError::Store(StoreFailure::Home(error))),
         }
     }
 
+    /// Convenience for [`Home::of`] directly from the command's `Env` capability (`$BLAZE_HOME`
+    /// first, falling back to `$HOME/.blaze`).
+    pub fn of_env(cx: &Cx, fs: &Fs, env: Option<&bstd::env::Env>) -> Result<Home, CliError> {
+        Self::of(cx, fs, HomeRoot::from_env(env)?)
+    }
+
     pub fn dir(&self) -> &Dir<ReadWrite> {
         &self.dir
+    }
+
+    /// Loads or creates the per-install 32-byte `0600` secret under `<BLAZE_HOME>/env-secret`
+    /// (issue #1623).
+    pub fn load_env_secret(&self, cx: &Cx, rng: &mut bstd::rng::Rng, frame: &bstd::mem::Frame) -> Result<env_secret::EnvSecret, CliError> {
+        env_secret::load_or_create(cx, &self.dir, rng, frame).map_err(|err| CliError::Store(StoreFailure::EnvSecret(err)))
+    }
+
+    pub(crate) fn host_store_root(&self) -> Option<&std::path::Path> {
+        #[cfg(target_os = "macos")]
+        {
+            self.host_store_root.as_deref()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     }
 
     /// The command's store, opened lazily on the world's driver lent to [`plain_place::STORE_DIR`]
@@ -867,7 +1021,14 @@ impl Home {
     pub fn open_store(&self, settings: &Settings, facts: Facts, alloc: StoreAlloc) -> Result<Lent<bstd::io::LentDriver, StoreAlloc>, CliError> {
         let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
         let dir = driver.dir().share();
-        Ok(plain_place::open(driver, plain_place::config(dir, settings, facts, alloc), alloc)?)
+        let lent = plain_place::open_par_at(
+            driver,
+            self.host_store_root(),
+            plain_place::config(dir, settings, facts, alloc),
+            alloc,
+            &blaze_cas::plain::Serial,
+        )?;
+        Ok(lent)
     }
 
     /// Parallel twin of [`Home::open_store`]: verifies large earlier-boot segments through [`CxPar`].
@@ -875,7 +1036,14 @@ impl Home {
         let driver = self.dir.lend(&Path::new(plain_place::STORE_DIR)?);
         let dir = driver.dir().share();
         let par = CxPar::new(cx);
-        Ok(plain_place::open_par(driver, plain_place::config(dir, settings, facts, alloc), alloc, &par)?)
+        let lent = plain_place::open_par_at(
+            driver,
+            self.host_store_root(),
+            plain_place::config(dir, settings, facts, alloc),
+            alloc,
+            &par,
+        )?;
+        Ok(lent)
     }
 
     /// Opens the store with an explicit [`Liveness`] policy (used by `blaze gc` to sweep
@@ -885,9 +1053,11 @@ impl Home {
         let dir = driver.dir().share();
         let mut cfg = plain_place::config(dir, settings, facts, alloc);
         cfg.liveness = liveness;
-        Ok(plain_place::open(driver, cfg, alloc)?)
+        let lent = plain_place::open_par_at(driver, self.host_store_root(), cfg, alloc, &blaze_cas::plain::Serial)?;
+        Ok(lent)
     }
 }
+
 
 /// The old forms' folders, each reported by name once (one line a folder), never read, migrated
 /// or deleted. Looked for once in the home's life and once in each checkout's: the look is
@@ -1030,6 +1200,7 @@ pub struct CommandStore<'m, 'r, D: Driver, S: Sharing = ToolchainCrates> {
     toolchain_records: std::vec::Vec<Key, StoreAlloc>,
     remote: Option<Remote<'r>>,
     published_scopes: Option<scope_directory::Directory<'m>>,
+    remote_cas: Option<remote_cas_client::RemoteCasRef<'r>>,
     mapped_all: bool,
     /// The open's time, for the profile and `--stats`.
     open_ns: u64,
@@ -1064,7 +1235,7 @@ impl<'m, 'r, D: Driver> CommandStore<'m, 'r, D, ToolchainCrates> {
             err.line(cx, format_args!("blaze: the store under the home's .blaze/{} names {named} segments, past {most}: its compaction is behind", plain_place::STORE_DIR))?;
         }
         // A trusted builder's blaze writes the public class `PUBLIC` whoever calls ([`TRUSTED_BUILDER`]).
-        Ok(CommandStore { place: PlainPlace::new(lent, public_writer || TRUSTED_BUILDER), sharing: ToolchainCrates::new(), toolchain: std::vec::Vec::new_in(Global), toolchain_records: std::vec::Vec::new_in(*lent.alloc()), remote, published_scopes, mapped_all: false, open_ns })
+        Ok(CommandStore { place: PlainPlace::new(lent, public_writer || TRUSTED_BUILDER), sharing: ToolchainCrates::new(), toolchain: std::vec::Vec::new_in(Global), toolchain_records: std::vec::Vec::new_in(*lent.alloc()), remote, published_scopes, remote_cas: None, mapped_all: false, open_ns })
     }
 }
 
@@ -1076,6 +1247,8 @@ pub type CommandLent = Lent<bstd::io::LentDriver, StoreAlloc>;
 pub struct Opened {
     pub home: Home,
     pub lent: CommandLent,
+    /// Per-install 32-byte `0600` secret loaded once from `<BLAZE_HOME>/env-secret` (issue #1623).
+    pub env_secret: env_secret::EnvSecret,
     /// The open's nanoseconds (the profile's `store open` line).
     pub open_ns: u64,
 }
@@ -1091,7 +1264,7 @@ pub fn open_for_command(
     fs: &bstd::fs::Fs,
     host: &bstd::host::Host,
     rng: &mut bstd::rng::Rng,
-    home_str: Option<&str>,
+    home_root: Option<HomeRoot<'_>>,
     max_store_bytes: Option<u64>,
     checkout_root: &Dir<ReadWrite>,
     checkout: &str,
@@ -1099,8 +1272,9 @@ pub fn open_for_command(
     err: &Out,
     heap: &'static blaze_own::Heap,
 ) -> Result<Opened, CliError> {
-    let mut home = Home::of(cx, fs, home_str)?;
-    home.bg_gc = crate::gc::BgGc::detached(cx, host, home_str, max_store_bytes, heap.alloc());
+    let mut home = Home::of(cx, fs, home_root)?;
+    let env_secret = home.load_env_secret(cx, rng, cx.frame())?;
+    home.bg_gc = crate::gc::BgGc::detached(cx, host, home_root, max_store_bytes, heap.alloc());
     let boot = boot_or_said(cx, host, err)?;
     let nonce = nonce(rng);
     let ns = |clock: &Clock| u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
@@ -1116,7 +1290,7 @@ pub fn open_for_command(
     old_home(cx, &home, checkout_root, checkout, &lent, err)?;
     // Stores of other forms beside this blaze's (D160): said once, never read.
     plain_place::forms::note_once(cx, &home.dir, &lent, err)?;
-    Ok(Opened { home, lent, open_ns })
+    Ok(Opened { home, lent, env_secret, open_ns })
 }
 
 /// The store's boot fact ([`Facts::boot`]) of the machine's boot: its first 8 bytes. A power
@@ -1315,7 +1489,38 @@ pub(crate) fn draw_nonce(rng: &mut bstd::rng::Rng, plant: NoncePlant) -> u64 {
     }
 }
 
-impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
+impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
+    /// Attaches a live streaming Remote CAS handle (`--remote-cache` / `BLAZE_REMOTE_CACHE`) to
+    /// hydrate local misses (respecting the `BLZBLM01` Bloom Have-Index) and track delta puts.
+    pub(crate) fn set_remote_cas(
+        &mut self,
+        remote_cas: Option<remote_cas_client::RemoteCasRef<'r>>,
+    ) {
+        self.remote_cas = remote_cas;
+    }
+
+    /// Returns `true` when a live streaming Remote CAS session is attached to this store.
+    #[inline]
+    pub(crate) fn has_remote_cas(&self) -> bool {
+        self.remote_cas.is_some()
+    }
+
+    fn note_remote_cas_produced(&self, key: Key, parts: &[&[u8]]) {
+        let Some(remote_cas) = self.remote_cas else {
+            return;
+        };
+        let mut hasher = blaze_ids::b3::Hasher::new();
+        let mut byte_len = 0u64;
+        for part in parts {
+            hasher.update(part);
+            byte_len = byte_len.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
+        }
+        let digest = hasher.finalize();
+        if digest == key.0.0 {
+            remote_cas.note_produced(key.0.0, byte_len);
+        }
+    }
+
     /// The keys the root `name` names, in place (32 bytes each, in order): `None` when there
     /// is no root of that name (engine_answer.rs reads the engine's stored answer by it).
     pub fn named(&self, name: &str) -> Result<Option<&'m [u8]>, CliError> {
@@ -1353,52 +1558,156 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
         self.mapped_all
     }
 
-    /// Fetches `key` from `self.remote` (if configured), writes it into `self.place`, and
-    /// optionally copies the fetched bytes into `into` without lending from the arena.
-    fn fetch_remote(&mut self, cx: &Cx, key: Key, into: Option<&mut Bytes>) -> Result<bool, CliError> {
-        let Some(remote) = &mut self.remote else { return Ok(false) };
-        let began = remote.now_ns();
-        let clock = remote.clock.clone();
-        let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
-        // A batch of one key: the request asks one record at a time (blaze-drive's `Get`).
-        // `BatchError` is only a batch past `keys_most` or one begun mid-batch: neither can be.
-        let fetched = match &remote.named.at {
-            OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, core::slice::from_ref(&key.0), remote.alloc),
-            OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, core::slice::from_ref(&key.0), remote.alloc),
-        };
-        fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
-        let found = match remote.reader.answer(0) {
-            Answer::Found { tag, .. } => {
-                let bytes = remote.reader.found(0).unwrap_or(&[]);
-                if let Some(into) = into {
-                    into.try_extend(bytes).map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
+    /// Fetches `key` from `self.remote` or `self.remote_cas` (if configured), writes it into
+    /// `self.place`, and optionally copies the fetched bytes into `into` without lending from the arena.
+    fn fetch_remote(&mut self, cx: &Cx, key: Key, mut into: Option<&mut Bytes>) -> Result<bool, CliError> {
+        if let Some(remote) = &mut self.remote {
+            let began = remote.now_ns();
+            let clock = remote.clock.clone();
+            let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
+            // A batch of one key: the request asks one record at a time (blaze-drive's `Get`).
+            // `BatchError` is only a batch past `keys_most` or one begun mid-batch: neither can be.
+            let fetched = match &remote.named.at {
+                OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, core::slice::from_ref(&key.0), remote.alloc),
+                OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, core::slice::from_ref(&key.0), remote.alloc),
+            };
+            fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
+            let found = match remote.reader.answer(0) {
+                Answer::Found { tag, .. } => {
+                    let bytes = remote.reader.found(0).unwrap_or(&[]);
+                    if let Some(ref mut buf) = into {
+                        buf.try_extend(bytes).map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
+                    }
+                    // Verified once, by the read machine, up from the signed head; then kept as this
+                    // home's own record (`LOCAL`, its own tag), so the next lookup is a local hit
+                    // that checks nothing again.
+                    self.place.put_record(key, false, tag, bytes)?;
+                    remote.kept += 1;
+                    remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    // The set's floor rises to the head just taken, once a command (the rollback
+                    // rule: blaze-remote published/set.rs).
+                    if let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
+                        && head.generation > set.seen
+                    {
+                        published::keep_floor(
+                            &mut self.place,
+                            &set.id,
+                            published::Seen { generation: head.generation, taken: None, asked_wall_ns: clock.wall().as_ns() },
+                        )?;
+                        remote.floored = true;
+                    }
+                    true
                 }
-                // Verified once, by the read machine, up from the signed head; then kept as this
-                // home's own record (`LOCAL`, its own tag), so the next lookup is a local hit
-                // that checks nothing again.
-                self.place.put_record(key, false, tag, bytes)?;
-                remote.kept += 1;
-                remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                // The authenticated head raises the rollback floor. An individual record
-                // carries no receipt for the rest of that generation.
-                if let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
+                Answer::Absent | Answer::Pending => false,
+                Answer::Unfetched(why) => {
+                    remote.say(cx, key, &why)?;
+                    false
+                }
+            };
+            remote.spent_ns += remote.now_ns().saturating_sub(began);
+            if found {
+                return Ok(true);
+            }
+        }
+        if let Some(remote_cas) = self.remote_cas {
+            let now_ms = self.place.lent().wall_ns() / 1_000_000;
+            let mut sink = remote_cas_client::LentCasRecordSink::new(self.place.lent());
+            if remote_cas.pull_miss(key.0.0, &mut sink, now_ms)? {
+                if let Some(buf) = into
+                    && let Some(copied) = self.place.with_bytes(key, |bytes| buf.try_extend(bytes))?
+                {
+                    copied.map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Batched remote prefetch: filters out already-local keys, deduplicates, chunks into
+    /// batches of up to `Limits::PUBLISHED.keys_most` (4096), fetches each chunk in a single
+    /// `blaze_remote::read::fetch` call (and/or 1-RTT `BLZBAT01` Remote CAS batch respecting
+    /// `BLZBLM01`), verifies and stores each found record locally, and updates remote counters
+    /// and rollback floor. Returns the number of newly fetched records.
+    pub fn prefetch_remote(&mut self, cx: &Cx, keys: &[Key]) -> Result<u32, CliError> {
+        if (self.remote.is_none() && self.remote_cas.is_none()) || keys.is_empty() {
+            return Ok(0);
+        }
+        let _cx = cx.span("store: batched remote prefetch");
+        let alloc = *self.place.lent().alloc();
+        let mut missing: std::vec::Vec<ContentId, StoreAlloc> = std::vec::Vec::with_capacity_in(keys.len(), alloc);
+        for &key in keys {
+            if !self.place.contains(key)? {
+                missing.push(key.0);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        missing.sort_unstable();
+        missing.dedup();
+
+        let chunk_cap = usize::try_from(Limits::PUBLISHED.keys_most).unwrap_or(4096).max(1);
+        let mut fetched_total: u32 = 0;
+
+        if self.remote.is_some() {
+            for chunk in missing.chunks(chunk_cap) {
+                let Some(remote) = &mut self.remote else { break };
+                let began = remote.now_ns();
+                let clock = remote.clock.clone();
+                let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
+                let fetched = match &remote.named.at {
+                    OriginAt::Folder(folder) => fetch(&mut remote.reader, &mut FolderOrigin { cx, folder }, &mut now, chunk, remote.alloc),
+                    OriginAt::Http(at) => fetch(&mut remote.reader, &mut HttpOrigin::new(cx, at, &clock), &mut now, chunk, remote.alloc),
+                };
+                fetched.map_err(|error| CliError::Remote(RemoteError::Batch(error)))?;
+
+                let mut any_found = false;
+                for (idx, &id) in chunk.iter().enumerate() {
+                    match remote.reader.answer(idx) {
+                        Answer::Found { tag, .. } => {
+                            let bytes = remote.reader.found(idx).unwrap_or(&[]);
+                            self.place.put_record(Key(id), false, tag, bytes)?;
+                            remote.kept += 1;
+                            remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                            fetched_total = fetched_total.saturating_add(1);
+                            any_found = true;
+                        }
+                        Answer::Absent | Answer::Pending => {}
+                        Answer::Unfetched(why) => {
+                            remote.say(cx, Key(id), &why)?;
+                        }
+                    }
+                }
+                if any_found
+                    && let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
                     && head.generation > set.seen
                 {
-                    published::keep_floor(&mut self.place, &set.id, published::Seen { generation: head.generation, taken: None })?;
+                    published::keep_floor(
+                        &mut self.place,
+                        &set.id,
+                        published::Seen { generation: head.generation, taken: None, asked_wall_ns: clock.wall().as_ns() },
+                    )?;
                     remote.floored = true;
                 }
-                true
+                remote.spent_ns += remote.now_ns().saturating_sub(began);
             }
-            Answer::Absent | Answer::Pending => false,
-            Answer::Unfetched(why) => {
-                remote.say(cx, key, &why)?;
-                false
-            }
-        };
-        if let Some(remote) = &mut self.remote {
-            remote.spent_ns += remote.now_ns().saturating_sub(began);
         }
-        Ok(found)
+        if let Some(remote_cas) = self.remote_cas {
+            let mut cas_keys: std::vec::Vec<[u8; 32], StoreAlloc> = std::vec::Vec::with_capacity_in(missing.len(), alloc);
+            for &id in missing.iter() {
+                if !self.place.contains(Key(id))? {
+                    cas_keys.push(id.0);
+                }
+            }
+            if !cas_keys.is_empty() {
+                let now_ms = self.place.lent().wall_ns() / 1_000_000;
+                let mut sink = remote_cas_client::LentCasRecordSink::new(self.place.lent());
+                let pulled = remote_cas.pull_misses(cas_keys.as_slice(), &mut sink, now_ms)?;
+                fetched_total = fetched_total.saturating_add(pulled);
+            }
+        }
+        Ok(fetched_total)
     }
 
     /// A `Send + Sync` read-only snapshot of the records committed now (blaze-cas
@@ -1468,7 +1777,10 @@ impl<'m, D: Driver, S: Sharing> CommandStore<'m, '_, D, S> {
     pub fn put_local(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
         let par = CxPar::new(cx);
         match self.place.put_parts_par(key, false, &[bytes], &par) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.note_remote_cas_produced(key, &[bytes]);
+                Ok(())
+            }
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
                 let clash = Clash::of(held.map(|held| held.bytes), bytes);
@@ -1504,7 +1816,7 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
 
     fn commit_for_body_reads(&mut self) -> Result<SharedSnapshot, CliError> {
         self.commit_puts()?;
-        self.snapshot()?.ok_or(CliError::Text { what: "the committed body round has no store snapshot" })
+        self.snapshot()?.ok_or_else(|| CliError::Text { what: "the committed body round has no store snapshot" })
     }
 
     fn snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
@@ -1610,6 +1922,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         self.fetch_remote(cx, key, None)
     }
 
+    fn prefetch(&mut self, cx: &Cx, keys: &[Key]) -> Result<u32, CliError> {
+        self.prefetch_remote(cx, keys)
+    }
+
     fn commits(&self) -> u32 {
         self.place.commits()
     }
@@ -1626,11 +1942,51 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         self.put_parts(cx, key, &[bytes])
     }
 
+    fn put_local_batch_with_crc(
+        &mut self,
+        cx: &Cx,
+        items: &[(Key, blaze_keyed::kind::Tag, &[u8], u32)],
+    ) -> Result<(), CliError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if self.place.is_public_writer() {
+            for &(key, _tag, bytes, _crc) in items {
+                self.put(cx, key, bytes)?;
+            }
+            return Ok(());
+        }
+        let par = CxPar::new(cx);
+        let mut batch: blaze_own::Vec<(blaze_cas::Key, blaze_keyed::kind::Tag, &[u8], u32), _> =
+            blaze_own::Vec::with_capacity_in(items.len(), *self.place.lent().alloc());
+        for &(key, tag, bytes, crc) in items {
+            batch.push((blaze_cas::Key(key.0), tag, bytes, crc));
+        }
+        match PlainPlace::put_local_batch_with_crc_par(self.place.lent(), batch.as_slice(), &par) {
+            Ok(_) => {
+                for &(key, _tag, bytes, _crc) in items {
+                    self.note_remote_cas_produced(key, &[bytes]);
+                }
+                Ok(())
+            }
+            Err((idx, PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. }))) => {
+                let (key, _tag, bytes, _crc) = items[idx];
+                let held = self.place.get(key)?;
+                let clash = Clash::of(held.map(|held| held.bytes), bytes);
+                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
+            }
+            Err((_idx, error)) => Err(error.into()),
+        }
+    }
+
     fn put_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {
         let public = self.place.is_public_writer() && self.sharing.all_names_public(parts);
         let par = CxPar::new(cx);
         match self.place.put_parts_par(key, public, parts, &par) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.note_remote_cas_produced(key, parts);
+                Ok(())
+            }
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
                 // A refusal alone joins the parts, to name the first differing byte.
@@ -1649,7 +2005,12 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         let public = self.place.is_public_writer() && self.sharing.all_names_public(owner);
         let par = CxPar::new(cx);
         match self.place.put_record_par(key, public, tag, bytes, &par) {
-            Ok(put) => Ok(put),
+            Ok(put) => {
+                if put == blaze_keyed::store::Put::Written {
+                    self.note_remote_cas_produced(key, &[bytes]);
+                }
+                Ok(put)
+            }
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
                 let clash = Clash::of(held.map(|held| held.bytes), bytes);
@@ -1791,6 +2152,55 @@ impl HeadCheck for OneKey {
 }
 
 impl NamedOrigin {
+    /// Reads a signed index entry without writing it into the command store.
+    /// The caller checks the record's domain format before it can persist the bytes.
+    pub(crate) fn read_verified(
+        &self,
+        cx: &Cx,
+        clock: &Clock,
+        key: ContentId,
+        alloc: Alloc<'_>,
+        accept: impl FnOnce(blaze_keyed::kind::Tag, &[u8]) -> Result<(), &'static str>,
+    ) -> Result<bool, &'static str> {
+        let mut reader = Reader::new_in(Namespace::PUBLIC, &self.check, Limits::PUBLISHED, alloc);
+        let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
+        match &self.at {
+            OriginAt::Folder(folder) => fetch(&mut reader, &mut FolderOrigin { cx, folder }, &mut now, &[key], alloc),
+            OriginAt::Http(at) => fetch(&mut reader, &mut HttpOrigin::new(cx, at, clock), &mut now, &[key], alloc),
+        }
+        .map_err(|_| "fleet cache batch failed")?;
+        match reader.answer(0) {
+            Answer::Found { tag, .. } => {
+                let bytes = reader.found(0).ok_or("fleet cache response lost its verified bytes")?;
+                accept(tag, bytes)?;
+                Ok(true)
+            }
+            Answer::Absent | Answer::Unfetched(Unfetched::Origin { object: Object::Head | Object::Prefix, error: OriginError::Missing }) => Ok(false),
+            _ => Err("fleet cache refused the signed record"),
+        }
+    }
+
+    /// The origin the arguments name (main.rs reads them): `--origin` and `--origin-key`
+    /// together or neither. What it keeps for the command (its ledger, an `https://` origin's
+    /// client) is on `heap`, the process's heap `main` was handed.
+    pub fn of(cx: &Cx, fs: &Fs, net: Option<&Net>, folder: Option<&str>, key: Option<&str>, heap: &'static blaze_own::Heap) -> Result<Option<NamedOrigin>, CliError> {
+    let tls = blaze_core::trust::Places::default();
+        match (folder, key) {
+            (None, None) => Ok(None),
+            (Some(folder), Some(key)) => {
+                let key = PublicKey::from_hex(key).ok_or_else(|| CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?;
+                let at = if folder.starts_with("https://") || folder.starts_with("http://") {
+                    let net = net.ok_or_else(|| CliError::Usage("--origin http(s)://: this host offers no network"))?;
+                    OriginAt::Http(HttpAt::of(folder, net, blaze_core::trust::Places::default(), heap)?)
+                } else {
+                    OriginAt::Folder(fs.open_dir(cx, &Path::new(folder)?)?)
+                };
+                Ok(Some(NamedOrigin { at, check: OneKey { keys: [key], set: None, ledger: Ledger::new(heap.alloc()) }, scope_index: None }))
+            }
+            _ => Err(CliError::Usage("--origin and --origin-key are named together")),
+        }
+    }
+
     /// The published set `set` of the origin `origin`: its folder `public/<toolchain>/<target>`
     /// beneath a folder, or that path joined to an `http://` / `https://` base (each object then
     /// one ranged GET of `<base>/public/<toolchain>/<target>/<name>`). Believed when its head is
@@ -1811,11 +2221,11 @@ impl NamedOrigin {
         heap: &'static blaze_own::Heap,
     ) -> Result<NamedOrigin, CliError> {
         let named = match key {
-            Some(key) => Some(PublicKey::from_hex(key).ok_or(CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?),
+            Some(key) => Some(PublicKey::from_hex(key).ok_or_else(|| CliError::Usage("--origin-key is not 64 hex digits (an Ed25519 public key)"))?),
             None => None,
         };
         let at = if origin.starts_with("https://") || origin.starts_with("http://") {
-            let net = net.ok_or(CliError::Usage("--origin http(s)://: this host offers no network"))?;
+            let net = net.ok_or_else(|| CliError::Usage("--origin http(s)://: this host offers no network"))?;
             let [public, toolchain, target] = set.dir();
             // Each part a checked set name (`[0-9a-z._-]`): nothing joined here leaves the base.
             let joined = bstd::mem::format_in!(cx.frame(), "{}/{}/{}/{}", origin.trim_end_matches('/'), public, toolchain, target);
@@ -1903,7 +2313,7 @@ impl HttpAt {
         let trimmed = base.trim_end_matches('/');
         let is_https = trimmed.starts_with("https://");
         let parsed = Url::parse(trimmed).map_err(|_| CliError::Usage("--origin http(s)://: not a URL"))?;
-        let origin = parsed.origin().ok_or(CliError::Usage("--origin http(s)://: the URL names no host"))?;
+        let origin = parsed.origin().ok_or_else(|| CliError::Usage("--origin http(s)://: the URL names no host"))?;
         // clone: the origin's address, a refcount.
         let net = net.connect_only(&Addr::Tcp(origin.at().clone()));
         #[cfg(not(feature = "fetch"))]
@@ -2359,7 +2769,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
 
         // 1. Put a record and run `after_answer_printed`: housekeeping is not due, so `slices == 0`
         //    -> commits in 1 flip with 0 barriers/seals!
@@ -2450,7 +2860,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).map_err(harness("home"))?;
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).map_err(harness("home"))?;
 
         let lent = home.open_store(&durable, Facts { boot: Some(1), nonce: 85 }, heap.alloc()).map_err(harness("open durable"))?;
         if plant == DurablePlant::BarriersOnly {
@@ -2479,7 +2889,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
 
         let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 87 }, heap.alloc()).expect("open");
         assert!(!lent.has_root(plain_place::forms::OTHER_FORMS_LOOKED));
@@ -2552,7 +2962,7 @@ mod after_answer_commit_tests {
         let clock = io.need_clock().expect("clock");
         let err = io.need_err().expect("err");
         let heap = blaze_own::testing::heap();
-        let home = Home::of(&cx, &fs, Some("/h")).expect("home");
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/h"))).expect("home");
         let lent = home.open_store_par(&cx, &Settings::default(), Facts { boot: Some(1), nonce: 91 }, heap.alloc()).expect("open_store_par");
         let k = Key(ContentId::of("cx_par snapshot demand key", b"v1"));
         lent.put(&blaze_cas::Key(k.0), blaze_keyed::kind::Namespace::LOCAL, blaze_keyed::kind::ReservedTag::Drive.tag(), b"payload")
@@ -2565,5 +2975,199 @@ mod after_answer_commit_tests {
         let got = snap.expansion_get(k).expect("expansion_get").expect("present");
         assert_eq!(got, b"payload");
         assert_eq!(snap.expansion_demands(), 1);
+    }
+
+    #[test]
+    fn prefetch_remote_batches_missing_keys_and_skips_local_hits() {
+        let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+
+        // 1. Seed a trusted publisher home and publish 8 records into a folder origin.
+        let tc = blaze_toolchain::ToolchainId([0x77; 32]);
+        let ci_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/ci"))).expect("ci home");
+        let ci_settings = Settings { trusted_writer: true, ..Settings::default() };
+        let ci_lent = ci_home.open_store(&ci_settings, Facts { boot: Some(1), nonce: 9301 }, heap.alloc()).expect("ci store");
+        let mut ci_place = PlainPlace::new(&ci_lent, true);
+        let mut keys = std::vec::Vec::new();
+        let mut made = std::vec::Vec::new();
+        for i in 0u32..8 {
+            let k = Key(ContentId::of("prefetch test key", &i.to_le_bytes()));
+            let payload = format!("record-payload-{i:04}");
+            ci_place.put_record(k, true, blaze_keyed::kind::ReservedTag::Drive.tag(), payload.as_bytes()).expect("ci put");
+            keys.push((k, payload));
+            made.push(blaze_cas::Key(k.0));
+        }
+        made.sort_unstable();
+        roots::keep_toolchain(&ci_lent, tc, &made, &[]).expect("keep_toolchain");
+        ci_place.commit().expect("ci commit");
+
+        let signer = blaze_remote::Signer::from_seed(&[0x42u8; 32]);
+        let root_path = Path::new("origin").expect("origin path");
+        let origin_root = fs.root().make_dir_synced(&cx, &root_path).expect("origin dir");
+        let mut walked = std::vec::Vec::new_in(*ci_lent.alloc());
+        published::walk_toolchain(&ci_lent, tc, &mut walked).expect("walk_toolchain");
+        let hex = tc.hex();
+        let set = published_e2e_tests::set_name(&hex);
+        let dir = published::folder::set_dir(&cx, &origin_root, &set).expect("set_dir");
+        let plan = published::folder::plan(&cx, &dir, &set, &walked, &signer, heap.alloc()).expect("plan");
+        published::folder::write(&cx, &dir, &plan, published::folder::Order::HeadLast, usize::MAX).expect("write");
+
+        // 2. Open a fresh developer home with 1 key already local and 7 remote-only.
+        let dev_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/dev"))).expect("dev home");
+        let dev_lent = dev_home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9302 }, heap.alloc()).expect("dev store");
+        let pub_hex = signer.public().to_string();
+        let origin = NamedOrigin::published(&cx, &fs, None, "origin", Some(pub_hex.as_str()), blaze_core::trust::Places::default(), set, &dev_lent, heap).expect("published origin");
+        let mut store = CommandStore::new(&cx, &dev_lent, false, 0, Some(&origin), clock, &err, heap.alloc()).expect("dev cmd store");
+        store.put_local(&cx, keys[0].0, keys[0].1.as_bytes()).expect("pre-seed local key 0");
+
+        // 3. Prefetch all 8 keys (including duplicates) in ONE batched call!
+        let mut ask: std::vec::Vec<Key> = keys.iter().map(|(k, _)| *k).collect();
+        ask.push(keys[1].0);
+        ask.push(keys[2].0);
+        let fetched = store.prefetch(&cx, &ask).expect("prefetch");
+        assert_eq!(fetched, 7, "only the 7 missing keys fetched; local key 0 and duplicates skipped");
+        let report_after = store.remote.as_ref().expect("remote").reader.report();
+        assert_eq!(report_after.keys, 7, "reader asked for exact 7 deduplicated missing keys");
+        assert_eq!(report_after.found, 7, "all 7 fetched in batched read");
+
+        // 4. Subsequent Store::get for every key is a local hit (0 additional remote asks).
+        let asks_before_gets = report_after.asks;
+        for (k, expected) in &keys {
+            let held = store.get(&cx, *k).expect("get").expect("present locally");
+            assert_eq!(held.bytes, expected.as_bytes());
+        }
+        assert_eq!(store.remote.as_ref().expect("remote").reader.report().asks, asks_before_gets, "0 extra remote asks after prefetch");
+    }
+
+    #[test]
+    fn blaze_home_overrides_user_home_and_falls_back_when_unset_or_empty() {
+        let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let clock = io.need_clock().expect("clock");
+        let err = io.need_err().expect("err");
+        let heap = blaze_own::testing::heap();
+
+        // 1. Non-empty `BLAZE_HOME` overrides `$HOME/.blaze` and uses `$BLAZE_HOME` directly.
+        let vars_override = bstd::env::Vars::from_pairs_in(
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "/isolated/custom-blaze/")],
+            heap.shared(),
+        );
+        let env_override = bstd::env::Env::from_vars(vars_override);
+        let resolved = HomeRoot::from_env(Some(&env_override)).expect("resolve env");
+        assert!(resolved == Some(HomeRoot::BlazeHome("/isolated/custom-blaze/")));
+        let blaze_home = Home::of_env(&cx, &fs, Some(&env_override)).expect("open BLAZE_HOME");
+        let lent = blaze_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9701 }, heap.alloc())
+            .expect("open store under BLAZE_HOME");
+        let k = Key(ContentId::of("blaze_home override key", b"v1"));
+        lent.put(
+            &blaze_cas::Key(k.0),
+            blaze_keyed::kind::Namespace::LOCAL,
+            blaze_keyed::kind::ReservedTag::Drive.tag(),
+            b"from-blaze-home",
+        )
+        .expect("put");
+        after_answer_printed(&cx, lent, &blaze_home, false, &clock, &err).expect("commit");
+
+        // Store lives directly at `<BLAZE_HOME>/<STORE_DIR>` (NOT `<BLAZE_HOME>/.blaze/...`),
+        // and `$HOME/.blaze` was never created.
+        let direct_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/{}/head", plain_place::STORE_DIR);
+        let nested_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/.blaze/{}/head", plain_place::STORE_DIR);
+        let fallback_head = bstd::mem::format_in!(cx.frame(), "user-home/.blaze/{}/head", plain_place::STORE_DIR);
+        assert!(
+            fs.root().stat(&cx, &Path::new(direct_head.as_str()).expect("direct path")).expect("stat").is_some(),
+            "store head must be written directly under BLAZE_HOME ({})", direct_head.as_str()
+        );
+        assert!(
+            fs.root().stat(&cx, &Path::new(nested_head.as_str()).expect("nested path")).expect("stat").is_none(),
+            "BLAZE_HOME must NOT nest an extra `.blaze/` directory"
+        );
+        assert!(
+            fs.root().stat(&cx, &Path::new(fallback_head.as_str()).expect("fallback path")).expect("stat").is_none(),
+            "$HOME/.blaze must remain untouched when BLAZE_HOME is set"
+        );
+
+        // Top-level absolute `BLAZE_HOME` (`/top-blaze`) opens cleanly with parent `/`.
+        let top_home = Home::of(&cx, &fs, Some(HomeRoot::BlazeHome("/top-blaze"))).expect("top-level BLAZE_HOME");
+        let top_lent = top_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9702 }, heap.alloc())
+            .expect("open top store");
+        top_lent
+            .put(
+                &blaze_cas::Key(k.0),
+                blaze_keyed::kind::Namespace::LOCAL,
+                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                b"top-blaze",
+            )
+            .expect("put top");
+        after_answer_printed(&cx, top_lent, &top_home, false, &clock, &err).expect("commit top");
+        let top_head = bstd::mem::format_in!(cx.frame(), "top-blaze/{}/head", plain_place::STORE_DIR);
+        assert!(
+            fs.root().stat(&cx, &Path::new(top_head.as_str()).expect("top path")).expect("stat").is_some(),
+            "top-level BLAZE_HOME store head must exist at {}", top_head.as_str()
+        );
+
+        // 2. Empty `BLAZE_HOME=""` or unset `BLAZE_HOME` falls back cleanly to `$HOME/.blaze`.
+        for pairs in [
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "")][..],
+            &[("HOME", "/user-home")][..],
+        ] {
+            let vars = bstd::env::Vars::from_pairs_in(pairs, heap.shared());
+            let env = bstd::env::Env::from_vars(vars);
+            assert!(HomeRoot::from_env(Some(&env)).expect("resolve") == Some(HomeRoot::UserHome("/user-home")));
+        }
+        let vars_empty_bh = bstd::env::Vars::from_pairs_in(
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "")],
+            heap.shared(),
+        );
+        let env_empty_bh = bstd::env::Env::from_vars(vars_empty_bh);
+        let fallback_home = Home::of_env(&cx, &fs, Some(&env_empty_bh)).expect("open fallback $HOME/.blaze");
+        let fb_lent = fallback_home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 9703 }, heap.alloc())
+            .expect("open fallback store");
+        fb_lent
+            .put(
+                &blaze_cas::Key(k.0),
+                blaze_keyed::kind::Namespace::LOCAL,
+                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                b"from-user-home",
+            )
+            .expect("put fallback");
+        after_answer_printed(&cx, fb_lent, &fallback_home, false, &clock, &err).expect("commit fallback");
+        assert!(
+            fs.root().stat(&cx, &Path::new(fallback_head.as_str()).expect("fallback path")).expect("stat").is_some(),
+            "fallback store head must be written under $HOME/.blaze ({})", fallback_head.as_str()
+        );
+
+        // 3. Invalid `BLAZE_HOME` (relative, root `/`, dotted) is refused loudly (rule 3).
+        for (bad, expected) in [
+            ("relative/blaze", bstd::fs::HomeWhy::NotAbsolute),
+            ("/", bstd::fs::HomeWhy::Dotted),
+            ("/tmp/..", bstd::fs::HomeWhy::Dotted),
+        ] {
+            match Home::of(&cx, &fs, Some(HomeRoot::BlazeHome(bad))) {
+                Err(CliError::Store(StoreFailure::Home(error))) => {
+                    let bstd::fs::HomeError { home, why } = error;
+                    assert_eq!(home.as_str(), bad);
+                    assert_eq!(why, expected);
+                }
+                Err(error) => Err::<(), _>(error).expect("unexpected BLAZE_HOME error"),
+                Ok(_) => panic!("invalid BLAZE_HOME `{bad}` must be refused"),
+            }
+        }
+
+        // 4. Both unset returns `StoreFailure::NoHome`.
+        let vars_none = bstd::env::Vars::from_pairs_in(&[], heap.shared());
+        let env_none = bstd::env::Env::from_vars(vars_none);
+        match Home::of_env(&cx, &fs, Some(&env_none)) {
+            Err(CliError::Store(StoreFailure::NoHome)) => {}
+            Err(error) => Err::<(), _>(error).expect("unexpected error with both home variables unset"),
+            Ok(_) => panic!("missing home variables must be refused"),
+        }
     }
 }

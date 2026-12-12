@@ -1,9 +1,9 @@
-//! Names across crates (docs/v2/plan/design/bottom.md, section 6): resolves a graph of real
+//! Names across crates (docs/plan/design/bottom.md, section 6): resolves a graph of real
 //! crates end to end through `blaze_scope::resolve::resolve_crates`, each crate after its
 //! dependencies, a lookup that leaves a crate reading the other crate's finished `ModuleScope`
 //! records (never resolving it again).
 //!
-//! `crates [--threads 1,18] [--examples N] [--show NAME] [--verbose] [--first prefetch|alone]
+//! `crates [--threads 1,18] [--examples N] [--show NAME] [--verbose]
 //! <set>...`, a set being one of:
 //!
 //! - `core`: library/core alone;
@@ -33,7 +33,9 @@
 //! the items of bstd, core and alloc reachable from them by names alone. A measurement and a
 //! smoke run (rule 82), not a test.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, PathBuf};
@@ -46,9 +48,9 @@ use blaze_own::{AVec, Alloc};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{
     CrateInput, CrateNames, ExpandNote, Lexed, MAX_MADE_MODULES, MadeNote, Names, NamesNote, RecordError,
-    SourceTexts, resolve_crates_with,
+    SourceTexts, resolve_crates,
 };
-use blaze_scope::task::{First, ItemText, Loc, WalkNote};
+use blaze_scope::task::{ItemText, Loc, WalkNote};
 use blaze_surface::{BuiltinDerive, CallShape, DeclsBuilder, Edition, Namespace, Path, PathKind, ScopeError};
 
 /// Every name is a slice of a text leaked for the run: a source file or an expansion.
@@ -87,7 +89,7 @@ impl<T> std::ops::Deref for OnGlobal<T> {
 
 
 fn main() {
-    let usage = "usage: crates [--threads 1,18] [--examples N] [--show NAME] [--verbose] [--first prefetch|alone] [--d116-decide] [--links-agree] [--per-crate] <core|alloc|std|bstd-deps|bstd|hello|hello=DIR>...";
+    let usage = "usage: crates [--threads 1,18] [--examples N] [--show NAME] [--verbose] [--d116-decide] [--links-agree] [--per-crate] <core|alloc|std|bstd-deps|bstd|hello|hello=DIR>...";
     let most = std::thread::available_parallelism().map_or(1, |it| it.get());
     let mut counts: Vec<usize> = vec![1];
     let mut sets: Vec<String> = Vec::new();
@@ -116,14 +118,6 @@ fn main() {
             "--show" => {
                 let _ = SHOW.set(args.next().unwrap_or_default());
             }
-            "--first" => match args.next().as_deref() {
-                Some("prefetch") => ALONE.store(false, Ordering::Relaxed),
-                Some("alone") => ALONE.store(true, Ordering::Relaxed),
-                other => {
-                    eprintln!("--first takes prefetch or alone, not {other:?}");
-                    std::process::exit(2);
-                }
-            },
             "--examples" => EXAMPLES.store(args.next().and_then(|it| it.parse().ok()).unwrap_or(3), Ordering::Relaxed),
             _ => sets.push(arg),
         }
@@ -165,8 +159,6 @@ fn decide_clock() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
-/// The fill's first tasks one module each (`--first alone`), else from the prefetch.
-static ALONE: AtomicBool = AtomicBool::new(false);
 /// A name whose bindings in every scope are printed (`--show NAME`).
 static SHOW: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// `--verbose`: each crate's own ten largest causes.
@@ -347,7 +339,7 @@ impl<'a> SourceTexts<'a> for Disk {
 // ---------------------------------------------------------------------------------------------
 // What a crate's names came to.
 
-/// The digest of a crate's finished scopes: each module's `ModuleScope` record and read list,
+/// The digest of a crate's finished scopes: each module's `ModuleScope` record
 /// in key order; and how many there are.
 fn scopes_digest(c: &CrateNames<'static>) -> (ContentId, usize) {
     let mut modules: Vec<&ItemKey> = c.done.keys().collect();
@@ -363,7 +355,6 @@ fn scopes_digest(c: &CrateNames<'static>) -> (ContentId, usize) {
             }
             Err(error) => bytes.extend_from_slice(format!("refused: {error}").as_bytes()),
         }
-        bytes.extend_from_slice(format!("{:?}", r.reads).as_bytes());
     }
     (ContentId::of("blaze crates example scopes digest 1", &bytes), modules.len())
 }
@@ -970,12 +961,6 @@ fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
         let (kind, example) = note_text(c, note);
         add_cause(&mut n.fails, kind, || example);
     }
-    for (module, error) in c.failed.iter() {
-        let path = c.path_of(*module).map_or_else(|| format!("{:x}", module.0), str::to_string);
-        let why = error.to_string();
-        let kind = why.split(':').next().unwrap_or("").to_string();
-        add_cause(&mut n.fails, format!("resolver refused: {kind}"), || format!("{path}: {why}"));
-    }
     n
 }
 
@@ -1019,7 +1004,6 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
         println!("  note: {note}");
     }
     let inputs = inputs_of(&plan, &target);
-    let first = if ALONE.load(Ordering::Relaxed) { First::Alone } else { First::Prefetch };
     let bump = blaze_own::testing::bump();
     let mut last: Option<Names<'static>> = None;
     let mut times = Vec::new();
@@ -1028,7 +1012,7 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
         drop(last.take());
         LINKS.lock().expect("no thread panicked holding the `--links-agree` list").clear();
         let start = Instant::now();
-        let resolved = resolve_crates_with(&inputs, plan.sysroot, &Disk, &Threads(threads), first, bump);
+        let resolved = resolve_crates(&inputs, plan.sysroot, &Disk, &Threads(threads), bump);
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let names = resolved.unwrap_or_else(|e| {
             eprintln!("the names of `{set}`: {e}");
@@ -1041,24 +1025,6 @@ fn run_set(set: &str, hello_dir: &std::path::Path, thread_counts: &[usize]) {
         for wave in names.graph().waves() {
             for id in wave {
                 let c = names.krate(id.index());
-                let r = c.report;
-                let rate = if r.entries == 0 { 0.0 } else { r.needs as f64 / r.entries as f64 };
-                let step_rate = if r.steps == 0 { 0.0 } else { r.wasted_steps as f64 / r.steps as f64 };
-                println!(
-                    "fill {}: {} entries, {} ended in Need (R = {rate:.3}), {} steps, {} redone (R by steps = {step_rate:.3}), {} waves, {} groups (largest {}), {} failed; prefetch {} components (largest {}), {} edges",
-                    c.name,
-                    r.entries,
-                    r.needs,
-                    r.steps,
-                    r.wasted_steps,
-                    r.waves,
-                    r.groups,
-                    r.largest,
-                    r.failed,
-                    r.prefetch_components,
-                    r.prefetch_largest,
-                    r.prefetch_edges
-                );
                 let (digest, scopes) = scopes_digest(c);
                 println!("names digest {}: {} over {scopes} scopes", c.name, blaze_hex::Hex(&digest.0[..8]));
             }

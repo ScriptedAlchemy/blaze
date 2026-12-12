@@ -26,9 +26,9 @@ const PROFILE: &[(&str, Option<&str>)] = &[("debug_assertions", None)];
 /// - line 13 `cargo:rustc-cfg=netbsd10`: `target_os == "netbsd"` and `RUSTC_STD_NETBSD10` set;
 ///   neither target.
 /// - line 76 `cargo:rustc-cfg=restricted_std`: a `target_os` outside the list at lines 20..33
-///   (which holds "linux", line 20, and "macos", line 28); neither target.
-/// - line 80 `cargo:rustc-cfg=backtrace_in_libstd`: always; both targets (the rows below).
-/// - line 82 `cargo:rustc-env=STD_ENV_ARCH=<CARGO_CFG_TARGET_ARCH>`: always, `aarch64` on both.
+///   (which holds "linux", line 20, "macos", line 28, and "windows", line 33); none of these targets.
+/// - line 80 `cargo:rustc-cfg=backtrace_in_libstd`: always; every target below.
+/// - line 82 `cargo:rustc-env=STD_ENV_ARCH=<CARGO_CFG_TARGET_ARCH>`: always, matching target_arch.
 ///   NOT CARRIED, and std reads it: `pub const ARCH: &str = env!("STD_ENV_ARCH");`
 ///   (library/std/src/env.rs:1112, `std::env::consts::ARCH`). A toolchain crate's environment
 ///   (list.rs, `EnvFacts { package: None, script: None, .. }`) holds no such pair, so
@@ -44,13 +44,24 @@ const STD_SCRIPT_CFG: &[(&str, &[&str])] = &[
     ("aarch64-apple-darwin", &["backtrace_in_libstd"]),
     // build.rs:80 `println!("cargo:rustc-cfg=backtrace_in_libstd");`
     ("aarch64-unknown-linux-gnu", &["backtrace_in_libstd"]),
-    // build.rs:80 `println!("cargo:rustc-cfg=backtrace_in_libstd");` (`target_os == "linux"`)
+    // build.rs:80 `println!("cargo:rustc-cfg=backtrace_in_libstd");`
     ("x86_64-unknown-linux-gnu", &["backtrace_in_libstd"]),
+    // build.rs:33 (`target_os == "windows"` is non-restricted) + build.rs:80 (`backtrace_in_libstd`).
+    ("x86_64-pc-windows-msvc", &["backtrace_in_libstd"]),
+    // build.rs:33 + build.rs:80
+    ("x86_64-pc-windows-gnu", &["backtrace_in_libstd"]),
+    // build.rs:33 + build.rs:80
+    ("aarch64-pc-windows-msvc", &["backtrace_in_libstd"]),
 ];
 
 /// std's build-script cfg for `triple` ([`STD_SCRIPT_CFG`]); a target with no row is refused.
 fn std_script_cfg<'w>(triple: &'w str) -> Result<&'static [&'static str], WorldError<'w>> {
     STD_SCRIPT_CFG.iter().find(|(t, _)| *t == triple).map(|(_, atoms)| *atoms).ok_or(WorldError::NoStdScriptCfg { triple })
+}
+
+#[cfg(test)]
+pub(crate) fn std_script_cfg_for_test(triple: &str) -> Option<&'static [&'static str]> {
+    STD_SCRIPT_CFG.iter().find(|(t, _)| *t == triple).map(|(_, atoms)| *atoms)
 }
 
 /// Which toolchain crates the PROGRAM's own units need beyond core and alloc
@@ -106,21 +117,39 @@ fn edition_of(written: &str) -> Option<Edition> {
     })
 }
 
+/// Optional `std` features and dependencies exclusively enabling DWARF/Mach-O/ELF backtrace
+/// symbolization (`library/std/Cargo.toml` `backtrace = [...]`). Host proc-macro `.dylib`s and
+/// `build.rs` executables carry zero DWARF debug info, so omitting these selects Rust `std`'s
+/// built-in `backtrace_rs::symbolize::noop` without changing `std`'s public API while keeping
+/// `core`/`alloc`/`libc`/etc. crate keys identical to normal `Stage::Names`.
+const STD_BACKTRACE_FEATURES: &[&str] = &["backtrace", "addr2line", "object", "miniz_oxide"];
+const STD_BACKTRACE_DEPS: &[&str] = &["addr2line", "object", "miniz_oxide"];
+
 impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
     /// Opens toolchain `id`'s manifest on `shelf` and reads the pack of every unit `needs`
     /// reaches for `triple`.
     pub fn open<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        Self::open_inner(shelf, id, triple, needs, true, alloc)
+        Self::open_inner(shelf, id, triple, needs, true, true, alloc)
+    }
+
+    /// Opens toolchain `id`'s manifest on `shelf` with `std`'s optional `backtrace` DWARF
+    /// symbolizer feature and its optional dependencies (`addr2line`, `object`, `miniz_oxide`,
+    /// `gimli`, `adler2`) omitted. Intended for host-native proc-macro `.dylib`s and `build.rs`
+    /// executables that emit zero DWARF info; `core`/`alloc`/etc. keep the exact same
+    /// [`CrateItemKey`]s as [`Toolchain::open`] while `std` (and crates depending on it) receive
+    /// distinct content-addressed keys (Rule 21).
+    pub fn open_without_std_backtrace<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
+        Self::open_inner(shelf, id, triple, needs, true, false, alloc)
     }
 
     /// Opens toolchain `id`'s manifest on `shelf` and computes every kept toolchain crate's
     /// metadata and key identically to [`Toolchain::open`], without reading or hashing any
     /// toolchain pack from the shelf. Packs are opened on demand through `SyncLazyTrees`.
     pub fn open_manifest_only<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
-        Self::open_inner(shelf, id, triple, needs, false, alloc)
+        Self::open_inner(shelf, id, triple, needs, false, true, alloc)
     }
 
-    fn open_inner<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
+    fn open_inner<S: Shelf<Bytes = B>>(shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, std_backtrace: bool, alloc: Bump<'w>) -> Result<Toolchain<'w, B>, WorldError<'w>> {
         let bump = alloc;
         let alloc = bump.alloc();
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(WorldError::Toolchain)?;
@@ -158,7 +187,13 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
             keep_unit[u] = true;
             if all[u].kind != UnitKind::ProcMacro {
-                todo.extend(all[u].deps().map(|(_, d)| d as usize));
+                let drop_bt_deps = !std_backtrace && u == sys.std.0 as usize;
+                todo.extend(
+                    all[u]
+                        .deps()
+                        .filter(|(dep_name, _)| !drop_bt_deps || !STD_BACKTRACE_DEPS.contains(dep_name))
+                        .map(|(_, d)| d as usize),
+                );
             }
         }
         let mut at: AVec<'w, usize> = AVec::with_capacity_in(all.len(), alloc);
@@ -205,8 +240,13 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             } else {
                 join(&join(&base, krate.dir, alloc), row.root, alloc)
             };
+            let strip_bt = !std_backtrace && krate.role == Role::Std;
             let mut features: BVec<'w, &'w str> = BVec::new_in(bump);
-            features.extend(row.features().map(|f| &*bump.alloc_str(f)));
+            features.extend(
+                row.features()
+                    .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
+                    .map(|f| &*bump.alloc_str(f)),
+            );
             let mut cfg: BVec<'w, (&'w str, Option<&'w str>)> = BVec::with_capacity_in(cfg_target.len() + features.len() + 1, bump);
             cfg.extend_from_slice(&cfg_target);
             cfg.extend_from_slice(PROFILE);
@@ -222,7 +262,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             cfg.extend(script.iter().map(|atom| (*atom, None)));
             let mut key_bytes: AVec<'w, u8> = AVec::new_in(alloc);
             key_bytes.extend_from_slice(&krate.pack);
-            for f in row.features() {
+            for f in row.features().filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f)) {
                 key_bytes.extend_from_slice(f.as_bytes());
                 key_bytes.push(0);
             }
@@ -233,7 +273,11 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
             let mut deps: BVec<'w, (&'w str, usize)> = BVec::new_in(bump);
             if !proc_macro {
-                deps.extend(row.deps().map(|(n, d)| (&*bump.alloc_str(n), d as usize)));
+                deps.extend(
+                    row.deps()
+                        .filter(|(n, _)| !strip_bt || !STD_BACKTRACE_DEPS.contains(n))
+                        .map(|(n, d)| (&*bump.alloc_str(n), d as usize)),
+                );
             }
             raw_deps.push(deps);
             at[u] = index;
@@ -353,5 +397,62 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
 
     pub fn proc_macro(&self) -> Option<usize> {
         self.role(Role::ProcMacro)
+    }
+}
+
+#[cfg(test)]
+mod std_script_cfg_tests {
+    use super::std_script_cfg;
+
+    #[test]
+    fn windows_targets_have_std_script_cfg() {
+        assert_eq!(std_script_cfg("x86_64-pc-windows-msvc").expect("x86_64 windows msvc"), &["backtrace_in_libstd"]);
+        assert_eq!(std_script_cfg("x86_64-pc-windows-gnu").expect("x86_64 windows gnu"), &["backtrace_in_libstd"]);
+        assert_eq!(std_script_cfg("aarch64-pc-windows-msvc").expect("aarch64 windows msvc"), &["backtrace_in_libstd"]);
+        assert_eq!(std_script_cfg("x86_64-unknown-linux-gnu").expect("x86_64 linux"), &["backtrace_in_libstd"]);
+        assert!(std_script_cfg("wasm32-unknown-unknown").is_err());
+    }
+
+    #[test]
+    fn windows_toolchain_opens_std_with_script_cfg() {
+        struct MemShelf<'a, S, B>(&'a [(S, B)]);
+        impl<'a, S: AsRef<str>, B: AsRef<[u8]>> blaze_toolchain::Shelf for MemShelf<'a, S, B> {
+            type Error = &'static str;
+            type Bytes = &'a [u8];
+            fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+                blaze_toolchain::shelf::ShelfAt::Elsewhere
+            }
+            fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
+                Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref().len() as u64))
+            }
+            fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
+                self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
+            }
+        }
+
+        const WIN_CFG: &[(&str, Option<&str>)] = &[
+            ("target_arch", Some("x86_64")),
+            ("target_env", Some("msvc")),
+            ("target_family", Some("windows")),
+            ("target_os", Some("windows")),
+            ("windows", None),
+        ];
+        let heap = blaze_own::testing::heap();
+        let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
+        let mut shelf = MemShelf(&files);
+        let bump = blaze_own::testing::bump();
+        let tc = super::Toolchain::open(
+            &mut shelf,
+            id,
+            "x86_64-pc-windows-msvc",
+            super::Needs { std: true, bstd: false, proc_macro: false, test: false },
+            bump,
+        )
+        .expect("open x86_64-pc-windows-msvc toolchain");
+        let std_idx = tc.std().expect("std crate present");
+        let std_crate = &tc.crates()[std_idx];
+        assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
+        assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
+        assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
     }
 }

@@ -1,5 +1,5 @@
 //! A code record's unwind entry told to the unwinder before its slot's word is published
-//! (docs/v2/plan/design/run.md, "End state", "Panics"; piece 11, part C).
+//! (docs/plan/design/run.md, "End state", "Panics"; piece 11, part C).
 //!
 //! The bytes are blaze-code eh.rs's ([`blaze_code::eh::entry`]: one CIE, one FDE, the LSDA),
 //! made sans-IO from the record's unwind rows at the address the entry is copied to. This file
@@ -126,15 +126,12 @@ mod tests {
     /// it of private ones; these are public, and a missing one would fail only at the first
     /// panic). Prints "unwind symbols: __register_frame, __deregister_frame, _Unwind_Resume
     /// resolve".
+    #[cfg(unix)]
     #[test]
     fn the_unwind_symbols_resolve() {
         for name in [c"__register_frame", c"__deregister_frame", c"_Unwind_Resume"] {
-            #[cfg(target_os = "macos")]
-            // SAFETY: RTLD_DEFAULT searches loaded images and name is a live C string.
+            // SAFETY: `RTLD_DEFAULT` searches loaded images and `name` is a live C string.
             let found = unsafe { blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, name.as_ptr()) };
-            #[cfg(target_os = "linux")]
-            // SAFETY: a lookup, by a C string's name, among the images this process has loaded.
-            let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
             assert!(!found.is_null(), "{name:?} is not in this process");
         }
         println!("unwind symbols: __register_frame, __deregister_frame, _Unwind_Resume resolve");

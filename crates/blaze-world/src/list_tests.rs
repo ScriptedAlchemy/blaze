@@ -920,3 +920,53 @@ source = \"git+https://github.com/o/r?rev=abc#0123456789abcdef0123456789abcdef01
     assert!(matches!(CrateList::open(&both).err(), Some(ListError::Form { .. })), "CONTROL: a row both a member's and a git package's is refused");
     std::println!("crate list: a git dependency sees {}", env.get("CARGO_MANIFEST_DIR").ok().flatten().unwrap_or(""));
 }
+
+/// Byte 1 of a run's or module's placement byte (the retired wasm form) is refused at admission,
+/// so no accessor ever calls `RanAs::from_byte` on a stale row. Prints nothing on success.
+#[test]
+fn the_retired_wasm_placement_byte_is_refused_at_admission() {
+    use crate::crate_list::{CrateList, HEADER_LEN, ListError, RUN, encode};
+    const MODULE: usize = 48;
+    const ROW: usize = 216;
+    const DEP: usize = 12;
+    const TREE_SZ: usize = 68;
+    const CORRECTED: usize = 20;
+    const SUBJECT: usize = 32;
+    let w = hello(BLAZE);
+    let mut bytes = encode(&w, &|_| None, a()).unwrap_or_else(|e| panic!("{e}")).to_vec();
+    let n: usize = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let d: usize = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let t: usize = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    let c: usize = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
+    let m: usize = u32::from_le_bytes(bytes[48..52].try_into().unwrap()) as usize;
+    let u: usize = u32::from_le_bytes(bytes[52..56].try_into().unwrap()) as usize;
+    let q: usize = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+    let p: usize = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+    let rows_end = HEADER_LEN + n * ROW;
+    let deps_end = rows_end + d * DEP;
+    let trees_end = deps_end + t * TREE_SZ;
+    let corrected_end = trees_end + c * CORRECTED;
+    let by_key_end = corrected_end + n * 4;
+    let modules_end = by_key_end + m * MODULE;
+    let runs_end = modules_end + u * RUN;
+    let producers_end = runs_end + q * SUBJECT;
+    let macros_end = producers_end + p * SUBJECT;
+    assert_eq!(macros_end, bytes.len(), "CONTROL: byte layout matches header");
+    // Inject one run row at modules_end (before the heap which starts at macros_end).
+    let run_at = modules_end;
+    let mut patched = bytes.clone();
+    patched.splice(run_at..run_at, [0u8; RUN]);
+    patched[run_at + 39] = 1; // retired wasm placement byte
+    patched[run_at + 56..run_at + 64].copy_from_slice(&[0u8; 8]); // producer start=0, count=0
+    patched[52..56].copy_from_slice(&1u32.to_le_bytes()); // header u = 1
+    let refused = CrateList::open(&patched).err().expect("byte 1 placement must be refused");
+    assert!(matches!(refused, ListError::PlacementByte { row: 0, byte: 1, what: "a run" }), "{refused}");
+    let words = std::format!("{refused}");
+    assert!(words.contains("row 0"), "{words}");
+    assert!(words.contains("byte 1"), "{words}");
+    assert!(words.contains("retired wasm"), "{words}");
+    // CONTROL: byte 2 (Native / RanAs::Native) opens fine.
+    patched[run_at + 39] = 2;
+    let _ = CrateList::open(&patched).expect("byte 2 placement must open");
+}
+

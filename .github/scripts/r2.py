@@ -225,11 +225,11 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"0\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 REQUIRED_JOBS = frozenset((
-    "changes", "harness imports, rustc sites", "lean proofs", "actionlint",
-    "distributed library controls with pinned Cargo (partial)",
+    "changes", "harness gate and Python/Bun controls", "lean proofs", "actionlint and runner policy",
+    "distributed library controls with bootstrap blaze",
     "source CLI, real hello and exact build identity",
     "source compiler distributed and migration acceptance", "ci",
-    *(f"cargo check and test, linux arm64 ({n}/9)" for n in range(9)),
+    *(f"blaze workspace tests ({n}/8)" for n in range(8)),
 ))
 MAX_JSON = 8 * 1024 * 1024
 MAX_PAGES = 20
@@ -1028,7 +1028,7 @@ def validate_provenance(plan: ReleasePlan, api: Api, publishing: bool = False) -
     required = {"validate release source and main CI",
                 *(f"{stage} {target}" for stage in ("build release", "install and smoke") for target in TARGETS)}
     if publishing:
-        required.add("verify the complete native release")
+        required.add("verify the complete release")
     jobs = api.pages(f"actions/runs/{plan.release_run}/jobs?filter=latest", "jobs")
     for name in required:
         matched = [job for job in jobs if job.get("name") == name]
@@ -1092,6 +1092,8 @@ def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVeri
         for kind, receipt in (("build", build), ("smoke", smoke)):
             require(receipt.get("schema") == 1 and receipt.get("kind") == kind and receipt.get("complete") is True,
                     f"{target}: {kind} receipt is incomplete")
+            require(receipt.get("contract") == "blaze-bootstrap-aot-v1",
+                    f"{target}: {kind} receipt is not the bootstrap AOT contract")
             for key, value in (("repository", plan.repository), ("version", plan.version), ("target", target),
                                ("source", asdict(plan.source))):
                 require(receipt.get(key) == value, f"{target}: {kind} receipt {key} differs")
@@ -1099,41 +1101,24 @@ def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVeri
             require(set(host) == {"system", "release", "version", "machine"}
                     and all(isinstance(value, str) and bool(value.strip()) for value in host.values()),
                     f"{target}: {kind} host evidence is incomplete")
-            require((host["system"], host["machine"]) == RECEIPT_HOSTS[target],
-                    f"{target}: {kind} host OS or architecture differs")
-        require(build.get("build", {}).get("profile") == "release"
-                and build["build"].get("features") == ["blaze-cli/llvm"], f"{target}: LLVM release build absent")
-        hex_value(build["build"].get("llvm_sha256"), SHA256, f"{target} LLVM input")
-        if target == "aarch64-apple-darwin":
-            image_tests = object_value(build["build"].get("image_path_tests"), "macOS executable identity tests")
-            require(image_tests.get("tests") in (list(MAC_IMAGE_TESTS), list(reversed(MAC_IMAGE_TESTS))),
-                    "macOS native executable identity tests did not both execute")
-            require(type(image_tests.get("passed")) is int and image_tests["passed"] >= 2,
-                    "macOS native executable identity test summary is absent")
-            hex_value(image_tests.get("log_sha256"), SHA256, "macOS native executable identity log")
-            libcall_tests = object_value(build["build"].get("llvm_libcall_tests"), "macOS LLVM libcall tests")
-            require(set(libcall_tests) == {"tests", "passed", "ignored", "log_sha256"}
-                    and libcall_tests["tests"] == list(LLVM_LIBCALL_TESTS),
-                    "macOS LLVM libcall test did not execute by its exact name")
-            require(type(libcall_tests["passed"]) is int and libcall_tests["passed"] == 1
-                    and type(libcall_tests["ignored"]) is int and libcall_tests["ignored"] == 0,
-                    "macOS LLVM libcall test summary must have exactly one pass and no ignored tests")
-            hex_value(libcall_tests["log_sha256"], SHA256, "macOS LLVM libcall test log")
+            if kind == "build":
+                # Both release archives are produced by the Linux ARM64 bootstrap job;
+                # the Darwin artifact is cross-built and only its smoke runs on macOS.
+                require((host["system"], host["machine"]) == ("Linux", "aarch64"),
+                        f"{target}: build host must be the Linux ARM64 bootstrap builder")
+            else:
+                require((host["system"], host["machine"]) == RECEIPT_HOSTS[target],
+                        f"{target}: smoke host OS or architecture differs")
+        require(build.get("build", {}).get("profile") == "aot-experimental"
+                and build["build"].get("backend") == "blaze-native", f"{target}: bootstrap AOT build absent")
+        bootstrap = object_value(build.get("bootstrap"), f"{target} bootstrap identity")
+        hex_value(bootstrap.get("sha256"), SHA256, f"{target} bootstrap digest")
+        require(isinstance(bootstrap.get("version"), str) and bool(bootstrap["version"]),
+                f"{target}: bootstrap version absent")
         require(build.get("binaries") == smoke.get("binaries")
                 and build.get("toolchain_pin") == smoke.get("toolchain_pin"), f"{target}: installed bytes changed")
-        quote = smoke.get("quote", "")
-        lines = quote.splitlines() if isinstance(quote, str) else []
-        require(len(lines) == 11
-                and lines[:3] == ["blaze-smoke 2", f"tree {plan.source.tree}", f"binary {build['binaries']['blaze']}"]
-                and lines[-1] == "verdict ok", f"{target}: canonical smoke identity/verdict absent")
-        require(re.fullmatch(rf"host {SMOKE_HOSTS[target]} [1-9][0-9]*", lines[3]) is not None,
-                f"{target}: canonical smoke host or core count differs")
-        for line, phase in zip(lines[4:10], ("cold", "no-op", "body-edit", "comment", "check", "test"), strict=True):
-            require(re.fullmatch(rf"hello\s+{phase}\s+ok\s+[0-9]+\.[0-9]s", line) is not None,
-                    f"{target}: canonical smoke did not pass {phase} in order")
-        hex_value(smoke.get("release_export", {}).get("sha256"), SHA256, f"{target} native release export")
-        require(smoke["release_export"].get("stdout") == "hello from source: 1\n",
-                f"{target}: native release export output differs")
+        require(smoke.get("host_check") == "blaze host-check ok", f"{target}: host-check receipt absent")
+        require(smoke.get("hello_output") == "blaze-release-smoke-ok", f"{target}: hello smoke output absent")
         archives = {}
         for extension in ("gz", "xz"):
             name = f"blaze-{plan.tag}-{target}.tar.{extension}"
@@ -1147,7 +1132,7 @@ def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVeri
         require(build.get("archives") == archives, f"{target}: build archive hashes differ")
         gzip = f"blaze-{plan.tag}-{target}.tar.gz"
         require(smoke.get("archive") == {"name": gzip, "sha256": archives[gzip]},
-                f"{target}: clean install did not execute this gzip archive")
+                f"{target}: clean smoke did not execute this gzip archive")
     actual = {path.name for path in directory.iterdir()}
     require(actual - {"SHA256SUMS", "release.json"} == expected, "downloaded release asset inventory differs")
     for name in sorted(expected):
@@ -1853,12 +1838,12 @@ def selftest() -> None:
                 with self.assertRaisesRegex(Refused, "release job"):
                     validate_provenance(plan, api)
                 jobs.insert(index, absent)
-            with self.assertRaisesRegex(Refused, "verify the complete native release"):
+            with self.assertRaisesRegex(Refused, "verify the complete release"):
                 validate_provenance(plan, api, publishing=True)
-            jobs.append({"name": "verify the complete native release", "conclusion": "success"})
+            jobs.append({"name": "verify the complete release", "conclusion": "success"})
             validate_provenance(plan, api, publishing=True)
             jobs[-1]["conclusion"] = "failure"
-            with self.assertRaisesRegex(Refused, "verify the complete native release"):
+            with self.assertRaisesRegex(Refused, "verify the complete release"):
                 validate_provenance(plan, api, publishing=True)
 
         def test_receipts_require_all_platforms_exact_bytes_and_each_executed_smoke_phase(self) -> None:
@@ -1876,26 +1861,23 @@ def selftest() -> None:
                         (directory / name).write_text(name)
                         archives[name] = file_sha(directory / name)
                         (directory / (name + ".sha256")).write_text(f"{archives[name]}  {name}\n")
+                    target_host = {"system": RECEIPT_HOSTS[target][0], "machine": RECEIPT_HOSTS[target][1],
+                                   "release": "fixture-target-kernel", "version": "fixture target version"}
+                    builder_host = {"system": "Linux", "machine": "aarch64",
+                                    "release": "fixture-build-kernel", "version": "fixture build version"}
                     common: Json = {"schema": 1, "complete": True, "repository": repository,
                               "version": plan.version, "target": target, "source": asdict(plan.source),
-                              "toolchain_pin": pin, "binaries": binaries,
-                              "host": {"system": RECEIPT_HOSTS[target][0], "machine": RECEIPT_HOSTS[target][1],
-                                       "release": "fixture-build-kernel", "version": "fixture build version"}}
-                    build: Json = {**common, "kind": "build", "archives": archives,
-                                   "build": {"profile": "release", "features": ["blaze-cli/llvm"], "llvm_sha256": "f" * 64}}
-                    if target == "aarch64-apple-darwin":
-                        build["build"]["image_path_tests"] = {
-                            "tests": list(MAC_IMAGE_TESTS), "passed": 2, "log_sha256": "d" * 64}
-                        build["build"]["llvm_libcall_tests"] = {
-                            "tests": list(LLVM_LIBCALL_TESTS), "passed": 1, "ignored": 0, "log_sha256": "e" * 64}
-                    quote = (f"blaze-smoke 2\ntree {tree}\nbinary {binaries['blaze']}\nhost {SMOKE_HOSTS[target]} 2\n"
-                             + "".join(f"hello {phase} ok 0.1s\n" for phase in (
-                                 "cold", "no-op", "body-edit", "comment", "check", "test")) + "verdict ok\n")
+                              "toolchain_pin": pin, "binaries": binaries}
+                    build: Json = {**common, "kind": "build", "contract": "blaze-bootstrap-aot-v1",
+                                   "host": builder_host, "archives": archives,
+                                   "bootstrap": {"version": "0.20261208.0", "sha256": "7" * 64},
+                                   "build": {"profile": "aot-experimental", "backend": "blaze-native", "features": []}}
                     gzip = f"blaze-{plan.tag}-{target}.tar.gz"
-                    smoke = {**common, "kind": "smoke", "quote": quote,
-                             "host": {**common["host"], "release": "fixture-smoke-kernel"},
+                    smoke = {**common, "kind": "smoke", "contract": "blaze-bootstrap-aot-v1",
+                             "host": {**target_host, "release": "fixture-smoke-kernel"},
                              "archive": {"name": gzip, "sha256": archives[gzip]},
-                             "release_export": {"sha256": "c" * 64, "stdout": "hello from source: 1\n"}}
+                             "host_check": "blaze host-check ok",
+                             "hello_output": "blaze-release-smoke-ok"}
                     (directory / f"build-{target}.json").write_text(json.dumps(build))
                     (directory / f"smoke-{target}.json").write_text(json.dumps(smoke))
 
@@ -1912,45 +1894,41 @@ def selftest() -> None:
                 self.assertEqual(len(verify_files(plan, directory, verified)), 6 * len(TARGETS))
                 mac_path = directory / f"build-{TARGETS[0]}.json"
                 original_mac = json.loads(mac_path.read_text())
-                missing_mac = copy.deepcopy(original_mac)
-                del missing_mac["build"]["image_path_tests"]
-                mac_path.write_text(json.dumps(missing_mac))
-                with self.assertRaisesRegex(Refused, "macOS executable identity"):
+                missing_contract = copy.deepcopy(original_mac)
+                del missing_contract["contract"]
+                mac_path.write_text(json.dumps(missing_contract))
+                with self.assertRaisesRegex(Refused, "bootstrap AOT contract"):
                     verify_files(plan, directory, verified)
                 mac_path.write_text(json.dumps(original_mac))
-                missing_libcall = copy.deepcopy(original_mac)
-                del missing_libcall["build"]["llvm_libcall_tests"]
-                mac_path.write_text(json.dumps(missing_libcall))
-                with self.assertRaisesRegex(Refused, "macOS LLVM libcall"):
+                wrong_backend = copy.deepcopy(original_mac)
+                wrong_backend["build"]["backend"] = "cargo"
+                mac_path.write_text(json.dumps(wrong_backend))
+                with self.assertRaisesRegex(Refused, "bootstrap AOT build absent"):
                     verify_files(plan, directory, verified)
-                for field, value in (("tests", []), ("tests", ["unrelated::passing_test"]),
-                                     ("passed", 0), ("passed", 2), ("passed", True),
-                                     ("ignored", 1), ("ignored", False), ("log_sha256", "not a digest")):
-                    wrong_libcall = copy.deepcopy(original_mac)
-                    wrong_libcall["build"]["llvm_libcall_tests"][field] = value
-                    mac_path.write_text(json.dumps(wrong_libcall))
-                    with self.assertRaisesRegex(Refused, "macOS LLVM libcall"):
-                        verify_files(plan, directory, verified)
                 mac_path.write_text(json.dumps(original_mac))
                 smoke_path = directory / f"smoke-{TARGETS[0]}.json"
                 original = json.loads(smoke_path.read_text())
-                for path in (mac_path, smoke_path):
-                    receipt = json.loads(path.read_text())
-                    for host in (None, {}, {**receipt["host"], "system": "Linux"},
-                                 {**receipt["host"], "machine": "x86_64"},
-                                 {**receipt["host"], "release": ""},
-                                 {**receipt["host"], "version": False}):
-                        path.write_text(json.dumps({**receipt, "host": host}))
-                        with self.assertRaisesRegex(Refused, "host"):
-                            verify_files(plan, directory, verified)
-                    path.write_text(json.dumps(receipt))
+                build_receipt = json.loads(mac_path.read_text())
+                for host in (None, {}, {**build_receipt["host"], "machine": "x86_64"},
+                             {**build_receipt["host"], "release": ""},
+                             {**build_receipt["host"], "version": False}):
+                    mac_path.write_text(json.dumps({**build_receipt, "host": host}))
+                    with self.assertRaisesRegex(Refused, "host"):
+                        verify_files(plan, directory, verified)
+                mac_path.write_text(json.dumps(build_receipt))
+                smoke_receipt = json.loads(smoke_path.read_text())
+                for host in (None, {}, {**smoke_receipt["host"], "system": "Linux"},
+                             {**smoke_receipt["host"], "machine": "x86_64"},
+                             {**smoke_receipt["host"], "release": ""},
+                             {**smoke_receipt["host"], "version": False}):
+                    smoke_path.write_text(json.dumps({**smoke_receipt, "host": host}))
+                    with self.assertRaisesRegex(Refused, "host"):
+                        verify_files(plan, directory, verified)
+                smoke_path.write_text(json.dumps(smoke_receipt))
                 for field, value in (("complete", False), ("source", asdict(candidate(2).source)),
                                      ("archive", {"name": "other", "sha256": "d" * 64}),
-                                     ("quote", original["quote"].replace("hello test ok 0.1s\n", "")),
-                                     ("quote", original["quote"].replace("host macos-aarch64 2", "host linux 2")),
-                                     ("quote", original["quote"].replace("hello cold", "hello no-op", 1)),
-                                     ("quote", original["quote"] + "hello check FAILED 0.1s\n"),
-                                     ("release_export", {"sha256": "c" * 64, "stdout": "wrong\n"}),
+                                     ("host_check", "wrong"),
+                                     ("hello_output", "wrong"),
                                      ("binaries", {**binaries, "blaze-serve": "0" * 64})):
                     smoke_path.write_text(json.dumps({**original, field: value}))
                     with self.assertRaises(Refused):

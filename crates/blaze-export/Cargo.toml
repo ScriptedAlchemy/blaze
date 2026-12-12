@@ -1,6 +1,6 @@
 [package]
 name = "blaze-export"
-description = "`blaze export` (docs/v2/plan/design/bottom.md, section 11; run.md, \"Export\"): the code records of everything a program reaches laid out as one whole program (equal records folded, every call in reach a direct `bl`, C names through the platform's own binding) and written as one native executable, Mach-O for arm64 macOS with its ad-hoc code signature or ELF for arm64 Linux; sans-IO, byte-equal on every machine"
+description = "`blaze export` (docs/plan/design/bottom.md, section 11; run.md, \"Export\"): the code records of everything a program reaches laid out as one whole program (equal records folded, every call in reach a direct `bl`, C names through the platform's own binding) and written as one native executable, Mach-O for arm64 macOS with its ad-hoc code signature or ELF for arm64 Linux; sans-IO, byte-equal on every machine"
 publish = false
 
 version.workspace = true
@@ -28,30 +28,32 @@ blaze-hex.workspace = true
 blaze-ids.workspace = true
 # The code directory's page hashes (Mach-O's ad-hoc signature is SHA-256 by its format).
 blaze-sha256.workspace = true
+# Bundle diagnostics use the native Show interface.
+blaze-text.workspace = true
 # LEB128 of `.eh_frame`, Mach-O's dyld opcodes and export trie, and wasm: the one home.
 blaze-leb128.workspace = true
 # The `bzcode02` code record (`RecordView`, `read`, `from_v1`) and its placer's two shared rules
-# (`page_offset`, `calls`): export at the optimized tier (optimized.rs).
+# (`page_offset`, `calls`): unified bzcode10 export pipeline.
 blaze-tier.workspace = true
 # The native image (`Image`, its regions and fixups) and the library table: the native library
 # record's dylib (native_dylib.rs, NATIVE.md W4).
 blaze-native.workspace = true
-# LIR (`View`, `Op`, `Ty`, `Flags`) for direct `blaze-lir -> wasm64` (`memory64`) lowering.
-blaze-lir.workspace = true
 
 [dev-dependencies]
 # The host tests' scoped temporary directories and the pinned toolchain's home.
 blaze-core.workspace = true
 # `blaze_own::testing::heap()` and `TestHeap`: the tests' root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# LIR evaluator (`blaze_lir::eval`) for cross-checking `lir_wasm64` tests.
-blaze-lir = { workspace = true, features = ["eval"] }
 # The example's entry frame and each test's top frame: memory from the OS, handed down.
 blaze-mem.workspace = true
 # tests/native_run.rs: `toolchain::clang_pin` over `blaze_pins::CLANG_JSON`, the one home of the
 # pinned clang's digest (the shelf folder's name).
 blaze-build-script.workspace = true
 blaze-pins.workspace = true
+blaze-paths.workspace = true
+# tests/x86_64_opt_elf.rs: end-to-end LIR -> Optimizer (Arch::X86_64) -> bzcode10 -> Linux x86-64 ELF64.
+blaze-emit.workspace = true
+blaze-lir.workspace = true
 
 [lints]
 workspace = true

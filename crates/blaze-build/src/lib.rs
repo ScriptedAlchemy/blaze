@@ -65,10 +65,14 @@
 //!   bytes is two `i64` returns (`project` 0 and 1) stored at offsets 0 and 8.
 //! - A composite past 16 bytes is passed by the address of a copy (`byval`) and returned
 //!   through `sret`.
-//! - A float is one LIR scalar of its width, passed and returned in a SIMD register.
-//! - Refused by name ([`BuildError::CAbi`]): a homogeneous float aggregate (the SIMD
-//!   registers), a 16-byte-aligned composite (its even register pair), and
-//!   what [`cabi`] refuses (a union, an enum with fields).
+//! - A scalar float (`f16`, `f32`, `f64`, `f128`) is one LIR float scalar in a SIMD register.
+//! - A homogeneous `f32`/`f64` aggregate of 1..=4 lanes (e.g. `CGRect` / `NSRect`) is passed in
+//!   consecutive `v` registers (`v[NSRN..NSRN+count]`) and returned in `v0..v[count-1]`.
+//! - Refused by name ([`BuildError::CAbi`]): an HFA straddling `v7` onto the stack (AAPCS64 C.3),
+//!   an HFA whose lanes are not `f32`/`f64`, a 16-byte-aligned composite (its even register pair),
+//!   and what [`cabi`] refuses (a union, an enum with fields). An `i128`/`u128` remains one LIR
+//!   `i128` scalar; the AArch64 emitter places its low/high words as the target's register pair or
+//!   whole 16-byte stack value.
 //!
 //! # Fn pointers
 //!
@@ -125,7 +129,7 @@
 //! enclosing statement, and the `let` lifetime extension, are not built), a `_` part of a
 //! pattern over a part that needs drop, and a zero-sized value that needs drop.
 //!
-//! A `match` by value on an enum that needs drop (docs/v2/plan/design/codegen.md, "A `match`
+//! A `match` by value on an enum that needs drop (docs/plan/design/codegen.md, "A `match`
 //! by value on an enum that needs drop"): a local scrutinee is matched in place, an arm's
 //! by-value binding of a field moves it out and clears its bit in the local's field flags,
 //! and the local's drops drop the live variant's fields still flagged. A temporary's rest is
@@ -150,7 +154,7 @@
 //! - **Copies.** Aggregate copies (structs, tuples, arrays, unions, enums, and coroutine states)
 //!   emit one byte-and-provenance-preserving bulk copy (`Op::Memcpy` when statically disjoint,
 //!   `Op::Memmove` otherwise) rather than expanding nested enums into per-variant switch trees.
-//!   LIR `sroa`/`memopt` and the backends lower small constant-length copies to loads and stores.
+//!   LIR `sroa`/`memssa` and the backends lower small constant-length copies to loads and stores.
 //! - **Construction.** A tuple variant's ctor call `V(a, b)`, a unit variant `V` and a struct
 //!   variant literal `V { .. }` write the tag, then each field, in a temporary (layout keeps
 //!   another variant's fields clear of a niche, so the order is free).
@@ -208,15 +212,21 @@
 //! materializes a `Location` row for the fn's own definition site ([`Adts::def_site`]), and calls
 //! the tracked fn with that location passed last.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 
 pub mod abi;
+pub mod asm_discard;
 pub mod cabi;
 pub mod data;
 pub mod drop_facts;
 mod dyn_tail;
+pub(crate) mod guarded;
+pub mod hot_schema;
+pub mod hot_sig;
 pub mod imports;
 pub mod instance;
+pub mod synthetic_item;
 pub mod intrinsics;
 pub mod layout;
 pub mod coroutine_niche;
@@ -226,6 +236,7 @@ mod normalize;
 // (elsewhere the call jumps into foreign machine code and the process dies of SIGSEGV).
 #[cfg(all(any(test, feature = "testing"), target_arch = "aarch64"))]
 pub mod read_back;
+pub mod schema_hash;
 pub mod start;
 pub mod tls;
 pub mod type_name;
@@ -243,9 +254,15 @@ use blaze_lir::VerifyError;
 use blaze_typeck::{Adt, BodyView, Checked, Expr, ExprId, FmtTrait, FnSig, ItemKey, LangItem, List, Mutbl, PTy, PTys, PatId, PortableTys};
 
 pub use instance::{
-    Instance, InstanceKey, REIFY_SHIM_ITEM, TEST_REPORT_SHIM_ITEM, VTABLE_SHIM_ITEM, closure_method_key_args, copy_written, ground, ground_own, instance_key, instance_key_normalized,
-    instance_key_normalized_own, reify_shim_instance,
-    reify_shim_key_args, reify_shim_of, test_report_shim_instance, test_report_shim_key_args, test_report_shim_of, vtable_shim_instance, vtable_shim_key_args, vtable_shim_of,
+    Instance, InstanceKey, MONO_OUTLINE_ITEM, MonoOutlineTarget, REIFY_SHIM_ITEM, TEST_REPORT_SHIM_ITEM,
+    VTABLE_SHIM_ITEM, WITNESS_BODY_ITEM, WitnessBodyTarget, closure_method_key_args, copy_written, ground, ground_own,
+    instance_key, instance_key_normalized, instance_key_normalized_own, mono_outline_instance, mono_outline_key_args,
+    mono_outline_of, reify_shim_instance, reify_shim_key_args, reify_shim_of, test_report_shim_instance,
+    test_report_shim_key_args, test_report_shim_of, vtable_shim_instance, vtable_shim_key_args, vtable_shim_of,
+    witness_body_instance, witness_body_key_args, witness_body_of,
+};
+pub use walk::mono_outline::{
+    LiveIn, MonoOutlinePlan, MonoOutlineStats, MonoRegion, MonoRegionKind, plan_mono_outlines,
 };
 pub use walk::arith_checks::PanicConst;
 pub use walk::coroutine::{
@@ -366,6 +383,16 @@ pub trait Adts {
         blaze_lir::func::FnAttrs::default()
     }
 
+    /// Verified `#[blaze::pure]` / `pure fn` witness for `owner` (Rule 74: `verify-once`), minted
+    /// by `blaze_typeck::rules::pure_inline::check_blaze_pure`. When `Some(proof)` matches `owner`,
+    /// lowering stamps `FnAttrs::PURE` onto the LIR function and `Flags::PURE` onto direct calls
+    /// to it so `semproof`, `pre`, `egraph`, LICM, and `dead` consume the proof without
+    /// re-verifying purity.
+    fn pure_proof(&self, owner: ItemKey) -> Option<blaze_typeck::pure_inline::PureProof> {
+        let _ = owner;
+        None
+    }
+
     /// Whether `+ - *`, shifts and unary `-` on integers panic on overflow (the Reference,
     /// [expr.operator.int-overflow]: "Integer operators will panic when they overflow when
     /// compiled in debug mode. The -C debug-assertions and -C overflow-checks compiler flags
@@ -435,8 +462,8 @@ pub trait Adts {
         None
     }
 
-    /// Trait `t` as a trait object sees it (docs/v2/plan/design/codegen.md, "Trait objects"):
-    /// its supertraits and its methods in declaration order, whether each method has a slot,
+    /// Trait `t` as a trait object sees it (docs/plan/design/codegen.md, "Trait objects"):
+        /// its supertraits and its methods in declaration order, whether each method has a slot,
     /// and the shape hash every table's key covers. With no answer, a vtable of `t` (or of a
     /// trait below it) is refused by name ([`vtable::VtableError::NoTrait`]).
     fn object_trait(&self, t: ItemKey) -> Option<vtable::ObjectTrait<'_>> {
@@ -493,6 +520,12 @@ pub trait Adts {
     /// which. A call of one is built in place, never as a call. The hook the build-support lane
     /// fills; the walk builds those it names in [`Intrinsic`].
     fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
+        let _ = item;
+        None
+    }
+
+    /// Standard library entry points whose layout-dependent operations can use an active witness.
+    fn witness_builtin(&self, item: ItemKey) -> Option<WitnessBuiltin> {
         let _ = item;
         None
     }
@@ -647,6 +680,16 @@ pub trait Adts {
     fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<CallerSite<'_>, SiteGap> {
         let _ = (owner, expr);
         Err(SiteGap::Unanswered)
+    }
+
+    /// Where byte `offset` of `owner`'s lowered body text stands, in [`Adts::caller_site`]'s
+    /// item-relative form (rule 71): the same rule as [`Adts::caller_site`], taking a body-relative
+    /// byte offset directly (as `blaze-body` statements keep in `Span::lo`) rather than looking up
+    /// an `ExprId` in a live body. By default resolves through [`Adts::def_site`] so the persistent
+    /// source anchor `def.item` is preserved even for impl/trait members and locals.
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<CallerSite<'_>, SiteGap> {
+        let def = self.def_site(owner)?;
+        Ok(CallerSite { file: def.file, item: def.item, offset })
     }
 
     /// Where fn `item` is DEFINED, in [`Adts::caller_site`]'s item-relative form (rule 71):
@@ -859,6 +902,26 @@ pub enum Intrinsic {
     Target(intrinsics::target::Target),
 }
 
+/// A library wrapper whose operation is available in a witness body. The front end identifies
+/// the actual core item, including the receiver type for methods on primitive pointers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WitnessBuiltin {
+    SizeOf,
+    AlignOf,
+    SizeOfVal,
+    AlignOfVal,
+    PtrAdd,
+    PtrSub,
+    PtrOffset,
+    PtrRead,
+    PtrWrite,
+    Copy,
+    CopyNonoverlapping,
+    DropInPlace,
+    Drop,
+    Forget,
+}
+
 /// The ABI a fn is declared with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Abi {
@@ -931,6 +994,14 @@ pub struct Built<A: Allocator> {
     /// leaf by leaf, a switch per enum): the make's size report names it (rule 16). A
     /// coroutine's resume and drop carry the count of the walk they were split from.
     pub copy_insts: u64,
+}
+
+impl<A: Allocator> Built<A> {
+    /// Deterministic 128-bit ABI signature fingerprint of this compiled function, independent of
+    /// its body instructions, stack slots, spans, and non-ABI optimization hints.
+    pub fn fn_sig_hash(&self) -> Result<hot_sig::FnSigHash, hot_sig::HotSigError> {
+        hot_sig::fn_sig_hash_from_lir(self.func.verified())
+    }
 }
 
 /// What a panic does. The Reference, "Panic": "unwind — unwinds the stack and is potentially
@@ -1424,6 +1495,82 @@ pub fn build<A: Allocator + Copy>(
     walk::build(body, checked, sig, subst, adts, walk::Kind::Body, alloc)
 }
 
+/// Builds the 1× compiled witness-parameterized generic body (`WITNESS_BODY_ITEM`) for `body`,
+/// taking `bounds.len()` hidden trailing `*const PolyWitness` parameters and dispatching trait
+/// methods on witness-erased parameters through `Op::CallIndirect` from slot `HEADER_WORDS + slot`.
+pub fn build_witness_body<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    bounds: &[vtable::PolyWitnessBound],
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+    }
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
+    if subst.args.len() != generics as usize {
+        return Err(BuildError::Malformed { what: "a witness body whose argument count is not its fn's generic count" });
+    }
+    if bounds.is_empty() || bounds.len() > vtable::MAX_WITNESS_BOUNDS {
+        return Err(BuildError::Malformed { what: "a witness body whose bound count is out of range" });
+    }
+    walk::build_witness_body(body, checked, sig, bounds, subst, adts, alloc)
+}
+
+/// Builds the cold witness trampoline for concrete generic `(owner, concrete_args)` that loads
+/// `DataAddr(RefKind::Vtable, table)` for each witness table in `tables` and tail-calls the 1×
+/// compiled [`WITNESS_BODY_ITEM`] `witness_target`.
+pub fn build_witness_trampoline<A: Allocator + Copy>(
+    owner: ItemKey,
+    sig: &FnSig<'_>,
+    witness_target: Instance,
+    tables: &[vtable::VtableRef],
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    let generics = sig
+        .parent_count
+        .checked_add(sig.own_count)
+        .ok_or(BuildError::Malformed { what: "a generic count past u32" })?;
+    if subst.args.len() != generics as usize {
+        return Err(BuildError::Malformed { what: "a witness trampoline whose argument count is not its fn's generic count" });
+    }
+    if tables.is_empty() || tables.len() > vtable::MAX_WITNESS_BOUNDS {
+        return Err(BuildError::Malformed { what: "a witness trampoline whose table count is out of range" });
+    }
+    walk::build_witness_trampoline(owner, sig, witness_target, tables, subst, adts, alloc)
+}
+
+/// Builds standalone monomorphic helper `region_index` outlined from generic `body`
+/// (Phase 1A: `walk/mono_outline.rs`, named by [`MONO_OUTLINE_ITEM`]).
+///
+/// Built with **zero generic arguments** (`subst.args` must be empty): every monomorphization of
+/// `body.owner` shares this exact single compiled helper.
+pub fn build_mono_outline<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    region_index: u32,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    if !checked.diags.is_empty() {
+        return Err(BuildError::Diagnostics { count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX) });
+    }
+    if !subst.args.is_empty() {
+        return Err(BuildError::Malformed { what: "a monomorphic outlined helper built with non-empty generic arguments" });
+    }
+    walk::build(body, checked, sig, subst, adts, walk::Kind::MonoOutline(region_index), alloc)
+}
+
 /// Builds the instance of trait method `which` at the `ordinal`-th closure written in `body`
 /// (the owner's, checked once as `checked`), at the owner's instance `subst` names: `Fn::call`,
 /// `FnMut::call_mut` or `FnOnce::call_once` at `[closure, (args..)]` (codegen.md, "Closures
@@ -1509,7 +1656,7 @@ pub fn build_vtable_shim<A: Allocator + Copy>(
 }
 
 /// Builds the test report shim for a monomorphic `#[test]` fn returning a `T: Termination` other
-/// than `()` (docs/v2/plan/design/test.md, piece 8; named by [`TEST_REPORT_SHIM_ITEM`]): takes C
+/// than `()` (docs/plan/design/test.md, piece 8; named by [`TEST_REPORT_SHIM_ITEM`]): takes C
 /// `main`'s `(argc, argv)` arguments (ignored), calls `test()`, passes its return value to
 /// `<R as Termination>::report` (`report_fn`), and returns the resulting `ExitCode` byte
 /// zero-extended to `i32` (`0` = pass, non-zero = failure).

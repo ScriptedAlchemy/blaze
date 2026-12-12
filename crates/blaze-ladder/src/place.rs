@@ -1,5 +1,5 @@
 //! Placing a program's code behind the launcher's slot table in this process, and calling its
-//! entry (docs/v2/plan/design/run.md: one slot word a function; a call loads the word and
+//! entry (docs/plan/design/run.md: one slot word a function; a call loads the word and
 //! jumps). The table, the code area and the commit are blaze-launch-rt's [`Driver`]; this
 //! module is the [`Records`] it asks for each body's bytes, which fills each body's literal
 //! words ([`blaze_emit::Fixup`]): a program function's slot word address, or an outside
@@ -9,6 +9,10 @@
 //! process's own thread, not in a child launched by blaze-run's `Parent`; every function is
 //! compiled and bound before the entry runs (no lazy stubs); the records are this module's
 //! table, not the store's code records.
+
+#![blaze::host_glue]
+
+use core::alloc::{Allocator, Layout};
 
 use std::alloc::Global;
 use std::ffi::CString;
@@ -22,6 +26,10 @@ use blaze_typeck::ItemKey;
 use blaze_launch::wire::{self, List, RecordId};
 use blaze_launch::{CodeId, Slot, Tier, Txn};
 use blaze_launch_rt::{Config, Driver, Place, Records, Shared};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
+
+use crate::guarded::{Covariant, guard};
 
 /// What a body's literal word `place` is filled with.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -139,14 +147,16 @@ pub struct VtableImage {
 /// slot once the slots are declared, on the first code that takes a table's address.
 struct Vtables<'b> {
     images: &'b [VtableImage],
-    at: Vec<u64, Global>,
+    at: Covariant<'static, CapVec<u64>>,
     slots_filled: bool,
 }
 
 impl Vtables<'_> {
     fn write(images: &[VtableImage]) -> Result<Vtables<'_>, PlaceError> {
-        use core::alloc::{Allocator, Layout};
-        let mut at = Vec::with_capacity_in(images.len(), Global);
+        let alloc = Alloc::global();
+        let mut at = with alloc = alloc {
+            Covariant::new(CapVec::with_capacity(images.len()), alloc)
+        };
         for image in images {
             let bytes = image.bytes.len().max(8);
             let layout = Layout::from_size_align(bytes, 8).map_err(|_| PlaceError::NoMemory { bytes })?;
@@ -155,12 +165,14 @@ impl Vtables<'_> {
             // SAFETY: `memory` is a fresh allocation of at least `image.bytes.len()` bytes, owned
             // here and never freed; nothing else refers to it yet.
             unsafe { core::ptr::copy_nonoverlapping(image.bytes.as_ptr(), base, image.bytes.len()) };
-            at.push(base as u64);
+            with alloc = alloc {
+                at.push(base as u64);
+            }
         }
         for (n, image) in images.iter().enumerate() {
             for &(offset, word) in image.words.iter() {
                 if let VtableWord::Table(t) = word {
-                    let Some(&target) = at.get(t as usize) else {
+                    let Some(&target) = at.as_slice().get(t as usize) else {
                         return Err(PlaceError::NoVtable { table: t });
                     };
                     Self::store(&at, images, n, offset, target)?;
@@ -198,7 +210,7 @@ impl Vtables<'_> {
             }
             self.slots_filled = true;
         }
-        self.at.get(t as usize).copied().ok_or_else(|| format!("vtable {t} is not one of the program's {}", self.at.len()))
+        self.at.as_slice().get(t as usize).copied().ok_or_else(|| format!("vtable {t} is not one of the program's {}", self.at.len()))
     }
 }
 
@@ -379,17 +391,24 @@ fn outside_symbol(name: &str, weak: bool) -> Option<u64> {
         return Some(&raw const DSO_HANDLE as u64);
     }
     let c_name = CString::new(name).ok()?;
-    // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null; the
-    // handle `RTLD_DEFAULT` searches every image loaded, as a static link of the program
-    // against the system's libraries would bind it.
-    #[cfg(target_os = "macos")]
-    let at = unsafe { blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, c_name.as_ptr()) };
-    #[cfg(not(target_os = "macos"))]
-    let at = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c_name.as_ptr()) };
-    if at.is_null() {
-        weak.then_some(0)
-    } else {
-        Some(at as u64)
+    #[cfg(unix)]
+    {
+        // SAFETY: `dlsym` reads a live NUL-terminated name and returns an address or null; the
+        // handle `RTLD_DEFAULT` searches every image loaded, as a static link of the program
+        // against the system's libraries would bind it.
+        let at = unsafe {
+            blaze_sys::posix::thread::dlsym(blaze_sys::posix::thread::RTLD_DEFAULT, c_name.as_ptr())
+        };
+        if at.is_null() {
+            weak.then_some(0)
+        } else {
+            Some(at as u64)
+        }
+    }
+    #[cfg(windows)]
+    {
+        blaze_sys::windows::system::find_process_symbol(&c_name).map(|at| at as u64)
+    }
     }
 }
 
@@ -597,10 +616,13 @@ fn write_statics(
 }
 
 
+/// BLAKE3 domain for a placed body's code record id ([`record_id`]).
+pub const CODE_DOMAIN: &str = "blaze-ladder code 1";
+
 /// The record id `code` is bound under: its bytes' content id, so a body whose bytes did not
 /// change keeps its record (its source position fields are zero in the bytes).
 pub fn record_id(code: &Code<Global>) -> RecordId {
-    RecordId(blaze_ids::ContentId::of("blaze-ladder code 1", &code.bytes).0)
+    RecordId(blaze_ids::ContentId::of(CODE_DOMAIN, &code.bytes).0)
 }
 
 /// Places `bodies`, body `n` in slot `n`, in one edit. `image` is the program's statics and the
@@ -634,22 +656,26 @@ pub fn place(
     if let Some((image, base)) = image {
         write_statics(image, base, static_fns, static_vtables, &mut vtables, driver.place())?;
     }
-    let mut binds = Vec::with_capacity_in(bodies.len(), Global);
-    for (n, body) in bodies.iter().enumerate() {
-        let RecordId(id) = record_id(&body.code);
-        binds.push(wire::Bind {
-            slot: Slot(n as u32),
-            record: RecordId(id),
-            code: CodeId(id),
-            tier: Tier::Zero,
-            len: body.code.bytes.len() as u64,
-            align: 1 << body.code.align,
-            refs: List::of(&[]),
-        });
-    }
+    let alloc = Alloc::global();
+    let binds = with alloc = alloc {
+        let mut binds = guard(CapVec::with_capacity(bodies.len()), alloc);
+        for (n, body) in bodies.iter().enumerate() {
+            let RecordId(id) = record_id(&body.code);
+            binds.0.push(wire::Bind {
+                slot: Slot(n as u32),
+                record: RecordId(id),
+                code: CodeId(id),
+                tier: Tier::Zero,
+                len: body.code.bytes.len() as u64,
+                align: 1 << body.code.align,
+                refs: List::of(&[]),
+            });
+        }
+        binds
+    };
     let mut table = Table { bodies, image, tls, vtables, missing: None, missing_routine: None, stops: (&raw const *stops) as u64 };
     // Not `together`: nothing runs before the commit, so no gate is needed.
-    if let Err(error) = driver.edit(Txn(1), &binds, false, &mut table) {
+    if let Err(error) = driver.edit(Txn(1), binds.0.as_slice(), false, &mut table) {
         return Err(match (table.missing_routine, table.missing) {
             (Some(routine), _) => PlaceError::NoRoutine { routine, library: routine_library(routine) },
             (None, Some(name)) => PlaceError::NoSymbol { name },

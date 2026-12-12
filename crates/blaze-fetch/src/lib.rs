@@ -1,5 +1,5 @@
 //! blaze-fetch: the sources of a project's dependencies, obtained by blaze itself
-//! (docs/v2/plan/design/fetch.md).
+//! (docs/plan/design/fetch.md).
 //!
 //! ```text
 //! Cargo.lock --plan--> units --Machine--> effects (lookup, HTTPS, put) --> one record a unit
@@ -36,19 +36,27 @@
 
 
 extern crate alloc;
+pub mod attested;
+pub mod auth;
 mod casefold;
 pub mod correct;
 pub mod digest;
 pub mod drive;
 pub mod fetch;
+pub mod github;
 pub mod index;
 pub mod local;
 // A pinned native input's archive verified, unpacked and checked against its tree pin.
 pub mod native;
 pub mod machine;
 pub mod pack;
+pub mod p2p_swarm;
 pub mod peer;
+pub mod pkg_index;
 pub mod plan;
+pub mod remote_cas;
+pub mod remote_spec;
+pub mod stream_exec;
 pub mod submodule;
 pub mod tree;
 pub mod unpack;
@@ -57,11 +65,15 @@ pub mod unpack;
 mod tests;
 
 pub use crate::{
+    auth::{
+        AuthError, AuthToken, CredentialProcess, CredentialSource, CredentialsFiles, EnvLookup, ResolveInput,
+        ResolveOutcome, ResolvedCredential, UnauthorizedInfo,
+    },
     digest::{Algo, Blake3, Digest, DigestRefused, Hashed, Hashing, WeakAlgo},
     drive::{FetchIo, Reserved, Woke},
-    fetch::{Effect, Failed, Limits, Machine, Method, NetFailure, Outcome, Reply, StoreFailure, Why},
+    fetch::{CrateOrigin, Effect, Failed, Limits, Machine, Method, NetFailure, Outcome, Reply, StoreFailure, Why},
     pack::{Codec, File, FileBytes, FileEntry, Mode, PackRefused, PackView},
-    plan::{Plan, PlanRefused, Skip, SourceId, Unit},
+    plan::{Plan, PlanRefused, PlannedWithRegistries, Skip, SourceId, Unit},
     unpack::UnpackError,
 };
 
@@ -81,6 +93,8 @@ pub enum Plant {
     CommitFromServer,
     /// A git tree's submodule (`0o160000`) row is silently dropped while packing.
     DropSubmodule,
+    /// An authenticated registry `.crate` request omits the `Authorization` header.
+    DropAuth,
 }
 
 #[cfg(test)]

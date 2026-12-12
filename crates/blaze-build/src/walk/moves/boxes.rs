@@ -86,7 +86,7 @@ pub(in crate::walk) fn from_ty(error: TyErr) -> BuildError {
     }
 }
 
-impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
+impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The contents type `T` when ground type `g` is a `Box<T, ..>` (the `owned_box` lang
     /// item), else `None`.
     pub(in crate::walk) fn box_arg(&self, g: PTy) -> Result<Option<PTy>, TyErr> {
@@ -109,16 +109,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         let mut l = self.layout(g)?;
         let mut off = 0i32;
         for _ in 0..BOX_NESTING {
-            let Shape::Fields { first, len } = self.layouts[l as usize].shape else { return Err(NOT_FIRST) };
-            if len == 0 || self.layouts[l as usize].is_union {
+            let Shape::Fields { first, len } = self.layouts.0[l as usize].shape else { return Err(NOT_FIRST) };
+            if len == 0 || self.layouts.0[l as usize].is_union {
                 return Err(NOT_FIRST);
             }
-            let (_, o, repr) = self.layout_fields[first as usize];
+            let (_, o, repr) = self.layout_fields.0[first as usize];
             off += o as i32;
             match repr {
                 Repr::Ptr => return Ok(off),
                 Repr::Agg(fl) => {
-                    let ty = self.layouts[fl as usize].ty;
+                    let ty = self.layouts.0[fl as usize].ty;
                     if matches!(self.ground_node(ty)?, PNode::Ptr(..) | PNode::Ref(..)) {
                         return Ok(off);
                     }
@@ -165,10 +165,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// move out; a box's contents are not such a field). `None` (`steps` as they were) for
     /// any other place. `e`'s own adjustments are the caller's (`derefs`).
     pub(super) fn path_steps(&mut self, e: ExprId, derefs: u32) -> Result<Option<(PatId, bool)>, BuildError> {
-        let start = self.moves.steps.len();
+        let start = self.moves.steps.0.len();
         let mut drops = false;
         for _ in 0..derefs {
-            self.moves.steps.push(Step::Deref);
+            with alloc = self.cap_alloc {
+                self.moves.steps.0.push(Step::Deref);
+            }
         }
         let mut cur = e;
         let mut is_base = false;
@@ -177,7 +179,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                 // A base's own adjustments come after its value: nearer the leaf.
                 let Some(k) = self.box_derefs(cur)? else { break None };
                 for _ in 0..k {
-                    self.moves.steps.push(Step::Deref);
+                    with alloc = self.cap_alloc {
+                        self.moves.steps.0.push(Step::Deref);
+                    }
                 }
             }
             is_base = true;
@@ -206,15 +210,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                         break None;
                     }
                     let Repr::Agg(l) = self.repr(base_g).map_err(|error| Self::ty_err(base, error))? else { break None };
-                    if self.layouts[l as usize].is_union {
+                    if self.layouts.0[l as usize].is_union {
                         break None;
                     }
-                    let Shape::Fields { first, len } = self.layouts[l as usize].shape else { break None };
+                    let Shape::Fields { first, len } = self.layouts.0[l as usize].shape else { break None };
                     if k >= len {
                         return Err(malformed("a field index past its aggregate's fields"));
                     }
-                    drops |= self.layouts[l as usize].drop_fn.is_some();
-                    self.moves.steps.push(Step::Field(first + k));
+                    drops |= self.layouts.0[l as usize].drop_fn.is_some();
+                    with alloc = self.cap_alloc {
+                        self.moves.steps.0.push(Step::Field(first + k));
+                    }
                     cur = base;
                 }
                 // `*b` overloaded: the dereference is `b`'s own last adjustment, pushed as a
@@ -224,10 +230,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             }
         };
         let Some(x) = x else {
-            self.moves.steps.truncate(start);
+            self.moves.steps.0.truncate(start);
             return Ok(None);
         };
-        self.moves.steps[start..].reverse();
+        self.moves.steps.0[start..].reverse();
         Ok(Some((x, drops)))
     }
 
@@ -235,13 +241,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// path's start and length in `steps`, and whether a container on it implements `Drop`.
     /// walk/moves.rs `field_path` is this with no dereference of `e`'s own.
     pub(in crate::walk) fn place_path(&mut self, e: ExprId, derefs: u32) -> Result<Option<(PatId, blaze_lir::func::SlotId, u32, u32, bool)>, BuildError> {
-        let start = self.moves.steps.len() as u32;
+        let start = self.moves.steps.0.len() as u32;
         let Some((x, drops)) = self.path_steps(e, derefs)? else { return Ok(None) };
         let Some(mask) = self.field_mask(x) else {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Ok(None);
         };
-        let len = self.moves.steps.len() as u32 - start;
+        let len = self.moves.steps.0.len() as u32 - start;
         Ok(Some((x, mask, start, len, drops)))
     }
 
@@ -262,7 +268,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             return self.move_temp_box_contents(e, n, at, repr);
         };
         if drops {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Err(unsupported(e, "a move out of a field of a type that implements `Drop` (E0509)"));
         }
         let Some(bit) = self.part_bit(mask, start, len, 0, Some(e))? else {
@@ -284,10 +290,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             ));
         };
         if drops {
-            self.moves.steps.truncate(start as usize);
+            self.moves.steps.0.truncate(start as usize);
             return Err(unsupported(e, "a move out of a field of a type that implements `Drop` (E0509)"));
         }
-        let held_at = self.moves.temp_spills.iter().rev().find(|&&(b, _)| b == base).map(|&(_, spilled)| spilled);
+        let held_at = self.moves.temp_spills.0.iter().rev().find(|&&(b, _)| b == base).map(|&(_, spilled)| spilled);
         self.move_temp_part(e, base, start, len, held_at, at, repr)
     }
 
@@ -322,7 +328,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         if let Some((_, mask, path_start, path_len, drops)) = self.place_path(start, derefs)? {
             if drops {
                 let keep = usize::try_from(path_start).map_err(|_| malformed("move step offset past usize"))?;
-                self.moves.steps.truncate(keep);
+                self.moves.steps.0.truncate(keep);
                 return Err(unsupported(e, "a move out of a field of a type that implements `Drop` (E0509)"));
             }
             let Some(bit) = self.part_bit(mask, path_start, path_len, 0, Some(e))? else {
@@ -354,26 +360,28 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
             _ => return Err(malformed("a move out of a temporary `Box`'s contents with no recorded dereference of the box")),
         };
         let found = self
-            .scope_pats
+            .scope_pats.0
             .iter()
             .rposition(|h| matches!(*h, Held::Rest { at: a, variant: None, .. } | Held::Moved { at: a, .. } if a == (p, 0)));
         let Some(i) = found else {
             return Err(unsupported(e, "a move out of the contents of a temporary `Box` not held to its scope's end (an extended temporary)"));
         };
-        let existing = *self.scope_pats.get(i).ok_or(malformed("temporary `Box` scope entry past scope_pats"))?;
+        let existing = *self.scope_pats.0.get(i).ok_or(malformed("temporary `Box` scope entry past scope_pats"))?;
         let mask = match existing {
             Held::Moved { mask, .. } => mask,
             _ => {
                 let t = self.expr_ty(e)?;
                 let g = self.ground_ty(t).map_err(|error| Self::ty_err(e, error))?;
                 let slot = self.new_temp_mask((p, 0), e);
-                let entry = self.scope_pats.get_mut(i).ok_or(malformed("temporary `Box` scope entry past scope_pats"))?;
+                let entry = self.scope_pats.0.get_mut(i).ok_or(malformed("temporary `Box` scope entry past scope_pats"))?;
                 *entry = Held::Moved { at: (p, 0), g, mask: slot };
                 slot
             }
         };
-        let start = u32::try_from(self.moves.steps.len()).map_err(|_| malformed("move steps past u32"))?;
-        self.moves.steps.push(Step::Deref);
+        let start = u32::try_from(self.moves.steps.0.len()).map_err(|_| malformed("move steps past u32"))?;
+        with alloc = self.cap_alloc {
+            self.moves.steps.0.push(Step::Deref);
+        }
         let Some(bit) = self.part_bit(mask, start, 1, 0, Some(e))? else {
             return Err(unsupported(e, "a move out of more than 256 parts of one temporary (its bitset)"));
         };
@@ -415,7 +423,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// contents moved out runs this alone (`Do::BoxFree`).
     pub(in crate::walk) fn drop_box_free(&mut self, g: PTy, p: Value) -> Result<(), BuildError> {
         let l = self.layout(g).map_err(from_ty)? as usize;
-        if self.layouts[l].is_union || !matches!(self.layouts[l].shape, Shape::Fields { .. }) {
+        if self.layouts.0[l].is_union || !matches!(self.layouts.0[l].shape, Shape::Fields { .. }) {
             return Err(malformed("a `Box` whose layout is not a struct's fields"));
         }
         // Its `Drop` (the free), whose landing drops its fields, then its fields
@@ -462,7 +470,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
                     continue;
                 }
                 let qi = usize::try_from(q).map_err(|_| malformed("moved part index past usize"))?;
-                let qp = *self.moves.parts.get(qi).ok_or(malformed("moved part index past parts table"))?;
+                let qp = *self.moves.parts.0.get(qi).ok_or(malformed("moved part index past parts table"))?;
                 if qp.len != deref_depth {
                     return Err(malformed("a moved part below a `Box<dyn>`'s contents (E0161)"));
                 }
@@ -490,8 +498,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// expression whose adjustments start with box dereferences not followed by a borrow (an
     /// autoderef by value). `None` for anything else, and for the operand of an overloaded `*`
     /// (its `*` is the expression that moves).
-    fn part_move_of(&mut self, e: ExprId, c: u32, parent: &[(u32, bool)]) -> Result<Option<(ExprId, u32, PTy)>, BuildError> {
-        let up = parent.get(c as usize).map_or(NO_EXPR, |&(up, _)| up);
+    fn part_move_of(&mut self, e: ExprId, c: u32) -> Result<Option<(ExprId, u32, PTy)>, BuildError> {
+        let up = self.expr_parent_of(c as usize).map_or(NO_EXPR, |(up, _)| up);
         if up != NO_EXPR
             && let Expr::Unary { op: UnOp::Deref, operand } = self.expr(ExprId(up))?
             && operand.0 == c
@@ -528,8 +536,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
     /// Whether the use whose outermost parenthesis is `c` is in place (borrowed, assigned to,
     /// the base of a further field or index, compared, matched, a `let` condition's
     /// scrutinee): it moves nothing.
-    fn used_in_place(&self, c: u32, parent: &[(u32, bool)]) -> Result<bool, BuildError> {
-        let up = parent.get(c as usize).map_or(NO_EXPR, |&(up, _)| up);
+    fn used_in_place(&self, c: u32) -> Result<bool, BuildError> {
+        let up = self.expr_parent_of(c as usize).map_or(NO_EXPR, |(up, _)| up);
         if up == NO_EXPR {
             return Ok(false);
         }
@@ -549,36 +557,39 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, A> {
         })
     }
 
-    /// `scan_flags`, with `parent` per expression: a local some part of which is moved out by
-    /// a place expression in a value context (`let a = t.f;`, `let x = *b;`, `let y =
+    /// `scan_flags`, with `parent` per expression in `expr_state`: a local some part of which is
+    /// moved out by a place expression in a value context (`let a = t.f;`, `let x = *b;`, `let y =
     /// (*b).a;`, `b.consume()` through a box), of a type that needs drop, gets field flags
     /// (`partial`): the word its moves clear and its drops read. Replaces walk/moves.rs
     /// `scan_field_moves`, which saw fields only: one scan for every place path.
-    pub(in crate::walk) fn scan_part_moves(&mut self, parent: &[(u32, bool)]) -> Result<(), BuildError> {
+    pub(in crate::walk) fn scan_part_moves(&mut self, in_region: Option<&[u8]>) -> Result<(), BuildError> {
         for i in 0..self.body.exprs.len() {
+            if in_region.is_some_and(|m| m.get(i).copied().unwrap_or(0) == 0) {
+                continue;
+            }
             let e = ExprId(i as u32);
             if let Expr::Paren(_) = self.expr(e)? {
                 continue;
             }
             // The context: the parent of the outermost parenthesis around it.
             let mut c = i as u32;
-            while let Some(&(up, _)) = parent.get(c as usize)
+            while let Some((up, _)) = self.expr_parent_of(c as usize)
                 && up != NO_EXPR
                 && let Expr::Paren(_) = self.expr(ExprId(up))?
             {
                 c = up;
             }
-            let Some((start, derefs, moved)) = self.part_move_of(e, c, parent)? else { continue };
-            if self.used_in_place(c, parent)? {
+            let Some((start, derefs, moved)) = self.part_move_of(e, c)? else { continue };
+            if self.used_in_place(c)? {
                 continue;
             }
-            let mark = self.moves.steps.len();
+            let mark = self.moves.steps.0.len();
             let root = self.path_steps(start, derefs)?;
-            self.moves.steps.truncate(mark);
+            self.moves.steps.0.truncate(mark);
             let Some((x, _)) = root else { continue };
             let g = self.ground_ty(moved).map_err(|error| Self::ty_err(e, error))?;
             if self.needs_drop(g).map_err(|error| Self::ty_err(e, error))? {
-                *self.partial.get_mut(x.ix()).ok_or(malformed("a local past `pats`"))? = true;
+                self.set_pat_flag(x.ix(), crate::walk::PAT_PARTIAL, true).ok_or(malformed("a local past `pats`"))?;
             }
         }
         Ok(())

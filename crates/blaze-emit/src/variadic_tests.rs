@@ -35,7 +35,7 @@
 
 use std::alloc::Global;
 
-use blaze_code::record::SiteKind;
+use blaze_tier::RelocKind;
 use blaze_lir::{
     Builder, Flags, Full, Ty,
     builder::{MemAttrs, Param, Variadic},
@@ -48,8 +48,8 @@ use crate::pass::{FloatWidth, Loc, Regs};
 use crate::tests::emitted_for;
 use crate::{Isa, Named, Names, Os, Outside, Via, emit_record};
 
-const APPLE: Isa = Isa { lse: true, os: Os::MacOs };
-const LINUX: Isa = Isa { lse: true, os: Os::Linux };
+const APPLE: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::MacOs };
+const LINUX: Isa = Isa { arch: crate::Arch::Arm64, lse: true, os: Os::Linux };
 
 /// `snprintf`'s declared parameters: `char *`, `size_t`, `const char *`.
 const DECLARED: [Param; 3] = [Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::PTR)];
@@ -146,6 +146,46 @@ fn variadic_call_words_stack_on_apple_and_use_x3_d0_on_linux() {
     assert_ne!(linux[blr + 1], enc::add_imm(SP, SP, 16, false), "Linux: no outgoing area to close");
 }
 
+/// The target is explicit: this checks Apple's odd pair rule on a Linux test host too.
+/// Whole-pair exhaustion and the following scalar must agree with AAPCS64 on both.
+#[test]
+fn i128_placement_uses_the_target_pair_rule_and_spills_whole() {
+    use crate::pass::stack::{Nsaa, Stacked};
+
+    for (os, odd_first) in [(Os::Linux, 2), (Os::MacOs, 1)] {
+        let prefix_regs = |prefix| {
+            let mut regs = Regs::new(os);
+            for _ in 0..prefix {
+                assert!(matches!(regs.next(Ty::I64), Some(Loc::X(_))));
+            }
+            regs
+        };
+
+        for (prefix, first) in [(1, odd_first), (6, 6)] {
+            let mut regs = prefix_regs(prefix);
+            let mut nsaa = Nsaa::new(os);
+            assert_eq!(regs.next(Ty::I128), Some(Loc::Pair(first)));
+            assert_eq!(nsaa.end(), 0);
+        }
+
+        for prefix in [7, 8] {
+            let mut regs = prefix_regs(prefix);
+            let mut nsaa = Nsaa::new(os);
+            assert_eq!(regs.next(Ty::I128), None);
+            assert_eq!(nsaa.place(Ty::I128), Some(Stacked { at: 0, bytes: 16 }));
+            assert_eq!(regs.next(Ty::I64), None);
+            assert_eq!(nsaa.place(Ty::I64), Some(Stacked { at: 16, bytes: 8 }));
+        }
+
+        let mut regs = prefix_regs(8);
+        let mut nsaa = Nsaa::new(os);
+        assert_eq!(regs.next(Ty::I8), None);
+        assert!(nsaa.place(Ty::I8).is_some());
+        assert_eq!(regs.next(Ty::I128), None);
+        assert_eq!(nsaa.place(Ty::I128), Some(Stacked { at: 16, bytes: 16 }));
+    }
+}
+
 /// Every reference is a C function's name: `snprintf` is one.
 struct ByC;
 
@@ -170,7 +210,12 @@ fn variadic_stores_precede_the_record_call_site() {
         let (record, _) = emit_record(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &ByC, &crate::RoutinePlaces::NONE, isa, heap.alloc()).unwrap_or_else(|why| panic!("{isa:?}: {why}"));
         let code: Vec<u32, Global> =
             record.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-        let calls: Vec<u32, Global> = record.sites.iter().filter(|s| s.kind == SiteKind::Call).map(|s| s.at / 4).collect();
+        let calls: Vec<u32, Global> = record
+            .relocs
+            .iter()
+            .filter(|r| r.kind == RelocKind::GotPage21 && blaze_tier::record::calls(&record.code, r.at + 4))
+            .map(|r| r.at / 4)
+            .collect();
         assert_eq!(calls.len(), 1, "{isa:?}: one call site");
         let at = calls[0] as usize;
         assert_eq!(code[at], enc::adrp(X16, 0), "{isa:?}: the site starts with `adrp x16, 0`");

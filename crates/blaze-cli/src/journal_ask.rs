@@ -1,5 +1,5 @@
 //! The command's side of the checkout's journal helper (end-state.md D168 mechanism 4; the
-//! helper is journal_helper.rs, its session and wire blaze-watch helper.rs): the two
+//! helper is journal_helper.rs, its session and wire journal_wire/helper.rs): the two
 //! instantiations of journal_sweep.rs's [`ChangedSince`] seam that ask it, beside `Replay`.
 //!
 //! **Why a helper.** A replay makes, replays, flushes and stops a stream per command, and the
@@ -29,7 +29,7 @@
 //! reads is read after it: then a write after it is named by the next replay from it (or by the
 //! helper's names since the paired place). The ask and the replay both come before any file of
 //! the checkout is read, so either's place is sound to save; the helper's place is saved only
-//! with ITS journal place (blaze-watch helper.rs `AskAnswer`), never with the replay's end, so a
+//! with ITS journal place (journal_wire/helper.rs `AskAnswer`), never with the replay's end, so a
 //! later replay from the journal place and the helper's names from its place answer the same
 //! question. Under `Both` the ask comes first, so the replay ends after the helper's journal
 //! place, and the union covers every write from the stored place to the place saved.
@@ -45,9 +45,6 @@
 use core::time::Duration;
 
 use blaze_own::Vec;
-use blaze_watch::Nanos;
-use blaze_watch::helper::{self, AskAnswer, AskNext, AskStep, Asking, CheckoutKey, Hello, JournalAt, NotAsked, Version, WireError};
-use blaze_watch::since::{self, Place};
 use bstd::clock::{Clock, Instant};
 use bstd::cx::Cx;
 use bstd::fs::{Cursor, Dir, FsError, PrivateError, ReadWrite};
@@ -58,6 +55,9 @@ use bstd::path::Path;
 
 use crate::CliError;
 use crate::journal_sweep::{ChangedSince, HELPER_PLACE, HelperRow, JOURNAL_WAIT, Said, Stored, Taken};
+use crate::journal_wire::Nanos;
+use crate::journal_wire::helper::{self, AskAnswer, AskNext, AskStep, Asking, CheckoutKey, Hello, JournalAt, NotAsked, Version, WireError};
+use crate::journal_wire::since::{self, Place};
 
 // The stored form keeps a helper's place in journal_sweep.rs's bytes: one size.
 const _: () = assert!(HELPER_PLACE == Place::BYTES);
@@ -77,7 +77,6 @@ const HANGUP_WAIT: Duration = Duration::from_millis(10);
 
 /// Arguments passed to the detached `blaze` child: `journal-helper` alone (cwd is set to the
 /// checkout root, since `blaze journal-helper` takes a relative bstd `Path` or defaults to cwd).
-#[cfg(unix)]
 const HELPER_ARGS: [&str; 1] = ["journal-helper"];
 
 /// Whether a command whose ask found no helper (or a dead one) starts one.
@@ -86,7 +85,6 @@ pub(crate) enum HelperStart<'a> {
     None,
     /// Starts `blaze journal-helper` (with cwd set to `root`) detached in its own session
     /// (`/dev/null` stdio, zero inherited descriptors) when no live helper answered.
-    #[cfg(unix)]
     Detached {
         spawner: bstd::procs::Spawner,
         exe: &'a str,
@@ -98,18 +96,11 @@ pub(crate) enum HelperStart<'a> {
 impl<'a> HelperStart<'a> {
     /// Detached helper start when this host offers a native spawner and knows its own executable
     /// and the checkout's resolved root; otherwise [`HelperStart::None`].
-    #[cfg(unix)]
     pub(crate) fn detached(host: &bstd::host::Host, exe: Option<&'a str>, root: Option<&'a str>, home: Option<&'a str>) -> HelperStart<'a> {
         match (host.spawner(), exe, root) {
             (Ok(spawner), Some(exe), Some(root)) => HelperStart::Detached { spawner, exe, root, home },
             _ => HelperStart::None,
         }
-    }
-
-    /// Detached helper start is unavailable off Unix.
-    #[cfg(not(unix))]
-    pub(crate) fn detached(_host: &bstd::host::Host, _exe: Option<&'a str>, _root: Option<&'a str>, _home: Option<&'a str>) -> HelperStart<'a> {
-        HelperStart::None
     }
 
     /// Starts a detached helper if `outcome` indicates no live helper is serving this checkout.
@@ -126,7 +117,6 @@ impl<'a> HelperStart<'a> {
         }
         match self {
             HelperStart::None => StartedHelper::None,
-            #[cfg(unix)]
             HelperStart::Detached { spawner, exe, root, home } => {
                 let env_pair = home.map(|home| [("HOME", home)]);
                 let env: &[(&str, &str)] = match &env_pair {
@@ -152,9 +142,7 @@ impl<'a> HelperStart<'a> {
 enum StartedHelper {
     NotWanted,
     None,
-    #[cfg(unix)]
     Started(bstd::procs::ProcId),
-    #[cfg(unix)]
     Failed(bstd::procs::RunError),
 }
 
@@ -163,7 +151,7 @@ enum StartedHelper {
 pub(crate) struct Me {
     pub(crate) version: Version,
     pub(crate) checkout: CheckoutKey,
-    /// The checkout's socket, relative to blaze's folder in the home (blaze-watch helper.rs
+    /// The checkout's socket, relative to blaze's folder in the home (journal_wire/helper.rs
     /// `socket_path`: `v2/journal/<16 hex of the key>.sock`).
     pub(crate) socket_path: [u8; helper::SOCKET_PATH_BYTES],
     /// Whether that socket's absolute path fits a socket's address: a command does not
@@ -183,12 +171,12 @@ impl Me {
 
     /// [`Me::socket_path`] as a path beneath blaze's folder in the home.
     pub(crate) fn socket_beneath_home(&self) -> Result<Path, CliError> {
-        let text = core::str::from_utf8(&self.socket_path).map_err(|_| CliError::Text { what: "the helper's socket's name is not UTF-8 (blaze-watch helper.rs `socket_path`)" })?;
+        let text = core::str::from_utf8(&self.socket_path).map_err(|_| CliError::Text { what: "the helper's socket's name is not UTF-8 (journal_wire/helper.rs `socket_path`)" })?;
         Ok(Path::new(text)?)
     }
 }
 
-/// Whether `<HOME>/.blaze/v2/journal/<16 hex>.sock` (blaze-watch helper.rs `socket_path`,
+/// Whether `<HOME>/.blaze/journal/<16 hex>.sock` (journal_wire/helper.rs `socket_path`,
 /// under store.rs `HOME_FOLDER`), its NUL counted, fits a local socket's path
 /// (`bstd::local::SOCKET_PATH_MOST`: `sun_path`, 104 bytes on macOS). Its length is the home's
 /// plus a constant ([`PAST_HOME`]: 40 bytes and the NUL), whatever the checkout's depth: a home
@@ -340,12 +328,12 @@ impl ChangedSince for Asked<'_> {
     ) -> Result<Taken<'f>, CliError> {
         let cx = cx.span("sweep: the changes since the stored answer's place, asked of the journal helper");
         let cx = cx.until(clock.after(JOURNAL_WAIT));
-        let mut taken = Taken::begin_for(&cx, fs, root, clock, stored, frame)?;
         if let Some(leaves) = self.replay.use_direct_sweep() {
-            // Small checkout fast path: skip connecting to or spawning `journal-helper` (which
-            // waits ~11–12 ms on an `fseventsd` sync cookie) and go straight to the direct batched
+            // Small checkout fast path: skip `Taken::begin_for` (`.blaze/.gitignore`,
+            // `target/CACHEDIR.TAG`, and linked-worktree external `.git` probes) as well as
+            // connecting to or spawning `journal-helper`, and go straight to the direct batched
             // stat sweep (`getattrlistbulk` / `fstatat`).
-            taken.refused_without_replay();
+            let mut taken = Taken::direct_sweep(clock, frame);
             taken.said(HelperRow {
                 by: Self::NAME,
                 ask_ns: 0,
@@ -357,14 +345,12 @@ impl ChangedSince for Asked<'_> {
             });
             return Ok(taken);
         }
+        let mut taken = Taken::begin_for(&cx, fs, root, clock, stored, frame)?;
         let asked = ask(&cx, home, clock, self.me, paired_place(stored), frame)?;
         // Spawn a detached helper before any fallback replay so helper startup overlaps with the
         // replay instead of running serially after it.
         let started = self.start.maybe_start(&cx, &asked.outcome);
-        #[cfg(unix)]
         let started_helper = matches!(started, StartedHelper::Started(_));
-        #[cfg(not(unix))]
-        let started_helper = false;
         let skip_replay = self.replay.skip_fallback_replay(stored.has_checkout_cursor(), started_helper);
         let mut replayed = false;
         let names = match asked.outcome {
@@ -497,7 +483,7 @@ struct AskedOnce<'f> {
     ns: u64,
 }
 
-/// The ask's driver (blaze-watch helper.rs `Asking`, sans-IO, decides each step): the socket's
+/// The ask's driver (journal_wire/helper.rs `Asking`, sans-IO, decides each step): the socket's
 /// folder under blaze's folder in the home (`home`) made the user's alone, connect, hello,
 /// ask, answer, all under `helper::ASK_DEADLINE`. Never an error: every way it ends is an
 /// [`Outcome`] the line prints, and the caller replays. `Err` only for the socket's path, made
@@ -671,7 +657,7 @@ pub(crate) fn read_frame<'b>(cx: &Cx, conn: &Conn, buf: &'b mut Bytes<'_>) -> Re
 }
 
 /// Where the helper's names and the replay's differ (`Both`), each side's names that no name of
-/// the other covers (blaze-watch since.rs `covers`: a name, or a folder above it). Left out of
+/// the other covers (journal_wire/since.rs `covers`: a name, or a folder above it). Left out of
 /// both: the checkout's own entry (`""`) and blaze's cookie and socket folders, which each
 /// side writes for itself.
 pub(crate) struct Differ<'a, 'f> {
@@ -681,9 +667,9 @@ pub(crate) struct Differ<'a, 'f> {
 
 /// Names of blaze's own traffic, compared by neither side: the replay's and the helper's cookies
 /// (blaze-core fsevents.rs `COOKIE_AREA`). The helper's socket is under the home since
-/// 2026-11-21 (blaze-watch helper.rs `SOCKET_FOLDER`), no name of the checkout's.
+/// 2026-11-21 (journal_wire/helper.rs `SOCKET_FOLDER`), no name of the checkout's.
 #[cfg_attr(not(test), allow(dead_code))]
-const OWN_TRAFFIC: [&str; 1] = [".blaze/v2/fsevents"];
+const OWN_TRAFFIC: [&str; 1] = [blaze_paths::checkout::FSEVENTS];
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn compared(name: &str) -> bool {
@@ -768,9 +754,7 @@ fn write_said(out: &mut Said, asked: &AskedOnce<'_>, started: &StartedHelper, di
     match started {
         StartedHelper::NotWanted => {}
         StartedHelper::None => out.write_str("; a helper would be started (HelperStart::None: none is; `blaze journal-helper` runs one)")?,
-        #[cfg(unix)]
         StartedHelper::Started(pid) => write!(out, "; started detached journal helper (pid {pid})")?,
-        #[cfg(unix)]
         StartedHelper::Failed(error) => write!(out, "; starting detached journal helper failed: {error}")?,
     }
     match &asked.detail {
@@ -879,5 +863,57 @@ mod replay_policy_tests {
         let helper = taken.helper.as_ref().expect("helper row recorded");
         assert_eq!(helper.ask_ns, 0, "direct sweep must skip helper connect/ask");
         assert!(helper.said.as_str().contains("skipped helper and replay (direct sweep"));
+    }
+
+    /// Causal regression test (Rule 23): on the direct-sweep fast path (`<= SMALL_CHECKOUT_LEAVES`),
+    /// `Asked::changed_since` bypasses `Taken::begin_for` completely — skipping `.blaze/.gitignore`
+    /// creation/reads, `target/CACHEDIR.TAG` probes, and linked-worktree external `.git` probes —
+    /// whereas the non-direct-sweep control (`ReplayPolicy::Always`) runs `Taken::begin_for`.
+    #[test]
+    fn direct_sweep_skips_begin_for_fs_probes_and_worktree_git_checks() {
+        let frame = Frame::with_reserve(crate::engine_check::REQUEST_FRAME, bstd::mem::Tag::Other).expect("frame");
+        let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(29, bstd::io::Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let root = fs.root();
+        let clock = io.need_clock().expect("clock");
+        // Seed a linked-worktree `.git` pointer file (no `.blaze/.gitignore` yet).
+        root.publish(
+            &cx,
+            &Path::new(crate::sweep::GIT).expect(".git"),
+            bstd::fs::Content::bytes(b"gitdir: /external/repo/.git/worktrees/wt1\n"),
+            bstd::fs::Durable::No,
+        )
+        .expect("write .git file");
+        let ignore_path = Path::new(crate::sweep::HOME_IGNORE).expect("ignore path");
+        assert!(root.stat(&cx, &ignore_path).expect("stat").is_none());
+
+        let build = bstd::host::BuildId::of(b"test-build").expect("build id");
+        let me = Me::of(&build, Some("/checkout/small"), Some("/home/u"), &frame);
+        let direct = Asked {
+            me,
+            start: HelperStart::None,
+            replay: ReplayPolicy::Auto { stored_leaves: Some(1545) },
+        };
+        let taken = direct.changed_since(&cx, &fs, &root, &root, &clock, Stored::NONE, &frame).expect("direct sweep");
+        assert!(taken.is_direct_sweep(), "must mark direct_sweep = true");
+        assert_eq!(taken.helper.as_ref().expect("helper").ask_ns, 0);
+        assert!(
+            root.stat(&cx, &ignore_path).expect("stat").is_none(),
+            "direct sweep must skip Taken::begin_for (must not touch or create .blaze/.gitignore)"
+        );
+        assert_eq!(
+            taken.counts(0, 0).git,
+            crate::journal_sweep::GitCheck::NONE,
+            "direct sweep must skip worktree_git_needs_check (direct sweep stats every leaf anyway)"
+        );
+
+        // Control: non-direct-sweep (`ReplayPolicy::Always`) runs `Taken::begin_for`, creating
+        // `.blaze/.gitignore` and setting `git.forced = true` for the linked worktree `.git` file.
+        let non_direct = Asked { me, start: HelperStart::None, replay: ReplayPolicy::Always };
+        let control = non_direct.changed_since(&cx, &fs, &root, &root, &clock, Stored::NONE, &frame).expect("control");
+        assert!(!control.is_direct_sweep());
+        assert!(root.stat(&cx, &ignore_path).expect("stat").is_some(), "control must run Taken::begin_for");
+        assert!(control.counts(0, 0).git.forced, "control must detect linked-worktree external .git");
     }
 }

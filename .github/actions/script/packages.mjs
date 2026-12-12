@@ -52,6 +52,14 @@ function workspace(owner) {
   let dir = dirname(owner.path);
   while (true) {
     const path = dir === "." ? "Cargo.toml" : `${dir}/Cargo.toml`;
+    const explicitWorkspace = owner.data.package?.workspace;
+    if (typeof explicitWorkspace === "string") {
+      const workspacePath = resolve(root, dirname(owner.path), explicitWorkspace, "Cargo.toml");
+      const workspaceRel = relative(root, workspacePath);
+      const candidate = manifest(workspaceRel);
+      table(candidate.data.workspace, `${workspaceRel}: workspace`);
+      return candidate;
+    }
     // lstat also sees a dangling symlink, which manifest() must refuse rather than skip.
     let present;
     try { lstatSync(resolve(root, path)); present = true; }
@@ -71,7 +79,9 @@ function workspace(owner) {
 function identity(owner) {
   const pkg = table(owner.data.package, `${owner.path}: package`);
   const packageName = name(pkg.name, `${owner.path}: package.name`);
-  if (Object.hasOwn(pkg, "workspace")) fail(`${owner.path}: explicit package.workspace is unsupported by the source key`);
+  if (Object.hasOwn(pkg, "workspace") && typeof pkg.workspace !== "string") {
+    fail(`${owner.path}: package.workspace must name the ancestor workspace manifest`);
+  }
   let version = pkg.version;
   if (typeof version !== "string") {
     const inherited = table(version, `${owner.path}: package.version`);
@@ -90,7 +100,7 @@ function select(path, expectedName) {
   // the ancestor workspace even when identity() did not need its package.version.
   workspace(owner);
   if (actual.name !== expectedName) fail(`${owner.path}: declared package ${expectedName} is actually ${actual.name}`);
-  if (!wanted.has(actual.key)) fail(`${owner.path}: local identity is absent from the scripts lock closure: ${actual.key}`);
+  if (!wanted.has(actual.key)) fail(`${owner.path}: local identity is absent from the selected lock closure: ${actual.key}`);
   const previous = sources.get(actual.key);
   if (previous && previous.path !== owner.path) fail(`ambiguous declared local package: ${actual.key}: ${previous.path}, ${owner.path}`);
   if (!previous) {
@@ -133,7 +143,7 @@ function dependencies(owner, data) {
 }
 
 try {
-  if (process.argv.length !== 4) fail("usage: packages.mjs LOCAL_IDENTITIES USED_MANIFESTS");
+  if (process.argv.length < 5) fail("usage: packages.mjs LOCAL_IDENTITIES USED_MANIFESTS ROOT_PACKAGE...");
   const rows = readFileSync(process.argv[2], "utf8").trimEnd().split("\n");
   var wanted = new Set();
   var wantedNames = new Set();
@@ -148,7 +158,10 @@ try {
     fail(".cargo/config.toml: Cargo source overrides are unsupported by the source key");
   }
   const top = manifest("Cargo.toml");
-  select("scripts/Cargo.toml", "scripts");
+  for (const rootPackage of process.argv.slice(4)) {
+    const packageName = name(rootPackage, "root package");
+    select(`${packageName}/Cargo.toml`, packageName);
+  }
   if (Object.hasOwn(top.data, "workspace")) {
     const shared = table(top.data.workspace, "Cargo.toml: workspace").dependencies;
     if (shared !== undefined) {

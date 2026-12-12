@@ -662,6 +662,7 @@ impl Refusal<'_> {
             Refusal::WriteToImmutable => Refusal::WriteToImmutable,
             Refusal::MutableStatic { item } => Refusal::MutableStatic { item },
             Refusal::NotConstFn { item } => Refusal::NotConstFn { item },
+            Refusal::UnstableConstFn { item, feature } => Refusal::UnstableConstFn { item, feature },
             Refusal::UnknownIntrinsic { item } => Refusal::UnknownIntrinsic { item },
             Refusal::FnFact { item, fact } => Refusal::FnFact { item, fact },
             Refusal::InvalidBool { value } => Refusal::InvalidBool { value },
@@ -698,6 +699,7 @@ impl Refusal<'_> {
             Refusal::NoSize { item } => Refusal::NoSize { item: *item },
             Refusal::MutableStatic { item } => Refusal::MutableStatic { item: *item },
             Refusal::NotConstFn { item } => Refusal::NotConstFn { item: *item },
+            Refusal::UnstableConstFn { item, feature } => Refusal::UnstableConstFn { item: *item, feature: *feature },
             Refusal::UnknownIntrinsic { item } => Refusal::UnknownIntrinsic { item: *item },
             Refusal::Literal(e) => Refusal::Literal(*e),
             Refusal::Unreachable => Refusal::Unreachable,
@@ -1082,7 +1084,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                             };
                             let key = self.vtable_key_of(from, principal, args)?;
                             let k = u32::try_from(code.vtables.len()).map_err(|_| malformed("more trait-object vtables than fit u32"))?;
-                            code.vtables.push(ConstVtable { key, vtable: blaze_build::vtable::VtableRef { concrete: from, principal, args } });
+                            code.vtables.push(ConstVtable { key, vtable: blaze_build::vtable::VtableRef { concrete: from, principal, args, slot_mask: None } });
                             let dst = self.reg(cc, Kind::V);
                             self.emit(code, cc, Op::UnsizeDyn { dst, src, k });
                             dst
@@ -1253,7 +1255,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     fn final_ty_c(&mut self, cc: &mut Cc<'w, '_>, e: ExprId) -> R<'a, PTy> {
         let typed = cc.typed;
-        let r = rows(typed.adjusts.0, e);
+        let r = typed.adjust_rows(e);
         match r.end.checked_sub(1).filter(|&l| l >= r.start) {
             Some(last) => self.cg(cc, typed.adjusts.2[last]),
             None => self.ety_c(cc, e),
@@ -1699,7 +1701,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// Whether `e`, through parentheses, is a local kept in a register, with no adjustment.
     fn reg_local(&self, cc: &Cc<'w, '_>, mut e: ExprId) -> Option<Reg> {
         loop {
-            if !rows(cc.typed.adjusts.0, e).is_empty() {
+            if !cc.typed.adjust_rows(e).is_empty() {
                 return None;
             }
             match cc.typed.body.exprs.get(e.ix())? {
@@ -1899,8 +1901,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 match (self.node(from)?, self.node(to)?) {
                     // A fn item cast to a fn pointer (`id::<T> as fn(T) -> T`) where the checker
                     // left the operand a fn item: reified as the adjustment is. Its value is
-                    // zero-sized, so `src` holds nothing to read.
-                    (PNode::FnDef(..), PNode::FnPtr(..)) => {
+                    // zero-sized, so `src` holds nothing to read. To a raw pointer
+                    // (`detect as *mut ()`) it is the same word: a fn pointer cast to a raw
+                    // pointer keeps its value (`Machine::cast`).
+                    (PNode::FnDef(..), PNode::FnPtr(..) | PNode::Ptr(..)) => {
                         let dst = self.reify(code, cc, from)?;
                         cc.rs.push(dst);
                         return Ok(());
@@ -2605,7 +2609,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     cc.tasks.push(C::Eval(rhs, Mode::Value));
                 }
             }
-            Expr::Ref { operand, .. } => {
+            Expr::Ref { operand, .. } | Expr::OutRef { operand } => {
                 cc.tasks.push(C::Ref(e));
                 cc.tasks.push(C::Eval(operand, Mode::Place));
             }
@@ -2651,7 +2655,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if is_async {
                     return Err(unsupported("an `async` closure in a constant"));
                 }
-                let coerced = rows(typed.adjusts.0, e).any(|i| typed.adjusts.1[i] == AdjustKind::ClosureFnPointer);
+                let coerced = typed.adjust_rows(e).any(|i| typed.adjusts.1[i] == AdjustKind::ClosureFnPointer);
                 if !coerced {
                     let t = self.ety_c(cc, e)?;
                     let ty = self.ty(code, t)?;
@@ -2765,7 +2769,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// Whether `operand`'s last adjustment is an overloaded dereference: the checker records
     /// overloaded `*x` on `x` itself (rules/op.rs `expr_unary`), so `x`'s adjusted place IS `*x`.
     fn deref_on_operand(&self, cc: &Cc<'w, '_>, operand: ExprId) -> bool {
-        rows(cc.typed.adjusts.0, operand)
+        cc.typed
+            .adjust_rows(operand)
             .last()
             .and_then(|i| cc.typed.adjusts.1.get(i))
             .is_some_and(|k| matches!(k, AdjustKind::Deref { overloaded: Some(_) }))
@@ -2806,9 +2811,19 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic(Intrinsic),
         }
         let call_kind = match self.world.fn_kind(item) {
-            FnKind::Const => DerefCall::Const,
+            FnKind::Const => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
+                DerefCall::Const
+            }
             FnKind::Panic => DerefCall::Panic,
-            FnKind::Intrinsic(i) => DerefCall::Intrinsic(i),
+            FnKind::Intrinsic(i) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
+                DerefCall::Intrinsic(i)
+            }
             FnKind::NotConst => return Err(Stop::Refused(Refusal::NotConstFn { item })),
             FnKind::UnknownIntrinsic => return Err(Stop::Refused(Refusal::UnknownIntrinsic { item })),
             FnKind::Missing(fact) => return Err(Stop::Refused(Refusal::FnFact { item, fact })),
@@ -2868,7 +2883,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let typed = cc.typed;
         let mut out = self.pop_r(cc)?;
         let mut ty = self.ety_c(cc, e)?;
-        for i in rows(typed.adjusts.0, e) {
+        for i in typed.adjust_rows(e) {
             let next = self.cg(cc, typed.adjusts.2[i])?;
             out = match typed.adjusts.1[i] {
                 // A fn pointer's safety, like a raw pointer's mutability: the same value.
@@ -2962,6 +2977,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         self.remap_union(cc, code, src_pl, ty, next, None)?
                     }
                 }
+                AdjustKind::UniformityWiden => out,
                 AdjustKind::RecordProject => {
                     if ty == next {
                         out
@@ -3099,6 +3115,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let ret = self.ety_c(cc, e)?;
         let dst = match self.world.fn_kind(item) {
             FnKind::Const => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 let regs = self.arg_regs(cc, code, &vals)?;
                 code.calls.push(Call { item, args, regs, link: Cell::new(u32::MAX), intrinsic: None, ret });
                 let dst = self.reg(cc, Kind::V);
@@ -3122,6 +3141,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.reg(cc, Kind::V)
             }
             FnKind::Intrinsic(Intrinsic::ConstEvalSelect) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 // `const_eval_select(args, const_fn, rt_fn)`: the const fn, called with the
                 // tuple's fields.
                 let (&(tuple, tt), &f) = (vals.first().ok_or(malformed("`const_eval_select` arguments"))?, exprs.get(1).ok_or(malformed("`const_eval_select` arguments"))?);
@@ -3139,6 +3161,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     inner.push((fp, ft));
                 }
                 let (k, l) = self.resolve(k, l)?;
+                if let Some(feature) = self.world.const_unstable_denied(code.item, k) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item: k, feature }));
+                }
                 let regs = self.arg_regs(cc, code, &inner)?;
                 code.calls.push(Call { item: k, args: l, regs, link: Cell::new(u32::MAX), intrinsic: None, ret });
                 let dst = self.reg(cc, Kind::V);
@@ -3146,6 +3171,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 dst
             }
             FnKind::Intrinsic(Intrinsic::DiscriminantValue) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 // `discriminant_value(&v)`: the referent's discriminant, read through its
                 // enum's facts as `as` reads it.
                 let &(v, t) = vals.first().ok_or(malformed("`discriminant_value` argument"))?;
@@ -3162,6 +3190,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 dst
             }
             FnKind::Intrinsic(i) => {
+                if let Some(feature) = self.world.const_unstable_denied(code.item, item) {
+                    return Err(Stop::Refused(Refusal::UnstableConstFn { item, feature }));
+                }
                 let regs = self.arg_regs(cc, code, &vals)?;
                 code.calls.push(Call { item, args, regs, link: Cell::new(u32::MAX), intrinsic: Some(i), ret });
                 let dst = self.reg(cc, Kind::V);

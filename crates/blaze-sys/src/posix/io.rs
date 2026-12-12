@@ -20,6 +20,7 @@
 //! `errno` (`posix::signal::errno`, macOS) after a C call that said -1.
 
 mod event;
+mod dir;
 mod fd;
 mod mem;
 mod random;
@@ -27,6 +28,7 @@ mod real;
 mod time;
 
 pub use event::*;
+pub use dir::*;
 pub use fd::*;
 pub use mem::*;
 pub use random::*;

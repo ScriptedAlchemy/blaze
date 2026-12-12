@@ -13,9 +13,10 @@
 //!
 //! What is refused at compile time, naming the type: a union, a closure, a `dyn` other than
 //! through [`DebugForm`], `f16` and `f128`, and a field whose type is not sized. Each such
-//! type, or one holding it, implements [`DebugForm`]. `core::num::NonZero` is refused too:
-//! the pinned nightly's reflection gives it no size (seen on `Option<NonZero<u32>>`), so no
-//! vtable is found for it, and its own form could not be found either.
+//! type, or one holding it, implements [`DebugForm`]. Because the pinned nightly's reflection
+//! gives `core::num::NonZero<T>` no size (blocking reflected walks of `Option<NonZero<T>>`),
+//! `blaze-text` supplies explicit [`DebugForm`] impls for `NonZero<T>` and `Option<NonZero<T>>`
+//! across all primitive integer types.
 //!
 //! Enums. A value gives its discriminant (`discriminant_value`), not its variant's index, and
 //! reflection on the pinned nightly (and upstream, 5fb8a16f5f) names no variant's
@@ -54,7 +55,7 @@ use core::ops::{Range, RangeInclusive};
 use core::ptr::{self, DynMetadata, NonNull};
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Arc, BTreeMap, BTreeSet, Box, FixedString, Rc, SortedMap, SortedSet, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, BTreeSet, Box, FixedString, Rc, String, Vec, VecDeque};
 
 use crate::plant::TextPlant;
 use crate::put::Put;
@@ -153,6 +154,8 @@ struct Parts {
 enum Form {
     /// The type's own [`DebugForm`].
     Own(DynMetadata<dyn DebugForm>),
+    /// A type's `core::fmt::Debug` impl when reflection cannot read its variants/fields.
+    CoreDebug(DynMetadata<dyn core::fmt::Debug>),
     Bool,
     Char,
     Unsigned(usize),
@@ -184,6 +187,20 @@ unsafe fn walk(form: Form, at: *const u8, variant: u128, out: &mut dyn Put, plan
             Form::Own(own) => {
                 let value: &dyn DebugForm = &*ptr::from_raw_parts::<dyn DebugForm>(at.cast::<()>(), own);
                 value.debug_form(out);
+            }
+            Form::CoreDebug(dbg) => {
+                use core::fmt::Write as _;
+                struct PutFmt<'a>(&'a mut dyn Put);
+                impl core::fmt::Write for PutFmt<'_> {
+                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                        self.0.put_str(s);
+                        Ok(())
+                    }
+                }
+                let value: &dyn core::fmt::Debug = &*ptr::from_raw_parts::<dyn core::fmt::Debug>(at.cast::<()>(), dbg);
+                let pretty = out.pretty();
+                let mut sink = PutFmt(out);
+                let _ = if pretty { write!(sink, "{value:#?}") } else { write!(sink, "{value:?}") };
             }
             Form::Bool =>_ = out.bool(at.cast::<bool>().read()),
             Form::Char => char_debug(at.cast::<char>().read(), out),
@@ -403,8 +420,15 @@ fn form_of(id: TypeId, name: &'static str) -> Form {
             let count = id.variants();
             Form::Enum { type_name: name, variants: variants_of(id, count, name) }
         }
-        TypeKind::Enum => refuse_enum(id, name),
-        _ => refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for"),
+        TypeKind::Enum => match id.trait_info_of::<dyn core::fmt::Debug>() {
+            Some(dbg) => Form::CoreDebug(dbg.get_vtable()),
+            None => refuse_enum(id, name),
+        },
+        _ => match id.trait_info_of::<dyn core::fmt::Debug>() {
+            Some(dbg) => Form::CoreDebug(dbg.get_vtable()),
+            None if starts_with(name, "pattern_type!(usize is ") => Form::Unsigned(size),
+            None => refuse(name, "is a union, a closure, a `dyn` or another type reflection gives no fields for"),
+        },
     }
 }
 
@@ -1033,21 +1057,9 @@ impl<T: ?Sized, A: Allocator> DebugForm for Rc<T, A> {
     }
 }
 
-impl<K: Ord, V, A: Allocator> DebugForm for SortedMap<K, V, A> {
-    fn debug_form(&self, out: &mut dyn Put) {
-        map(self.as_slice().iter().map(|(k, v)| (k, v)), out);
-    }
-}
-
 impl<K, V, A: Allocator> DebugForm for BTreeMap<K, V, A> {
     fn debug_form(&self, out: &mut dyn Put) {
         map(self.iter(), out);
-    }
-}
-
-impl<T: Ord, A: Allocator> DebugForm for SortedSet<T, A> {
-    fn debug_form(&self, out: &mut dyn Put) {
-        set(self.as_slice().iter(), out);
     }
 }
 
@@ -1103,6 +1115,32 @@ impl<T: ?Sized> DebugForm for NonNull<T> {
         address(self.as_ptr().addr(), out);
     }
 }
+
+macro_rules! impl_nonzero_debug_form {
+    ($($int:ty),+ $(,)?) => {
+        $(
+            impl DebugForm for core::num::NonZero<$int> {
+                fn debug_form(&self, out: &mut dyn Put) {
+                    let _ = out.int(self.get());
+                }
+            }
+
+            impl DebugForm for Option<core::num::NonZero<$int>> {
+                fn debug_form(&self, out: &mut dyn Put) {
+                    match self {
+                        Some(v) => {
+                            let val = v.get();
+                            let _ = out.debug_tuple("Some", |t| t.field(&val));
+                        }
+                        None => out.put_str("None"),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_nonzero_debug_form!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 /// Stops the build: `name` has no debug form blaze-text can read.
 #[rustc_comptime]

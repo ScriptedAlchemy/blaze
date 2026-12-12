@@ -1,4 +1,4 @@
-//! A test unit's tests as a record of their own (docs/v2/plan/design/test.md, "The tests
+//! A test unit's tests as a record of their own (docs/plan/design/test.md, "The tests
 //! record"): one row per `#[test]` (and `#[bench]`) function of ONE unit compiled with `test`
 //! on: its item key, its path as printed (`module::name`, the crate's name left off), whether it
 //! is ignored and why, whether it should panic and the text its panic message must hold.
@@ -42,7 +42,7 @@ use blaze_surface::{AttrKind, ItemDetail, RecordBytes};
 use crate::resolve::CrateNames;
 use crate::task::{SplitTop, args, head, prelude_attr, strip_attr};
 
-const MAGIC: [u8; 4] = *b"BZTS";
+pub const MAGIC: [u8; 4] = *b"BZTS";
 const VERSION: u32 = 1;
 const ALIGN: usize = 16;
 const HEADER: usize = 64;

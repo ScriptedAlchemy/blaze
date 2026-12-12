@@ -1,4 +1,4 @@
-//! blaze's type-check driver for one body, written as the ideal one (docs/v2/plan/design/typeck.md).
+//! blaze's type-check driver for one body, written as the ideal one (docs/plan/design/typeck.md).
 //!
 //! [`check`] is a pure function of the body, the world's answers and the hints: it walks the
 //! body with an explicit work stack in rustc's order of inference, asks the world only through
@@ -79,32 +79,45 @@ pub mod fixture;
 #[cfg(test)]
 mod toy;
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Vec};
 
 pub use infer::{InferCtx, InferCtxIn, InferSnapshot};
 pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
-pub use drop_impl::adt_drop_impl;
+pub use drop_impl::{adt_drop_impl, drop_with_impls};
+pub use rules::contracts;
+pub use rules::drop_with;
+pub use rules::pure_inline;
+pub use rules::machine_check;
+pub use rules::nbe_norm;
+pub use rules::verified_by;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
-pub use rules::args_inline::{ArgsMisuse, TypedFinding};
+pub use rules::args_inline::{ArgsMisuse, PodAttrKind, TypedFinding};
+pub use rules::view_types::{InferredMethodView, infer_private_method_view};
+pub use blaze_ty::view_ty::{FieldSet, FieldView};
 pub use rules::capability::{
-    CapabilityFinding, SansIoBodyFinding, check_adt_capabilities, check_body_syscall_policy,
-    check_sans_io_body, check_sans_io_effects,
+    CapabilityFinding, CoarseKeyFinding, SansIoBodyFinding, check_adt_capabilities,
+    check_body_syscall_policy, check_item_query_params, check_sans_io_body, check_sans_io_effects,
 };
 pub use rules::cost::{CostViolation, EffectiveCost, effective_cost, loop_effective_cost};
+pub use rules::uniformity::{ConvergenceError, DeviceEffectError, Uniformity, UniformityTracker};
 pub use rules::unsafety::Undecided;
 pub use stalled::{Stalled, StalledDecision, StalledError, check_deferring, decide_stalled, decide_stalled_listed};
 pub use asks::{Ask, AskLog, Clock, Order, QUESTION_KINDS, R_THRESHOLD, Restarts, Solve, Tally, entries_histogram, question_kind, restarts};
 pub use body::{
-    Anchor, Arm, BinOp, BindAnn, BodyPath, BodyView, Capture, ClosureCastRegions, ClosureParamRegion, LetRegions, CoroutineKind, Expr, FieldInit, FieldPat,
-    FmtTrait, FmtUse, IntSuffix, Lit, LoopCost, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
+    Anchor, Arm, BinOp, BindAnn, BodyPath, BodyView, Capture, ClosureCastRegions, ClosureParamRegion, CoroutineKind, Expr, FieldInit, FieldPat,
+    FmtTrait, FmtUse, ForIndicesLoop, IntSuffix, LetRegions, Lit, LoopCost, Pat, Segment, Stmt, StructBase, UnOp, WrittenRegion,
 };
-pub use columns::{AdjustKind, Adjusts, Callees, CaptureKind, CapturePlaceRows, CaptureProjs, Captures, Checked, Closures, ConstArgs, DefaultFields, ExprDefs, Fields, FruFields, PatConstArgs, PatDefs, UnionPat, UnionPats};
+pub use columns::{
+    AdjustKind, Adjusts, Callees, CaptureKind, CapturePlaceRows, CaptureProjs, Captures, Checked, Closures,
+    ConstArgs, DefaultFields, ExprDefs, Fields, FruFields, PatConstArgs, PatDefs, ResolvedUsingArg, UnionPat,
+    UnionPats, UsingPassMode,
+};
 pub use columns::CoroutineWitness;
 pub use columns::{SigFrom, SupertraitOrigin};
 pub use env_fields::{ActiveEnv, CaptureProj, EnvField, EnvFields, EnvRule, Places, WholeBindings};
 pub use selected::{Projected, Selected};
-pub use diag::{Because, Diag, DiagCode, MOST_PENDING_SHOWN, Node, UndecidedVar, UnmetGoal, UnsafeOp, VarOrigin, Why, WhyCand, WhyDef, WhyLeaf, WhyLimit, WhyReached, WhyStep, expr_form, node_form, pat_form, range_shared, sketch};
+pub use diag::{Because, ConstCallOp, Diag, DiagCode, MOST_PENDING_SHOWN, Node, UndecidedVar, UnmetGoal, UnsafeOp, VarOrigin, Why, WhyCand, WhyDef, WhyLeaf, WhyLimit, WhyReached, WhyStep, expr_form, node_form, pat_form, range_shared, sketch};
 pub use asm::{ASM_NORETURN, AsmArch, AsmKind, AsmOperand, AsmPiece, AsmReg};
 pub use path_miss::{MissWhy, PathAnswer, PathMiss, PathPrefix, Refusal};
 /// The fix offered for a name that does not resolve: `Checked::suggests` and `suggest::pick`.
@@ -122,12 +135,15 @@ pub use portable::{
 };
 pub use ty::{CallableTraits, Cause, ClosureHint, ClosureKind, ClosureOutputHint, ClosureSignatureHint, FulfillError, FulfillErrorKind, Goal, Obligation, Ty, TyList, TyView, TypeCtx, Var, VarKind};
 pub use world::{
-    Adt, AdtKind, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
+    Adt, AdtHeader, AdtKind, AdtVariantNames, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, ConstCallStatus, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
     Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape, SyncCost,
-    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, Variant, World, ground_args_digest,
+    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, UsingParam, Variant, World, ground_args_digest,
 };
 
 use machine::{Machine, Plant};
+
+pub use rules::dispatch::{ActiveLintMask, TypedLintFinding};
+pub use blaze_lint_defs::{Level as TypedLintLevel, LintId as TypedLintId};
 
 /// What a check gives: the record, or the questions it needed and the world could not answer.
 pub enum Outcome<'a> {
@@ -206,11 +222,48 @@ pub fn check_counted<'a, 'w, W: World, C: TypeCtx>(
 
 fn run<'a, 'w, W: World, C: TypeCtx>(
     body: &BodyView<'_>,
+    reads: Reads<'w, 'a, W>,
+    ty: &mut C,
+    hints: &Needs<'_>,
+    plant: Plant,
+    interior: stalled::Interior,
+    alloc: Alloc<'a>,
+) -> Result<(Outcome<'a>, Option<AskLog<'a>>), CheckError> {
+    run_with_lints(body, reads, ty, hints, plant, interior, None, alloc)
+}
+
+/// Checks one body and returns the late lint findings separately from the checked record.
+/// `source`, when available, starts at the same item origin as the body's ranges.
+/// A check that needs outside facts returns no findings until it finishes.
+pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
+    body: &BodyView<'_>,
+    world: &W,
+    ty: &mut C,
+    hints: &Needs<'_>,
+    active: ActiveLintMask,
+    source: Option<&str>,
+    alloc: Alloc<'a>,
+) -> Result<(Outcome<'a>, Vec<TypedLintFinding, Alloc<'a>>), CheckError> {
+    let mut findings = Vec::new_in(alloc);
+    let lints = rules::dispatch::LintRun { active, source, findings: &mut findings };
+    let reads = Reads::new_in(world, alloc);
+    let (outcome, _) = run_with_lints(
+        body, reads, ty, hints, Plant::None, stalled::Interior::Gap, Some(lints), alloc,
+    )?;
+    if matches!(&outcome, Outcome::Need(_)) {
+        findings.clear();
+    }
+    Ok((outcome, findings))
+}
+
+fn run_with_lints<'a, 'w, W: World, C: TypeCtx>(
+    body: &BodyView<'_>,
     mut reads: Reads<'w, 'a, W>,
     ty: &mut C,
     hints: &Needs<'_>,
     plant: Plant,
     interior: stalled::Interior,
+    lints: Option<rules::dispatch::LintRun<'_, 'a>>,
     alloc: Alloc<'a>,
 ) -> Result<(Outcome<'a>, Option<AskLog<'a>>), CheckError> {
     if hints.questions.is_empty() {
@@ -226,7 +279,7 @@ fn run<'a, 'w, W: World, C: TypeCtx>(
     // `Result` it comes in and the one `writeback` takes, a slot of this frame).
     let mut m = machine_boxed(*body, reads, ty, plant, alloc)?;
     m.interior = interior;
-    let walked = walk(&mut *m);
+    let walked = walk(&mut *m, lints);
     let log = m.reads.take_log();
     // A handle the context could not read fails the body by name (rule 20), unless the run met
     // a hole: then it makes no result at all and the next run reads again.
@@ -296,15 +349,23 @@ pub(crate) fn check_hole_plant<'a, W: World, C: TypeCtx>(
 }
 
 /// The walk and the end sequence (typeck.md, "The walk: a work stack in rustc's order").
-fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(), Stop> {
+fn walk<'a, W: World, C: TypeCtx>(
+    m: &mut Machine<'_, '_, '_, 'a, W, C>,
+    lints: Option<rules::dispatch::LintRun<'_, 'a>>,
+) -> Result<(), Stop> {
     let output = m.start_body()?;
     m.run()?;
     m.finish_body(output)?;
     m.end_sequence()?;
+    if let Some(lints) = lints {
+        rules::dispatch::run(m, lints)?;
+    }
     // The typed lints, over the settled types (rules/args_inline.rs).
     m.args_inline(output)?;
     // What only `unsafe` code may do, over the settled types and callees (rules/unsafety.rs).
     m.unsafety()?;
+    // Constant-context call checking (`E0015` and `#[rustc_const_unstable]`, rules/const_check.rs).
+    m.const_check()?;
     // Each `become`'s callee signature against the caller's, over the settled types
     // (rules/tail_call.rs).
     m.tail_call_signatures()?;
@@ -314,6 +375,16 @@ fn walk<W: World, C: TypeCtx>(m: &mut Machine<'_, '_, '_, '_, W, C>) -> Result<(
     m.capability_in_sans_io()?;
     // No `.do` suspension inside a `#![blaze::sans_io]` body (rules/capability.rs).
     m.suspend_in_sans_io()?;
+    // Item-grained query boundary: no `#[blaze::coarse_key]` parameter in `#[blaze::item_query]` fns.
+    m.coarse_key_in_item_query()?;
     // No local borrow held across a `.do` suspension point (rules/do_expr.rs).
-    m.local_borrow_across_do()
+    m.local_borrow_across_do()?;
+    // Definite-initialization verification for `&out T` and `&out [T]` parameters (rules/out_init.rs).
+    m.check_out_refs()?;
+    // Pattern-matrix exhaustiveness verification for `match` expressions (rules/match_exhaust.rs).
+    m.check_match_exhaustiveness()?;
+    // Compiler-verified `#[blaze::pod]` and `#[blaze::zeroable]` invariants (rules/pod_check.rs).
+    m.pod_zeroable_adts()?;
+    // Address-stability move prohibition for `#[blaze::immovable]` types (rules/immovable.rs).
+    m.check_immovable()
 }

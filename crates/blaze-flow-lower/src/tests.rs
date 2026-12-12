@@ -82,9 +82,17 @@ impl Facts for Plain {
     fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
         Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
     }
-    /// No fixture ADT has a field of an alias type: an instance drops as its ADT does.
+    fn drop_args(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
     fn inst_needs_drop(&self, _: blaze_typeck::PTy) -> Option<bool> {
         Some(true)
+    }
+    fn drop_strict(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
     }
     fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
@@ -196,8 +204,17 @@ impl Facts for Sigs {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         Plain.adt(k)
     }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_args(k)
+    }
     fn inst_needs_drop(&self, ty: blaze_typeck::PTy) -> Option<bool> {
         Plain.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_lifetimes(k)
     }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
         if self.callees_known { Plain.callee(k) } else { None }
@@ -936,8 +953,18 @@ impl Facts for Wide {
     fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
         Plain.adt(k).map(|f| AdtFacts { lifetimes: u32::from(Some(k) == self.life), ..f })
     }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_args(k)
+    }
     fn inst_needs_drop(&self, ty: blaze_typeck::PTy) -> Option<bool> {
         Plain.inst_needs_drop(ty)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        Plain.drop_strict(k)
+    }
+    fn drop_lifetimes(&self, k: ItemKey) -> Option<&[bool]> {
+        static ONE: [bool; 1] = [true];
+        Some(if Some(k) == self.life { &ONE } else { &[] })
     }
     /// The ADT that declares a lifetime is `struct B<'x>(&'x S);`: covariant in `'x` (the
     /// Reference, "Subtyping and Variance"); every other fixture ADT has no parameter.
@@ -1583,6 +1610,189 @@ fn struct_update_bases() {
     assert!(taken.as_ref().is_ok_and(|g| g.iter().any(|l| l.contains("UseOfMoved"))), "{taken:?}");
 }
 
+/// Issue #2914 (`fluxc`): a struct-update (FRU) closure `|| Settings { replaced: 2, ..job.settings }`
+/// captures ONLY `job.settings.kept` (not `job` or `job.settings`), so moving disjoint `job.owned`
+/// while the closure is live must pass borrowck cleanly, both for `Copy` and non-`Copy` taken fields,
+/// while conflicting moves/mutations of the taken field must still fail!
+#[test]
+fn issue_2914_fru_closure_disjoint_field_move_borrowck() {
+    use blaze_typeck::{Expr, IntSuffix, LangItem, UintTy};
+
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, vec![], &[]);
+    fx.lang(LangItem::Sized, sized);
+    let copy = fx.tr("Copy", 1, vec![], &[]);
+    fx.lang(LangItem::Copy, copy);
+    let p0 = fx.param(0);
+    let p1 = fx.param(1);
+    let fn_once = fx.tr("FnOnce", 2, vec![], &["Output"]);
+    let b_once = fx.bound(fn_once, &[p0, p1]);
+    let fn_mut = fx.tr("FnMut", 2, vec![b_once], &[]);
+    let b_mut = fx.bound(fn_mut, &[p0, p1]);
+    let fn_tr = fx.tr("Fn", 2, vec![b_mut], &[]);
+    fx.lang(LangItem::FnOnce, fn_once);
+    fx.lang(LangItem::FnMut, fn_mut);
+    fx.lang(LangItem::Fn, fn_tr);
+    let u32_ = fx.u32();
+    let unit = fx.unit();
+    fx.imp("impl Copy for u32", 0, u32_, Some((copy, &[])), &[], vec![]);
+
+    let owned_k = fx.strukt("Owned", 0, &[("x", u32_)]);
+    let owned_ty = fx.adt(owned_k, &[]);
+    let settings_k = fx.strukt("Settings", 0, &[("kept", u32_), ("replaced", u32_)]);
+    let settings_ty = fx.adt(settings_k, &[]);
+    fx.imp("impl Copy for Settings", 0, settings_ty, Some((copy, &[])), &[], vec![]);
+    let job_k = fx.strukt("Job", 0, &[("settings", settings_ty), ("owned", owned_ty)]);
+    let job_ty = fx.adt(job_k, &[]);
+
+    let nc_k = fx.strukt("NonCopy", 0, &[("kept", owned_ty), ("replaced", u32_)]);
+    let nc_ty = fx.adt(nc_k, &[]);
+    let holder_k = fx.strukt("Holder", 0, &[("inner", nc_ty), ("other", owned_ty)]);
+    let holder_ty = fx.adt(holder_k, &[]);
+
+    fx.func("drop_owned", 0, &[owned_ty], unit, vec![]);
+    let f_copy = fx.func("f_copy", 0, &[job_ty], u32_, vec![]);
+    let f_nc = fx.func("f_nc", 0, &[holder_ty], u32_, vec![]);
+    fx.finish();
+
+    struct FruFacts {
+        settings: ItemKey,
+    }
+    impl Facts for FruFacts {
+        fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
+            let copy = k == self.settings;
+            Some(AdtFacts { copy, drop_impl: false, needs_drop: !copy, lifetimes: 0, union: false, is_enum: false, is_box: false })
+        }
+        fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        }
+        fn closure_bodies_checked(&self) -> bool { true }
+        fn regions(&self) -> &dyn crate::RegionFacts { &crate::NoRegions }
+        fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[crate::Variance]> { Some(&[]) }
+        fn implied_bounds(&self) -> Option<(&[(u32, crate::Region)], &[(crate::Region, crate::Region)])> { None }
+        fn constant_initializer(&self) -> bool { false }
+        fn fn_binders(&self) -> bool { true }
+        fn closure_requirements(&self, _: ExprId) -> &[crate::Requirement] { &[] }
+        fn async_bodies_checked(&self) -> bool { false }
+        fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> { None }
+        fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
+        fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { Some(false) }
+        fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+        fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { Some(0) }
+        fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { Some(0) }
+        fn ties(&self, _: ItemKey) -> Option<crate::Ties<'_>> { None }
+        fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
+        fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::FieldRegion]> { None }
+        fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
+        fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
+        fn param_copy(&self, _: u32) -> bool { false }
+    }
+    let facts = FruFacts { settings: settings_k };
+
+    // 1. POSITIVE (exact issue #2914): `let update = || Settings { replaced: 2, ..job.settings }; drop_owned(job.owned); let r = update(); r.kept`
+    {
+        let mut b = Bb::new();
+        let job = b.param("job");
+        let ljob = b.local(job);
+        let base = field(&mut b, job, ljob, "settings");
+        let two = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let fru = b.path(&["Settings"]);
+        let Expr::Path(sp) = b.exprs[fru.ix()] else { panic!("path") };
+        b.exprs[fru.ix()] = Expr::Struct { path: sp, fields: WRITES_A, base: blaze_typeck::StructBase::Expr(base) };
+        let cl = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, cl);
+        let ljob2 = b.local(job);
+        let owned = field(&mut b, job, ljob2, "owned");
+        let drop_fn = b.path(&["drop_owned"]);
+        let call_drop = b.call(drop_fn, &[owned]);
+        let s2 = b.semi(call_drop);
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let r = b.bind("r");
+        let s3 = b.let_(r, None, call_upd);
+        let lr = b.local(r);
+        let kept = field(&mut b, r, lr, "kept");
+        let root = b.block(&[s1, s2, s3], Some(kept));
+        let inits = [blaze_typeck::FieldInit { name: Name::of("replaced"), expr: two }];
+        let got = update_findings(&fx, &b, f_copy, root, &inits, &facts).expect("lower copy FRU closure");
+        assert!(got.is_empty(), "POSITIVE #2914 (copy): disjoint drop(job.owned) must pass borrowck: {got:?}");
+    }
+
+    // 2. NEGATIVE TWIN (copy): mutably borrowing `job.settings.kept` while `update` is live MUST fail borrowck!
+    {
+        let mut b = Bb::new();
+        let job = b.param_mut("job");
+        let ljob = b.local(job);
+        let base = field(&mut b, job, ljob, "settings");
+        let two = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let fru = b.path(&["Settings"]);
+        let Expr::Path(sp) = b.exprs[fru.ix()] else { panic!("path") };
+        b.exprs[fru.ix()] = Expr::Struct { path: sp, fields: WRITES_A, base: blaze_typeck::StructBase::Expr(base) };
+        let cl = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, cl);
+        let ljob2 = b.local(job);
+        let s_lhs = field(&mut b, job, ljob2, "settings");
+        let kept_lhs = field(&mut b, job, s_lhs, "kept");
+        let mut_b = b.borrow(Mutbl::Mut, kept_lhs);
+        let s2 = b.semi(mut_b);
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let r = b.bind("r");
+        let s3 = b.let_(r, None, call_upd);
+        let lr = b.local(r);
+        let kept = field(&mut b, r, lr, "kept");
+        let root = b.block(&[s1, s2, s3], Some(kept));
+        let inits = [blaze_typeck::FieldInit { name: Name::of("replaced"), expr: two }];
+        let got = update_findings(&fx, &b, f_copy, root, &inits, &facts).expect("lower copy conflict FRU closure");
+        assert!(!got.is_empty(), "TWIN #2914 (copy): mutably borrowing taken field MUST fail borrowck: {got:?}");
+    }
+
+    // 3. POSITIVE (non-Copy taken field): `let update = || NonCopy { replaced: 4, ..h.inner }; drop_owned(h.other); let r = update(); r.replaced`
+    // 4. NEGATIVE TWIN (non-Copy): `drop_owned(h.inner.kept)` after closure moved it MUST fail `UseOfMoved`!
+    for conflict in [false, true] {
+        let mut b = Bb::new();
+        let h = b.param("h");
+        let lh = b.local(h);
+        let base = field(&mut b, h, lh, "inner");
+        let four = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let fru = b.path(&["NonCopy"]);
+        let Expr::Path(sp) = b.exprs[fru.ix()] else { panic!("path") };
+        b.exprs[fru.ix()] = Expr::Struct { path: sp, fields: WRITES_A, base: blaze_typeck::StructBase::Expr(base) };
+        let cl = b.closure(&[], fru);
+        let upd = b.bind("update");
+        let s1 = b.let_(upd, None, cl);
+        let lh2 = b.local(h);
+        let arg_drop = if conflict {
+            let inn = field(&mut b, h, lh2, "inner");
+            field(&mut b, h, inn, "kept")
+        } else {
+            field(&mut b, h, lh2, "other")
+        };
+        let drop_fn = b.path(&["drop_owned"]);
+        let call_drop = b.call(drop_fn, &[arg_drop]);
+        let s2 = b.semi(call_drop);
+        let lupd = b.local(upd);
+        let call_upd = b.call(lupd, &[]);
+        let r = b.bind("r");
+        let s3 = b.let_(r, None, call_upd);
+        let lr = b.local(r);
+        let rep = field(&mut b, r, lr, "replaced");
+        let root = b.block(&[s1, s2, s3], Some(rep));
+        let inits = [blaze_typeck::FieldInit { name: Name::of("replaced"), expr: four }];
+        let got = update_findings(&fx, &b, f_nc, root, &inits, &facts).expect("lower non-copy FRU closure");
+        if conflict {
+            assert!(got.iter().any(|l| l.contains("UseOfMoved")), "TWIN #2914 (non-copy): double move MUST fail UseOfMoved: {got:?}");
+        } else {
+            assert!(got.is_empty(), "POSITIVE #2914 (non-copy): disjoint drop(h.other) must pass borrowck: {got:?}");
+        }
+    }
+}
+
 /// Compound assignment evaluates its RHS before its LHS (`starts[b + 1] += starts[b]` in
 /// `blaze-lir/src/coroutine.rs:622`): settling `rhs` ends the shared borrow from `Index` before
 /// `IndexMut` borrows the container mutably.
@@ -1678,7 +1888,7 @@ fn shared_index_of_immutable_static_returns_static() {
 }
 
 /// Regression test for the 1 GiB bump-frame OOM on large bodies with many closures (e.g.
-/// `emit_sota_a64_with_abi` with ~54k exprs and ~600 closures): lowering `K` nested closures inside
+/// `emit_opt_a64_with_abi` with ~54k exprs and ~600 closures): lowering `K` nested closures inside
 /// a large enclosing body must scale with each closure's own size (`O(K + E)`), not `O(K * E)`,
 /// and repeated calls/assignments must reuse scratch buffers rather than leaking into the frame.
 #[test]
@@ -2301,6 +2511,233 @@ fn raw_ptr_deref_field_preserves_adt_regions() {
             );
         } else {
             assert!(rep.moves.is_empty() && rep.borrows.is_empty(), "POSITIVE: clean: {:?}", rep.borrows);
+        }
+    }
+}
+
+/// Regression test for partial-borrow `FieldView` (`borrow_with_view`) under linearity checking:
+/// `Proj::Fields` places and mixed-view synthetic shared-borrow temps (`&self.{a, mut b}`) MUST
+/// register `Slot::Ref` in `linear::Hooks` so `check_linear` never refuses with
+/// `NotChecked::Untyped` (which caused 384 workspace bodies such as `try_from_elem_in` and
+/// `ensure_persisted` to fail borrowck with `FactUnread(Malformed)`).
+///
+/// Negative twin: handing a `#[blaze::linear]` token to a `&mut self.{b}` view method must still
+/// mark `self` as holding a linear value (peeling `Proj::Fields` in `Pass::lends`), so dropping
+/// `self` afterwards reports `LinearKind::Dropped`.
+#[test]
+fn partial_borrow_field_view_passes_linearity_check() {
+    use blaze_typeck::{FieldSet, FieldView, LangItem};
+    use crate::linear::{Callee as LinCallee, HOLDS_LINEAR, Holds, LinearAdt, LinearFacts, LinearKind, LinearOutcome, Mark, check_linear};
+
+    let mut fx = Fx::new();
+    let copy_tr = fx.tr("Copy", 1, vec::Vec::new(), &[]);
+    fx.lang(LangItem::Copy, copy_tr);
+    let u32_ = fx.u32();
+    let unit = fx.unit();
+    fx.imp("impl Copy for u32", 0, u32_, Some((copy_tr, &[])), &[], vec::Vec::new());
+
+    let tok_k = fx.strukt("Token", 0, &[]);
+    let tok_t = fx.adt(tok_k, &[]);
+    let holder_k = fx.strukt("Holder", 0, &[("a", u32_), ("b", tok_t)]);
+    let holder_t = fx.adt(holder_k, &[]);
+    let r_holder = fx.r(Mutbl::Not, holder_t);
+    let rm_holder = fx.r(Mutbl::Mut, holder_t);
+
+    let f_read_a = fx.func("read_a", 0, &[r_holder], u32_, vec::Vec::new());
+    let f_write_b = fx.func("write_b", 0, &[rm_holder], unit, vec::Vec::new());
+    let f_mixed = fx.func("mixed_ab", 0, &[rm_holder], u32_, vec::Vec::new());
+    let f_store_tok = fx.func("store_tok", 0, &[rm_holder, tok_t], unit, vec::Vec::new());
+    let f_consume = fx.func("consume_holder", 0, &[holder_t], unit, vec::Vec::new());
+    let f_ok = fx.func("caller_ok", 0, &[holder_t], u32_, vec::Vec::new());
+    let f_leak = fx.func("caller_leak", 0, &[holder_t, tok_t], unit, vec::Vec::new());
+    fx.finish();
+
+    let view_shared = FieldView::shared(FieldSet([1 << 0, 0, 0, 0]));
+    let view_mut = FieldView::new(FieldSet([1 << 1, 0, 0, 0]), FieldSet([1 << 1, 0, 0, 0]));
+    let view_mixed = FieldView::new(FieldSet([(1 << 0) | (1 << 1), 0, 0, 0]), FieldSet([1 << 1, 0, 0, 0]));
+
+    struct ViewFacts {
+        f_read_a: ItemKey,
+        f_write_b: ItemKey,
+        f_mixed: ItemKey,
+        f_store_tok: ItemKey,
+        view_shared: FieldView,
+        view_mut: FieldView,
+        view_mixed: FieldView,
+    }
+    impl Facts for ViewFacts {
+        fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
+            Some(AdtFacts { copy: false, drop_impl: false, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false })
+        }
+        fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+            Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+        }
+        fn callee_param_view(&self, callee: ItemKey, param: u16) -> Option<FieldView> {
+            if param != 0 {
+                return None;
+            }
+            if callee == self.f_read_a {
+                Some(self.view_shared)
+            } else if callee == self.f_write_b || callee == self.f_store_tok {
+                Some(self.view_mut)
+            } else if callee == self.f_mixed {
+                Some(self.view_mixed)
+            } else {
+                None
+            }
+        }
+        fn closure_bodies_checked(&self) -> bool { false }
+        fn regions(&self) -> &dyn crate::RegionFacts { &crate::NoRegions }
+        fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[crate::Variance]> { Some(&[]) }
+        fn implied_bounds(&self) -> Option<(&[(u32, crate::Region)], &[(crate::Region, crate::Region)])> { None }
+        fn constant_initializer(&self) -> bool { false }
+        fn fn_binders(&self) -> bool { false }
+        fn closure_requirements(&self, _: ExprId) -> &[crate::Requirement] { &[] }
+        fn async_bodies_checked(&self) -> bool { false }
+        fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> { None }
+        fn shape(&self, _: ItemKey) -> Option<crate::Shape<'_>> { None }
+        fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { Some(false) }
+        fn call_bounds(&self, _: ItemKey) -> Option<crate::CallBounds<'_>> { None }
+        fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { Some(0) }
+        fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { Some(0) }
+        fn ties(&self, _: ItemKey) -> Option<crate::Ties<'_>> { None }
+        fn field(&self, _: ItemKey, _: u32, _: Name) -> Option<u32> { None }
+        fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::FieldRegion]> { None }
+        fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
+        fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> { None }
+        fn param_copy(&self, _: u32) -> bool { false }
+    }
+
+    struct ViewLin {
+        tok_k: ItemKey,
+        holder_k: ItemKey,
+    }
+    impl LinearFacts for ViewLin {
+        fn adt(&self, adt: ItemKey) -> Option<LinearAdt> {
+            if adt == self.tok_k {
+                Some(LinearAdt { mark: Mark::Linear, holds: Holds::default(), is_enum: false, variants: 1, boxed: false, holder: false })
+            } else if adt == self.holder_k {
+                Some(LinearAdt { mark: Mark::None, holds: Holds { fixed: HOLDS_LINEAR, args: 0, args_m: 0 }, is_enum: false, variants: 1, boxed: false, holder: false })
+            } else {
+                None
+            }
+        }
+        fn field(&self, adt: ItemKey, _variant: u32, field: u32) -> Option<Holds> {
+            if adt == self.holder_k {
+                Some(if field == 1 { Holds { fixed: HOLDS_LINEAR, args: 0, args_m: 0 } } else { Holds::default() })
+            } else {
+                None
+            }
+        }
+        fn field_count(&self, adt: ItemKey, _variant: u32) -> Option<u32> {
+            if adt == self.tok_k {
+                Some(0)
+            } else if adt == self.holder_k {
+                Some(2)
+            } else {
+                None
+            }
+        }
+        fn callee(&self, _: ItemKey) -> LinCallee { LinCallee::Plain }
+        fn owner_consumes(&self) -> bool { false }
+    }
+
+    let facts = ViewFacts { f_read_a, f_write_b, f_mixed, f_store_tok, view_shared, view_mut, view_mixed };
+    let lin = ViewLin { tok_k, holder_k };
+    let alloc = crate::region_fixture::alloc();
+
+    let mut decls = crate::region_fixture::Decls::new();
+    decls.adt(tok_k, 0);
+    decls.adt(holder_k, 0);
+    decls.func(f_read_a, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[r_holder], output: u32_, slots: &[P0] });
+    decls.func(f_write_b, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rm_holder], output: unit, slots: &[P0] });
+    decls.func(f_mixed, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rm_holder], output: u32_, slots: &[P0] });
+    decls.func(f_store_tok, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[rm_holder, tok_t], output: unit, slots: &[P0] });
+    decls.func(f_consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[holder_t], output: unit, slots: &[] });
+    decls.func(f_ok, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[holder_t], output: u32_, slots: &[] });
+    decls.func(f_leak, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[holder_t, tok_t], output: unit, slots: &[] });
+
+    // 1. POSITIVE: shared-only, mut-only, AND mixed `&self.{a, mut b}` view calls all pass
+    //    `check_linear` without `NotChecked::Untyped`, then `consume_holder(h)` consumes `h`.
+    {
+        let mut b = Bb::new();
+        let h = b.param_mut("h");
+        let c1 = {
+            let f = b.path(&["read_a"]);
+            let lh = b.local(h);
+            let rh = b.borrow(Mutbl::Not, lh);
+            b.call(f, &[rh])
+        };
+        let s1 = b.semi(c1);
+        let c2 = {
+            let f = b.path(&["write_b"]);
+            let lh = b.local(h);
+            let rh = b.borrow(Mutbl::Mut, lh);
+            b.call(f, &[rh])
+        };
+        let s2 = b.semi(c2);
+        let c3 = {
+            let f = b.path(&["mixed_ab"]);
+            let lh = b.local(h);
+            let rh = b.borrow(Mutbl::Mut, lh);
+            b.call(f, &[rh])
+        };
+        let res = b.bind("res");
+        let s3 = b.let_(res, None, c3);
+        let c4 = {
+            let f = b.path(&["consume_holder"]);
+            let lh = b.local(h);
+            b.call(f, &[lh])
+        };
+        let s4 = b.semi(c4);
+        let lres = b.local(res);
+        let root = b.block(&[s1, s2, s3, s4], Some(lres));
+        let view = b.view(f_ok, root);
+        let mut ck = crate::region_fixture::checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = crate::region_fixture::WithRegions { base: &facts, regions: &regions };
+        let outcome = check_linear(&view, &ck, &with, &lin, None, alloc)
+            .expect("partial-borrow FieldView places must NOT fail check_linear with NotChecked::Untyped");
+        match outcome {
+            LinearOutcome::Checked(findings) => {
+                assert!(findings.is_empty(), "POSITIVE: consumed Holder after shared/mut/mixed view calls must be clean: {findings:?}");
+            }
+            LinearOutcome::NoLinear => panic!("Holder contains a linear Token; check_linear must actually run Pass::new"),
+        }
+    }
+
+    // 2. NEGATIVE TWIN: handing linear `tok` to `store_tok(&mut h.{b}, tok)` and dropping `h`
+    //    must still report `LinearKind::Dropped` (peeling `Proj::Fields` in `Pass::lends`).
+    {
+        let mut b = Bb::new();
+        let h = b.param_mut("h");
+        let tok = b.param("tok");
+        let c = {
+            let f = b.path(&["store_tok"]);
+            let lh = b.local(h);
+            let rh = b.borrow(Mutbl::Mut, lh);
+            let lt = b.local(tok);
+            b.call(f, &[rh, lt])
+        };
+        let s1 = b.semi(c);
+        let root = b.block(&[s1], None);
+        let view = b.view(f_leak, root);
+        let mut ck = crate::region_fixture::checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = crate::region_fixture::WithRegions { base: &facts, regions: &regions };
+        let outcome = check_linear(&view, &ck, &with, &lin, None, alloc)
+            .expect("store_tok view call must check linearity cleanly without NotChecked::Untyped");
+        match outcome {
+            LinearOutcome::Checked(findings) => {
+                assert!(
+                    findings.iter().any(|f| f.kind == LinearKind::Dropped),
+                    "NEGATIVE TWIN: unconsumed Holder after `&mut self.{{b}}` store_tok MUST report Dropped: {findings:?}",
+                );
+            }
+            LinearOutcome::NoLinear => panic!("Holder/Token are linear; check_linear must run"),
         }
     }
 }

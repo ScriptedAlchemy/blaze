@@ -13,9 +13,8 @@
 //! [`AlignedIn::copy_from`], in the allocator it is handed. The read side ([`Persist::read`],
 //! [`read_verified`]) allocates nothing: a value is read in place, borrowing its buffer.
 //!
-//! The two items under `alloc` that name `Global` ([`Writer::on_the_global_heap_until_ported`]
-//! and [`Aligned`]) exist only for callers not yet ported; each is deprecated in its doc and
-//! names what replaces it.
+//! The item under `alloc` that names `Global` ([`Aligned`]) exists only for callers not yet
+//! ported; it is deprecated in its doc and names [`AlignedIn`] as what replaces it.
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
@@ -24,9 +23,7 @@ use core::mem::{align_of, offset_of};
 // The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
 // (tools/switches.txt).
 #[cfg(feature = "alloc")]
-use alloc::alloc::Global;
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec as AllocVec;
+use alloc::{alloc::Global, vec::Vec as AllocVec};
 
 use crate::{ALIGN, HEADER_LEN, Header, MAGIC, Record, SchemaHash, raw};
 
@@ -156,18 +153,6 @@ fn align_up(at: usize, align: usize) -> usize {
     at.next_multiple_of(align)
 }
 
-/// DEPRECATED: a writer on the global heap, for the callers that had no allocator in scope when
-/// `Writer`'s `Global` default was removed (D170 C1): left in blaze-keyed (src/record.rs, six
-/// writers) and blaze-lir (src/persist.rs, `to_bytes`), each listed in tools/switches.txt; no new
-/// caller may use it. The replacement is
-/// [`Writer::new`] with the caller's allocator.
-#[cfg(feature = "alloc")]
-impl Writer<Global> {
-    pub fn on_the_global_heap_until_ported(schema: SchemaHash) -> Writer<Global> {
-        Writer::new(WriterOpts { schema, alloc: Global, capacity: None })
-    }
-}
-
 impl<P: WriterIn> Writer<P> {
     /// The writer `opts` describe: its buffer in `opts.alloc`, its header naming `opts.schema`.
     /// [`Writer::finish`] hands back a `P::Buffer`.
@@ -200,14 +185,14 @@ impl<P: WriterIn> Writer<P> {
     /// [`Rel`]: crate::Rel
     /// [`Slice`]: crate::Slice
     pub fn next<T: Record>(&self) -> u64 {
-        align_up(self.bytes.len(), align_of::<T>()) as u64
+        crate::derive_record::usize_to_u64(align_up(self.bytes.len(), align_of::<T>()))
     }
 
     /// Pads with zeros to a multiple of `align`, at most [`ALIGN`], and says where that is.
     pub fn pad(&mut self, align: usize) -> u64 {
         let at = align_up(self.bytes.len(), align);
         self.bytes.resize(at, 0);
-        at as u64
+        crate::derive_record::usize_to_u64(at)
     }
 
     /// Where `value` was written, from the buffer's start.
@@ -238,14 +223,19 @@ impl<P: WriterIn> Writer<P> {
     /// The buffer, with `root` as its root record.
     pub fn finish(mut self, root: u64) -> P::Buffer {
         assert!(
-            root >= HEADER_LEN as u64 && root < self.bytes.len() as u64,
+            root >= crate::derive_record::usize_to_u64(HEADER_LEN)
+                && root < crate::derive_record::usize_to_u64(self.bytes.len()),
             "the root is not a record of this buffer"
         );
         let len = self.pad(ALIGN);
         let at = offset_of!(Header, len);
-        self.bytes.as_mut_slice()[at..at + 8].copy_from_slice(&len.to_le_bytes());
+        if let Some(slot) = self.bytes.as_mut_slice().get_mut(at..at + 8) {
+            slot.copy_from_slice(&len.to_le_bytes());
+        }
         let at = offset_of!(Header, root);
-        self.bytes.as_mut_slice()[at..at + 8].copy_from_slice(&root.to_le_bytes());
+        if let Some(slot) = self.bytes.as_mut_slice().get_mut(at..at + 8) {
+            slot.copy_from_slice(&root.to_le_bytes());
+        }
         self.bytes
     }
 }
@@ -307,7 +297,9 @@ impl<A: Allocator> AlignedIn<A> {
         let mut blocks = blaze_own::Vec::with_capacity_in(count, alloc);
         blocks.resize(count, Block([0; ALIGN]));
         for (block, chunk) in blocks.iter_mut().zip(bytes.chunks(ALIGN)) {
-            block.0[..chunk.len()].copy_from_slice(chunk);
+            if let Some(dst) = block.0.get_mut(..chunk.len()) {
+                dst.copy_from_slice(chunk);
+            }
         }
         AlignedIn { blocks, len: bytes.len() }
     }

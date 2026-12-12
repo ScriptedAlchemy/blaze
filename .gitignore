@@ -3,6 +3,7 @@
 /target*/
 # CI's verified reflink output is a symlink; the directory pattern above excludes no symlinks.
 /target
+/apps/target*/
 __pycache__/
 # uv's environment for the workspace's Python (pyproject.toml), and wrangler's state for the
 # Cloudflare Workers (site/, tools/remote-cache/) when run from the root.

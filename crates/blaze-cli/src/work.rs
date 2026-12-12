@@ -25,7 +25,7 @@ pub const SYNTAX: u16 = 1;
 /// E0761). Its arguments are the two paths.
 pub const MODULE_AT_BOTH: u16 = 4;
 
-const OUT_DOMAIN: &str = "blaze-cli parts out 1";
+const OUT_DOMAIN: &str = "blaze-cli parts out 2";
 pub(crate) const FILE_SURFACE_PHYSICAL_DOMAIN: &str = "blaze-cli file surface with physical path 1";
 
 /// The finding number of a task's typed failure, filed as its answer: its one argument is the
@@ -107,6 +107,10 @@ pub(crate) struct Record<A: Allocator + Copy> {
     /// expansion_records.rs). In `Global` with the handed payload they were made beside, moved
     /// with it ([`Record::into_held`]) and freed with it ([`Record::release_handed`]).
     pub(crate) extras: Extras,
+    /// Content-addressed sidecar records owned by the task and pinned beside it via `index_beside`
+    /// (D189 `HeldBodiesRecord`, `TreeRecord`, `MacroEffect`-enriched `ItemsRecord`), kept apart
+    /// from [`Record::extras`] so macro-expansion accounting (`ExtraLine`) counts only expansions.
+    pub(crate) sidecars: Vec<(ContentId, Vec<u8, Global>), Global>,
 }
 
 /// A task's records beside its own ([`Record::extras`]): each distinct one once, sorted by key,
@@ -212,6 +216,7 @@ impl<A: Allocator + Copy> Record<A> {
             body_facts: Vec::new_in(alloc),
             covered: Vec::new_in(alloc),
             extras: Extras::none(),
+            sidecars: Vec::new_in(Global),
         }
     }
 
@@ -248,6 +253,15 @@ impl<A: Allocator + Copy> Record<A> {
             body_facts: copied_in(&self.body_facts, frame)?,
             covered: copied_in(&self.covered, frame)?,
             extras: self.extras.copied(),
+            sidecars: {
+                let mut copied = Vec::with_capacity_in(self.sidecars.len(), Global);
+                for (key, bytes) in self.sidecars.iter() {
+                    let mut copy = Vec::with_capacity_in(bytes.len(), Global);
+                    copy.extend_from_slice(bytes);
+                    copied.push((*key, copy));
+                }
+                copied
+            },
         })
     }
 
@@ -279,7 +293,9 @@ impl<A: Allocator + Copy> Record<A> {
     /// later [`Record::payload_bytes`] is refused ([`InputWhy::Released`]).
     pub(crate) fn release_handed(&mut self) -> usize {
         let extras = self.release_extras();
+        let sidecars = self.release_sidecars();
         extras
+            + sidecars
             + match core::mem::replace(&mut self.handed, Handed::None) {
                 Handed::Kept(bytes) => {
                     let len = bytes.len();
@@ -312,6 +328,16 @@ impl<A: Allocator + Copy> Record<A> {
         let bytes = self.extras.bytes();
         self.extras.records = Vec::new_in(Global);
         self.extras.released = Some(bytes);
+        bytes
+    }
+
+    /// The sidecar records freed once put (rule 51): how many bytes went.
+    fn release_sidecars(&mut self) -> usize {
+        if self.sidecars.is_empty() {
+            return 0;
+        }
+        let bytes: usize = self.sidecars.iter().map(|(_, b)| b.len()).sum();
+        self.sidecars = Vec::new_in(Global);
         bytes
     }
 
@@ -352,6 +378,7 @@ impl Record<Global> {
             body_facts: Vec::new_in(frame), // Sealed in the worker's payload.
             covered: copied_in(&self.covered, frame)?,
             extras: self.extras,
+            sidecars: self.sidecars,
         })
     }
 }
@@ -378,10 +405,10 @@ pub(crate) fn held_refused<'f>(name: Name) -> Did<'f> {
 /// place where it is: the graph's record is handed to its task's record on the heap (graph.rs
 /// `hand_graph`), so the list and trailer are appended there, never to an empty built payload
 /// beside it. Returns the record's out.
-pub(crate) fn seal_graph<A: Allocator + Copy>(record: &mut Record<A>, list: &[u8], wasm_graph: &[u8]) -> ContentId {
+pub(crate) fn seal_graph<A: Allocator + Copy>(record: &mut Record<A>, list: &[u8]) -> ContentId {
     match &mut record.handed {
-        Handed::Kept(payload) => crate::graph_payload::seal(payload, list, wasm_graph),
-        Handed::None => crate::graph_payload::seal(&mut record.payload, list, wasm_graph),
+        Handed::Kept(payload) => crate::graph_payload::seal(payload, list),
+        Handed::None => crate::graph_payload::seal(&mut record.payload, list),
         // Every caller seals the record it has just made, before its put; a released record
         // sealed would be an out over no payload. A panic fails its one job (rule 20), never a
         // quiet seal.
@@ -414,9 +441,9 @@ pub struct Facts<'f, S> {
     /// `Script` task after the first without trying again (each try held the graph record in
     /// the request's frame, which a failing setup filled on tempo, g054142).
     pub scripts: Option<Result<crate::scripts::Scripts<'f>, &'f str>>,
-    /// The whole tool's producer id (D105), which a `Native` task's image key holds
+    /// The native linker's producer id (D105), which a `Native` task's image key holds
     /// (native_image.rs).
-    pub producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Whole>,
+    pub producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Native>,
     /// The rules the command lints with (lints.rs `lints_of`: the step's and `lints-add`'s): the
     /// root manifest's for `check`, none (no `Lint` part) for every other command. Its id is in
     /// the `FileItems` and `Lint` kinds' tools (home.rs `tools`).
@@ -518,7 +545,7 @@ pub enum InputWhy {
 impl core::fmt::Display for InputWhy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            InputWhy::Absent => f.write_str("the store holds no record at its key"),
+            InputWhy::Absent => f.write_str("the store holds no record at its key (run `blaze clean` if an older blaze version left a damaged cached answer)"),
             InputWhy::Malformed(error) => write!(f, "its record is not one: {error}"),
             InputWhy::Shape => f.write_str("its record is a shape, with no payload"),
             InputWhy::Graph(error) => write!(f, "{error}"),
@@ -582,8 +609,9 @@ struct FailedRow {
 /// failures (R4's list, wave 2311). A task that did not fail adds
 /// nothing. A refused growth is a typed error ([`Failures::keep`]), never a panic.
 pub struct Failures<'h> {
-    rows: blaze_own::AVec<'h, FailedRow>,
-    text: blaze_own::AVec<'h, u8>,
+    rows: crate::guarded::Scratch<'h, FailedRow>,
+    text: crate::guarded::Scratch<'h, u8>,
+    heap: blaze_own::Alloc<'h>,
 }
 
 /// Why a failed task could not be kept for the closing note: the heap refused the table's growth.
@@ -592,7 +620,9 @@ pub(crate) const FAILURES_REFUSED: &str = "the command's table of failed tasks c
 impl<'h> Failures<'h> {
     /// An empty table on `heap`: nothing is taken until the first failure.
     pub fn new_in(heap: blaze_own::Alloc<'h>) -> Failures<'h> {
-        Failures { rows: Vec::new_in(heap), text: Vec::new_in(heap) }
+        with alloc = heap {
+            Failures { rows: crate::guarded::Scratch::new(), text: crate::guarded::Scratch::new(), heap }
+        }
     }
 
     /// Keeps `failure` with its file's `path` and its own `detail` words, both copied into the
@@ -606,8 +636,10 @@ impl<'h> Failures<'h> {
             Some(detail) => Some(self.text_of(detail.as_bytes())?),
             None => None,
         };
-        self.rows.try_reserve(1).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
-        self.rows.push(FailedRow { failure, path, detail });
+        with alloc = self.heap {
+            self.rows.try_reserve(1).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+            self.rows.push(FailedRow { failure, path, detail });
+        }
         Ok(())
     }
 
@@ -617,7 +649,9 @@ impl<'h> Failures<'h> {
         let (Ok(from), Ok(to)) = (u32::try_from(at), u32::try_from(at + bytes.len())) else {
             return Err(CliError::Text { what: "the failed tasks' paths and words passed 4 GiB (work.rs `Failures`)" });
         };
-        self.text.try_extend_from_slice(bytes).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+        with alloc = self.heap {
+            self.text.try_extend_from_slice(bytes).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+        }
         Ok((from, to))
     }
 
@@ -841,7 +875,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             return Ok(Ok(made));
         }
         let mut bytes = Bytes::new_in(scratch, "an included data file");
-        root.read_all(cx, &Path::new(slot)?, &mut bytes)?;
+        crate::sweep::read_checkout_file(cx, root, slot, &mut bytes)?;
         made.out = crate::data_include::data_out(bytes.as_slice());
         return Ok(Ok(made));
     }
@@ -859,7 +893,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             let real = crate::sweep::real_path(slot, flags, scratch);
             let path = core::str::from_utf8(&real).map_err(|_| Unread::Text("a path is not UTF-8"))?;
             let mut bytes = Bytes::new_in(scratch, "a source file");
-            root.read_all(cx, &Path::new(path)?, &mut bytes)?;
+            crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
             let text = match verified_text(job, bytes.as_slice()) {
                 Ok(text) if u32::try_from(text.len()).is_ok() => text,
                 Ok(_) => return Ok(Ok(not_text(job.name, held, "a source file past 4 GiB"))),
@@ -927,7 +961,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             for found in crate::data_include::data_includes(text, scratch).iter() {
                 let mut child = Vec::new_in(scratch);
                 child.extend_from_slice(dir.as_bytes());
-                if path_literal(found.literal, scratch).and_then(|rel| join(&mut child, &rel)).is_err() {
+                if path_literal(found.literal, scratch).and_then(|rel| join_allow_above(&mut child, &rel)).is_err() {
                     continue;
                 }
                 let name = Name::file(&child);
@@ -1020,7 +1054,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             Ok(Ok(Record {
                 name: job.name, out, parts, findings, messages, payload, handed: Handed::None, paths, path_bytes,
                 reads: Vec::new_in(held), cells: Vec::new_in(held), body_facts: Vec::new_in(held),
-                covered: Vec::new_in(held), extras: Extras::none(),
+                covered: Vec::new_in(held), extras: Extras::none(), sidecars: Vec::new_in(Global),
             }))
         }
     }
@@ -1310,11 +1344,11 @@ impl From<bstd::fs::FsError> for Unread {
     }
 }
 
-/// What a reader of a parts list sees: the parts' names, how each is found and where.
+/// The parts' names and how each is found. The record carries their current display positions.
 pub(crate) fn parts_out(parts: &[Part]) -> ContentId {
     let mut h = blaze_ids::Hasher::new(OUT_DOMAIN);
     for part in parts {
-        h.update(&[u8::try_from(part.name.kind.index()).unwrap_or(u8::MAX)]).update(&part.name.subject.0).update(&part.place.to_le_bytes());
+        h.update(&[u8::try_from(part.name.kind.index()).unwrap_or(u8::MAX)]).update(&part.name.subject.0);
         match part.locate {
             Locate::Source(id) => h.update(&[0]).update(&id.0),
             Locate::File { edition } => h.update(&[1, edition]),
@@ -1432,11 +1466,14 @@ fn included_file<'f>(path: &str, call: &str, input: &str, frame: &'f Frame) -> O
     if !(literal.starts_with('"') || literal.starts_with("r\"") || literal.starts_with("r#")) {
         return None;
     }
-    const REFUSED: &str = "an `include!` whose literal blaze does not read: an escape past `\\n`, an absolute path, or one that climbs out of the checkout";
     let dir = path.rfind('/').map_or("", |at| &path[..at]);
     let mut out = Vec::new_in(frame);
     out.extend_from_slice(dir.as_bytes());
-    Some(path_literal(literal, frame).and_then(|rel| join(&mut out, &rel)).map(|()| out).map_err(|_| REFUSED))
+    // Issue #1638: relative paths climbing above the workspace root normalize canonically
+    // (`../../far/code.rs`) and are outlined as parts; literals we cannot place statically
+    // (absolute paths, unsupported escapes, bare `..` chains) return `None` so this file still
+    // outlines cleanly and expansion diagnoses the `include!` at its call site.
+    path_literal(literal, frame).and_then(|rel| join_allow_above(&mut out, &rel)).ok().map(|()| Ok(out))
 }
 
 /// A `#[path]` string literal's value: `"..."` with its escapes, or a raw `r#"..."#`.
@@ -1494,6 +1531,47 @@ fn join(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
                 out.extend_from_slice(part);
             }
         }
+    }
+    Ok(())
+}
+
+/// `rel` joined onto `out` (which may itself begin with leading `..` segments when inside an
+/// included file above the checkout root), normalizing `.` and `..` lexically and preserving
+/// leading `..` segments that climb above the checkout root (issue #1638). Refuses absolute
+/// paths and paths that leave no filename beneath the reached ancestor.
+fn join_allow_above(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
+    if rel.first() == Some(&b'/') {
+        return Err("an absolute include path");
+    }
+    let frame = *out.allocator();
+    let mut up: usize = 0;
+    let mut segs: Vec<Vec<u8, &Frame>, &Frame> = Vec::new_in(frame);
+    for part in out.as_slice().split(|b| *b == b'/').chain(rel.split(|b| *b == b'/')) {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                if segs.pop().is_none() {
+                    up = up.checked_add(1).ok_or("include path climbs too far")?;
+                }
+            }
+            part => segs.push(Vec::from_slice_in(part, frame)),
+        }
+    }
+    if segs.is_empty() || up > usize::from(u8::MAX) {
+        return Err("include path names no file");
+    }
+    out.clear();
+    for _ in 0..up {
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(b"..");
+    }
+    for seg in segs.iter() {
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(seg.as_slice());
     }
     Ok(())
 }

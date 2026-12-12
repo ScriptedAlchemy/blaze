@@ -41,12 +41,19 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
             cert_dir: None,
             rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
             home: Some("/h"),
+            blaze_home: None,
             max_store_bytes: None,
             cargo_home: None,
             start: Some("/"),
             sdk: crate::sdk::NONE_IN_TESTS,
+            linux_sysroot: Ok(None),
             exe_dir: Err(fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
+            shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+            target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+            target_given: false,
+            target_sysroot_env: None,
+            darwin_sysroot_env: None,
         },
         fresh,
         heads_from: crate::engine_seeds::HeadsFrom::Frozen,
@@ -58,11 +65,14 @@ pub(super) fn opts(io: &Io, workers: u32, fresh: bool) -> engine_check::Opts<'st
         unreadable: None,
         body_locals: blaze_ladder::front2::tables::seeds::BodyLocals::Lowered,
         status: crate::engine_status::Asking::NONE,
+        origin: None,
+        remote_cas: None,
         names_oracle: crate::engine_names::NamesOracle::Off,
         driver: Some(crate::engine_ready_edit::Driver::Phases),
         ready_plant: crate::engine_ready_edit::CommitPlant::None,
         features: crate::graph::FeatureAsk::DEFAULT,
         scope: crate::engine_check::CheckScope::Whole,
+        skip_lints: false,
     }
 }
 
@@ -624,12 +634,12 @@ fn engine_check_keys_an_outline_and_its_bodies_by_their_edition() {
     assert!(now.stages[blaze_engine::Stage::Outlines.index()].entered >= 1, "the file is outlined again\n{}", entries(&now));
 }
 
-/// The profile the last request wrote (`.blaze/v2/profile.txt` in the checkout).
+/// The profile the last request wrote (`.blaze/profile.txt` in the checkout).
 pub(super) fn profile(io: &Io) -> std::string::String {
     profile_in(io, "ws")
 }
 
-/// The profile the last request in the checkout at `dir` wrote (its own `.blaze/v2/profile.txt`:
+/// The profile the last request in the checkout at `dir` wrote (its own `.blaze/profile.txt`:
 /// a second worktree's request writes in its checkout, never in `ws`).
 pub(super) fn profile_in(io: &Io, dir: &str) -> std::string::String {
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -1860,7 +1870,12 @@ fn names_reads_of_bodies(io: &Io) -> (std::vec::Vec<std::string::String>, [u32; 
 fn adding_a_private_fn_rechecks_one_body() {
     let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
     eight_fns(&io);
-    let (_, first) = engine_from(&io, 2, false);
+    let cells_run = |io: &Io| {
+        let mut options = opts(io, 2, false);
+        options.scope_reads = crate::engine_scope_reads::ScopeReadsAs::Cells;
+        engine_opts(io, options)
+    };
+    let (_, first) = cells_run(&io);
     println!("the first request: {}, status {}, bodies {:?}", entries(&first), first.status.0, first.bodies);
     // (Its status is 3 with no note: "NOT checked: borrows" while borrows stay notes.)
     assert_eq!(first.bodies.1, 8, "eight bodies checked clean: {:?}", first.bodies);
@@ -1881,7 +1896,7 @@ fn adding_a_private_fn_rechecks_one_body() {
     // `new` of them new; `exact`, when given, is the whole Bodies list by cause.
     let edit = |what: &str, path: &str, text: &str, by_names: Option<u32>, new: u32, exact: Option<&[(&'static str, Option<blaze_drive::Kind>, u32)]>, certify: bool| -> engine_check::Checked {
         write(&io, path, text);
-        let (_, checked) = engine_from(&io, 2, false);
+        let (_, checked) = cells_run(&io);
         println!("{what}: {}", entries(&checked));
         assert_eq!(stage(&checked, blaze_engine::Stage::Outlines), 1, "{what}: its file's outline: {}", entries(&checked));
         assert!(stage(&checked, blaze_engine::Stage::Names) >= 1, "{what}: the crate's names: {}", entries(&checked));
@@ -1900,7 +1915,7 @@ fn adding_a_private_fn_rechecks_one_body() {
             assert_eq!(got, exact, "{what}: the bodies entered, by cause: {}", entries(&checked));
         }
         if certify {
-            let (_, again) = engine_from(&io, 2, false);
+            let (_, again) = cells_run(&io);
             assert!(again.certified && again.entered == 0, "nothing changed after {what}: the certificate; {}", entries(&again));
         }
         checked
@@ -1929,6 +1944,55 @@ fn adding_a_private_fn_rechecks_one_body() {
     let checked = edit("a pub fn renamed", "src/stats.rs", &format!("{renamed}\npub fn unused() -> u32 {{\n    9\n}}\n"), None, 2, None, false);
     let entered: u32 = bodies(&checked).iter().filter(|(cause, _, _)| *cause != "new").map(|(_, _, n)| *n).sum();
     assert!(entered >= 3, "a pub fn renamed: its three callers entered: {}", entries(&checked));
+}
+
+/// Companion regression test for default `ScopeReadsAs::Interface` (`ModNames` + 128-bit
+/// `ModBloom`): proves `EvalReadError::place` projects `InterfaceCell`s matching
+/// `BodyReadKeyer::key` (shadowing a glob import MUST wake `side`, zero false negatives) and
+/// structural-only `NameCell::Module` reads emit `ModBloom(0)` (so unrelated additions filter
+/// cleanly instead of waking every reader).
+#[test]
+fn engine_check_interface_scope_reads_wakes_shadowed_glob_and_filters_unrelated_adds() {
+    let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
+    eight_fns(&io);
+    let (_, first) = engine_from(&io, 2, false);
+    assert_eq!(first.bodies.1, 8, "eight bodies checked clean: {:?}", first.bodies);
+    let (bad, counts) = names_reads_of_bodies(&io);
+    assert!(bad.is_empty(), "interface names reads must all be defined or absent:\n{}", bad.join("\n"));
+    assert!(counts[0] > 0, "no body read a defined interface cell: {counts:?}");
+
+    let moved_bodies = |checked: &engine_check::Checked| -> u32 {
+        checked
+            .because
+            .iter()
+            .filter(|(group, _)| group.stage == blaze_engine::Stage::Bodies && group.cause == "read moved")
+            .map(|(_, count)| *count)
+            .sum()
+    };
+    let geom = "use crate::stats::*;\n\npub fn area(w: u32, h: u32) -> u32 {\n    scale(w) * h\n}\n\nfn scale(x: u32) -> u32 {\n    x + crate::stats::total(0, 0)\n}\n\npub fn side() -> u32 {\n    total(1, 1)\n}\n";
+    let stats = "pub fn total(a: u32, b: u32) -> u32 {\n    a + b\n}\n\npub fn mean(a: u32, b: u32) -> u32 {\n    total(a, b) / 2\n}\n\npub fn spread() -> u32 {\n    crate::geom::side() + 1\n}\n";
+
+    // Unrelated private fn in `geom`: 0 existing bodies entered (Bloom filters all 3 existing `geom` bodies).
+    write(&io, "src/geom.rs", &format!("{geom}\nfn extra() -> u32 {{\n    7\n}}\n"));
+    let (_, priv_add) = engine_from(&io, 2, false);
+    assert_eq!(moved_bodies(&priv_add), 0, "private fn added must wake 0 existing bodies: {}", entries(&priv_add));
+
+    // Unrelated pub fn in `stats`: structural-only readers (`extra`, `spread`) get `ModBloom(0)`
+    // and are skipped, waking strictly fewer than all 9 existing `stats` readers (< 18 rows).
+    write(&io, "src/stats.rs", &format!("{stats}\npub fn unused() -> u32 {{\n    9\n}}\n"));
+    let (_, pub_add) = engine_from(&io, 2, false);
+    assert!(moved_bodies(&pub_add) <= 4, "unrelated pub fn must filter non-matching & structural-only readers: {}", entries(&pub_add));
+
+    // Soundness control (Bug 3A): shadowing `total` in `geom` MUST wake `side` (`read moved` > 0).
+    write(&io, "src/geom.rs", &format!("use crate::stats::mean as total;\n{geom}\nfn extra() -> u32 {{\n    7\n}}\n"));
+    let (_, shadow) = engine_from(&io, 2, false);
+    assert!(moved_bodies(&shadow) >= 2, "shadowing glob's `total` must wake `side` (lib + test): {}", entries(&shadow));
+
+    // Soundness control: renaming `total` -> `sum` MUST wake all callers.
+    let renamed = stats.replace("pub fn total(", "pub fn sum(");
+    write(&io, "src/stats.rs", &format!("{renamed}\npub fn unused() -> u32 {{\n    9\n}}\n"));
+    let (_, rename_checked) = engine_from(&io, 2, false);
+    assert!(moved_bodies(&rename_checked) >= 6, "renaming `total` must wake its callers: {}", entries(&rename_checked));
 }
 
 /// Three members in a chain: `c` reads `b`, `b` reads `a`.
@@ -2123,6 +2187,19 @@ fn engine_check_counts_the_records_it_holds() {
     assert_eq!(names.results_held, 0, "nothing of a names record is held in the stage's results after its merge: {names}");
 }
 
+#[test]
+fn workspace_units_stage_publishes_one_record_for_all_manifests() {
+    let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
+    three_crates(&io);
+    let (_, checked) = engine(&io, 2);
+    let stage = blaze_engine::Stage::Units;
+    let units = checked.records.lines[stage.index()];
+    // The fixture only has workspace dependencies. The phase puts its one graph record and
+    // one Units record while settling the root and all three manifests independently.
+    assert_eq!(checked.units.fetches_run, 0);
+    assert_eq!(units.puts, 2, "packed workspace units and the graph: {units}");
+}
+
 /// The digest of the answers of [`engine_check_reads_records_in_place`]: the bodies' notes,
 /// their clean count and every record put. TODO-digest: the coordinator fills it from the first
 /// run on the tree BEFORE the in-place reader (so the constant shows the answers did not move),
@@ -2298,7 +2375,7 @@ fn a_dependency_source_is_never_statted() {
     typed_crates(&io, Typed::Plain);
     let _ = engine_from(&io, 2, false);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-    let source = Path::new(&format!("h/.blaze/v2/sources/{}/src/lib.rs", "0".repeat(64))).expect("a path");
+    let source = Path::new(&format!("h/{}/{}/src/lib.rs", blaze_paths::home::SOURCES, "0".repeat(64))).expect("a path");
     io.need_fs().expect("files").root().publish(&cx, &source, Content::bytes(b"pub fn dep() {}\n"), Durable::No).expect("write");
     let (_, now) = engine_from(&io, 2, false);
     println!("a dependency's source written: {}", sweep_line(&io));
@@ -2547,7 +2624,7 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
     let answer_root = crate::engine_answer::root_name("ws", frame);
     let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
     let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
-    let store_home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+    let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     {
         let facts = crate::store::Facts { boot: Some(1), nonce: 37 };
         let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("open store");
@@ -2592,9 +2669,10 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
             let mut shown = print::Shown::new(blaze_report::frame::Caps::LINES, View::Person, "/ws", frame2);
             let args = io.args();
             let net = io.net();
-            engine_check::check(&cx2, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, hole_opts, &mut shown, &mut phases, &out, &err)
-                .err()
-                .unwrap_or_else(|| panic!("a hole in the stored answer must stop the check (driver {driver:?})"))
+            match engine_check::check(&cx2, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, hole_opts, &mut shown, &mut phases, &out, &err) {
+                Err(e) => e,
+                Ok(_) => panic!("a hole in the stored answer must stop the check (driver {driver:?})"),
+            }
         };
         let hole_msg = hole_err.to_string();
         assert!(hole_msg.contains(answer_root.as_str()), "the error names the root: {hole_msg}");
@@ -2796,7 +2874,7 @@ fn scoped_check_after_whole_reuses_heads_and_bodies() {
 /// names `Driven::map_all`): it reaches `engine_check::check` through more than one wrapping (a
 /// pool task's first `put`, a `Store::map_all` past the certificate), so it is read by what it
 /// says rather than matched by one nesting of variants.
-fn words_of(error: impl core::fmt::Display) -> std::string::String {
+fn words_of<E: core::fmt::Display>(#[blaze::consumes] error: E) -> std::string::String {
     error.to_string()
 }
 
@@ -2901,7 +2979,7 @@ fn cold_check_maps_all_segments_before_slow_plan_past_grace() {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
         let fs = io.need_fs().expect("fs");
         let host = io.need_host().expect("host");
-        let store_home = crate::store::Home::of(&cx, &fs, Some("/h")).expect("home");
+        let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
         let boot = host.boot().ok().map(|b| crate::store::boot_fact(&b));
         let facts = crate::store::Facts { boot, nonce: 54 };
         let lent = store_home
@@ -3117,4 +3195,344 @@ fn stale_stored_answer_slow_sweep_past_grace_maps_all_before_sweep() {
     assert!(edited.entered > 0);
     assert!(edited.store_segments.1 >= 2);
     assert_eq!(edited.store_segments.0, edited.store_segments.1);
+}
+
+/// `blaze check` (`CheckScope::Whole`) immediately after `blaze run` (`CheckScope::Bin`) must
+/// adopt this checkout's warm `<whole_root>.s.<hex>` scoped answer (`BaseFrom::OwnScoped`) and
+/// reuse 100% of the standing checked items of the binary + its deps, entering ONLY the
+/// newly-widened workspace targets/tests instead of rebuilding everything from scratch.
+#[test]
+fn check_after_run_reuses_own_scoped_base() {
+    let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
+    write(
+        &io,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"dep\", \"app\", \"extra\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &io,
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &io,
+        "dep/src/lib.rs",
+        "#[cfg(test)]\nmod testutil;\n\npub trait Flag { fn val(&self) -> u32; }\npub struct NoIgnore;\nimpl Flag for NoIgnore { fn val(&self) -> u32 { 7 } }\npub fn f1() -> u32 { 1 }\npub fn f2() -> u32 { 2 }\npub fn f3() -> u32 { 3 }\npub fn f4() -> u32 { f1() + f2() + f3() + NoIgnore.val() }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n    #[test]\n    fn checks_flag_and_testutil() {\n        let _ = NoIgnore.val() + testutil::seed();\n    }\n}\n",
+    );
+    write(
+        &io,
+        "dep/src/testutil.rs",
+        "pub fn seed() -> u32 { 42 }\n",
+    );
+    write(
+        &io,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(
+        &io,
+        "app/src/main.rs",
+        "fn helper() -> u32 { dep::f4() }\nfn main() { let _ = helper(); }\n",
+    );
+    write(
+        &io,
+        "extra/Cargo.toml",
+        "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &io,
+        "extra/src/lib.rs",
+        "pub fn extra_only() -> u32 { 99 }\n",
+    );
+
+    // 1. Scoped binary check (what `blaze run` runs): checks `dep` (lib) + `app` (bin) bodies.
+    let mut bin_opts = opts(&io, 2, false);
+    bin_opts.scope = crate::engine_check::CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+    let (bin_ids, bin_rep) = engine_opts(&io, bin_opts);
+    assert!(bin_ids.is_empty(), "bin check must be clean: {bin_ids:?}");
+    let bin_bodies = bin_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(bin_bodies >= 7, "bin scope checks dep + app bodies, got {bin_bodies}");
+
+    // 2. Whole-workspace `blaze check` immediately after `blaze run`: must adopt `OwnScoped`,
+    //    NEVER falsely certify from the narrower scoped base, and reuse all 6 warm bin/dep bodies!
+    let (whole_ids, whole_rep) = engine_from(&io, 2, false);
+    assert!(whole_ids.is_empty(), "whole check must be clean: {whole_ids:?}");
+    assert!(!whole_rep.certified, "whole check must NOT certify from a narrower scoped answer");
+    assert!(whole_rep.from_last, "whole check must adopt the warm OwnScoped base");
+    let whole_bodies_entered = whole_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+
+    // 3. Compare against a `--fresh` whole check to prove exact body reuse from `OwnScoped`.
+    let (fresh_ids, fresh_rep) = engine_from(&io, 2, true);
+    assert!(fresh_ids.is_empty(), "fresh whole check must be clean: {fresh_ids:?}");
+    let fresh_bodies_entered = fresh_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(
+        fresh_bodies_entered > bin_bodies,
+        "fresh whole check enters more bodies ({fresh_bodies_entered}) than bin scope ({bin_bodies})"
+    );
+    assert!(
+        whole_bodies_entered < fresh_bodies_entered,
+        "whole check after run must reuse standing bin/dep bodies: entered {whole_bodies_entered} vs fresh {fresh_bodies_entered}"
+    );
+    assert_eq!(
+        fresh_bodies_entered - whole_bodies_entered,
+        bin_bodies,
+        "all {bin_bodies} warm bodies from blaze run must be reused (fresh={fresh_bodies_entered}, after_run={whole_bodies_entered})"
+    );
+}
+
+/// Proves `--target` end-to-end through `engine_check` + `graph::target_of_for` (`target_desc_for`)
+/// + `names::world_with_mapped` (`blaze_world::open_list`): checking from any host (e.g. macOS)
+/// with `target = TargetTriple::Aarch64UnknownLinuxGnu` or `X86_64UnknownLinuxGnu` evaluates
+/// `#[cfg(target_os = "linux")]` and `#[cfg(target_arch = "...")]` accurately, keeps cross-target
+/// answer roots disjoint from host roots, and rejects code that fails under the target's cfg.
+#[test]
+fn cross_target_check_evaluates_target_os_and_target_arch_cfg_for_non_host_triple() {
+    use crate::graph::TargetTriple;
+
+    let io = Io::simulated(SimWorld::new(919, Limits::USUAL));
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // Install a fixture shelf cut for `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`
+    // (as well as `aarch64-apple-darwin`) so the simulated world can check any cross-target.
+    let linux_arm64_cfg: &[(&str, Option<&str>)] = &[
+        ("panic", Some("unwind")),
+        ("target_arch", Some("aarch64")),
+        ("target_os", Some("linux")),
+        ("target_env", Some("gnu")),
+        ("target_family", Some("unix")),
+        ("unix", None),
+    ];
+    let linux_x64_cfg: &[(&str, Option<&str>)] = &[
+        ("panic", Some("unwind")),
+        ("target_arch", Some("x86_64")),
+        ("target_os", Some("linux")),
+        ("target_env", Some("gnu")),
+        ("target_family", Some("unix")),
+        ("unix", None),
+    ];
+    let darwin_arm64_cfg: &[(&str, Option<&str>)] = &[
+        ("panic", Some("unwind")),
+        ("target_arch", Some("aarch64")),
+        ("target_os", Some("macos")),
+        ("target_env", Some("")),
+        ("target_family", Some("unix")),
+        ("unix", None),
+    ];
+
+    let multi_tc = install_shelf(
+        &io,
+        blaze_world::fixture::shelf_with_targets(
+            &[
+                ("aarch64-unknown-linux-gnu", linux_arm64_cfg),
+                ("x86_64-unknown-linux-gnu", linux_x64_cfg),
+                ("aarch64-apple-darwin", darwin_arm64_cfg),
+            ],
+            blaze_world::fixture::STD,
+            alloc,
+        ),
+    );
+
+    write(
+        &io,
+        "Cargo.toml",
+        "[package]\nname = \"cross-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    // Only the active target's branch typechecks cleanly; the other OS/arch branches would fail
+    // with a type error if evaluated.
+    write(
+        &io,
+        "src/lib.rs",
+        r#"
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn pick() -> u32 { 1 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn pick() -> u32 { 2 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn pick() -> u32 { 3 }
+
+#[cfg(target_os = "windows")]
+pub fn pick() -> u32 { "not-a-u32" }
+
+pub fn use_pick() -> u32 { pick() }
+"#,
+    );
+
+    for target in [
+        TargetTriple::Aarch64UnknownLinuxGnu,
+        TargetTriple::X86_64UnknownLinuxGnu,
+        TargetTriple::Aarch64AppleDarwin,
+    ] {
+        let mut o = opts(&io, 1, false);
+        o.toolchain = multi_tc;
+        o.place.target = target;
+        o.place.target_given = true;
+        let (findings, rep) = engine_opts(&io, o);
+        assert!(
+            findings.is_empty(),
+            "cross-target check for {} must pass with 0 findings, got {findings:?}",
+            target.as_str()
+        );
+        assert!(
+            rep.status == bstd::entry::Status::OK,
+            "expected Status::OK for {}, got {:?}",
+            target.as_str(),
+            rep.status
+        );
+    }
+
+    // Verify cross-target answer root names are disjoint from the host root name while remaining
+    // under `is_checkout_root` so `blaze clean` still sweeps them.
+    let frame = bstd::mem::Frame::with_reserve(256 << 10, bstd::mem::Tag::Other).expect("frame");
+    let host_root = crate::engine_answer::root_name("ws", &frame);
+    let cross_target = if TargetTriple::host() == Some(TargetTriple::Aarch64AppleDarwin) {
+        TargetTriple::Aarch64UnknownLinuxGnu
+    } else {
+        TargetTriple::Aarch64AppleDarwin
+    };
+    let cross_root = crate::engine_answer::root_name_for_target("ws", cross_target, &frame);
+    bstd::test::assert_ne!(host_root.as_str(), cross_root.as_str(), "cross-target root must be disjoint from host root");
+    assert!(
+        crate::engine_answer::is_checkout_root(cross_root.as_str(), host_root.as_str()),
+        "cross-target root must remain under is_checkout_root for blaze clean"
+    );
+}
+
+/// Rule 43 end-to-end DST: a poisoned stored answer whose pointer, `.answer`, and `.reach` roots
+/// are all live (`verify_reach_roots` passes) while a standing `CrateScope` record it lists is
+/// missing from the store MUST be detected BEFORE `Stage::Heads` runs or any incomplete output is
+/// printed, cleanly recovered via `StoredRecovery` (`SkipOwn` -> `Fresh`), rebuilt with 0 errors
+/// and 0 unchecked items, and hit a clean warm certificate on the immediate next `blaze check`.
+#[test]
+fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_warm_cert() {
+    use blaze_cas::plain::{ROOT_LIFE_NS, Settings};
+    use blaze_drive::{Key, Kind};
+    use blaze_ids::ContentId;
+    use crate::store::Store as _;
+
+    let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+    three_crates(&io);
+    let (first_ids, first) = engine_from(&io, 2, false);
+    assert!(first.entered > 0, "cold check must enter tasks");
+    assert_eq!(first.status, bstd::entry::Status::OK, "cold check must succeed");
+
+    // Rewrite this checkout's stored answer so its pointer, `.answer`, and `.reach` roots stay
+    // completely live, while one standing `CrateScope` row's record key points to an unheld key
+    // (simulating an interrupted/poisoned stored answer whose `Names` record is absent).
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let fs = io.need_fs().expect("fs");
+    let clock = io.need_clock().expect("clock");
+    let err = io.need_err().expect("err");
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.shared();
+    let answer_root = crate::engine_answer::root_name("ws", frame);
+    let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
+    let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+    let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+    {
+        let facts = crate::store::Facts { boot: Some(1), nonce: 97 };
+        let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("open store");
+        let mut store = crate::store::CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("store");
+        let ptr = crate::engine_answer::load_pointer(&cx, &mut store, answer_root.as_str())
+            .expect("load pointer")
+            .expect("pointer exists")
+            .expect("pointer readable");
+        let mut decoded = blaze_engine::pages::decode(
+            ptr.root,
+            |k| match store.get(&cx, k) {
+                Ok(Some(held)) => Some(Ok(blaze_engine::pages::Sealed::by_store(k, held.bytes, held.proof))),
+                Ok(None) => None,
+                Err(why) => panic!("store error decoding page: {why}"),
+            },
+            alloc,
+        )
+        .expect("decode stored answer");
+        let poisoned_scopes: std::vec::Vec<_> = decoded
+            .records
+            .keys()
+            .copied()
+            .filter(|n| n.kind == Kind::CrateScope)
+            .collect();
+        assert!(!poisoned_scopes.is_empty(), "cold check must record at least one CrateScope");
+        let unheld_scope_key = Key(ContentId::of("poisoned missing cratescope", b"absent-record"));
+        for scope in poisoned_scopes {
+            decoded.records.insert(scope, unheld_scope_key);
+        }
+
+        let encoded = blaze_engine::pages::encode(&decoded, None, alloc);
+        for (k, b) in encoded.puts.iter() {
+            store.put_local(&cx, *k, b).expect("put poisoned page");
+        }
+        let mut page_indexes = blaze_own::Vec::new_in(alloc);
+        for (page, _) in encoded.page_records() {
+            let cas_page = blaze_cas::Key(page.0);
+            let beside = lent.index_beside(cas_page, &[cas_page]).expect("index poisoned page");
+            page_indexes.push(beside);
+        }
+        page_indexes.sort_unstable();
+        page_indexes.dedup();
+        let mut direct = blaze_own::Vec::new_in(alloc);
+        direct.push(blaze_cas::Key(encoded.root.0));
+        direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
+        direct.push(blaze_cas::Key(ptr.lines.0));
+        let answer_idx = lent.index(&direct).expect("answer idx");
+
+        // Re-seal pointer pointing at `encoded.root` with `Headers::Absent` so `last.header()`
+        // reads directly from the poisoned page.
+        let mut ptr_bytes: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::new_in(frame);
+        ptr_bytes.extend_from_slice(b"BELA");
+        ptr_bytes.extend_from_slice(&encoded.root.0.0);
+        ptr_bytes.extend_from_slice(&ptr.lines.0.0);
+        ptr_bytes.extend_from_slice(&ptr.facts.files.to_le_bytes());
+        ptr_bytes.push(0x07); // names | bodies_whole | replayable
+        ptr_bytes.extend_from_slice(&ptr.facts.findings.to_le_bytes());
+        ptr_bytes.extend_from_slice(&ptr.facts.owed.to_le_bytes());
+        ptr_bytes.extend_from_slice(&ptr.tools.0);
+        ptr_bytes.push(1); // HEADERS_ABSENT
+        ptr_bytes.extend_from_slice(&decoded.answer.serial.0.to_le_bytes());
+        ptr_bytes.extend_from_slice(&[0u8; 32 * blaze_engine::pages::HeaderPages::COUNT]);
+        ptr_bytes.extend_from_slice(ptr.journal.bytes());
+        let sealed = crate::seal::seal(&ptr_bytes, ptr.leaves_bytes, frame).expect("seal poisoned pointer");
+        let new_ptr_key = Key(ContentId::of("blaze-cli engine answer pointer 1", &sealed));
+        store.put_local(&cx, new_ptr_key, &sealed).expect("put poisoned pointer");
+        lent.root_through(reach_root.as_str(), &page_indexes, ROOT_LIFE_NS).expect("pin poisoned reach");
+        lent.root_through(answer_index_root.as_str(), &[answer_idx], ROOT_LIFE_NS).expect("pin poisoned answer");
+        store.pin(answer_root.as_str(), &[new_ptr_key]).expect("pin poisoned pointer");
+        // Drop workspace bases so `StoredRecovery` exercises full recovery (`SkipOwn` -> `Fresh`).
+        for (name, _) in lent.roots() {
+            if name.starts_with("engine.bases") {
+                lent.unroot(name.as_str());
+            }
+        }
+        lent.commit().expect("commit poisoned answer");
+    }
+
+    // Add a new pub fn so the check enters `Phases` (restoring standing `CrateScope` rows from
+    // the poisoned base, just like a real edit across crates) and verify `StoredRecovery` heals it
+    // cleanly BEFORE `Stage::Heads` or printing.
+    write(&io, "a/src/m.rs", "pub fn k() -> u8 {\n    let _ = 11u8;\n    2\n}\npub fn healed_extra() -> u8 {\n    3\n}\n");
+    let (healed_ids, healed) = engine_from(&io, 2, false);
+    assert_eq!(healed_ids, first_ids, "healed check must produce the exact same findings: {healed_ids:?}");
+    assert_eq!(healed.status, bstd::entry::Status::OK, "healed check must succeed with 0 errors");
+    assert_eq!(healed.failures, 0, "healed check must have 0 task failures");
+    assert!(
+        !healed.from_last,
+        "healed check must recover via StoredRecovery::Fresh from poisoned CrateScope (unreadable={:?}, entered={})",
+        healed.unreadable,
+        healed.entered
+    );
+    assert!(
+        matches!(healed.unreadable, Some(crate::engine_answer::Unreadable::Pages(blaze_engine::pages::PagesError::Reach { .. }))),
+        "healed check must record PagesError::Reach as the recovered unreadable reason, got: {:?}",
+        healed.unreadable
+    );
+
+    // Immediate next check hits the freshly saved clean certificate with 0 tasks entered.
+    let (again_ids, again) = engine_from(&io, 2, false);
+    assert_eq!(again_ids, first_ids, "certified check must preserve exact findings");
+    assert!(again.certified, "immediate next check must hit warm certificate");
+    assert_eq!(again.entered, 0, "certificate hit must enter 0 tasks");
 }

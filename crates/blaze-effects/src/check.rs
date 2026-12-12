@@ -72,14 +72,18 @@ impl Declared {
         if !(pure || noalloc || nopanic || nonblocking) {
             return None;
         }
-        let mut bound = if pure { EffectSet::PURE_BOUND } else { EffectSet::ALL };
-        let marks = [(noalloc, EffectSet::ALLOC), (nopanic, EffectSet::PANIC), (nonblocking, EffectSet::BLOCK)];
-        for (on, word) in marks {
-            if on {
-                bound = bound.difference(word);
-            }
+        let mut drop = EffectSet::PURE;
+        if noalloc {
+            drop = drop.union(EffectSet::ALLOC);
         }
-        Some(Declared::Bound(bound))
+        if nopanic {
+            drop = drop.union(EffectSet::PANIC);
+        }
+        if nonblocking {
+            drop = drop.union(EffectSet::BLOCK);
+        }
+        let base = if pure { EffectSet::PURE_BOUND } else { EffectSet::HOST_ALL };
+        Some(Declared::Bound(base.difference(drop)))
     }
 }
 
@@ -94,6 +98,20 @@ pub struct Violation<I> {
 
 /// Checks `judged` against `declared`.
 pub fn check_declared<I: Copy>(judged: &Judged<I>, declared: Declared) -> Result<(), Violation<I>> {
+    // `DEVICE` execution forbids host-only effects (`alloc`, `block`, `suspend`).
+    let device_viol = match declared {
+        Declared::Exact(row) => row.union(judged.row).device_violations(),
+        Declared::Bound(_) => judged.row.device_violations(),
+    };
+    if !device_viol.is_pure() {
+        let error = EffectError::UndeclaredEffects { missing: device_viol };
+        let (word, witness) = match device_viol.first().and_then(|i| EffectSet::bit(i).map(|b| (i, b))) {
+            Some((i, b)) if judged.row.contains(b) => (b, judged.witness[i]),
+            Some((_, b)) => (b, None),
+            None => (EffectSet::PURE, None),
+        };
+        return Err(Violation { error, word, witness });
+    }
     let error = match declared {
         Declared::Exact(row) => match check_exact_effects(row, judged.row) {
             Ok(()) => return Ok(()),
@@ -188,7 +206,7 @@ pub fn check_bound_args<'a, 's, 'h: 's, I: Copy + 'h>(
                 (j.row, Some(j.witness))
             }
             Target::Row { row, .. } => (row, None),
-            Target::Unseen(_) => (EffectSet::ALL, None),
+            Target::Unseen(_) => (EffectSet::HOST_ALL, None),
         };
         let extra = row.difference(a.bound);
         if extra.is_pure() {

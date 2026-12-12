@@ -11,40 +11,35 @@ crates/blaze-body-build	piece P6 of D119's one lowering, named only by blaze-lad
 crates/blaze-body-drops	drop elaboration of D119's one lowering, named only by blaze-ladder's dev-dependencies until the P7 switch: see tools/switches.txt
 crates/blaze-body-eval	piece P5 of D119's one lowering (the evaluator over the body), named only by blaze-ladder's dev-dependencies until the P7 switch: see tools/switches.txt
 crates/blaze-body-flow	piece P3 of D119's one lowering (the body as the borrow check's flow), named only by blaze-ladder's dev-dependencies until the P7 switch: see tools/switches.txt
+crates/blaze-c-front	library product (PR 1): pure-Rust `#![no_std]` zero-stored-allocator C11/C23 lexer, sans-IO preprocessor, source map, and SoA AST, pending `blaze-c` wiring
 crates/blaze-cad	library product (D183): the CAD library a program imports; no in-tree user (blaze-cad-cloth names blaze-cad-field, -mesh, -out and -picture, not it)
 crates/blaze-cad-cloth	library product: garment CAD and cloth physics over blaze-cad-*; no in-tree user
-crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); nothing calls it, and no doc says whether it waits on wiring or was left
+crates/blaze-cad-poly	library product (CAD Surpass): direct polyhedral B-Rep kernel (`PolyMesh`, semantic selectors, Catmull-Clark/extrude/bevel/FFD, BVH CSG booleans), pending `blaze-cad` wiring
 crates/blaze-cert	UNKNOWN: trait-goal certificates (certificates.md; runtime.md rows V1, X2); neither blaze-solve nor the check names it
-crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
 crates/blaze-diag-parse	macOS shell library: Markdown and compiler-diagnostic line parser, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`: upstream's macOS apps stay out of the fork's Linux build)
 crates/blaze-dust	macOS shell library: progressive directory-size (dust) state machine, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
-crates/blaze-facts	UNKNOWN: D119 rule 9's one question interface for the evaluator and the builder; neither blaze-consteval nor blaze-build names it, and no switch row opens it
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
 crates/blaze-git-meta	macOS shell library: git last-commit and blame parsers and the GitHub avatar cache index, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
+crates/blaze-js	library product (Batch 14B): `#![no_std]` `#![forbid(unsafe_code)]` sans-IO idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with Cloudflare Edge Worker lowering, pending CLI target wiring
 crates/blaze-lint-defs	data library: rustc's lint registry (written from the pinned rustc by scripts/src/bin/lint_table.rs, held by the gate's `lint table` row) and blaze's own lint names and levels; the docs of lints not yet built (claims.md, effect-summary.md, implied-bounds.md) declare them here; no crate reads it since the old front end that did (base-db, hir-lint-levels, blaze-diagnostics) was deleted, and blaze-lint's rules have no level (lints-stage.md)
-crates/blaze-macro-run	port of blaze-proc-macro's server (D175), unswitched: see tools/switches.txt
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
 crates/blaze-parquet	UNKNOWN: the profile's tables as Parquet for DuckDB; named only by blaze-squeeze's dev-dependencies, no profile writer uses it
 crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engine (sql.md); no driver over bstd's net is written
 crates/blaze-preview	macOS shell library: the file preview engine behind blaze-shell's `y` file manager and hover popovers, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
-crates/blaze-real	harness: its examples/stages.rs runs blaze's stages on a real checkout (tempo.md); its library is the macro census those runs print
-crates/blaze-rung-tiers	test crate with no library code: every ladder rung at the Reference and Fast tiers compared (D97, D197); its tests are its product
-crates/blaze-rungs	test data: the ladder's rungs as data, named only by blaze-rung-tiers's dev-dependencies
+crates/blaze-project-ruby	library product (Code DB PR-2): `#![no_std]` sans-IO Ruby projection and self-contained interactive HTML5 semantic diff viewer over `blaze-project` and `blaze-code-db`, pending CLI wiring
 crates/blaze-sh	macOS shell library: bstd::sh, blaze's structured shell language core (design/sh.md), named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
 crates/blaze-shell-config	macOS shell library: the shell's config.toml parser, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
-crates/blaze-site-wasm	UNKNOWN: wasm32 cdylib leaf over blaze-site; the site builds site/renderer/wasm (package site-wasm), and nothing in the tree builds this one
+crates/blaze-site	library product (W2): `#![no_std]` sans-IO Blaze website engine over `blaze-ecs` + `blaze-ui`; former `blaze-site-wasm` cdylib leaf deleted in Wave 3
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
-crates/blaze-squeeze	measurement: examples/squeeze.rs measures cold-storage schemes for records (columns.md); off the build path by rule 51, nothing names it
 crates/blaze-ssh	macOS shell library: OpenSSH config and known_hosts parser and the BSH1 remote-shell framing, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
 crates/blaze-sysmon	macOS shell library: system and process monitor state machine, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
 crates/blaze-term-api	macOS shell library: terminal entity and symbol registry protocol (JSON-RPC, OSC 7770), named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
 crates/blaze-tiling	macOS shell library: BSP workspace, tab and pane tiling, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
-crates/blaze-ui-wasm	UNKNOWN: wasm32 cdylib leaf over blaze-ui::WorkbenchApp; no build script or page in the tree names it
-crates/blaze-v2-proof	test support: named only by blaze-format's dev-dependencies (the old invalidation oracle's shared helpers)
+crates/blaze-tts	library product (Batch 14B): `#![no_std]` sans-IO Text-to-Speech engine dogfooding `bstd::gpu` & `blaze-gpu-emit` (text normalizer, Klatt formant synth, verified GPU vocoder, WAV encoder)
+crates/blaze-verify	library product: `#![no_std]` `#![forbid(unsafe_code)]` `#![blaze::sans_io]` unbounded inductive deductive verifier (WP/Hoare VC generator, difference-logic + interval + congruence solver, SMT-LIB2 emitter) for `requires`/`ensures`/`invariant` contracts, pending typeck/CLI wiring
 crates/blaze-vim	macOS shell library: the Vim modal editing engine, named only by crates/blaze-shell, which the workspace excludes (Cargo.toml `exclude`)
 crates/blaze-vt	macOS app library: bstd::vt, the terminal emulator core (design/vt.md), named only by crates/blaze-shell and crates/harness/harness-vt, which the workspace excludes (Cargo.toml `exclude`)
-crates/const-ast	UNKNOWN: typed syntax views for const macros (docs/future/const-macros.md stage 2, #1441), a future design with no user
-crates/rustc_abi	UNKNOWN: rustc's rustc_abi at the pinned toolchain; only vendor/rustc_type_ir names it, and no member reaches that fork
+crates/harness/harness-native-shaders	shader module leaf: harness renderer shaders in Rust (`docs/future/gpu/shaders.md`), compiled separately from host binary via `harness-native-render`
 crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)
 crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen, blaze-graph)

@@ -19,12 +19,11 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, constant_of, each, filled, for_each_use, owners},
+    dce::{Item, NONE, constant_of, copy_remapped_checked, each, filled, for_each_use, owners},
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     func::{SlotKind, SlotRec},
-    op::{Field, Layout},
     verify,
 };
 
@@ -97,20 +96,12 @@ fn u32_to_u8(x: u32) -> u8 {
 }
 
 #[inline]
-fn op_byte(op: Op) -> u8 {
-    Op::ALL
-        .iter()
-        .position(|&o| o == op)
-        .and_then(|i| u8::try_from(i).ok())
-        .unwrap_or(0)
-}
-
-#[inline]
 const fn slot_kind_byte(kind: SlotKind) -> u8 {
     match kind {
         SlotKind::Temp => 0,
         SlotKind::Named => 1,
         SlotKind::ArgSpill => 2,
+        SlotKind::WorkgroupShared => 3,
     }
 }
 
@@ -404,14 +395,19 @@ fn can_reach<A: Allocator + Copy>(
     succs: &[Vec<u32, A>],
     alloc: &A,
 ) -> bool {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     if from == target {
         return true;
     }
     let blocks = succs.len();
     let mut seen = filled(blocks, false, alloc);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, *alloc);
+    let mut work = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     set_at(&mut seen, from, true);
-    work.push(to_u32(from));
+    with alloc = wave_alloc { work.push(to_u32(from)) };
     while let Some(b) = work.pop() {
         if let Some(row) = succs.get(to_idx(b)) {
             for &s in row.iter() {
@@ -421,131 +417,12 @@ fn can_reach<A: Allocator + Copy>(
                 }
                 if !at_bool(&seen, si) {
                     set_at(&mut seen, si, true);
-                    work.push(s);
+                    with alloc = wave_alloc { work.push(s) };
                 }
             }
         }
     }
     false
-}
-
-/// Copies instruction `inst` of `view` into `func`, remapping all value operands via `val_map`.
-fn copy_remapped<A: Allocator>(
-    view: &View<'_>,
-    inst: usize,
-    val_map: &[u32],
-    func: &mut Func<A>,
-) -> Result<(), SimplifyError> {
-    let op_b = at_u8(view.ops, inst);
-    let op = view.op(inst);
-    let flags = at_u8(view.flags, inst);
-    let ty = at_u16(view.tys, inst);
-    let attr = at_u32(view.attrs, inst);
-    let loc = at_u32(view.locs, inst);
-    let map_val = |v: u32| -> Result<u32, SimplifyError> {
-        match val_map.get(to_idx(v)).copied() {
-            Some(NONE) | None => Err(SimplifyError::Refused { inst, what: "a use of an elided instruction" }),
-            Some(mapped) => Ok(mapped),
-        }
-    };
-    let data = match op.info().layout {
-        Layout::None => 0,
-        Layout::Data(Field::Value) => map_val(at_u32(view.data, inst))?,
-        Layout::Data(_) => at_u32(view.data, inst),
-        Layout::Extra(fields) => {
-            let src = to_idx(at_u32(view.data, inst));
-            let dst = to_u32(func.extra.len());
-            let mut p = src;
-            let mut scrutinee = None;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        let v = at_u32(view.extra, p);
-                        scrutinee = Some(v);
-                        func.extra.push(map_val(v)?);
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(map_val(at_u32(view.extra, p + k))?);
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        func.extra.push(at_u32(view.extra, p));
-                        let n = to_idx(at_u32(view.extra, p + 1));
-                        func.extra.push(to_u32(n));
-                        p += 2;
-                        for k in 0..n {
-                            func.extra.push(map_val(at_u32(view.extra, p + k))?);
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        let w = to_idx(scrutinee.map_or(0, |s| Ty(at_u16(view.tys, to_idx(s))).const_words()));
-                        for _ in 0..n {
-                            for k in 0..w {
-                                func.extra.push(at_u32(view.extra, p + k));
-                            }
-                            p += w;
-                            func.extra.push(at_u32(view.extra, p));
-                            let an = to_idx(at_u32(view.extra, p + 1));
-                            func.extra.push(to_u32(an));
-                            p += 2;
-                            for k in 0..an {
-                                func.extra.push(map_val(at_u32(view.extra, p + k))?);
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask | Field::Blocks => {
-                        let n = to_idx(at_u32(view.extra, p));
-                        func.extra.push(to_u32(n));
-                        p += 1;
-                        for k in 0..n {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(ty).const_words());
-                        for k in 0..w {
-                            func.extra.push(at_u32(view.extra, p + k));
-                        }
-                        p += w;
-                    }
-                    Field::Block
-                    | Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm => {
-                        func.extra.push(at_u32(view.extra, p));
-                        p += 1;
-                    }
-                }
-            }
-            dst
-        }
-    };
-    func.ops.push(op_b);
-    func.flags.push(flags);
-    func.tys.push(ty);
-    func.data.push(data);
-    func.attrs.push(attr);
-    func.locs.push(loc);
-    Ok(())
 }
 
 /// Promotes non-escaping fixed-size heap allocations (`AllocRole::Alloc`) in `view` to local
@@ -557,6 +434,8 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
     classify_ref: impl Fn(u32) -> AllocRole,
     alloc: A,
 ) -> Result<EscapeOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks == 0 || len == 0 {
@@ -568,7 +447,10 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 
     let inst_block = owners(&view, &alloc);
     let mut stats = EscapeStats::default();
-    let mut cands: Vec<Candidate, A> = Vec::new_in(alloc);
+    let mut cands = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<Candidate>| with alloc = wave_alloc { v.free() },
+    );
 
     // Step 1: Discover candidate fixed-size `Op::Call` allocations.
     for inst in 0..len {
@@ -611,12 +493,12 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 u32_to_u8(al.trailing_zeros())
             }
         };
-        cands.push(Candidate {
+        with alloc = wave_alloc { cands.push(Candidate {
             inst,
             block: at_u32(&inst_block, inst),
             size: u128_to_u32(sz),
             align_log2,
-        });
+        }) };
     }
 
     if cands.is_empty() {
@@ -912,7 +794,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         }
     }
 
-    let slot_addr_op = op_byte(Op::SlotAddr);
+    let slot_addr_op = Op::SlotAddr.to_byte();
     for b in 0..blocks {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at_u8(view.block_kinds, b));
@@ -929,7 +811,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 func.attrs.push(0);
                 func.locs.push(at_u32(view.locs, inst));
             } else {
-                copy_remapped(&view, inst, &val_map, &mut func)?;
+                let _ = copy_remapped_checked(&view, inst, &val_map, None, &mut func)?;
             }
         }
     }

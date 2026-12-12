@@ -126,6 +126,16 @@ impl FnFacts<'_> {
     }
 }
 
+/// Per-subphase timings collected inside one [`FrontEnd::check_one`] call when a monotonic clock is
+/// attached via [`FrontEnd::set_clock`], drained by [`crate::run::make_one`] into `LowerBreakdown`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct CheckTimings {
+    pub open_names_ns: u64,
+    pub lower_body_ns: u64,
+    pub type_record_ns: u64,
+    pub table_facts_ns: u64,
+}
+
 /// What the back half asks of a front end. Functions are told apart by a dense index in
 /// `0..fn_count()`; `entry()` is the one the program starts at.
 pub trait FrontEnd {
@@ -221,6 +231,46 @@ pub trait FrontEnd {
     fn fn_lang(&self, l: FnLang) -> Option<ItemKey>;
     /// The `drop` lang trait and its `drop` fn.
     fn drop_trait(&self) -> Option<(ItemKey, Option<ItemKey>)>;
+    /// The `#[blaze::drop_with]` lang trait and its `drop_with` fn.
+    fn drop_with_trait(&self) -> Option<(ItemKey, Option<ItemKey>)> {
+        None
+    }
+    /// Whether ADT `adt` carries `#[blaze::linear]`.
+    fn adt_is_linear(&self, _adt: ItemKey) -> bool {
+        false
+    }
+    /// Whether ADT `adt` carries `#[blaze::holds]` (parametric linear container).
+    fn adt_is_holds(&self, _adt: ItemKey) -> bool {
+        false
+    }
+    /// Whether ADT `adt` is a bulk-reclaimed bump allocator (`#[blaze::bump_alloc]` on the ADT,
+    /// or implements `#[lang = "blaze_bump_alloc"]` `BumpAlloc`), allowing 0-instruction elision
+    /// of `DropWith` calls on `!needs_drop` payloads.
+    fn adt_is_bump_alloc(
+        &self,
+        _i: usize,
+        _adt: ItemKey,
+        _alloc: Alloc<'_>,
+    ) -> Result<bool, ResolveError> {
+        Ok(false)
+    }
+    /// The type table holding [`Self::drop_with_impls`] pattern `PTy`s (may be live `store.tys`
+    /// after `make_asked` fills impl headers on demand).
+    fn drop_with_types(&self) -> PTys<'_> {
+        self.types()
+    }
+    /// Returns all `DropWith<C>` impl patterns registered for `shape` (all pattern `PTy`s in
+    /// [`Self::drop_with_types`]). Returns `Err(ResolveError::Missing(_))` when impls for `shape`
+    /// have not been loaded yet (so the caller can invoke [`Self::make_asked`] and retry).
+    fn drop_with_impls<'a>(
+        &self,
+        _i: usize,
+        _drop_with_trait: ItemKey,
+        _shape: blaze_typeck::Shape,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_own::Vec<crate::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+        Ok(blaze_own::Vec::new_in(alloc))
+    }
     /// The item core marks as `item`: `Ok(None)` where the program's crates mark none; a
     /// marked item the front end cannot read is a refusal naming it, never a panic.
     fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, LangRefusal>;
@@ -231,6 +281,11 @@ pub trait FrontEnd {
     /// Trait `t` as a trait object sees it (blaze-build's `Adts::object_trait`); `None` where
     /// the front end made no table of it (the builder then refuses the vtable by name).
     fn object_trait(&self, t: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>>;
+    /// Returns the owning trait `ItemKey` when `method` is a trait method declaration
+    /// (`FnKind::Trait`), used by Phase 2 reference/Box witness-table generic analysis.
+    fn trait_of_method(&self, _method: ItemKey) -> Option<ItemKey> {
+        None
+    }
     /// A MAKE ASKS FOR WHAT IT READS (D194, 2026-11-21): the build asked
     /// [`FrontEnd::object_trait`] of trait `t` and found no table, so the record walk's make
     /// (run/make_one.rs `make_instance`) asks for it here by name and builds again. The table of
@@ -287,6 +342,10 @@ pub trait FrontEnd {
     /// place ([`blaze_build::SiteGap`]: `owner` not live, a fact not made, a front end that does
     /// not answer).
     fn caller_site(&self, _owner: ItemKey, _expr: blaze_typeck::ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
+    /// Where byte `offset` of `owner`'s lowered body text stands, in [`FrontEnd::caller_site`]'s
+    /// item-relative form (rule 71): the same rule as [`FrontEnd::caller_site`], taking the
+    /// body-relative byte offset directly (as `blaze-body` statements keep in `Span::lo`).
+    fn caller_site_at(&self, _owner: ItemKey, _offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
     /// Where fn `item` is defined, in [`FrontEnd::caller_site`]'s form (blaze-build
     /// `Adts::def_site`: rustc's `def_span`, the first token after the fn's outer attributes
     /// and doc comments). `Err`: the step that gave no place, as [`FrontEnd::caller_site`]'s.
@@ -440,14 +499,54 @@ pub trait FrontEnd {
         let t = self.function(i).text;
         (!t.is_empty()).then_some(t)
     }
+    /// Enclosing `impl<...> ...` header text (before `{`) for an impl method row `i`, available
+    /// purely from immutable head metadata without checking any body. Returns `None` for free
+    /// functions, trait declarations, constructors, and synthetic/textless rows.
+    fn impl_header_text(&self, _i: usize) -> Option<&str> {
+        None
+    }
     /// Optional command-scoped shared lazy front-end cache (for sharing converged polymorphization
     /// summaries across parallel export workers and worker epoch resets).
     fn shared_front(&self) -> Option<crate::front2::program::lazy::SharedLazyFrontHandle> {
         None
     }
+    /// Whether `resolve(item, args)` may safely read/publish `shared_front().resolve_cache`.
+    /// Returns `false` whenever export-override crates are active or when `item` (or `resolved`)
+    /// is a foreign / panic-entry / alloc-shim / export-bound symbol whose binding depends on the
+    /// program's linked crate set (Rule 21).
+    fn can_share_resolve(&self, _item: ItemKey, _resolved: Option<ItemKey>) -> bool {
+        true
+    }
+    /// Returns the verified non-local [`SharedKeyOrigin`] of `key` if known to this front end
+    /// (allocating any member name in `alloc`). Returns `None` for body-local, synthetic, or
+    /// unknown keys.
+    fn key_origin(
+        &self,
+        _key: ItemKey,
+        _alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Option<crate::front2::program::lazy::shared::SharedKeyOrigin> {
+        None
+    }
+    /// Registers a cached non-local [`SharedKeyOrigin`] for `key` into this front end's key map
+    /// when its owning crate and item exist in this program. Returns `true` iff `key` is valid
+    /// and registered (or already known) in this program; returns `false` if the origin refers
+    /// to an absent crate/item or mismatches `key`.
+    fn ensure_key_origin(
+        &mut self,
+        _key: ItemKey,
+        _origin: &crate::front2::program::lazy::shared::SharedKeyOrigin,
+    ) -> bool {
+        true
+    }
     /// Returns `true` iff row `i`'s live body contains any `inline for` loops (which reflect on
     /// concrete generic type parameters and must remain concrete under polymorphization).
     fn has_inline_for(&self, _i: usize) -> bool {
         false
+    }
+    /// Attaches a monotonic clock for per-subphase `check_one` timing telemetry.
+    fn set_clock(&mut self, _clock: blaze_core::wait::Monotonic) {}
+    /// Drains the subphase timings recorded by the most recent `check_one` call.
+    fn take_check_timings(&mut self) -> CheckTimings {
+        CheckTimings::default()
     }
 }

@@ -264,6 +264,7 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
         Record(crate::ids::RecordSchema, u64),
         Union,
         Ref(crate::ids::Mutbl),
+        OutRef,
         Ptr(crate::ids::Mutbl),
         Array,
         Slice,
@@ -299,6 +300,10 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
             Kind::Ref(m) => {
                 let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
                 TyView::Ref(m, p)
+            }
+            Kind::OutRef => {
+                let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
+                TyView::OutRef(p)
             }
             Kind::Ptr(m) => {
                 let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
@@ -373,6 +378,12 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
             PNode::Infer => return Err(CheckError::Malformed(Malformed::InstanceImportInfer { node: cur_t }).into()),
             PNode::Ref(m, p) => {
                 frames.push(Frame { kind: Kind::Ref(m), depth: d, val_base: values.len(), list: None, extra: None });
+                cur_t = p;
+                cur_d = d;
+                continue;
+            }
+            PNode::OutRef(p) => {
+                frames.push(Frame { kind: Kind::OutRef, depth: d, val_base: values.len(), list: None, extra: None });
                 cur_t = p;
                 cur_d = d;
                 continue;
@@ -533,6 +544,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
         Record(crate::ids::RecordSchema, u64),
         Union,
         Ref(crate::ids::Mutbl),
+        OutRef,
         Ptr(crate::ids::Mutbl),
         Array,
         Slice,
@@ -572,6 +584,10 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             Kind::Ref(m) => {
                 let Some(&p) = slice.first() else { return Ok(None) };
                 PNode::Ref(m, p)
+            }
+            Kind::OutRef => {
+                let Some(&p) = slice.first() else { return Ok(None) };
+                PNode::OutRef(p)
             }
             Kind::Ptr(m) => {
                 let Some(&p) = slice.first() else { return Ok(None) };
@@ -644,6 +660,12 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             TyView::Foreign(k) => ground.intern(PNode::Foreign(k))?,
             TyView::Ref(m, p) => {
                 frames.push(Frame { kind: Kind::Ref(m), depth: d, val_base: values.len(), list: None, extra: None });
+                cur_t = p;
+                cur_d = d;
+                continue;
+            }
+            TyView::OutRef(p) => {
+                frames.push(Frame { kind: Kind::OutRef, depth: d, val_base: values.len(), list: None, extra: None });
                 cur_t = p;
                 cur_d = d;
                 continue;
@@ -803,6 +825,7 @@ pub(crate) fn shape_of(v: TyView, cx: &InferCtxIn<'_, '_>) -> Option<Shape> {
         TyView::Record(s, l) => Shape::Record(s.0, cx.list_len(l)),
         TyView::Union(l) => Shape::Union(cx.list_len(l)),
         TyView::Ref(m, _) => Shape::Ref(m),
+        TyView::OutRef(_) => Shape::OutRef,
         TyView::Ptr(m, _) => Shape::Ptr(m),
         TyView::Array(..) => Shape::Array,
         TyView::Slice(_) => Shape::Slice,
@@ -855,7 +878,7 @@ pub(crate) fn unify_header<'a>(
 
 /// Whether impl `imp` holds for the goal `args` (in `cx`); its arguments, in `cx`, if so.
 fn try_impl<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     imp: ItemKey,
     trait_: ItemKey,
@@ -889,7 +912,7 @@ fn try_impl<W: World>(
                     args: import_list(cx, &mut NoClosures, wc.types, args, &fresh, 0)?,
                 },
                 // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
+                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
             };
             cx.register(Obligation { goal, cause: Cause::Body })?;
         }
@@ -960,7 +983,7 @@ pub(crate) fn select_in<W: World>(
 /// [`select_in`] at a call of a body whose check is being written back: a closure of that body
 /// among the arguments takes its facts from `own` (its signature a type of `ground`).
 pub(crate) fn select_owning<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     own: Option<OwnClosures<'_>>,
     trait_: ItemKey,
@@ -979,7 +1002,7 @@ pub(crate) fn select_owning<W: World>(
 /// for projections whose self type is a concrete constructor carrying the body's parameters
 /// (e.g. `<Windows<'a, T> as Iterator>::Item`), assuming `owner`'s where-clauses.
 pub(crate) fn select_owning_owner<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     owner: ItemKey,
     own: Option<OwnClosures<'_>>,
@@ -1013,7 +1036,7 @@ pub(crate) fn select_owning_owner<W: World>(
                     trait_,
                     args: import_list(cx, &mut NoClosures, preds.types, args, &[], 0)?,
                 },
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } => continue,
+                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
             };
             cx.assume(goal)?;
         }
@@ -1040,7 +1063,7 @@ struct Holding<'x> {
 /// [`Holding`] at `args` (self first, in `ground`); `None` when no impl holds. When
 /// `allow_param` is true, a `TyView::Param` self type searches blanket impls (`Shape::Param`).
 fn holding_owning<'x, W: World>(
-    cx: &mut InferCtx<'x>,
+    cx: &mut InferCtxIn<'x, '_>,
     reads: &mut Reads<'_, '_, W>,
     own: Option<OwnClosures<'_>>,
     trait_: ItemKey,
@@ -1289,7 +1312,7 @@ mod tests {
         let mut world = crate::fixture::Fx::new();
         let unit = world.unit();
         let byte = world.u8();
-        let owner = world.func("make", 1, &[], unit, std::vec![]);
+        let owner = world.func("make", 1, &[], unit, Default::default());
         world.const_param(owner, 0, byte);
         world.coroutines.push((owner, 0, unit, unit));
         let roots = [1, 2].map(|bits| {
@@ -1359,7 +1382,7 @@ mod tests {
         world.t.register_record_schema(schema, &[Name::of("buf")]).expect("schema");
 
         // `trait Assoc { type Out; }`
-        let assoc_tr = world.tr("Assoc", 1, std::vec![], &["Out"]);
+        let assoc_tr = world.tr("Assoc", 1, Default::default(), &["Out"]);
         let carrier_a = world.strukt("CarrierA", 1, &[]);
         world.const_param(carrier_a, 0, usize_t);
         let carrier_b = world.strukt("CarrierB", 1, &[]);
@@ -1375,24 +1398,24 @@ mod tests {
         let rec_n_plain = world.t.intern_record_with_defaults(schema, rec_fields_n, 0).expect("rec_n_plain");
 
         let self_a = crate::fixture::Fx::adt(&mut world, carrier_a, &[n_param]);
-        let imp_a = world.imp("impl_assoc_a", 1, self_a, Some((assoc_tr, &[])), &[("Out", rec_n_a)], std::vec![]);
+        let imp_a = world.imp("impl_assoc_a", 1, self_a, Some((assoc_tr, &[])), &[("Out", rec_n_a)], Default::default());
         world.const_param(imp_a, 0, usize_t);
 
         let self_b = crate::fixture::Fx::adt(&mut world, carrier_b, &[n_param]);
-        let imp_b = world.imp("impl_assoc_b", 1, self_b, Some((assoc_tr, &[])), &[("Out", rec_n_b)], std::vec![]);
+        let imp_b = world.imp("impl_assoc_b", 1, self_b, Some((assoc_tr, &[])), &[("Out", rec_n_b)], Default::default());
         world.const_param(imp_b, 0, usize_t);
 
         let self_plain = crate::fixture::Fx::adt(&mut world, carrier_plain, &[n_param]);
-        let imp_plain = world.imp("impl_assoc_plain", 1, self_plain, Some((assoc_tr, &[])), &[("Out", rec_n_plain)], std::vec![]);
+        let imp_plain = world.imp("impl_assoc_plain", 1, self_plain, Some((assoc_tr, &[])), &[("Out", rec_n_plain)], Default::default());
         world.const_param(imp_plain, 0, usize_t);
 
         // `trait Take { fn take(self); }` with `impl<T> Take for Wrap<T>`.
-        let take_tr = world.tr("Take", 1, std::vec![], &[]);
+        let take_tr = world.tr("Take", 1, Default::default(), &[]);
         let trait_take = world.trait_fn(take_tr, "take", true, &[], unit);
         let wrap = world.strukt("Wrap", 1, &[]);
         let t_param = world.param(0);
         let wrap_t = crate::fixture::Fx::adt(&mut world, wrap, &[t_param]);
-        let imp_wrap = world.imp("impl_take_wrap", 1, wrap_t, Some((take_tr, &[])), &[], std::vec![]);
+        let imp_wrap = world.imp("impl_take_wrap", 1, wrap_t, Some((take_tr, &[])), &[], Default::default());
         let impl_take = world.impl_fn(imp_wrap, "take", true, &[], unit);
 
         world.finish();

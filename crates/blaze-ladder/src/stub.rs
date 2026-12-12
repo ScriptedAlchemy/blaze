@@ -1,5 +1,5 @@
 //! A function this build could not make, behind its slot: a STUB that stops the program when
-//! it is called (docs/v2/plan/design/bottom.md, section 11: "a function not yet compiled is a
+//! it is called (docs/plan/design/bottom.md, section 11: "a function not yet compiled is a
 //! stub"). The skeleton's first step of "compile on first call": every reached instance has a
 //! slot, a refused one's slot holds [`code`] instead of a body, and the program starts. Only a
 //! refused function that is CALLED stops the run, with its refusal by name; one nothing calls
@@ -11,6 +11,8 @@
 //! its own error. The launcher's stubs (blaze-launch-rt `table::resolve`, `Bound::Refused`)
 //! replace these when the program runs in a child: the refusal's words are what the parent
 //! answers with.
+
+#![blaze::host_glue]
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -225,20 +227,45 @@ pub extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
     let said = stops.said.get(stub as usize).map_or("a stub this run did not make", |s| &**s);
     let parts: [&[u8]; 3] = [b"blaze run: the program called a function that is not built yet, on a thread it started: ", said.as_bytes(), b"\n"];
     for part in parts {
+        #[cfg(unix)]
         // SAFETY: a write of live bytes to descriptor 2; the process ends below whether or
         // not its last words could be written.
         let _ = blaze_sys::posix::io::write(blaze_sys::Fd::STDERR, part);
+        #[cfg(windows)]
+        {
+            let stderr = match blaze_sys::windows::console::std_handle(
+                blaze_sys::windows::console::StdStream::Error,
+            ) {
+                Ok(Some(handle)) => handle,
+                Ok(None) => break,
+                Err(err) => {
+                    // Best-effort last words on stderr right before `ExitProcess`.
+                    core::mem::drop(err);
+                    break;
+                }
+            };
+            match blaze_sys::windows::fs::write_file_sync(stderr, part) {
+                Ok(_wrote) => {}
+                Err(err) => {
+                    core::mem::drop(err);
+                    break;
+                }
+            }
+        }
     }
+    #[cfg(unix)]
     // SAFETY: the process's end, as a signal handler would end it: other threads may hold
     // any lock, so nothing is flushed or unwound.
-    blaze_sys::posix::signal::exit_now(OTHER_THREAD_STATUS)
+    blaze_sys::posix::signal::exit_now(OTHER_THREAD_STATUS);
+    #[cfg(windows)]
+    blaze_sys::windows::threading::exit_process(OTHER_THREAD_STATUS.cast_unsigned());
 }
 
 fn thread_token() -> usize {
     #[cfg(target_os = "macos")]
     { blaze_sys::posix::thread::pthread_self() as usize }
     #[cfg(target_os = "linux")]
-    { unsafe { libc::pthread_self() as usize } }
+    { blaze_sys::posix::thread::thread_id() as usize }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { 0 }
 }

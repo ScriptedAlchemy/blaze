@@ -23,13 +23,19 @@
 //! 16 KiB `PTHREAD_STACK_MIN` thread stacks), and supports full `ARG_MAX` (256 KiB) argument and
 //! environment vectors.
 
-use core::ffi::{CStr, c_char, c_int};
+use core::ffi::{CStr, c_char, c_int, c_uint};
 use core::mem::{align_of, size_of};
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use blaze_own::{ABox, AVec, Alloc, Box, Vec};
+use blaze_own::{Alloc, cap};
+use crate::guarded::{Guarded, guard};
+use blaze_sys::Errno;
+use blaze_sys::posix::types::{mode_t, pid_t, size_t, ssize_t};
+use blaze_sys::posix::{io, proc, signal};
+
+use crate::libc_interpose;
 
 /// Fixed compile-time guest prefix emitted by `blaze_scope::crate_env::bin_exe`.
 const GUEST_PREFIX: &[u8] = b"/target/debug/bin/";
@@ -49,9 +55,9 @@ const SCRATCH_SLOTS: usize = 16;
 const SCRATCH_SLOT_BYTES: usize = 256 * 1024;
 
 struct Entry {
-    guest: AVec<'static, u8>,
+    guest: Guarded<'static, cap::Vec<u8>>,
     /// NUL-terminated host stub path bytes.
-    host: AVec<'static, u8>,
+    host: Guarded<'static, cap::Vec<u8>>,
 }
 
 struct ScratchSlot {
@@ -61,15 +67,15 @@ struct ScratchSlot {
 }
 
 struct RemapTable {
-    entries: AVec<'static, Entry>,
+    entries: Guarded<'static, cap::Vec<Entry>>,
     /// Parent directories derived from `entries` (`/target/debug/bin` and
     /// `/target/debug/bin/<package>`) mapped to NUL-terminated host directories so `chdir`,
     /// `opendir`, `stat`, and `posix_spawn_file_actions_addchdir_np` work seamlessly on parent
     /// paths derived from `env!("CARGO_BIN_EXE_*")`.
-    dir_entries: AVec<'static, Entry>,
+    dir_entries: Guarded<'static, cap::Vec<Entry>>,
     /// Common host root prefix corresponding to `/target/debug/bin` (without trailing slash),
     /// derived from `entries` when all stubs share `<host_root>/<package>/<bin>`.
-    host_root: AVec<'static, u8>,
+    host_root: Guarded<'static, cap::Vec<u8>>,
     slots: [ScratchSlot; SCRATCH_SLOTS],
 }
 
@@ -101,22 +107,22 @@ impl core::fmt::Display for BinRemapError {
 
 /// Derives the common `<host_root>` (without trailing `/`) corresponding to `/target/debug/bin`
 /// from `entries`, when every entry has the form `/target/debug/bin/<rel> -> <host_root>/<rel>`.
-fn derive_host_root(entries: &[Entry], alloc: Alloc<'static>) -> AVec<'static, u8> {
-    let mut out = Vec::new_in(alloc);
+fn derive_host_root(entries: &[Entry], alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
+    let mut out = guard(cap::Vec::new(), alloc);
     let Some(first) = entries.first() else { return out };
-    let Some(rel) = first.guest.strip_prefix(GUEST_PREFIX) else { return out };
-    let host_no_nul = first.host.get(..first.host.len().saturating_sub(1)).unwrap_or(&[]);
+    let Some(rel) = first.guest.get().0.strip_prefix(GUEST_PREFIX) else { return out };
+    let host_no_nul = first.host.get().0.get(..first.host.get().0.len().saturating_sub(1)).unwrap_or(&[]);
     let Some(prefix_with_slash) = host_no_nul.strip_suffix(rel) else { return out };
     let Some(root) = prefix_with_slash.strip_suffix(b"/") else { return out };
     for entry in entries.iter().skip(1) {
-        let Some(r) = entry.guest.strip_prefix(GUEST_PREFIX) else { return out };
-        let h = entry.host.get(..entry.host.len().saturating_sub(1)).unwrap_or(&[]);
+        let Some(r) = entry.guest.get().0.strip_prefix(GUEST_PREFIX) else { return out };
+        let h = entry.host.get().0.get(..entry.host.get().0.len().saturating_sub(1)).unwrap_or(&[]);
         let Some(p) = h.strip_suffix(r).and_then(|s| s.strip_suffix(b"/")) else { return out };
         if p != root {
             return out;
         }
     }
-    out.extend_from_slice(root);
+    with alloc = alloc { out.extend_from_slice(root); }
     out
 }
 
@@ -126,19 +132,17 @@ fn alloc_scratch_slots() -> Result<[ScratchSlot; SCRATCH_SLOTS], BinRemapError> 
         .ok_or(BinRemapError::ScratchAllocFailed)?;
     // SAFETY: called once single-threaded at launcher startup before any guest thread or `fork()`.
     let base = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
+        io::mmap(
+            None,
             total,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
+            io::Prot::READ | io::Prot::WRITE,
+            io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS,
+            None,
             0,
         )
-    };
-    if base == libc::MAP_FAILED || base.is_null() {
-        return Err(BinRemapError::ScratchAllocFailed);
     }
-    let base_u8 = base.cast::<u8>();
+    .map_err(|_| BinRemapError::ScratchAllocFailed)?;
+    let base_u8 = base.as_ptr();
     Ok(core::array::from_fn(|i| ScratchSlot {
         in_use: AtomicBool::new(false),
         // SAFETY: `i * SCRATCH_SLOT_BYTES < total` within the mapped region.
@@ -149,37 +153,37 @@ fn alloc_scratch_slots() -> Result<[ScratchSlot; SCRATCH_SLOTS], BinRemapError> 
 
 /// Derives deduplicated parent directory entries (`/target/debug/bin` and
 /// `/target/debug/bin/<package>`) from `entries` and `host_root`.
-fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>) -> AVec<'static, Entry> {
-    let mut dirs = Vec::new_in(alloc);
+fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<Entry>> {
+    let mut dirs = guard(cap::Vec::new(), alloc);
     if !host_root.is_empty() {
-        let mut g = Vec::with_capacity_in(GUEST_ROOT.len(), alloc);
-        g.extend_from_slice(GUEST_ROOT);
-        let mut h = Vec::with_capacity_in(host_root.len() + 1, alloc);
-        h.extend_from_slice(host_root);
-        h.push(0);
-        dirs.push(Entry { guest: g, host: h });
+        let mut g = guard(with alloc = alloc { cap::Vec::with_capacity(GUEST_ROOT.len()) }, alloc);
+        with alloc = alloc { g.get_mut().0.extend_from_slice(GUEST_ROOT); }
+        let mut h = guard(with alloc = alloc { cap::Vec::with_capacity(host_root.len() + 1) }, alloc);
+        with alloc = alloc { h.get_mut().0.extend_from_slice(host_root); }
+        with alloc = alloc { h.get_mut().0.push(0); }
+        with alloc = alloc { dirs.push(Entry { guest: g, host: h }); }
     }
     for entry in entries.iter() {
-        let Some(slash_g) = entry.guest.iter().rposition(|&b| b == b'/') else { continue };
-        let Some(guest_dir) = entry.guest.get(..slash_g) else { continue };
+        let Some(slash_g) = entry.guest.get().0.iter().rposition(|&b| b == b'/') else { continue };
+        let Some(guest_dir) = entry.guest.get().0.get(..slash_g) else { continue };
         if guest_dir.len() <= GUEST_ROOT.len() {
             continue;
         }
-        if dirs.iter().any(|d: &Entry| d.guest.as_slice() == guest_dir) {
+        if dirs.iter().any(|d: &Entry| d.guest.get().0.as_slice() == guest_dir) {
             continue;
         }
-        let host_no_nul = entry.host.get(..entry.host.len().saturating_sub(1)).unwrap_or(&[]);
+        let host_no_nul = entry.host.get().0.get(..entry.host.get().0.len().saturating_sub(1)).unwrap_or(&[]);
         let Some(slash_h) = host_no_nul.iter().rposition(|&b| b == b'/') else { continue };
         let Some(host_dir) = host_no_nul.get(..slash_h) else { continue };
         if host_dir.is_empty() {
             continue;
         }
-        let mut g = Vec::with_capacity_in(guest_dir.len(), alloc);
-        g.extend_from_slice(guest_dir);
-        let mut h = Vec::with_capacity_in(host_dir.len() + 1, alloc);
-        h.extend_from_slice(host_dir);
-        h.push(0);
-        dirs.push(Entry { guest: g, host: h });
+        let mut g = guard(with alloc = alloc { cap::Vec::with_capacity(guest_dir.len()) }, alloc);
+        with alloc = alloc { g.get_mut().0.extend_from_slice(guest_dir); }
+        let mut h = guard(with alloc = alloc { cap::Vec::with_capacity(host_dir.len() + 1) }, alloc);
+        with alloc = alloc { h.get_mut().0.extend_from_slice(host_dir); }
+        with alloc = alloc { h.get_mut().0.push(0); }
+        with alloc = alloc { dirs.push(Entry { guest: g, host: h }); }
     }
     dirs
 }
@@ -195,24 +199,27 @@ pub fn install(raw: &[u8], alloc: Alloc<'static>) -> Result<bool, BinRemapError>
     let host_root = derive_host_root(entries.as_slice(), alloc);
     let dir_entries = derive_dir_entries(entries.as_slice(), host_root.as_slice(), alloc);
     let slots = alloc_scratch_slots()?;
-    let table: ABox<'static, RemapTable> = Box::new_in(RemapTable { entries, dir_entries, host_root, slots }, alloc);
-    let (ptr, alloc) = Box::into_raw_with_allocator(table);
+    let mut table = with alloc = alloc {
+        guard(cap::Box::new(RemapTable { entries, dir_entries, host_root, slots }), alloc)
+    };
+    let ptr = core::ptr::from_mut(&mut *table.get_mut().0);
     if MAP
         .compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed)
         .is_err()
     {
-        // SAFETY: `ptr` was never published; unmap its scratch pool and reclaim it.
-        unsafe {
-            let total = SCRATCH_SLOTS * SCRATCH_SLOT_BYTES;
-            let _ = libc::munmap((*ptr).slots[0].base.cast(), total);
-            drop(Box::from_raw_in(ptr, alloc));
+        if let Some(base) = NonNull::new(table.get().0.slots[0].base) {
+            // SAFETY: this unpublished table still owns the scratch mapping.
+            let _ = unsafe { io::munmap(base, SCRATCH_SLOTS * SCRATCH_SLOT_BYTES) };
         }
+    } else {
+        // The published table is read by the interposers for the life of this process.
+        core::mem::forget(table);
     }
     Ok(true)
 }
 
-fn parse_entries(raw: &[u8], alloc: Alloc<'static>) -> Result<AVec<'static, Entry>, BinRemapError> {
-    let mut out = Vec::new_in(alloc);
+fn parse_entries(raw: &[u8], alloc: Alloc<'static>) -> Result<Guarded<'static, cap::Vec<Entry>>, BinRemapError> {
+    let mut out = guard(cap::Vec::new(), alloc);
     for line in raw.split(|&b| b == b'\n') {
         if line.is_empty() {
             continue;
@@ -235,12 +242,12 @@ fn parse_entries(raw: &[u8], alloc: Alloc<'static>) -> Result<AVec<'static, Entr
         if guest.contains(&0) || host.contains(&0) {
             return Err(BinRemapError::NulByte);
         }
-        let mut guest_buf = Vec::with_capacity_in(guest.len(), alloc);
-        guest_buf.extend_from_slice(guest);
-        let mut host_buf = Vec::with_capacity_in(host.len() + 1, alloc);
-        host_buf.extend_from_slice(host);
-        host_buf.push(0);
-        out.push(Entry { guest: guest_buf, host: host_buf });
+        let mut guest_buf = guard(with alloc = alloc { cap::Vec::with_capacity(guest.len()) }, alloc);
+        with alloc = alloc { guest_buf.get_mut().0.extend_from_slice(guest); }
+        let mut host_buf = guard(with alloc = alloc { cap::Vec::with_capacity(host.len() + 1) }, alloc);
+        with alloc = alloc { host_buf.get_mut().0.extend_from_slice(host); }
+        with alloc = alloc { host_buf.get_mut().0.push(0); }
+        with alloc = alloc { out.push(Entry { guest: guest_buf, host: host_buf }); }
     }
     Ok(out)
 }
@@ -288,7 +295,7 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
-/// Heap-backed RAII scratch buffer (`libc::malloc`/`libc::free`) used by non-async-signal-safe
+/// Heap-backed RAII scratch buffer (C `malloc`/`free`) used by non-async-signal-safe
 /// wrappers (`system`, `popen`, `posix_spawn`, `posix_spawnp`) so arbitrary numbers of concurrent
 /// guest threads can block inside `system()`/`popen()` or invoke `posix_spawn*()` without any
 /// fixed process-wide concurrency cap and without starving `exec*` scratch slots.
@@ -305,8 +312,8 @@ enum RemapErr {
 impl RemapErr {
     fn errno(self) -> c_int {
         match self {
-            RemapErr::TooBig => libc::E2BIG,
-            RemapErr::NoMem => libc::ENOMEM,
+            RemapErr::TooBig => c_int::from(Errno::TooBig.raw()),
+            RemapErr::NoMem => c_int::from(Errno::NoMem.raw()),
         }
     }
 }
@@ -317,7 +324,7 @@ impl MallocBuf {
     fn alloc(bytes: usize) -> Result<MallocBuf, RemapErr> {
         let size = bytes.max(1);
         // SAFETY: `size > 0`; caller frees via `Drop`.
-        let ptr = unsafe { libc::malloc(size).cast::<u8>() };
+        let ptr = unsafe { libc_interpose::malloc(size).cast::<u8>() };
         if ptr.is_null() {
             return Err(RemapErr::NoMem);
         }
@@ -332,8 +339,8 @@ impl MallocBuf {
 impl Drop for MallocBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` came from `libc::malloc` and is freed once here.
-            unsafe { libc::free(self.ptr.cast()) };
+            // SAFETY: `self.ptr` came from `libc_interpose::malloc` and is freed once here.
+            unsafe { libc_interpose::free(self.ptr.cast()) };
         }
     }
 }
@@ -376,8 +383,8 @@ fn measure_rewrite(input: &[u8], entries: &[Entry]) -> Result<MeasureResult, ()>
     };
     if first_hit == 0 {
         for entry in entries.iter() {
-            if entry.guest.as_slice() == input {
-                return Ok(MeasureResult::Exact(entry.host.as_ptr().cast::<c_char>()));
+            if entry.guest.get().0.as_slice() == input {
+                return Ok(MeasureResult::Exact(entry.host.get().0.as_ptr().cast::<c_char>()));
             }
         }
     }
@@ -392,10 +399,10 @@ fn measure_rewrite(input: &[u8], entries: &[Entry]) -> Result<MeasureResult, ()>
         let mut matched: Option<&Entry> = None;
         if prev_ok {
             for entry in entries.iter() {
-                let g = entry.guest.as_slice();
+                let g = entry.guest.get().0.as_slice();
                 if input.get(hit..hit + g.len()) == Some(g) {
                     let next_ok = input.get(hit + g.len()).is_none_or(|&b| !is_path_cont(b));
-                    if next_ok && matched.is_none_or(|m| g.len() > m.guest.len()) {
+                    if next_ok && matched.is_none_or(|m| g.len() > m.guest.get().0.len()) {
                         matched = Some(entry);
                     }
                 }
@@ -415,9 +422,9 @@ fn measure_rewrite(input: &[u8], entries: &[Entry]) -> Result<MeasureResult, ()>
         } else {
             out_len = out_len.checked_add(hit - pos).ok_or(())?;
         }
-        let host_len = entry.host.len().saturating_sub(1);
+        let host_len = entry.host.get().0.len().saturating_sub(1);
         out_len = out_len.checked_add(host_len).ok_or(())?;
-        pos = hit + entry.guest.len();
+        pos = hit + entry.guest.get().0.len();
     }
     if !changed {
         return Ok(MeasureResult::Unchanged);
@@ -446,8 +453,8 @@ fn rewrite_bytes(
     };
     if first_hit == 0 {
         for entry in entries.iter() {
-            if entry.guest.as_slice() == input {
-                return Ok(RewriteResult::Exact(entry.host.as_ptr().cast::<c_char>()));
+            if entry.guest.get().0.as_slice() == input {
+                return Ok(RewriteResult::Exact(entry.host.get().0.as_ptr().cast::<c_char>()));
             }
         }
     }
@@ -462,10 +469,10 @@ fn rewrite_bytes(
         let mut matched: Option<&Entry> = None;
         if prev_ok {
             for entry in entries.iter() {
-                let g = entry.guest.as_slice();
+                let g = entry.guest.get().0.as_slice();
                 if input.get(hit..hit + g.len()) == Some(g) {
                     let next_ok = input.get(hit + g.len()).is_none_or(|&b| !is_path_cont(b));
-                    if next_ok && matched.is_none_or(|m| g.len() > m.guest.len()) {
+                    if next_ok && matched.is_none_or(|m| g.len() > m.guest.get().0.len()) {
                         matched = Some(entry);
                     }
                 }
@@ -494,11 +501,11 @@ fn rewrite_bytes(
             dst.copy_from_slice(gap);
             *cursor += gap.len();
         }
-        let host_bytes = entry.host.get(..entry.host.len().saturating_sub(1)).ok_or(())?;
+        let host_bytes = entry.host.get().0.get(..entry.host.get().0.len().saturating_sub(1)).ok_or(())?;
         let dst = scratch.get_mut(*cursor..cursor.checked_add(host_bytes.len()).ok_or(())?).ok_or(())?;
         dst.copy_from_slice(host_bytes);
         *cursor += host_bytes.len();
-        pos = hit + entry.guest.len();
+        pos = hit + entry.guest.get().0.len();
     }
     if !changed {
         return Ok(RewriteResult::Unchanged);
@@ -642,7 +649,7 @@ unsafe fn remap_cstr_list<'a>(
     }
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table: &'a RemapTable = unsafe { &*map_ptr };
-    unsafe { remap_cstr_list_with(list, table.entries.as_slice(), &table.slots, guard) }
+    unsafe { remap_cstr_list_with(list, table.entries.get().0.as_slice(), &table.slots, guard) }
 }
 
 /// Rewrites a NUL-terminated `char* const*` list (`argv` or `envp`) using `MallocBuf` (for
@@ -682,7 +689,7 @@ unsafe fn remap_cstr_list_malloc_with(
     let ptr_bytes = ptr_slots.checked_mul(size_of::<*const c_char>()).ok_or(RemapErr::TooBig)?;
     let total = ptr_bytes.checked_add(need_bytes).ok_or(RemapErr::TooBig)?;
     *buf_guard = MallocBuf::alloc(total)?;
-    // SAFETY: `libc::malloc` returns memory aligned for any fundamental type (including pointers),
+    // SAFETY: C `malloc` returns memory aligned for any fundamental type (including pointers),
     // valid for `total` bytes, and exclusively owned by `buf_guard`.
     let _ = align_of::<*const c_char>();
     let ptrs_slice = unsafe { slice::from_raw_parts_mut(buf_guard.base().cast::<*const c_char>(), ptr_slots) };
@@ -721,7 +728,7 @@ unsafe fn remap_cstr_list_malloc(
     }
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table = unsafe { &*map_ptr };
-    unsafe { remap_cstr_list_malloc_with(list, table.entries.as_slice(), buf_guard) }
+    unsafe { remap_cstr_list_malloc_with(list, table.entries.get().0.as_slice(), buf_guard) }
 }
 
 /// Rewrites a single shell command C string (for `system` / `popen`) lazily into a heap-backed
@@ -767,7 +774,7 @@ unsafe fn remap_cmd_cstr_malloc(
     }
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table = unsafe { &*map_ptr };
-    unsafe { remap_cmd_cstr_malloc_with(cmd, table.entries.as_slice(), buf_guard) }
+    unsafe { remap_cmd_cstr_malloc_with(cmd, table.entries.get().0.as_slice(), buf_guard) }
 }
 
 #[cfg(target_os = "macos")]
@@ -784,7 +791,7 @@ unsafe fn remap_search_path_cstr<'a>(
     }
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table: &'a RemapTable = unsafe { &*map_ptr };
-    if table.host_root.is_empty() {
+    if table.host_root.get().0.is_empty() {
         return Ok(search_path);
     }
     let bytes = unsafe { CStr::from_ptr(search_path) }.to_bytes();
@@ -794,7 +801,7 @@ unsafe fn remap_search_path_cstr<'a>(
     *guard = SlotGuard::acquire(&table.slots, SCRATCH_SLOT_BYTES)?;
     // SAFETY: `guard` exclusively leases `guard.len()` writable bytes.
     let buf = unsafe { slice::from_raw_parts_mut(guard.base(), guard.len()) };
-    match rewrite_search_path(bytes, table.host_root.as_slice(), buf)? {
+    match rewrite_search_path(bytes, table.host_root.get().0.as_slice(), buf)? {
         None => Ok(search_path),
         Some(_) => Ok(buf.as_ptr().cast::<c_char>()),
     }
@@ -805,12 +812,15 @@ fn set_errno(val: c_int) {
     #[cfg(target_os = "linux")]
     // SAFETY: `__errno_location()` returns the calling thread's valid `errno` pointer.
     unsafe {
-        *libc::__errno_location() = val;
+        *signal::__errno_location() = val;
     }
     #[cfg(target_os = "macos")]
-    // SAFETY: `__error()` returns the calling thread's valid `errno` pointer.
-    unsafe {
-        *libc::__error() = val;
+    {
+        let ptr = signal::errno_ptr();
+        // SAFETY: `errno_ptr()` returns the calling thread's valid `errno` pointer.
+        unsafe {
+            *ptr = val;
+        }
     }
 }
 
@@ -821,7 +831,7 @@ const WORKSPACE_GUEST: &[u8] = b"/workspace";
 
 /// The bytes one rewritten path may take with its NUL: the platform's `PATH_MAX`, which the
 /// kernel refuses past anyway.
-const PATH_BYTES: usize = libc::PATH_MAX as usize;
+const PATH_BYTES: usize = proc::PATH_MAX as usize;
 
 /// What a path too long for [`PATH_BYTES`] once rewritten is handed to the kernel as: one
 /// component longer than any file system's `NAME_MAX` (255 on APFS and Linux), so the call fails
@@ -831,7 +841,7 @@ const TOO_LONG_NAME: usize = 256;
 /// The checkout's folder on this machine that [`WORKSPACE_GUEST`] stands for, without a trailing
 /// `/` or a NUL; installed once from `BLAZE_LAUNCH_WORKSPACE` before any guest thread starts.
 struct WorkspaceRoot {
-    host: AVec<'static, u8>,
+    host: Guarded<'static, cap::Vec<u8>>,
 }
 
 static WORKSPACE: AtomicPtr<WorkspaceRoot> = AtomicPtr::new(ptr::null_mut());
@@ -881,15 +891,15 @@ pub fn install_workspace(host: &[u8], alloc: Alloc<'static>) -> Result<(), Works
     if trimmed.len() + 2 > PATH_BYTES {
         return Err(WorkspaceRemapError::TooLong { len: trimmed.len() });
     }
-    let mut bytes = Vec::with_capacity_in(trimmed.len(), alloc);
-    bytes.extend_from_slice(trimmed);
-    let root: ABox<'static, WorkspaceRoot> = Box::new_in(WorkspaceRoot { host: bytes }, alloc);
-    let (ptr, alloc) = Box::into_raw_with_allocator(root);
+    let mut bytes = guard(with alloc = alloc { cap::Vec::with_capacity(trimmed.len()) }, alloc);
+    with alloc = alloc { bytes.get_mut().0.extend_from_slice(trimmed); }
+    let mut root = with alloc = alloc { guard(cap::Box::new(WorkspaceRoot { host: bytes }), alloc) };
+    let ptr = core::ptr::from_mut(&mut *root.get_mut().0);
     if WORKSPACE.compare_exchange(ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed).is_err() {
-        // SAFETY: `ptr` was never published; reclaim it.
-        unsafe { drop(Box::from_raw_in(ptr, alloc)) };
         return Err(WorkspaceRemapError::Twice);
     }
+    // The published root is read by the interposers for the life of this process.
+    core::mem::forget(root);
     Ok(())
 }
 
@@ -951,7 +961,7 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) 
     let workspace = WORKSPACE.load(Ordering::Acquire);
     if !workspace.is_null() {
         // SAFETY: published once and never freed for the life of the process.
-        let host = unsafe { &*workspace }.host.as_slice();
+        let host = unsafe { &*workspace }.host.get().0.as_slice();
         // SAFETY: caller passes a valid NUL-terminated C string pointer.
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
         if workspace_rewrite(bytes, host, &mut scratch.bytes).is_some() {
@@ -970,9 +980,9 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) 
         return path;
     }
     if bytes.starts_with(GUEST_PREFIX) {
-        for entry in table.entries.as_slice().iter() {
-            if entry.guest.as_slice() == bytes {
-                return entry.host.as_ptr().cast::<c_char>();
+        for entry in table.entries.get().0.as_slice().iter() {
+            if entry.guest.get().0.as_slice() == bytes {
+                return entry.host.get().0.as_ptr().cast::<c_char>();
             }
         }
     }
@@ -984,9 +994,9 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) 
             break;
         }
     }
-    for dir in table.dir_entries.as_slice().iter() {
-        if dir.guest.as_slice() == trimmed {
-            return dir.host.as_ptr().cast::<c_char>();
+    for dir in table.dir_entries.get().0.as_slice().iter() {
+        if dir.guest.get().0.as_slice() == trimmed {
+            return dir.host.get().0.as_ptr().cast::<c_char>();
         }
     }
     path
@@ -999,36 +1009,40 @@ pub(crate) extern "C" fn remap_execve(
 ) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
     let mut envp_slot = SlotGuard::EMPTY;
+    // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execve`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
+    // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per POSIX `execve`.
     let Ok(new_envp) = (unsafe { remap_cstr_list(envp, &mut envp_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execve`.
-    unsafe { libc::execve(remap_cstr(path, &mut PathScratch::new()), new_argv, new_envp) }
+    unsafe { libc_interpose::execve(remap_cstr(path, &mut PathScratch::new()), new_argv, new_envp) }
 }
 
 pub(crate) extern "C" fn remap_execv(path: *const c_char, argv: *const *const c_char) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
+    // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execv`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execv`.
-    unsafe { libc::execv(remap_cstr(path, &mut PathScratch::new()), new_argv) }
+    unsafe { libc_interpose::execv(remap_cstr(path, &mut PathScratch::new()), new_argv) }
 }
 
 pub(crate) extern "C" fn remap_execvp(file: *const c_char, argv: *const *const c_char) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
+    // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per POSIX `execvp`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr` and `new_argv` stay live across `execvp`.
-    unsafe { libc::execvp(remap_cstr(file, &mut PathScratch::new()), new_argv) }
+    unsafe { libc_interpose::execvp(remap_cstr(file, &mut PathScratch::new()), new_argv) }
 }
 
 #[cfg(target_os = "linux")]
@@ -1039,16 +1053,18 @@ pub(crate) extern "C" fn remap_execvpe(
 ) -> c_int {
     let mut argv_slot = SlotGuard::EMPTY;
     let mut envp_slot = SlotGuard::EMPTY;
+    // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per `execvpe`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
+    // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per `execvpe`.
     let Ok(new_envp) = (unsafe { remap_cstr_list(envp, &mut envp_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_argv`, and `new_envp` stay live across `execvpe`.
-    unsafe { libc::execvpe(remap_cstr(file, &mut PathScratch::new()), new_argv, new_envp) }
+    unsafe { libc_interpose::execvpe(remap_cstr(file, &mut PathScratch::new()), new_argv, new_envp) }
 }
 
 #[cfg(target_os = "macos")]
@@ -1060,16 +1076,18 @@ pub(crate) extern "C" fn remap_execvP(
 ) -> c_int {
     let mut path_slot = SlotGuard::EMPTY;
     let mut argv_slot = SlotGuard::EMPTY;
+    // SAFETY: `search_path` is null or a NUL-terminated search-path C string per Darwin `execvP`.
     let Ok(new_path) = (unsafe { remap_search_path_cstr(search_path, &mut path_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
+    // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per Darwin `execvP`.
     let Ok(new_argv) = (unsafe { remap_cstr_list(argv, &mut argv_slot) }) else {
-        set_errno(libc::E2BIG);
+        set_errno(c_int::from(Errno::TooBig.raw()));
         return -1;
     };
     // SAFETY: `remap_cstr`, `new_path`, and `new_argv` stay live across Darwin `execvP`.
-    unsafe { libc::execvP(remap_cstr(file, &mut PathScratch::new()), new_path, new_argv.cast()) }
+    unsafe { libc_interpose::execvP(remap_cstr(file, &mut PathScratch::new()), new_path, new_argv) }
 }
 
 /// Collects variadic `execl`/`execlp`/`execle` arguments into a tiny 32-pointer stack buffer
@@ -1097,18 +1115,18 @@ where
             } else {
                 let map_ptr = MAP.load(Ordering::Acquire);
                 if map_ptr.is_null() {
-                    set_errno(libc::E2BIG);
+                    set_errno(c_int::from(Errno::TooBig.raw()));
                     return -1;
                 }
                 // SAFETY: `map_ptr` lives for the process.
                 let table = unsafe { &*map_ptr };
                 let Ok(leased) = SlotGuard::acquire(&table.slots, SCRATCH_SLOT_BYTES) else {
-                    set_errno(libc::E2BIG);
+                    set_errno(c_int::from(Errno::TooBig.raw()));
                     return -1;
                 };
                 spill_cap = leased.len() / size_of::<*const c_char>();
                 if count >= spill_cap {
-                    set_errno(libc::E2BIG);
+                    set_errno(c_int::from(Errno::TooBig.raw()));
                     return -1;
                 }
                 // SAFETY: `leased.base()` is page-aligned and holds `spill_cap` pointers.
@@ -1120,7 +1138,7 @@ where
             }
         } else {
             if count >= spill_cap {
-                set_errno(libc::E2BIG);
+                set_errno(c_int::from(Errno::TooBig.raw()));
                 return -1;
             }
             // SAFETY: `count < spill_cap`.
@@ -1174,26 +1192,28 @@ pub(crate) unsafe extern "C" fn remap_execle(
 }
 
 pub(crate) extern "C" fn remap_posix_spawn(
-    pid: *mut libc::pid_t,
+    pid: *mut pid_t,
     path: *const c_char,
-    file_actions: *const libc::posix_spawn_file_actions_t,
-    attrp: *const libc::posix_spawnattr_t,
+    file_actions: *const libc_interpose::posix_spawn_file_actions_t,
+    attrp: *const libc_interpose::posix_spawnattr_t,
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> c_int {
     let mut argv_buf = MallocBuf::EMPTY;
     let mut envp_buf = MallocBuf::EMPTY;
+    // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per `posix_spawn`.
     let new_argv = match unsafe { remap_cstr_list_malloc(argv.cast(), &mut argv_buf) } {
         Ok(v) => v,
         Err(err) => return err.errno(),
     };
+    // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per `posix_spawn`.
     let new_envp = match unsafe { remap_cstr_list_malloc(envp.cast(), &mut envp_buf) } {
         Ok(v) => v,
         Err(err) => return err.errno(),
     };
     // SAFETY: POSIX `posix_spawn` never mutates `argv`/`envp` strings; buffers outlive the call.
     unsafe {
-        libc::posix_spawn(
+        libc_interpose::posix_spawn(
             pid,
             remap_cstr(path, &mut PathScratch::new()),
             file_actions,
@@ -1205,26 +1225,28 @@ pub(crate) extern "C" fn remap_posix_spawn(
 }
 
 pub(crate) extern "C" fn remap_posix_spawnp(
-    pid: *mut libc::pid_t,
+    pid: *mut pid_t,
     file: *const c_char,
-    file_actions: *const libc::posix_spawn_file_actions_t,
-    attrp: *const libc::posix_spawnattr_t,
+    file_actions: *const libc_interpose::posix_spawn_file_actions_t,
+    attrp: *const libc_interpose::posix_spawnattr_t,
     argv: *const *mut c_char,
     envp: *const *mut c_char,
 ) -> c_int {
     let mut argv_buf = MallocBuf::EMPTY;
     let mut envp_buf = MallocBuf::EMPTY;
+    // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per `posix_spawnp`.
     let new_argv = match unsafe { remap_cstr_list_malloc(argv.cast(), &mut argv_buf) } {
         Ok(v) => v,
         Err(err) => return err.errno(),
     };
+    // SAFETY: `envp` is a caller-supplied NULL-terminated C string vector per `posix_spawnp`.
     let new_envp = match unsafe { remap_cstr_list_malloc(envp.cast(), &mut envp_buf) } {
         Ok(v) => v,
         Err(err) => return err.errno(),
     };
     // SAFETY: POSIX `posix_spawnp` never mutates `argv`/`envp` strings; buffers outlive the call.
     unsafe {
-        libc::posix_spawnp(
+        libc_interpose::posix_spawnp(
             pid,
             remap_cstr(file, &mut PathScratch::new()),
             file_actions,
@@ -1236,47 +1258,46 @@ pub(crate) extern "C" fn remap_posix_spawnp(
 }
 
 pub(crate) extern "C" fn remap_posix_spawn_file_actions_addopen(
-    file_actions: *mut libc::posix_spawn_file_actions_t,
+    file_actions: *mut libc_interpose::posix_spawn_file_actions_t,
     fildes: c_int,
     path: *const c_char,
     oflag: c_int,
-    mode: libc::mode_t,
+    mode: mode_t,
 ) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
     unsafe {
-        libc::posix_spawn_file_actions_addopen(file_actions, fildes, remap_cstr(path, &mut PathScratch::new()), oflag, mode)
+        libc_interpose::posix_spawn_file_actions_addopen(
+            file_actions,
+            fildes,
+            remap_cstr(path, &mut PathScratch::new()),
+            oflag,
+            mode,
+        )
     }
 }
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" {
-    fn posix_spawn_file_actions_addchdir_np(
-        file_actions: *mut libc::posix_spawn_file_actions_t,
-        path: *const c_char,
-    ) -> c_int;
-}
-
-#[cfg(target_os = "macos")]
 pub(crate) extern "C" fn remap_posix_spawn_file_actions_addchdir_np(
-    file_actions: *mut libc::posix_spawn_file_actions_t,
+    file_actions: *mut libc_interpose::posix_spawn_file_actions_t,
     path: *const c_char,
 ) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { posix_spawn_file_actions_addchdir_np(file_actions, remap_cstr(path, &mut PathScratch::new())) }
+    unsafe { libc_interpose::posix_spawn_file_actions_addchdir_np(file_actions, remap_cstr(path, &mut PathScratch::new())) }
 }
 
 pub(crate) extern "C" fn remap_chdir(path: *const c_char) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::chdir(remap_cstr(path, &mut PathScratch::new())) }
+    unsafe { libc_interpose::chdir(remap_cstr(path, &mut PathScratch::new())) }
 }
 
-pub(crate) extern "C" fn remap_opendir(path: *const c_char) -> *mut libc::DIR {
+pub(crate) extern "C" fn remap_opendir(path: *const c_char) -> *mut libc_interpose::DIR {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub directory, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::opendir(remap_cstr(path, &mut PathScratch::new())) }
+    unsafe { libc_interpose::opendir(remap_cstr(path, &mut PathScratch::new())) }
 }
 
 pub(crate) extern "C" fn remap_system(command: *const c_char) -> c_int {
     let mut buf = MallocBuf::EMPTY;
+    // SAFETY: `command` is null or a NUL-terminated C string per POSIX `system`.
     let cmd = match unsafe { remap_cmd_cstr_malloc(command, &mut buf) } {
         Ok(c) => c,
         Err(err) => {
@@ -1284,15 +1305,16 @@ pub(crate) extern "C" fn remap_system(command: *const c_char) -> c_int {
             return -1;
         }
     };
-    // SAFETY: `cmd` is null or a valid NUL-terminated string live across `libc::system`.
-    unsafe { libc::system(cmd) }
+    // SAFETY: `cmd` is null or a valid NUL-terminated string live across `system`.
+    unsafe { libc_interpose::system(cmd) }
 }
 
 pub(crate) extern "C" fn remap_popen(
     command: *const c_char,
     mode: *const c_char,
-) -> *mut libc::FILE {
+) -> *mut libc_interpose::FILE {
     let mut buf = MallocBuf::EMPTY;
+    // SAFETY: `command` is null or a NUL-terminated C string per POSIX `popen`.
     let cmd = match unsafe { remap_cmd_cstr_malloc(command, &mut buf) } {
         Ok(c) => c,
         Err(err) => {
@@ -1300,51 +1322,51 @@ pub(crate) extern "C" fn remap_popen(
             return ptr::null_mut();
         }
     };
-    // SAFETY: `cmd` and `mode` are valid NUL-terminated C strings live across `libc::popen`.
-    unsafe { libc::popen(cmd, mode) }
+    // SAFETY: `cmd` and `mode` are valid NUL-terminated C strings live across `popen`.
+    unsafe { libc_interpose::popen(cmd, mode) }
 }
 
-pub(crate) extern "C" fn remap_stat(path: *const c_char, buf: *mut libc::stat) -> c_int {
+pub(crate) extern "C" fn remap_stat(path: *const c_char, buf: *mut proc::stat) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::stat(remap_cstr(path, &mut PathScratch::new()), buf) }
+    unsafe { libc_interpose::stat(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
-pub(crate) extern "C" fn remap_lstat(path: *const c_char, buf: *mut libc::stat) -> c_int {
+pub(crate) extern "C" fn remap_lstat(path: *const c_char, buf: *mut proc::stat) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::lstat(remap_cstr(path, &mut PathScratch::new()), buf) }
+    unsafe { libc_interpose::lstat(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 pub(crate) extern "C" fn remap_fstatat(
     dirfd: c_int,
     path: *const c_char,
-    buf: *mut libc::stat,
+    buf: *mut proc::stat,
     flags: c_int,
 ) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::fstatat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
+    unsafe { libc_interpose::fstatat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) extern "C" fn remap_stat64(path: *const c_char, buf: *mut libc::stat64) -> c_int {
+pub(crate) extern "C" fn remap_stat64(path: *const c_char, buf: *mut libc_interpose::stat64) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::stat64(remap_cstr(path, &mut PathScratch::new()), buf) }
+    unsafe { libc_interpose::stat64(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) extern "C" fn remap_lstat64(path: *const c_char, buf: *mut libc::stat64) -> c_int {
+pub(crate) extern "C" fn remap_lstat64(path: *const c_char, buf: *mut libc_interpose::stat64) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::lstat64(remap_cstr(path, &mut PathScratch::new()), buf) }
+    unsafe { libc_interpose::lstat64(remap_cstr(path, &mut PathScratch::new()), buf) }
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) extern "C" fn remap_fstatat64(
     dirfd: c_int,
     path: *const c_char,
-    buf: *mut libc::stat64,
+    buf: *mut libc_interpose::stat64,
     flags: c_int,
 ) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::fstatat64(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
+    unsafe { libc_interpose::fstatat64(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, flags) }
 }
 
 #[cfg(target_os = "linux")]
@@ -1352,16 +1374,16 @@ pub(crate) extern "C" fn remap_statx(
     dirfd: c_int,
     path: *const c_char,
     flags: c_int,
-    mask: libc::c_uint,
-    buf: *mut libc::statx,
+    mask: c_uint,
+    buf: *mut libc_interpose::statx,
 ) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::statx(dirfd, remap_cstr(path, &mut PathScratch::new()), flags, mask, buf) }
+    unsafe { libc_interpose::statx(dirfd, remap_cstr(path, &mut PathScratch::new()), flags, mask, buf) }
 }
 
 pub(crate) extern "C" fn remap_access(path: *const c_char, amode: c_int) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::access(remap_cstr(path, &mut PathScratch::new()), amode) }
+    unsafe { libc_interpose::access(remap_cstr(path, &mut PathScratch::new()), amode) }
 }
 
 pub(crate) extern "C" fn remap_faccessat(
@@ -1371,7 +1393,7 @@ pub(crate) extern "C" fn remap_faccessat(
     flags: c_int,
 ) -> c_int {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::faccessat(dirfd, remap_cstr(path, &mut PathScratch::new()), amode, flags) }
+    unsafe { libc_interpose::faccessat(dirfd, remap_cstr(path, &mut PathScratch::new()), amode, flags) }
 }
 
 pub(crate) extern "C" fn remap_realpath(
@@ -1379,34 +1401,34 @@ pub(crate) extern "C" fn remap_realpath(
     resolved: *mut c_char,
 ) -> *mut c_char {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::realpath(remap_cstr(path, &mut PathScratch::new()), resolved) }
+    unsafe { libc_interpose::realpath(remap_cstr(path, &mut PathScratch::new()), resolved) }
 }
 
 pub(crate) extern "C" fn remap_readlink(
     path: *const c_char,
     buf: *mut c_char,
-    bufsiz: libc::size_t,
-) -> libc::ssize_t {
+    bufsiz: size_t,
+) -> ssize_t {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::readlink(remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
+    unsafe { libc_interpose::readlink(remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }
 
 pub(crate) extern "C" fn remap_readlinkat(
     dirfd: c_int,
     path: *const c_char,
     buf: *mut c_char,
-    bufsiz: libc::size_t,
-) -> libc::ssize_t {
+    bufsiz: size_t,
+) -> ssize_t {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::readlinkat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
+    unsafe { libc_interpose::readlinkat(dirfd, remap_cstr(path, &mut PathScratch::new()), buf, bufsiz) }
 }
 
 pub(crate) extern "C" fn remap_fopen(
     path: *const c_char,
     mode: *const c_char,
-) -> *mut libc::FILE {
+) -> *mut libc_interpose::FILE {
     // SAFETY: `remap_cstr` returns `path`, a `'static` stub path, or its scratch's NUL-terminated rewrite, the scratch a temporary of this call's statement.
-    unsafe { libc::fopen(remap_cstr(path, &mut PathScratch::new()), mode) }
+    unsafe { libc_interpose::fopen(remap_cstr(path, &mut PathScratch::new()), mode) }
 }
 
 pub(crate) unsafe extern "C" fn remap_open(
@@ -1416,12 +1438,16 @@ pub(crate) unsafe extern "C" fn remap_open(
 ) -> c_int {
     // Named: the rewritten path lives in it across the `open` below.
     let mut scratch = PathScratch::new();
+    // SAFETY: `path` is a caller-supplied C string per POSIX `open`.
     let remapped = unsafe { remap_cstr(path, &mut scratch) };
-    if (oflag & libc::O_CREAT) != 0 {
-        let mode: libc::c_uint = unsafe { args.next_arg() };
-        unsafe { libc::open(remapped, oflag, mode) }
+    if (oflag & (io::OpenFlags::CREATE.bits() as c_int)) != 0 {
+        // SAFETY: POSIX `open` passes `mode_t` (promoted to `c_uint`) when `O_CREAT` is set.
+        let mode: c_uint = unsafe { args.next_arg() };
+        // SAFETY: `remapped` stays live across C-library `open`.
+        unsafe { libc_interpose::open(remapped, oflag, mode) }
     } else {
-        unsafe { libc::open(remapped, oflag) }
+        // SAFETY: `remapped` stays live across C-library `open`.
+        unsafe { libc_interpose::open(remapped, oflag) }
     }
 }
 
@@ -1431,14 +1457,18 @@ pub(crate) unsafe extern "C" fn remap_openat(
     oflag: c_int,
     mut args: ...
 ) -> c_int {
-    // Named: the rewritten path lives in it across the `open` below.
+    // Named: the rewritten path lives in it across the `openat` below.
     let mut scratch = PathScratch::new();
+    // SAFETY: `path` is a caller-supplied C string per POSIX `openat`.
     let remapped = unsafe { remap_cstr(path, &mut scratch) };
-    if (oflag & libc::O_CREAT) != 0 {
-        let mode: libc::c_uint = unsafe { args.next_arg() };
-        unsafe { libc::openat(dirfd, remapped, oflag, mode) }
+    if (oflag & (io::OpenFlags::CREATE.bits() as c_int)) != 0 {
+        // SAFETY: POSIX `openat` passes `mode_t` (promoted to `c_uint`) when `O_CREAT` is set.
+        let mode: c_uint = unsafe { args.next_arg() };
+        // SAFETY: `remapped` stays live across C-library `openat`.
+        unsafe { libc_interpose::openat(dirfd, remapped, oflag, mode) }
     } else {
-        unsafe { libc::openat(dirfd, remapped, oflag) }
+        // SAFETY: `remapped` stays live across C-library `openat`.
+        unsafe { libc_interpose::openat(dirfd, remapped, oflag) }
     }
 }
 
@@ -1447,7 +1477,8 @@ mod tests {
     use core::ffi::{CStr, c_char};
     use core::ptr;
 
-    use blaze_own::Vec;
+    use blaze_own::cap;
+    use crate::guarded::guard;
 
     use super::{
         BinRemapError, MallocBuf, RewriteResult, SCRATCH_SLOTS, SCRATCH_SLOT_BYTES, SlotGuard,
@@ -1497,8 +1528,8 @@ mod tests {
         let ok = parse_entries(b"/target/debug/bin/app/cli\t/tmp/stub/cli\n\n/target/debug/bin/app/srv\t/tmp/stub/srv\n", alloc)
             .expect("valid entries");
         assert_eq!(ok.len(), 2);
-        assert_eq!(ok[0].guest.as_slice(), b"/target/debug/bin/app/cli");
-        assert_eq!(ok[0].host.as_slice(), b"/tmp/stub/cli\0");
+        assert_eq!(ok[0].guest.get().0.as_slice(), b"/target/debug/bin/app/cli");
+        assert_eq!(ok[0].host.get().0.as_slice(), b"/tmp/stub/cli\0");
         assert_eq!(parse_entries(b"no-tab", alloc).err(), Some(BinRemapError::MalformedLine));
         assert_eq!(parse_entries(b"/usr/bin/foo\t/tmp/foo", alloc).err(), Some(BinRemapError::BadGuestPrefix));
         assert_eq!(parse_entries(b"/target/debug/bin/a/b\t/tmp/a\0b", alloc).err(), Some(BinRemapError::NulByte));
@@ -1573,10 +1604,10 @@ mod tests {
 
         let dirs = derive_dir_entries(entries.as_slice(), host_root.as_slice(), alloc);
         assert_eq!(dirs.len(), 2);
-        assert_eq!(dirs[0].guest.as_slice(), b"/target/debug/bin");
-        assert_eq!(dirs[0].host.as_slice(), b"/tmp/bzb-0123-r0-0\0");
-        assert_eq!(dirs[1].guest.as_slice(), b"/target/debug/bin/app");
-        assert_eq!(dirs[1].host.as_slice(), b"/tmp/bzb-0123-r0-0/app\0");
+        assert_eq!(dirs[0].guest.get().0.as_slice(), b"/target/debug/bin");
+        assert_eq!(dirs[0].host.get().0.as_slice(), b"/tmp/bzb-0123-r0-0\0");
+        assert_eq!(dirs[1].guest.get().0.as_slice(), b"/target/debug/bin/app");
+        assert_eq!(dirs[1].host.get().0.as_slice(), b"/tmp/bzb-0123-r0-0/app\0");
 
         let mut sp_buf = [0u8; 256];
         let sp_len = rewrite_search_path(
@@ -1605,21 +1636,21 @@ mod tests {
         let plain = c"arg".as_ptr();
         let exact = c"/target/debug/bin/app/cli".as_ptr();
         let embedded = c"RUN=/target/debug/bin/app/cli --flag".as_ptr();
-        let mut raw: Vec<*const c_char, _> = Vec::with_capacity_in(402, alloc);
+        let mut raw = guard(with alloc = alloc { cap::Vec::with_capacity(402) }, alloc);
         for i in 0..400usize {
             if i == 300 {
-                raw.push(exact);
+                with alloc = alloc { raw.get_mut().0.push(exact); }
             } else if i == 350 {
-                raw.push(embedded);
+                with alloc = alloc { raw.get_mut().0.push(embedded); }
             } else {
-                raw.push(plain);
+                with alloc = alloc { raw.get_mut().0.push(plain); }
             }
         }
-        raw.push(ptr::null());
+        with alloc = alloc { raw.get_mut().0.push(ptr::null()); }
 
         {
             let mut guard = SlotGuard::EMPTY;
-            let out = unsafe { remap_cstr_list_with(raw.as_ptr(), entries.as_slice(), &slots, &mut guard) }
+            let out = unsafe { remap_cstr_list_with(raw.get().0.as_ptr(), entries.as_slice(), &slots, &mut guard) }
                 .expect("400-element argv must succeed from pre-allocated pool");
             assert!(!guard.base().is_null());
             assert_eq!(unsafe { CStr::from_ptr(*out.add(0)) }.to_bytes(), b"arg");
@@ -1642,8 +1673,9 @@ mod tests {
         assert!(unused_guard.base().is_null());
 
         // Clean up the test's temporary pool mapping.
-        unsafe {
-            let _ = libc::munmap(slots[0].base.cast(), SCRATCH_SLOTS * SCRATCH_SLOT_BYTES);
+        if let Some(base) = core::ptr::NonNull::new(slots[0].base) {
+            // SAFETY: `slots[0].base` came from `alloc_scratch_slots` above and is unmapped once here.
+            let _ = unsafe { blaze_sys::posix::io::munmap(base, SCRATCH_SLOTS * SCRATCH_SLOT_BYTES) };
         }
     }
 

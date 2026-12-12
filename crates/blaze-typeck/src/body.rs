@@ -153,6 +153,8 @@ pub enum Expr {
     OffsetOf { ty: PTy, fields: List },
     /// `&raw const place` / `&raw mut place`: `*const T` / `*mut T`, no reference made.
     RawRef { mutbl: Mutbl, operand: ExprId },
+    /// `&out place`: write-only definite-initialization output reference borrow.
+    OutRef { operand: ExprId },
     /// `const { stmts; tail }`: an inline constant, a block typed in this body's inference (as
     /// rustc types it with its typeck root) that sees no local of the body.
     ConstBlock { stmts: List, tail: Option<ExprId>, scope: ScopeId },
@@ -449,6 +451,38 @@ pub struct BodyView<'b> {
     /// Loop cost marks (`#[blaze::cost(bounded | amortized | reset)]`) on `Expr::Loop` nodes,
     /// sorted ascending by [`ExprId`] (rules/cost.rs). Unlisted loops are [`LoopCost::Normal`].
     pub loop_marks: &'b [(ExprId, LoopCost)],
+    /// `for pat in col_root.indices()` loop descriptors lowered from `LoopSource::ForIndices`,
+    /// sorted ascending by `loop_expr` (rules/control.rs & rules/soa_bounds.rs).
+    pub for_indices_loops: &'b [ForIndicesLoop],
+    /// For method calls named `<field>_mut`, maps `ExprId -> Name::of("<field>")` (sorted
+    /// ascending by `ExprId`) so `Soa`/`UnmanagedSoa` virtual mutable column accessors resolve.
+    pub mut_method_bases: &'b [(ExprId, Name)],
+    /// `requires(...)` precondition boolean expressions checked in parameter scope and lowered to
+    /// `StmtKind::Assume` at function entry.
+    pub requires: &'b [ExprId],
+    /// `ensures(...)` postcondition boolean expressions checked in parameter + return scope.
+    pub ensures: &'b [ExprId],
+    /// Return-value binding pattern for `ensures` (`-> (r: T)` or synthetic `result`), if any.
+    pub ensures_ret: Option<PatId>,
+    /// `let` statements written `region [mut] r = expr;`, sorted ascending by [`StmtId`].
+    pub region_stmts: &'b [StmtId],
+    /// Synthetic `let` statements introduced by `with name = expr { ... }`, sorted ascending by [`StmtId`].
+    pub with_stmts: &'b [StmtId],
+    /// `Expr::Block` nodes introduced by `with name = expr { ... }`, sorted ascending by [`ExprId`].
+    pub with_blocks: &'b [ExprId],
+    /// Explicit `T in r` region tags attached to `let` / pattern type annotations, sorted by `(PatId, Name)`.
+    pub pat_regions: &'b [(PatId, Name)],
+    /// Explicit `T in r` region tags attached to expression type annotations, sorted by `(ExprId, Name)`.
+    pub expr_regions: &'b [(ExprId, Name)],
+}
+
+/// A `for pat in col_root.indices() { .. }` loop descriptor preserved by `blaze-lower` so
+/// `blaze-typeck` binds `pat: Idx<col_root>` directly in lexical scope without rank-2 closures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ForIndicesLoop {
+    pub loop_expr: ExprId,
+    pub pat: PatId,
+    pub col_root: PatId,
 }
 
 /// The lifetimes a `let`'s written type names (`Stmt::Let::ty`), which its value's type is held
@@ -709,6 +743,52 @@ impl<'b> BodyView<'b> {
         }
     }
 
+    /// Returns the [`ForIndicesLoop`] descriptor if loop `e` was lowered from `for pat in col_root.indices()`.
+    pub(crate) fn for_indices_of(&self, e: ExprId) -> Option<ForIndicesLoop> {
+        let i = self.for_indices_loops.binary_search_by_key(&e, |r| r.loop_expr).ok()?;
+        self.for_indices_loops.get(i).copied()
+    }
+
+    /// Returns `Name::of("<field>")` if method call `e` was written as `<field>_mut`.
+    pub(crate) fn mut_method_base(&self, e: ExprId) -> Option<Name> {
+        let i = self.mut_method_bases.binary_search_by_key(&e, |&(x, _)| x).ok()?;
+        self.mut_method_bases.get(i).map(|&(_, base)| base)
+    }
+
+    /// Whether statement `s` was written `region [mut] r = expr;`.
+    #[inline]
+    pub fn is_region_stmt(&self, s: StmtId) -> bool {
+        self.region_stmts.binary_search(&s).is_ok()
+    }
+
+    /// Whether statement `s` is a synthetic `let` introduced by `with name = expr { ... }`.
+    #[inline]
+    pub fn is_with_stmt(&self, s: StmtId) -> bool {
+        self.with_stmts.binary_search(&s).is_ok()
+    }
+
+    /// Whether expression `e` is a scoped `with name = expr { ... }` block.
+    #[inline]
+    pub fn is_with_block(&self, e: ExprId) -> bool {
+        self.with_blocks.binary_search(&e).is_ok()
+    }
+
+    /// Explicit `T in r` region tags recorded for pattern `p`.
+    #[inline]
+    pub fn pat_regions_of(&self, p: PatId) -> &'b [(PatId, Name)] {
+        let lo = self.pat_regions.partition_point(|&(x, _)| x < p);
+        let hi = self.pat_regions.partition_point(|&(x, _)| x <= p);
+        &self.pat_regions[lo..hi]
+    }
+
+    /// Explicit `T in r` region tags recorded for expression `e`.
+    #[inline]
+    pub fn expr_regions_of(&self, e: ExprId) -> &'b [(ExprId, Name)] {
+        let lo = self.expr_regions.partition_point(|&(x, _)| x < e);
+        let hi = self.expr_regions.partition_point(|&(x, _)| x <= e);
+        &self.expr_regions[lo..hi]
+    }
+
     /// The edition the expression `e`'s first word was written in ([`BodyView::expr_editions`]):
     /// for a block its `{` (or the `unsafe`, `async`, `const` or label before it).
     pub fn expr_edition(&self, e: ExprId) -> Edition {
@@ -749,6 +829,7 @@ impl<'b> BodyView<'b> {
             | Expr::Unary { operand: x, .. }
             | Expr::Ref { operand: x, .. }
             | Expr::RawRef { operand: x, .. }
+            | Expr::OutRef { operand: x }
             | Expr::Cast { operand: x, .. }
             | Expr::AsyncBlock { body: x, .. }
             | Expr::Closure { body: x, .. }

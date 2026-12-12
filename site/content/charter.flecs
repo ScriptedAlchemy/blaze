@@ -1,40 +1,34 @@
-// The charter: what blaze holds to, and what every RFC is checked against.
+// The engineering charter, also read by renderCharterHtml in site/gen/home.ts.
 site {
   charter : Page {
     Title: {"Charter"}
     Nav: {"Charter", 3}
     Icon: {"scroll"}
     (InGroup, nav.reference)
-    Description: {"What blaze holds to: Rust keeps working, new things are opt-in, and checkable code beats short code."}
+    Description: {"The blaze engineering charter: open source, drop-in Standard Rust compatibility, incremental speed, sandboxed deterministic builds, explicit effects, and stewardship."}
 
-    Lede lede("blaze is Rust, plus a place to try what Rust could become. These are the rules for both.")
-
-    Section compat(title: "1. Rust that builds keeps building") {
-      P what("Every crate that builds with rustc 1.99.0 builds with blaze and means the same thing: editions 2015 to 2024, std, crates.io as it is. blaze is a superset; it does not remove or change anything in stable Rust.")
-      P how("When a change would break existing code, it does not ship in the existing editions. That is what editions are for.")
+    Section open_source(title: "1. Open Source & License") {
+      P body("Blaze is open-source software licensed under Apache-2.0 ([LICENSE-APACHE](https://github.com/indexable-inc/blaze/blob/main/LICENSE-APACHE)) and developed openly at [github.com/indexable-inc/blaze](https://github.com/indexable-inc/blaze). Anyone can build, inspect, modify, distribute, or fork the toolchain without proprietary gates.")
     }
 
-    Section edition(title: "2. New things live in a new edition") {
-      P what("Everything blaze adds to the language sits behind a new edition that a crate opts into. Crates on the new edition and crates on old ones build together in one program, as editions do today.")
-      P unstable("**The new edition is unstable.** Anything in it may change shape or be removed between releases. The old editions are the stable part; the new one is where designs are tried on real code.")
-      P open("Its name and how a crate opts in are open; see [the RFCs](/rfcs).")
+    Section standard_rust(title: "2. Drop-In Standard Rust") {
+      P body("Valid Stable Rust crates and Cargo workspaces should build and run with the same well-defined behavior as upstream `rustc`, without source changes. Blaze’s own language extensions, stricter checks, and standard library (`bstd`) are strictly opt-in, interoperate with standard Rust crates in the same build, and may evolve rapidly without breaking standard Rust.")
     }
 
-    Section checkable(title: "3. Checkable over short") {
-      P why("More and more code is written by language models. Typing is cheap for them and reading their output is not, so a few more words that let the compiler prove something are a good trade.")
-      P prefer("Prefer designs where the compiler can check the claim: a function's signature says what it may touch (capabilities), a value that must be used cannot be dropped, a pure function can be cached because the compiler knows it is pure. Prefer that to conventions, lints and documentation that have to be trusted.")
-      P not_ceremony("This is not a licence for ceremony. Every annotation has to buy a guarantee someone relies on.")
+    Section performance(title: "3. Incremental Speed & Honest Performance") {
+      P body("Build work scales with the scope of an edit rather than repository size, keeping routine incremental rebuilds and affected test runs fast. Release builds optimize for the target hardware, and compile-time checks do not add hidden runtime overhead.")
     }
 
-    Section fast(title: "4. Fast to build, fast to run, easy to change") {
-      P builds("Compile speed is a feature. An edit should rebuild what it changed and nothing else, in milliseconds. A language feature that makes every build slower has to pay for it with something users want more.")
-      P runs("Generated code should be as fast as what rustc and LLVM produce for the same program. Safety and checks do not excuse a slower program where the compiler could do better.")
-      P manage("Code should stay easy to change: small pieces, explicit dependencies, nothing global that a reader has to discover.")
+    Section isolation(title: "4. Sandboxed, Deterministic Builds by Default") {
+      P body("Compile-time execution (`build.rs` and procedural macros) runs sandboxed and deterministically by default, failing closed rather than falling back to unsandboxed host execution unless host access is explicitly granted. Builds depend on declared inputs rather than host paths, wall-clock time, or ambient machine state.")
     }
 
-    Section open(title: "5. Decided in the open") {
-      P rfcs("Additions start as an RFC on this site. An RFC says what it adds, what it breaks (nothing, in old editions), what it costs at build time and at run time, and what is still open.")
-      P upstream("Where Rust itself is working on the same problem, an RFC follows upstream's design and names, so what works here can go back to Rust.")
+    Section verification(title: "5. Explicit Effects & Mechanical Verification") {
+      P body("In Blaze’s own libraries and opt-in features, allocation, I/O, clocks, and randomness are explicit rather than ambient. Where an invariant can be checked mechanically—through types, static checks, deterministic simulation, or narrow formal verifiers—Blaze prefers that over convention.")
+    }
+
+    Section stewardship(title: "6. Stewardship") {
+      P body("Blaze is maintained openly by Indexable, Inc. and contributors via public issues, pull requests, and RFCs, prioritizing architectural coherence and working code over committee process. This charter states current engineering commitments; amendments happen openly by pull request.")
     }
   }
 }

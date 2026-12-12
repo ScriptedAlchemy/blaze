@@ -1,6 +1,6 @@
 ---
 name: memory-and-data
-description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and a named allocator where one is (a task's frame, reset per item in a long task; the `Heap` grant `main` passes down); footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill."
+description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and one canonical 0-byte-stored-allocator container per family (`Vec<T>`, `String`, `Soa<C>`, `Map<K, V>`, `Set<K>`, `Buckets`, `Lists`, `BitCol`, `Box<T>`) taking `using alloc: Alloc<'_>` (via `Provide<Alloc<'_>>`) on growing methods, paired with `region tmp = Arena::new();` / `T in r` and automatic `DropWith<Alloc<'_>>` (0-instruction elision for `BumpAlloc` when `!needs_drop::<T>()`); never add new `Unmanaged*`, `Frame*`, `A*`/`B*`, or `<..., A: Allocator>` container duplicates (migrate existing ones toward unified `using alloc` types and delete duplicates); `Soa` + `BrandedIdx`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `packed_flags!`, and `archetypal!` for parallel columns/partitions/flags; footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, designing parallel arrays/SoA structs, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill."
 ---
 
 # Memory and durable data
@@ -9,33 +9,45 @@ description: "How blaze holds memory and keeps what it computes: no allocation w
 
 ## bump-allocate (rule 11)
 
-EVERY crate in blaze MUST be `#![no_std]` on `bstd` and `blaze-own` (`AVec`, `AString`,
-`blaze_hash::{HashMap, HashSet}`, each made with its allocator named as `options-struct` says), with
-`#![deny(blaze::std_use)]`, `#![deny(blaze::implicit_allocator)]`, and `#![blaze::sans_io]` on every
-library core; only the thinnest OS/GPU host driver boundary touches OS APIs, and even there
-collections still prefer `bstd`/`blaze-own`. First, don't allocate where a borrow, a fixed buffer or
-the caller's buffer does: borrow instead of `to_owned`, `clone` or `to_vec`; write text into the
-caller's sink with `blaze-text` (`Show`, `Writes::debug`, `text_in`), never `core::fmt` (`format!`,
-`write!`, `derive(Debug)`; the `fmt` ratchet); use an array for a small `vec![..]`; pass an iterator
-on instead of `collect()`. Where an allocation is needed, allocate by lifetime and name the
-allocator: a collection that lives within one task (a query run, a codegen unit, a maintainer pass)
-uses the frame from `blaze_mem::frame::current`, the request's lifetime uses the request's
-allocator, what outlives the request is a record and not heap (`outputs-are-records`), and no global
-allocator is reachable: the process heap is the `Heap` grant `main` names and passes down (D173).
-Never expose or call general `.leak()`: to freeze bump-allocated storage into an arena-lifetime
-slice or reference, require `BumpAlloc` (`&Frame`, `ArenaLocal`, `&Inline`, `Bump<'a>`) and call
-`.into_bump_slice()`, `.into_bump_str()`, `Box::into_bump_ref()`, or `frame.alloc_str()` /
-`frame.alloc_slice_copy()`. Only intentional process-lifetime `'static` values may use
-`ProgramArena`, `Root::leak`, or `leak_static` (checked by `blaze::heap_leak`). An allocator is
-never implied (`std::vec::Vec::new`, `vec![]`, `collect`, `Box::new`, `String::from`, `format!`,
-`to_string`, `to_owned`, `to_vec`, a `clone` of an owning value), and no comment stands in for one:
-`// alloc: <why>` keeps nothing, and an item that must keep an implied allocator says why with
-`#[expect(blaze::implicit_allocator, reason = "..")]`. `blaze::implicit_allocator` enforces this,
-and `blaze::hot_alloc` for what a call reaches; `scripts/src/bin/allocs.rs` holds each crate's `//
-alloc:` lines left to convert, its `expect`s and its lines naming `Global` to a list that only
-shrinks.
+EVERY crate in blaze (compiler, runtime, tooling, shell, UI, config, parsers — not only compiler
+internals) MUST be `#![no_std]` on `bstd` and `blaze-own` with `#![deny(blaze::std_use)]`,
+`#![deny(blaze::implicit_allocator)]`, and `#![blaze::sans_io]` on every library core; only the
+thinnest OS/GPU host driver boundary touches OS APIs, and even there collections still prefer
+`bstd`/`blaze-own`. **Permanent unified container architecture
+(`docs/plan/design/using-alloc-unification.md`):** maintain **one canonical 0-byte-stored-allocator
+container per family** (`Vec<T>`, `String`, `Soa<C>`, `Map<K, V>`, `Set<K>`, `OrderMap<K, V>`,
+`OrderSet<K>`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `Box<T>`,
+`VecDeque<T>`/`FlatMap`/`BTreeMap`) taking **`using alloc: Alloc<'_>`** (backed by
+`Provide<Alloc<'_>>`) on growing/allocating methods, paired with **`region tmp = Arena::new();` / `T
+in r`** for lexical region binding and automatic **`DropWith<Alloc<'_>>`** teardown (**0-instruction
+drop elision** for `BumpAlloc` when `!needs_drop::<T>()`). **NEVER add new `Unmanaged*`, `Frame*`,
+`A*`/`B*`, or `<..., A: Allocator>` container duplicates** (`struct Foo<A: Allocator>`, `Vec<T, A>`,
+`String<A>`, `AVec`, `AString`, `ABox`, `BVec`, `FrameVec`, `UnmanagedVec`, `Alloc<'a>` fields) —
+migrate existing ones toward the unified `using alloc: Alloc<'_>` types and delete duplicates
+(`whole-ports`, `one-concept-one-home`), enforced structurally by `stored_alloc_adts` in
+`scripts/src/bin/ambient/sansio.rs` (`tools/ratchets/sans-io.txt`). First, don't allocate where a
+borrow, a fixed buffer or the caller's buffer does: borrow instead of `to_owned`, `clone` or
+`to_vec`; write text into the caller's sink with `blaze-text` (`Show`, `Writes::debug`, `text_in`,
+`frame_text_in`), never `core::fmt` (`format!`, `write!`, `derive(Debug)`; the `fmt` ratchet); use
+an array for a small `vec![..]`; pass an iterator on instead of `collect()`. Where an allocation is
+needed, allocate by lifetime and name the allocator/region: a collection that lives within one task
+uses the frame (`cx.frame()` / `region tmp = Arena::new();`), the request's lifetime uses the
+request's allocator, what outlives the request is a record and not heap (`outputs-are-records`), and
+no global allocator is reachable: the process heap is the `Heap` grant `main` names and passes down
+(D173; see `docs/plan/design/memory.md`). Never expose or call general `.leak()`: to freeze
+bump-allocated storage into an arena-lifetime slice or reference, require `BumpAlloc` (`&Frame`,
+`ArenaLocal`, `&Inline`, `Bump<'a>`) and call `.into_bump_slice()`, `.into_bump_str()`,
+`Box::into_bump_ref()`, or `frame.alloc_str()` / `frame.alloc_slice_copy()`. Only intentional
+process-lifetime `'static` values may use `ProgramArena`, `Root::leak`, or `leak_static` (checked by
+`blaze::heap_leak`). An allocator is never implied (`std::vec::Vec::new`, `vec![]`, `collect`,
+`Box::new`, `String::from`, `format!`, `to_string`, `to_owned`, `to_vec`, a `clone` of an owning
+value), and no comment stands in for one: `// alloc: <why>` keeps nothing, and an item that must
+keep an implied allocator says why with `#[expect(blaze::implicit_allocator, reason = "..")]`.
+`blaze::implicit_allocator` enforces this, and `blaze::hot_alloc` for what a call reaches;
+`scripts/src/bin/allocs.rs` holds each crate's `// alloc:` lines left to convert, its `expect`s and
+its lines naming `Global` to a list that only shrinks.
 
-See [docs/v2/plan/design/memory.md](../../../docs/v2/plan/design/memory.md).
+See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
 
 ## deterministic-output (rule 25)
 
@@ -102,7 +114,7 @@ invalidates entries by hand, compares timestamps or keeps a dependency list besi
 function the identity walk cannot follow (a `dyn` it cannot see through, a body that does not lower)
 is an error naming it, never a cache keyed on less.
 
-See [docs/v2/plan/design/comptime.md](../../../docs/v2/plan/design/comptime.md).
+See [docs/plan/design/comptime.md](../../../docs/plan/design/comptime.md).
 
 ## no-state-between-requests (rule 70)
 
@@ -154,7 +166,7 @@ changed", find the key, stamp or proof that says whether it did and skip on that
 recomputes per kind per request in the profile; a second of one thing in one snapshot is an
 invariant the simulation's oracle checks.
 
-See [docs/v2/plan/design/bottom.md](../../../docs/v2/plan/design/bottom.md).
+See [docs/plan/design/bottom.md](../../../docs/plan/design/bottom.md).
 
 ## work-once (rule 77)
 
@@ -170,7 +182,26 @@ Linting (`blaze-lint::pgo`), and consume persisted PGO by default in `blaze buil
 `bstd::sync::CachePadded` (128B) for contended atomics and `bstd::mem::{SmallVec, GenMap, KindSet,
 interp_search_by_prefix}` on hot paths so one code path scales from Macs to 128-core servers.
 
-See [docs/v2/plan/design/auto-perf.md](../../../docs/v2/plan/design/auto-perf.md).
+See [docs/plan/design/auto-perf.md](../../../docs/plan/design/auto-perf.md).
+
+## soa-for-parallel-vecs (rule 95)
+
+Never pass or store bundles of three or more equal-length parallel `Vec` columns indexed by the same
+entity/node/block/row id, nor `K` separate same-type vectors for fixed-`K` partitions, nor
+`Vec<Vec<T>>`, nor parallel `Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate
+`(ptr, len, cap)` headers, multiply allocator traffic and power-of-two doubling waste, and repeat
+bounds checks on every column access. Reach for the canonical 0-byte-stored-allocator `using alloc:
+Alloc<'_>` data-oriented primitives (migrating existing `Unmanaged*`/`Frame*`/`A*` duplicates toward
+them; never adding new duplicates, see `docs/plan/design/using-alloc-unification.md`): (1)
+**`Soa<C>`** (+ `soa!` + `BrandedIdx<'len>` / `with_soa_branded` / `with_soa_cols!`) — 16 B header,
+1 alignment-sorted slab, single length proof; (2) **`Buckets`** (`BucketCounts` / `BucketBuilder`) —
+1 contiguous backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3)
+**`Lists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`BitCol` / `SmallTagCol`** (wired into
+`BrandedBitCol`), **`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous
+enum tables. Keep separate vectors only for genuinely different-length append logs, and wrap those
+in narrow push-only/drain-only views (`narrow-collection-views`).
+
+See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

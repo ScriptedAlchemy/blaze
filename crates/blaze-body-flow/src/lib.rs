@@ -1,4 +1,4 @@
-//! The body projected to the flow the borrow check reads today (docs/v2/plan/design/
+//! The body projected to the flow the borrow check reads today (docs/plan/design/
 //! backend-next.md, "The body: one lowering", D119 P3).
 //!
 //! - [`project`]: a verified [`blaze_body::Body`] to a [`blaze_flow::Flow`], built through the
@@ -32,4 +32,4 @@ pub mod project;
 mod tests;
 
 pub use canon::canon;
-pub use project::{ProjectError, Projected, project};
+pub use project::{ProjectError, Projected, project, project_with_out_params};

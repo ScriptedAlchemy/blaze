@@ -19,6 +19,7 @@ use blaze_own::testing::TestHeap;
 
 use super::{
     Class, NotAWorker, PerWorker, Scope, TaskError, TaskWhy,
+    idle::{Idle, IdlePlant, Mark, Woke},
     per_worker::FoldPlant,
     threads::{Plants, Pool, Topology},
 };
@@ -39,19 +40,19 @@ fn started(topology: &Topology) -> Running {
     pool::start(topology, Plants::NONE).expect("the pool starts")
 }
 
-fn flat(workers: u32) -> Running {
+pub(crate) fn flat(workers: u32) -> Running {
     started(&Topology::flat(workers))
 }
 
 /// A root context of `io` on `pool`.
-fn root_on(io: &Io, pool: &Pool) -> Cx {
+pub(crate) fn root_on(io: &Io, pool: &Pool) -> Cx {
     let frame = Frame::with_reserve(TASK_FRAME, Tag::Frames).expect("a root frame");
     Cx::root_on(Deadline::after(io.now(), BUDGET), frame, io.clone(), pool.clone())
 }
 
 /// A native world over the system's temporary directory: its waits are real, so a consumer
 /// waits for its producer on another thread.
-fn native() -> Io {
+pub(crate) fn native() -> Io {
     let root = std::env::temp_dir();
     let world = NativeWorld {
         root: &root,
@@ -70,7 +71,7 @@ fn native() -> Io {
 /// Waits (bounded) until every worker of `pool` has its thread up and is parked: a
 /// `must_overlap` then finds one whose thread runs it at once. A worker whose thread has not
 /// started is counted parked too (task/idle.rs), hence the arrivals.
-fn all_parked(pool: &Pool) {
+pub(crate) fn all_parked(pool: &Pool) {
     let until = Instant::now() + Duration::from_secs(5);
     while pool.arrived() != pool.workers() || pool.parked() != pool.workers() {
         assert!(Instant::now() < until, "the pool's workers did not all park within 5 s");
@@ -78,7 +79,7 @@ fn all_parked(pool: &Pool) {
     }
 }
 
-fn stopped(running: Running) {
+pub(crate) fn stopped(running: Running) {
     if let Err(hung) = running.stop(Duration::from_secs(5)) {
         panic!("the pool did not stop: {hung}");
     }
@@ -455,10 +456,22 @@ fn torn_folds(plant: FoldPlant, folds: u32) -> (u64, u64) {
     while !stop.load(Ordering::Acquire) && wrote.is_ok() {
         assert!(Instant::now() < until, "the folds did not end within 30 s");
         let writers = cx.scope();
-        let batch = [(); 8].map(|()| writers.may_overlap("write", 64 << 10, write));
-        for task in batch {
-            wrote = wrote.and(task.join(&cx).map_err(|error| error.to_string()));
-        }
+        let t0 = writers.may_overlap("write", 64 << 10, write);
+        let t1 = writers.may_overlap("write", 64 << 10, write);
+        let t2 = writers.may_overlap("write", 64 << 10, write);
+        let t3 = writers.may_overlap("write", 64 << 10, write);
+        let t4 = writers.may_overlap("write", 64 << 10, write);
+        let t5 = writers.may_overlap("write", 64 << 10, write);
+        let t6 = writers.may_overlap("write", 64 << 10, write);
+        let t7 = writers.may_overlap("write", 64 << 10, write);
+        wrote = wrote.and(t0.join(&cx).map_err(|error| error.to_string()));
+        wrote = wrote.and(t1.join(&cx).map_err(|error| error.to_string()));
+        wrote = wrote.and(t2.join(&cx).map_err(|error| error.to_string()));
+        wrote = wrote.and(t3.join(&cx).map_err(|error| error.to_string()));
+        wrote = wrote.and(t4.join(&cx).map_err(|error| error.to_string()));
+        wrote = wrote.and(t5.join(&cx).map_err(|error| error.to_string()));
+        wrote = wrote.and(t6.join(&cx).map_err(|error| error.to_string()));
+        wrote = wrote.and(t7.join(&cx).map_err(|error| error.to_string()));
         wrote = wrote.and(writers.join(&cx).map_err(|error| error.to_string()));
     }
     let folded = folder.join(&cx);
@@ -682,6 +695,7 @@ fn threads_now() -> u32 {
 }
 
 /// Set in the child that [`a_program_that_spawns_nothing_starts_no_thread`] runs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const NO_THREAD_CHILD: &str = "BSTD_TEST_NO_THREAD_CHILD";
 
 /// A program of the blaze edition that spawns nothing starts no thread: its world is made
@@ -690,6 +704,7 @@ const NO_THREAD_CHILD: &str = "BSTD_TEST_NO_THREAD_CHILD";
 /// platform's count of threads is the same at the end of `main` as before the world. The
 /// entry exits the process, so the program runs in a child: this test binary again, running
 /// only this test on one test thread, its status saying the counts matched.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_program_that_spawns_nothing_starts_no_thread() {
     if std::env::var_os(NO_THREAD_CHILD).is_some() {
@@ -796,4 +811,320 @@ fn a_racy_snapshot_reads_every_slot() {
     let mut sum = 0;
     slots.snapshot_racy(|_, it| sum += it.load(Ordering::Relaxed));
     assert_eq!((slots.len(), sum), (3, 3));
+}
+
+/// Deterministic interleaving model (Rule 43) driving the real [`Idle`] protocol across every
+/// schedule of: Worker 0 (last searcher entering `to_park_at` -> `visible()` -> `abort_park_at`
+/// -> pop own queue -> rendezvous wait), Worker 1 (parked -> wake -> pop -> rendezvous release),
+/// and Spawner (publishing 2 rendezvous tasks via `wake_one_bitmap`).
+///
+/// Proves zero lost-searcher starvation under `IdlePlant::None`, and verifies the planted-bug
+/// control (`IdlePlant::AbortDropsSearcher`) reproduces the old `Woke::Itself` deadlock and is
+/// caught by the model oracle.
+#[test]
+fn lost_searcher_starvation_model_and_planted_control() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum WPhase {
+        ToPark,
+        CheckVisible,
+        Parked,
+        Pop,
+        WaitPeer,
+        Done,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SPhase {
+        Publish1,
+        Wake1AndPublish2,
+        Wake2,
+        Done,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        Completed,
+        Deadlocked { searching: u32, parked: u32, queued: u32, claimed: u32 },
+        NeedStep(u8),
+    }
+
+    const MAX_STEPS: usize = 16;
+
+    fn run_schedule(plant: IdlePlant, tape: &[u8]) -> Outcome {
+        let idle = Idle::with_groups(2, 1, plant);
+        let marks = [Mark::new(), Mark::new()];
+        assert!(idle.to_park_at(1, &marks[1], false), "worker 1 starts parked");
+        assert!(idle.begin_search(&marks[0]), "worker 0 starts as the sole searcher");
+
+        let mut w_phase = [WPhase::ToPark, WPhase::Parked];
+        let mut w_searching = [true, false];
+        let mut w_was_searching = [true, false];
+        let mut w_token = [false, false];
+        let mut s_phase = SPhase::Publish1;
+        let mut queued = 0u32;
+        let mut claimed = 0u32;
+
+        let wake_one = |idle: &Idle, marks: &[Mark; 2], tokens: &mut [bool; 2]| {
+            if let Some(at) = idle.wake_one_bitmap(
+                2,
+                0,
+                2,
+                |w| if w == 0 { 0b11 } else { 0 },
+                |idx| marks.get(idx),
+            ) {
+                tokens[at] = true;
+            }
+        };
+
+        let mut step_at = 0usize;
+        loop {
+            if claimed == 2 && s_phase == SPhase::Done {
+                let (s, _p) = idle.counts();
+                assert_eq!(s, 0, "all searchers must leave search once both tasks are claimed");
+                return Outcome::Completed;
+            }
+
+            let mut runnable_mask = 0u8;
+            for idx in 0..2usize {
+                let ready = match w_phase[idx] {
+                    WPhase::ToPark | WPhase::CheckVisible | WPhase::Pop => true,
+                    WPhase::Parked => w_token[idx],
+                    WPhase::WaitPeer => claimed >= 2,
+                    WPhase::Done => false,
+                };
+                if ready {
+                    runnable_mask |= 1u8 << idx;
+                }
+            }
+            if s_phase != SPhase::Done {
+                runnable_mask |= 1u8 << 2;
+            }
+
+            if runnable_mask == 0 {
+                let (searching, parked) = idle.counts();
+                return Outcome::Deadlocked { searching, parked, queued, claimed };
+            }
+            let Some(&actor) = tape.get(step_at) else {
+                return Outcome::NeedStep(runnable_mask);
+            };
+            step_at += 1;
+
+            match actor {
+                0 | 1 => {
+                    let idx = usize::from(actor);
+                    match w_phase[idx] {
+                        WPhase::ToPark => {
+                            w_was_searching[idx] = w_searching[idx];
+                            assert!(idle.to_park_at(idx, &marks[idx], w_searching[idx]));
+                            w_searching[idx] = false;
+                            w_phase[idx] = WPhase::CheckVisible;
+                        }
+                        WPhase::CheckVisible => {
+                            if queued > 0 {
+                                let woke = idle.abort_park_at(idx, &marks[idx], w_was_searching[idx]);
+                                w_searching[idx] = woke == Woke::Searching;
+                                w_phase[idx] = WPhase::Pop;
+                            } else {
+                                w_phase[idx] = WPhase::Parked;
+                            }
+                        }
+                        WPhase::Parked => {
+                            w_token[idx] = false;
+                            let woke = idle.back_at(idx, &marks[idx]);
+                            w_searching[idx] = woke == Woke::Searching;
+                            w_phase[idx] = WPhase::Pop;
+                        }
+                        WPhase::Pop => {
+                            if queued > 0 {
+                                queued -= 1;
+                                if w_searching[idx] {
+                                    w_searching[idx] = false;
+                                    let (_busy, last) = idle.found(&marks[idx]);
+                                    if last {
+                                        wake_one(&idle, &marks, &mut w_token);
+                                    }
+                                }
+                                claimed += 1;
+                                w_phase[idx] = if claimed >= 2 { WPhase::Done } else { WPhase::WaitPeer };
+                            } else if !w_searching[idx] && idle.begin_search(&marks[idx]) {
+                                w_searching[idx] = true;
+                            } else {
+                                w_phase[idx] = WPhase::ToPark;
+                            }
+                        }
+                        WPhase::WaitPeer => {
+                            w_phase[idx] = WPhase::Done;
+                        }
+                        WPhase::Done => {}
+                    }
+                }
+                2 => match s_phase {
+                    SPhase::Publish1 => {
+                        queued += 1;
+                        s_phase = SPhase::Wake1AndPublish2;
+                    }
+                    SPhase::Wake1AndPublish2 => {
+                        wake_one(&idle, &marks, &mut w_token);
+                        queued += 1;
+                        s_phase = SPhase::Wake2;
+                    }
+                    SPhase::Wake2 => {
+                        wake_one(&idle, &marks, &mut w_token);
+                        s_phase = SPhase::Done;
+                    }
+                    SPhase::Done => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn explore(plant: IdlePlant) -> (u32, u32) {
+        let mut stack: blaze_own::Vec<([u8; MAX_STEPS], usize), TestHeap> = blaze_own::Vec::new_in(TestHeap);
+        stack.push(([0u8; MAX_STEPS], 0));
+        let mut completed = 0u32;
+        let mut deadlocks = 0u32;
+        while let Some((tape, len)) = stack.pop() {
+            match run_schedule(plant, &tape[..len]) {
+                Outcome::Completed => completed += 1,
+                Outcome::Deadlocked { searching, parked, queued, claimed } => {
+                    assert_eq!(searching, 0, "deadlock must occur with zero searchers");
+                    assert!(parked >= 1 && queued >= 1 && claimed == 1, "starved peer with queued work");
+                    deadlocks += 1;
+                }
+                Outcome::NeedStep(mask) => {
+                    if len < MAX_STEPS {
+                        for actor in 0..3u8 {
+                            if (mask & (1u8 << actor)) != 0 {
+                                let mut next = tape;
+                                next[len] = actor;
+                                stack.push((next, len + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (completed, deadlocks)
+    }
+
+    let (clean_completed, clean_deadlocks) = explore(IdlePlant::None);
+    assert!(clean_completed > 0, "model must explore complete schedules");
+    assert_eq!(clean_deadlocks, 0, "clean Idle protocol must have zero lost-searcher deadlocks");
+
+    let (_planted_completed, planted_deadlocks) = explore(IdlePlant::AbortDropsSearcher);
+    assert!(
+        planted_deadlocks > 0,
+        "planted-bug control (AbortDropsSearcher) must reproduce Woke::Itself lost-searcher starvation"
+    );
+}
+
+/// Real-thread regression test: immediately after a prior wave leaves a worker searching, a
+/// burst of `W` barrier-synchronized tasks from `Here::Outside` wakes all `W` workers well
+/// below `PARK_SLICE` (proving zero lost-searcher starvation on real threads).
+#[test]
+fn outside_burst_after_wave_wakes_all_workers_without_starvation() {
+    use blaze_core::wait::Clock;
+
+    let running = flat(4);
+    let pool = running.pool();
+    let io = native();
+    let cx = root_on(&io, pool);
+    all_parked(pool);
+
+    for round in 0..16u32 {
+        // Warm-up wave of 1 task leaves a worker actively searching/transitioning to park.
+        let warm = cx.scope();
+        let w = warm.may_overlap("warm", TASK_FRAME, move |_cx| Ok::<u32, &'static str>(round));
+        w.join(&cx).expect("warm task");
+        warm.join(&cx).expect("warm scope");
+
+        let arrived = AtomicU32::new(0);
+        let arrived_ref = &arrived;
+        let deadline = Deadline::after(pool.clock().now(), Duration::from_millis(500));
+        let scope = cx.scope();
+        let spawn = |idx: usize| {
+            scope.may_overlap(NAMES[idx], TASK_FRAME, move |_wcx| -> Result<usize, &'static str> {
+                arrived_ref.fetch_add(1, Ordering::SeqCst);
+                while arrived_ref.load(Ordering::SeqCst) < 4 {
+                    if deadline.passed(pool.clock().now()) {
+                        return Err("task starved below PARK_SLICE");
+                    }
+                    core::hint::spin_loop();
+                }
+                Ok(idx)
+            })
+        };
+        let t0 = spawn(0);
+        let t1 = spawn(1);
+        let t2 = spawn(2);
+        let t3 = spawn(3);
+        // Wait for all 4 workers to enter the barrier without this thread helping inline.
+        while arrived.load(Ordering::SeqCst) < 4 {
+            assert!(
+                !deadline.passed(pool.clock().now()),
+                "round {round}: only {}/4 workers woke within 500 ms (lost-searcher starvation)",
+                arrived.load(Ordering::SeqCst)
+            );
+            core::hint::spin_loop();
+        }
+        assert_eq!(t0.join(&cx), Ok(0));
+        assert_eq!(t1.join(&cx), Ok(1));
+        assert_eq!(t2.join(&cx), Ok(2));
+        assert_eq!(t3.join(&cx), Ok(3));
+        scope.join(&cx).expect("burst scope");
+    }
+    drop(cx);
+    stopped(running);
+}
+
+/// Binary-tree fanout in `par::for_each_dynamic` and `par::by_group` across a hybrid P/E-core
+/// topology visits every item and group exactly once without starvation.
+#[test]
+fn par_binary_fanout_and_hybrid_foreground_routing() {
+    let topo = Topology::groups(&[(Class::Foreground, 2), (Class::Foreground, 2), (Class::Background, 2)]);
+    let running = started(&topo);
+    let pool = running.pool();
+    let io = Io::sim(41);
+    let cx = root_on(&io, pool);
+    all_parked(pool);
+
+    // 1. `par::for_each_dynamic` binary-tree fanout over 128 items.
+    let mut items = [0usize; 128];
+    for (i, slot) in items.iter_mut().enumerate() {
+        *slot = i;
+    }
+    let seen: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+    let scope = cx.scope();
+    let dyn_res = par::for_each_dynamic(
+        &cx,
+        &scope,
+        &items,
+        NonZeroUsize::new(2).expect("2"),
+        64 << 10,
+        |_wcx, start, slice| {
+            for (off, &val) in slice.iter().enumerate() {
+                assert_eq!(val, start + off);
+                seen[start + off].fetch_add(1, Ordering::Relaxed);
+            }
+        },
+    );
+    scope.join(&cx).expect("dynamic scope");
+    dyn_res.expect("for_each_dynamic");
+    assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1), "every dynamic item ran once");
+
+    // 2. `par::by_group` binary-tree fanout over 32 groups.
+    let mut groups = [0usize; 32];
+    let gscope = cx.scope();
+    let grp_res = par::by_group(&cx, &gscope, &mut groups, 64 << 10, |_wcx, idx, slot| {
+        *slot = idx * 7 + 3;
+    });
+    gscope.join(&cx).expect("by_group scope");
+    grp_res.expect("by_group");
+    for (idx, &val) in groups.iter().enumerate() {
+        assert_eq!(val, idx * 7 + 3, "group {idx} ran once");
+    }
+
+    drop(cx);
+    stopped(running);
 }

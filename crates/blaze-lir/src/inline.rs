@@ -115,12 +115,21 @@ impl Default for InlinePolicy {
 pub struct ImportedRef {
     /// The newly allocated `RefId` in the output function's `refs` table.
     pub caller_ref: RefId,
-    /// The callee body this reference originated from.
+    /// The callee body this reference originated from (or the direct target body itself when
+    /// `source_ref == ImportedRef::DIRECT_BODY_REF`).
     pub source_body: BodyId,
-    /// The original `RefId` in `source_body`.
+    /// The original `RefId` in `source_body`, or [`ImportedRef::DIRECT_BODY_REF`] when CHA /
+    /// PGO devirtualization synthesized a direct reference to `source_body` itself (e.g. a
+    /// vtable method body with no existing `RefRec` in any caller).
     pub source_ref: RefId,
     /// The `RefRec` written at `func.refs[caller_ref]`.
     pub rec: RefRec,
+}
+
+impl ImportedRef {
+    /// Sentinel `source_ref` indicating that `caller_ref` targets `source_body` directly as a
+    /// `RefKind::Func` symbol rather than forwarding through a `RefId` inside `source_body`.
+    pub const DIRECT_BODY_REF: RefId = RefId(u32::MAX);
 }
 
 /// A function with its priority-guided sites spliced.
@@ -156,6 +165,9 @@ impl<B: Bodies + ?Sized> Bodies for WithImported<'_, B> {
         if from == self.root
             && let Some(imp) = self.find(reference)
         {
+            if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
+                return self.inner.body(imp.source_body).map(|v| (imp.source_body, v));
+            }
             return self.inner.callee(imp.source_body, imp.source_ref);
         }
         self.inner.callee(from, reference)
@@ -165,6 +177,9 @@ impl<B: Bodies + ?Sized> Bodies for WithImported<'_, B> {
         if from == self.root
             && let Some(imp) = self.find(reference)
         {
+            if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
+                return Some(Target::Func(imp.source_body));
+            }
             return self.inner.target(imp.source_body, imp.source_ref);
         }
         self.inner.target(from, reference)
@@ -265,9 +280,9 @@ pub fn inline_guided<A: Allocator + Copy>(
     inline_guided_with_cache(view, root, bodies, weights, policy, &mut summaries, alloc)
 }
 
-/// Shared-cache entry point used by [`crate::lto`] so callee summaries are computed at most
-/// once across an entire module.
-pub(crate) fn inline_guided_with_cache<A: Allocator + Copy>(
+/// Shared-cache entry point used by [`crate::lto`] and Tier-1 optimizer inlining so callee summaries
+/// are computed at most once across an entire module or compile batch.
+pub fn inline_guided_with_cache<A: Allocator + Copy>(
     view: View<'_>,
     root: BodyId,
     bodies: &dyn Bodies,
@@ -276,20 +291,33 @@ pub(crate) fn inline_guided_with_cache<A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: A,
 ) -> Result<GuidedInlined<A>, InlineError> {
-    inline_guided_with_base_cache(view, root, bodies, weights, policy, None::<&Map<BodyId, FnSummary, FixedState, A>>, summaries, alloc)
+    inline_guided_with_base_cache(view, root, bodies, weights, policy, None, summaries, alloc)
+}
+
+/// Read-only base summary table queried by [`inline_guided_with_base_cache`] before falling back
+/// to computing a summary into the worker-local cache.
+pub(crate) trait SummaryLookup {
+    fn get_summary(&self, id: BodyId) -> Option<FnSummary>;
+}
+
+impl<B: Allocator> SummaryLookup for Map<BodyId, FnSummary, FixedState, B> {
+    #[inline]
+    fn get_summary(&self, id: BodyId) -> Option<FnSummary> {
+        self.get(&id).copied()
+    }
 }
 
 /// Parallel-friendly entry point used by [`crate::lto::lto_optimize_module_par`]: looks up
 /// immutable precomputed module summaries in `base` first and stores any newly computed external
 /// summaries in the worker-local `local` map without mutating `base`.
 #[expect(clippy::too_many_arguments, reason = "internal LTO inliner entry over view, root, bodies, weights, policy, base cache, local cache, and scratch allocator")]
-pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy, B: Allocator>(
+pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
     view: View<'_>,
     root: BodyId,
     bodies: &dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     local: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: A,
 ) -> Result<GuidedInlined<A>, InlineError> {
@@ -393,10 +421,10 @@ fn own_filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> 
 }
 
 /// Cached [`FnSummary`] lookup for `id`/`view`, consulting optional read-only `base` first.
-fn summary_of_with_base<A: Allocator + Copy, B: Allocator>(
+fn summary_of_with_base<A: Allocator + Copy>(
     id: BodyId,
     view: View<'_>,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<FnSummary, InlineError> {
@@ -404,7 +432,7 @@ fn summary_of_with_base<A: Allocator + Copy, B: Allocator>(
         return Ok(summary);
     }
     if let Some(base_map) = base
-        && let Some(&summary) = base_map.get(&id)
+        && let Some(summary) = base_map.get_summary(id)
     {
         return Ok(summary);
     }
@@ -421,7 +449,7 @@ fn summary_of<A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<FnSummary, InlineError> {
-    summary_of_with_base(id, view, None::<&Map<BodyId, FnSummary, FixedState, A>>, summaries, alloc)
+    summary_of_with_base(id, view, None, summaries, alloc)
 }
 
 /// Hands `f` every reference instruction `at` names.
@@ -1195,14 +1223,14 @@ impl Ord for SiteCandidate<'_> {
 
 /// Scans node `n`'s blocks and pushes all policy-eligible call/invoke sites onto `heap`.
 #[expect(clippy::too_many_arguments)]
-fn enqueue_sites<'v, A: Allocator + Copy, B: Allocator>(
+fn enqueue_sites<'v, A: Allocator + Copy>(
     nodes: &[Node<'v>],
     n: u32,
     root_site_for_node: usize,
     bodies: &'v dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     heap: &mut MaxHeap<SiteCandidate<'v>, A>,
     alloc: &A,
@@ -1264,7 +1292,10 @@ fn enqueue_sites<'v, A: Allocator + Copy, B: Allocator>(
                 if !policy.allow_loops && summary.has_loops {
                     continue;
                 }
-                if summary.insts > policy.max_callee_insts {
+                let max_hot = policy
+                    .max_callee_insts
+                    .saturating_mul(policy.hot_multiplier.max(1));
+                if summary.insts > max_hot {
                     continue;
                 }
             }
@@ -1392,13 +1423,13 @@ fn enqueue_sites<'v, A: Allocator + Copy, B: Allocator>(
 
 /// Priority-scored planning for [`inline_guided`], canonicalized into DFS preorder for [`emit`].
 #[expect(clippy::too_many_arguments)]
-fn plan_guided<'v, A: Allocator + Copy, B: Allocator>(
+fn plan_guided<'v, A: Allocator + Copy>(
     view: View<'v>,
     root: BodyId,
     bodies: &'v dyn Bodies,
     weights: &dyn SiteWeights,
     policy: InlinePolicy,
-    base: Option<&Map<BodyId, FnSummary, FixedState, B>>,
+    base: Option<&dyn SummaryLookup>,
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<(Vec<Node<'v>, A>, Map<(u32, usize), u32, FixedState, A>), InlineError> {
@@ -1425,7 +1456,10 @@ fn plan_guided<'v, A: Allocator + Copy, B: Allocator>(
     let mut used = 0u64;
     while let Some(cand) = heap.pop() {
         let added = u64::try_from(cand.callee_view.len()).unwrap_or(u64::MAX);
-        if used.saturating_add(added) > u64::from(policy.max_growth) {
+        // Never starve tiny `#[inline(always)]` leaves (e.g. `wrapping_mul`, `NonNull::as_ptr`,
+        // `ptr::add`) behind earlier inlines in large callers.
+        let exempt_tiny_always = cand.always && added <= 32;
+        if !exempt_tiny_always && used.saturating_add(added) > u64::from(policy.max_growth) {
             continue;
         }
         let child = row(raw_nodes.len(), "inlined bodies")?;

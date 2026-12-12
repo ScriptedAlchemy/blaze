@@ -22,7 +22,7 @@ use crate::{
 const SIZES: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
 
 fn isa(lse: bool) -> Isa {
-    Isa { lse, os: crate::tests::HOST_OS }
+    Isa { arch: crate::Arch::Arm64, lse, os: crate::tests::HOST_OS }
 }
 
 /// Whether the host AArch64 CPU implements FEAT_LSE (`cas`/`ldadd`/`swp`/etc.). Emitting LSE
@@ -40,23 +40,32 @@ fn function(
 ) -> Func<Global> {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let test_alloc = blaze_own::testing::heap().alloc();
-    let mut sig_params = blaze_own::AVec::new_in(test_alloc);
-    for &ty in params {
-        sig_params.push(Param::of(ty));
-    }
-    let mut sig_rets = blaze_own::AVec::new_in(test_alloc);
-    for &ty in rets {
-        sig_rets.push(Param::of(ty));
-    }
-    let sig = b.sig(Conv::C, Variadic::No, &sig_params, &sig_rets);
+    let sig = with alloc = test_alloc {
+        let mut sig_params = blaze_own::cap::Vec::with_capacity(params.len());
+        for &ty in params {
+            sig_params.push(Param::of(ty));
+        }
+        let mut sig_rets = blaze_own::cap::Vec::with_capacity(rets.len());
+        for &ty in rets {
+            sig_rets.push(Param::of(ty));
+        }
+        let sig = b.sig(Conv::C, Variadic::No, &sig_params, &sig_rets);
+        sig_rets.free();
+        sig_params.free();
+        sig
+    };
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut values = blaze_own::AVec::new_in(test_alloc);
-    for &ty in params {
-        values.push(b.param(ty));
-    }
-    let out = body(&mut b, &values);
+    let out = with alloc = test_alloc {
+        let mut values = blaze_own::cap::Vec::with_capacity(params.len());
+        for &ty in params {
+            values.push(b.param(ty));
+        }
+        let out = body(&mut b, &values);
+        values.free();
+        out
+    };
     b.ret(&out);
     b.finish_checked().expect("a hand-built function builds")
 }

@@ -30,9 +30,9 @@ blaze-deflate.workspace = true
 blaze-h1.workspace = true
 # Addresses: blaze's checked URL and host-and-port, ASCII only, userinfo refused.
 blaze-url.workspace = true
-# TLS, sans-IO (`ClientConnection` driven by hand), on ring.
+# TLS, sans-IO (`ClientConnection` driven by hand), on rustls's pure-Rust blaze-pqc provider.
 rustls.workspace = true
-# QUIC under h3: quinn-proto's sans-IO endpoint and connections, on rustls with ring. Under `h3`.
+# QUIC under h3: quinn-proto's sans-IO endpoint and connections, on rustls with blaze-pqc. Under `h3`.
 quinn-proto = { workspace = true, optional = true }
 
 [features]
@@ -43,8 +43,8 @@ h3 = ["dep:quinn-proto", "dep:bytes"]
 [dev-dependencies]
 # The tests' allocator: `blaze_own::testing::heap()`, never the global heap named in place.
 blaze-own = { workspace = true, features = ["testing"] }
-# The certificates of the in-memory rustls server the TLS test speaks to and of the h3 pair.
-rcgen.workspace = true
+# Pure-Rust P-256 signing for the test X.509 certificate builder (`src/test_cert.rs`, zero `rcgen`).
+blaze-pqc.workspace = true
 # The driver loop's simulation under scheduled wakes (`driver/tests.rs`).
 blaze-sim.workspace = true
 

@@ -36,11 +36,10 @@
 //! | `Box`: unsizing, `dyn` drop, `CallOnce`, pinned unsizing | `box_unsizes_and_drops_once`, `boxed_closures_are_called_once_and_freed`, `pinned_box_unsizes_and_drops_its_future_once` |
 //! | `Arc`, `Rc`, their `Weak`s: counts, `make_mut`, `get_mut`, `new_cyclic`, raw round trips, slices | `arc_under_threads_drops_once_and_frees`, `arc_unique_paths`, `arc_make_mut_with_only_a_weak`, `arc_get_mut_waits_for_the_others_reads`, `new_cyclic_refers_to_itself_and_frees`, `raw_pointers_round_trip`, `arc_slice_frees_everything_when_clone_panics`, `arc_clones_count`, `rc_counts_and_frees` |
 //! | `Soa`: one block of columns, growth, the column copies, permute, compaction | `soa_matches_a_vec_of_rows`, `soa_grows_every_column`, `soa_columns_sit_where_the_layout_says`, `soa_frees_everything_when_a_drop_panics`, `soa_retain_keeps_the_unseen_when_a_drop_panics`, `soa_of_fields_sized_zero_never_allocates`, `soa_debug_and_insert_remove` |
-//! | `SortedMap`, `SortedSet` | `sorted_map_and_set_match_std`, `sorted_map_entry_and_index`, `from_sorted_refuses_what_is_not` |
 //! | `BTreeMap`, `BTreeSet`: nodes, split, merge, borrow from either side, delete from an internal node, the dying iterators, `#[may_dangle]` drop, unwinding from user code | `btree_matches_std`, `btree_shrinks_to_empty_like_std`, `btree_structural_cases`, `btree_stays_whole_when_user_code_panics`, `btree_try_forms_fail_cleanly_at_every_allocation` |
 //! | `Packed` | `packed_matches_a_vector_and_seeks`, `packed_try_push_fails_cleanly_at_every_allocation`, `packed_stops_on_a_pack_that_reads_another_length` |
 //! | `FixedVec`, `FixedString`, `Inline` | `fixed_vec_refuses_past_its_capacity_and_drops_once`, `fixed_string_refuses_a_piece_whole_and_cuts_at_no_boundary`, `inline_holds_collections_on_the_stack_and_refuses_when_full`, `inline_under_every_failure` |
-//! | `String`, `Cow`, `make` (`CloneIn`, `Share`) | `string_stays_utf8_and_frees`, `cow_owns_only_when_it_must`, `make_try_forms_fail_cleanly_at_every_allocation`, `share_adds_a_handle_and_allocates_nothing`, `clone_in_leaves_the_first_allocator_alone` |
+//! | `String`, `make` (`CloneIn`, `Share`) | `string_stays_utf8_and_frees`, `make_try_forms_fail_cleanly_at_every_allocation`, `share_adds_a_handle_and_allocates_nothing`, `clone_in_leaves_the_first_allocator_alone` |
 //! | `Alloc`, `SharedAlloc`, `Erased` (the handle) | `handle`'s tests: `*_through_a_handle`, `a_handle_is_one_word_and_copies_are_the_same_allocator`, `a_handle_of_an_inline_buffer_grows_in_place_and_refuses_when_full`, `a_vector_over_a_shared_handle_crosses_threads`, `the_global_handle_allocates` |
 //! | the testing allocators (`testing`) | every `*_fail_cleanly_at_every_allocation`, `every_failure_catches_a_swallowed_refusal_and_a_leak` |
 
@@ -67,7 +66,7 @@ use std::{
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::{
-    Arc, Box, Cow, Rc, SortedMap, SortedSet, Vec, VecDeque,
+    Arc, Box, Rc, Vec, VecDeque,
     plant::{self, Plant},
 };
 
@@ -83,6 +82,10 @@ mod heap4;
 // The arena containers that do not carry their allocator (`Arena`, `FrameVec`'s added methods,
 // `FrameString`, `FrameDeque`) against std's, never calling the arena back.
 mod arena;
+// Zero-stored-allocator data-oriented primitives (`UnmanagedSoa`, `FrameSoa`, `UnmanagedLists`,
+// `UnmanagedBuckets`, `FrameBuckets`, `UnmanagedBitCol`, `UnmanagedSmallTagCol`, branded indexing,
+// and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
+mod unmanaged_dod;
 
 // ---------------------------------------------------------------------------------------------
 // The counting allocator.
@@ -412,16 +415,16 @@ fn vec_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> 
                 2 => same("pop", ours.pop().map(|t| t.value).into_iter(), model.pop().into_iter())?,
                 3 => {
                     let at = tape.index(len + 1, "at");
-                    ours.insert(at, Token::new(v));
+                    ours.insert_shift(at, Token::new(v));
                     model.insert(at, v);
                 }
                 4 if len > 0 => {
                     let at = tape.index(len, "at");
-                    same("remove", [ours.remove(at).value].into_iter(), [model.remove(at)].into_iter())?;
+                    same("remove", [ours.remove_shift(at).value].into_iter(), [model.remove(at)].into_iter())?;
                 }
                 5 if len > 0 => {
                     let at = tape.index(len, "at");
-                    let (o, m) = (ours.swap_remove(at).value, model.swap_remove(at));
+                    let (o, m) = (ours.remove_swap(at).value, model.swap_remove(at));
                     same("swap_remove", [o].into_iter(), [m].into_iter())?;
                 }
                 6 => {
@@ -1377,12 +1380,12 @@ fn deque_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke
                 5 => same("pop_front", ours.pop_front().map(|t| t.value).into_iter(), model.pop_front().into_iter())?,
                 6 => {
                     let at = tape.index(len + 1, "at");
-                    ours.insert(at, Token::new(v));
+                    ours.insert_shift(at, Token::new(v));
                     model.insert(at, v);
                 }
                 7 => {
                     let at = tape.index(len + 1, "at");
-                    same("remove", ours.remove(at).map(|t| t.value).into_iter(), model.remove(at).into_iter())?;
+                    same("remove", ours.remove_shift(at).map(|t| t.value).into_iter(), model.remove(at).into_iter())?;
                 }
                 8 => {
                     let to = tape.index(len + 1, "len");
@@ -1563,108 +1566,6 @@ fn deque_drain_and_retain_keep_order_when_a_drop_panics() -> Result<(), Broke> {
     alloc.check()
 }
 
-// ---------------------------------------------------------------------------------------------
-// SortedMap and SortedSet.
-
-fn sorted_case(tape: &Tape) -> Result<(), Broke> {
-    let alloc = Counting::new();
-    sorted_case_in(tape, &alloc)?;
-    alloc.check()
-}
-
-/// [`sorted_case`] over any allocator, so `handle` runs it through an `Alloc` too.
-fn sorted_case_in<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<(), Broke> {
-    tokens::fresh();
-    {
-        let mut ours: SortedMap<u64, Token, A> = SortedMap::new_in(alloc);
-        let mut model: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut set: SortedSet<u64, A> = SortedSet::new_in(alloc);
-        let mut model_set: BTreeSet<u64> = BTreeSet::new();
-        for _ in 0..tape.index(64, "steps") {
-            let k = tape.below(24, "key");
-            let v = tape.below(100, "value");
-            match tape.below(8, "op") {
-                0..=2 => {
-                    let old = ours.insert(k, Token::new(v)).map(|t| t.value);
-                    same("insert", old.into_iter(), model.insert(k, v).into_iter())?;
-                    same("set insert", [set.insert(k)].into_iter(), [model_set.insert(k)].into_iter())?;
-                }
-                3 => {
-                    same("remove", ours.remove(&k).map(|t| t.value).into_iter(), model.remove(&k).into_iter())?;
-                    same("set remove", [set.remove(&k)].into_iter(), [model_set.remove(&k)].into_iter())?;
-                }
-                4 => {
-                    let ends = (k, tape.below(24, "end"));
-                    let (a, b) = (ends.0.min(ends.1), ends.0.max(ends.1));
-                    same(
-                        "range",
-                        ours.range(a..b).map(|(k, t)| (*k, t.value)),
-                        model.range(a..b).map(|(k, v)| (*k, *v)),
-                    )?;
-                    same("set range", set.range(a..=b).copied(), model_set.range(a..=b).copied())?;
-                }
-                5 => {
-                    let first = ours.pop_first().map(|(k, t)| (k, t.value));
-                    same("pop_first", first.into_iter(), model.pop_first().into_iter())?;
-                }
-                6 => {
-                    let m = tape.below(3, "m") + 2;
-                    ours.retain(|_, t| t.value % m != 0);
-                    model.retain(|_, v| *v % m != 0);
-                    set.retain(|k| k % m != 0);
-                    model_set.retain(|k| k % m != 0);
-                }
-                _ => same("get", ours.get(&k).map(|t| t.value).into_iter(), model.get(&k).copied().into_iter())?,
-            }
-            same(
-                "the map",
-                ours.iter().map(|(k, t)| (*k, t.value)),
-                model.iter().map(|(k, v)| (*k, *v)),
-            )?;
-            same("the set", set.iter().copied(), model_set.iter().copied())?;
-            tokens::check(model.len())?;
-        }
-    }
-    tokens::check(0)
-}
-
-#[test]
-fn sorted_map_and_set_match_std() {
-    blaze_sim::check(cases(300), sorted_case);
-}
-
-#[test]
-fn sorted_map_entry_and_index() -> Result<(), Broke> {
-    tokens::fresh();
-    let alloc = Counting::new();
-    {
-        let mut counts: SortedMap<u64, u64, &Counting> = SortedMap::new_in(&alloc);
-        for key in [5, 1, 5, 3, 1, 5] {
-            counts.entry(key).and_modify(|n| *n += 1).or_insert(1);
-        }
-        same("counts by entry", counts.iter().map(|(k, v)| (*k, *v)), [(1, 2), (3, 1), (5, 3)].into_iter())?;
-        let missing = panics(|| {
-            let _missing = counts[&4];
-        });
-        if counts[&5] != 3 || missing.is_err() {
-            return Err(Broke::Oracle(String::from("Index gave the wrong value, or none for a missing key")));
-        }
-        let mut tokens_by_key: SortedMap<u64, Token, &Counting> = SortedMap::new_in(&alloc);
-        let made = tokens_by_key.entry(7).or_insert_with_key(|k| Token::new(*k)).value;
-        // An occupied entry makes nothing.
-        let again = tokens_by_key.entry(7).or_insert_with(|| Token::new(99)).value;
-        tokens::check(1)?;
-        let crate::sorted::Entry::Occupied(entry) = tokens_by_key.entry(7) else {
-            return Err(Broke::Oracle(String::from("a held key's entry is vacant")));
-        };
-        if (made, again, entry.remove().value) != (7, 7, 7) || !tokens_by_key.is_empty() {
-            return Err(Broke::Oracle(String::from("entry made, kept or removed the wrong value")));
-        }
-    }
-    tokens::check(0)?;
-    alloc.check()
-}
-
 /// One case of `vec_sort_stable_by_matches_std`.
 fn vec_stable_sort_matches_std(tape: &Tape) -> Result<(), Broke> {
     let alloc = Counting::new();
@@ -1750,53 +1651,6 @@ fn vec_sorts_and_dedups_a_tail() -> Result<(), Broke> {
     alloc.check()
 }
 
-#[test]
-fn from_sorted_refuses_what_is_not() -> Result<(), Broke> {
-    let alloc = Counting::new();
-    {
-        let unsorted = vec_in![&alloc; (1u8, 'a'), (3, 'b'), (2, 'c')];
-        let Err(not) = SortedMap::from_sorted(unsorted) else {
-            return Err(Broke::Oracle(String::from("unsorted entries were taken")));
-        };
-        same("where the order breaks", [not.at].into_iter(), [2].into_iter())?;
-        let sorted = SortedMap::from_sorted(vec_in![&alloc; (1u8, 'a'), (2, 'b')]);
-        if sorted.is_err() {
-            return Err(Broke::Oracle(String::from("sorted entries were refused")));
-        }
-    }
-    alloc.check()
-}
-
-// ---------------------------------------------------------------------------------------------
-// Cow.
-
-#[test]
-fn cow_owns_only_when_it_must() -> Result<(), Broke> {
-    let alloc = Counting::new();
-    {
-        let values = [1u8, 2, 3];
-        let mut cow: Cow<'_, [u8], &Counting> = Cow::Borrowed(&values);
-        if alloc.allocs() != 0 || &*cow != [1, 2, 3].as_slice() {
-            return Err(Broke::Oracle(String::from("a borrowed Cow allocated or changed")));
-        }
-        // The first `to_mut` copies into one block (exactly the three values, so a push would
-        // grow it: the count is read before any push).
-        let first = cow.to_mut(&alloc).as_ptr();
-        if !cow.is_owned() || &*cow != [1, 2, 3].as_slice() || alloc.allocs() != 1 {
-            return Err(Broke::Oracle(String::from("to_mut did not own once")));
-        }
-        // A second `to_mut` of an owned value copies nothing.
-        if cow.to_mut(&alloc).as_ptr() != first || alloc.allocs() != 1 {
-            return Err(Broke::Oracle(String::from("to_mut owned a second time")));
-        }
-        cow.to_mut(&alloc).push(4);
-        cow.to_mut(&alloc).push(5);
-        let owned = cow.into_owned(&alloc);
-        same("into_owned", owned.iter(), [1, 2, 3, 4, 5].iter())?;
-    }
-    alloc.check()
-}
-
 // ---------------------------------------------------------------------------------------------
 // The struct-of-arrays vector.
 
@@ -1848,12 +1702,12 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
             match tape.below(12, "op") {
                 8 => {
                     let at = tape.index(len + 1, "at");
-                    ours.insert(at, row(id, tag));
+                    ours.insert_shift(at, row(id, tag));
                     model.insert(at, model_row(id, tag));
                 }
                 9 if len > 0 => {
                     let at = tape.index(len, "at");
-                    let r = ours.remove(at);
+                    let r = ours.remove_shift(at);
                     same("remove", [(r.id, r.token.value, r.tag, r.wide)].into_iter(), [model.remove(at)].into_iter())?;
                 }
                 10 => {
@@ -1874,7 +1728,7 @@ fn soa_case_in<A: Allocator + Copy>(tape: &Tape, counted: &Counting, alloc: A) -
                 }
                 4 if len > 0 => {
                     let at = tape.index(len, "at");
-                    let r = ours.swap_remove(at);
+                    let r = ours.remove_swap(at);
                     same("swap_remove", [(r.id, r.token.value, r.tag, r.wide)].into_iter(), [model.swap_remove(at)].into_iter())?;
                 }
                 5 if len > 0 => {
@@ -2060,9 +1914,9 @@ fn soa_columns_sit_where_the_layout_says() -> Result<(), Broke> {
         for _ in 0..5 {
             rows.push(Nothing { a: (), b: [] });
         }
-        rows.insert(2, Nothing { a: (), b: [] });
-        let _ = rows.remove(0);
-        let _ = rows.swap_remove(1);
+        rows.insert_shift(2, Nothing { a: (), b: [] });
+        let _ = rows.remove_shift(0);
+        let _ = rows.remove_swap(1);
         rows.retain(|_| true);
         let _ = rows.pop();
         let copy = rows.clone();
@@ -2084,13 +1938,13 @@ fn soa_debug_and_insert_remove() -> Result<(), Broke> {
         let mut pairs = Pairs::new_in(&alloc);
         pairs.push(Pair { big: 1, small: 10 });
         pairs.push(Pair { big: 3, small: 30 });
-        pairs.insert(1, Pair { big: 2, small: 20 });
-        pairs.insert(3, Pair { big: 4, small: 40 });
+        pairs.insert_shift(1, Pair { big: 2, small: 20 });
+        pairs.insert_shift(3, Pair { big: 4, small: 40 });
         let text = format!("{pairs:?}");
         if text != "[(1, 10), (2, 20), (3, 30), (4, 40)]" {
             return Err(Broke::Oracle(format!("Debug of a vector of pairs: {text}")));
         }
-        let gone = pairs.remove(0);
+        let gone = pairs.remove_shift(0);
         same("after remove", pairs.bigs().iter().copied(), [2, 3, 4].into_iter())?;
         // The row derives what its attributes say.
         same("the removed row", [gone].into_iter(), [Pair { big: 1, small: 10 }].into_iter())?;
@@ -2333,34 +2187,6 @@ fn soa_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> {
     Ok(())
 }
 
-fn map_entries<A: Allocator, B: Allocator>(m: &SortedMap<u64, Box<u64, A>, B>) -> StdVec<(u64, u64)> {
-    m.iter().map(|(k, v)| (*k, **v)).collect()
-}
-
-#[test]
-fn sorted_map_try_insert_fails_cleanly_at_every_allocation() -> Result<(), Broke> {
-    under_every_failure("SortedMap", |alloc| {
-        let mut m = SortedMap::new_in(alloc);
-        for n in [5, 1, 9, 3, 7, 2, 8, 0, 6, 4] {
-            let value = Box::try_new_in(n * 10, alloc)?;
-            step(&mut m, map_entries, |m| {
-                m.try_insert(n, value).map_err(|refused| {
-                    if refused.value.0 == n && *refused.value.1 == n * 10 {
-                        Why::from(refused)
-                    } else {
-                        Why::Changed(String::from("another entry came back"))
-                    }
-                })
-            })?;
-        }
-        // A key already there is replaced in place, with no allocation to refuse.
-        let value = Box::try_new_in(55, alloc)?;
-        step(&mut m, map_entries, |m| m.try_insert(5, value))?;
-        Ok(())
-    })?;
-    Ok(())
-}
-
 fn text_of<A: Allocator>(s: &crate::String<A>) -> String {
     String::from(s.as_str())
 }
@@ -2449,16 +2275,16 @@ fn fixed_vec_refuses_past_its_capacity_and_drops_once() -> Result<(), Broke> {
             Err(Full { value, cap: 4 }) if value.value == 9 => {}
             other => return Err(Broke::Oracle(format!("a push past 4 gave {other:?}"))),
         }
-        if v.insert(0, Token::new(8)).map_err(|full| full.value.value) != Err(8) {
+        if v.insert_shift(0, Token::new(8)).map_err(|full| full.value.value) != Err(8) {
             return Err(Broke::Oracle(String::from("an insert into a full vector was taken")));
         }
-        let removed = v.remove(1);
-        let swapped = v.swap_remove(0);
+        let removed = v.remove_shift(1);
+        let swapped = v.remove_swap(0);
         if removed.value != 1 || swapped.value != 0 || v.iter().map(|t| t.value).collect::<StdVec<_>>() != [3, 2] {
             return Err(Broke::Oracle(String::from("remove and swap_remove moved the wrong values")));
         }
         drop((removed, swapped));
-        if v.insert(1, Token::new(7)).is_err() || v.insert(3, Token::new(6)).is_err() {
+        if v.insert_shift(1, Token::new(7)).is_err() || v.insert_shift(3, Token::new(6)).is_err() {
             return Err(Broke::Oracle(String::from("an insert with room was refused")));
         }
         v.retain(|t| t.value % 2 == 0);
@@ -3368,13 +3194,6 @@ fn make_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> {
             deque.try_push_back(n)?;
         }
         let deque_copy = deque.try_clone_in(alloc)?;
-        let mut sorted = SortedMap::new_in(alloc);
-        sorted.try_insert(2u64, OwnString::try_from_str_in("two", alloc)?)?;
-        sorted.try_insert(1, OwnString::try_from_str_in("one", alloc)?)?;
-        let sorted_copy = sorted.try_clone_in(alloc)?;
-        let sorted_set: SortedSet<u64, &Failing> =
-            SortedSet::from_sorted(Vec::try_from_in(&[1, 3][..], alloc)?).map_err(|e| Why::Changed(format!("{e}")))?;
-        let sorted_set_copy = sorted_set.try_clone_in(alloc)?;
         let one = Box::try_new_in(8u64, alloc)?;
         let one_copy = Box::try_clone_in(&one, alloc)?;
         let boxed_copy = Box::try_clone_in(&boxed, alloc)?;
@@ -3392,8 +3211,6 @@ fn make_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> {
         let set_copy = set.try_clone_in(alloc)?;
         if !names_copy.iter().map(|s| s.as_str()).eq(names.iter().map(|s| s.as_str()))
             || !deque_copy.iter().eq(deque.iter())
-            || !sorted_copy.iter().map(|(k, v)| (*k, v.as_str())).eq(sorted.iter().map(|(k, v)| (*k, v.as_str())))
-            || !sorted_set_copy.iter().eq(sorted_set.iter())
             || *one_copy != *one
             || boxed_copy.iter().map(|b| **b).collect::<StdVec<u64>>() != [4, 5]
             || !soa_copy.iter().eq(soa.iter())
@@ -3456,11 +3273,6 @@ fn clone_in_leaves_the_first_allocator_alone() -> Result<(), Broke> {
             deque.push_front(n);
         }
         let text = OwnString::from_str_in("some text", a);
-        let mut sorted = SortedMap::new_in(a);
-        sorted.insert(3u64, OwnString::from_str_in("three", a));
-        sorted.insert(1, OwnString::from_str_in("one", a));
-        let mut sorted_set = SortedSet::new_in(a);
-        sorted_set.insert(4u64);
         let mut soa: Soa<(u32, u64), &Counting> = Soa::new_in(a);
         soa.push((1, 2));
         soa.push((3, 4));
@@ -3484,8 +3296,6 @@ fn clone_in_leaves_the_first_allocator_alone() -> Result<(), Broke> {
         let names_copy = names.clone_in(b);
         let deque_copy = deque.clone_in(b);
         let text_copy = text.clone_in(b);
-        let sorted_copy = sorted.clone_in(b);
-        let sorted_set_copy = sorted_set.clone_in(b);
         let soa_copy = soa.clone_in(b);
         let rows_copy = rows.clone_in(b);
         let one_copy = Box::clone_in(&one, b);
@@ -3506,8 +3316,6 @@ fn clone_in_leaves_the_first_allocator_alone() -> Result<(), Broke> {
             || !generic.iter().map(|s| s.as_str()).eq(names.iter().map(|s| s.as_str()))
             || !deque_copy.iter().eq(deque.iter())
             || text_copy.as_str() != text.as_str()
-            || !sorted_copy.iter().map(|(k, v)| (*k, v.as_str())).eq(sorted.iter().map(|(k, v)| (*k, v.as_str())))
-            || !sorted_set_copy.iter().eq(sorted_set.iter())
             || !soa_copy.iter().eq(soa.iter())
             || rows_copy.len() != rows.len()
             || *one_copy != *one

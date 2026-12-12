@@ -47,7 +47,6 @@ let
     (lib.fileset.fileFilter (f: f.name == "Cargo.toml") repo)
     (repo + "/${all.dir}/Cargo.lock")
     (repo + "/pins")
-    (repo + "/vendor/llvm-sys/pin.rs")
     (repo + "/library/proc_macro/src/bridge")
   ]
   ++ lib.optional (builtins.pathExists (repo + "/.cargo/config.toml")) (repo + "/.cargo/config.toml")

@@ -53,6 +53,7 @@ pub struct MacroIdentity {
     source: OwnedSource,
     deps: String,
     features: Vec<String>,
+    compiler: String,
 }
 
 #[derive(Clone, Debug)]
@@ -71,24 +72,31 @@ impl MacroIdentity {
             OwnedSource::Git { commit, path } => Source::Git { commit, path },
             OwnedSource::Path(files_sha256) => Source::Path { files_sha256 },
         };
-        f(&CrateId { name: &self.package, version: &self.version, source, deps: &self.deps, features: &features })
+        f(&CrateId {
+            name: &self.package,
+            version: &self.version,
+            source,
+            deps: &self.deps,
+            features: &features,
+            compiler: &self.compiler,
+        })
     }
 
-    /// Folds the resolved `wasm64-blaze-wasip1` dependency closure's unified features (bound to
+    /// Folds the resolved host-unit dependency closure's unified features (bound to
     /// each package's source pin) into this identity's `deps` digest so enabling, removing, or
     /// swapping features across dependencies (including same-name/same-version packages from
     /// different sources and dependency build-scripts) invalidates the proc-macro module key
     /// (rule 21). Refuses mismatched `wasm_graph` roots and unpinned reachable path dependencies
     /// with [`Unidentified::Closure`].
-    pub fn with_wasm_features<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
+    pub fn with_unit_features<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
         mut self,
         lock: &Lock<'_>,
-        wasm_graph: &blaze_unit_graph::UnitGraph<'_>,
+        unit_graph: &blaze_unit_graph::UnitGraph<'_>,
         package: LockId,
         path_files: impl FnMut(LockId) -> Option<D>,
         alloc: A,
     ) -> Result<Self, Unidentified> {
-        let folded = blaze_proc_macro::module::deps_with_wasm_features(&self.deps, lock, wasm_graph, package, &self.features, path_files, alloc)
+        let folded = blaze_proc_macro::module::deps_with_unit_features(&self.deps, lock, unit_graph, package, &self.features, path_files, alloc)
             .map_err(Unidentified::Closure)?;
         self.deps.clear();
         self.deps.push_str(folded.as_str());
@@ -96,9 +104,9 @@ impl MacroIdentity {
     }
 
     /// Folds the 64-hex digest of dependency build-script probe/pin inputs into `self.deps`
-    /// when this proc-macro's `wasm64-blaze-wasip1` closure runs dependency build scripts
+    /// when this proc-macro's dependency closure runs dependency build scripts
     /// (rule 21: changes to C-probe clang/SDK identity or derived-fact pins invalidate cached
-    /// wasm64 proc-macro modules).
+    /// proc-macro modules).
     pub fn with_dep_probes(mut self, probes_hex: &str) -> Self {
         self.deps.push_str("\ndep-probes ");
         self.deps.push_str(probes_hex);
@@ -147,6 +155,7 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     git_folders: &BTreeMap<String, String>,
     graph: &blaze_unit_graph::UnitGraph<'_>,
     unit: &Unit<'_>,
+    compiler: &str,
     mut path_files: impl FnMut(LockId) -> Result<Option<D>, ProcsError>,
     alloc: A,
 ) -> Result<Result<MacroIdentity, Unidentified>, ProcsError> {
@@ -192,7 +201,14 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
         }
     };
     let features = unit.features.iter().map(|f| f.as_str().to_string()).collect();
-    Ok(Ok(MacroIdentity { package: package.to_string(), version: version.to_string(), source, deps, features }))
+    Ok(Ok(MacroIdentity {
+        package: package.to_string(),
+        version: version.to_string(),
+        source,
+        deps,
+        features,
+        compiler: compiler.to_string(),
+    }))
 }
 
 /// Every `LockId` transitively depended on by `unit` in `graph` (normal deps and build scripts).
@@ -293,6 +309,7 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
     lock: &Lock<'_>,
     graph: &blaze_unit_graph::UnitGraph<'_>,
     crates: impl IntoIterator<Item = (usize, &'u Unit<'u>)>,
+    compiler: &str,
     path_dir: impl Fn(LockId) -> Option<PathBuf>,
     alloc: A,
 ) -> Result<Registered, ProcsError> {
@@ -309,7 +326,7 @@ pub fn register_macro_crates<'u, A: core::alloc::Allocator + Copy>(
                 Ok(Some(hex))
             }
         };
-        let identity = match identify(lock, &locked, &git_folders, graph, unit, path_files, alloc)? {
+        let identity = match identify(lock, &locked, &git_folders, graph, unit, compiler, path_files, alloc)? {
             Ok(identity) => identity,
             Err(why) => {
                 made.unregistered.push((index, Unregistered::Unidentified(why)));

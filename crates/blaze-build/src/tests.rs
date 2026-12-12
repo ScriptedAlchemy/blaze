@@ -2,6 +2,8 @@
 //! and run on blaze-lir's evaluator.
 
 use std::alloc::Global;
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 use std::format;
 use std::string::String;
 
@@ -22,39 +24,41 @@ use crate::data::{DataAlloc, DataRecord};
 use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
 use crate::{Abi, Adts, BuildError, Built, Instance, Intrinsic, StaticItem, Subst};
 
+const VGET: ItemKey = ItemKey(8);
+
 /// A body under construction, with the literal values its form does not hold.
 struct BodyBuf {
-    exprs: blaze_own::AVec<'static, Expr>,
-    expr_ranges: blaze_own::AVec<'static, Range>,
-    pats: blaze_own::AVec<'static, Pat>,
-    pat_ranges: blaze_own::AVec<'static, Range>,
-    pat_lists: blaze_own::AVec<'static, PatId>,
-    stmts: blaze_own::AVec<'static, Stmt>,
-    expr_lists: blaze_own::AVec<'static, ExprId>,
-    stmt_lists: blaze_own::AVec<'static, StmtId>,
-    arms: blaze_own::AVec<'static, Arm>,
-    field_inits: blaze_own::AVec<'static, FieldInit>,
-    paths: blaze_own::AVec<'static, BodyPath>,
-    segments: blaze_own::AVec<'static, Segment>,
-    params: blaze_own::AVec<'static, PatId>,
+    exprs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Expr>>,
+    expr_ranges: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Range>>,
+    pats: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Pat>>,
+    pat_ranges: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Range>>,
+    pat_lists: crate::guarded::Guarded<'static, blaze_own::cap::Vec<PatId>>,
+    stmts: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Stmt>>,
+    expr_lists: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ExprId>>,
+    stmt_lists: crate::guarded::Guarded<'static, blaze_own::cap::Vec<StmtId>>,
+    arms: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Arm>>,
+    field_inits: crate::guarded::Guarded<'static, blaze_own::cap::Vec<FieldInit>>,
+    paths: crate::guarded::Guarded<'static, blaze_own::cap::Vec<BodyPath>>,
+    segments: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Segment>>,
+    params: crate::guarded::Guarded<'static, blaze_own::cap::Vec<PatId>>,
     types: PortableTys<'static>,
-    lits: blaze_own::AVec<'static, (ExprId, u128)>,
-    pat_lits: blaze_own::AVec<'static, (PatId, u128)>,
-    strs: blaze_own::AVec<'static, (ExprId, &'static str)>,
+    lits: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ExprId, u128)>>,
+    pat_lits: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(PatId, u128)>>,
+    strs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ExprId, &'static str)>>,
     /// String literal patterns' texts (`Adts::str_pat`).
-    pat_strs: blaze_own::AVec<'static, (PatId, &'static str)>,
+    pat_strs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(PatId, &'static str)>>,
     /// Struct patterns' `name: pat` fields (`BodyView::field_pats`).
-    field_pats: blaze_own::AVec<'static, FieldPat>,
+    field_pats: crate::guarded::Guarded<'static, blaze_own::cap::Vec<FieldPat>>,
     /// `asm!`s' template pieces, operands and text (`BodyView::asm_*`; tests/asm.rs).
-    asm_pieces: blaze_own::AVec<'static, blaze_typeck::AsmPiece>,
-    asm_operands: blaze_own::AVec<'static, blaze_typeck::AsmOperand>,
+    asm_pieces: crate::guarded::Guarded<'static, blaze_own::cap::Vec<blaze_typeck::AsmPiece>>,
+    asm_operands: crate::guarded::Guarded<'static, blaze_own::cap::Vec<blaze_typeck::AsmOperand>>,
     asm_text: &'static str,
     /// Call arguments' literal values for `#[rustc_legacy_const_generics]` (`BodyView::call_arg_ints`).
-    call_arg_ints: blaze_own::AVec<'static, (ExprId, u128)>,
+    call_arg_ints: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ExprId, u128)>>,
     /// Every expression made, as `BodyView::unsafe_blocks`: a test body is checked as written
     /// inside `unsafe`, so its intrinsic calls and `asm!`s need no block (the unsafety check's
     /// own tests are blaze-ladder's tests/front2_unsafety.rs).
-    unsafe_blocks: blaze_own::AVec<'static, ExprId>,
+    unsafe_blocks: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ExprId>>,
     /// The body's Rust edition (`BodyView::edition`, default 2024).
     edition: Edition,
 }
@@ -63,49 +67,53 @@ impl BodyBuf {
     fn new() -> BodyBuf {
         let alloc = blaze_own::testing::heap().alloc();
         BodyBuf {
-            exprs: blaze_own::AVec::new_in(alloc),
-            expr_ranges: blaze_own::AVec::new_in(alloc),
-            pats: blaze_own::AVec::new_in(alloc),
-            pat_ranges: blaze_own::AVec::new_in(alloc),
-            pat_lists: blaze_own::AVec::new_in(alloc),
-            stmts: blaze_own::AVec::new_in(alloc),
-            expr_lists: blaze_own::AVec::new_in(alloc),
-            stmt_lists: blaze_own::AVec::new_in(alloc),
-            arms: blaze_own::AVec::new_in(alloc),
-            field_inits: blaze_own::AVec::new_in(alloc),
-            paths: blaze_own::AVec::new_in(alloc),
-            segments: blaze_own::AVec::new_in(alloc),
-            params: blaze_own::AVec::new_in(alloc),
+            exprs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            expr_ranges: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            pats: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            pat_ranges: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            pat_lists: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            stmts: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            expr_lists: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            stmt_lists: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            arms: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            field_inits: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            paths: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            segments: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            params: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             types: PortableTys::new_in(alloc),
-            lits: blaze_own::AVec::new_in(alloc),
-            pat_lits: blaze_own::AVec::new_in(alloc),
-            strs: blaze_own::AVec::new_in(alloc),
-            pat_strs: blaze_own::AVec::new_in(alloc),
-            field_pats: blaze_own::AVec::new_in(alloc),
-            asm_pieces: blaze_own::AVec::new_in(alloc),
-            asm_operands: blaze_own::AVec::new_in(alloc),
+            lits: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            pat_lits: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            strs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            pat_strs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            field_pats: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            asm_pieces: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            asm_operands: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             asm_text: "",
-            call_arg_ints: blaze_own::AVec::new_in(alloc),
-            unsafe_blocks: blaze_own::AVec::new_in(alloc),
+            call_arg_ints: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            unsafe_blocks: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             edition: Edition::E2024,
         }
     }
 
     fn e(&mut self, e: Expr) -> ExprId {
-        let at = self.exprs.len() as u32;
-        self.unsafe_blocks.push(ExprId(at));
-        self.exprs.push(e);
-        self.expr_ranges.push(Range { start: at, end: at + 1 });
+        let at = self.exprs.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.unsafe_blocks.0.push(ExprId(at));
+            self.exprs.0.push(e);
+            self.expr_ranges.0.push(Range { start: at, end: at + 1 });
+        }
         ExprId(at)
     }
 
     fn set(&mut self, at: ExprId, e: Expr) {
-        self.exprs[at.ix()] = e;
+        self.exprs.0[at.ix()] = e;
     }
 
     fn int(&mut self, value: u128, suffix: Option<IntSuffix>) -> ExprId {
         let e = self.e(Expr::Lit(Lit::Int(suffix)));
-        self.lits.push((e, value));
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.lits.0.push((e, value));
+        }
         e
     }
 
@@ -114,9 +122,11 @@ impl BodyBuf {
     }
 
     fn pat(&mut self, p: Pat) -> PatId {
-        let at = self.pats.len() as u32;
-        self.pats.push(p);
-        self.pat_ranges.push(Range { start: at, end: at + 1 });
+        let at = self.pats.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.pats.0.push(p);
+            self.pat_ranges.0.push(Range { start: at, end: at + 1 });
+        }
         PatId(at)
     }
 
@@ -126,7 +136,9 @@ impl BodyBuf {
 
     fn pat_int(&mut self, value: u128) -> PatId {
         let p = self.pat(Pat::Lit(Lit::Int(None)));
-        self.pat_lits.push((p, value));
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.pat_lits.0.push((p, value));
+        }
         p
     }
 
@@ -135,33 +147,43 @@ impl BodyBuf {
     }
 
     fn block(&mut self, stmts: &[Stmt], tail: Option<ExprId>) -> ExprId {
-        let start = self.stmt_lists.len() as u32;
+        let start = self.stmt_lists.0.len() as u32;
         for &s in stmts {
-            let id = StmtId(self.stmts.len() as u32);
-            self.stmts.push(s);
-            self.stmt_lists.push(id);
+            let id = StmtId(self.stmts.0.len() as u32);
+            with alloc = blaze_own::testing::heap().alloc() {
+                self.stmts.0.push(s);
+                self.stmt_lists.0.push(id);
+            }
         }
-        let stmts = List { start, len: self.stmt_lists.len() as u32 - start };
+        let stmts = List { start, len: self.stmt_lists.0.len() as u32 - start };
         self.e(Expr::Block { stmts, tail, scope: ScopeId(0) })
     }
 
     fn path(&mut self, name: &str) -> PathIdx {
-        let start = self.segments.len() as u32;
-        self.segments.push(Segment { name: Name::of(name), generic_args: List::EMPTY, has_args: false });
-        let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None });
+        let start = self.segments.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.segments.0.push(Segment { name: Name::of(name), generic_args: List::EMPTY, has_args: false });
+        }
+        let at = self.paths.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.paths.0.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None });
+        }
         PathIdx(at)
     }
 
     fn exprs_list(&mut self, items: &[ExprId]) -> List {
-        let start = self.expr_lists.len() as u32;
-        self.expr_lists.extend_from_slice(items);
+        let start = self.expr_lists.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.expr_lists.0.extend_from_slice(items);
+        }
         List { start, len: items.len() as u32 }
     }
 
     fn pats_list(&mut self, items: &[PatId]) -> List {
-        let start = self.pat_lists.len() as u32;
-        self.pat_lists.extend_from_slice(items);
+        let start = self.pat_lists.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.pat_lists.0.extend_from_slice(items);
+        }
         List { start, len: items.len() as u32 }
     }
 
@@ -216,21 +238,21 @@ impl BodyBuf {
         BodyView {
             owner,
             edition: self.edition,
-            params: &self.params,
+            params: &self.params.0,
             root,
-            exprs: &self.exprs,
-            expr_ranges: &self.expr_ranges,
-            pats: &self.pats,
-            pat_ranges: &self.pat_ranges,
-            stmts: &self.stmts,
-            expr_lists: &self.expr_lists,
-            pat_lists: &self.pat_lists,
-            stmt_lists: &self.stmt_lists,
-            arms: &self.arms,
-            field_inits: &self.field_inits,
-            field_pats: &self.field_pats,
-            paths: &self.paths,
-            segments: &self.segments,
+            exprs: &self.exprs.0,
+            expr_ranges: &self.expr_ranges.0,
+            pats: &self.pats.0,
+            pat_ranges: &self.pat_ranges.0,
+            stmts: &self.stmts.0,
+            expr_lists: &self.expr_lists.0,
+            pat_lists: &self.pat_lists.0,
+            stmt_lists: &self.stmt_lists.0,
+            arms: &self.arms.0,
+            field_inits: &self.field_inits.0,
+            field_pats: &self.field_pats.0,
+            paths: &self.paths.0,
+            segments: &self.segments.0,
             segment_ranges: &[],
             types: self.types.view(),
             type_lists: &[],
@@ -240,13 +262,13 @@ impl BodyBuf {
             fmt_uses: &[],
             coroutine: None,
             super_lets: &[],
-            asm_pieces: &self.asm_pieces,
-            asm_operands: &self.asm_operands,
+            asm_pieces: &self.asm_pieces.0,
+            asm_operands: &self.asm_operands.0,
             asm_clobbers: &[],
             asm_text: self.asm_text,
-            call_arg_ints: &self.call_arg_ints,
+            call_arg_ints: &self.call_arg_ints.0,
             legacy_args: &[],
-            unsafe_blocks: &self.unsafe_blocks,
+            unsafe_blocks: &self.unsafe_blocks.0,
             // A test body is one edition's text: no word of it was written by another's macro.
             expr_editions: &[],
             pat_editions: &[],
@@ -257,6 +279,16 @@ impl BodyBuf {
             let_regions: &[],
             let_region_ties: &[],
             loop_marks: &[],
+            for_indices_loops: &[],
+            mut_method_bases: &[],
+            requires: &[],
+            ensures: &[],
+            ensures_ret: None,
+            region_stmts: &[],
+            with_stmts: &[],
+            with_blocks: &[],
+            pat_regions: &[],
+            expr_regions: &[],
         }
     }
 }
@@ -266,19 +298,19 @@ struct Fun {
     name: Name,
     /// Its own generic parameters, `Param(0..generics)` in its types.
     generics: u32,
-    inputs: Vec<PTy, Global>,
+    inputs: Guarded<'static, CapVec<PTy>>,
     output: PTy,
     /// Its `#[rustc_legacy_const_generics(..)]` positions (`FnSig::legacy_const_generics`,
     /// `Adts::legacy_const_generics`); empty for most.
-    legacy_const_generics: Vec<u32, Global>,
+    legacy_const_generics: Guarded<'static, CapVec<u32>>,
 }
 
 struct Struct {
     key: ItemKey,
     kind: AdtKind,
     generics: u32,
-    variants: Vec<Variant, Global>,
-    fields: Vec<Field, Global>,
+    variants: Guarded<'static, CapVec<Variant>>,
+    fields: Guarded<'static, CapVec<Field>>,
 }
 
 /// Fns and structs by one-segment name; one type table for all their types.
@@ -290,13 +322,13 @@ struct TestWorld {
     overflow: crate::OverflowChecks,
     /// What [`Adts::ub_checks`] answers.
     ub: crate::UbChecks,
-    fns: blaze_own::AVec<'static, Fun>,
-    structs: blaze_own::AVec<'static, Struct>,
+    fns: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Fun>>,
+    structs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Struct>>,
     /// The fns declared `extern "C"`; every other is of the Rust ABI.
-    c_abi: blaze_own::AVec<'static, ItemKey>,
+    c_abi: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
     /// The fns declared `extern "rust-call"` (to the builder only: the checker sees them as
     /// Rust fns, which types their bodies and calls the same).
-    rust_call: blaze_own::AVec<'static, ItemKey>,
+    rust_call: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
     /// The `panic_bounds_check` lang item fn, if declared.
     bounds: Option<ItemKey>,
     /// The `drop_in_place` lang item fn, if declared.
@@ -304,13 +336,13 @@ struct TestWorld {
     /// The `panic_cannot_unwind` lang item fn, if declared (tests/nounwind.rs).
     cannot_unwind: Option<ItemKey>,
     /// Per struct with a `Drop` impl: the struct, and the `Drop::drop` fn its drop calls.
-    drops: blaze_own::AVec<'static, (ItemKey, ItemKey)>,
+    drops: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ItemKey, ItemKey)>>,
     /// The fns declared `#[rustc_intrinsic]`, and which intrinsic each is.
-    intrinsics: blaze_own::AVec<'static, (ItemKey, Intrinsic)>,
+    intrinsics: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ItemKey, Intrinsic)>>,
     /// The ADTs with `repr` attributes; every other is `repr(Rust)`.
-    reprs: blaze_own::AVec<'static, (ItemKey, ReprAttrs)>,
+    reprs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ItemKey, ReprAttrs)>>,
     /// The `static` items a path may name.
-    statics: blaze_own::AVec<'static, (ItemKey, StaticItem)>,
+    statics: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(ItemKey, StaticItem)>>,
     /// The `const` items and their evaluated values (`None`: the evaluator gave none).
     consts: Vec<(ItemKey, Option<DataRecord<Global>>), Global>,
     /// The promoted borrows and their evaluated values (`None`: the evaluator gave none).
@@ -318,17 +350,17 @@ struct TestWorld {
     /// Every item's const generic parameters (`World::const_params`), by index, their types of
     /// this world's table, and the one-segment names that resolve to them as `Def::TyParam`
     /// (tests/const_paths.rs).
-    const_params: blaze_own::AVec<'static, (u32, PTy)>,
-    param_names: blaze_own::AVec<'static, (Name, u32)>,
+    const_params: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(u32, PTy)>>,
+    param_names: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(Name, u32)>>,
     /// What `Adts::const_fn_instance` answers: the instance a constant's fn relocation names.
-    const_fns: blaze_own::AVec<'static, (crate::InstanceKey, Instance)>,
+    const_fns: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(crate::InstanceKey, Instance)>>,
     /// `#[lang = "deref"] trait Deref { type Target; }` (`DEREF`) and its one impl (`DEREF_IMPL`):
     /// `impl Deref for <self> { type Target = <target>; }`, both types of this world's table.
     deref: Option<(PTy, PTy)>,
     deref_generics: u32,
     /// The trait's associated type, and the impl's `Target`.
-    deref_defs: blaze_own::AVec<'static, blaze_typeck::AssocTyDef>,
-    deref_assoc: blaze_own::AVec<'static, (Name, PTy)>,
+    deref_defs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<blaze_typeck::AssocTyDef>>,
+    deref_assoc: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(Name, PTy)>>,
     /// What `Adts::deref_fn(Not)` answers: the fn a call at `[Self]` runs.
     deref_fn: Option<ItemKey>,
     /// The ADT `Adts::lang_adt(ManuallyDrop)` answers.
@@ -337,7 +369,7 @@ struct TestWorld {
     owned_box: Option<ItemKey>,
     /// The fixture solver of `LayoutFacts::normalize`: `<self_ as Deref>::Target = target`,
     /// both types of this world's table (tests/projections.rs).
-    projs: blaze_own::AVec<'static, (PTy, PTy)>,
+    projs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(PTy, PTy)>>,
     /// A fn's where-clauses (`T: Deref`), their types of this world's table.
     where_clauses: Vec<(ItemKey, Vec<PClause, Global>), Global>,
     /// `#[lang = "index"] trait Index<Idx> { type Output; }` (`INDEX`) and its one impl
@@ -345,8 +377,8 @@ struct TestWorld {
     /// the trait's arguments after `Self` (`[idx]`), of this world's table (tests/index.rs).
     index: Option<(PTy, blaze_typeck::ArgsAfterSelf)>,
     /// The trait's associated type, and the impl's `Output`.
-    index_defs: blaze_own::AVec<'static, blaze_typeck::AssocTyDef>,
-    index_assoc: blaze_own::AVec<'static, (Name, PTy)>,
+    index_defs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<blaze_typeck::AssocTyDef>>,
+    index_assoc: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(Name, PTy)>>,
     /// What `Adts::index_fn(Not)` answers: the fn a call at `[Self, Idx]` runs.
     index_fn: Option<ItemKey>,
     /// `#[lang = "index_mut"] trait IndexMut<Idx>: Index<Idx> {}` (`INDEX_MUT`) and its one
@@ -355,11 +387,11 @@ struct TestWorld {
     index_mut_fn: Option<ItemKey>,
     /// Inherent methods `impl <ADT> { fn <name>(&mut self, ..) }` (`TestWorld::method`): the
     /// ADT's shape, the name, the item as `inherent` answers it, and the impl's self type.
-    methods: blaze_own::AVec<'static, (Shape, Name, AssocItem, PTy)>,
+    methods: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(Shape, Name, AssocItem, PTy)>>,
     /// The bug a control plants in the walk (`Adts::planted`).
     planted: crate::Planted,
     /// The fns declared `#[track_caller]` (`Adts::track_caller`; tests/track_caller.rs).
-    tracked: blaze_own::AVec<'static, ItemKey>,
+    tracked: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
     /// What `Adts::location_adt` answers; when set, `Adts::caller_site` answers
     /// [`TRACK_SITE`] for every expression.
     location: Option<ItemKey>,
@@ -369,7 +401,7 @@ struct TestWorld {
     /// What `Adts::def_site` answers for every item (tests/track_caller.rs).
     def_site: Option<crate::CallerSite<'static>>,
     /// The fns declared `#[unsafe(naked)]` (`Adts::fn_attrs`; tests/asm.rs).
-    naked: blaze_own::AVec<'static, ItemKey>,
+    naked: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
 }
 
 /// Where every expression is, to `Adts::caller_site` (tests/track_caller.rs).
@@ -397,43 +429,43 @@ impl TestWorld {
             // As the record path's baseline settings (blaze-ladder code_records.rs), no debug
             // assertions.
             ub: crate::UbChecks::Off,
-            fns: blaze_own::AVec::new_in(alloc),
-            structs: blaze_own::AVec::new_in(alloc),
-            c_abi: blaze_own::AVec::new_in(alloc),
-            rust_call: blaze_own::AVec::new_in(alloc),
+            fns: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            structs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            c_abi: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            rust_call: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             bounds: None,
             drop_in_place: None,
             cannot_unwind: None,
-            drops: blaze_own::AVec::new_in(alloc),
-            intrinsics: blaze_own::AVec::new_in(alloc),
-            reprs: blaze_own::AVec::new_in(alloc),
-            statics: blaze_own::AVec::new_in(alloc),
+            drops: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            intrinsics: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            reprs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            statics: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             consts: Vec::new_in(Global),
             promoted: Vec::new_in(Global),
-            const_params: blaze_own::AVec::new_in(alloc),
-            param_names: blaze_own::AVec::new_in(alloc),
-            const_fns: blaze_own::AVec::new_in(alloc),
+            const_params: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            param_names: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            const_fns: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             deref: None,
             deref_generics: 0,
-            deref_defs: blaze_own::AVec::new_in(alloc),
-            deref_assoc: blaze_own::AVec::new_in(alloc),
+            deref_defs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            deref_assoc: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             deref_fn: None,
             manually_drop: None,
             owned_box: None,
-            projs: blaze_own::AVec::new_in(alloc),
+            projs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             where_clauses: Vec::new_in(Global),
             index: None,
-            index_defs: blaze_own::AVec::new_in(alloc),
-            index_assoc: blaze_own::AVec::new_in(alloc),
+            index_defs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            index_assoc: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             index_fn: None,
             index_mut_fn: None,
-            methods: blaze_own::AVec::new_in(alloc),
+            methods: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             planted: crate::Planted::Nothing,
-            tracked: blaze_own::AVec::new_in(alloc),
+            tracked: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             location: None,
             fn_trait_method: None,
             def_site: None,
-            naked: blaze_own::AVec::new_in(alloc),
+            naked: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
         }
     }
 
@@ -470,10 +502,12 @@ impl TestWorld {
         let t = self.ty(target);
         self.deref = Some((s, t));
         self.deref_generics = generics;
-        self.deref_defs.clear();
-        self.deref_assoc.clear();
-        self.deref_defs.push(blaze_typeck::AssocTyDef { name: Name::of("Target"), item: DEREF_TARGET, default: None });
-        self.deref_assoc.push((Name::of("Target"), t));
+        self.deref_defs.0.clear();
+        self.deref_assoc.0.clear();
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.deref_defs.0.push(blaze_typeck::AssocTyDef { name: Name::of("Target"), item: DEREF_TARGET, default: None });
+            self.deref_assoc.0.push((Name::of("Target"), t));
+        }
         self.deref_fn = Some(deref_fn);
     }
 
@@ -485,8 +519,10 @@ impl TestWorld {
         let with_self = self.types.intern_list(&[s, i]).expect("a list interns");
         let after = blaze_typeck::ArgsAfterSelf::split(self.types.view(), with_self, s).expect("`Self` first");
         self.index = Some((s, after));
-        self.index_defs.push(blaze_typeck::AssocTyDef { name: Name::of("Output"), item: INDEX_OUTPUT, default: None });
-        self.index_assoc.push((Name::of("Output"), o));
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.index_defs.0.push(blaze_typeck::AssocTyDef { name: Name::of("Output"), item: INDEX_OUTPUT, default: None });
+            self.index_assoc.0.push((Name::of("Output"), o));
+        }
         self.index_fn = Some(index_fn);
     }
 
@@ -502,7 +538,9 @@ impl TestWorld {
     fn method(&mut self, adt: ItemKey, name: &str, imp: ItemKey, f: ItemKey) {
         let self_ty = self.ty(PNode::Adt(adt, List::EMPTY));
         let item = AssocItem { container: imp, item: f, kind: blaze_typeck::AssocKind::Fn { self_param: true } };
-        self.methods.push((Shape::Adt(adt), Name::of(name), item, self_ty));
+        with alloc = blaze_own::testing::heap().alloc() {
+            self.methods.0.push((Shape::Adt(adt), Name::of(name), item, self_ty));
+        }
     }
 
     /// `#[lang = "panic_bounds_check"] fn panic_bounds_check(index: usize, len: usize) -> !`.
@@ -517,13 +555,20 @@ impl TestWorld {
     }
 
     fn generic_func(&mut self, key: u128, name: &str, generics: u32, inputs: &[PNode], output: PNode) {
-        let mut ins = Vec::new_in(Global);
-        for &n in inputs {
-            let t = self.ty(n);
-            ins.push(t);
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut ins = guard(CapVec::with_capacity(inputs.len()), alloc);
+            ins.0.extend_from_iter(inputs.iter().map(|&node| self.ty(node)));
+            let output = self.ty(output);
+            self.fns.0.push(Fun {
+                key: ItemKey(key),
+                name: Name::of(name),
+                generics,
+                inputs: ins,
+                output,
+                legacy_const_generics: guard(CapVec::new(), alloc),
+            });
         }
-        let output = self.ty(output);
-        self.fns.push(Fun { key: ItemKey(key), name: Name::of(name), generics, inputs: ins, output, legacy_const_generics: Vec::new_in(Global) });
     }
 
     fn strukt(&mut self, key: u128, name: &str, fields: &[(&str, PNode)]) {
@@ -531,65 +576,78 @@ impl TestWorld {
     }
 
     fn generic_strukt(&mut self, key: u128, name: &str, generics: u32, fields: &[(&str, PNode)]) {
-        let mut fs = Vec::new_in(Global);
-        for &(n, t) in fields {
-            let ty = self.ty(t);
-            fs.push(Field { name: Name::of(n), ty });
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut fs = guard(CapVec::with_capacity(fields.len()), alloc);
+            fs.0.extend_from_iter(fields.iter().map(|&(n, t)| Field { name: Name::of(n), ty: self.ty(t) }));
+            let variants = guard(CapVec::from_slice(&[Variant {
+                key: ItemKey(key),
+                name: Name::of(name),
+                ctor: CtorKind::Braces,
+                fields: List { start: 0, len: fs.0.len() as u32 },
+            }]), alloc);
+            self.structs.0.push(Struct { key: ItemKey(key), kind: AdtKind::Struct, generics, variants, fields: fs });
         }
-        let mut variants = Vec::new_in(Global);
-        variants.push(Variant {
-            key: ItemKey(key),
-            name: Name::of(name),
-            ctor: CtorKind::Braces,
-            fields: List { start: 0, len: fs.len() as u32 },
-        });
-        self.structs.push(Struct { key: ItemKey(key), kind: AdtKind::Struct, generics, variants, fields: fs });
     }
 
     /// A non-generic enum `key`; its variants are keys `key + 1 + i`, a tuple variant's key
     /// also its ctor fn (fields in, the enum out). Variants resolve by their own name, as if
     /// imported (`use E::*`).
     fn enum_(&mut self, key: u128, variants: &[(&str, CtorKind, &[(&str, PNode)])]) {
-        let mut fs = Vec::new_in(Global);
-        let mut vs = Vec::new_in(Global);
-        for (i, &(name, ctor, fields)) in variants.iter().enumerate() {
-            let start = fs.len() as u32;
-            for &(n, t) in fields {
-                let ty = self.ty(t);
-                fs.push(Field { name: Name::of(n), ty });
+        self.generic_enum(key, 0, variants);
+    }
+
+    fn generic_enum(&mut self, key: u128, generics: u32, variants: &[(&str, CtorKind, &[(&str, PNode)])]) {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut fs = guard(CapVec::new(), alloc);
+            let mut vs = guard(CapVec::with_capacity(variants.len()), alloc);
+            let mut params = guard(CapVec::with_capacity(generics as usize), alloc);
+            params.0.extend_from_iter((0..generics).map(|p| self.ty(PNode::Param(p))));
+            let args = self.types.intern_list(&params.0).unwrap();
+            let output = PNode::Adt(ItemKey(key), args);
+            for (i, &(name, ctor, fields)) in variants.iter().enumerate() {
+                let start = fs.0.len() as u32;
+                fs.0.extend_from_iter(fields.iter().map(|&(n, t)| Field { name: Name::of(n), ty: self.ty(t) }));
+                let vkey = key + 1 + i as u128;
+                vs.0.push(Variant { key: ItemKey(vkey), name: Name::of(name), ctor, fields: List { start, len: fs.0.len() as u32 - start } });
+                if ctor == CtorKind::Tuple {
+                    let mut inputs = guard(CapVec::with_capacity(fields.len()), alloc);
+                    inputs.0.extend_from_iter(fields.iter().map(|&(_, t)| t));
+                    self.generic_func(vkey, "(ctor)", generics, &inputs.0, output);
+                }
             }
-            let vkey = key + 1 + i as u128;
-            vs.push(Variant { key: ItemKey(vkey), name: Name::of(name), ctor, fields: List { start, len: fs.len() as u32 - start } });
-            if ctor == CtorKind::Tuple {
-                let mut inputs = Vec::new_in(Global);
-                inputs.extend(fields.iter().map(|&(_, t)| t));
-                self.func(vkey, "(ctor)", &inputs, PNode::Adt(ItemKey(key), List::EMPTY));
-            }
+            self.structs.0.push(Struct { key: ItemKey(key), kind: AdtKind::Enum, generics, variants: vs, fields: fs });
         }
-        self.structs.push(Struct { key: ItemKey(key), kind: AdtKind::Enum, generics: 0, variants: vs, fields: fs });
     }
 
     fn sig(&self, key: ItemKey) -> Option<FnSig<'_>> {
-        self.fns.iter().find(|f| f.key == key).map(|f| FnSig {
+        self.fns.0.iter().find(|f| f.key == key).map(|f| FnSig {
             parent_count: 0,
             own_count: f.generics,
             declared_count: f.generics,
-            self_param: self.methods.iter().any(|m| m.2.item == key),
+            self_param: self.methods.0.iter().any(|m| m.2.item == key),
             header: blaze_typeck::FnPtrHeader::RUST,
             c_variadic: false,
-            legacy_const_generics: &f.legacy_const_generics,
-            inputs: &f.inputs,
+            legacy_const_generics: f.legacy_const_generics.0.as_slice(),
+            inputs: f.inputs.0.as_slice(),
             output: f.output,
             types: self.types.view(),
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            return_regions: &[],
+            param_regions: &[],
+            param_views: &[],
         })
     }
 
     fn adt_of(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.structs.iter().find(|s| s.key == key).map(|s| Adt {
+        self.structs.0.iter().find(|s| s.key == key).map(|s| Adt {
             kind: s.kind,
             generics: s.generics,
-            variants: &s.variants,
-            fields: &s.fields,
+            variants: s.variants.0.as_slice(),
+            fields: s.fields.0.as_slice(),
             types: self.types.view(),
         })
     }
@@ -633,7 +691,7 @@ impl World for TestWorld {
     }
 
     fn impl_header(&self, _: Seal, item: ItemKey) -> Fetch<Option<ImplHeader<'_>>> {
-        if let Some(m) = self.methods.iter().find(|m| m.2.container == item) {
+        if let Some(m) = self.methods.0.iter().find(|m| m.2.container == item) {
             return Ok(Some(ImplHeader {
                 generics: 0,
                 self_ty: m.3,
@@ -651,7 +709,7 @@ impl World for TestWorld {
                 self_ty: s,
                 trait_: Some(DEREF),
                 trait_args: blaze_typeck::ArgsAfterSelf::NONE,
-                assoc_types: &self.deref_assoc,
+                assoc_types: &self.deref_assoc.0,
                 types: self.types.view(),
                 polarity: blaze_typeck::ImplPolarity::Positive,
                 regions: None,
@@ -661,7 +719,7 @@ impl World for TestWorld {
                 self_ty: s,
                 trait_: Some(INDEX),
                 trait_args: after,
-                assoc_types: &self.index_assoc,
+                assoc_types: &self.index_assoc.0,
                 types: self.types.view(),
                 polarity: blaze_typeck::ImplPolarity::Positive,
                 regions: None,
@@ -681,7 +739,7 @@ impl World for TestWorld {
     }
 
     fn inherent(&self, _: Seal, shape: Shape, name: Name) -> Fetch<&[AssocItem]> {
-        Ok(match self.methods.iter().find(|m| m.0 == shape && m.1 == name) {
+        Ok(match self.methods.0.iter().find(|m| m.0 == shape && m.1 == name) {
             Some(m) => core::slice::from_ref(&m.2),
             None => &[],
         })
@@ -699,28 +757,28 @@ impl World for TestWorld {
         // This world names one-segment paths only: a longer one is a miss it does not locate,
         // a one-segment name that is none is its first segment's.
         let [n] = segments else { return Ok(Err(blaze_typeck::PathMiss::Whole)) };
-        if let Some(&(_, index)) = self.param_names.iter().find(|(p, _)| p == n) {
+        if let Some(&(_, index)) = self.param_names.0.iter().find(|(p, _)| p == n) {
             return Ok(Ok(PathRes { def: Def::TyParam(index), consumed: 1 }));
         }
-        if let Some(f) = self.fns.iter().find(|f| f.name == *n) {
+        if let Some(f) = self.fns.0.iter().find(|f| f.name == *n) {
             // A static or a const is a `Fun` of no inputs, for its type.
-            let def = match (self.statics.iter().find(|(k, _)| *k == f.key), self.consts.iter().any(|(k, _)| *k == f.key)) {
+            let def = match (self.statics.0.iter().find(|(k, _)| *k == f.key), self.consts.iter().any(|(k, _)| *k == f.key)) {
                 (Some(&(k, s)), _) => Def::Static(k, if s.mutable { Mutbl::Mut } else { Mutbl::Not }),
                 (None, true) => Def::Const(f.key),
                 (None, false) => Def::Fn(f.key),
             };
             return Ok(Ok(PathRes { def, consumed: 1 }));
         }
-        for s in self.structs.iter().filter(|s| s.kind == AdtKind::Enum) {
-            if let Some(v) = s.variants.iter().position(|v| v.name == *n) {
-                let def = Def::Ctor { adt: s.key, variant: v as u32, kind: s.variants[v].ctor };
+        for s in self.structs.0.iter().filter(|s| s.kind == AdtKind::Enum) {
+            if let Some(v) = s.variants.0.iter().position(|v| v.name == *n) {
+                let def = Def::Ctor { adt: s.key, variant: v as u32, kind: s.variants.0[v].ctor };
                 return Ok(Ok(PathRes { def, consumed: 1 }));
             }
         }
         Ok(self
-            .structs
+            .structs.0
             .iter()
-            .find(|s| s.kind != AdtKind::Enum && s.variants[0].name == *n)
+            .find(|s| s.kind != AdtKind::Enum && s.variants.0[0].name == *n)
             .map(|s| PathRes { def: Def::Adt(s.key), consumed: 1 })
             .ok_or(blaze_typeck::PathMiss::FIRST))
     }
@@ -731,7 +789,7 @@ impl World for TestWorld {
             LangItem::Index => self.index.is_some().then_some(INDEX),
             LangItem::IndexMut => self.index_mut_fn.is_some().then_some(INDEX_MUT),
             // forms.rs: `c"..."`'s referent, when the test declares it.
-            LangItem::CStr => self.structs.iter().any(|s| s.key == forms::CSTR).then_some(forms::CSTR),
+            LangItem::CStr => self.structs.0.iter().any(|s| s.key == forms::CSTR).then_some(forms::CSTR),
             _ => None,
         })
     }
@@ -760,7 +818,7 @@ impl World for TestWorld {
                 lang: Some(LangItem::Index),
                 supertraits: &[],
                 members: blaze_typeck::TraitMembers::NotKnown,
-                assoc_types: &self.index_defs,
+                assoc_types: &self.index_defs.0,
                 types: self.types.view(),
                 defaults: blaze_typeck::TraitDefaults::Known(&[None]),
             }));
@@ -785,7 +843,7 @@ impl World for TestWorld {
             lang: Some(LangItem::Deref),
             supertraits: &[],
             members: blaze_typeck::TraitMembers::NotKnown,
-            assoc_types: &self.deref_defs,
+            assoc_types: &self.deref_defs.0,
             types: self.types.view(),
             defaults: blaze_typeck::TraitDefaults::Known(&[]),
         }))
@@ -803,7 +861,7 @@ impl World for TestWorld {
     /// Every item has the const parameters `const_params` lists (none but in
     /// tests/const_paths.rs).
     fn const_params(&self, _: Seal, _: ItemKey) -> Fetch<blaze_typeck::ConstParams<'_>> {
-        Ok(blaze_typeck::ConstParams { params: &self.const_params, types: self.types.view() })
+        Ok(blaze_typeck::ConstParams { params: &self.const_params.0, types: self.types.view() })
     }
 }
 
@@ -815,7 +873,7 @@ impl LayoutFacts for TestWorld {
     }
 
     fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(self.reprs.iter().find(|(k, _)| *k == key).map_or(ReprAttrs::RUST, |&(_, r)| r))
+        Ok(self.reprs.0.iter().find(|(k, _)| *k == key).map_or(ReprAttrs::RUST, |&(_, r)| r))
     }
 
     fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
@@ -833,7 +891,7 @@ impl LayoutFacts for TestWorld {
         if trait_ != DEREF || name != Name::of("Target") || args.len() != 1 {
             return Err(refused);
         }
-        for &(self_, target) in self.projs.iter() {
+        for &(self_, target) in self.projs.0.iter() {
             if crate::ground(self.types.view(), self_, &[], ground, blaze_own::testing::heap().alloc(), self)? == args[0] {
                 return crate::ground(self.types.view(), target, &[], ground, blaze_own::testing::heap().alloc(), self);
             }
@@ -869,7 +927,7 @@ impl Adts for TestAdts<'_> {
     }
 
     fn static_item(&self, item: ItemKey) -> Option<StaticItem> {
-        self.world.statics.iter().find(|(k, _)| *k == item).map(|&(_, s)| s)
+        self.world.statics.0.iter().find(|(k, _)| *k == item).map(|&(_, s)| s)
     }
 
     fn const_record(&self, item: ItemKey, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
@@ -881,15 +939,15 @@ impl Adts for TestAdts<'_> {
     }
 
     fn const_fn_instance(&self, key: crate::InstanceKey, _: &mut PortableTys<'_>) -> Option<Instance> {
-        self.world.const_fns.iter().find(|(k, _)| *k == key).map(|&(_, i)| i)
+        self.world.const_fns.0.iter().find(|(k, _)| *k == key).map(|&(_, i)| i)
     }
 
     fn int_lit(&self, _: ItemKey, expr: ExprId) -> Option<u128> {
-        self.body.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
+        self.body.lits.0.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
     }
 
     fn int_pat(&self, _: ItemKey, pat: PatId) -> Option<u128> {
-        self.body.pat_lits.iter().find(|(p, _)| *p == pat).map(|&(_, v)| v)
+        self.body.pat_lits.0.iter().find(|(p, _)| *p == pat).map(|&(_, v)| v)
     }
 
     /// tests/matches.rs: a float pattern's bits ride in `pat_lits` as an integer's do.
@@ -898,7 +956,7 @@ impl Adts for TestAdts<'_> {
     }
 
     fn str_pat(&self, _: ItemKey, pat: PatId) -> Option<&[u8]> {
-        self.body.pat_strs.iter().find(|(p, _)| *p == pat).map(|&(_, s)| s.as_bytes())
+        self.body.pat_strs.0.iter().find(|(p, _)| *p == pat).map(|&(_, s)| s.as_bytes())
     }
 
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
@@ -939,11 +997,11 @@ impl Adts for TestAdts<'_> {
         let PNode::Adt(k, _) = ground.view().node(ty).map_err(|_| BuildError::Malformed { what: "a type past the ground table" })? else {
             return Ok(None);
         };
-        Ok(self.world.drops.iter().find(|&&(s, _)| s == k).map(|&(_, f)| f))
+        Ok(self.world.drops.0.iter().find(|&&(s, _)| s == k).map(|&(_, f)| f))
     }
 
     fn str_lit(&self, _: ItemKey, expr: ExprId) -> Option<&str> {
-        self.body.strs.iter().find(|(e, _)| *e == expr).map(|&(_, s)| s)
+        self.body.strs.0.iter().find(|(e, _)| *e == expr).map(|&(_, s)| s)
     }
 
     /// forms.rs: a float literal's bits ride in `lits` as an integer's value does.
@@ -956,7 +1014,7 @@ impl Adts for TestAdts<'_> {
     }
 
     fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
-        self.world.intrinsics.iter().find(|(k, _)| *k == item).map(|&(_, i)| i)
+        self.world.intrinsics.0.iter().find(|(k, _)| *k == item).map(|&(_, i)| i)
     }
 
     fn planted(&self) -> crate::Planted {
@@ -964,10 +1022,10 @@ impl Adts for TestAdts<'_> {
     }
 
     fn abi(&self, item: ItemKey) -> Option<Abi> {
-        self.world.fns.iter().any(|f| f.key == item).then(|| {
-            if self.world.c_abi.contains(&item) {
+        self.world.fns.0.iter().any(|f| f.key == item).then(|| {
+            if self.world.c_abi.0.contains(&item) {
                 Abi::C
-            } else if self.world.rust_call.contains(&item) {
+            } else if self.world.rust_call.0.contains(&item) {
                 Abi::RustCall
             } else {
                 Abi::Rust
@@ -976,17 +1034,17 @@ impl Adts for TestAdts<'_> {
     }
 
     fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        self.world.fns.iter().find(|f| f.key == item).map(|f| &f.legacy_const_generics[..]).unwrap_or(&[])
+        self.world.fns.0.iter().find(|f| f.key == item).map(|f| f.legacy_const_generics.0.as_slice()).unwrap_or(&[])
     }
 
     /// The world's `extern "C"` fns are "C" (non-unwinding); every other unwinds.
     fn nounwind(&self, item: ItemKey) -> Option<bool> {
-        self.world.fns.iter().any(|f| f.key == item).then(|| self.world.c_abi.contains(&item))
+        self.world.fns.0.iter().any(|f| f.key == item).then(|| self.world.c_abi.0.contains(&item))
     }
 
     fn track_caller(&self, instance: Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
         let item = instance.item;
-        Ok(self.world.fns.iter().any(|f| f.key == item).then(|| self.world.tracked.contains(&item)))
+        Ok(self.world.fns.0.iter().any(|f| f.key == item).then(|| self.world.tracked.0.contains(&item)))
     }
 
     fn caller_site(&self, _: ItemKey, _: ExprId) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
@@ -1006,7 +1064,7 @@ impl Adts for TestAdts<'_> {
     }
 
     fn fn_attrs(&self, owner: ItemKey) -> blaze_lir::func::FnAttrs {
-        if self.world.naked.contains(&owner) {
+        if self.world.naked.0.contains(&owner) {
             blaze_lir::func::FnAttrs(blaze_lir::func::FnAttrs::NAKED)
         } else {
             blaze_lir::func::FnAttrs::default()
@@ -1087,7 +1145,7 @@ fn emits<A: core::alloc::Allocator>(built: &Built<A>, refused: &[blaze_lir::Op])
     let mut vias = Vec::new_in(Global);
     vias.resize(built.refs.len(), blaze_emit::Via::Address);
     let mut code = blaze_emit::Code::new_in(Global);
-    let isa = blaze_emit::Isa { lse: true, os: blaze_emit::Os::MacOs };
+    let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
     match blaze_emit::emit(built.func.verified(), &vias, isa, &mut code) {
         Ok(()) => {}
         Err(blaze_emit::EmitError::Unsupported { op, .. }) if refused.contains(&op) => {}
@@ -1192,7 +1250,9 @@ fn match_on_an_integer_with_three_arms() {
     w.func(1, "main", &[I32], I32);
     let mut b = BodyBuf::new();
     let x = b.bind("x");
-    b.params.push(x);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(x);
+    }
     let p1 = b.pat_int(1);
     let p2 = b.pat_int(2);
     let n = b.bind("n");
@@ -1201,10 +1261,12 @@ fn match_on_an_integer_with_three_arms() {
     let n_e = b.local(n);
     let hundred = b.int(100, None);
     let plus = b.bin(BinOp::Add, n_e, hundred);
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: p1, guard: None, body: ten });
-    b.arms.push(Arm { pat: p2, guard: None, body: twenty });
-    b.arms.push(Arm { pat: n, guard: None, body: plus });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: p1, guard: None, body: ten });
+        b.arms.0.push(Arm { pat: p2, guard: None, body: twenty });
+        b.arms.0.push(Arm { pat: n, guard: None, body: plus });
+    }
     let scrutinee = b.local(x);
     let root = b.e(Expr::Match { scrutinee, arms: List { start, len: 3 } });
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
@@ -1224,9 +1286,11 @@ fn a_struct_local_written_and_read() {
     let path = b.path("P");
     let one_ = b.int(1, None);
     let seven = b.int(7, None);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: one_ });
-    b.field_inits.push(FieldInit { name: Name::of("b"), expr: seven });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: one_ });
+        b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: seven });
+    }
     let lit = b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let set = |b: &mut BodyBuf, field: &str, value: u128| {
         let base = b.local(p);
@@ -1295,20 +1359,25 @@ fn a_call_names_its_callee() {
 /// Prints: `test tests::a_legacy_const_generic_argument_is_not_passed ... ok`
 #[test]
 fn a_legacy_const_generic_argument_is_not_passed() {
-    const VGET: ItemKey = ItemKey(8);
     let mut w = TestWorld::new();
     w.func(1, "main", &[], I32);
     w.generic_func(VGET.0, "vget", 1, &[I32], I32);
-    w.fns.last_mut().expect("vget was just declared").legacy_const_generics.push(1);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.fns.0.last_mut().expect("vget was just declared").legacy_const_generics.0.push(1);
+    }
     let i32_ = w.ty(I32);
-    w.const_params.push((0, i32_));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.const_params.0.push((0, i32_));
+    }
     let mut b = BodyBuf::new();
     let path = b.path("vget");
     let callee = b.e(Expr::Path(path));
     let v = b.int(5, None);
     let lane = b.int(3, None);
-    b.call_arg_ints.push((v, 5));
-    b.call_arg_ints.push((lane, 3));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.call_arg_ints.0.push((v, 5));
+        b.call_arg_ints.0.push((lane, 3));
+    }
     let args = b.exprs_list(&[v, lane]);
     let root = b.e(Expr::Call { callee, args });
     let mut ground = PortableTys::new_in(blaze_own::testing::heap().alloc());
@@ -1351,7 +1420,9 @@ fn pick(w: &mut TestWorld) -> (BodyBuf, ExprId) {
     let c = b.bind("c");
     let a = b.bind("a");
     let bb = b.bind("b");
-    b.params.extend_from_slice(&[c, a, bb]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.extend_from_slice(&[c, a, bb]);
+    }
     let cond = b.local(c);
     let a_e = b.local(a);
     let then = b.block(&[], Some(a_e));
@@ -1389,14 +1460,18 @@ fn a_generic_struct_is_laid_out_at_its_arguments() {
     let mut b = BodyBuf::new();
     let a = b.bind("a");
     let bb = b.bind("b");
-    b.params.extend_from_slice(&[a, bb]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.extend_from_slice(&[a, bb]);
+    }
     let p = b.bind("p");
     let q = b.bind("q");
     let pair = |b: &mut BodyBuf, x: ExprId, y: ExprId| {
         let path = b.path("Pair");
-        let start = b.field_inits.len() as u32;
-        b.field_inits.push(FieldInit { name: Name::of("a"), expr: x });
-        b.field_inits.push(FieldInit { name: Name::of("b"), expr: y });
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: x });
+            b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: y });
+        }
         b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None })
     };
     let field = |b: &mut BodyBuf, of: PatId, name: &str| {
@@ -1590,9 +1665,11 @@ fn p_and_mk(w: &mut TestWorld) -> PNode {
 /// `P { a: x, b: y }`.
 fn p_lit(b: &mut BodyBuf, x: ExprId, y: ExprId) -> ExprId {
     let path = b.path("P");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: x });
-    b.field_inits.push(FieldInit { name: Name::of("b"), expr: y });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: x });
+        b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: y });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None })
 }
 
@@ -1606,7 +1683,9 @@ fn a_struct_is_returned_through_the_result_pointer() {
     let mut callee = BodyBuf::new();
     let a = callee.bind("a");
     let bb = callee.bind("b");
-    callee.params.extend_from_slice(&[a, bb]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.extend_from_slice(&[a, bb]);
+    }
     let a_e = callee.local(a);
     let b_e = callee.local(bb);
     let root = p_lit(&mut callee, a_e, b_e);
@@ -1660,7 +1739,9 @@ fn a_tuple_is_passed_and_returned_by_pointer() {
     w.func(4, "swap", &[pair], pair);
     let mut callee = BodyBuf::new();
     let t = callee.bind("t");
-    callee.params.push(t);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.push(t);
+    }
     let t1 = callee.local(t);
     let t1 = callee.tfield(t1, 1);
     let t0 = callee.local(t);
@@ -1807,7 +1888,9 @@ fn an_index_out_of_range_calls_the_bounds_fn() {
     w.func(1, "main", &[USIZE], U32);
     let mut b = BodyBuf::new();
     let i = b.bind("i");
-    b.params.push(i);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(i);
+    }
     let a = b.bind("a");
     let e7 = b.int(7, SU32);
     let e8 = b.int(8, None);
@@ -1877,7 +1960,9 @@ fn a_write_through_a_mutable_reference_is_seen() {
     let mut callee = BodyBuf::new();
     let r = callee.bind("r");
     let v = callee.bind("v");
-    callee.params.extend_from_slice(&[r, v]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.extend_from_slice(&[r, v]);
+    }
     let r_e = callee.local(r);
     let ra = callee.field(r_e, "a");
     let v_e = callee.local(v);
@@ -1898,7 +1983,9 @@ fn a_fn_returning_never_loops() {
     let mut b = BodyBuf::new();
     let i = b.bind("index");
     let n = b.bind("len");
-    b.params.extend_from_slice(&[i, n]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.extend_from_slice(&[i, n]);
+    }
     let lp = b.e(Expr::Missing);
     let body = b.block(&[], None);
     b.set(lp, Expr::Loop { body });
@@ -1925,11 +2012,15 @@ fn param_kinds(built: &Built<Global>, sig: SigId) -> Vec<(u8, u8), Global> {
 fn a_c_struct_of_8_bytes_is_returned_in_one_register() {
     let mut w = TestWorld::new();
     p_and_mk(&mut w);
-    w.c_abi.push(ItemKey(3));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.c_abi.0.push(ItemKey(3));
+    }
     let mut callee = BodyBuf::new();
     let a = callee.bind("a");
     let bb = callee.bind("b");
-    callee.params.extend_from_slice(&[a, bb]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.extend_from_slice(&[a, bb]);
+    }
     let a_e = callee.local(a);
     let b_e = callee.local(bb);
     let root = p_lit(&mut callee, a_e, b_e);
@@ -1961,14 +2052,20 @@ fn c_composites_go_in_words_byval_and_sret() {
     w.strukt(9, "Q", &[("a", U32), ("b", U32), ("c", U32)]);
     w.strukt(11, "Big", &[("a", u64_), ("b", u64_), ("c", u64_)]);
     let c = ReprAttrs { c: true, ..ReprAttrs::RUST };
-    w.reprs.extend_from_slice(&[(ItemKey(9), c), (ItemKey(11), c)]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.extend_from_slice(&[(ItemKey(9), c), (ItemKey(11), c)]);
+    }
     let (q, big) = (PNode::Adt(ItemKey(9), List::EMPTY), PNode::Adt(ItemKey(11), List::EMPTY));
     w.func(3, "take", &[q, big], big);
-    w.c_abi.push(ItemKey(3));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.c_abi.0.push(ItemKey(3));
+    }
     let mut callee = BodyBuf::new();
     let qp = callee.bind("q");
     let bp = callee.bind("big");
-    callee.params.extend_from_slice(&[qp, bp]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.extend_from_slice(&[qp, bp]);
+    }
     let root = callee.local(bp);
     let mut g = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let take = build_instance(&w, &callee, ItemKey(3), root, &[], &mut g).unwrap_or_else(|e| panic!("{e}"));
@@ -2020,7 +2117,9 @@ const H_DROP: ItemKey = ItemKey(22);
 fn g_world(w: &mut TestWorld) -> PNode {
     w.strukt(9, "G", &[("x", I32)]);
     let g = PNode::Adt(ItemKey(9), List::EMPTY);
-    w.drops.push((ItemKey(9), G_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((ItemKey(9), G_DROP));
+    }
     w.func(7, "consume", &[g], UNIT);
     let to = w.ty(T);
     w.generic_func(20, "drop_in_place", 1, &[PNode::Ptr(Mutbl::Mut, to)], UNIT);
@@ -2032,13 +2131,15 @@ fn g_world(w: &mut TestWorld) -> PNode {
 fn g_lit(b: &mut BodyBuf, v: u128) -> ExprId {
     let path = b.path("G");
     let x = b.int(v, None);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("x"), expr: x });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: x });
+    }
     b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
 }
 
 /// How many calls the function makes of its `n`th reference.
-fn calls_of(built: &Built<Global>, n: usize) -> usize {
+fn calls_of<A: core::alloc::Allocator>(built: &Built<A>, n: usize) -> usize {
     let text = blaze_lir::print(built.func.view());
     let name = format!("ref{n}");
     text.lines().filter(|l| l.contains("call") && l.split(|c: char| !c.is_alphanumeric()).any(|w| w == name)).count()
@@ -2055,7 +2156,9 @@ fn a_value_moved_on_one_path_is_dropped_by_its_flag() {
     w.func(1, "main", &[PNode::Bool], I32);
     let mut b = BodyBuf::new();
     let c = b.bind("c");
-    b.params.push(c);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(c);
+    }
     let a = b.bind("a");
     let bb = b.bind("b");
     let d = b.bind("d");
@@ -2088,7 +2191,9 @@ fn a_value_moved_on_one_path_is_dropped_by_its_flag() {
     let mut b2 = BodyBuf::new();
     let a2 = b2.bind("a");
     let c2 = b2.bind("c");
-    b2.params.push(c2);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b2.params.0.push(c2);
+    }
     let init = g_lit(&mut b2, 1);
     let seven = b2.int(7, None);
     let root = b2.block(&[Stmt::Let { pat: a2, ty: None, init: Some(init), else_: None }], Some(seven));
@@ -2106,10 +2211,14 @@ fn drop_glue_runs_the_impl_then_the_fields_in_order() {
     let mut w = TestWorld::new();
     let g = g_world(&mut w);
     w.strukt(10, "H", &[("g", g), ("n", I32), ("g2", g)]);
-    w.drops.push((ItemKey(10), H_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((ItemKey(10), H_DROP));
+    }
     let mut b = BodyBuf::new();
     let p = b.bind("to_drop");
-    b.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(p);
+    }
     let root = b.block(&[], None);
     let view = b.view(DROP_IN_PLACE, root);
     let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
@@ -2143,6 +2252,116 @@ fn drop_glue_runs_the_impl_then_the_fields_in_order() {
     assert!(order[0].contains("ref0"), "{text}");
 }
 
+/// Direct calls to `drop_in_place::<T>` when `!needs_drop::<T>()` emit zero LIR call instructions
+/// and zero `built.refs` entries (for primitives, plain structs, slices of Copy types, and `str`),
+/// while calls to `drop_in_place::<G>` (where `G: Drop`) still emit the call and reference.
+#[test]
+fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
+    let mut w = TestWorld::new();
+    let g = g_world(&mut w);
+    w.strukt(40, "Plain", &[("a", I32), ("b", PNode::Uint(UintTy::U64))]);
+    let plain = PNode::Adt(ItemKey(40), List::EMPTY);
+    let t_u8 = w.ty(U8);
+    let slice_u8 = w.ty(PNode::Slice(t_u8));
+    let t_i32 = w.ty(I32);
+    let t_plain = w.ty(plain);
+    let t_str = w.ty(PNode::Str);
+    let t_g = w.ty(g);
+
+    let noop_fn = ItemKey(50);
+    w.func(
+        50,
+        "elided",
+        &[
+            PNode::Ptr(Mutbl::Mut, t_i32),
+            PNode::Ptr(Mutbl::Mut, t_plain),
+            PNode::Ptr(Mutbl::Mut, slice_u8),
+            PNode::Ptr(Mutbl::Mut, t_str),
+        ],
+        UNIT,
+    );
+
+    let mut b = BodyBuf::new();
+    let p_i32 = b.bind("p_i32");
+    let p_plain = b.bind("p_plain");
+    let p_slice = b.bind("p_slice");
+    let p_str = b.bind("p_str");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.extend_from_slice(&[p_i32, p_plain, p_slice, p_str]);
+    }
+    let s1 = {
+        let a = b.local(p_i32);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let s2 = {
+        let a = b.local(p_plain);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let s3 = {
+        let a = b.local(p_slice);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let s4 = {
+        let a = b.local(p_str);
+        let c = b.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let root = b.block(&[s1, s2, s3, s4], None);
+    let view = b.view(noop_fn, root);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut cx = InferCtx::new_in(alloc);
+    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(alloc), alloc) {
+        Ok(Outcome::Done(c)) => c,
+        other => panic!("elided check failed: {:?}", other.err()),
+    };
+    let mut ground = PortableTys::new_in(alloc);
+    let sig = w.sig(noop_fn).expect("elided sig");
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, alloc)
+        .unwrap_or_else(|e| panic!("elided build failed: {e}"));
+    let text = blaze_lir::print(built.func.view());
+    assert!(
+        built.refs.is_empty(),
+        "direct drop_in_place calls for !needs_drop types (i32, Plain, [u8], str) must emit ZERO refs:\n{text}"
+    );
+    assert!(
+        !text.contains("call"),
+        "direct drop_in_place calls for !needs_drop types must emit ZERO call instructions:\n{text}"
+    );
+
+    // Control: `drop_in_place::<G>` (where `G: Drop`) MUST still emit the call and ref.
+    let drop_fn = ItemKey(51);
+    w.func(51, "kept", &[PNode::Ptr(Mutbl::Mut, t_g)], UNIT);
+    let mut b2 = BodyBuf::new();
+    let pg = b2.bind("pg");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b2.params.0.push(pg);
+    }
+    let s = {
+        let a = b2.local(pg);
+        let c = b2.call("drop_in_place", &[a]);
+        Stmt::Expr { expr: c, semi: true }
+    };
+    let root2 = b2.block(&[s], None);
+    let view2 = b2.view(drop_fn, root2);
+    let mut cx2 = InferCtx::new_in(alloc);
+    let checked2 = match blaze_typeck::check(&view2, &w, &mut cx2, &Needs::new_in(alloc), alloc) {
+        Ok(Outcome::Done(c)) => c,
+        other => panic!("kept check failed: {:?}", other.err()),
+    };
+    let sig2 = w.sig(drop_fn).expect("kept sig");
+    let mut subst2 = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let built2 = crate::build(&view2, &checked2, &sig2, &mut subst2, &TestAdts { world: &w, body: &b2 }, alloc)
+        .unwrap_or_else(|e| panic!("kept build failed: {e}"));
+    let text2 = blaze_lir::print(built2.func.view());
+    assert_eq!(built2.refs.len(), 1, "drop_in_place::<G> must emit 1 ref:\n{text2}");
+    assert_eq!(built2.refs[0].item, DROP_IN_PLACE, "ref must be drop_in_place:\n{text2}");
+    assert_eq!(calls_of(&built2, 0), 1, "drop_in_place::<G> must emit 1 call:\n{text2}");
+}
+
 /// `enum E { A, B(i32, u8), C(u8) }` (key 30; variants 31, 32, 33).
 fn e_world(w: &mut TestWorld) -> PNode {
     w.enum_(
@@ -2162,7 +2381,9 @@ fn an_enum_is_built_copied_and_matched() {
     e_world(&mut w);
     let mut b = BodyBuf::new();
     let k = b.bind("k");
-    b.params.push(k);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(k);
+    }
     let e = b.bind("e");
     let f = b.bind("f");
     // match k { 0 => A, 1 => B(40, 2), _ => C(9) }
@@ -2176,10 +2397,12 @@ fn an_enum_is_built_copied_and_matched() {
     let b_val = b.call("B", &[forty, two]);
     let nine = b.int(9, None);
     let c_val = b.call("C", &[nine]);
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: p0, guard: None, body: a_val });
-    b.arms.push(Arm { pat: p1, guard: None, body: b_val });
-    b.arms.push(Arm { pat: wild, guard: None, body: c_val });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: p0, guard: None, body: a_val });
+        b.arms.0.push(Arm { pat: p1, guard: None, body: b_val });
+        b.arms.0.push(Arm { pat: wild, guard: None, body: c_val });
+    }
     let k_e = b.local(k);
     let make = b.e(Expr::Match { scrutinee: k_e, arms: List { start, len: 3 } });
     // match f { A => 1, B(a, b) => a + b as i32, C(c) => c as i32 + 100 }
@@ -2204,10 +2427,12 @@ fn an_enum_is_built_copied_and_matched() {
     let z_i = b.e(Expr::Cast { operand: z_e, ty: i32_ty });
     let hundred = b.int(100, None);
     let plus = b.bin(BinOp::Add, z_i, hundred);
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: pa, guard: None, body: one_ });
-    b.arms.push(Arm { pat: pb, guard: None, body: sum });
-    b.arms.push(Arm { pat: pc, guard: None, body: plus });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: pa, guard: None, body: one_ });
+        b.arms.0.push(Arm { pat: pb, guard: None, body: sum });
+        b.arms.0.push(Arm { pat: pc, guard: None, body: plus });
+    }
     let f_e = b.local(f);
     let take = b.e(Expr::Match { scrutinee: f_e, arms: List { start, len: 3 } });
     let e_e = b.local(e);
@@ -2234,7 +2459,9 @@ fn transmute_keeps_the_bytes() {
     w.func(1, "main", &[], U32);
     w.bounds_fn();
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let mut b = BodyBuf::new();
     let a = b.bind("a");
     let forty = b.int(40, SU32);
@@ -2269,7 +2496,9 @@ fn transmute_keeps_the_bytes() {
 fn ub_checks_is_the_building_profiles_answer() {
     let body = |b: &mut BodyBuf| {
         let x = b.bind("x");
-        b.params.push(x);
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.params.0.push(x);
+        }
         let asked = b.call("ub_checks", &[]);
         let x_e = b.local(x);
         let ten = b.int(10, SU32);
@@ -2290,7 +2519,9 @@ fn ub_checks_is_the_building_profiles_answer() {
         w.ub = ub;
         w.func(1, "main", &[U32], U32);
         w.func(6, "ub_checks", &[], PNode::Bool);
-        w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::UbChecks)));
+        with alloc = blaze_own::testing::heap().alloc() {
+            w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::UbChecks)));
+        }
         let mut b = BodyBuf::new();
         let root = body(&mut b);
         let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
@@ -2303,7 +2534,9 @@ fn ub_checks_is_the_building_profiles_answer() {
         w.overflow = overflow;
         w.func(1, "main", &[], PNode::Bool);
         w.func(6, "overflow_checks", &[], PNode::Bool);
-        w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::OverflowChecks)));
+        with alloc = blaze_own::testing::heap().alloc() {
+            w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::OverflowChecks)));
+        }
         let mut b = BodyBuf::new();
         let root = b.call("overflow_checks", &[]);
         let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
@@ -2347,7 +2580,6 @@ extern "C" fn host_rt(a: u32, b: u32) -> u32 {
 /// ```                                                          // slice's own length check)
 #[test]
 fn pointer_intrinsics_run() {
-    use crate::intrinsics::Which as W;
     let mut w = TestWorld::new();
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
@@ -2358,8 +2590,15 @@ fn pointer_intrinsics_run() {
     w.generic_func(43, "const_eval_select", 4, &[p(0), p(1), p(2)], p(3));
     w.func(44, "cf", &[U32, U32], U32);
     w.func(45, "rt", &[U32, U32], U32);
-    for (k, which) in [(40, W::PtrMetadata), (41, W::AggregateRawPtr), (42, W::PtrGuaranteedCmp), (43, W::ConstEvalSelect)] {
-        w.intrinsics.push((ItemKey(k), Intrinsic::Table(which)));
+    for (k, which) in [
+        (40, crate::intrinsics::Which::PtrMetadata),
+        (41, crate::intrinsics::Which::AggregateRawPtr),
+        (42, crate::intrinsics::Which::PtrGuaranteedCmp),
+        (43, crate::intrinsics::Which::ConstEvalSelect),
+    ] {
+        with alloc = blaze_own::testing::heap().alloc() {
+            w.intrinsics.0.push((ItemKey(k), Intrinsic::Table(which)));
+        }
     }
     let mut b = BodyBuf::new();
     let u8_ty = b.types.intern(U8).expect("a type interns");
@@ -2457,7 +2696,9 @@ fn a_string_literal_is_data_and_a_length() {
     let mut b = BodyBuf::new();
     let s = b.bind("s");
     let lit = b.e(Expr::Lit(Lit::Str));
-    b.strs.push((lit, "hello"));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.strs.0.push((lit, "hello"));
+    }
     let root = b.block(&[Stmt::Let { pat: s, ty: None, init: Some(lit), else_: None }], None);
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     let text = blaze_lir::print(built.func.view());
@@ -2475,8 +2716,10 @@ fn a_static_and_a_thread_local_are_places() {
     w.func(1, "main", &[], U32);
     w.func(20, "N", &[], U32);
     w.func(21, "T", &[], U32);
-    w.statics.push((ItemKey(20), StaticItem { thread_local: false, mutable: true, extern_weak: false }));
-    w.statics.push((ItemKey(21), StaticItem { thread_local: true, mutable: false, extern_weak: false }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.statics.0.push((ItemKey(20), StaticItem { thread_local: false, mutable: true, extern_weak: false }));
+        w.statics.0.push((ItemKey(21), StaticItem { thread_local: true, mutable: false, extern_weak: false }));
+    }
     let mut b = BodyBuf::new();
     let n_path = b.path("N");
     let n_lhs = b.e(Expr::Path(n_path));
@@ -2582,7 +2825,9 @@ fn a_c_fn_pointer_returns_16_bytes_in_two_registers() {
     let mut w = TestWorld::new();
     let u64_ = PNode::Uint(UintTy::U64);
     w.strukt(9, "Answer", &[("code", U32), ("value", u64_)]);
-    w.reprs.push((ItemKey(9), ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.reprs.0.push((ItemKey(9), ReprAttrs { c: true, ..ReprAttrs::RUST }));
+    }
     let answer = PNode::Adt(ItemKey(9), List::EMPTY);
     let u8_ = w.ty(U8);
     let ptr = PNode::Ptr(Mutbl::Mut, u8_);
@@ -2600,7 +2845,9 @@ fn a_c_fn_pointer_returns_16_bytes_in_two_registers() {
     let t = b.bind("table");
     let h = b.bind("host");
     let n = b.bind("n");
-    b.params.extend_from_slice(&[t, h, n]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.extend_from_slice(&[t, h, n]);
+    }
     let t_e = b.local(t);
     let f = b.field(t_e, "write");
     let callee = b.e(Expr::Paren(f));
@@ -2634,7 +2881,9 @@ fn a_c_variadic_fn_pointer_reads_signature_from_ground_table() {
     let mut b = BodyBuf::new();
     let fp = b.bind("fp");
     let x = b.bind("x");
-    b.params.extend_from_slice(&[fp, x]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.extend_from_slice(&[fp, x]);
+    }
     let fp_e = b.local(fp);
     let x_e = b.local(x);
     let extra = b.int(42, Some(IntSuffix::Int(IntTy::I32)));
@@ -2685,7 +2934,9 @@ fn a_fn_item_reified_is_called_through_its_address() {
     // Run for real: `fn id(x: u32) -> u32 { x }` placed first, then main through the pointer.
     let mut callee = BodyBuf::new();
     let x = callee.bind("x");
-    callee.params.push(x);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.push(x);
+    }
     let x_e = callee.local(x);
     let root = callee.block(&[], Some(x_e));
     let mut g = PortableTys::new_in(blaze_own::testing::heap().alloc());
@@ -2714,11 +2965,15 @@ fn a_rust_call_fn_takes_its_tuples_fields_as_parameters() {
     w.func(1, "main", &[], U32);
     w.func(3, "f", &[U32, t], U32);
     w.func(4, "g", &[U32, unit], U32);
-    w.rust_call.extend([ItemKey(3), ItemKey(4)]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.rust_call.0.extend_from_iter([ItemKey(3), ItemKey(4)]);
+    }
     let mut f = BodyBuf::new();
     let a = f.bind("a");
     let tp = f.bind("t");
-    f.params.extend([a, tp]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        f.params.0.extend_from_iter([a, tp]);
+    }
     let term = |f: &mut BodyBuf, path: &[u32], scale: u128| {
         let mut x = f.local(tp);
         for &i in path {
@@ -2743,7 +2998,9 @@ fn a_rust_call_fn_takes_its_tuples_fields_as_parameters() {
     let mut g = BodyBuf::new();
     let a = g.bind("a");
     let up = g.bind("t");
-    g.params.extend([a, up]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        g.params.0.extend_from_iter([a, up]);
+    }
     let a_e = g.local(a);
     let root = g.block(&[], Some(a_e));
     let gb = build_instance(&w, &g, ItemKey(4), root, &[], &mut ground).unwrap_or_else(|e| panic!("{e}"));
@@ -2838,7 +3095,8 @@ impl Tables<'_> {
             // Word 0: `drop_in_place::<T>`, the glue instance at the concrete type.
             let glue_args = self.ground.intern_list(&[t.concrete]).expect("the glue's arguments");
             let drop = glue.map(|item| Instance { item, args: glue_args });
-            let table = crate::vtable::Vtable::build(&shape, t.concrete, &args, size, align, drop, self.ground, &world, alloc, Global).expect("the table");
+            assert!(t.slot_mask.is_none(), "trait object fixture requires a trait object table");
+            let table = crate::vtable::Vtable::build(&shape, t.concrete, &args, size, align, drop, None, self.ground, &world, alloc, Global).expect("the table");
             let mut pushed_super = false;
             for &(_, to) in table.relocs.iter() {
                 if let VtableTarget::Super(sup) = to
@@ -2876,7 +3134,7 @@ impl Tables<'_> {
 }
 
 #[cfg(target_arch = "aarch64")]
-type PlacedFns<A> = blaze_own::Vec<(ItemKey, Option<List>, blaze_inproc::exec::Executable), A>;
+type PlacedFns<A> = blaze_own::Vec<(ItemKey, Option<List>, blaze_launch_rt::exec::Executable), A>;
 
 /// [`run_native_with`], placing the vtables each fn names from `tables`.
 #[cfg(target_arch = "aarch64")]
@@ -2904,14 +3162,14 @@ fn place_native_vt<A: core::alloc::Allocator + Copy>(
     alloc: A,
 ) -> PlacedFns<A> {
     use blaze_emit::RelocTo;
-    use blaze_inproc::exec::Executable;
+    use blaze_launch_rt::exec::Executable;
     let mut placed: PlacedFns<A> = PlacedFns::new_in(alloc);
     for &(key, key_args, built) in fns {
         let mut vias = Vec::new_in(alloc);
         vias.resize(built.refs.len(), blaze_emit::Via::Address);
         let mut code = blaze_emit::Code::new_in(alloc);
         let os = if cfg!(target_os = "macos") { blaze_emit::Os::MacOs } else { blaze_emit::Os::Linux };
-        let isa = blaze_emit::Isa { lse: true, os };
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os };
         blaze_emit::emit(built.func.verified(), &vias, isa, &mut code).unwrap_or_else(|e| panic!("{e}"));
         let mut table_at: Vec<(u32, u64), A> = Vec::new_in(alloc);
         for r in code.relocs.iter() {
@@ -2982,7 +3240,9 @@ fn an_array_reference_unsizes_to_a_slice_pair() {
     w.func(1, "main", &[], USIZE);
     w.bounds_fn();
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let mut b = BodyBuf::new();
     let u8_ty = b.types.intern(U8).expect("a type interns");
     let usize_ty = b.types.intern(USIZE).expect("a type interns");
@@ -3088,7 +3348,9 @@ fn an_overloaded_deref_calls_deref_with_the_place() {
 
     let mut callee = BodyBuf::new();
     let p = callee.bind("w");
-    callee.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        callee.params.0.push(p);
+    }
     let p_e = callee.local(p);
     let inner = callee.field(p_e, "inner");
     let r = callee.e(Expr::Ref { mutbl: Mutbl::Not, operand: inner });
@@ -3103,12 +3365,16 @@ fn an_overloaded_deref_calls_deref_with_the_place() {
     let rv = b.bind("r");
     let forty = b.int(40, None);
     let foo_path = b.path("Foo");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("n"), expr: forty });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: forty });
+    }
     let foo_lit = b.e(Expr::Struct { path: foo_path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
     let wrap_path = b.path("Wrap");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("inner"), expr: foo_lit });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("inner"), expr: foo_lit });
+    }
     let wrap_lit = b.e(Expr::Struct { path: wrap_path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
     let w_e = b.local(wv);
     let r_init = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: w_e });
@@ -3164,7 +3430,9 @@ fn a_mut_borrow_through_deref_not_deref_mut_is_refused() {
     let mut_foo = b.types.intern(PNode::Ref(Mutbl::Mut, foo_ty)).expect("a type interns");
     let m = b.bind("m");
     let f = b.bind("f");
-    b.params.push(m);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(m);
+    }
     let m_e = b.local(m);
     let root = b.block(&[Stmt::Let { pat: f, ty: Some(mut_foo), init: Some(m_e), else_: None }], None);
     let error = build(&w, &b, root).err().expect("the build refuses");
@@ -3188,9 +3456,11 @@ fn four_locals_drop_in_reverse_order_when_run() {
     let seven = b.int(7, None);
     let g2 = g_lit(&mut b, 2);
     let b_path = b.path("B");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("n"), expr: seven });
-    b.field_inits.push(FieldInit { name: Name::of("g"), expr: g2 });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: seven });
+        b.field_inits.0.push(FieldInit { name: Name::of("g"), expr: g2 });
+    }
     let b_init = b.e(Expr::Struct { path: b_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let c_init = g_lit(&mut b, 3);
     let d_init = g_lit(&mut b, 4);
@@ -3210,7 +3480,9 @@ fn four_locals_drop_in_reverse_order_when_run() {
 
     let mut gb = BodyBuf::new();
     let p = gb.bind("to_drop");
-    gb.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        gb.params.0.push(p);
+    }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
     let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
@@ -3273,9 +3545,11 @@ fn a_match_through_a_reference_binds_by_reference() {
         let k = b.int(plus, None);
         let some = b.bin(BinOp::Add, cx, k);
         let none = b.int(none, None);
-        let start = b.arms.len() as u32;
-        b.arms.push(Arm { pat: ps, guard: None, body: some });
-        b.arms.push(Arm { pat: pn, guard: None, body: none });
+        let start = b.arms.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat: ps, guard: None, body: some });
+            b.arms.0.push(Arm { pat: pn, guard: None, body: none });
+        }
         List { start, len: 2 }
     };
     let first = arms(&mut b, 0, 0);
@@ -3307,7 +3581,9 @@ fn a_match_through_a_reference_binds_by_reference() {
     {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
@@ -3353,8 +3629,10 @@ fn a_manually_drop_field_is_never_dropped() {
         let (m, k) = (b.bind("m"), b.bind("k"));
         let g1 = g_lit(&mut b, 1);
         let m_path = b.path("M");
-        let start = b.field_inits.len() as u32;
-        b.field_inits.push(FieldInit { name: Name::of("g"), expr: g1 });
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("g"), expr: g1 });
+        }
         let m_init = b.e(Expr::Struct { path: m_path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
         let k_init = g_lit(&mut b, 2);
         let root = b.block(
@@ -3413,13 +3691,15 @@ fn a_union_copies_its_bytes_not_a_field() {
     w.enum_(40, &[("A", CtorKind::Tuple, &[("0", PNode::Uint(UintTy::U64))]), ("B", CtorKind::Tuple, &[("0", PNode::Uint(UintTy::U32))])]);
     let e = PNode::Adt(ItemKey(40), List::EMPTY);
     w.strukt(60, "U", &[("a", U8), ("b", e)]);
-    w.structs.last_mut().expect("U").kind = AdtKind::Union;
+    w.structs.0.last_mut().expect("U").kind = AdtKind::Union;
     let mut b = BodyBuf::new();
     let (u, v) = (b.bind("u"), b.bind("v"));
     let u_path = b.path("U");
     let seven = b.int(7, None);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: seven });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: seven });
+    }
     let u_init = b.e(Expr::Struct { path: u_path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
     let u_e = b.local(u);
     let v_e = b.local(v);
@@ -3459,11 +3739,13 @@ fn enum_glue_drops_the_live_variant() {
     let r_i32 = w.ref_(Mutbl::Not, I32);
     w.strukt(55, "R", &[("r", r_i32)]);
     let r = PNode::Adt(ItemKey(55), List::EMPTY);
-    w.drops.push((ItemKey(55), ItemKey(56)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((ItemKey(55), ItemKey(56)));
+    }
     w.enum_(40, &[("A", CtorKind::Unit, &[]), ("B", CtorKind::Tuple, &[("0", g), ("1", I32), ("2", g)]), ("C", CtorKind::Tuple, &[("0", g)])]);
     w.enum_(50, &[("N", CtorKind::Unit, &[]), ("S", CtorKind::Tuple, &[("0", r)])]);
     w.strukt(60, "U", &[("g", g), ("n", I32)]);
-    w.structs.last_mut().expect("U").kind = AdtKind::Union;
+    w.structs.0.last_mut().expect("U").kind = AdtKind::Union;
     let e2 = PNode::Adt(ItemKey(40), List::EMPTY);
     let o = PNode::Adt(ItemKey(50), List::EMPTY);
     let u = PNode::Adt(ItemKey(60), List::EMPTY);
@@ -3483,16 +3765,20 @@ fn enum_glue_drops_the_live_variant() {
     let seven_e = b.local(seven);
     let r_ref = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: seven_e });
     let r_path = b.path("R");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("r"), expr: r_ref });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("r"), expr: r_ref });
+    }
     let r_lit = b.e(Expr::Struct { path: r_path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
     let s_init = b.call("S", &[r_lit]);
     let n_path = b.path("N");
     let o_init = b.e(Expr::Path(n_path));
     let u_path = b.path("U");
     let four = b.int(4, None);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("n"), expr: four });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: four });
+    }
     let u_init = b.e(Expr::Struct { path: u_path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None });
     let root = b.block(
         &[
@@ -3518,7 +3804,9 @@ fn enum_glue_drops_the_live_variant() {
     // The glue of each type, its instance at that type, in the one ground table.
     let mut gb = BodyBuf::new();
     let p = gb.bind("to_drop");
-    gb.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        gb.params.0.push(p);
+    }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
     let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
@@ -3717,8 +4005,10 @@ fn arm_list(b: &mut BodyBuf, arms: Arms) -> List {
         let (one, other) = (b.int(1, None), b.int(if passes { 1 } else { 2 }, None));
         list[0].guard = Some(b.bin(BinOp::Eq, one, other));
     }
-    let start = b.arms.len() as u32;
-    b.arms.extend(list.iter().copied());
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.extend_from_iter(list.iter().copied());
+    }
     List { start, len: list.len() as u32 }
 }
 
@@ -3769,7 +4059,9 @@ fn g_drops(w: &TestWorld, b: &BodyBuf, root: ExprId, types: [PNode; 3]) -> Resul
         let text = blaze_lir::print(main.func.view());
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
@@ -3889,9 +4181,11 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
         let x = b.bind("x");
         let w1 = b.pat(Pat::Wild);
         let (u0, u1) = (b.block(&[], None), b.block(&[], None));
-        let start = b.arms.len() as u32;
-        b.arms.push(Arm { pat, guard: None, body: u0 });
-        b.arms.push(Arm { pat: w1, guard: None, body: u1 });
+        let start = b.arms.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.arms.0.push(Arm { pat, guard: None, body: u0 });
+            b.arms.0.push(Arm { pat: w1, guard: None, body: u1 });
+        }
         let xe = b.local(x);
         let m = b.e(Expr::Match { scrutinee: xe, arms: List { start, len: 2 } });
         let root = b.block(&[Stmt::Let { pat: x, ty: Some(e_ty), init: Some(value), else_: None }, Stmt::Expr { expr: m, semi: true }], None);
@@ -3903,7 +4197,9 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
     };
     let mut w = TestWorld::new();
     let (_, _, e) = match_world(&mut w);
-    w.drops.push((ItemKey(100), ItemKey(120)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((ItemKey(100), ItemKey(120)));
+    }
     let mut b = BodyBuf::new();
     let value = scrut_value(&mut b, Scrut::A);
     let (a, w0) = (b.bind("a"), b.pat(Pat::Wild));
@@ -3941,9 +4237,11 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
     let x = b.bind("x");
     let w1 = b.pat(Pat::Wild);
     let (u0, u1) = (b.block(&[], None), b.block(&[], None));
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: pm, guard: None, body: u0 });
-    b.arms.push(Arm { pat: w1, guard: None, body: u1 });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: pm, guard: None, body: u0 });
+        b.arms.0.push(Arm { pat: w1, guard: None, body: u1 });
+    }
     let xe = b.local(x);
     let m = b.e(Expr::Match { scrutinee: xe, arms: List { start, len: 2 } });
     let root = b.block(&[Stmt::Let { pat: x, ty: Some(v_ty), init: Some(value), else_: None }, Stmt::Expr { expr: m, semi: true }], None);
@@ -3953,7 +4251,9 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
     {
         let mut gb = BodyBuf::new();
         let gp = gb.bind("to_drop");
-        gb.params.push(gp);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(gp);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
@@ -4002,9 +4302,11 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
     let x = b.bind("x");
     let w_other = b.pat(Pat::Wild);
     let (u0, u1) = (b.block(&[], None), b.block(&[], None));
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat: p19, guard: None, body: u0 });
-    b.arms.push(Arm { pat: w_other, guard: None, body: u1 });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: p19, guard: None, body: u0 });
+        b.arms.0.push(Arm { pat: w_other, guard: None, body: u1 });
+    }
     let xe = b.local(x);
     let m = b.e(Expr::Match { scrutinee: xe, arms: List { start, len: 2 } });
     let root = b.block(&[Stmt::Let { pat: x, ty: Some(we_ty), init: Some(value), else_: None }, Stmt::Expr { expr: m, semi: true }], None);
@@ -4014,7 +4316,9 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
     {
         let mut gb = BodyBuf::new();
         let gp = gb.bind("to_drop");
-        gb.params.push(gp);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(gp);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
@@ -4146,7 +4450,9 @@ fn run_repeat_bodies(
     w_idx.bounds_fn();
     let mut b_idx = BodyBuf::new();
     let i = b_idx.bind("i");
-    b_idx.params.push(i);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b_idx.params.0.push(i);
+    }
     let a = b_idx.bind("a");
     let elem = make_elem(&mut b_idx);
     let len_ty = b_idx.types.usize_value(len).expect("a length interns");
@@ -4198,7 +4504,9 @@ fn uniform_byte_const_repeats_lower_to_memset() {
         ),
         ("[0.0f32; 64]", f32_node, 64, 0x00, 64 * 4, 0, |b| {
             let e = b.e(Expr::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F32))));
-            b.lits.push((e, u128::from(0.0f32.to_bits())));
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.lits.0.push((e, u128::from(0.0f32.to_bits())));
+            }
             e
         }),
     ];
@@ -4241,7 +4549,9 @@ fn non_uniform_const_repeats_keep_array_loop() {
         ("[1u32; 64]", U32, 64, 1, |b| b.int(1, SU32)),
         ("[-0.0f32; 64]", f32_node, 64, neg_zero_bits, |b| {
             let e = b.e(Expr::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F32))));
-            b.lits.push((e, u128::from((-0.0f32).to_bits())));
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.lits.0.push((e, u128::from((-0.0f32).to_bits())));
+            }
             e
         }),
     ];
@@ -4381,7 +4691,9 @@ fn assign_aliasing_repeat_does_not_clobber_lhs_before_reading_elem() {
     w_param.bounds_fn();
     let mut b_param = BodyBuf::new();
     let a = b_param.bind("a");
-    b_param.params.push(a);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b_param.params.0.push(a);
+    }
     let a_lhs = b_param.local(a);
     let a_read = b_param.local(a);
     let zero = b_param.int(0, None);
@@ -4411,7 +4723,9 @@ fn assign_aliasing_repeat_does_not_clobber_lhs_before_reading_elem() {
     w.bounds_fn();
     let mut b = BodyBuf::new();
     let x = b.bind("x");
-    b.params.push(x);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(x);
+    }
     let a = b.bind("a");
     let init_byte = b.int(0x2A, Some(IntSuffix::Uint(UintTy::U8)));
     let len_init = b.types.usize_value(64).expect("a length interns");
@@ -4464,9 +4778,11 @@ fn destination_passing_nested_struct_repeats_use_one_slot_and_no_memcpy() {
     let len_b = b.types.usize_value(128).expect("a length interns");
     let rep_b = b.e(Expr::Repeat { elem: c33, len: len_b, count: None });
     let path = b.path("Pair");
-    let start = u32::try_from(b.field_inits.len()).expect("field_inits len fits in u32");
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: rep_a });
-    b.field_inits.push(FieldInit { name: Name::of("b"), expr: rep_b });
+    let start = u32::try_from(b.field_inits.0.len()).expect("field_inits len fits in u32");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: rep_a });
+        b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: rep_b });
+    }
     let lit = b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let p_a = b.local(p);
     let fa = b.field(p_a, "a");
@@ -4519,6 +4835,8 @@ mod promote;
 mod const_paths;
 mod target_intr;
 #[cfg(target_arch = "aarch64")]
+mod tbi;
+#[cfg(target_arch = "aarch64")]
 mod operators;
 #[cfg(target_arch = "aarch64")]
 mod arith_panics;
@@ -4566,3 +4884,4 @@ mod become_refusals;
 mod never_reads;
 mod track_caller;
 mod do_defer;
+mod mono_outline;

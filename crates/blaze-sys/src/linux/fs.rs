@@ -223,6 +223,18 @@ pub fn pread(fd: Fd, into: &mut [u8], at: u64) -> Result<usize, Errno> {
     })
 }
 
+/// `pread64` into an uninitialized slice: up to `into.len()` bytes from offset `at`; 0 at the
+/// end. Returns how many leading bytes the kernel initialized.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn pread_uninit(fd: Fd, into: &mut [core::mem::MaybeUninit<u8>], at: u64) -> Result<usize, Errno> {
+    // SAFETY: `into` is live writable memory of `into.len()` bytes; the kernel only writes up
+    // to `into.len()` bytes and never reads from it.
+    raw::check(unsafe {
+        raw::syscall4(nr::PREAD64, arg(fd), into.as_mut_ptr() as usize, into.len(), at as usize)
+    })
+}
+
 /// `write`: up to `bytes.len()` bytes at the descriptor's position (its end, for
 /// `O_APPEND`). It may write fewer than asked (the caller continues). Used by
 /// `Effect::Append`, and by the panic handler's one write to [`Fd::STDERR`].
@@ -514,7 +526,11 @@ impl FileHandle {
     pub fn new(handle_type: i32, bytes: &[u8]) -> Result<FileHandle, Errno> {
         let mut handle = FileHandle { handle_bytes: 0, handle_type, f_handle: [0; MAX_HANDLE_SZ] };
         let into = handle.f_handle.get_mut(..bytes.len()).ok_or(Errno::Overflow)?;
-        into.copy_from_slice(bytes);
+        let mut i = 0usize;
+        while let (Some(dst), Some(&src)) = (into.get_mut(i), bytes.get(i)) {
+            *dst = src;
+            i = i.wrapping_add(1);
+        }
         // At most MAX_HANDLE_SZ (checked above): the cut keeps it.
         handle.handle_bytes = bytes.len() as u32;
         Ok(handle)
@@ -870,6 +886,15 @@ pub struct Entries<'a> {
     left: &'a [u8],
 }
 
+impl<'a> Entries<'a> {
+    /// The number of bytes still unparsed in the `getdents64` buffer.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn len(self) -> usize {
+        self.left.len()
+    }
+}
+
 /// Where a `linux_dirent64`'s name starts: after `d_ino` (8), `d_off` (8), `d_reclen` (2) and
 /// `d_type` (1).
 const DIRENT_NAME: usize = 19;
@@ -891,7 +916,18 @@ impl<'a> Iterator for Entries<'a> {
         };
         let record = self.left.get(..reclen)?;
         let padded = record.get(DIRENT_NAME..)?;
-        let len = padded.iter().position(|&byte| byte == 0)?;
+        let mut len = 0usize;
+        let mut found = false;
+        while let Some(&byte) = padded.get(len) {
+            if byte == 0 {
+                found = true;
+                break;
+            }
+            len = len.saturating_add(1);
+        }
+        if !found {
+            return None;
+        }
         let name = padded.get(..len)?;
         self.left = self.left.get(reclen..)?;
         Some(Entry { ino, kind, name })
@@ -1126,6 +1162,7 @@ pub fn fchmod(fd: Fd, mode: u32) -> Result<(), Errno> {
 /// `fchmodat(dir, path, mode)`: the permission bits of the node `path` names (from `dir`,
 /// following a final link) set to `mode` (`0o7777` at most). For a node no `open` reaches: a
 /// bound `AF_UNIX` socket, whose open is [`Errno::Nxio`].
+/// replaces libc::syscall(libc::SYS_fchmodat) and libc::SYS_fchmodat
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn fchmodat(dir: Fd, path: Path<'_>, mode: u32) -> Result<(), Errno> {

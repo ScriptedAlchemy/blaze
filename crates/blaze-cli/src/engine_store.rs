@@ -29,7 +29,10 @@ const ENGINE_FORM: &str = "blaze-cli engine record form 3";
 
 /// The engine's tool of each kind, from the kinds' tools (home.rs `tools`).
 pub(crate) fn tools(kinds: &[Tool; blaze_drive::key::KINDS]) -> Tools {
-    Tools(kinds.map(|tool| Tool(ContentId::of(ENGINE_FORM, &tool.0.0))))
+    let mut tools = kinds.map(|tool| Tool(ContentId::of(ENGINE_FORM, &tool.0.0)));
+    let units = &mut tools[blaze_drive::Kind::Units.index()];
+    *units = Tool(ContentId::of("blaze-cli packed workspace units 1", &units.0.0));
+    Tools(tools)
 }
 
 const RECORD_FORM: &str = "blaze-cli engine record key 2";
@@ -53,6 +56,35 @@ pub(crate) fn record_key_from(key: Key, out: ContentId, reads: impl ExactSizeIte
     Key(h.finish())
 }
 
+/// Store key for a listed drive record whose `BDR4` header carries `parts` alongside its payload
+/// (e.g. `Stage::Heads` `Signature` records carrying their content-addressed `BSD1` sidecar key).
+/// Covers every `Part` so two records with different sidecar keys never collide under one key (rule 21).
+pub(crate) fn listed_record_key(key: Key, out: ContentId, reads: &[(Name, ContentId)], parts: &[Part], payload: &[u8]) -> Key {
+    let mut h = blaze_ids::Hasher::new("blaze-cli engine listed record key 1");
+    h.update(&key.0.0).update(&out.0).update(&(reads.len() as u64).to_le_bytes());
+    for (read, digest) in reads.iter() {
+        h.update(&[read.kind as u8]).update(&read.subject.0).update(&digest.0);
+    }
+    h.update(&(parts.len() as u64).to_le_bytes());
+    for part in parts.iter() {
+        h.update(&[part.name.kind as u8]).update(&part.name.subject.0);
+        match part.locate {
+            blaze_drive::Locate::Source(id) => {
+                h.update(&[0]).update(&id.0);
+            }
+            blaze_drive::Locate::File { edition } => {
+                h.update(&[1, edition]);
+            }
+            blaze_drive::Locate::Key(k) => {
+                h.update(&[2]).update(&k.0.0);
+            }
+        }
+        h.update(&part.place.to_le_bytes());
+    }
+    h.update(&(payload.len() as u64).to_le_bytes()).update(payload);
+    Key(h.finish())
+}
+
 /// One record a task of the merged phase made, to put under its task's key.
 pub(crate) struct Put<'r> {
     pub(crate) key: Key,
@@ -65,6 +97,9 @@ pub(crate) struct Put<'r> {
     /// The records the task made beside its own (a `CrateScope`'s expansion records,
     /// work.rs `Record::extras`), put right after it, in its namespace.
     pub(crate) extras: Option<&'r Extras>,
+    /// Non-expansion CAS sidecars owned by the task and pinned beside it via `index_beside`
+    /// (work.rs `Record::sidecars`), accounted separately from macro expansions (`ExtraLine`).
+    pub(crate) sidecars: &'r [(ContentId, blaze_own::Vec<u8, std::alloc::Global>)],
 }
 
 pub(crate) enum PutHead<'r> {
@@ -119,7 +154,23 @@ impl<'r> Listing<'r> {
 pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], stage: Stage, ledger: &mut Ledger, alloc: blaze_own::Alloc<'_>) -> Result<u32, CliError> {
     let cx = cx.span("engine: a phase's records put");
     puts.sort_unstable_by_key(|put| put.key);
+    let mut workspace = if stage == Stage::Units {
+        puts.iter().find(|put| put.name == Name::units()).map(|put| put.key)
+    } else {
+        None
+    };
+    let mut count = 0u32;
     for put in puts.iter() {
+        if put.name.kind == blaze_drive::Kind::Units && put.name != Name::units() {
+            // The root publishes every member slice, even when only some member rows enter.
+            if workspace != Some(put.key) {
+                if !store.contains(&cx, put.key)? {
+                    return Err(CliError::Text { what: "a member's Units task names a missing packed workspace record" });
+                }
+                workspace = Some(put.key);
+            }
+            continue;
+        }
         // The head (its name, reads, listing and the payload's length) and the payload as two
         // slices: the payload goes to the store from the buffer its task made it in, never joined.
         let built;
@@ -140,34 +191,54 @@ pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], 
             }
         };
         let parts = [head, put.payload];
+        // Strict bottom-up Merkle commit order: write every child expansion record and D189
+        // sidecar BEFORE writing the parent record and its `beside` index, so an interrupted run
+        // or a mid-loop `COMMIT_BYTES` flush can never commit a parent `CrateScope` record whose
+        // child expansion or sidecar records are absent from the store.
+        let extra_count = put.extras.map_or(0, |e| e.records.len());
+        let sidecar_count = put.sidecars.len();
+        let mut beside = std::vec::Vec::with_capacity_in(extra_count + sidecar_count, alloc);
+        if extra_count > 0 || sidecar_count > 0 || put.extras.is_some_and(|e| e.calls > 0) {
+            if let Some(extras) = put.extras {
+                let (mut written, mut skipped) = (0u32, 0u32);
+                for (key, bytes) in extras.records.iter() {
+                    if planted_missing(bytes) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let key = Key(*key);
+                    let put = store.put_record(&cx, key, blaze_keyed::kind::ReservedTag::Expansion.tag(), &parts, bytes)?;
+                    written += u32::from(put == blaze_keyed::store::Put::Written);
+                    ledger.put_extra(stage, key, bytes, put);
+                    beside.push(key);
+                }
+                // A planted skip is no row served: the same count is the rows a record held served.
+                ledger.extras_named(stage, extras.calls.saturating_sub(skipped), written, extras.bytes());
+            }
+            if !put.sidecars.is_empty() {
+                let mut held = 0usize;
+                for (key, bytes) in put.sidecars.iter() {
+                    let key = Key(*key);
+                    let put = store.put_record(&cx, key, blaze_keyed::kind::ReservedTag::Expansion.tag(), &parts, bytes)?;
+                    ledger.put_sidecar(stage, key, bytes, put);
+                    held += bytes.len();
+                    beside.push(key);
+                }
+                ledger.hold_result(stage, held);
+            }
+        }
         ledger.put(stage, put.key, &parts, put.payload.len());
         store.put_parts(&cx, put.key, &parts)?;
-        // Its extra records after it, in key order (sorted by their writer, expansion_records.rs
-        // `write`), each in its owner's namespace (`parts`).
-        if let Some(extras) = put.extras {
-            let (mut written, mut skipped) = (0u32, 0u32);
-            let mut beside = std::vec::Vec::with_capacity_in(extras.records.len(), alloc);
-            for (key, bytes) in extras.records.iter() {
-                if planted_missing(bytes) {
-                    skipped += 1;
-                    continue;
-                }
-                let key = Key(*key);
-                let put = store.put_record(&cx, key, blaze_keyed::kind::ReservedTag::Expansion.tag(), &parts, bytes)?;
-                written += u32::from(put == blaze_keyed::store::Put::Written);
-                ledger.put_extra(stage, key, bytes, put);
-                beside.push(key);
-            }
-            // Their keys filed beside their owner: a root naming the owner keeps them (store.rs
-            // `CommandStore::pin_through`).
-            if !beside.is_empty() {
-                store.index_beside(&cx, put.key, &beside)?;
-            }
-            // A planted skip is no row served: the same count is the rows a record held served.
-            ledger.extras_named(stage, extras.calls.saturating_sub(skipped), written, extras.bytes());
+        // Their keys filed beside their owner after both children and owner are in the store:
+        // a root naming the owner keeps them (store.rs `CommandStore::pin_through`).
+        if !beside.is_empty() {
+            beside.sort_unstable();
+            beside.dedup();
+            store.index_beside(&cx, put.key, &beside)?;
         }
+        count = count.saturating_add(1);
     }
-    Ok(u32::try_from(puts.len()).unwrap_or(u32::MAX))
+    Ok(count)
 }
 
 /// Why a stored outline could not be read back: the request stops, naming it (rule 3; a row
@@ -365,10 +436,11 @@ impl Ledger {
         self.seen_read = now;
     }
 
-    /// An extra record of `stage`'s task put under `key` after its owner ([`put_all`]), the
-    /// store's answer `put`: recorded for the order-independent test digest, written or not;
-    /// counted when written.
-    pub(crate) fn put_extra(&mut self, stage: Stage, key: Key, bytes: &[u8], put: blaze_keyed::store::Put) {
+    /// A non-expansion sidecar record (D189 CAS sidecars, `BSD1` semantic deps, `"BFR1"` resplit
+    /// sidecars) put alongside `stage`'s tasks: folded into the order-independent test digest and
+    /// subtracted from `stage`'s task-record arena copy count when newly written, without
+    /// polluting [`ExtraLine`] (which counts macro expansion records).
+    pub(crate) fn put_sidecar(&mut self, stage: Stage, key: Key, bytes: &[u8], put: blaze_keyed::store::Put) {
         #[cfg(test)]
         {
             let mut h = blaze_ids::Hasher::new(PUTS_DIGEST);
@@ -378,12 +450,30 @@ impl Ledger {
         #[cfg(not(test))]
         let _ = key;
         if put == blaze_keyed::store::Put::Written {
-            let line = &mut self.extras[stage.index()];
-            line.puts += 1;
-            line.bytes += bytes.len() as u64;
             let copies = &mut self.extra_copies[stage.index()];
             copies.0 += 1;
             copies.1 += (bytes.len().div_ceil(16).max(1) * 16) as u64;
+        }
+    }
+
+    /// `held` bytes of a task's sidecar buffers still held in its result until
+    /// [`Ledger::released`] (work.rs `Record::release_handed`).
+    pub(crate) fn hold_result(&mut self, stage: Stage, held: usize) {
+        if let Some(slot) = self.results.get_mut(stage.index()) {
+            *slot += u64::try_from(held).unwrap_or(0);
+        }
+    }
+
+    /// An extra record of `stage`'s task put under `key` after its owner ([`put_all`]), the
+    /// store's answer `put`: recorded for the order-independent test digest, written or not;
+    /// counted when written.
+    pub(crate) fn put_extra(&mut self, stage: Stage, key: Key, bytes: &[u8], put: blaze_keyed::store::Put) {
+        self.put_sidecar(stage, key, bytes, put);
+        if put == blaze_keyed::store::Put::Written
+            && let Some(line) = self.extras.get_mut(stage.index())
+        {
+            line.puts += 1;
+            line.bytes += u64::try_from(bytes.len()).unwrap_or(0);
         }
     }
 

@@ -14,6 +14,12 @@ use std::format;
 use std::vec::Vec as StdVec;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
+use blaze_cas::plain::Settings;
+use blaze_drive::{Kind, Tool};
+use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+use bstd::io::{Io, Limits, SimWorld};
+use bstd::mem::TASK_FRAME;
+use bstd::test::BUDGET;
 
 use super::*;
 
@@ -49,7 +55,7 @@ fn base_of(save: Save) -> Base {
     };
     // The root manifest moves with the layout: one root manifest a (workspace, layout).
     let root = id(0xC0 + save.workspace * 8 + save.layout);
-    Base { workspace: id(0x10 + save.workspace), lock, layout: id(0x80 + save.workspace * 8 + save.layout), root, pointer: Key(id(save.pointer)), seq: 0 }
+    Base { workspace: id(0x10 + save.workspace), lock, layout: id(0x80 + save.workspace * 8 + save.layout), root, pointer: Key(id(save.pointer)), qualifiers: RootQualifiers::default(), seq: 0 }
 }
 
 fn saves(tape: &Tape) -> StdVec<Save> {
@@ -134,13 +140,203 @@ fn control_one_pointer_for_the_home() {
     control(Config::cases(512), Keep::List, Keep::OnePointer, "starts from", run);
 }
 
+const SHARED_CHECKOUTS: [&str; 4] = ["dst_a", "dst_b", "dst_c", "dst_d"];
+
+struct SharedStore {
+    io: Io,
+    cx: bstd::Cx,
+    frame: &'static Frame,
+    heap: &'static blaze_own::Heap,
+}
+
+impl SharedStore {
+    fn new(seed: u64) -> Self {
+        let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let frame: &'static Frame = std::boxed::Box::leak(std::boxed::Box::new(
+            Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame"),
+        ));
+        Self { io, cx, frame, heap: blaze_own::testing::heap() }
+    }
+}
+
+fn shared_fixture_paths(store: &SharedStore) -> (
+    bstd::fs::Fs,
+    crate::store::Home,
+    blaze_own::SharedAlloc<'static>,
+    &'static Frame,
+) {
+    let fs = store.io.need_fs().expect("fs");
+    let home = crate::store::Home::of(
+        &store.cx,
+        &fs,
+        Some(crate::store::HomeRoot::UserHome("/h")),
+    )
+    .expect("home");
+    (fs, home, store.heap.shared(), store.frame)
+}
+
+fn shared_rows(frame: &Frame, manifest: &[u8], lock: &[u8]) -> Rows<'_> {
+    let mut rows = Rows::new_in(frame);
+    rows.workspace = Workspace::of_lock(lock, frame);
+    let arena = frame.arena();
+    let manifest_path = u32::try_from(rows.names.push(&arena, "Cargo.toml")).expect("path");
+    let lock_path = u32::try_from(rows.names.push(&arena, "Cargo.lock")).expect("path");
+    rows.rows.push(crate::sweep::Leaf {
+        kind: crate::sweep::LeafKind::Manifest,
+        flags: 0,
+        path: manifest_path,
+        stamp: None,
+        id: ContentId::of(crate::sweep::FILE_DOMAIN, manifest),
+    });
+    rows.rows.push(crate::sweep::Leaf {
+        kind: crate::sweep::LeafKind::Manifest,
+        flags: 0,
+        path: lock_path,
+        stamp: None,
+        id: ContentId::of(crate::sweep::FILE_DOMAIN, lock),
+    });
+    rows
+}
+
+fn shared_kept(alloc: SharedAlloc<'static>, tools: &Tools) -> Kept<'static> {
+    let mut cold = Kept::new_in(alloc);
+    cold.answer.serial = Gen(1);
+    let file = Name::new(Kind::FileItems, ContentId::of("dst file", b"lib.rs"));
+    let task = Name::new(Kind::BodyCheck, ContentId::of("dst body", b"f"));
+    let src = ContentId::of("dst src", b"v1");
+    cold.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task);
+    cold.answer.rows.insert(task, Row {
+        key: tools.key(task, &src),
+        phase: Phase::new(Stage::Bodies, 0),
+        file,
+        source: src,
+        out: blaze_drive::key::content_key(b"dst payload").0,
+        serial: Gen(1),
+        defines: blaze_own::Vec::new_in(alloc),
+        reads: blaze_own::Vec::new_in(alloc),
+        by_cell: blaze_own::Vec::new_in(alloc),
+        findings: 0,
+        inline: false,
+        failed: false,
+    });
+    cold.causes.insert(task, (Gen(1), Cause::New));
+    cold
+}
+
+/// Real-store rule 43 DST. The model is intentionally just live checkout root references; the
+/// assertions call production save/adopt/clean/open, so deleting the reference scan fails it.
+fn run_shared_store(tape: &Tape, plant: BasePlant) -> Result<(), Broke> {
+    BASE_PLANT.set(plant);
+    let store = SharedStore::new(tape.below(1000, "store seed") + 1);
+    let (fs, home, alloc, frame) = shared_fixture_paths(&store);
+    let clock = store.io.need_clock().expect("clock");
+    let err = store.io.need_err().expect("err");
+    let heap_alloc = store.heap.alloc();
+    let lent = home
+        .open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 831 }, heap_alloc)
+        .expect("store");
+    let erased = blaze_own::Erased::new(frame);
+    let mut command = CommandStore::new(&store.cx, &lent, false, 0, None, clock.clone(), &err, erased.handle())
+        .expect("command store");
+    let tools = Tools([Tool(ContentId([11; 32])); blaze_drive::key::KINDS]);
+    let toolchain = blaze_toolchain::ToolchainId([4; 32]);
+    let manifest = b"[package]\nname = \"dst\"\nversion = \"0.1.0\"\n";
+    let lock = b"version = 4\n\n[[package]]\nname = \"dst\"\nversion = \"0.1.0\"\n";
+    for name in SHARED_CHECKOUTS {
+        let dir = fs.open_dir(&store.cx, &bstd::path::Path::new(name).expect("path")).expect("dir");
+        dir.publish(&store.cx, &bstd::path::Path::new("Cargo.toml").expect("p"), bstd::fs::Content::bytes(manifest), bstd::fs::Durable::No).expect("manifest");
+        dir.publish(&store.cx, &bstd::path::Path::new("Cargo.lock").expect("p"), bstd::fs::Content::bytes(lock), bstd::fs::Durable::No).expect("lock");
+    }
+    let payload = blaze_drive::key::content_key(b"dst payload");
+    command.put(&store.cx, payload, b"dst payload").expect("payload");
+    let lines = crate::engine_lines::Lines::new_in(alloc).record();
+    let qualifiers = RootQualifiers::default();
+    let rows = shared_rows(frame, manifest, lock);
+    let mut held: [StdVec<Key>; 4] = std::array::from_fn(|_| StdVec::new());
+    let mut published: Option<Key> = None;
+
+    let events = 12 + tape.below(8, "extra shared events");
+    for step in 0..events {
+        let op = if step < 4 { u8::try_from(step).unwrap() } else { tape.below(4, "publish/adopt/clean/open") };
+        let who = if step < 4 { [0usize, 1, 1, 2][step] } else { usize::try_from(tape.below(4, "checkout")).expect("bounds") };
+        let name = SHARED_CHECKOUTS[who];
+        match op {
+            0 => {
+                let journal = crate::journal_sweep::take(&store.cx, &fs, &fs.open_dir(&store.cx, &bstd::path::Path::new(name).unwrap()).unwrap(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+                let kept = shared_kept(alloc, &tools);
+                let saved = save_edit(
+                    &store.cx, &mut command, &lent, root_name(name, frame).as_str(), toolchain,
+                    crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
+                    &tools, &kept, (Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false }, NO_CALLER_GRANT),
+                    (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+                    (None, core::num::NonZeroU32::MIN),
+                    SaveBase::KeepWith { aux: BaseAux::default(), qualifiers },
+                ).expect("publish");
+                lent.commit().expect("commit publish");
+                published = Some(saved.pointer_key);
+                if !held[who].contains(&saved.pointer_key) { held[who].push(saved.pointer_key); }
+            }
+            1 => {
+                let Some(pointer_key) = published else { continue };
+                let dir = fs.open_dir(&store.cx, &bstd::path::Path::new(name).unwrap()).expect("dir");
+                let loaded = open_base_for_tools(&store.cx, &mut command, &lent, &dir, &tools, qualifiers, None, true, alloc, frame)
+                    .expect("open for adopt");
+                let Some(loaded) = loaded else { continue };
+                let journal = crate::journal_sweep::take(&store.cx, &fs, &dir, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+                let adopted = adopt_certified(&store.cx, &mut command, &lent, root_name(name, frame).as_str(), &loaded.pointer, &loaded.root, loaded.aux, &rows, &journal, alloc, frame).expect("adopt");
+                lent.commit().expect("commit adopt");
+                if let Some(new_key) = adopted {
+                    if !held[who].contains(&new_key) { held[who].push(new_key); }
+                }
+                if !held[who].contains(&pointer_key) { held[who].push(pointer_key); }
+            }
+            2 => {
+                unroot_checkout(&lent, name, frame).expect("clean");
+                lent.commit().expect("commit clean");
+                held[who].clear();
+            }
+            _ => {
+                let dir = fs.open_dir(&store.cx, &bstd::path::Path::new(name).unwrap()).expect("dir");
+                let opened = open_base_for_tools(&store.cx, &mut command, &lent, &dir, &tools, qualifiers, None, true, alloc, frame)
+                    .expect("open");
+                let live = held.iter().any(|refs| published.is_some_and(|p| refs.contains(&p)));
+                if live && opened.is_none() {
+                    return Err(Broke::Oracle("shared pointer survives adoption and cleaning but open_base_for_tools returned None".into()));
+                }
+                if !live && opened.is_some() {
+                    return Err(Broke::Oracle("cleaned-only pointer remained openable".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn real_store_shared_cleanup_keeps_base_while_another_checkout_holds_pointer() {
+    check(Config::cases(64), |tape| run_shared_store(tape, BasePlant::None));
+}
+
+#[test]
+fn control_real_store_pointer_only_cleanup_is_caught() {
+    control(
+        Config::cases(64),
+        BasePlant::None,
+        BasePlant::PointerOnlyRemoval,
+        "shared pointer survives adoption and cleaning",
+        run_shared_store,
+    );
+}
+
+
 /// The pick: the newest of the workspace and lock, else the workspace's newest, never another
 /// workspace's, and none for a workspace with no entry.
 #[test]
 fn the_pick_is_by_lock_then_workspace() {
     let frame = test_frame();
     let a = Workspace { id: id(1) };
-    let entry = |workspace: u8, lock: ContentId, pointer: u8| Base { workspace: id(workspace), lock, layout: id(pointer), root: id(0x60 + pointer), pointer: Key(id(pointer)), seq: 0 };
+    let entry = |workspace: u8, lock: ContentId, pointer: u8| Base { workspace: id(workspace), lock, layout: id(pointer), root: id(0x60 + pointer), pointer: Key(id(pointer)), qualifiers: RootQualifiers::default(), seq: 0 };
     let mut bases = blaze_own::Vec::new_in(&frame);
     for base in [entry(1, id(7), 10), entry(1, id(8), 11), entry(2, id(7), 12)] {
         bases = with_base(&bases, base, &frame);
@@ -152,6 +348,37 @@ fn the_pick_is_by_lock_then_workspace() {
     assert_eq!(pick_by_root(&bases, id(0x60 + 10)).map(|it| it.pointer), Some(Key(id(10))), "no lock on disk: the entry of its root manifest");
     assert_eq!(pick_by_root(&bases, id(0x60 + 99)), None, "a root manifest no entry has: none");
     assert_eq!(pick_by_root(&bases, NO_ROOT), None, "no root manifest: never a zero-root match");
+}
+
+#[test]
+fn qualifier_distinct_saves_survive_in_one_workspace_layout() {
+    let frame = test_frame();
+    let make = |features: u8, target: u8, pointer: u8| Base {
+        workspace: id(1),
+        lock: id(2),
+        layout: id(3),
+        root: id(7),
+        pointer: Key(id(pointer)),
+        qualifiers: RootQualifiers { features: id(features), target: id(target) },
+        seq: 0,
+    };
+
+    let default_host = make(0x10, 0x20, 10);
+    let no_default_host = make(0x11, 0x20, 11);
+    let default_cross = make(0x10, 0x21, 12);
+
+    let mut bases = blaze_own::Vec::new_in(&frame);
+    for base in [default_host, no_default_host, default_cross] {
+        bases = with_base(&bases, base, &frame);
+    }
+
+    assert_eq!(bases.len(), 3, "qualifier-only changes must not replace the same workspace/layout slot");
+    assert!(bases.iter().any(|it| it.pointer == Key(id(10))));
+    assert!(bases.iter().any(|it| it.pointer == Key(id(11))));
+    assert!(bases.iter().any(|it| it.pointer == Key(id(12))));
+
+    let round_trip = decode_bases(&encode_bases(&bases, &frame), &frame).expect("BEB3 round trip");
+    assert_eq!(round_trip.as_slice(), bases.as_slice());
 }
 
 /// The identity: path packages' names only, in any order, any version; a fetched package
@@ -180,8 +407,9 @@ fn a_workspace_is_its_path_packages_names() {
 fn a_record_of_another_form_is_refused() {
     let frame = test_frame();
     let one = [
-        Base { workspace: id(1), lock: id(2), layout: id(3), root: id(7), pointer: Key(id(4)), seq: 1 },
-        Base { workspace: id(1), lock: id(2), layout: id(5), root: id(8), pointer: Key(id(6)), seq: 0 },
+        // The first entry carries non-default witnesses so the round trip covers both fields.
+        Base { workspace: id(1), lock: id(2), layout: id(3), root: id(7), pointer: Key(id(4)), qualifiers: RootQualifiers { features: id(9), target: id(10) }, seq: 1 },
+        Base { workspace: id(1), lock: id(2), layout: id(5), root: id(8), pointer: Key(id(6)), qualifiers: RootQualifiers::default(), seq: 0 },
     ];
     let bytes = encode_bases(&one, &frame);
     assert_eq!(decode_bases(&bytes, &frame).map(|it| StdVec::from(it.as_slice())), Some(StdVec::from(one)));
@@ -202,6 +430,7 @@ fn candidate_bases_orders_by_lock_then_workspace_then_root_without_duplicates() 
         layout: id(layout),
         root: id(root),
         pointer: Key(id(ptr)),
+        qualifiers: RootQualifiers::default(),
         seq: 0,
     };
     let mut bases = blaze_own::Vec::new_in(&frame);

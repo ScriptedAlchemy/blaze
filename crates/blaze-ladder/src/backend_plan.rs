@@ -11,8 +11,6 @@ use crate::code_records::{CodeKey, StoreError};
 
 mod fold;
 pub mod execute;
-#[cfg(feature = "llvm")]
-pub mod native;
 pub use fold::{Constant, Fold, Mask, Member, Parameter};
 
 const UNIT_DOMAIN: &str = "blaze-ladder backend unit 1";

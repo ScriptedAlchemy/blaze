@@ -3,9 +3,7 @@
 //! by fn-pointer coercion, and the status macros on every low word. Deleted with the `libc`
 //! dev-dependency (D180).
 
-#[cfg(target_os = "macos")]
-use core::ffi::c_char;
-use core::ffi::c_int;
+use core::ffi::{c_char, c_int};
 use core::mem::offset_of;
 
 use super::*;
@@ -60,10 +58,17 @@ fn the_layouts_are_libcs() {
         same_shape!(attrlist, libc::attrlist);
         same_offsets!(attrlist, libc::attrlist, bitmapcount, reserved, commonattr, volattr, dirattr, fileattr, forkattr);
         same_shape!(fstore_t, libc::fstore_t);
-        same_offsets!(fstore_t, libc::fstore_t, fst_flags, fst_posmode, fst_offset, fst_length, fst_bytesalloc);
-        // libc's `radvisory` is unpacked (16 bytes); the header packs it to 4 (12 bytes), and
+        assert_eq!(offset_of!(fstore_t, flags), offset_of!(libc::fstore_t, fst_flags));
+        assert_eq!(offset_of!(fstore_t, posmode), offset_of!(libc::fstore_t, fst_posmode));
+        assert_eq!(offset_of!(fstore_t, offset), offset_of!(libc::fstore_t, fst_offset));
+        assert_eq!(offset_of!(fstore_t, length), offset_of!(libc::fstore_t, fst_length));
+        assert_eq!(offset_of!(fstore_t, bytes_alloc), offset_of!(libc::fstore_t, fst_bytesalloc));
+        // libc's `radvisory` is unpacked (16 bytes); ours packs it to 4 (12 bytes), and
         // the kernel reads the two fields at these offsets either way.
-        same_offsets!(radvisory, libc::radvisory, ra_offset, ra_count);
+        assert_eq!(size_of::<radvisory>(), 12);
+        assert_eq!(align_of::<radvisory>(), 4);
+        assert_eq!(offset_of!(radvisory, offset), offset_of!(libc::radvisory, ra_offset));
+        assert_eq!(offset_of!(radvisory, count), offset_of!(libc::radvisory, ra_count));
         assert_eq!(size_of::<posix_spawnattr_t>(), size_of::<libc::posix_spawnattr_t>());
         assert_eq!(size_of::<posix_spawn_file_actions_t>(), size_of::<libc::posix_spawn_file_actions_t>());
     }
@@ -102,6 +107,7 @@ fn the_constants_are_libcs() {
         UnmountFlags::FORCE.bits() => libc::MNT_FORCE, UnmountFlags::DETACH.bits() => libc::MNT_DETACH,
         UnmountFlags::EXPIRE.bits() => libc::MNT_EXPIRE, UnmountFlags::NO_FOLLOW.bits() => libc::UMOUNT_NOFOLLOW,
         XattrFlags::CREATE.bits() => libc::XATTR_CREATE, XattrFlags::REPLACE.bits() => libc::XATTR_REPLACE,
+        RenameFlags::EXCL.bits() => libc::RENAME_NOREPLACE, RenameFlags::SWAP.bits() => libc::RENAME_EXCHANGE,
         AT_NULL => libc::AT_NULL,
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -138,6 +144,7 @@ fn the_constants_are_libcs() {
         QOS_CLASS_BACKGROUND => libc::qos_class_t::QOS_CLASS_BACKGROUND,
         QOS_CLASS_UNSPECIFIED => libc::qos_class_t::QOS_CLASS_UNSPECIFIED,
         XATTR_CREATE => libc::XATTR_CREATE, XATTR_REPLACE => libc::XATTR_REPLACE,
+        RenameFlags::SWAP.bits() => libc::RENAME_SWAP, RenameFlags::EXCL.bits() => libc::RENAME_EXCL,
     }
 }
 
@@ -242,6 +249,14 @@ fn the_signatures_are_libcs() {
     let _: unsafe extern "C" fn(*const c_char, *const c_char, u32) -> c_int = clonefile;
     let _: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int = removexattr;
     let _: unsafe extern "C" fn(*mut posix_spawn_file_actions_t, c_int, c_int) -> c_int = posix_spawn_file_actions_adddup2;
+    let _: [unsafe extern "C" fn(*const c_char) -> c_int; 2] = [unsetenv, libc::unsetenv];
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_signatures_are_libcs() {
+    let _: [unsafe extern "C" fn(*const c_char) -> *mut c_char; 2] = [getenv, libc::getenv];
+    let _: [unsafe extern "C" fn(*const c_char) -> c_int; 2] = [unsetenv, libc::unsetenv];
 }
 
 /// The kernel's calls answer what glibc's do: the nice value (glibc converts the kernel's

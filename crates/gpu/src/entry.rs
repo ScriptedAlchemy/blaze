@@ -102,6 +102,8 @@ pub enum Kind {
     Storage { stride: u32 },
     /// A sampled 2D texture of four floats (`Texture2D<float4>`).
     Texture2d,
+    /// A write-only 2D storage texture of four floats (`texture2d<float, access::write>` / `texture_storage_2d`).
+    Texture2dWrite,
     /// A sampler (`SamplerState`).
     Sampler,
     /// The thread's identity, into a kernel (`SV_DispatchThreadID`, `SV_GroupThreadID`,
@@ -150,6 +152,133 @@ impl Slot {
     pub const fn index(self) -> usize {
         self.index as usize
     }
+}
+
+/// Access marker for a read-only uniform/constant buffer (`&T`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UniformAccess;
+
+/// Access marker for a read-only storage buffer (`&[T]`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOnly;
+
+/// Access marker for a read-write storage buffer (`&RawOut<T>`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadWrite;
+
+/// Access marker for a top-level ray-tracing acceleration structure (`&Tlas`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TlasAccess;
+
+/// Access marker for a sampled/readable 2D texture (`&Texture2d`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextureRead;
+
+/// Access marker for a writable 2D storage texture (`&Texture2dWrite`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextureWrite;
+
+/// Access marker for a texture sampler (`&Sampler`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SamplerAccess;
+
+/// A statically typed binding slot carrying the bound resource's element/resource type `T` and its
+/// access mode `A` (e.g. [`UniformAccess`], [`ReadOnly`], [`ReadWrite`], [`TlasAccess`],
+/// [`TextureRead`], [`TextureWrite`], [`SamplerAccess`]).
+///
+/// Generated inside `pub mod typed` for every `#[gpu::kernel]`, `#[gpu::vertex]`, and
+/// `#[gpu::fragment]` entry point so host encoders enforce element types and access modes at
+/// compile time.
+pub struct TypedSlot<T: ?Sized, A> {
+    slot: Slot,
+    _marker: PhantomData<fn() -> (*const T, A)>,
+}
+
+impl<T: ?Sized, A> Copy for TypedSlot<T, A> {}
+
+impl<T: ?Sized, A> Clone for TypedSlot<T, A> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized, A> core::fmt::Debug for TypedSlot<T, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TypedSlot").field("slot", &self.slot).finish()
+    }
+}
+
+impl<T: ?Sized, A> PartialEq for TypedSlot<T, A> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot
+    }
+}
+
+impl<T: ?Sized, A> Eq for TypedSlot<T, A> {}
+
+impl<T: ?Sized, A> TypedSlot<T, A> {
+    /// Wraps a raw [`Slot`] with compile-time element type `T` and access marker `A`.
+    #[inline]
+    pub const fn new(slot: Slot) -> Self {
+        Self { slot, _marker: PhantomData }
+    }
+
+    /// The underlying untyped [`Slot`].
+    #[inline]
+    pub const fn slot(self) -> Slot {
+        self.slot
+    }
+
+    /// The slot index, for an API that takes a `usize` (Metal's `atIndex:`).
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.slot.index()
+    }
+}
+
+/// Maps a GPU resource pointee type (`T: Pod`, `[T]`, [`RawOut<T>`], [`crate::ray::Tlas`],
+/// [`Texture2d`], [`Texture2dWrite`], [`Sampler`]) to its compile-time [`TypedSlot`] element type
+/// and access marker.
+pub trait ResourceParam {
+    type Elem: ?Sized;
+    type Access;
+}
+
+impl<T: Pod> ResourceParam for T {
+    type Elem = T;
+    type Access = UniformAccess;
+}
+
+impl<T: Pod> ResourceParam for [T] {
+    type Elem = [T];
+    type Access = ReadOnly;
+}
+
+impl<T: Pod> ResourceParam for RawOut<T> {
+    type Elem = [T];
+    type Access = ReadWrite;
+}
+
+impl ResourceParam for crate::ray::Tlas {
+    type Elem = crate::ray::Tlas;
+    type Access = TlasAccess;
+}
+
+impl ResourceParam for Texture2d {
+    type Elem = Texture2d;
+    type Access = TextureRead;
+}
+
+impl ResourceParam for Texture2dWrite {
+    type Elem = Texture2dWrite;
+    type Access = TextureWrite;
+}
+
+impl ResourceParam for Sampler {
+    type Elem = Sampler;
+    type Access = SamplerAccess;
 }
 
 /// One parameter: its name in the Rust signature, its kind and its slot.
@@ -265,6 +394,9 @@ pub const fn check(e: &EntryDesc) {
             (Stage::Vertex | Stage::Fragment, Kind::RawOut { .. }) => {
                 panic!("only a kernel (#[gpu::kernel]) writes a RawOut: a graphics stage's writes are its outputs")
             }
+            (Stage::Vertex | Stage::Fragment, Kind::Texture2dWrite) => {
+                panic!("only a kernel (#[gpu::kernel]) writes a Texture2dWrite: a graphics stage's writes are its outputs")
+            }
             _ => {}
         }
         i += 1;
@@ -331,7 +463,7 @@ pub const fn layout<const N: usize>(names: [&'static str; N], kinds: [Kind; N]) 
                 assert!(buffers <= MAX_BUFFERS, "an entry point binds more buffers than Metal's 31");
                 Slot { table: Table::Buffer, index: buffers - 1 }
             }
-            Kind::Texture2d => {
+            Kind::Texture2d | Kind::Texture2dWrite => {
                 textures += 1;
                 assert!(textures <= MAX_TEXTURES, "an entry point binds more textures than Metal's 31");
                 Slot { table: Table::Texture, index: textures - 1 }
@@ -434,71 +566,15 @@ pub trait Output {
     const OUT: Out;
 }
 
-/// Plain old data: any bit pattern of its size is a value and it has no padding, so the host may
-/// write its bytes into a buffer and the device read them back (`#[derive(gpu::Pod)]`, which
-/// checks the fields and the padding).
-///
-/// # Safety
-///
-/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and `Self` has no padding.
-pub unsafe trait Pod: Copy + 'static {
-    /// Views `self` as its exact byte representation (zero copy, no uninitialized padding).
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        let ptr = (&raw const *self).cast::<u8>();
-        let len = core::mem::size_of::<Self>();
-        // SAFETY: `Self: Pod` has no padding, so all `size_of::<Self>()` bytes starting at `ptr`
-        // are initialized and valid for reading for the lifetime of `&self`.
-        unsafe { core::slice::from_raw_parts(ptr, len) }
-    }
-
-    /// Views `self` as a mutable byte slice.
-    #[inline]
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = (&raw mut *self).cast::<u8>();
-        let len = core::mem::size_of::<Self>();
-        // SAFETY: `Self: Pod` accepts every bit pattern and has no padding, so mutating any byte
-        // within `size_of::<Self>()` preserves validity of `Self`.
-        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
-    }
-
-    /// Zero-copy borrows `bytes` as `&Self` if its length equals `size_of::<Self>()` and its
-    /// pointer meets `align_of::<Self>()`.
-    #[inline]
-    fn from_bytes(bytes: &[u8]) -> Option<&Self> {
-        if bytes.len() != core::mem::size_of::<Self>() {
-            return None;
-        }
-        let ptr = bytes.as_ptr().cast::<Self>();
-        if !ptr.is_aligned() {
-            return None;
-        }
-        // SAFETY: `bytes.len() == size_of::<Self>()`, `ptr` is aligned to `align_of::<Self>()`,
-        // all bytes are initialized, and `Self: Pod` allows any bit pattern.
-        Some(unsafe { &*ptr })
-    }
-
-    /// Copies a `Self` from `bytes` (alignment-independent) if `bytes.len() == size_of::<Self>()`.
-    #[inline]
-    fn from_bytes_copy(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != core::mem::size_of::<Self>() {
-            return None;
-        }
-        let ptr = bytes.as_ptr().cast::<Self>();
-        // SAFETY: `bytes.len() == size_of::<Self>()` and `Self: Pod` accepts every bit pattern.
-        Some(unsafe { core::ptr::read_unaligned(ptr) })
-    }
-}
+pub use blaze_silicon::abi::Pod;
 
 macro_rules! pod {
     ($($t:ty),+) => {$(
-        // SAFETY: a plain number or a `#[repr(C)]` struct of plain numbers of one size, so no padding.
+        // SAFETY: a `#[repr(C)]` vector/matrix struct of plain `Pod` numbers of one size, so no padding.
         unsafe impl Pod for $t {}
     )+};
 }
-pod!(f32, u32, i32, Vec2, Vec3, Vec4, UVec2, UVec3, UVec4, IVec2, IVec3, IVec4, Mat2, Mat3, Mat4);
-// SAFETY: an array of `Pod` has no padding between its elements and every bit pattern is a value.
-unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
+pod!(Vec2, Vec3, Vec4, UVec2, UVec3, UVec4, IVec2, IVec3, IVec4, Mat2, Mat3, Mat4);
 
 /// A value that crosses an interface by itself: its [`ValueTy`].
 pub trait Value: Copy {
@@ -614,6 +690,37 @@ impl Thread {
     #[inline]
     pub const fn local_index(&self, threads: UVec3) -> usize {
         ((self.local.z * threads.y + self.local.y) * threads.x + self.local.x) as usize
+    }
+
+    /// The workgroup's position in the grid (`SV_GroupID`), statically typed as
+    /// workgroup-[`crate::spmd::Uniform`].
+    #[inline]
+    pub const fn workgroup_id_uniform(&self) -> crate::spmd::Uniform<UVec3> {
+        crate::spmd::Uniform::from_raw(self.group)
+    }
+
+    /// The subgroup/warp index within the workgroup, statically typed as
+    /// [`crate::spmd::SubgroupUniform`].
+    ///
+    /// Lowers to the hardware subgroup-ID built-in on device; on the CPU oracle, derives the
+    /// 32-lane subgroup index `self.local.x / 32`.
+    #[inline]
+    pub const fn subgroup_id_uniform(&self) -> crate::spmd::SubgroupUniform<u32> {
+        crate::spmd::SubgroupUniform::from_raw(self.local.x / 32)
+    }
+
+    /// The thread's global grid position (`SV_DispatchThreadID`), statically typed as per-lane
+    /// [`crate::spmd::Varying`].
+    #[inline]
+    pub const fn global_varying(&self) -> crate::spmd::Varying<UVec3> {
+        crate::spmd::Varying::from_raw(self.global)
+    }
+
+    /// The thread's workgroup-local position (`SV_GroupThreadID`), statically typed as per-lane
+    /// [`crate::spmd::Varying`].
+    #[inline]
+    pub const fn local_varying(&self) -> crate::spmd::Varying<UVec3> {
+        crate::spmd::Varying::from_raw(self.local)
     }
 }
 
@@ -899,6 +1006,18 @@ impl Texture2d {
         let all = unsafe { core::slice::from_raw_parts(self.ptr, self.len) };
         (w, h, &all[offset..offset + count])
     }
+
+    /// Loads the unfiltered texel at mip 0 for unsigned pixel coordinate `coord` (returns
+    /// `Vec4::splat(0.0)` out of bounds).
+    /// Lowers to `tex.read(uint2(coord))` in MSL and `textureLoad(tex, coord, 0)` in WGSL.
+    #[inline]
+    pub fn load_texel(&self, coord: UVec2) -> Vec4 {
+        let (w, h, data) = self.mip_slice(0);
+        if coord.x >= w || coord.y >= h {
+            return Vec4::splat(0.0);
+        }
+        data[(coord.y as usize) * (w as usize) + (coord.x as usize)]
+    }
 }
 
 /// Total number of texels required for a 2D mip chain of `mip_levels` starting at `width × height`.
@@ -918,6 +1037,77 @@ pub const fn mip_chain_texels(width: u32, height: u32, mip_levels: u32) -> usize
 
 impl Param for &Texture2d {
     const KIND: Kind = Kind::Texture2d;
+}
+
+/// A writable 2D RGBA32F storage texture (`texture2d<float, access::write>` in Metal,
+/// `texture_storage_2d<rgba8unorm, write>` in WGSL).
+///
+/// Compute kernels write directly into swapchain drawables or offscreen textures via
+/// [`Texture2dWrite::store`] with zero intermediate blit pass.
+pub struct Texture2dWrite {
+    width: u32,
+    height: u32,
+    ptr: *mut Vec4,
+    len: usize,
+}
+
+/// Lifetime-bound host handle owning a mutable slice-backed [`Texture2dWrite`].
+pub struct HostTexture2dWrite<'a> {
+    inner: Texture2dWrite,
+    _borrow: PhantomData<&'a mut [Vec4]>,
+}
+
+// SAFETY: `HostTexture2dWrite` uniquely borrows `&'a mut [Vec4]` for host CPU execution.
+unsafe impl Send for HostTexture2dWrite<'_> {}
+// SAFETY: Compute threads write disjoint pixel coordinates; `Texture2dWrite::store` bounds-checks.
+unsafe impl Sync for HostTexture2dWrite<'_> {}
+
+impl Deref for HostTexture2dWrite<'_> {
+    type Target = Texture2dWrite;
+    #[inline]
+    fn deref(&self) -> &Texture2dWrite {
+        &self.inner
+    }
+}
+
+impl Texture2dWrite {
+    /// Constructs a host writable 2D texture over a caller-owned row-major `pixels` slice.
+    pub fn from_rgba32f_mut(width: u32, height: u32, pixels: &mut [Vec4]) -> HostTexture2dWrite<'_> {
+        let needed = (width as usize).saturating_mul(height as usize);
+        assert!(width > 0 && height > 0, "Texture2dWrite dimensions must be non-zero");
+        assert!(
+            pixels.len() >= needed,
+            "Texture2dWrite pixel slice too small: need {needed} texels, got {}",
+            pixels.len()
+        );
+        HostTexture2dWrite {
+            inner: Texture2dWrite {
+                width,
+                height,
+                ptr: pixels.as_mut_ptr(),
+                len: needed,
+            },
+            _borrow: PhantomData,
+        }
+    }
+
+    /// Writes `color` to pixel coordinate `coord` (bounds-checked no-op if out of bounds).
+    /// Lowers to `tex.write(color, coord)` in MSL and `textureStore(tex, coord, color)` in WGSL.
+    #[inline]
+    pub fn store(&self, coord: UVec2, color: Vec4) {
+        if coord.x < self.width && coord.y < self.height {
+            let idx = (coord.y as usize) * (self.width as usize) + (coord.x as usize);
+            if idx < self.len {
+                // SAFETY: `idx < self.len` and `self.ptr` points to a live mutable slice of `self.len` `Vec4`s;
+                // compute invocations write disjoint pixel coordinates.
+                unsafe { self.ptr.add(idx).write(color) };
+            }
+        }
+    }
+}
+
+impl Param for &Texture2dWrite {
+    const KIND: Kind = Kind::Texture2dWrite;
 }
 
 impl Param for &Sampler {

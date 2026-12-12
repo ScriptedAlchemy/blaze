@@ -303,10 +303,21 @@ mod arch {
 
     impl Stack {
         pub(super) fn new(size: usize, entry: usize, arg: *mut u8) -> Stack {
-            #[cfg(target_os = "linux")]
-            let page = blaze_sys::facts::Aux::from_proc().map_or(4096, |aux| aux.page_size());
             #[cfg(target_os = "macos")]
-            let page = blaze_sys::facts::Aux::from_system().map_or(4096, |aux| aux.page_size());
+            let page = blaze_sys::facts::Aux::from_system()
+                .unwrap_or_else(|error| panic!("blaze-check: reading page size: {error}"))
+                .page_size();
+            #[cfg(target_os = "linux")]
+            let has_get_auxv = match blaze_sys::linux::auxv::prctl_get_auxv(&mut []) {
+                Ok(_) => Ok(true),
+                Err(blaze_sys::Errno::Inval) => Ok(false),
+                Err(errno) => Err(blaze_sys::facts::AuxError::Prctl(errno)),
+            };
+            #[cfg(target_os = "linux")]
+            let page = has_get_auxv
+                .and_then(blaze_sys::facts::Aux::for_top_level)
+                .unwrap_or_else(|error| panic!("blaze-check: reading page size: {error}"))
+                .page_size();
             let len = size.max(64 << 10).next_multiple_of(page) + page;
             // SAFETY: this asks for a fresh private anonymous mapping at a kernel-chosen
             // address, and no references into the range exist before this call.
