@@ -6,7 +6,7 @@
  *
  *   /          the home page (the intro), or install.sh for a client that doesn't ask for HTML (curl, wget) and is
  *              no link preview's fetcher
- *   /usage     a 301 to /start: its content moved into lesson 1
+ *   /usage, /start, /learn and retired updates redirect to the home page. Archived updates remain static pages.
  *   /e         POST: an analytics event batch from client/lib/track.ts, stored in the EVENTS bucket (worker/events.ts)
  *   /e/export  GET with the EVENTS_TOKEN: a day's stored batches as ndjson, for scripts/events.ts
  *   /latest.json   blaze's newest releases and its yanked ones, from the RELEASES bucket (docs/release.md), which
@@ -16,6 +16,7 @@
  * worker/experiments.ts) are written in by HTMLRewriter, so it is private to the browser. Every other page is static.
  * Anything else is dist/ (built by `bun gen/build.ts`) through the ASSETS binding, with the headers `assetHeaders` adds (Workers does not apply a `_headers` file to what a worker returns), a range of it when one is asked (`ranged`: video).
  */
+import { updates } from '../.gen/build.json';
 import { EXPERIMENTS_TAG, cryptoRandom, homeVariant, rewriteHome } from './ab';
 import { BASE, enter, isLocal, outer } from './base';
 import type { Env } from './env';
@@ -33,8 +34,7 @@ async function route(request: Request, env: Env): Promise<Response> {
 		p === '/start/' ||
 		p === '/learn' ||
 		p.startsWith('/learn/') ||
-		p === '/updates' ||
-		p.startsWith('/updates/')
+		((p === '/updates' || p.startsWith('/updates/')) && !updates.includes(p.replace(/\/$/, '')))
 	) {
 		return new Response(null, { status: 301, headers: { location: `${outer('/')}${url.search}`, 'cache-control': 'public, max-age=3600' } });
 	}
