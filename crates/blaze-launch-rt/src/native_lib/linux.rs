@@ -5,7 +5,8 @@
 use core::ffi::{c_int, c_void};
 
 use blaze_launch::wire::RecordId;
-use libc::{Elf64_Half, PT_TLS, dl_iterate_phdr, dl_phdr_info};
+use blaze_sys::facts::PT_TLS;
+use blaze_sys::posix::thread::{dl_iterate_phdr, dl_phdr_info};
 
 use super::{NativeError, ThreadData};
 
@@ -19,7 +20,7 @@ struct Find {
 unsafe extern "C" fn visit(info: *mut dl_phdr_info, size: usize, data: *mut c_void) -> c_int {
     // The four original dl_phdr_info fields, present since this API was introduced. Later
     // libc versions append fields; none is read here.
-    if size < core::mem::offset_of!(dl_phdr_info, dlpi_phnum) + size_of::<Elf64_Half>() {
+    if size < core::mem::offset_of!(dl_phdr_info, dlpi_phnum) + size_of::<u16>() {
         return 0;
     }
     // SAFETY: data is our live Find. Read only the checked prefix through raw field pointers:

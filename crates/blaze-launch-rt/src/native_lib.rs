@@ -636,7 +636,7 @@ pub(crate) fn jit_glibc_nonshared(name: &str) -> Option<u64> {
             dso_handle: *mut c_void,
         ) -> core::ffi::c_int;
         fn __cxa_at_quick_exit(
-            func: Option<unsafe extern "C" fn(*mut c_void)>,
+            func: Option<unsafe extern "C" fn()>,
             dso_handle: *mut c_void,
         ) -> core::ffi::c_int;
     }

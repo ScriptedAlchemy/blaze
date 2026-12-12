@@ -529,3 +529,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind**: `correctness` (rule 4, superset of Rust)
 - **Friction / Bug**: Proc macros and their build scripts now run natively on the host, but the macro side is still checked against `wasm32-wasip1`'s cfg. So `#[cfg(unix)]`/`target_os` code in a proc-macro crate is checked as WASI, and a proc-macro crate's build script sees `CARGO_CFG_TARGET_OS=wasi` while its `TARGET` is the host triple. Cargo builds both for the host.
 - **Request**: Cut the macro side for the host triple (its cfg, its toolchain closure of `core`/`alloc`/`std`/`proc_macro`), with one constant for the macro placement shared by blaze-scope, blaze-world and the CLI, and a test that a proc-macro crate's `#[cfg(target_os = "<host>")]` item is checked and its build script sees the host's `CARGO_CFG_*`.
+
+### 2026-12-12 — Read a peer publication through the waiting command's store
+
+- **Area** `blaze-cas` and `blaze-cli` singleflight for published sets and packs
+- **Kind** `strictness/lint`
+- **Friction / Bug** A temporary store could see a peer's committed scope directory while the command's original handle still lacked the records. Checking the hit count alone missed this.
+- **Request** Use `Lent::refresh_from_peer` on the serving handle before checking a peer's result. Preserve pending writes, roots and live lends. Require a two-reader simulation that reads the reused bytes and catches a skipped refresh.

@@ -442,7 +442,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
         shared_alloc,
     ));
     let unwind = reg.writer().expect("unwind writer");
-    let mut mem = NativeMemory::new(TestBind, alloc, shared_alloc, unwind).expect("native mem");
+    let mut mem = NativeMemory::new(TestBind, alloc, shared_alloc, unwind, None).expect("native mem");
     let mut mode = RunMode::new(alloc);
     let mut acts: AVec<'_, Act> = Vec::new_in(alloc);
 

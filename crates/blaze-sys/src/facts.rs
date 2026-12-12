@@ -443,13 +443,15 @@ impl Aux {
     }
 }
 
+/// ELF program header for the initial thread-local storage image (elf.h).
+pub const PT_TLS: u32 = 7;
+
 /// Parses little-endian 64-bit ELF program headers (`Elf64_Phdr`, 56 bytes each) and returns
 /// `(p_memsz, p_align)` of the first `PT_TLS` (`p_type == 7`) entry, if present.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn parse_elf64_pt_tls(phdrs: &[u8]) -> Option<(u64, u64)> {
     const ELF64_PHDR_SIZE: usize = 56;
-    const PT_TLS: u32 = 7;
     let mut rest = phdrs;
     while let Some((entry, tail)) = rest.split_first_chunk::<ELF64_PHDR_SIZE>() {
         let p_type = u32::from_le_bytes(*entry.first_chunk::<4>()?);

@@ -2800,11 +2800,18 @@ impl PreparedEntry {
         })
     }
 
-    fn initialize(&self, loaded: crate::native_lib::Loaded) -> Result<(), RunModeError> {
+    fn native_args(&self) -> Option<crate::native_lib::ProcessArgs> {
         match self {
-            Self::Unit(args) | Self::CMain(args) | Self::Hosted { args, .. } => crate::native_lib::run_inits(loaded, args),
-            Self::Comptime(_) => Err(RunModeError::NotBuilt { what: "a compile-time program with a native library: its host provides every outside name" }),
+            Self::Unit(args) | Self::CMain(args) | Self::Hosted { args, .. } => Some(*args),
+            Self::Comptime(_) => None,
         }
+    }
+
+    fn initialize(&self, loaded: crate::native_lib::Loaded) -> Result<(), RunModeError> {
+        let args = self.native_args().ok_or(RunModeError::NotBuilt {
+            what: "a compile-time program with a native library: its host provides every outside name",
+        })?;
+        crate::native_lib::run_inits(loaded, &args)
     }
 }
 
@@ -3845,10 +3852,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     }
     let entry_call = PreparedEntry::capture(handed, alloc.local())?;
     let raw = fd.as_raw_fd();
-    let native_args = match &entry_call {
-        PreparedEntry::Unit(args) | PreparedEntry::CMain(args) | PreparedEntry::Hosted { args, .. } => Some(*args),
-        PreparedEntry::Comptime(_) => None,
-    };
+    let native_args = entry_call.native_args();
     let mut boot_image_buf = [0u8; PATH_MOST];
     let mut boot_image_digest_buf = [0u8; 128];
     let (boot_image_len, boot_image_digest_len): (Option<usize>, Option<usize>) = if matches!(handed, Handed::Comptime(_)) {
@@ -4140,14 +4144,14 @@ pub fn run_bundle(
     handed: Handed,
     queue: blaze_own::SharedAlloc<'static>,
 ) -> Result<core::convert::Infallible, RunModeError> {
-    let (argc, argv) = match (start.form, handed) {
-        (EntryForm::CMain, Handed::CMain) => process_args(),
-        (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => (0, core::ptr::null()),
+    match (start.form, handed) {
+        (EntryForm::CMain, Handed::CMain) | (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => {}
         _ => return Err(RunModeError::BootImage { why: "BZBI01 entry calling convention disagrees with arguments" }),
-    };
+    }
+    let entry_call = PreparedEntry::capture(handed, queue.local())?;
     let unwind = personality::run_registry(queue)?;
     let alloc = queue.local();
-    let mut memory = NativeMemory::new(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind)?;
+    let mut memory = NativeMemory::new(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind, entry_call.native_args())?;
     let mut mode = RunMode::new(alloc);
     let mut acts = Vec::new_in(alloc);
     let slot = mode.start(start.entry, &mut acts)?;
@@ -4156,7 +4160,7 @@ pub fn run_bundle(
     drop(mode);
     drop(acts);
 
-    match call_entry_with(memory.thunk(slot), handed, argc, argv) {
+    match call_entry(memory.thunk(slot), &entry_call) {
         EntryExit::Returned(status) => exit_guest(status),
         EntryExit::Unwound => crate::observe::abort_process(),
     }
@@ -5182,7 +5186,7 @@ mod weak_outside_tests {
 
         // 1. Without a native library: `__dso_handle` resolves to `GUEST_DSO_HANDLE`, matching `Dlsym`'s `atexit`.
         let Ok(unwind_jit) = reg.writer() else { panic!("unwind writer") };
-        let Ok(mut jit_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_jit) else {
+        let Ok(mut jit_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_jit, None) else {
             panic!("NativeMemory::new for pure JIT");
         };
         let rec_id = RecordId([0x71; 32]);
@@ -5229,7 +5233,7 @@ mod weak_outside_tests {
         //    while DSO-bound symbols (`__dso_handle`, `atexit`, `pthread_atfork`) are refused
         //    until `load_library_opened` installs the guest `.so` — keeping ONE unified handle!
         let Ok(unwind_so) = reg.writer() else { panic!("unwind writer") };
-        let Ok(mut so_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_so) else {
+        let Ok(mut so_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_so, None) else {
             panic!("NativeMemory::new with native .so");
         };
         so_mem.lazy_native_pending = true;
@@ -5284,7 +5288,7 @@ mod weak_outside_tests {
         // 3. Control: `load_library_opened` refuses if `__dso_handle` was already cached pre-load.
         drop(so_mem);
         let Ok(unwind_ctl) = reg.writer() else { panic!("unwind writer ctl") };
-        let Ok(mut ctl_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_ctl) else {
+        let Ok(mut ctl_mem) = NativeMemory::new(LauncherOwn::new(Dlsym), alloc, heap.shared(), unwind_ctl, None) else {
             panic!("NativeMemory::new ctl");
         };
         assert!(ctl_mem.outside(rec_id, dso_sym, "__dso_handle", false).is_ok());
@@ -6596,7 +6600,7 @@ mod boot_image_native_tests {
         let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
         let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
         let unwind = reg.writer().expect("unwind writer");
-        NativeMemory::new(EmptyBind, shared_alloc.local(), shared_alloc, unwind).expect("NativeMemory::new")
+        NativeMemory::new(EmptyBind, shared_alloc.local(), shared_alloc, unwind, None).expect("NativeMemory::new")
     }
 
     fn verify_loaded_image_and_words(
@@ -6753,6 +6757,9 @@ mod boot_image_native_tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared_alloc = heap.shared();
+        let args = native_lib::ProcessArgs::new(native_lib::ProcessArgsOpts {
+            args: &[b"bundle"], env: &[], alloc,
+        }).expect("bundle process arguments");
         let page = crate::sys::page().expect("page size");
         let layout = Layout::of(page).expect("layout");
         let area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
@@ -6823,7 +6830,7 @@ mod boot_image_native_tests {
             assert_eq!(open_count, 1, "eager dlopen must happen exactly once on initial thread");
             assert_eq!(loaded.record, lib_id);
             assert_eq!(loaded.inits, 1);
-            native_lib::run_inits(loaded).expect("eager C initializer runs cleanly");
+            native_lib::run_inits(loaded, &args).expect("eager C initializer runs cleanly");
         }
 
         // Cases 3 & 4: `BZBI01` + `NativeStart::Lazy`, with `words = []` and `words != []`.
@@ -6851,7 +6858,7 @@ mod boot_image_native_tests {
             assert_eq!(loaded.record, lib_id);
             assert_eq!(loaded.inits, lazy_inits);
             verify_loaded_image_and_words(&memory, loaded, area_start, with_words);
-            native_lib::run_inits(loaded).expect("lazy C initializer runs cleanly");
+            native_lib::run_inits(loaded, &args).expect("lazy C initializer runs cleanly");
         }
 
         // Case 5 (regression for BZBI01 + DSO-bound symbol): binding `__dso_handle` while
@@ -6863,7 +6870,7 @@ mod boot_image_native_tests {
             let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
             let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
             let unwind = reg.writer().expect("unwind writer");
-            let mut memory = NativeMemory::new(super::LauncherOwn::new(EmptyBind), alloc, shared_alloc, unwind)
+            let mut memory = NativeMemory::new(super::LauncherOwn::new(EmptyBind), alloc, shared_alloc, unwind, Some(args))
                 .expect("NativeMemory::new with LauncherOwn");
             let mut mode = RunMode::new(alloc);
             let mut acts = Vec::new_in(alloc);
