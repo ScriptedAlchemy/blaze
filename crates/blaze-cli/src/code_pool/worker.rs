@@ -2004,7 +2004,7 @@ impl SuiteFront {
 
     /// Returns the live [`SharedLazyFrontHandle`] for this suite, or creates one.
     pub(crate) fn handle(&self) -> SharedLazyFrontHandle {
-        if let Some(live) = self.live.lock().as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(live) = self.live.lock().as_ref().and_then(|weak| weak.upgrade()) {
             return live;
         }
         let made: SharedLazyFrontHandle = std::sync::Arc::new_in(
@@ -2012,7 +2012,7 @@ impl SuiteFront {
             self.alloc,
         );
         let mut live = self.live.lock();
-        if let Some(raced) = live.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(raced) = live.as_ref().and_then(|weak| weak.upgrade()) {
             return raced;
         }
         *live = Some(std::sync::Arc::downgrade(&made));

@@ -290,9 +290,6 @@ pub enum CliError {
     UsageText(blaze_own::fixed::FixedString<160>),
     /// A word that is no command of blaze and never will be: the commands that do its work.
     NoSuchCommand { command: &'static str, instead: &'static str },
-    /// A flag of `check` that the engine's check (check_command.rs) does not honour yet: refused
-    /// by name, never quietly ignored and never run on the old checker instead (rule 3).
-    NotOnEngine { flag: &'static str, why: &'static str },
     Missing(Missing),
     /// A variable name blaze reads at its edge is no variable's name ([`env_var`]).
     EnvName(bstd::env::VarNameError),
@@ -492,7 +489,6 @@ impl fmt::Display for CliError {
                 write!(f, ": {what}; {USAGE_HINT}")
             }
             CliError::UsageText(what) => f.write_str(what.as_str()),
-            CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
             CliError::Missing(missing) => write!(f, "{missing}"),
             CliError::EnvName(error) => write!(f, "{error} (main.rs `env_var`)"),
@@ -1906,9 +1902,9 @@ impl CapturePair {
         &self,
         alloc: blaze_own::Alloc<'a>,
     ) -> (blaze_own::String<blaze_own::Alloc<'a>>, blaze_own::String<blaze_own::Alloc<'a>>) {
-        let out_g = self.out_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out_g = self.out_buf.lock().unwrap_or_else(|error| error.into_inner());
         let out_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&out_g), alloc);
-        let err_g = self.err_buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let err_g = self.err_buf.lock().unwrap_or_else(|error| error.into_inner());
         let err_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&err_g), alloc);
         (out_s, err_s)
     }
@@ -2242,7 +2238,7 @@ fn parse_json_diagnostics<'a>(
 
 fn rpc_error_code(error: &CliError) -> &'static str {
     match error {
-        CliError::Usage(_) | CliError::UsageText(_) | CliError::NoSuchCommand { .. } | CliError::NotOnEngine { .. } => {
+        CliError::Usage(_) | CliError::UsageText(_) | CliError::NoSuchCommand { .. } => {
             "invalid_usage"
         }
         CliError::RunPackage(_) => "package_selection",

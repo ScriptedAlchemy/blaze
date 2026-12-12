@@ -22,9 +22,8 @@
 //! | `-p` / `--package` | taken (engine_check.rs `serve`: scoped check of the named workspace package(s)) |
 //! | `--grant`, `--bin`, `--compile-all`, `--open`, `-- args` | REFUSED: `run`'s, `test`'s, or `build`'s, never `check`'s |
 //!
-//! A flag of `check` the engine does not take would be listed in [`NOT_TAKEN`] and refused as
-//! [`crate::CliError::NotOnEngine`], naming the flag and why, before anything is read or
-//! written; none is now.
+//! The engine handles every `check` flag. [`refuse_not_taken`] names flags that belong to
+//! `run`, `test` or `build` before the check starts.
 
 use bstd::entry::Status;
 use bstd::out::Out;
@@ -32,11 +31,6 @@ use bstd::Cx;
 
 use crate::CliError;
 use crate::phases::Phases;
-
-/// The flags of `check` the engine does not honour yet, each with why: refused by name. Each
-/// is a `(flag, why, given)`: whether `flags` gave it. None now: `--fix`, `--stats`,
-/// `--origin` and `--origin-key` are taken (the table above).
-pub(crate) const NOT_TAKEN: [(&str, &str, fn(&crate::Flags<'_>) -> bool); 0] = [];
 
 /// The command: `check`'s arguments refused where the engine does not honour them, then the
 /// engine's check (engine_check.rs `run`), which prints its findings, notes and closing line
@@ -92,9 +86,6 @@ pub(crate) fn run(
 /// The first flag given that the engine's check does not take, refused by name (rule 3: never
 /// quietly ignored).
 pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError> {
-    if let Some((flag, why, _)) = NOT_TAKEN.into_iter().find(|(_, _, given)| given(flags)) {
-        return Err(CliError::NotOnEngine { flag, why });
-    }
     if !flags.grants.is_empty() || !flags.raw_grants.is_empty() || !flags.grants_specs.is_empty() || !flags.program.is_empty() {
         return Err(CliError::Usage("--grant, --grants and the words after -- are `blaze run`'s, `blaze test`'s, or `blaze build`'s"));
     }
