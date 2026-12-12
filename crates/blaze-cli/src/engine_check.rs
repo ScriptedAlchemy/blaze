@@ -7269,12 +7269,12 @@ fn checking<'f, 's: 'f>(
                 let graph_source = graph_pub.source;
                 for part in record.parts.iter_mut() {
                     if part.name.kind == Kind::MacroModule {
-                        let closure_digest = closure_digests
-                            .binary_search_by_key(&part.name.subject, |(subject, _)| *subject)
-                            .ok()
-                            .and_then(|at| closure_digests.get(at))
-                            .map(|(_, digest)| *digest)
-                            .ok_or(CliError::Text { what: "proc-macro task has no locked closure digest" })?;
+                        let closure_digest = match closure_digests.binary_search_by_key(
+                            &part.name.subject, |(subject, _)| *subject,
+                        ) {
+                            Ok(at) => closure_digests[at].1,
+                            Err(_) => return Err(CliError::Text { what: "proc-macro task has no locked closure digest" }),
+                        };
                         part.locate = blaze_drive::Locate::Source(crate::macros::part_source_with_files(
                             graph_source,
                             closure_digest,

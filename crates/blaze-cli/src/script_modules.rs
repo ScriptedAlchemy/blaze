@@ -393,7 +393,6 @@ mod tests {
     fn script_modules_run_isolates_native_build_script_records_by_scripts_producer() {
         use super::{Wanted, name, run, subject};
         use crate::work::Did;
-        use blaze_drive::Key;
         use blaze_ids::producer::{Producers, Scripts};
         use blaze_proc_macro::script_unit::{
             NATIVE_BOOTSTRAP_HEADER, NATIVE_SELF_LINE, PRODUCED_ID_PREFIX,
@@ -443,17 +442,7 @@ mod tests {
         let io = Io::simulated(SimWorld::new(3075, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
         let frame = cx.frame();
-        let erased = blaze_own::Erased::new(frame);
-        let alloc = erased.handle();
         let subj = subject(RanAs::Native, "demo", "0.1.0", &["default"], &blaze_manifest::lock::LockSource::Path);
-        let task = crate::engine_units::drive_task(
-            name(subj),
-            Key(subj),
-            subj,
-            blaze_own::Vec::new_in(alloc),
-            blaze_own::Vec::new_in(alloc),
-            alloc,
-        );
         let home_s = home.to_str().expect("utf8 home");
         let make_wanted = || Wanted {
             script_unit: blaze_unit_graph::UnitId(0),
@@ -472,8 +461,8 @@ mod tests {
             let mut reads = crate::native_module_compile::ModuleReads::new(blaze_own::testing::heap().shared());
             let result = run(
                 &cx, Some(home_s), make_wanted(), producer, None,
-                crate::engine_status::SlotHandle::NONE, &task, frame, &mut reads,
-            ).expect("module lookup");
+                crate::engine_status::SlotHandle::NONE, name(subj), frame, &mut reads,
+            );
             assert!(matches!(result, Did::Hole(_, words) if words.contains(&std::format!("producer {hex}"))));
             assert!(reads.receipt.is_none());
         }
