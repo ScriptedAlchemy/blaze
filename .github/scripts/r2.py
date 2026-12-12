@@ -1026,7 +1026,7 @@ def validate_provenance(plan: ReleasePlan, api: Api, publishing: bool = False) -
     if plan.event_name == "pull_request":
         verify_pr_merge(api, plan.source.commit, plan.pr_base_commit, plan.run_head_commit)
     validate_release_run(plan, api)
-    required = {"validate release source and main CI",
+    required = {"validate release source and main CI", "check release inputs",
                 *(f"{stage} {target}" for stage in ("build release", "install and smoke") for target in TARGETS)}
     if publishing:
         required.add("verify the complete release")
@@ -1082,6 +1082,29 @@ def package_verifier() -> ArchiveVerifier:
     return cast(ArchiveVerifier, module.verify_archive)
 
 
+def verify_smoke(plan: ReleasePlan, target: str, build: Json, smoke: Json) -> None:
+    driver = hex_value(build.get("smoke_driver"), SHA256, f"{target} smoke driver")
+    require(smoke.get("smoke_driver") == driver, f"{target}: native smoke driver changed")
+    require(smoke.get("host_check") == "blaze host-check ok", f"{target}: host-check receipt absent")
+    require(smoke.get("hello_output") == "blaze-release-smoke-ok", f"{target}: hello smoke output absent")
+    banner = smoke.get("version_output")
+    require(isinstance(banner, str) and re.fullmatch(
+        rf"blaze {re.escape(plan.version)} \(src-[0-9a-f]{{8}}, nightly-\d{{4}}-\d{{2}}-\d{{2}}\)", banner) is not None,
+        f"{target}: installed version differs")
+    export = object_value(smoke.get("release_export"), f"{target}: standalone export")
+    hex_value(export.get("sha256"), SHA256, f"{target}: standalone export digest")
+    require(export.get("stdout") == "hello from source: 1\n", f"{target}: standalone export did not run")
+    # The native job ran the Rust verifier. Publication checks the bound evidence as data only.
+    platform = "macos-aarch64" if smoke["host"]["system"] == "Darwin" else "linux-aarch64"
+    compiler = hex_value(object_value(build.get("binaries"), "binaries").get("blaze"), SHA256, "compiler")
+    quote = smoke.get("quote")
+    steps = ("cold", "no-op", "body-edit", "comment", "check", "test")
+    expected = (rf"blaze-smoke 2\ntree {plan.source.tree}\nbinary {compiler}\nhost {platform} [1-9][0-9]*\n"
+                + "".join(rf"hello {step} +ok +[0-9]+\.[0-9]s\n" for step in steps) + "verdict ok\n")
+    require(isinstance(quote, str) and re.fullmatch(expected, quote) is not None,
+            f"{target}: canonical smoke quote is incomplete or differs from the installed build")
+
+
 def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVerifier | None = None) -> dict[str, str]:
     verify_archive = verify_archive or package_verifier()
     expected: set[str] = set()
@@ -1118,8 +1141,7 @@ def verify_files(plan: ReleasePlan, directory: Path, verify_archive: ArchiveVeri
                 f"{target}: bootstrap version absent")
         require(build.get("binaries") == smoke.get("binaries")
                 and build.get("toolchain_pin") == smoke.get("toolchain_pin"), f"{target}: installed bytes changed")
-        require(smoke.get("host_check") == "blaze host-check ok", f"{target}: host-check receipt absent")
-        require(smoke.get("hello_output") == "blaze-release-smoke-ok", f"{target}: hello smoke output absent")
+        verify_smoke(plan, target, build, smoke)
         archives = {}
         for extension in ("gz", "xz"):
             name = f"blaze-{plan.tag}-{target}.tar.{extension}"
@@ -1797,7 +1819,7 @@ def selftest() -> None:
                 "event": "pull_request", "path": RELEASE_WORKFLOW}
             api.rows["actions/runs/123/jobs?filter=latest"] = [
                 {"name": name, "conclusion": "success"} for name in (
-                    "validate release source and main CI",
+                    "validate release source and main CI", "check release inputs",
                     *(f"build release {target}" for target in TARGETS),
                     *(f"install and smoke {target}" for target in TARGETS))]
             api.rows["actions/runs/123/artifacts"] = [
@@ -1868,16 +1890,23 @@ def selftest() -> None:
                                     "release": "fixture-build-kernel", "version": "fixture build version"}
                     common: Json = {"schema": 1, "complete": True, "repository": repository,
                               "version": plan.version, "target": target, "source": asdict(plan.source),
-                              "toolchain_pin": pin, "binaries": binaries}
+                              "toolchain_pin": pin, "binaries": binaries, "smoke_driver": "6" * 64}
                     build: Json = {**common, "kind": "build", "contract": "blaze-bootstrap-aot-v1",
                                    "host": builder_host, "archives": archives,
                                    "bootstrap": {"version": "0.20261208.0", "sha256": "7" * 64},
                                    "build": {"profile": "aot-experimental", "backend": "blaze-native", "features": []}}
                     gzip = f"blaze-{plan.tag}-{target}.tar.gz"
+                    platform = "macos" if target_host["system"] == "Darwin" else "linux"
+                    quote = (f"blaze-smoke 2\ntree {plan.source.tree}\nbinary {binaries['blaze']}\nhost {platform}-aarch64 3\n"
+                             "hello cold      ok      31.2s\nhello no-op     ok      0.4s\nhello body-edit ok      1.1s\n"
+                             "hello comment   ok      0.3s\nhello check     ok      0.9s\nhello test      ok      0.1s\nverdict ok\n")
                     smoke = {**common, "kind": "smoke", "contract": "blaze-bootstrap-aot-v1",
                              "host": {**target_host, "release": "fixture-smoke-kernel"},
                              "archive": {"name": gzip, "sha256": archives[gzip]},
                              "host_check": "blaze host-check ok",
+                             "version_output": f"blaze {plan.version} (src-01234567, nightly-2026-10-27)",
+                             "quote": quote,
+                             "release_export": {"sha256": "4" * 64, "stdout": "hello from source: 1\n"},
                              "hello_output": "blaze-release-smoke-ok"}
                     (directory / f"build-{target}.json").write_text(json.dumps(build))
                     (directory / f"smoke-{target}.json").write_text(json.dumps(smoke))
@@ -1930,6 +1959,16 @@ def selftest() -> None:
                                      ("archive", {"name": "other", "sha256": "d" * 64}),
                                      ("host_check", "wrong"),
                                      ("hello_output", "wrong"),
+                                     ("smoke_driver", "9" * 64), ("version_output", "blaze dev"),
+                                     ("release_export", None),
+                                     ("release_export", {"sha256": "4" * 64, "stdout": ""}),
+                                     ("release_export", {"sha256": "", "stdout": "hello from source: 1\n"}),
+                                     ("quote", original["quote"].replace(binaries["blaze"], "d" * 64)),
+                                     ("quote", original["quote"].replace(plan.source.tree, "d" * 40)),
+                                     ("quote", original["quote"].replace("macos", "linux")),
+                                     ("quote", original["quote"].replace("verdict ok", "verdict FAILED")),
+                                     *(("quote", original["quote"].replace(f"hello {step}", "missing"))
+                                       for step in ("cold", "no-op", "body-edit", "comment", "check", "test")),
                                      ("binaries", {**binaries, "blaze-serve": "0" * 64})):
                     smoke_path.write_text(json.dumps({**original, field: value}))
                     with self.assertRaises(Refused):

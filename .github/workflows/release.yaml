@@ -98,17 +98,37 @@ jobs:
           )
           python3 .github/scripts/r2.py "$input"
 
-  native_build:
-    name: build release aarch64-unknown-linux-gnu
+  release_checks:
+    name: check release inputs
     needs: prepare
     if: needs.prepare.outputs.eligible == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 300
+    timeout-minutes: 220
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          persist-credentials: false
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/reflink
+      - uses: ./.github/actions/blaze-bootstrap
+      - name: check the stamped release packages
+        env:
+          BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
+        run: bash .github/scripts/release-build.sh check
+
+  native_build:
+    name: build release ${{ matrix.target }}
+    needs: prepare
+    if: needs.prepare.outputs.eligible == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-linux-gnu, aarch64-apple-darwin]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
     env:
-      RELEASE_REPOSITORY: ${{ github.repository }}
-      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      RELEASE_TARGET: aarch64-unknown-linux-gnu
-      RELEASE_TARGETS: aarch64-unknown-linux-gnu
+      RELEASE_TARGETS: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -123,88 +143,39 @@ jobs:
       - uses: ./.github/actions/script
         with:
           job: release
-      - name: reserve short native work path
+      - name: record build host
         run: |
           root="$RUNNER_TEMP/blaze-fs/r"
           mkdir -p "$root"
           echo "RELEASE_WORK=$root" >> "$GITHUB_ENV"
-      - name: record native build host
-        run: |
           {
             uname -sr
             uname -m
             getconf GNU_LIBC_VERSION
-          } | tee "$RELEASE_WORK/build-host.log"
-      - name: build, smoke and archive the complete Linux release
-        timeout-minutes: 240
+          } | tee "$root/build-host.log"
+      - name: build and archive the selected target and its native smoke driver
+        timeout-minutes: 350
         env:
           BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
-        run: bash .github/scripts/release-build.sh
+        run: bash .github/scripts/release-build.sh package
       - name: keep qualified build packages for native installation
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: native-build-aarch64-unknown-linux-gnu
-          path: ${{ env.RELEASE_WORK }}/dist
+          name: native-build-${{ matrix.target }}
+          path: ${{ env.RELEASE_WORK }}/handoff/${{ matrix.target }}
           if-no-files-found: error
           compression-level: 0
       - name: retain native build evidence
-        if: always()
+        if: always() && env.RELEASE_WORK != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: evidence-build-aarch64-unknown-linux-gnu
-          path: |
-            ${{ env.RELEASE_WORK }}/build-host.log
-            ${{ env.RELEASE_WORK }}/*.log
+          name: evidence-build-${{ matrix.target }}
+          path: ${{ env.RELEASE_WORK }}/*.log
           if-no-files-found: warn
-
-  native_build_darwin:
-    name: build release aarch64-apple-darwin
-    needs: prepare
-    if: needs.prepare.outputs.eligible == 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 360
-    env:
-      RELEASE_REPOSITORY: ${{ github.repository }}
-      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-      RELEASE_TARGETS: aarch64-apple-darwin
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.prepare.outputs.source }}
-          persist-credentials: false
-      - uses: ./.github/actions/locked-memory
-      - uses: ./.github/actions/reflink
-      - uses: ./.github/actions/blaze-bootstrap
-      - uses: ./.github/actions/script
-        with:
-          job: release
-      - name: reserve short native work path
-        run: |
-          root="$RUNNER_TEMP/blaze-fs/r-darwin"
-          mkdir -p "$root"
-          echo "RELEASE_WORK=$root" >> "$GITHUB_ENV"
-      - name: record cross build host
-        run: |
-          {
-            uname -sr
-            uname -m
-            getconf GNU_LIBC_VERSION
-          } | tee "$RELEASE_WORK/build-host.log"
-      - name: cross-build, verify Mach-O bytes and archive macOS release
-        timeout-minutes: 300
-        env:
-          BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
-        run: bash .github/scripts/release-build.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: native-build-aarch64-apple-darwin
-          path: ${{ env.RELEASE_WORK }}/dist
-          if-no-files-found: error
-          compression-level: 0
 
   native_smoke:
     name: install and smoke ${{ matrix.target }}
-    needs: [prepare, native_build, native_build_darwin]
+    needs: [prepare, native_build, release_checks]
     if: needs.prepare.outputs.eligible == 'true'
     strategy:
       fail-fast: false
@@ -230,51 +201,55 @@ jobs:
           python-version: "3.13"
       - uses: ./.github/actions/locked-memory
       - if: runner.os == 'Linux'
+        uses: ./.github/actions/test-host
+      - if: runner.os == 'Linux'
         uses: ./.github/actions/reflink
-      # The macOS smoke uses the downloaded fork archive, not a bootstrap install.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: native-build-${{ matrix.target }}
           path: ${{ runner.temp }}/release
           digest-mismatch: error
-      - name: verify archive checksums
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/release"
-          if command -v sha256sum >/dev/null 2>&1; then sha=sha256sum; else sha="shasum -a 256"; fi
-          $sha -c blaze-v"$RELEASE_VERSION"-"$RELEASE_TARGET".tar.xz.sha256
-          $sha -c blaze-v"$RELEASE_VERSION"-"$RELEASE_TARGET".tar.gz.sha256
       - name: clean install with no Rust and run canonical smoke
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/release-smoke-root"
-          mkdir -p "$work"
-          archive="$RUNNER_TEMP/release/blaze-v$RELEASE_VERSION-$RELEASE_TARGET.tar.gz"
-          python3 .github/scripts/install_archive.py "{\"command\":\"verify\",\"repository\":\"ScriptedAlchemy/blaze\",\"version\":\"$RELEASE_VERSION\",\"target\":\"$RELEASE_TARGET\",\"archive\":\"$archive\"}" >/dev/null
-          tar -xzf "$archive" -C "$work"
-          root="$work/blaze-v$RELEASE_VERSION-$RELEASE_TARGET"
-          "$root/blaze" host-check
-          smoke="$RUNNER_TEMP/release-smoke"
-          mkdir -p "$smoke/src"
-          cp harness/versus/hello/Cargo.toml harness/versus/hello/Cargo.lock "$smoke/"
-          printf 'fn main() { println!("blaze-release-smoke-ok"); }\n' > "$smoke/src/main.rs"
-          output=$(cd "$smoke" && timeout -k 10 180 "$root/blaze" run -q --offline)
-          test "$output" = "blaze-release-smoke-ok"
-          python3 .github/scripts/release_smoke_receipt.py \
-            "$RELEASE_VERSION" "$RELEASE_TARGET" "$root" \
-            "$archive" "$RUNNER_TEMP/release/smoke-$RELEASE_TARGET.json" "$output"
+          root="$RUNNER_TEMP/release"
+          work="$RUNNER_TEMP/blaze-fs/release-smoke"
+          (
+            cd "$root/dist"
+            if command -v sha256sum >/dev/null 2>&1; then sha=(sha256sum); else sha=(shasum -a 256); fi
+            "${sha[@]}" -c "blaze-v$RELEASE_VERSION-$RELEASE_TARGET.tar.xz.sha256"
+            "${sha[@]}" -c "blaze-v$RELEASE_VERSION-$RELEASE_TARGET.tar.gz.sha256"
+          )
+          chmod 755 "$root/scripts/smoke"
+          input=$(jq -nc --arg repository "$RELEASE_REPOSITORY" --arg version "$RELEASE_VERSION" \
+            --arg target "$RELEASE_TARGET" --arg root "$root" --arg work "$work" \
+            '{command:"smoke",repository:$repository,version:$version,target:$target,work:$work,
+              archive:($root+"/dist/blaze-v"+$version+"-"+$target+".tar.gz"),scripts:($root+"/scripts")}')
+          python3 .github/scripts/install_archive.py "$input"
+          cp "$work/receipt.json" "$root/dist/smoke-$RELEASE_TARGET.json"
+      - name: keep installation and execution evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: evidence-smoke-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/blaze-fs/release-smoke/*.log
+            ${{ runner.temp }}/blaze-fs/release-smoke/receipt.json
+            ${{ runner.temp }}/blaze-fs/release-smoke/canonical/quote.txt
+            ${{ runner.temp }}/blaze-fs/release-smoke/canonical/logs
+          if-no-files-found: warn
       - name: keep only complete native packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.target }}
-          path: ${{ runner.temp }}/release
+          path: ${{ runner.temp }}/release/dist
           if-no-files-found: error
           compression-level: 0
 
   verify:
     name: verify the complete release
-    needs: [prepare, native_build, native_build_darwin, native_smoke]
+    needs: [prepare, native_build, release_checks, native_smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

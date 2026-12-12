@@ -7,6 +7,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -248,12 +249,114 @@ class ArchiveTests(unittest.TestCase):
                         cwd=self.root, env=dict(os.environ), log=log, limit=10)
         self.assertEqual(log.read_text(), "retained failure\n")
 
-    def test_failed_runtime_smoke_retains_actual_host_without_claiming_kernel_support(self):
-        path, _ = self.package()
+    def test_stderr_cannot_supply_a_missing_smoke_line(self):
+        log = self.root / "stdout.log"
+        output = archive.run("stderr only", [sys.executable, "-c", "import sys; print('ok', file=sys.stderr)"],
+                             cwd=self.root, env=dict(os.environ), log=log, limit=10)
+        self.assertEqual(output, "")
+        self.assertEqual(log.with_suffix(".stderr.log").read_text(), "ok\n")
+
+    def native_package(self, target=TARGET):
+        self.write_binaries(target)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        (scripts / "smoke").write_text("unused: installation fails before canonical smoke\n")
+        (scripts / "smoke").write_bytes(native_header(target) + b"test smoke")
         (scripts / "smoke").chmod(0o755)
+        (self.source / ".github").mkdir()
+        bootstrap = {"version": "0.20261208.0", "targets": {TARGET: {"sha256": "5" * 64}}}
+        (self.source / ".github/blaze-bootstrap.json").write_text(json.dumps(bootstrap))
+        package = replace(self.configuration(target=target), scripts=str(scripts))
+        config = archive.load(json.dumps(vars(package)))
+        with (patch.dict(os.environ, BLAZE_BOOTSTRAP_VERSION=bootstrap["version"], BLAZE_BOOTSTRAP_SHA256="5" * 64),
+              patch.object(archive, "check_host", return_value={"system": "Linux", "machine": "aarch64"}) as host):
+            archive.package(config)
+        host.assert_called_once_with(TARGET)
+        path = Path(config.out) / (archive.archive_stem(VERSION, target) + ".tar.gz")
+        build = json.loads((path.parent / f"build-{target}.json").read_text())
+        self.assertEqual(build["smoke_driver"], archive.digest(scripts / "smoke"))
+        self.assertEqual(build["binaries"], self.identity["binaries"])
+        self.assertEqual(build["archives"][path.name], archive.digest(path))
+        return path, scripts
+
+    def test_cross_build_cannot_substitute_another_driver_before_install(self):
+        target = "aarch64-apple-darwin"
+        path, scripts = self.native_package(target)
+        (scripts / "smoke").write_bytes(native_header(TARGET))
+        work = self.root / "cross"
+        given = archive.Smoke("smoke", REPOSITORY, VERSION, target, str(path), str(work), str(scripts))
+        with (patch.object(archive, "check_host", return_value={"system": "Darwin", "machine": "arm64"}),
+              patch.object(archive, "run") as run, self.assertRaisesRegex(ValueError, "smoke driver differs")):
+            archive.smoke(given)
+        run.assert_not_called()
+        self.assertFalse(json.loads((work / "receipt.json").read_text())["complete"])
+
+    def test_native_receipt_requires_observed_output_and_verified_installed_bytes(self):
+        path, scripts = self.native_package()
+        (self.source / "pins").mkdir()
+        (self.source / "pins/toolchain").write_text("nightly-2026-10-27\n")
+        (self.source / "harness/blaze_cli/hello").mkdir(parents=True)
+        hello = self.source / "harness/versus/hello"
+        hello.mkdir(parents=True)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            (hello / name).write_text(name)
+        version = f"blaze {VERSION} (src-0abc1234, nightly-2026-10-27)\n"
+        outputs = {"version.log": version, "host-check.log": "blaze host-check ok\n",
+                   "hello.log": "blaze-release-smoke-ok\n", "canonical-verify.log": "ok\n",
+                   "standalone.log": "hello from source: 1\n"}
+        for index, fault in enumerate([None, *outputs, "moved"]):
+            with self.subTest(fault=fault):
+                work = self.root / f"native-{index}"
+                given = archive.Smoke("smoke", REPOSITORY, VERSION, TARGET, str(path), str(work), str(scripts))
+                seen = []
+
+                def exercise(step, argv, *, cwd, env, log, limit, fault=fault, seen=seen):
+                    self.assertGreater(limit, 0)
+                    seen.append(log.name)
+                    home = Path(env["HOME"])
+                    bin_dir = home / ".cargo/bin"
+                    if log.name == "install.log":
+                        self.assertEqual(list(home.iterdir()), [])
+                        self.assertEqual(argv, ["sh", str(self.source / "site/install.sh"), "--version", VERSION])
+                        self.assertEqual(env["BLAZE_ARCHIVE"], str(path.resolve()))
+                        archive.shutil.copytree(self.binaries, bin_dir)
+                        archive.shutil.copytree(self.shelf, home / ".blaze/toolchain")
+                    elif log.name == "canonical.log":
+                        self.assertEqual(json.loads(argv[1])["blaze"], str(bin_dir / "blaze"))
+                        (home.parent / "canonical").mkdir()
+                        (home.parent / "canonical/quote.txt").write_text("fixture quote\n")
+                    elif log.name == "canonical-verify.log":
+                        self.assertEqual(json.loads(argv[1]), {"verify": {"quote": "fixture quote\n",
+                            "tree": SOURCE["tree"], "binary": self.identity["binaries"]["blaze"]}})
+                    elif log.name == "export.log":
+                        executable = Path(argv[-1])
+                        executable.write_bytes(b"fixture export")
+                        executable.chmod(0o755)
+                    elif log.name == "standalone.log" and fault == "moved":
+                        (bin_dir / "blaze").write_text("different")
+                    elif log.name == "hello.log":
+                        self.assertEqual(argv, [str(bin_dir / "blaze"), "run", "-q", "--offline"])
+                        self.assertIn("blaze-release-smoke-ok", (cwd / "src/main.rs").read_text())
+                    if fault == log.name:
+                        return version.replace("0abc1234", "invalid!") if fault == "version.log" else "wrong\n"
+                    return outputs.get(log.name, "")
+
+                with (patch.object(archive, "check_host", return_value={"system": "Linux", "machine": "aarch64"}),
+                      patch.object(archive.shutil, "which", return_value=None), patch.object(archive, "run", side_effect=exercise)):
+                    if fault:
+                        with self.assertRaises(archive.Refused):
+                            archive.smoke(given)
+                    else:
+                        result = archive.smoke(given)
+                        self.assertEqual(result["host_check"], "blaze host-check ok")
+                        self.assertEqual(result["hello_output"], "blaze-release-smoke-ok")
+                        self.assertEqual(result["release_export"]["stdout"], outputs["standalone.log"])
+                        self.assertEqual(result["version_output"], version.strip())
+                        self.assertEqual(result["quote"], "fixture quote\n")
+                        self.assertEqual(len(seen), 8)
+                self.assertEqual(json.loads((work / "receipt.json").read_text())["complete"], fault is None)
+
+    def test_failed_runtime_smoke_retains_actual_host_without_claiming_kernel_support(self):
+        path, scripts = self.native_package()
         for index, release in enumerate(("6.8.0-1045-azure", "7.0.0-1020-azure")):
             with self.subTest(release=release):
                 work = self.root / f"failed-smoke-{index}"

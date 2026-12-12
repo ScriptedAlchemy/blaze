@@ -85,6 +85,120 @@ def shell_command(workflow: Path, name: str) -> list[str]:
     return ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail"]
 
 
+class ReleaseBuildTests(unittest.TestCase):
+    """Execute the real shell in a private fixture with a recording bootstrap."""
+
+    def build(self, root, targets, phase, fail=""):
+        tree = root / "tree"
+        cli = tree / "crates/blaze-cli"
+        cli.mkdir(parents=True)
+        marker = cli / "RELEASE"
+        marker.write_bytes(b"dev-marker-with-no-newline")
+        (tree / "crates/blaze-toolchain").mkdir()
+        (tree / "crates/blaze-toolchain/PINNED").write_text("a" * 64)
+        hello = tree / "harness/versus/hello"
+        hello.mkdir(parents=True)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            (hello / name).write_text(name)
+        commands = root / "commands"
+        commands.mkdir()
+
+        def program(name, body):
+            command = commands / name
+            command.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
+            command.chmod(0o755)
+
+        program("timeout", 'test "$1" = -k; shift 3; exec "$@"')
+        program("library_archive", 'test "$#" = 1')
+        program("toolchain_cut", 'touch "$(jq -r .shelf <<< "$1")/$(cat crates/blaze-toolchain/PINNED)"')
+        program("readelf", 'echo "ELF64 AArch64"')
+        program("python3", """
+test "$(cat crates/blaze-cli/RELEASE)" = dev-marker-with-no-newline
+if [[ $1 == *install_archive.py ]]; then
+  dest=$(jq -r .out <<< "$2")
+  test ! -e "$dest"
+  mkdir "$dest"
+  test -x "$(jq -r .scripts <<< "$2")/smoke"
+  echo "$2" >> "$RUNNER_TEMP/packaged"
+fi""")
+        program("linux", """
+test -f "$HOME/.blaze/toolchain/$PIN"
+echo "$*" >> "$RUNNER_TEMP/native"
+case "$1" in
+  host-check) echo "blaze host-check ok" ;;
+  run) test "$*" = "run -q --offline"; echo "blaze-release-smoke-ok" ;;
+  *) exit 81 ;;
+esac""")
+        program("blaze", r"""
+test "$(cat crates/blaze-cli/RELEASE)" = "$BLAZE_RELEASE"
+echo "$*" >> "$RUNNER_TEMP/builds"
+if [ "$1" = check ]; then
+  test "${!#}" = .
+  if [ "$FAIL" = check ]; then exit 73; fi
+fi
+if [ "$1" != build ]; then exit 0; fi
+target=linux
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --target) target=$2; shift 2 ;;
+    --bin) name=$2; shift 2 ;;
+    -o) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ "$name" = "$FAIL" ]; then exit 73; fi
+if [ "$target" = linux ]; then
+  cp "$RUNNER_TEMP/commands/linux" "$out"
+else
+  test "$target" = aarch64-apple-darwin
+  printf '\317\372\355\376\014\000\000\001/usr/lib/libSystem.B.dylib' > "$out"
+fi
+chmod 755 "$out" """)
+        env = {**os.environ, "BLAZE_RELEASE": "0.0.123", "BLAZE_SCRIPTS": str(commands), "FAIL": fail,
+               "HOME": str(root / "home"), "PATH": f"{commands}:{os.environ['PATH']}",
+               "RELEASE_WORK": str(root / "work"), "RUNNER_TEMP": str(root), "PIN": "a" * 64,
+               "RELEASE_TARGETS": targets}
+        result = subprocess.run(["bash", str(ROOT / ".github/scripts/release-build.sh"), phase],
+                                cwd=tree, env=env, text=True, capture_output=True, check=False, timeout=15)
+        self.assertEqual(marker.read_bytes(), b"dev-marker-with-no-newline")
+        self.assertFalse((root / "home/.blaze/toolchain").exists())
+        return result
+
+    def test_only_selected_targets_execute_on_the_build_host(self):
+        linux, mac = "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"
+        for targets, expected in ((mac, [mac]), (linux, [linux]), ("", [linux, mac])):
+            with self.subTest(targets=targets), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                result = self.build(root, targets, "package")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                packages = [json.loads(line) for line in (root / "packaged").read_text().splitlines()]
+                self.assertEqual([p["target"] for p in packages], expected)
+                for package in packages:
+                    base = root / "work/handoff" / package["target"]
+                    self.assertEqual(package["out"], str(base / "dist"))
+                    self.assertEqual(package["scripts"], str(base / "scripts"))
+                    self.assertEqual(len(list(Path(package["binaries"]).iterdir())), 5)
+                if linux in expected:
+                    self.assertEqual((root / "native").read_text().splitlines(), ["host-check", "run -q --offline"])
+                else:
+                    self.assertFalse((root / "native").exists())
+
+    def test_stamping_is_reversible_even_when_the_compile_pipeline_fails(self):
+        for phase, fault in (("check", ""), ("check", "check"), ("package", "blaze"), ("package", "smoke")):
+            with self.subTest(phase=phase, fault=fault), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                result = self.build(root, "aarch64-apple-darwin", phase, fault)
+                self.assertEqual(result.returncode, 73 if fault else 0, result.stderr)
+                self.assertFalse((root / "packaged").exists())
+                if not fault:
+                    self.assertEqual((root / "builds").read_text().count("check -p "), 4)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            result = self.build(root, "aarch64-apple-darwin aarch64-apple-darwin", "package")
+            self.assertIn("duplicate release target", result.stderr)
+            self.assertFalse((root / "builds").exists())
+
+
 class ForkLandingTests(unittest.TestCase):
     def test_fetch_and_all_push_destinations_belong_to_the_fork(self):
         fork = "https://github.com/ScriptedAlchemy/blaze"

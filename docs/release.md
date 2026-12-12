@@ -131,10 +131,11 @@ Linux ARM64, Linux x86-64 and `wasm64-blaze-wasip1`; the producer also includes 
 `crates/blaze-toolchain/PINNED` manifest from that complete shelf target list before building the
 executables.
 
-The bootstrap build uses Blaze's AOT backend and all five CLI/service executables. The legacy
-LLVM Cargo feature is not part of the `blaze-bootstrap-aot-v1` receipt because its native C++
-build-script closure is not yet runnable by the pinned bootstrap. A release archive is sufficient
-for installation without Rust or rustup.
+The bootstrap builds all five CLI and service executables with Blaze's AOT backend. A separate
+required job checks the stamped release packages once for both Linux-hosted builds. Every job
+restores the original release marker before recording source identity. The build receipt binds
+the verified bootstrap digest, packaged files and target-specific smoke driver. The driver travels
+beside the archives in the build artifact and stays out of the published release.
 
 Linux binaries are built on GitHub-hosted `ubuntu-24.04-arm` and smoked there. macOS binaries are
 cross-built on Linux ARM64 and transferred as immutable workflow artifacts to `macos-15` for
@@ -185,20 +186,16 @@ records need no rewrite. Python 3 is an explicit installer prerequisite.
 
 ## Proof and migration
 
-Every native archive is installed into an empty home and checked with the unchanged canonical
-run/edit/comment/check/test smoke, using the installed executables and bundled shelf. A native
-LLVM export must also run and produce its expected output. Receipts bind the tested bytes and
-build/runtime hosts to the source tree. Deterministic controls exercise corrupt manifests, unsafe
+Both archive formats are verified. Each target host runs `site/install.sh` on its gzip archive in
+an empty home with Rust and Cargo absent from PATH. The job checks the installed version, runs
+`blaze host-check` and an offline hello, then verifies the canonical run/edit/comment/check/test
+quote against the installed binary digest and source tree. A separate AOT export must execute
+and print the expected line. Receipts bind the tested bytes and build and runtime hosts to the
+source tree. Deterministic controls exercise corrupt manifests, unsafe
 archives, checksum mismatch, partial activation, stale channel writers, release collisions and
 interrupted publication. The same controls join the normal scripts gate through
 `.github/scripts/test_install_archive.py`, `test_install_channels.py`, `test_blaze_cli.py` and
 `harness/test_real_smoke.py`.
-
-The macOS build also runs native executable-identity tests: an already running compiler must keep
-selecting its own release's helpers when the installer switches the current release. Its pinned
-LLVM libcall test must recognize synthesized zero fills while continuing to refuse unrecorded input
-externs and opaque assembly. Missing tests, an empty test selection or a failed native result
-prevents publication.
 
 The initial migration regenerates the canonical shelf pin for the runtime changes and all four
 shelf targets and the bootstrap macro side, then checks the pin without modifying source in every
@@ -207,11 +204,9 @@ fails clearly until its first release is published. No upstream channel value is
 
 ## Merge and landing smoke
 
-Release publication gates are separate from the per-PR landing proof. Rule 68 and
-`.github/scripts/land.py` require a smoke quote from a release Blaze built from the exact merge
-commit on the Mac: a cold hello run, a no-op, a body edit and a comment edit, each bounded and
-counted only with exit 0 and the program's own line, followed by `blaze check` and `blaze test`
-with one executed passing assertion. The quote's first line is `blaze-smoke 2` and it must name the
-clean exact tree with `verdict ok`; an admin merge needs the same quote. The integrator must run
-the docs check, rules check and invariant generator after the code conflicts are resolved; this
-documentation lane does not run generators or builds.
+The per-PR `landing-smoke` job uses the source compiler and its shelf on hosted Linux ARM64.
+Rule 68 and `.github/scripts/land.py` require the exact merge tree. The quote records a cold
+hello run, a no-op, a body edit and a comment edit, each bounded and counted only with exit 0
+and the program's own line. Then `blaze check` and `blaze test` must pass with one executed
+assertion. The `landing-smoke` artifact contains the `blaze-smoke 2` quote and the per-step
+logs. The verifier requires a clean tree and `verdict ok` for every merge.

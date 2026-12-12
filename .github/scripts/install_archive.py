@@ -2,7 +2,8 @@
 """Package and exercise the exact native release, from one typed JSON input.
 
 The release executables are built by `release-build.sh` with a release blaze.
-`package` takes repository, version, target, binaries, shelf and out.
+`package` takes repository, version, target, binaries, shelf and out. Supply scripts
+to bind the target smoke driver and verified bootstrap identity in a build receipt.
 `verify` takes repository, version, target and archive. `smoke` also takes work and
 scripts. Work/output directories are explicit, outside the clean source checkout.
 
@@ -81,6 +82,7 @@ class Package:
     binaries: str
     shelf: str
     out: str
+    scripts: str | None = None
 
 
 @dataclass(frozen=True)
@@ -217,8 +219,9 @@ def check_host(target: str) -> dict[str, str]:
 def run(step: str, argv: list[str], *, cwd: Path, env: dict[str, str], log: Path, limit: int) -> str:
     """One bounded process group; retain diagnostics on failure instead of retrying."""
     print(f"release: {step} (log: {log})", flush=True)
-    with log.open("wb") as output:
-        child = subprocess.Popen(argv, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT,
+    diagnostics = log.with_suffix(".stderr.log")
+    with log.open("wb") as output, diagnostics.open("wb") as errors:
+        child = subprocess.Popen(argv, cwd=cwd, env=env, stdout=output, stderr=errors,
                                  start_new_session=True)
         try:
             status = child.wait(timeout=limit)
@@ -227,9 +230,11 @@ def run(step: str, argv: list[str], *, cwd: Path, env: dict[str, str], log: Path
             child.wait(timeout=30)
             raise Refused(f"{step} exceeded {limit}s; process group stopped; evidence: {log}") from error
     if status:
-        with log.open("rb") as output:
-            output.seek(max(0, log.stat().st_size - 6000))
-            tail = output.read().decode(errors="replace")
+        tail = ""
+        for file in (log, diagnostics):
+            with file.open("rb") as stream:
+                stream.seek(max(0, file.stat().st_size - 3000))
+                tail += stream.read().decode(errors="replace")
         raise Refused(f"{step} exited {status}; evidence: {log}\n{tail}")
     return log.read_text()
 
@@ -460,9 +465,25 @@ def package(given: Package) -> dict[str, Any]:
             verify_archive(archive, given.repository, given.version, given.target, origin)
     if source() != origin:
         raise Refused("source identity moved while packaging the release")
-    return {"schema": 1, "kind": "package", "complete": True, "repository": given.repository,
-            "version": given.version, "target": given.target, "source": origin, "toolchain_pin": pin,
-            "binaries": actual["binaries"], "archives": archives}
+    result: dict[str, Any] = {"schema": 1, "kind": "package", "complete": True, "repository": given.repository,
+                              "version": given.version, "target": given.target, "source": origin, "toolchain_pin": pin,
+                              "binaries": actual["binaries"], "archives": archives}
+    if given.scripts is not None:
+        driver = Path(given.scripts) / "smoke"
+        regular(driver, True)
+        with driver.open("rb") as stream:
+            binary_target(stream.read(64), "smoke", given.target)
+        bootstrap = json_value((ROOT / ".github/blaze-bootstrap.json").read_text())
+        builder = "aarch64-unknown-linux-gnu"
+        if (os.getenv("BLAZE_BOOTSTRAP_VERSION") != bootstrap["version"]
+                or os.getenv("BLAZE_BOOTSTRAP_SHA256") != bootstrap["targets"][builder]["sha256"]):
+            raise Refused("installed bootstrap identity differs from the source pin")
+        build: dict[str, Any] = {**result, "kind": "build", "contract": "blaze-bootstrap-aot-v1",
+                 "host": check_host(builder), "smoke_driver": digest(driver),
+                 "bootstrap": {"version": bootstrap["version"], "sha256": bootstrap["targets"][builder]["sha256"]},
+                 "build": {"profile": "aot-experimental", "backend": "blaze-native", "features": []}}
+        write_json(out / f"build-{given.target}.json", build)
+    return result
 
 
 def installed_files(home: Path, cargo_home: Path, manifest: ReleaseManifest) -> dict[str, str]:
@@ -490,8 +511,15 @@ def smoke(given: Smoke) -> dict[str, Any]:
     manifest = verify_archive(archive, given.repository, given.version, given.target, origin)
     work = fresh(given.work)
     scripts = Path(given.scripts).resolve(strict=True)
-    regular(scripts / "smoke", True)
+    driver = scripts / "smoke"
+    regular(driver, True)
+    build_path = archive.with_name(f"build-{given.target}.json")
+    regular(build_path)
+    if build_path.stat().st_size > MAX_METADATA_BYTES:
+        raise Refused("oversized build receipt")
+    build = json_value(build_path.read_text())
     receipt: dict[str, Any] = {"schema": 1, "kind": "smoke", "complete": False,
+        "contract": "blaze-bootstrap-aot-v1", "smoke_driver": digest(driver),
         "repository": given.repository, "version": given.version, "target": given.target, "source": origin,
         "toolchain_pin": manifest["toolchain_pin"], "binaries": {name: manifest["files"][name]["sha256"] for name in BINARIES},
         "archive": {"name": archive.name, "sha256": digest(archive)}, "host": host}
@@ -501,6 +529,11 @@ def smoke(given: Smoke) -> dict[str, Any]:
     env = {"HOME": str(home), "CARGO_HOME": str(cargo_home), "PATH": path, "TERM": "dumb", "LANG": "C.UTF-8",
            "RUST_BACKTRACE": "0", "BLAZE_REPO": given.repository, "BLAZE_ARCHIVE": str(archive)}
     try:
+        if (build.get("kind") != "build" or build.get("complete") is not True
+                or any(build.get(key) != receipt[key] for key in (
+                    "schema", "contract", "repository", "version", "target", "source", "toolchain_pin", "binaries", "smoke_driver"))
+                or build.get("archives", {}).get(archive.name) != receipt["archive"]["sha256"]):
+            raise Refused("archive or smoke driver differs from the target build receipt")
         for tool in ("cargo", "rustc", "rustup"):
             if shutil.which(tool, path=path):
                 raise Refused(f"clean installer smoke PATH unexpectedly contains {tool}")
@@ -511,17 +544,33 @@ def smoke(given: Smoke) -> dict[str, Any]:
         blaze = cargo_home / "bin/blaze"
         output = run("installed version", [str(blaze), "--version"], cwd=work, env=env, log=work / "version.log", limit=30)
         tc = (ROOT / "pins/toolchain").read_text().strip()
-        if output.strip() != f"blaze {given.version} ({tc})":
+        if not re.fullmatch(rf"blaze {re.escape(given.version)} \(src-[0-9a-f]{{8}}, {re.escape(tc)}\)\n", output):
             raise Refused(f"installed release version differs from its requested version: {output!r}")
         receipt["version_output"] = output.strip()
-        run("canonical fresh-home run/edit/check/test smoke", [str(scripts / "smoke"),
+        host_output = run("installed host check", [str(blaze), "host-check"],
+                          cwd=work, env=env, log=work / "host-check.log", limit=INSTALL_PREFLIGHT_SECONDS)
+        if host_output != "blaze host-check ok\n":
+            raise Refused(f"installed host check produced wrong output: {host_output!r}")
+        receipt["host_check"] = host_output.strip()
+        hello = work / "hello"
+        (hello / "src").mkdir(parents=True)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            shutil.copyfile(ROOT / "harness/versus/hello" / name, hello / name)
+        (hello / "src/main.rs").write_text('fn main() { println!("blaze-release-smoke-ok"); }\n')
+        hello_output = run("installed offline hello", [str(blaze), "run", "-q", "--offline"],
+                           cwd=hello, env=env, log=work / "hello.log", limit=180)
+        if hello_output != "blaze-release-smoke-ok\n":
+            raise Refused(f"installed offline hello produced wrong output: {hello_output!r}")
+        receipt["hello_output"] = hello_output.strip()
+        run("canonical fresh-home run/edit/check/test smoke", [str(driver),
             json.dumps({"blaze": str(blaze), "work": str(work / "canonical"), "tree": str(ROOT)})],
             cwd=ROOT, env=env, log=work / "canonical.log", limit=600)
         quote = (work / "canonical/quote.txt").read_text()
-        run("verify canonical quote", [str(scripts / "smoke"), json.dumps({"verify": {"quote": quote, "tree": origin["tree"]}})],
-            cwd=ROOT, env=env, log=work / "canonical-verify.log", limit=30)
-        if f"\nbinary {manifest['files']['blaze']['sha256']}\n" not in quote:
-            raise Refused("canonical quote does not name the installed release executable")
+        verify = {"quote": quote, "tree": origin["tree"], "binary": manifest["files"]["blaze"]["sha256"]}
+        verdict = run("verify canonical quote", [str(driver), json.dumps({"verify": verify})],
+                      cwd=ROOT, env=env, log=work / "canonical-verify.log", limit=30)
+        if verdict != "ok\n":
+            raise Refused(f"canonical verifier did not confirm the installed binary: {verdict!r}")
         receipt["quote"] = quote
         project = work / "export"
         shutil.copytree(ROOT / "harness/blaze_cli/hello", project)
@@ -534,9 +583,11 @@ def smoke(given: Smoke) -> dict[str, Any]:
         if exported != "hello from source: 1\n":
             raise Refused(f"release export produced wrong output: {exported!r}")
         receipt["release_export"] = {"sha256": digest(executable), "stdout": exported}
-        if installed_files(home, cargo_home, manifest) != before or source() != origin:
-            raise Refused("installed release or source identity moved during smoke")
+        if installed_files(home, cargo_home, manifest) != before or source() != origin or digest(driver) != receipt["smoke_driver"]:
+            raise Refused("installed release, smoke driver or source identity moved during smoke")
         verify_archive(archive, given.repository, given.version, given.target, origin)
+        if digest(archive) != receipt["archive"]["sha256"]:
+            raise Refused("release archive changed during smoke")
         receipt["complete"] = True
         return receipt
     except (OSError, ValueError, subprocess.SubprocessError) as error:

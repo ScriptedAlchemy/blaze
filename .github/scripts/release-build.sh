@@ -8,30 +8,54 @@ die() { echo "::error::$*" >&2; exit 1; }
 bounded() { local seconds=$1; shift; timeout -k 30 "$seconds" "$@"; }
 
 release=${BLAZE_RELEASE:-}
-[[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "BLAZE_RELEASE must be canonical 0.YYYYMMDD.N"
+[[ "$release" =~ ^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "BLAZE_RELEASE must be canonical 0.<number>.<number>"
+phase=${1:-all}
+case "$phase" in check|package|all) ;; *) die "expected check, package or all" ;; esac
+command -v timeout >/dev/null 2>&1 || die "timeout is required to bound release commands"
 command -v blaze >/dev/null 2>&1 || die "blaze is not on PATH; run ./.github/actions/blaze-bootstrap"
-command -v xz >/dev/null 2>&1 || die "xz is required to archive releases"
 
 targets=${RELEASE_TARGETS:-aarch64-unknown-linux-gnu aarch64-apple-darwin}
-# shellcheck disable=SC2206
-target_arr=($targets)
+[[ "$targets" != *$'\n'* ]] || die "expected a single line of release targets"
+read -r -a target_arr <<< "$targets"
 [[ ${#target_arr[@]} -gt 0 ]] || die "no release targets selected"
+selected=' '
 for target in "${target_arr[@]}"; do
   case "$target" in
     aarch64-unknown-linux-gnu | aarch64-apple-darwin) ;;
     *) die "unsupported release target $target" ;;
   esac
+  [[ "$selected" != *" $target "* ]] || die "duplicate release target $target"
+  selected+="$target "
 done
 
-original_release=$(cat crates/blaze-cli/RELEASE)
-pinned=$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)
-[[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || die "crates/blaze-toolchain/PINNED is not a 64-hex digest"
 remote=(--remote-cache https://pkg.ix.dev --stats)
 work=${RELEASE_WORK:-$RUNNER_TEMP/blaze-release}
-shelf=$work/toolchain-shelf
+mkdir -p "$work"
+work=$(cd "$work" && pwd -P)
+[[ "$work/" != "$(pwd -P)/"* ]] || die "release work must be outside the checkout"
+marker=crates/blaze-cli/RELEASE
+backup=$(mktemp "$work/RELEASE.XXXXXX")
+cp "$marker" "$backup"
+restore_release() { cp "$backup" "$marker"; }
+trap restore_release EXIT
+printf '%s\n' "$release" > "$marker"
+bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
+# The same checks apply to both Linux-hosted builds. Run them once in an
+# independent required job so they have their own deadline beside the cold AOT build.
+if [ "$phase" != package ]; then
+  bounded 1200 blaze check -p blaze-fact-shim "${remote[@]}" .
+  bounded 1200 blaze check -p blaze-launcher "${remote[@]}" .
+  bounded 3000 blaze check -p blaze-build -p blaze-emit "${remote[@]}" .
+  bounded 6300 blaze check -p blaze-cli "${remote[@]}" .
+  if [ "$phase" = check ]; then exit 0; fi
+fi
+
+command -v xz >/dev/null 2>&1 || die "xz is required to archive releases"
+pinned=$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)
+[[ "$pinned" =~ ^[0-9a-f]{64}$ ]] || die "crates/blaze-toolchain/PINNED is not a 64-hex digest"
+shelf=$work/source-home/.blaze/toolchain
 library=$work/library
-dist=$work/dist
-mkdir -p "$shelf" "$library" "$work/binaries" "$dist"
+mkdir -p "$shelf" "$library" "$work/binaries" "$HOME/.blaze/sources"
 
 scripts_dir=${BLAZE_SCRIPTS:-}
 [ -n "$scripts_dir" ] && [ -x "$scripts_dir/toolchain_cut" ] || die "BLAZE_SCRIPTS/toolchain_cut is missing"
@@ -39,20 +63,10 @@ scripts_dir=${BLAZE_SCRIPTS:-}
 
 bounded 300 "$scripts_dir/library_archive" "{\"command\":\"archive\",\"out\":\"$library\"}" \
   >"$work/library_archive.log" 2>&1 || { cat "$work/library_archive.log" >&2; die "library_archive failed"; }
-bounded 300 "$scripts_dir/toolchain_cut" \
+bounded 900 "$scripts_dir/toolchain_cut" \
   "{\"tree\":\".\",\"registry\":\"$RUNNER_TEMP/crate-cache\",\"sources\":\"$HOME/.blaze/sources\",\"shelf\":\"$shelf\",\"fetch\":true,\"macro_side\":true}" \
   >"$work/toolchain_cut.log" 2>&1 || { cat "$work/toolchain_cut.log" >&2; die "toolchain_cut failed"; }
 [ -f "$shelf/$pinned" ] || die "toolchain_cut did not produce pinned shelf manifest $pinned"
-mkdir -p "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
-cp -R "$shelf/." "$HOME/.blaze/toolchain/"
-if [ ! -e "$HOME/.blaze/v2/toolchain" ]; then ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"; fi
-
-printf '%s\n' "$release" > crates/blaze-cli/RELEASE
-bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
-bounded 1200 blaze check -p blaze-fact-shim "${remote[@]}"
-bounded 1200 blaze check -p blaze-launcher "${remote[@]}"
-bounded 1800 blaze check -p blaze-build -p blaze-emit "${remote[@]}"
-bounded 1800 blaze check -p blaze-cli "${remote[@]}"
 
 verify_binary() {
   local target=$1 bin=$2 header
@@ -71,10 +85,12 @@ verify_binary() {
 }
 
 build_program() {
-  local target=$1 package=$2 binary=$3 out=$4
+  local target=$1 package=$2 binary=$3 out=$4 seconds=3600
   local args=()
   if [ "$target" != aarch64-unknown-linux-gnu ]; then args=(--target "$target"); fi
-  bounded 7200 blaze build --aot-experimental "${args[@]}" -p "$package" --bin "$binary" -o "$out" "${remote[@]}"
+  if [ "$binary" = blaze ]; then seconds=16200; fi
+  bounded "$seconds" blaze build --aot-experimental "${args[@]}" -p "$package" --bin "$binary" -o "$out" "${remote[@]}" \
+    2>&1 | tee "$work/build-$target-$binary.log"
   [ -x "$out" ] || die "AOT build produced no executable: $out"
   verify_binary "$target" "$out"
 }
@@ -84,37 +100,44 @@ for target in "${target_arr[@]}"; do
     bounded 600 blaze warm-toolchain --target "$target" --stats
   fi
   target_bin="$work/binaries/$target"
-  mkdir -p "$target_bin"
+  scripts="$work/handoff/$target/scripts"
+  mkdir -p "$target_bin" "$scripts"
   build_program "$target" blaze-cli blaze "$target_bin/blaze"
   build_program "$target" blaze-launcher blaze-launcher "$target_bin/blaze-launcher"
   build_program "$target" blaze-fact-shim blaze-fact-shim "$target_bin/blaze-fact-shim"
   build_program "$target" blaze-dist-local blaze-dist-local "$target_bin/blaze-dist-local"
   build_program "$target" blaze-serve blaze-serve "$target_bin/blaze-serve"
+  build_program "$target" scripts smoke "$scripts/smoke"
   chmod 755 "$target_bin"/*
 done
 
 # The release version is baked into the binaries. Restore the tracked dev marker so source
 # identity and the package verifier see the exact clean source tree.
-printf '%s\n' "$original_release" > crates/blaze-cli/RELEASE
-
-linux_bin="$work/binaries/aarch64-unknown-linux-gnu"
-"$linux_bin/blaze" host-check
-smoke_dir=$work/hello-linux
-mkdir -p "$smoke_dir/src"
-cp harness/versus/hello/Cargo.toml harness/versus/hello/Cargo.lock "$smoke_dir/"
-printf 'fn main() { println!("blaze-release-smoke-ok"); }\n' > "$smoke_dir/src/main.rs"
-smoke_output=$(cd "$smoke_dir" && timeout -k 10 180 "$linux_bin/blaze" run -q --offline)
-[ "$smoke_output" = "blaze-release-smoke-ok" ] || die "Linux hello smoke output was $smoke_output"
+restore_release
+trap - EXIT
 
 for target in "${target_arr[@]}"; do
   target_bin="$work/binaries/$target"
-  python3 .github/scripts/dist_build_identity.py "{\"command\":\"seal\",\"binaries\":\"$target_bin\",\"services\":true}"
+  if [ "$target" = aarch64-unknown-linux-gnu ]; then
+    (
+      export HOME="$work/source-home" BLAZE_HOME="$work/source-home/.blaze"
+      bounded 30 "$target_bin/blaze" host-check
+      smoke_dir=$work/hello-linux
+      mkdir -p "$smoke_dir/src"
+      cp harness/versus/hello/Cargo.toml harness/versus/hello/Cargo.lock "$smoke_dir/"
+      printf 'fn main() { println!("blaze-release-smoke-ok"); }\n' > "$smoke_dir/src/main.rs"
+      cd "$smoke_dir"
+      smoke_output=$(bounded 180 "$target_bin/blaze" run -q --offline)
+      [ "$smoke_output" = "blaze-release-smoke-ok" ] || die "Linux hello smoke output was $smoke_output"
+    )
+  fi
+  dist="$work/handoff/$target/dist"
+  bounded 120 python3 .github/scripts/dist_build_identity.py "{\"command\":\"seal\",\"binaries\":\"$target_bin\",\"services\":true}"
   package_input=$(jq -nc \
     --arg repository ScriptedAlchemy/blaze \
     --arg version "$release" --arg target "$target" \
-    --arg binaries "$target_bin" --arg shelf "$shelf" --arg out "$dist" \
-    '{command:"package",repository:$repository,version:$version,target:$target,binaries:$binaries,shelf:$shelf,out:$out}')
-  python3 .github/scripts/install_archive.py "$package_input" >"$work/package-$target.json"
-  python3 .github/scripts/release_receipt.py "$release" "$target" "$target_bin" "$dist"
+    --arg binaries "$target_bin" --arg shelf "$shelf" --arg out "$dist" --arg scripts "$work/handoff/$target/scripts" \
+    '{command:"package",repository:$repository,version:$version,target:$target,binaries:$binaries,shelf:$shelf,out:$out,scripts:$scripts}')
+  bounded 1200 python3 .github/scripts/install_archive.py "$package_input" >"$work/package-$target.json"
   echo "Built, packaged and receipted $target"
 done
