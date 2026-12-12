@@ -142,6 +142,33 @@ const DIR_POSITIONAL: &[PositionalSpec<'static>] = &[PositionalSpec {
 // Subcommand specifications
 // ---------------------------------------------------------------------------
 
+// The commands that resolve a workspace graph take the same root features and script grants.
+const ALL_FEATURES: FlagSpec<'static> = FlagSpec {
+    long: "all-features",
+    help: "Enable every workspace feature",
+    ..
+};
+const NO_DEFAULT_FEATURES: FlagSpec<'static> = FlagSpec {
+    long: "no-default-features",
+    help: "Disable default workspace features",
+    ..
+};
+const FEATURES: OptSpec<'static> = OptSpec {
+    long: "features",
+    short: Some('F'),
+    value_name: "FEATURES",
+    multiple: true,
+    help: "Enable selected workspace features",
+    ..
+};
+const BUILD_ENV: OptSpec<'static> = OptSpec {
+    long: "build-env",
+    value_name: "NAME",
+    multiple: true,
+    help: "Grant an application environment variable to build scripts",
+    ..
+};
+
 const CHECK_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec {
         long: "verify",
@@ -153,16 +180,8 @@ const CHECK_FLAGS: &[FlagSpec<'static>] = &[
         help: "Skip automatic proof-carrying verification during `blaze check` (verification is on by default for files with contracts/refinements/proofs)",
         ..
     },
-    FlagSpec {
-        long: "all-features",
-        help: "Enable every workspace feature",
-        ..
-    },
-    FlagSpec {
-        long: "no-default-features",
-        help: "Disable default workspace features",
-        ..
-    },
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     FlagSpec { long: "each", help: "Report each body individually", .. },
     FlagSpec {
         long: "allow-unsafe",
@@ -193,21 +212,8 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
         value_hint: ValueHint::FilePath,
         ..
     },
-    OptSpec {
-        long: "features",
-        short: Some('F'),
-        value_name: "FEATURES",
-        multiple: true,
-        help: "Enable selected workspace features",
-        ..
-    },
-    OptSpec {
-        long: "build-env",
-        value_name: "NAME",
-        multiple: true,
-        help: "Grant an application environment variable to build scripts",
-        ..
-    },
+    FEATURES,
+    BUILD_ENV,
     OptSpec {
         long: "package",
         short: Some('p'),
@@ -307,16 +313,8 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         help: "Build the selected package's C ABI cdylib instead of its binary",
         ..
     },
-    FlagSpec {
-        long: "all-features",
-        help: "Enable every workspace feature",
-        ..
-    },
-    FlagSpec {
-        long: "no-default-features",
-        help: "Disable default workspace features",
-        ..
-    },
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     FlagSpec {
         long: "bundle",
         help: "Embed all reachable JIT code in a self-contained executable",
@@ -390,21 +388,8 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         completers: WORKSPACE_BIN_COMPLETERS,
         ..
     },
-    OptSpec {
-        long: "features",
-        short: Some('F'),
-        value_name: "FEATURES",
-        multiple: true,
-        help: "Enable selected workspace features",
-        ..
-    },
-    OptSpec {
-        long: "build-env",
-        value_name: "NAME",
-        multiple: true,
-        help: "Grant an application environment variable to build scripts",
-        ..
-    },
+    FEATURES,
+    BUILD_ENV,
     OptSpec {
         long: "reach-dump",
         value_name: "FILE",
@@ -534,6 +519,8 @@ const HOST_CHECK_CMD: CommandSpec<'static> = CommandSpec {
 };
 
 const RUN_FLAGS: &[FlagSpec<'static>] = &[
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     FlagSpec {
         long: "quiet",
         short: Some('q'),
@@ -586,6 +573,8 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const RUN_OPTS: &[OptSpec<'static>] = &[
+    FEATURES,
+    BUILD_ENV,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -752,6 +741,8 @@ const RUN_CMD: CommandSpec<'static> = CommandSpec {
 };
 
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
+    ALL_FEATURES,
+    NO_DEFAULT_FEATURES,
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
     FlagSpec { long: "doc", help: "Test only this package's library documentation", .. },
     FlagSpec { long: "fail-fast", help: "Stop starting new tests after the first failure", .. },
@@ -775,6 +766,8 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const TEST_OPTS: &[OptSpec<'static>] = &[
+    FEATURES,
+    BUILD_ENV,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",

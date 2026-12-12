@@ -4139,6 +4139,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workspace_commands_share_features_and_script_grants() {
+        for command in ["check", "build", "run", "test"] {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = [
+                "blaze", command, "-p", "blaze-cli", "--features", "publish", "-F", "extra",
+                "--all-features", "--no-default-features", "--build-env", "APP_SETTING",
+                "--build-env=APP_MODE", "--build-env=APP_SETTING",
+            ].iter().map(|&s| s.into()).collect();
+            let args = Io::simulated(world).need_args().expect("args");
+            let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+            let parsed = flags_in(&args, &frame).unwrap_or_else(|error| panic!("{command} flags: {error}"));
+            assert_eq!(parsed.features, ["publish", "extra"]);
+            assert!(parsed.all_features && parsed.no_default_features);
+            assert_eq!(parsed.build_env.as_slice(), ["APP_MODE", "APP_SETTING"]);
+        }
+    }
+
     /// `-F`/`--features`, `--all-features`, and `--no-default-features` parse across forms and
     /// produce distinct answer-root names from the default request (rule 21).
     #[test]
