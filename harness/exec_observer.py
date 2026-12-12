@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Observe a selected source Blaze's complete Linux process tree through termination.
 
 One JSON object (inline, a path, or `-`), compatible with Python 3.10:
@@ -30,7 +29,6 @@ import ctypes
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -38,8 +36,8 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field, fields, replace
+from pathlib import Path
 from typing import cast
-
 
 SCRIPT = "exec_observer.py"
 SCHEMA = 2
@@ -114,7 +112,7 @@ class Receipt:
 
 def mapping(value: object, names: set[str], where: str) -> dict[str, object]:
     if not isinstance(value, dict):
-        raise ValueError(f"{where} must be a JSON object")
+        raise TypeError(f"{where} must be a JSON object")
     result = cast(dict[str, object], value)
     if extra := set(result) - names:
         raise ValueError(f"{where} has unknown fields: {', '.join(sorted(extra))}")
@@ -427,16 +425,16 @@ def verify_commands(trace: dict[str, object], receipt: Receipt, blaze: str) -> N
                          f"but its trace ended {terminal!r}")
 
 
-def tracer_argv(given: Input, config: Path, python: str) -> list[str]:
-    return [given.tracer, "--kill-on-exit", "-ff", "-q", "-xx", "-s", "0", "-yy",
+def tracer_argv(tracer: str, config: Path, python: str) -> list[str]:
+    return [tracer, "--kill-on-exit", "-ff", "-q", "-xx", "-s", "0", "-yy",
             "-e", "trace=execve,execveat,clone,clone3,fork,vfork,exit,exit_group",
-            "-o", str(Path(given.out) / "exec.trace"), "--", python,
+            "-o", str(config.parent / "exec.trace"), "--", python,
             str(HERE / "exec_observer_child.py"), str(config)]
 
 
 def parent_death(parent: int) -> None:
-    # This launch-only CLI has no threads. The single-threaded pre-exec child sets
-    # PDEATHSIG before execing strace; EXITKILL in strace then owns its descendants.
+    # The fresh interpreter sets PDEATHSIG before execing strace. EXITKILL in
+    # strace then owns its descendants. Check for death during interpreter startup.
     # Killing this observer cannot leave a tracer and detached Blaze daemon behind.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
@@ -557,9 +555,11 @@ def observe(given: Input) -> int:
     parent = os.getpid()
     try:
         with (out / "tracer.log").open("xb") as tracer_log, (out / "supervisor.log").open("xb") as output:
-            process = subprocess.Popen(tracer_argv(given, config, python), stdin=subprocess.DEVNULL,
+            process = subprocess.Popen([python, "-I", str(HERE / SCRIPT), "--trace", str(parent),
+                                        given.tracer, str(config)],
+                                       stdin=subprocess.DEVNULL,
                                        stdout=output, stderr=tracer_log, cwd=given.cwd,
-                                       start_new_session=True, preexec_fn=lambda: parent_death(parent))
+                                       start_new_session=True)
             status = wait_tree(process, given)
         if (out / "tracer.log").stat().st_size:
             raise Failed("strace reported a diagnostic; execution evidence is not complete (see tracer.log)")
@@ -575,7 +575,7 @@ def observe(given: Input) -> int:
             raise Failed(f"execution tracer exited with status {status}", status)
     except Failed as error:
         failure = error
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         failure = Failed(f"execution evidence failed: {error}")
     finally:
         blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
@@ -613,9 +613,13 @@ def observe(given: Input) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--trace":
+        parent_death(int(sys.argv[2]))
+        args = tracer_argv(sys.argv[3], Path(sys.argv[4]), sys.executable)
+        os.execv(args[0], args)
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     try:
         sys.exit(observe(load(sys.argv[1])))
-    except (Failed, OSError, ValueError) as error:
+    except (Failed, OSError, TypeError, ValueError) as error:
         sys.exit(f"{SCRIPT}: {error}")

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Private traced supervisor for exec_observer.py; receives its exact saved input.
 
 Every selected command is a child of this process. strace follows all its descendants,
@@ -8,12 +7,12 @@ receipt records command outcomes only; complete tree termination is the observer
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from dataclasses import asdict
+from pathlib import Path
 
 from exec_observer import SCHEMA, SCOPE, Command, CommandResult, Failed, Input, load
 
@@ -77,5 +76,5 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     try:
         sys.exit(main(load(sys.argv[1])))
-    except (Failed, OSError, ValueError) as error:
+    except (Failed, OSError, TypeError, ValueError) as error:
         sys.exit(f"exec_observer_child.py: {error}")

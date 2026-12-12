@@ -53,12 +53,15 @@ SCRIPT = "nostd.py"
 MODULES = ("fs", "net", "thread", "process")
 CLOCKS = ("Instant", "SystemTime")
 DIRECT = re.compile(r"\blibc::|\buse libc\b|\bstd::(?:fs|net|thread|process)\b|\bstd::time::(?:Instant|SystemTime)\b")
-GROUP = re.compile(r"\bstd::\{([^;]*)\}", re.S)
+GROUP = re.compile(r"\bstd::\{([^;]*)\}", re.DOTALL)
 TIME_GROUP = re.compile(r"\btime::\{([^{}]*)\}")
-NO_STD = re.compile(r"^#!\[(?:no_std|cfg_attr\(not\(test\), no_std\))\]", re.M)
+GROUP_MODULE = re.compile(rf"(?:^|[{{,\s])(?:{'|'.join(MODULES)})\b(?=\s*(?:::|,|\}}|$))")
+GROUP_CLOCK = re.compile(rf"\b(?:{'|'.join(CLOCKS)})\b")
+QUALIFIED_CLOCK = re.compile(rf"\btime::(?:{'|'.join(CLOCKS)})\b")
+NO_STD = re.compile(r"^#!\[(?:no_std|cfg_attr\(not\(test\), no_std\))\]", re.MULTILINE)
 # An inline test module, which by convention is the last item of its file.
-TESTS = re.compile(r"^#\[cfg\((?:all\()?test\b[^\]]*\]\s*\n(?:\s*#\[[^\n]*\]\s*\n)*\s*mod \w+ \{", re.M)
-EXTERN_STD = re.compile(r"^\s*extern crate std\b", re.M)
+TESTS = re.compile(r"^#\[cfg\((?:all\()?test\b[^\]]*\]\s*\n(?:\s*#\[[^\n]*\]\s*\n)*\s*mod \w+ \{", re.MULTILINE)
+EXTERN_STD = re.compile(r"^\s*extern crate std\b", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -102,10 +105,10 @@ def uses(text: str) -> int:
     for group in GROUP.finditer(code):
         inner = group.group(1)
         # A module of the group, at its top level or nested: `fs`, `fs::File`, `fs::{..}`.
-        found += len(re.findall(r"(?:^|[{,\s])(?:%s)\b(?=\s*(?:::|,|\}|$))" % "|".join(MODULES), inner))
+        found += len(GROUP_MODULE.findall(inner))
         for clocks in TIME_GROUP.finditer(inner):
-            found += len(re.findall(r"\b(?:%s)\b" % "|".join(CLOCKS), clocks.group(1)))
-        found += len(re.findall(r"\btime::(?:%s)\b" % "|".join(CLOCKS), inner))
+            found += len(GROUP_CLOCK.findall(clocks.group(1)))
+        found += len(QUALIFIED_CLOCK.findall(inner))
     return found
 
 

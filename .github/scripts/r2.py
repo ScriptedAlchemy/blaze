@@ -53,7 +53,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Protocol, cast
 
 import dist_build_identity
-from install_archive import LLVM_LIBCALL_TESTS, TARGETS, binary_target
+from install_archive import TARGETS, binary_target
 
 Json = dict[str, Any]
 ArchiveVerifier = Callable[[Path, str, str, str, dict[str, str] | None], Json]

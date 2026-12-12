@@ -106,8 +106,8 @@ class DistributedLedgerTests(unittest.TestCase):
 
     def test_proceeds_without_a_module_builder(self) -> None:
         """With native proc macros, the fixture needs no separate module builder."""
-        with patch.object(d.distv2, "main", side_effect=lambda g: None) as acceptance:
-            result = self.invoke(code=0)
+        with patch.object(d.distv2, "main", return_value=None) as acceptance:
+            self.invoke(code=0)
         self.assertEqual(acceptance.call_count, 2)
         self.assertEqual([it.profile for it in [call.args[0] for call in acceptance.call_args_list]],
                          ["debug", "release"])

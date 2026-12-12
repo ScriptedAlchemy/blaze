@@ -45,10 +45,7 @@ include = [
   "harness/test_distributed.py",
   "harness/test_exec_observer.py",
   "harness/test_real_smoke.py",
-  "tools/astlog/scan.py",
-  "tools/cpus.py",
   "tools/typed-input",
-  "tools/vendor",
 ]
 
 # These harnesses arrange their sibling imports after computing HERE. Their runtime
@@ -84,10 +81,7 @@ include = [
   "harness/test_distributed.py",
   "harness/test_exec_observer.py",
   "harness/test_real_smoke.py",
-  "tools/astlog/scan.py",
-  "tools/cpus.py",
   "tools/typed-input",
-  "tools/vendor",
 ]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"

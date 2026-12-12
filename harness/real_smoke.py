@@ -67,20 +67,19 @@ import os
 import platform
 import re
 import shutil
-import subprocess
 import sys
 import typing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TypedDict
 
 from typed_input import parse
 
 # Run with `python3 -I`, which leaves the script's directory off the path: ran.py is beside it.
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import ran  # noqa: E402
-from ran import Command, Proof  # noqa: E402
+import ran
+from ran import Command, Proof
 
 STEPS = ("cold", "noop", "edit", "edition")
 # What the blaze-edition member prints (harness/real_smoke/edition/src/main.rs).
@@ -155,6 +154,19 @@ def said(r: ran.Ran) -> str:
     return " ".join(kept) or status[-1][:160]
 
 
+class ClangProgram(TypedDict):
+    member: str
+    sha256: str
+
+
+class ClangTarget(TypedDict):
+    name: str
+    sha256: str
+
+
+class ClangPin(TypedDict):
+    targets: dict[str, ClangTarget]
+    shelf_programs: dict[str, dict[str, ClangProgram | str]]
 
 
 def clang_shelf(asked: Input) -> Path:
@@ -164,8 +176,8 @@ def clang_shelf(asked: Input) -> Path:
     (`shelf_programs`) has that row's SHA-256. A refusal names what is missing or differs."""
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise ValueError("the smoke's C rows require the macOS ARM64 pinned native C backend")
-    pin = typing.cast(dict[str, Any], json.loads((TREE / "pins/clang.json").read_text()))
-    row = typing.cast(dict[str, Any], pin["targets"])[HOST]
+    pin = typing.cast(ClangPin, json.loads((TREE / "pins/clang.json").read_text()))
+    row = pin["targets"][HOST]
     root = (
         Path(asked.clang_shelf)
         if asked.clang_shelf is not None
@@ -181,10 +193,11 @@ def clang_shelf(asked: Input) -> Path:
             raise ValueError(
                 f"clang_shelf {shelf} holds no `{member}`: the pinned C toolchain was unpacked without it"
             )
-    for name, value in typing.cast(dict[str, Any], pin["shelf_programs"])[HOST].items():
-        if not isinstance(value, dict):
-            continue  # `names`: the sorted row names, not a program.
-        program = value
+    for name, program in pin["shelf_programs"][HOST].items():
+        if name == "names":
+            continue
+        if isinstance(program, str):
+            raise TypeError(f"missing pin record for {name}")
         path = shelf / program["member"].split("/", 1)[1]
         with path.open("rb") as held:
             digest = hashlib.file_digest(held, "sha256").hexdigest()
@@ -272,7 +285,7 @@ def main(argv: list[str]) -> None:
         )
     try:
         clang = clang_shelf(asked) if any(step != "edition" for step in asked.steps) else None
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, TypeError, ValueError, KeyError) as e:
         sys.exit(f"real_smoke.py: {e}")
     print(f"real smoke of {asked.blaze}, load {os.getloadavg()[0]:.0f}", flush=True)
     good = place(f"disk({disk or '?'})", Path(asked.work), asked, clang)

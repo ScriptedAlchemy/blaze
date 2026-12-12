@@ -13,9 +13,11 @@ import shutil
 import tempfile
 import typing
 import unittest
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import real_smoke as rs
@@ -38,12 +40,12 @@ class RealSmokeTests(unittest.TestCase):
         self.shelf.mkdir()
         (self.shelf / "manifest-record").write_text("synthetic shelf\n")
         self.clang = self.shelf / "clang"
-        self.pin = typing.cast(dict[str, Any], json.loads((rs.TREE / "pins/clang.json").read_text()))
-        self.clang_digest = typing.cast(dict[str, Any], self.pin["targets"])[rs.HOST]["sha256"]
+        self.pin = typing.cast(rs.ClangPin, json.loads((rs.TREE / "pins/clang.json").read_text()))
+        self.clang_digest = self.pin["targets"][rs.HOST]["sha256"]
         self.programs = {
             name: value
-            for name, value in typing.cast(dict[str, Any], self.pin["shelf_programs"])[rs.HOST].items()
-            if isinstance(value, dict)
+            for name, value in self.pin["shelf_programs"][rs.HOST].items()
+            if not isinstance(value, str)
         }
         self.make_clang_shelf()
         self.given = rs.Input(
@@ -83,7 +85,6 @@ class RealSmokeTests(unittest.TestCase):
         self, given: rs.Input | None = None, code: int = 1, differ: dict[str, str] | None = None
     ) -> None:
         given = given or self.given
-        from dataclasses import asdict
         with (
             self.digests(differ),
             contextlib.redirect_stdout(io.StringIO()),
@@ -94,9 +95,9 @@ class RealSmokeTests(unittest.TestCase):
 
     def test_blaze_compiles_the_fixture_directly_in_each_step(self) -> None:
         """Without the D52 bootstrap builder, blaze runs directly for all four steps."""
-        rows = []
+        rows: list[tuple[str, Mapping[str, str], str, int]] = []
 
-        def ran(command, proof):
+        def ran(command: rs.Command, proof: rs.Proof) -> rs.ran.Ran:
             self.assertEqual(command.args[1:3], ("run", "-p"))
             rows.append((command.args[3], command.env, proof.stdout, command.exit))
             return rs.ran.Ran(1.0, 0, proof.stdout, "")
@@ -116,7 +117,7 @@ class RealSmokeTests(unittest.TestCase):
             self.assertTrue((self.root / "work" / "logs" / f"{step}.stdout").is_file())
 
     def test_the_c_toolchain_shelf_is_copied_into_the_home_beside_the_rust_one(self) -> None:
-        def ran(command, proof):
+        def ran(command: rs.Command, proof: rs.Proof) -> rs.ran.Ran:
             return rs.ran.Ran(1.0, 0, proof.stdout, "")
 
         with patch.object(rs.ran, "run", side_effect=ran):
@@ -128,7 +129,6 @@ class RealSmokeTests(unittest.TestCase):
 
     def refuse(self, said: str, differ: dict[str, str] | None = None) -> None:
         """`main` with `self.given` stops before any row runs, saying `said`."""
-        from dataclasses import asdict
         with self.digests(differ), self.assertRaisesRegex(SystemExit, said):
             rs.main(["real_smoke.py", json.dumps(asdict(self.given))])
         self.assertFalse((self.root / "work").exists())
@@ -138,12 +138,10 @@ class RealSmokeTests(unittest.TestCase):
             self.refuse("require the macOS ARM64 pinned native C backend")
 
     def test_a_partial_stdout_line_cannot_satisfy_a_row(self) -> None:
-        from dataclasses import replace
         with patch.object(rs.ran, "run", return_value=rs.ran.Ran(1.0, 0, f"extra {rs.line(1)}\n", "")):
             self.invoke(replace(self.given, steps=("cold",)), code=1)
 
     def test_a_c_toolchain_shelf_that_lacks_a_member_or_differs_is_refused_by_name(self) -> None:
-        from dataclasses import replace
         shelf = self.clang / self.clang_digest
         (shelf / "bin/llvm-nm").unlink()
         self.refuse("holds no `bin/llvm-nm`")
@@ -200,8 +198,6 @@ class RealSmokeTests(unittest.TestCase):
 
     def test_input_refuses_module_builder_field(self) -> None:
         """With native proc macros, the input schema refuses the old D52 fields."""
-        from dataclasses import fields
-        import real_smoke as rs
         # Input has no modules or toolchain_home fields
         names = {f.name for f in fields(rs.Input)}
         self.assertNotIn("modules", names)
@@ -214,7 +210,7 @@ class RealSmokeTests(unittest.TestCase):
 
     def test_blaze_compile_failure_stops_every_row(self) -> None:
         """If blaze itself reports compile errors (non-zero exit), the harness exits non-zero."""
-        def ran(command, proof):
+        def ran(command: rs.Command, proof: rs.Proof) -> rs.ran.Ran:
             return rs.ran.Ran(1.0, 1, "", "compile error", "exit 1")
         with patch.object(rs.ran, "run", side_effect=ran):
             self.invoke(code=1)  # expects exit 1

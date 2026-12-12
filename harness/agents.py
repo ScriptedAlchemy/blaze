@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """What agents have learned (rule agents-json): one file per row under `agents/`.
 
     python3 -I harness/agents.py '<one JSON value>'

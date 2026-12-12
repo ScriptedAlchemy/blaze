@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -17,6 +16,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
@@ -181,6 +181,8 @@ class EvidenceTests(unittest.TestCase):
             "commands": [{"name": "protocol", "args": ["test"]}],
         }
         self.assertEqual(observer.load(json.dumps(value)).commands[0].name, "protocol")
+        with self.assertRaisesRegex(TypeError, "must be a JSON object"):
+            observer.load("[]")
         for field, change in (("unknown", True), ("command_seconds", True), ("reap_seconds", 0),
                               ("blaze", "relative"), ("commands", [{"name": "../escape", "args": ["test"]}]),
                               ("commands", [{"name": "stop", "args": ["test"]}]),
@@ -232,9 +234,11 @@ class EvidenceTests(unittest.TestCase):
             (self.root / "supervisor.json").write_text(json.dumps({
                 "schema": observer.SCHEMA, "scope": observer.SCOPE, "pid": 10, "complete": True,
                 "commands": [{"name": "protocol", "pid": 11, "returncode": command, "timed_out": False}]}))
-            with patch.object(observer.time, "monotonic", side_effect=[0.0,0.0,2.0]):
-                with self.assertRaisesRegex(observer.Failed, "descendants after commands") as failed:
-                    observer.wait_tree(cast(subprocess.Popen[bytes], Running()), given)
+            with (
+                patch.object(observer.time, "monotonic", side_effect=[0.0, 0.0, 2.0]),
+                self.assertRaisesRegex(observer.Failed, "descendants after commands") as failed,
+            ):
+                observer.wait_tree(cast(subprocess.Popen[bytes], Running()), given)
             self.assertEqual(failed.exception.code, expected)
 
 
