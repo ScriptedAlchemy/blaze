@@ -1,12 +1,7 @@
-# Rust (the nightly in pins/toolchain) and the LLVM 23 blaze pins
-# (pins/llvm.json), on any of the runners CI uses (hosted, and ix's). `llvm: build` is Nix
-# with the flake's dev shell fetched: a build of blaze, which links LLVM, runs in it
-# (`nix develop --command cargo build ...`), linked statically against that LLVM with the dev
-# shell's C toolchain and libc. `llvm: run` puts the pinned LLVM's tools the harnesses read with
-# (llvm-dwarfdump) on PATH; `llvm: none` is neither. Windows has no Nix: it fetches the same
-# pinned build with .github/scripts/llvm.py, which has llvm-pdbutil besides.
+# The site uses the pinned nightly for its wasm32 builds. The optional LLVM
+# package exposes inspection tools such as llvm-dwarfdump through Nix.
 name: toolchain
-description: Rust (the nightly in pins/toolchain) and LLVM 23
+description: Rust from pins/toolchain and optional LLVM tools
 inputs:
   components:
     description: rustup components besides rust-src (see below), space separated
@@ -15,7 +10,7 @@ inputs:
     description: rustup targets besides the host, space separated
     default: ""
   llvm:
-    description: build, run or none
+    description: "none, run (inspection tools), or build (also prepare the Nix development shell)"
     default: none
 runs:
   using: composite
@@ -43,14 +38,28 @@ runs:
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
         fi
 
+    - name: check requested LLVM tools
+      if: inputs.llvm != 'none'
+      shell: bash
+      env:
+        LLVM_MODE: ${{ inputs.llvm }}
+      run: |
+        case "$RUNNER_OS/$LLVM_MODE" in
+          Linux/run | Linux/build | macOS/run | macOS/build) ;;
+          *) echo "::error::Unsupported LLVM tools request $RUNNER_OS/$LLVM_MODE" >&2; exit 1 ;;
+        esac
     - if: runner.os != 'Windows' && inputs.llvm != 'none'
       uses: ./.github/actions/nix
     - name: LLVM 23 (Nix)
       if: runner.os != 'Windows' && inputs.llvm != 'none'
       shell: bash
+      env:
+        LLVM_MODE: ${{ inputs.llvm }}
       run: |
-        if [ "${{ inputs.llvm }}" = build ]; then nix develop --command true; fi
-        echo "$(nix build --no-link --print-out-paths .#llvm)/bin" >> "$GITHUB_PATH"
+        if [ "$LLVM_MODE" = build ]; then nix develop --command true; fi
+        tools=$(nix build --no-link --print-out-paths .#llvm)
+        test -x "$tools/bin/llvm-dwarfdump"
+        echo "$tools/bin" >> "$GITHUB_PATH"
 
     # The harnesses run the linker themselves, with the environment the compiler has. In Git
     # Bash the `link` of coreutils comes before the linker, so it goes.
@@ -59,26 +68,3 @@ runs:
     - if: runner.os == 'Windows'
       shell: bash
       run: rm -f /usr/bin/link.exe
-    # The build of the pinned LLVM the flake fetches, for Windows: the libraries, the headers and
-    # `llvm-config`, which is all the build reads. blaze links it statically: running it needs
-    # none of this.
-    - if: runner.os == 'Windows' && inputs.llvm != 'none'
-      id: llvm-windows
-      uses: actions/cache@v6
-      with:
-        path: C:\llvm
-        key: llvm-${{ hashFiles('pins/llvm.json') }}-x86_64-pc-windows-msvc
-    - if: runner.os == 'Windows' && inputs.llvm != 'none' && steps.llvm-windows.outputs.cache-hit != 'true'
-      uses: actions/setup-python@v7
-      with:
-        python-version: "3.13"
-    - name: LLVM 23 (Windows)
-      if: runner.os == 'Windows' && inputs.llvm != 'none' && steps.llvm-windows.outputs.cache-hit != 'true'
-      shell: bash
-      run: |
-        python .github/scripts/llvm.py '{"command": "fetch", "target": "x86_64-pc-windows-msvc", "dir": "C:\\llvm"}'
-    - if: runner.os == 'Windows' && inputs.llvm != 'none'
-      shell: bash
-      run: |
-        echo 'LLVM_SYS_231_PREFIX=C:\llvm' >> "$GITHUB_ENV"
-        echo 'C:\llvm\bin' >> "$GITHUB_PATH"

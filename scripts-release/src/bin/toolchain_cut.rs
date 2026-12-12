@@ -24,7 +24,7 @@
 //!   library proc macros and build scripts are built against, kept apart from the target side's
 //!   by type. The triples cut are the targets and the macro side's, sorted, each once; one not
 //!   among the pinned nightly's recorded targets is refused by name before anything is resolved.
-//! - With `cfront`, the path of an unpacked blaze LLVM prefix (`llvm.py fetch`), also puts its
+//! - With `cfront`, the path of an unpacked blaze LLVM prefix, also puts its
 //!   C toolchain helper on the shelf (D174, docs/plan/design/c.md "The toolchain side"):
 //!   `bin/blaze-cfront`, checked against `pins/cfront.json` for the prefix's target, as
 //!   `<shelf>/cfront/<sha256>/blaze-cfront`, beside the clang shelf's `<shelf>/clang/<sha256>/`.
@@ -800,7 +800,7 @@ fn place_cfront(tree: &Path, shelf: &Path, prefix: &Path) {
     let Some(member) = pin.get("member").and_then(blaze_script::Value::as_str) else { fail(&format!("{}: no `member`", pin_path.display())) };
     let Some(want) = pin.get("targets").and_then(|it| it.get(target)).and_then(|it| it.get("sha256")).and_then(blaze_script::Value::as_str) else {
         fail(&format!(
-            "{} pins no helper for {target}: build the LLVM archive with the llvm workflow, then `llvm.py pin`",
+            "{} pins no helper for {target}: provide a verified SHA-256 for {member} before cutting the helper",
             pin_path.display()
         ))
     };

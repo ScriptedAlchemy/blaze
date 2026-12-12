@@ -38,7 +38,7 @@ site {
     Section nix(title: "With Nix") {
       Code profile(lang: "bash", text: `nix profile install github:ScriptedAlchemy/blaze
         nix run github:ScriptedAlchemy/blaze -- build   # try it without installing`)
-      Dim cache("The merged flake keeps the fork's Nix graph/process controls and source-built `blaze-dist` package, including the pinned LLVM environment and optional Life demo guards. The prebuilt GitHub installer remains the verified no-Rust route; Nix builds from the checkout and is covered by the Nix graph/process gate controls.")
+      Dim cache("The flake builds the compiler and four companion programs from source with the pinned Blaze release. All targets require an ARM64 Linux Nix builder with a reflink-capable build directory and unlimited locked memory. The first launch installs missing toolchain records under `$HOME/.blaze/toolchain`. The old Life demo is no longer part of the checkout.")
     }
 
     Section from_source(title: "Building blaze itself") {

@@ -15,11 +15,11 @@
 //! - [`RUSTC_LLVM`]: the `LLVM version:` of the pinned rustc's `-vV`, from the recorded answers
 //!   (`pins/answers/rustc.json`, written by `harness/answers.py`); only those bytes are kept, not
 //!   the 400 KB file.
-//! - [`LLVM_JSON`], [`CLANG_JSON`]: the LLVM blaze links and the C toolchain native build scripts
-//!   run with, whose readers (vendor/llvm-sys, blaze-build-script `toolchain`) parse them; their
-//!   top-level [`LLVM_VERSION`], [`LLVM_COMMIT`] and [`CLANG_VERSION`] are read here.
+//! - [`LLVM_JSON`], [`CLANG_JSON`] describe the LLVM inspection tools and the C toolchain for
+//!   native build scripts. Their top-level [`LLVM_VERSION`], [`LLVM_COMMIT`] and [`CLANG_VERSION`]
+//!   are read here.
 //! - The `*_PATH` constants: each file's path from the repository's root, for messages and for
-//!   the tools that read a checkout's files by path (scripts/src/bin/toolchain_cut.rs).
+//!   the tools that read a checkout's files by path (scripts-release/src/bin/toolchain_cut.rs).
 //!
 //! No dependency, so that every crate can take the facts from here: blaze-manifest is below
 //! blaze-toolchain (blaze-toolchain -> blaze-fetch -> blaze-manifest), so the facts cannot live
@@ -38,7 +38,7 @@
 pub const TOOLCHAIN_PATH: &str = "pins/toolchain";
 /// `pins/rust.txt`: the nightly's version lines, commit and archives.
 pub const RUST_PATH: &str = "pins/rust.txt";
-/// `pins/llvm.json`: the LLVM blaze links.
+/// `pins/llvm.json` pins the LLVM inspection tools.
 pub const LLVM_PATH: &str = "pins/llvm.json";
 /// `pins/clang.json`: the C toolchain, shelf programs and host tools native build scripts run with.
 pub const CLANG_PATH: &str = "pins/clang.json";

@@ -1,5 +1,5 @@
 {
-  description = "blaze: source-built compiler, distributed helpers, Nix unit graphs and process controls for the merged fork";
+  description = "blaze: source-built compiler, distributed services and development shells";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -27,10 +27,7 @@
         nightly = pkgs.rust-bin.nightly.${pin}.default.override {
           extensions = [ "rustc-codegen-cranelift-preview" ];
         };
-        # The pinned LLVM archive. pins/llvm.json supplies archive identities. Kept while
-        # `blaze-build-script`'s native toolchain continues to need LLVM for Clang's LLVM
-        # builtins; the fork's own LLVM backend (`crates/blaze-llvm-abi`, `blaze-cli/llvm`
-        # feature) was removed in sync-20261211.
+        # Inspection and benchmark tools only. The compiler uses its own emitter.
         llvmPin = builtins.fromJSON (builtins.readFile ./pins/llvm.json);
         triple = {
           x86_64-linux = "x86_64-unknown-linux-gnu";
@@ -38,7 +35,7 @@
           aarch64-darwin = "aarch64-apple-darwin";
         }.${system};
         llvm =
-          let pin = llvmPin.targets.${triple} or (throw "pins/llvm.json has no LLVM for ${triple}: run the llvm workflow");
+          let pin = llvmPin.targets.${triple} or (throw "pins/llvm.json has no LLVM tools for ${triple}");
           in pkgs.stdenv.mkDerivation {
             pname = "blaze-llvm";
             inherit (llvmPin) version;
@@ -50,13 +47,12 @@
             dontStrip = true;
             installPhase = "cp -r . $out";
           };
-        llvmEnv = { LLVM_SYS_231_PREFIX = "${llvm}"; };
         scripts = {
           packages = [ pkgs.uv pkgs.python313 pkgs.nodejs ];
           UV_PYTHON = "${pkgs.python313}/bin/python3";
           UV_PYTHON_DOWNLOADS = "never";
         };
-        bench = llvmEnv // {
+        bench = {
           packages = [
             rust
             pkgs.python313
@@ -84,138 +80,34 @@
           inherit (scripts) UV_PYTHON UV_PYTHON_DOWNLOADS;
           hardeningDisable = [ "all" ];
         };
-        rustPlatform = pkgs.makeRustPlatform {
-          cargo = rust;
-          rustc = rust;
-        };
-        src = self;
-        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-        dist = rustPlatform.buildRustPackage {
-          pname = "blaze-dist";
-          inherit version src;
-          BLAZE_GIT_SHA = self.shortRev or self.dirtyShortRev or "";
-          cargoLock.lockFile = ./Cargo.lock;
-          doCheck = false;
-          LLVM_SYS_231_PREFIX = "${llvm}";
-          auditable = false;
-          buildPhase = ''
-            runHook preBuild
-            cargo build --release --locked --offline --target ${triple} --features blaze-cli/llvm --bins -p blaze-cli -p blaze-launcher -p blaze-fact-shim -p blaze-dist-local -p blaze-serve
-            runHook postBuild
-          '';
-          installPhase = ''
-            runHook preInstall
-            mkdir -p $out/bin $out/share/blaze
-            for binary in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
-              install -m 755 target/${triple}/release/$binary $out/bin/$binary
-            done
-            cp -r library $out/share/blaze/library
-            runHook postInstall
-          '';
+        dist = import ./tools/nix/dist.nix {
+          inherit pkgs triple;
+          src = self;
+          builder = nixpkgs.legacyPackages.aarch64-linux;
         };
         duckdb =
           assert pkgs.duckdb.version == "1.5.5";
           pkgs.duckdb;
-        daemon = pkgs.runCommand "blaze-${version}" {
+        daemon = pkgs.runCommand "blaze-${dist.version}" {
           nativeBuildInputs = [ pkgs.makeWrapper ];
           meta.mainProgram = "blaze";
         } ''
-          mkdir -p $out/bin
+          mkdir -p "$out/bin"
           for bin in ${dist}/bin/*; do
-            makeWrapper $bin $out/bin/$(basename $bin) --prefix PATH : ${rust}/bin \
-              --set BLAZE_DUCKDB ${duckdb}/bin/duckdb
+            makeWrapper "$bin" "$out/bin/$(basename "$bin")" --set BLAZE_DUCKDB ${duckdb}/bin/duckdb
           done
         '';
-        run = pkgs.writeShellScriptBin "blaze" ''
-          export PATH=${daemon}/bin:${rust}/bin:$PATH
-          exec ${daemon}/bin/blaze "$@"
-        '';
-
-        guiLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
-          libGL
-          libxkbcommon
-          wayland
-          libx11
-          libxcursor
-          libxi
-          libxrandr
-          libxcb
-        ]);
-        libPath = pkgs.lib.makeLibraryPath guiLibs;
-
-        # tools/nix/units.nix and tools/nix/units/*.json provide per-cargo-unit Nix graphs.
-        # The gate's Nix graph/process controls exercise refresh_nix_graphs.py and these graphs.
-        units = json: import ./tools/nix/units.nix {
-          inherit pkgs rust guiLibs json;
-          repo = ./.;
-          gitSha = self.shortRev or self.dirtyShortRev or "";
-        };
-        lifeUnits =
-          if builtins.pathExists ./crates/blaze-api/Cargo.toml
-          then units ./tools/nix/units/life.json
-          else throw "the retained Nix life demo requires the removed blaze-api/live protocol; port its source CLI bridge before claiming live-demo acceptance";
-        life-bin = pkgs.runCommand "blaze-life-bin" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
-          mkdir -p $out/bin
-          makeWrapper ${builtins.head lifeUnits.roots}/bin/life $out/bin/life \
-            --prefix LD_LIBRARY_PATH : ${libPath}
-        '';
-        # The deleted crates/blaze-graph path is intentionally absent from this fileset. Its
-        # scheduler mechanisms have moved into surviving blaze-core/blaze-spin/blaze-mem homes;
-        # the Nix graph generator must be regenerated after code resolution if a unit still names it.
-        lifeSource = if builtins.pathExists ./crates/blaze-api/Cargo.toml then pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.unions [
-            ./Cargo.toml
-            ./apps/Cargo.toml
-            ./Cargo.lock
-            ./apps/Cargo.lock
-            ./demo/life
-            ./crates/blaze-api
-            ./crates/blaze-bytes
-            ./crates/blaze-check
-            ./crates/blaze-core
-            ./crates/blaze-format
-            ./crates/blaze-ids
-            ./crates/blaze-inproc
-            ./crates/blaze-inproc-rt
-            ./library/blaze_inproc_rt
-            ./crates/blaze-live
-            ./crates/blaze-mem
-            ./crates/blaze-phf
-            ./crates/blaze-protocol
-            ./crates/blaze-query
-            ./crates/blaze-query-macros
-            ./crates/blaze-radix
-            ./crates/blaze-reclaim
-            ./crates/blaze-rng
-            ./crates/blaze-sha256
-            ./crates/intern
-            ./crates/stdx
-            ./vendor/blake3-servil
-          ];
-        } else throw "the retained Nix life source needs its removed blaze-api/live dependencies and a current source CLI bridge";
-        lifeVendor = pkgs.rustPlatform.importCargoLock { lockFile = ./demo/life/Cargo.lock; };
-        life = pkgs.writeShellScriptBin "blaze-life" ''
-          export BLAZE_LIFE_SOURCE=${lifeSource} BLAZE_LIFE_VENDOR=${lifeVendor}
-          export BLAZE_LIFE_DAEMON_BINS=${dist}/bin BLAZE_LIFE_PREBUILT=${life-bin}/bin/life
-          export BLAZE_LIFE_PATH=${rust}/bin${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ":${pkgs.stdenv.cc}/bin"}
-          export BLAZE_LIFE_LIBS=${libPath}
-          exec ${pkgs.python3}/bin/python3 -I ${./tools/nix/life_launch.py} "$@"
-        '';
+        run = daemon;
       in {
         packages = {
           default = daemon;
           blaze = daemon;
-          inherit dist daemon run life life-bin duckdb;
+          inherit dist daemon run duckdb;
           inherit llvm;
         };
         apps.default = {
           type = "app";
           program = "${run}/bin/blaze";
-        };
-        apps.life = {
-          type = "app";
-          program = "${life}/bin/blaze-life";
         };
         apps.blaze = {
           type = "app";
@@ -225,7 +117,7 @@
           type = "app";
           program = "${duckdb}/bin/duckdb";
         };
-        devShells.default = pkgs.mkShell (llvmEnv // {
+        devShells.default = pkgs.mkShell ({
           packages = scripts.packages ++ [ pkgs.rustup llvm pkgs.unixtools.ps ];
           inherit (scripts) UV_PYTHON UV_PYTHON_DOWNLOADS;
           RUSTUP_TOOLCHAIN = pkgs.lib.fileContents ./pins/toolchain;
@@ -234,12 +126,12 @@
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-Clinker-features=-lld";
         });
-        devShells.wasm = pkgs.mkShell (llvmEnv // {
+        devShells.wasm = pkgs.mkShell {
           packages = scripts.packages ++ [ pkgs.rustup llvm pkgs.wasmtime pkgs.wasm-tools pkgs.wasm-bindgen-cli ];
           inherit (scripts) UV_PYTHON UV_PYTHON_DOWNLOADS;
           RUSTUP_TOOLCHAIN = pkgs.lib.fileContents ./pins/toolchain;
           hardeningDisable = [ "all" ];
-        });
+        };
         devShells.bench = pkgs.mkShell bench;
         devShells.scripts = pkgs.mkShell scripts;
         devShells.bench-bun = (pkgs.mkShell.override { stdenv = pkgs.llvmPackages_23.stdenv; }) {

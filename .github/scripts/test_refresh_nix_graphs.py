@@ -1,13 +1,11 @@
-#!/usr/bin/env python3
-"""Exercise isolated metadata refresh and the lifetime of its graph commands."""
+"""Exercise the offline Nix build, shelf installation and isolated graph refresh."""
 import asyncio
-from contextlib import redirect_stderr
-from pathlib import Path
 import hashlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +13,8 @@ import tempfile
 import time
 import tomllib
 import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
 from unittest.mock import patch
 
 import refresh_nix_graphs as refresh
@@ -22,6 +22,12 @@ import refresh_nix_graphs as refresh
 SPEC = importlib.util.spec_from_file_location("unit_graph", refresh.ROOT / "tools/nix/unit_graph.py")
 graph = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(graph)
+
+
+def live_pids():
+    rows = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "stat="],
+                          capture_output=True, text=True, timeout=2, check=True).stdout.splitlines()
+    return {int(row.split()[0]) for row in rows if row.split()[1][0] not in ("Z", "X")}
 
 
 class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
@@ -66,14 +72,11 @@ class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
         remaining = {int(path.read_text()) for path, _ in self.descendants if path.exists()}
         deadline = time.monotonic() + 2
         while remaining:
-            rows = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "stat="],
-                                  capture_output=True, text=True, timeout=2, check=True).stdout.splitlines()
-            remaining.intersection_update(int(row.split()[0]) for row in rows
-                                          if row.split()[1][0] not in ("Z", "X"))
+            remaining.intersection_update(await asyncio.to_thread(live_pids))
             if remaining and time.monotonic() >= deadline:
                 self.fail(f"fixture descendants did not stop: {remaining}")
             if remaining:
-                time.sleep(0.005)
+                await asyncio.sleep(0.005)
         self.temp.cleanup()
 
     def command(self, source, *args):
@@ -114,9 +117,12 @@ class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
 
         command = self.command("import sys; [print(i, file=sys.stderr) for i in range(35)]; sys.exit(23)")
         diagnostics = io.StringIO()
-        with patch.object(graph, "cleanup_step", side_effect=failed_observation), redirect_stderr(diagnostics):
-            with self.assertRaises(graph.StepError) as raised:
-                await graph.run_step("original", command, 5, self.directory)
+        with (
+            patch.object(graph, "cleanup_step", side_effect=failed_observation),
+            redirect_stderr(diagnostics),
+            self.assertRaises(graph.StepError) as raised,
+        ):
+            await graph.run_step("original", command, 5, self.directory)
         self.assertEqual(str(raised.exception),
                          f"step 'original' failed\n  command: {' '.join(command)}\n  exit code: 23\n  stderr tail:\n"
                          + "\n".join(map(str, range(5, 35))))
@@ -149,11 +155,13 @@ class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
                                        self.directory / f"ready-{name}")
             return self.capture(command, *args, **kwargs)
 
-        with patch.object(graph.subprocess, "Popen", side_effect=cargo), \
-                patch.object(graph, "toolchain_prefix", return_value=[]):
-            with self.assertRaises(ExceptionGroup) as raised:
-                async with asyncio.timeout(5):
-                    await graph.fetch_graphs(self.directory, ["-p", "missing-fixture"])
+        with (
+            patch.object(graph.subprocess, "Popen", side_effect=cargo),
+            patch.object(graph, "toolchain_prefix", return_value=[]),
+            self.assertRaises(ExceptionGroup) as raised,
+        ):
+            async with asyncio.timeout(5):
+                await graph.fetch_graphs(self.directory, ["-p", "missing-fixture"])
         failures = raised.exception.exceptions
         self.assertEqual(len(failures), 1)
         self.assertIsInstance(failures[0], graph.StepError)
@@ -249,10 +257,7 @@ class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIn("left live processes after it exited", str(raised.exception))
                 pid = int(pid_file.read_text())
-                rows = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "stat="],
-                                      capture_output=True, text=True, timeout=2, check=True).stdout.splitlines()
-                self.assertFalse([row for row in rows if int(row.split()[0]) == pid
-                                  and row.split()[1][0] not in ("Z", "X")], f"descendant {pid} survived")
+                self.assertNotIn(pid, await asyncio.to_thread(live_pids), f"descendant {pid} survived")
                 self.assertIsNone(unrelated.poll(), "cleanup touched an unrelated process group")
         os.killpg(unrelated.pid, signal.SIGKILL)
         unrelated.wait(timeout=2)
@@ -264,31 +269,37 @@ class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(failed_call=failed_call):
                 calls = []
 
-                def fail_census(process, seconds):
+                def fail_census(process, seconds, calls=calls, failed_call=failed_call):
                     calls.append(seconds)
                     if len(calls) == failed_call:
                         raise subprocess.TimeoutExpired(["ps", "-A"], seconds)
                     return live_group(process, seconds)
 
-                with patch.object(graph, "live_group", side_effect=fail_census):
-                    with self.assertRaisesRegex(graph.StepError, "step 'census' cleanup failed:.*timed out"):
-                        await graph.run_step("census", self.command("pass"), 5, self.directory)
+                with (
+                    patch.object(graph, "live_group", side_effect=fail_census),
+                    self.assertRaisesRegex(graph.StepError, "step 'census' cleanup failed:.*timed out"),
+                ):
+                    await graph.run_step("census", self.command("pass"), 5, self.directory)
                 self.assertEqual(calls, [graph.CLEANUP_SECONDS] * failed_call)
                 self.assert_reaped()
 
     async def test_a_failed_group_observation_still_kills_and_reaps(self):
-        with patch.object(graph, "live_group", side_effect=OSError("injected ps failure")), \
-                redirect_stderr(io.StringIO()) as diagnostics:
-            with self.assertRaisesRegex(graph.StepError, "step 'timeout' timed out"):
-                await graph.run_step("timeout", self.command("import time; time.sleep(60)"), 0.1, self.directory)
+        with (
+            patch.object(graph, "live_group", side_effect=OSError("injected ps failure")),
+            redirect_stderr(io.StringIO()) as diagnostics,
+            self.assertRaisesRegex(graph.StepError, "step 'timeout' timed out"),
+        ):
+            await graph.run_step("timeout", self.command("import time; time.sleep(60)"), 0.1, self.directory)
         self.assertIn("cleanup failed: injected ps failure", diagnostics.getvalue())
         self.assert_reaped()
 
     async def test_emergency_signal_failure_preserves_the_census_error(self):
-        with patch.object(graph, "live_group", side_effect=subprocess.TimeoutExpired(["ps"], 0.25)), \
-                patch.object(graph.os, "killpg", side_effect=PermissionError("signal denied")):
-            with self.assertRaisesRegex(graph.StepError, r"cleanup failed:.*timed out.*SIGKILL.*signal denied"):
-                await graph.run_step("census", self.command("pass"), 5, self.directory)
+        with (
+            patch.object(graph, "live_group", side_effect=subprocess.TimeoutExpired(["ps"], 0.25)),
+            patch.object(graph.os, "killpg", side_effect=PermissionError("signal denied")),
+            self.assertRaisesRegex(graph.StepError, r"cleanup failed:.*timed out.*SIGKILL.*signal denied"),
+        ):
+            await graph.run_step("census", self.command("pass"), 5, self.directory)
         self.assert_reaped()
 
     async def test_group_exit_between_snapshot_and_signal_is_reaped(self):
@@ -314,6 +325,100 @@ class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raced, [signal.SIGTERM])
         self.assertEqual(process.returncode, 0)
         self.assert_reaped()
+
+
+class SourceDistributionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.pin = "d" * 64
+        marker = self.root / "crates/blaze-toolchain/PINNED"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(self.pin + "\n")
+        self.tools = refresh.ROOT / "tools/nix"
+        self.env = {"HOME": str(self.root), "PATH": str(self.root) + os.pathsep + os.environ["PATH"]}
+        # The flake supplies GNU coreutils on Darwin too.
+        if sys.platform == "darwin":
+            for name in ("timeout", "ln"):
+                tool = shutil.which("g" + name)
+                if tool:
+                    (self.root / name).symlink_to(tool)
+        blaze = self.root / "blaze"
+        blaze.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, shutil, sys
+if pathlib.Path(sys.argv[0]).name == "toolchain_cut":
+    args = json.loads(sys.argv[1])
+    assert args == dict(tree=".", registry="cached crates", shelf=args["shelf"], fetch=False, macro_side=True)
+    (pathlib.Path(args["shelf"]) / os.environ["MANIFEST"]).write_text("record")
+else:
+    with open("builds", "a") as builds:
+        print(json.dumps(sys.argv[1:]), file=builds)
+    shutil.copy(sys.argv[0], sys.argv[sys.argv.index("-o") + 1])
+""")
+        blaze.chmod(0o755)
+
+    def build(self, target, manifest):
+        dest = self.root / target
+        result = subprocess.run(
+            ["bash", self.tools / "build-dist.sh", target, "cached crates", dest],
+            cwd=self.root, env=dict(self.env, MANIFEST=manifest), capture_output=True, text=True, timeout=15, check=False,
+        )
+        builds = self.root / "builds"
+        rows = [json.loads(line) for line in builds.read_text().splitlines()]
+        builds.unlink()
+        return result, rows
+
+    def test_cut_is_native_and_the_compiler_and_services_follow_the_selected_target(self):
+        programs = ["blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve"]
+        for target in ("aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"):
+            with self.subTest(target=target):
+                result, rows = self.build(target, self.pin)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = ["build", "--offline", "--aot-experimental"]
+                dest = self.root / target
+                expected = [args + ["-p", "scripts-release", "--bin", "toolchain_cut", "-o", str(dest / "toolchain_cut")]]
+                if target != "aarch64-unknown-linux-gnu":
+                    args += ["--target", target]
+                for name in programs:
+                    package = "blaze-cli" if name == "blaze" else name
+                    expected.append(args + ["-p", package, "--bin", name, "-o", str(dest / "bin" / name)])
+                self.assertEqual(rows, expected)
+                self.assertEqual(sorted(p.name for p in (dest / "bin").iterdir()), sorted(programs))
+                self.assertFalse((dest / "toolchain_cut").exists())
+
+    def test_wrong_manifest_stops_before_the_first_service(self):
+        result, rows = self.build("aarch64-apple-darwin", "a" * 64)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lacks the pinned manifest " + self.pin, result.stderr)
+        self.assertEqual(len(rows), 1)
+
+    def test_shelf_keeps_an_existing_record_and_refuses_a_symlink(self):
+        source = self.root / "records"
+        source.mkdir()
+        (source / self.pin).write_text("record")
+        home_record = self.root / ".blaze/toolchain" / self.pin
+
+        def install():
+            return subprocess.run(
+                ["bash", self.tools / "install-shelf.sh", source],
+                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10, check=False,
+            )
+
+        first = install()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(home_record.read_text(), "record")
+        old = home_record.stat()
+        second = install()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(home_record.stat().st_ino, old.st_ino)
+        home_record.unlink()
+        home_record.symlink_to(source / self.pin)
+        refused = install()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(str(home_record), refused.stderr)
+        self.assertTrue(home_record.is_symlink())
+        self.assertEqual(list(home_record.parent.iterdir()), [home_record])
 
 
 class RefreshTests(unittest.TestCase):
@@ -399,7 +504,7 @@ class RefreshTests(unittest.TestCase):
     def test_bad_regeneration_never_gets_an_export_receipt(self):
         for fault in ("unrelated", "mismatched", "missing-platform", "process"):
             with self.subTest(fault=fault):
-                def faulty(command, cwd):
+                def faulty(command, cwd, fault=fault):
                     if command[0] == "git" or (command[0] == "nix" and command[4] == "cargo"):
                         return self.metadata(command, cwd)
                     if fault == "process":
