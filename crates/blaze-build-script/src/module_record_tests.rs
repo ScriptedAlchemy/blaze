@@ -129,11 +129,22 @@ fn wrong_key_owner_or_static_request_never_queries_untrusted_read_names() {
         assert_ne!(ask.family(alloc()).unwrap(), request.family(alloc()).unwrap());
         assert_eq!(ask.verify(id.key(), id.text(), &current, alloc()), Ok(NativeMatch::Miss(NativeMiss::RequestMismatch)));
     }
-    for header in [FORMAT, LEGACY_NATIVE_SCRIPT, LEGACY_NATIVE_MACRO] {
+    assert_eq!(current.reads.get(), 0);
+}
+
+#[test]
+fn previous_native_module_formats_miss_before_receipt_replay() {
+    let request = request();
+    let current = View::new(inputs(b"new"));
+    let id = request.seal(&current.facts, script(), alloc()).unwrap();
+    // Freeze the actual old headers here, independent of the reader's constants.
+    for header in ["blaze build-script module 3", "blaze build-script module native 1", "blaze proc-macro module native 1"] {
         let legacy = std::format!("{header}\nbuilder blaze-native\n");
-        assert_eq!(request.verify(wrong, &legacy, &current, alloc()), Ok(NativeMatch::Miss(NativeMiss::LegacySchema)));
+        assert_eq!(request.verify(id.key(), &legacy, &current, alloc()), Ok(NativeMatch::Miss(NativeMiss::LegacySchema)));
     }
     assert_eq!(current.reads.get(), 0);
+    assert!(matches!(request.verify(id.key(), id.text(), &current, alloc()), Ok(NativeMatch::Hit(_))));
+    assert_eq!(current.reads.get(), current.facts.len());
 }
 
 #[test]

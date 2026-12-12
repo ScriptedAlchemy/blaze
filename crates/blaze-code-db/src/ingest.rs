@@ -49,10 +49,6 @@ const DOMAIN_ITEM_KEY: &str = "blaze-code-db v1 item-key";
 const DOMAIN_SIBLING_KEY: &str = "blaze-code-db v1 sibling-key";
 const ITEM_META_MAGIC: [u8; 4] = *b"BZIM";
 
-/// Namespace for snapshots indexed by source revision. A live comparison needs
-/// the same sibling keys and crate names on both sides of the edit.
-pub const SOURCE_INDEX_VERSION: &str = "v3";
-
 /// Input file passed to [`import_workspace`].
 #[derive(Clone, Copy, Debug)]
 pub struct WorkspaceFile<'a> {

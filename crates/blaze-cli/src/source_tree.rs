@@ -23,7 +23,7 @@ use std::sync::{Arc, RwLock};
 use blaze_code_db::{
     BaseTree as CodeDbBaseTree, CodeDb, CodeDbConfig, CodeDbError, FileDelta, IngestOpts, LtHash,
     OverlayStats, RustFile, SnapshotDigest, WorkspaceFile, WorkspaceOverlay,
-    import_git_pack_into_tx, import_workspace, ingest::{SOURCE_INDEX_VERSION, infer_crate_name},
+    import_git_pack_into_tx, import_workspace, ingest::infer_crate_name,
 };
 use blaze_core::DirName;
 use blaze_git::Oid;
@@ -1051,6 +1051,10 @@ fn resolve_head_oid_in_dir(
 // `blaze-code-db` persistence helpers (`MappedFileIo` on Unix, `SimBlockIo` in tests)
 // ---------------------------------------------------------------------------
 
+/// Both ref families index snapshots by source revision. A live comparison
+/// needs the same sibling keys and crate names on both sides of the edit.
+const SOURCE_INDEX_VERSION: &str = "v3";
+
 fn commit_ref(sha_hex: &str) -> String {
     format!("refs/{SOURCE_INDEX_VERSION}/commits/{sha_hex}")
 }
@@ -1391,6 +1395,48 @@ mod tests {
     use blaze_code_db::export_snapshot_to_git_pack;
     use blaze_own::testing::heap as test_heap;
     use bstd::io::{Io, Limits, SimWorld};
+
+    #[test]
+    fn previous_source_index_versions_do_not_answer_current_lookups() {
+        let heap = test_heap();
+        let files = sample_workspace_files();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+            let io = SimBlockIo::new_4k(Blocks(SIM_CODEDB_BLOCKS), 0, heap.alloc()).expect("sim io");
+            let mut db = CodeDb::open(io, CodeDbConfig::DEFAULT, &alloc).expect("open index");
+            let mut tx = db.begin_tx();
+            let snap = import_workspace(&mut tx, &files, IngestOpts::DEFAULT, &alloc).expect("import");
+            let old = [
+                format!("refs/commits/{oid}"),
+                format!("refs/trees/{oid}"),
+                format!("refs/v2/commits/{oid}"),
+                format!("refs/v2/trees/{oid}"),
+            ];
+            for name in &old {
+                tx.set_ref(name, snap, &alloc).expect("previous ref");
+            }
+            db.commit_tx(tx, &alloc).expect("commit previous refs");
+            let commit = commit_ref(oid);
+            let tree = tree_ref(oid);
+            assert_eq!(db.get_ref(&commit), None);
+            assert_eq!(db.get_ref(&tree), None);
+
+            let mut tx = db.begin_tx();
+            tx.set_ref(&commit, snap, &alloc).expect("current commit");
+            db.commit_tx(tx, &alloc).expect("commit current ref");
+            assert_eq!(db.get_ref(&commit), Some(snap));
+            assert_eq!(db.get_ref(&tree), None);
+            let mut tx = db.begin_tx();
+            tx.set_ref(&tree, snap, &alloc).expect("current tree");
+            db.commit_tx(tx, &alloc).expect("commit current tree");
+            assert_eq!(db.get_ref(&tree), Some(snap));
+            for name in &old {
+                assert_eq!(db.get_ref(name), Some(snap));
+            }
+            let _io = db.free(&alloc);
+        });
+    }
 
     #[test]
     fn distinct_impl_heads_survive_reordering_and_one_body_edit() {

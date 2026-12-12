@@ -495,9 +495,15 @@ class AcceptanceGateTests(unittest.TestCase):
              shell_step(MAIN, "distributed library models and planted controls")),
         ):
             with self.subTest(step=name):
-                words = shlex.split(command.replace("\\\n", " "))
-                blaze_index = words.index("blaze")
-                self.assertEqual(words[blaze_index:blaze_index + len(expected_args)], expected_args)
+                # The remaining partitions include shell comments with apostrophes.
+                # Only executable commands can satisfy the deadline check.
+                words = shlex.split(command.replace("\\\n", " "), comments=True)
+                invocations = [
+                    words[i:words.index("|", i)]
+                    for i in range(len(words))
+                    if words[i:i + 4] == ["blaze", "test", "-p", "blaze-dist"]
+                ]
+                self.assertEqual(invocations, [expected_args])
         observed = shell_step(MAIN, "source protocol tests and complete execution observation")
         self.assertIn(
             '["test","-p",.,"--view","json","--","--deadline","300s","--run-all","--format","json"]',

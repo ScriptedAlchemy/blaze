@@ -39,7 +39,9 @@ crates/blaze-build-script/src/git.rs	MOST_FORMAT	none
 crates/blaze-build-script/src/git.rs	VERSION	none
 crates/blaze-build-script/src/metadata_ask.rs	FORMAT_VERSION	none
 crates/blaze-build-script/src/module_record.rs	FORMAT	none
+crates/blaze-build-script/src/module_record.rs	NATIVE_FORMAT	test previous_native_module_formats_miss_before_receipt_replay
 crates/blaze-build-script/src/outputs.rs	LAYOUT	none
+crates/blaze-build-script/src/receipt.rs	RECEIPT_FORMAT	none
 crates/blaze-build/src/hot_sig.rs	ABI_TY_SCHEMA	not persisted: compile-time schema tag for ABI type hashing
 crates/blaze-build/src/schema_hash.rs	SCHEMA_DOMAIN	none
 crates/blaze-bzip2/src/decode.rs	BLOCK_MAGIC	not persisted: standard bzip2 stream block header magic
@@ -86,7 +88,7 @@ crates/blaze-cli/src/boot_image.rs	MAGIC	none
 crates/blaze-cli/src/boot_image.rs	VERSION	none
 crates/blaze-cli/src/engine_answer.rs	BASES_MAGIC	none
 crates/blaze-cli/src/engine_answer.rs	LAYOUT_DOMAIN	none
-crates/blaze-cli/src/engine_answer.rs	POINTER_MAGIC	test both_previous_bel9_pointer_magic_shapes_are_rejected_after_valid_sealing
+crates/blaze-cli/src/engine_answer.rs	POINTER_MAGIC	test previous_pointer_magic_shapes_are_rejected_after_valid_sealing
 crates/blaze-cli/src/engine_body_facts.rs	MAGIC	none
 crates/blaze-cli/src/engine_check.rs	LAYOUT_SPAN	not persisted: test trace span name
 crates/blaze-cli/src/engine_check.rs	RESPLIT_SIDECAR_MAGIC	none
@@ -129,6 +131,7 @@ crates/blaze-cli/src/run_names.rs	TEST_INVENTORY_VERSION	test previous_inventory
 crates/blaze-cli/src/run_package.rs	PKG_INDEX_MAGIC	test package_index_hits_invalidates_and_rejects_previous_magic
 crates/blaze-cli/src/sdk.rs	MAGIC	none
 crates/blaze-cli/src/seal.rs	SEAL_MAGIC	none
+crates/blaze-cli/src/source_tree.rs	SOURCE_INDEX_VERSION	test previous_source_index_versions_do_not_answer_current_lookups
 crates/blaze-cli/src/start_list.rs	MAGIC	none
 crates/blaze-cli/src/start_list.rs	VERSION	none
 crates/blaze-cli/src/store/published.rs	FLOOR_MAGIC	none
@@ -146,7 +149,6 @@ crates/blaze-cli/src/test_suite_cache.rs	BOOT_FRONTIER_MAGIC	none
 crates/blaze-cli/src/units.rs	MAGIC	none
 crates/blaze-cli/src/unused_deps.rs	MEMBER_DEPS_MAGIC	none
 crates/blaze-cli/src/unused_deps.rs	SEMANTIC_DEPS_MAGIC	none
-crates/blaze-cli/src/wasm64_compile.rs	WASM64_LAYOUT_PASSES	not persisted: maximum loop pass count for checkout manifest layout
 crates/blaze-code-db/src/format.rs	ATTESTATION_MAGIC	none
 crates/blaze-code-db/src/format.rs	ATTESTATION_VERSION	none
 crates/blaze-code-db/src/format.rs	BLOB_MAGIC	none
@@ -168,8 +170,6 @@ crates/blaze-code-db/src/store.rs	WAL_TX_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SIGNED_REF_MAGIC	none
 crates/blaze-code-db/src/sync.rs	SYNC_MSG_MAGIC	not persisted: decentralized sync wire protocol message magic
 crates/blaze-code/src/datum.rs	DATUM_MAGIC	test previous_datum_magic_is_refused
-crates/blaze-code/src/record.rs	CFI_MAGIC	test previous_magic_bzcode09_and_bzcode10_are_refused
-crates/blaze-code/src/record.rs	MAGIC	test previous_magic_bzcode09_and_bzcode10_are_refused
 crates/blaze-compute-quic/src/protocol.rs	WIRE_MAGIC	not persisted: QUIC distributed compute wire protocol magic
 crates/blaze-ctx/src/tree.rs	SCHEMA_VERSION	none
 crates/blaze-dist-local/src/protocol.rs	TRANSPORT_VERSION	not persisted: the local carrier's hello/welcome negotiation for live in-memory sessions
