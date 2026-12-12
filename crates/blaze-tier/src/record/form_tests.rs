@@ -7,7 +7,7 @@ extern crate std;
 
 use std::println;
 
-use blaze_code::a64::adrp_ldr_target;
+use blaze_code::a64::{adrp_add_target, adrp_ldr_target, branch26};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, Words};
 use blaze_code::record::{
@@ -21,7 +21,7 @@ use blaze_run::InstanceKey;
 use blaze_run::parent::Read;
 
 use super::form::{
-    CFI_MAGIC, FLAG_X86_64, FormError, MAGIC, encode, read, seal, seal_x86_64,
+    CFI_MAGIC, FLAG_X86_64, FormError, MAGIC, encode, read, rewrite_test_digest, seal, seal_x86_64,
 };
 use super::place::{place, place_resolved, trap_at};
 use super::{Declare, DeclaredKind, Declares, Emitted, InlineFrame, Live, LoopHeader, OUTERMOST, Place, Poll, Position, Reloc, RelocKind, declare};
@@ -52,13 +52,15 @@ fn machine_cfi_survives_the_direct_and_tier_forms() {
     cfi::write(input, 4, &mut emitted.machine_cfi).unwrap();
     let mut bytes = Vec::new_in(alloc);
     encode(&seal(emitted).unwrap(), &mut bytes);
-    assert_eq!(&bytes[..8], b"bzcode14", "machine CFI is written in the current CFI form");
+    assert_eq!(CFI_MAGIC, *b"bzcode14");
+    assert_eq!(&bytes[..8], &CFI_MAGIC, "machine CFI is written in the current CFI form");
     let view = read(&bytes).unwrap();
     let cfi = view.cfi().unwrap();
     assert_eq!(cfi.initial(), input.initial);
     assert!(cfi.has_lsda());
     assert_eq!(view.unwind().unwrap().cfi().unwrap().bytes(), cfi.bytes());
     assert_eq!(view.unwind_rows(), 0);
+    assert_eq!(seal_x86_64(view.to_emitted(alloc)).err(), Some(FormError::Arm64CfiOnX86));
 
     let mut round_trip = Vec::new_in(alloc);
     encode(&seal(view.to_emitted(alloc)).unwrap(), &mut round_trip);
@@ -344,6 +346,99 @@ fn inst(code: &[u8], at: usize) -> u32 {
 }
 
 #[test]
+fn relro_end_addresses_place_across_a_page_boundary() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for data in [&[][..], &[42; 16][..]] {
+        let end = data.len() as i64;
+        let mut record = Emitted::new_in(alloc);
+        push_code(&mut record.code, &[ADRP_X0, ADD_X0, RET]);
+        record.relro.extend_from_slice(data);
+        record.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend: end });
+        let low = RelocKind::PageOff12 { scale: 0 };
+        record.relocs.push(Reloc { at: 4, in_relro: false, kind: low, target: OWN_RELRO, addend: end });
+        let mut bytes = Vec::new_in(alloc);
+        encode(&seal(record).unwrap(), &mut bytes);
+        let view = read(&bytes).unwrap();
+        let boundary = CODE + 0x9000;
+        let at = At { code: CODE + 0x40, relro: boundary - data.len() as u64 };
+        let (mut code, mut relro) = ([0u8; 12], [0u8; 16]);
+        let relro = &mut relro[..data.len()];
+        place(&view, Symbol::of_name("one_past"), at, &mut Table, &mut code, relro).unwrap();
+        assert_eq!(adrp_add_target(inst(&code, 0), inst(&code, 4), at.code), Some(boundary));
+        assert_eq!(&*relro, data);
+
+        // A byte load and an ADD both carry scale zero. Only the ADD forms an address.
+        for (opcode, kind, addend) in [
+            (ADD_X0, low, end + 1),
+            (ADD_X0, low, -1),
+            (ADRP_X0, RelocKind::Page21, end + 1),
+            (0x3940_0000, low, end),
+            (LDR_X1, RelocKind::PageOff12 { scale: 3 }, end - 1),
+        ] {
+            let mut bad = Emitted::new_in(alloc);
+            push_code(&mut bad.code, &[opcode]);
+            bad.relro.extend_from_slice(data);
+            bad.relocs.push(Reloc { at: 0, in_relro: false, kind, target: OWN_RELRO, addend });
+            assert_eq!(seal(bad).err(), Some(FormError::OwnRelocOutside {
+                at: 0, target: OWN_RELRO, addend, len: data.len() as u32,
+            }));
+        }
+
+        // Another writer could have sealed a byte load under the old rules.
+        // Alter only the ADD instruction and authenticate the changed bytes.
+        let offset = super::form::HEAD + 4;
+        bytes[offset..offset + 4].copy_from_slice(&0x3940_0000u32.to_le_bytes());
+        rewrite_test_digest(&mut bytes);
+        assert_eq!(read(&bytes).err(), Some(FormError::OwnRelocOutside {
+            at: 4, target: OWN_RELRO, addend: end, len: data.len() as u32,
+        }));
+    }
+}
+
+#[test]
+fn single_arm64_sites_keep_the_registers_neighbours_scale_and_branch_link() {
+    use blaze_code::place::PlaceError;
+    let alloc = blaze_own::testing::heap().alloc();
+    let symbol = Symbol::of_name("relocated");
+    let at = At { code: CODE, relro: TABLE + 0xfd0 };
+    let patch = |opcode: u32, scale: u8, addend: i64| {
+        let mut record = Emitted::new_in(alloc);
+        push_code(&mut record.code, &[0xcccc_cccc, opcode | (0xfff << 10), 0xcccc_cccc]);
+        record.relro.resize(32, 0);
+        record.relocs.push(Reloc {
+            at: 4, in_relro: false, kind: RelocKind::PageOff12 { scale }, target: OWN_RELRO, addend,
+        });
+        let mut bytes = Vec::new_in(alloc);
+        encode(&seal(record).unwrap(), &mut bytes);
+        let mut code = [0u8; 12];
+        place(&read(&bytes).unwrap(), symbol, at, &mut Table, &mut code, &mut [0; 32])?;
+        Ok::<_, PlaceError>(code)
+    };
+    for (scale, opcode) in [
+        (0, 0x3940_0109u32), (1, 0x7900_0109), (2, 0xb940_0109),
+        (3, 0xfd00_0109), (4, 0x3dc0_0109),
+    ] {
+        let code = patch(opcode, scale, 0).unwrap();
+        assert_eq!(inst(&code, 4), opcode | ((0xfd0u32 >> scale) << 10));
+        assert_eq!((&code[..4], &code[8..]), (&[0xcc; 4][..], &[0xcc; 4][..]));
+        if scale > 0 {
+            assert!(matches!(patch(opcode, scale, 1), Err(PlaceError::Misaligned { .. })));
+        }
+    }
+    assert!(matches!(patch(0x3dc0_0109, 0, 0), Err(PlaceError::Site(ImageError::NotInstruction { .. }))));
+    for opcode in [0x1400_0000u32, BL] {
+        for delta in [-(1i64 << 27), -4, 0, 4, (1 << 27) - 4] {
+            let word = branch26(opcode, CODE, CODE.checked_add_signed(delta).unwrap(), symbol).unwrap();
+            assert_eq!(word & 0xfc00_0000, opcode);
+            assert_eq!(i64::from((word << 6) as i32 >> 6) * 4, delta);
+        }
+        for bad in [CODE - (1 << 27) - 4, CODE + (1 << 27), CODE + 2, u64::MAX - 3] {
+            assert!(matches!(branch26(opcode, CODE, bad, symbol), Err(ImageError::OutOfReach { .. })));
+        }
+    }
+}
+
+#[test]
 fn arm64_place_routes_calls_loads_relro_and_words() {
     let alloc = Alloc::global();
     let at = At { code: CODE + 0x40, relro: CODE + 0x8000 };
@@ -413,6 +508,23 @@ fn bzcode10_carries_alignments_traps_and_places_position_slots() {
 fn previous_magic_bzcode08_and_bzcode11_are_refused() {
     for (head, found) in [(b"bzcode08", 8), (b"bzcode11", 11)] {
         assert_eq!(read(head).err(), Some(FormError::OtherForm { found, reads: 13 }));
+    }
+}
+
+#[test]
+fn previous_magic_bzcode09_and_bzcode10_are_refused() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut record = Emitted::new_in(alloc);
+    record.code_align = 6;
+    record.relro_align = 6;
+    push_code(&mut record.code, &[RET]);
+    let mut bytes = Vec::new_in(alloc);
+    encode(&seal(record).unwrap(), &mut bytes);
+    let view = read(&bytes).unwrap();
+    assert_eq!((view.code_align(), view.relro_align()), (6, 6));
+    for (head, found) in [(b"bzcode09", 9), (b"bzcode10", 10), (b"bzcode12", 12)] {
+        bytes[..8].copy_from_slice(head);
+        assert_eq!(read(&bytes).err(), Some(FormError::OtherForm { found, reads: 13 }));
     }
 }
 
@@ -576,15 +688,11 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
     // Planted-bug control 4: unknown header flag bit (beyond FLAG_X86_64) is refused on read.
     let mut bad_flags: AVec<'static, u8> = Vec::new_in(alloc);
     bad_flags.extend_from_slice(&first);
-    let flags_off = 16 + 4 * 19;
+    let flags_off = super::form::FLAGS_AT;
     let bad_word = (FLAG_X86_64 | (1 << 1)).to_le_bytes();
     bad_flags[flags_off..flags_off + 4].copy_from_slice(&bad_word);
     // Recompute closing digest so only the flags check rejects it.
-    let body = bad_flags.len() - 32;
-    let mut h = blaze_ids::Hasher::new("blaze-tier code record bzcode10 digest");
-    h.update(&bad_flags[..body]);
-    let digest = h.finish().0;
-    bad_flags[body..].copy_from_slice(&digest);
+    rewrite_test_digest(&mut bad_flags);
     assert_eq!(read(&bad_flags).err(), Some(FormError::Flags { flags: FLAG_X86_64 | (1 << 1) }));
 }
 

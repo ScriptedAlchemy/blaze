@@ -99,10 +99,10 @@ const FORM_NUMBER: u8 = (MAGIC[6] - b'0') * 10 + (MAGIC[7] - b'0');
 
 /// The bytes before the sections: magic, frame, unwind word, nineteen counts, flags, the
 /// alignments' word, reserved (104: the first section starts 8-aligned).
-const HEAD: usize = 8 + 4 + 4 + 4 * SECTIONS + 4 + 4 + 4;
+pub(super) const HEAD: usize = 8 + 4 + 4 + 4 * SECTIONS + 4 + 4 + 4;
 const SECTIONS: usize = 19;
 /// The head's offsets of the flags, the alignments' word and the reserved word.
-const FLAGS_AT: usize = 16 + 4 * SECTIONS;
+pub(super) const FLAGS_AT: usize = 16 + 4 * SECTIONS;
 const ALIGNS_AT: usize = FLAGS_AT + 4;
 const RESERVED_AT: usize = ALIGNS_AT + 4;
 
@@ -201,6 +201,8 @@ pub enum FormError {
     RelocMisaligned { at: u32, kind: RelocKind },
     /// The relocation at `at` runs past its part.
     RelocOutside { at: u32, kind: RelocKind },
+    /// An AArch64 instruction addresses a byte outside its own code or relro.
+    OwnRelocOutside { at: u32, target: u32, addend: i64, len: u32 },
     /// A `PageOff12` at `at` scales by `1 << scale` past 16 bytes.
     RelocScale { at: u32, scale: u8 },
     /// An import-word relocation at `at` names the record's own code or relro (they have no
@@ -226,6 +228,8 @@ pub enum FormError {
     Unwind(UnwindError),
     /// Compact-frame poll recovery cannot use a machine CFI program.
     CfiPolls,
+    /// A machine CFI program uses the AArch64 register and instruction set.
+    Arm64CfiOnX86,
     /// The loop header at `at` is not after the one before it.
     LoopsUnsorted { at: u32 },
     /// The loop header at `at` is not inside the code.
@@ -333,6 +337,10 @@ impl fmt::Display for FormError {
             FormError::RelocPart { at, kind } => write!(f, "a code record's {kind:?} relocation at {at} is in the wrong part {rule}"),
             FormError::RelocMisaligned { at, kind } => write!(f, "a code record's {kind:?} relocation at {at} is misaligned {rule}"),
             FormError::RelocOutside { at, kind } => write!(f, "a code record's {kind:?} relocation at {at} runs past its part {rule}"),
+            FormError::OwnRelocOutside { at, target, addend, len } => {
+                let part = if target == OWN_CODE { "code" } else { "relro" };
+                write!(f, "a code record's relocation at {at} addresses offset {addend} outside its {len} bytes of {part} {rule}")
+            }
             FormError::RelocScale { at, scale } => write!(f, "a code record's page offset at {at} scales by 2^{scale}, past 16 bytes {rule}"),
             FormError::RelocImport { at } => {
                 write!(f, "a code record's import-word relocation at {at} names its own code or relro, or has an addend {rule}")
@@ -350,6 +358,7 @@ impl fmt::Display for FormError {
             FormError::PadOutside { start } => write!(f, "a code record's landing pad from {start} is not inside its code {rule}"),
             FormError::Unwind(error) => write!(f, "{error}"),
             FormError::CfiPolls => write!(f, "a code record with machine CFI has polls requiring a compact frame {rule}"),
+            FormError::Arm64CfiOnX86 => write!(f, "an x86-64 code record carries AArch64 machine CFI {rule}"),
             FormError::LoopsUnsorted { at } => write!(f, "a code record's loop header at {at} is not after the one before it {rule}"),
             FormError::LoopOutside { at } => write!(f, "a code record's loop header at {at} is not inside its code {rule}"),
             FormError::LiveRange { header } => write!(f, "a code record's loop header {header} has live values past the list {rule}"),
@@ -845,6 +854,13 @@ fn digest(bytes: &[u8]) -> [u8; DIGEST] {
     let mut h = Hasher::new(DIGEST_DOMAIN);
     h.update(bytes);
     h.finish().0
+}
+
+/// Keep the enclosing digest valid when a test plants an invalid field.
+#[cfg(test)]
+pub(super) fn rewrite_test_digest(bytes: &mut [u8]) {
+    let (body, tail) = bytes.split_at_mut(bytes.len() - DIGEST);
+    tail.copy_from_slice(&digest(body));
 }
 
 /// The number of a `bzcodeNN` head; `None` for bytes that are no code record's head.
@@ -1773,6 +1789,26 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
                 if import {
                     return Err(FormError::RelocImport { at: x.at });
                 }
+                // PageOff12 scale zero describes both an ADD and a byte access.
+                // Only address formation can name the end of relro, even when
+                // the part is empty. The instruction field was checked above.
+                if matches!(x.kind, RelocKind::Page21 | RelocKind::PageOff12 { .. } | RelocKind::Branch26) {
+                    let len = if x.target == OWN_CODE { code } else { relro };
+                    let width = match x.kind {
+                        RelocKind::Branch26 if x.target == OWN_RELRO => {
+                            return Err(FormError::NoSuchTarget { at: x.at, target: x.target });
+                        }
+                        RelocKind::Page21 if x.target == OWN_RELRO => 0,
+                        RelocKind::PageOff12 { scale: 0 } if x.target == OWN_RELRO
+                            && get32(r.code_bytes(), x.at as usize) & blaze_code::a64::ADD64.0 == blaze_code::a64::ADD64.1 => 0,
+                        RelocKind::PageOff12 { scale } => 1i64 << scale,
+                        RelocKind::Branch26 => i64::from(INST),
+                        _ => 1,
+                    };
+                    if x.addend < 0 || x.addend > i64::from(len) - width {
+                        return Err(FormError::OwnRelocOutside { at: x.at, target: x.target, addend: x.addend, len });
+                    }
+                }
             }
             index => {
                 let target = target_of(x.at, index)?;
@@ -1834,6 +1870,9 @@ fn check(r: &impl Rows, cfi: Option<Cfi<'_>>) -> Result<(), FormError> {
     if cfi.is_some() {
         // Machine CFI is the AArch64 position-independent form and is mutually exclusive with
         // a compact frame; the shared checker validates CFI extents and pad rows.
+        if is_x64 {
+            return Err(FormError::Arm64CfiOnX86);
+        }
         unwind::check(r.frame_of_unwind(), cfi, r.unwind_rows(), u64::from(code), |i| r.unwind_row(i).pad())
             .map_err(FormError::Unwind)?;
         if r.polls() != 0 {
