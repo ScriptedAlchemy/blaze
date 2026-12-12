@@ -1275,7 +1275,7 @@ impl HeadsStage {
         let scope_records = HeadsScopeRecords::new(cache, lazy, CrateGraph::len(&list), at_phase);
         let scope_records = &scope_records;
         // 2. The tables, largest-first (LPT) on the workers; restored to task order below.
-        let procs = names.stage().names.as_ref().and_then(|names| names.procs());
+        let procs = names.runner_for(&cx, store, handles.env, handles.probes, jobs.iter().map(|job| job.own_crate.world_at))?;
         let root = handles.root;
         let fs = &handles.env.fs;
         let outlined = handles.outlined;
@@ -5274,7 +5274,9 @@ impl HeadsStage {
         // (`crate_setup`: its listing from the request's table, its lang index's reads, its
         // receiver pointers and theirs), then its tasks cut into split jobs (`split_count`),
         // each over a source and recorders of its own (`heads_of`), all crates' splits at once.
-        let procs = names.stage().names.as_ref().and_then(|names| names.procs());
+        let roots = jobs.iter().map(|job| job.own.world_at)
+            .chain(closed_jobs.iter().map(|(_, job)| job.own_crate.world_at));
+        let procs = names.runner_for(cx, store, handles.env, handles.probes, roots)?;
         let root = handles.root;
         let fs = &handles.env.fs;
         let caller_env = handles.env.caller_env;

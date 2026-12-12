@@ -27,11 +27,9 @@
 //! crate's own environment (`CrateEnv`, per unit: a package's lib and bin are two callers),
 //! through proc_env.rs (macro-env-per-unit).
 //!
-//! Made once a command on the main thread, by the first `CrateScope` task after the names
-//! world ([`make`], held in `Names`), and lent read-only to the pool's names and body jobs. A
-//! macro crate whose module is admitted after the runner was made (the engine may admit a
-//! `MacroModule` after another crate began expanding) is published to its reserved slot by
-//! [`ProcRunner::publish`], from that record alone.
+//! The first names, head or body job that reaches a macro creates the runner.
+//! [`make`] reserves slots from the crate list. [`ProcRunner::publish`] binds each
+//! reached slot from its admitted record while unrelated producers may still run.
 //! The calling crate's package (what the macro is shown) is where the names world placed it
 //! (proc_callers.rs): a checkout folder, or a fetched package's record read in place.
 
@@ -67,25 +65,29 @@ pub(crate) fn decode_selection(
     Some((selected, probes))
 }
 
-/// What the command gives [`make`]: the macro crates' place (the home holding the module store,
-/// the checkout, the members' folders and their `MacroFiles` rows). The lock and the members'
-/// rows are the `MacroModule` task's own inputs (engine_scripts.rs `Proc`), which is what
-/// compiles a module; the runner reads only what that task admitted ([`ModuleInputs`]).
+/// The compiler's inputs. A runner needs only the admitted records and crate list.
 pub(crate) struct MacroSide<'s, 'p, 'r> {
     pub lock: &'s crate::fetch::Lockfile<'s>,
     pub place: crate::macros::Place<'p, 'r>,
-    /// Shared lazy command-level probe/pin handle so proc-macro module lookup matches
-    /// `macros::list` and `native_module_compile` when a proc-macro has dependency build scripts.
-    pub probes: crate::scripts::CommandProbes<'s>,
-    /// The process's heap, handed from `main` (`FetchEnv::heap`): the runtime's.
-    pub heap: &'static blaze_own::Heap,
 }
 
 pub(crate) type Selection = (NativeSelection, Option<crate::native_module_compile::Hex64>);
 
-/// Only a pending or failed row may have no selection. A settled input must
-/// name a complete record for the very same task, output and executable.
-pub(crate) type ModuleInputs<'m> = dyn FnMut(Name) -> Result<Option<Selection>, CliError> + 'm;
+/// The record output covers the image. Only the plan can vouch for the
+/// dependency-probe tag stored separately in the record trailer.
+#[cfg(any(test, feature = "sandbox"))]
+pub(crate) fn admit_macro(
+    (selected, probes): Selection,
+    expected: Option<crate::native_module_compile::Hex64>,
+) -> Result<NativeSelection, &'static str> {
+    if selected.kind() != TargetKind::ProcMacro {
+        return Err("the selection is not a proc macro's");
+    }
+    if probes != expected {
+        return Err("the dependency-probe tag differs from the admitted plan");
+    }
+    Ok(selected)
+}
 
 pub(crate) fn read_selection(cx: &bstd::cx::Cx, store: &mut dyn crate::store::Store<'_>, input: Input) -> Result<Selection, CliError> {
     let held = store.get(cx, input.at)?.ok_or(CliError::Input { name: input.name, why: crate::work::InputWhy::Absent })?;
@@ -115,8 +117,6 @@ pub(crate) enum MakeError {
     Store(std::string::String),
     /// The native proc-macro runtime could not be made.
     Runtime(std::string::String),
-    /// A macro crate whose admitted module record could not be read from the store.
-    Record { krate: std::string::String, why: std::string::String },
     /// A macro crate's admitted `MacroModule` record is not the selection it claims: its payload
     /// does not decode, names another output or kind, or carries a probe tag its unit's
     /// dependency build scripts do not call for. The crate gets no key (rule 3): never a module
@@ -138,7 +138,6 @@ impl core::fmt::Display for MakeError {
             MakeError::NoHome => f.write_str("no home: the proc-macro module store is under it, and HOME is not set"),
             MakeError::Store(why) => write!(f, "the proc-macro module store: {why}"),
             MakeError::Runtime(why) => write!(f, "the native proc-macro runtime: {why}"),
-            MakeError::Record { krate, why } => write!(f, "the proc-macro module record of {krate} could not be read: {why}"),
             MakeError::Selection { krate, why } => write!(f, "the proc-macro module record of {krate} is not a proc macro's admitted selection: {why}"),
             MakeError::Module { krate, why } => write!(f, "the proc-macro module of {krate} could not be read: {why}"),
             MakeError::Probes(why) => write!(f, "{why}"),
@@ -211,7 +210,7 @@ mod with_sandbox {
     impl LazyCallers {
         fn new(
             list: CrateList<'static>,
-            names: &crate::names::NamesWorld<'_>,
+            names: Option<&crate::names::NamesWorld<'_>>,
             checkout: &str,
             heap: &'static blaze_own::Heap,
         ) -> Result<LazyCallers, MakeError> {
@@ -221,18 +220,25 @@ mod with_sandbox {
                 return Err(MakeError::Trees("the heap refused room for the proc-macro callers table"));
             }
             slots.extend((0..list.len()).map(|_| bstd::sync::PublishOnce::new()));
-            let graph = names.graph();
-            let world = names.world();
             let mut package_of: blaze_own::AVec<'static, Option<blaze_manifest::lock::LockId>> = blaze_own::AVec::new_in(g);
-            if package_of.try_reserve_exact(world.crates.len()).is_err() {
-                return Err(MakeError::Trees("the heap refused room for the proc-macro caller packages"));
-            }
-            package_of.extend(world.crates.iter().map(|krate| match krate.origin {
-                blaze_world::Origin::Unit(unit) => graph.units.get(unit.index()).map(|u| u.package),
-                blaze_world::Origin::Toolchain(_) => None,
-            }));
+            // Ready only has the saved list. Its jobs open caller packs by tree
+            // index from shown_from and build the environment from env_facts.
+            let placed = if let Some(names) = names {
+                let graph = names.graph();
+                let world = names.world();
+                if package_of.try_reserve_exact(world.crates.len()).is_err() {
+                    return Err(MakeError::Trees("the heap refused room for the proc-macro caller packages"));
+                }
+                package_of.extend(world.crates.iter().map(|krate| match krate.origin {
+                    blaze_world::Origin::Unit(unit) => graph.units.get(unit.index()).map(|u| u.package),
+                    blaze_world::Origin::Toolchain(_) => None,
+                }));
+                names.placed()
+            } else {
+                &[]
+            };
             let checkout: &'static str = &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(checkout, g).into_boxed_str());
-            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.placed(), package_of: package_of.leak_static(), checkout, heap })
+            Ok(LazyCallers { slots: slots.leak_static(), list, placed, package_of: package_of.leak_static(), checkout, heap })
         }
 
         fn keep_err(&self, words: &str) -> CallerError {
@@ -270,7 +276,10 @@ mod with_sandbox {
             } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(self.placed, pkg_id)) {
                 crate::proc_callers::shown(place, self.checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
-                let dir = self.list.shown_from(krate).strip_prefix("/0/").unwrap_or("").trim_end_matches('/');
+                let shown = self.list.shown_from(krate);
+                let dir = shown.strip_prefix("/0/")
+                    .ok_or_else(|| fail(format_args!("invalid checkout member folder `{shown}`")))?
+                    .trim_end_matches('/');
                 crate::proc_callers::shown(blaze_world::Place::Checkout { dir }, self.checkout, self.heap.shared())
                     .map_err(|e| fail(format_args!("{e}")))?
             } else if let Some(rest) = self.list.shown_from(krate).strip_prefix("/0/") {
@@ -325,11 +334,6 @@ mod with_sandbox {
         /// the world's own text lives only as long as the names world's frame.
         package: blaze_own::String<blaze_own::SharedAlloc<'static>>,
         version: blaze_own::String<blaze_own::SharedAlloc<'static>>,
-        /// Whether the crate's unit runs dependency build scripts (the planner's classifier,
-        /// engine_scripts.rs `plan_dep_probe_tags`): its record must carry a dependency-probe
-        /// tag exactly when this is set. Decided once here, from the unit graph the runner is
-        /// made with; the runner keeps the answer, never the graph.
-        needs_probes: bool,
     }
 
     /// The runner: see the module's doc.
@@ -346,32 +350,6 @@ mod with_sandbox {
         unpublished: ModuleError,
         /// Each crate's package as the macro is shown it, constructed lazily by world index.
         callers: LazyCallers,
-    }
-
-    /// What a macro crate's admitted `MacroModule` record must be, checked by the one rule
-    /// [`make`] registers by and [`ProcRunner::publish`] re-reads by: the record's selection is
-    /// a proc macro's, it is the output the engine admitted, and it carries a dependency-probe
-    /// tag exactly when the crate's own unit needs one (the planner's classifier,
-    /// engine_scripts.rs `plan_dep_probe_tags`: one tag a plan). A record that is not admitted,
-    /// or is not this, is refused by name (rule 3): never a module read under another claim.
-    fn admitted(krate: &MacroCrate, (selected, probes): Selection) -> Result<NativeSelection, MakeError> {
-        let name = || format!("{} {}", krate.package.as_str(), krate.version.as_str());
-        // The kind is the record's own claim, checked here and not only where a probe tag
-        // forces it: a build script's selection never runs a proc macro.
-        if selected.kind() != TargetKind::ProcMacro {
-            return Err(MakeError::Selection { krate: name(), why: "its `MacroModule` record's selection is not a proc macro's" });
-        }
-        if krate.needs_probes != probes.is_some() {
-            return Err(MakeError::Selection {
-                krate: name(),
-                why: if krate.needs_probes {
-                    "its unit runs dependency build scripts, and its record carries no dependency-probe tag"
-                } else {
-                    "its unit runs no dependency build script, and its record carries a dependency-probe tag"
-                },
-            });
-        }
-        Ok(selected)
     }
 
     /// Opens `selected`'s module (blaze-proc-macro `module::read_selected`: the exact
@@ -407,22 +385,18 @@ mod with_sandbox {
             self.procs.key_at(self.slot_of(krate)?)
         }
 
-        /// Publishes to `krate`'s reserved slot the module its `MacroModule` record admits now:
-        /// the late call, for a macro crate whose module the engine admitted after the runner
-        /// was made (the engine may admit a `MacroModule` after another crate began expanding).
-        /// The record is read and checked by the one rule [`make`] registers by
-        /// ([`admitted`]). A slot already bound to the same selection is left as it is; one
-        /// bound to another selection is refused, as is a crate with no slot, a record that is
-        /// not admitted or not a proc macro's selection, or a module the selection cannot open
-        /// (rule 3: never a module under another claim).
-        pub(crate) fn publish(&self, krate: usize, name: Name, selection: Selection) -> Result<(), MakeError> {
+        /// Bind a reached slot once. Two different winners in one command are an error.
+        pub(crate) fn publish(&self, krate: usize, name: Name, selection: Selection, expected: Option<crate::native_module_compile::Hex64>) -> Result<(), MakeError> {
             let Some(krate) = self.crate_at(krate) else {
                 return Err(MakeError::Selection { krate: format!("crate {krate}"), why: "no proc-macro crate of the names world is at that index" });
             };
             if krate.module != name {
                 return Err(MakeError::Selection { krate: krate.package.as_str().into(), why: "the record belongs to another macro task" });
             }
-            let selected = admitted(krate, selection)?;
+            let selected = admit_macro(selection, expected).map_err(|why| MakeError::Selection {
+                krate: format!("{} {}", krate.package.as_str(), krate.version.as_str()),
+                why,
+            })?;
             // A slot bound already is held to the record read now: the same selection leaves it,
             // another is refused. Only an unbound slot opens the module.
             if let Some(bound) = self.procs.selection_at(krate.slot) {
@@ -575,7 +549,6 @@ mod with_sandbox {
                     module: Name::new(blaze_drive::Kind::MacroModule, key.0),
                     package: blaze_own::String::from_str_in(name, self.heap.shared()),
                     version: blaze_own::String::from_str_in("0.1.0", self.heap.shared()),
-                    needs_probes: false,
                 });
             }
             crates.sort_unstable_by_key(|krate| krate.at);
@@ -598,18 +571,14 @@ mod with_sandbox {
         }
     }
 
-    /// The runner for `names`' world: each proc-macro crate of a unit given a reserved slot,
-    /// bound to the module its `MacroModule` record admits ([`admitted`]; one not admitted yet
-    /// stays unbound until [`ProcRunner::publish`]), expansion records kept under
-    /// `<home>/.blaze/proc-macro/expansions`, and each calling crate's sandbox package built
-    /// lazily on first proc-macro call in that crate.
-    pub(crate) fn make(cx: &bstd::cx::Cx, names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>, inputs: &mut ModuleInputs<'_>) -> Result<&'static ProcRunner<'static>, MakeError> {
-        let home = side.place.home.ok_or(MakeError::NoHome)?;
+    /// Reserve slots without reading any modules. A prior answer can still
+    /// contain an old record for a producer that is in flight.
+    pub(crate) fn make(cx: &bstd::cx::Cx, names: Option<&crate::names::NamesWorld<'_>>, list: CrateList<'static>, env: &crate::fetch::FetchEnv<'_>, probes: crate::scripts::CommandProbes<'_>) -> Result<&'static ProcRunner<'static>, MakeError> {
+        let home = env.home.ok_or(MakeError::NoHome)?;
         let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
-        // The process's heap, handed from `main` through the side (D102, D120).
-        let runtime = blaze_proc_macro::host::Runtime::new(side.heap).map_err(|e| MakeError::Runtime(e.to_string()))?;
+        let runtime = blaze_proc_macro::host::Runtime::new(env.heap).map_err(|e| MakeError::Runtime(e.to_string()))?;
         let runtime: &'static blaze_proc_macro::host::Runtime = std::boxed::Box::leak(std::boxed::Box::new_in(runtime, Global));
-        let fs_root = side.probes.fs_root(cx).map_err(MakeError::Probes)?;
+        let fs_root = probes.fs_root(cx).map_err(MakeError::Probes)?;
         let expansions_path = modules.join(super::EXPANSIONS);
         let expansions_str = expansions_path.to_str().ok_or_else(|| MakeError::Store("expansion store path is not UTF-8".into()))?;
         let records = blaze_proc_macro::record::DirStore::expansions_under(&fs_root, expansions_str)
@@ -624,49 +593,23 @@ mod with_sandbox {
             limits: blaze_proc_macro::host::Limits::STANDARD,
             comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
         });
-        let world = names.world();
-        let graph = names.graph();
         let mut crates = std::vec::Vec::new_in(Global);
-        let callers = LazyCallers::new(list, names, side.place.checkout, side.heap)?;
-        for (at, krate) in world.crates.iter().enumerate() {
-            let blaze_world::Origin::Unit(unit) = krate.origin else { continue };
-            if !krate.proc_macro {
-                continue;
-            }
-            // A proc-macro crate with no `MacroModule` task in the crate list: nothing admits
-            // its module, so it gets no slot (the list names no task to wait on).
-            let Some(module) = crate::engine_names::macro_module_of(&list, at) else {
-                continue;
-            };
-            let needs_probes = crate::native_module_compile::unit_has_dep_build_scripts(graph, unit, true, side.heap.shared())
-                .map_err(MakeError::Probes)?;
-            let slot = procs.reserve_macro();
-            let krate = MacroCrate {
+        let callers = LazyCallers::new(list, names, env.checkout, env.heap)?;
+        for at in 0..list.len() {
+            let Some(module) = crate::engine_names::macro_module_of(&list, at) else { continue };
+            crates.push(MacroCrate {
                 at,
-                slot,
+                slot: procs.reserve_macro(),
                 module,
-                package: blaze_own::String::from_str_in(krate.package, side.heap.shared()),
-                version: blaze_own::String::from_str_in(krate.version, side.heap.shared()),
-                needs_probes,
-            };
-            // Not admitted yet: the crate's `MacroModule` task has not answered (or failed and
-            // names itself); its slot stays unbound and each of its calls is refused.
-            let Some(selection) = inputs(krate.module)
-                .map_err(|why| MakeError::Record { krate: krate.package.as_str().into(), why: why.to_string() })? else {
-                crates.push(krate);
-                continue;
-            };
-            let selected = admitted(&krate, selection)?;
-            let module = open(&modules, side.heap, &krate, selected)?;
-            procs.publish_selected(slot, module).map_err(|error| MakeError::Module { krate: std::format!("{} {}", krate.package.as_str(), krate.version.as_str()), why: error.to_string() })?;
-            crates.push(krate);
+                package: blaze_own::String::from_str_in(list.package(at), env.heap.shared()),
+                version: blaze_own::String::from_str_in(list.version(at), env.heap.shared()),
+            });
         }
-        crates.sort_unstable_by_key(|krate| krate.at);
         let runner = ProcRunner {
             procs,
             crates,
             modules,
-            heap: side.heap,
+            heap: env.heap,
             unpublished: ModuleError::InvalidSelection { key: String::from("unpublished"), why: String::from("the crate's module is not admitted") },
             callers,
         };
@@ -704,7 +647,7 @@ mod without_sandbox {
             }
         }
 
-        pub(crate) fn publish(&self, _: usize, _: Name, _: Selection) -> Result<(), MakeError> {
+        pub(crate) fn publish(&self, _: usize, _: Name, _: Selection, _: Option<crate::native_module_compile::Hex64>) -> Result<(), MakeError> {
             match self {
                 ProcRunner::Never(never, _) => match *never {},
             }
@@ -735,7 +678,7 @@ mod without_sandbox {
         }
     }
 
-    pub(crate) fn make(_: &bstd::cx::Cx, _: &crate::names::NamesWorld<'_>, _: blaze_world::crate_list::CrateList<'static>, _: &MacroSide<'_, '_, '_>, _: &mut ModuleInputs<'_>) -> Result<&'static ProcRunner<'static>, MakeError> {
+    pub(crate) fn make(_: &bstd::cx::Cx, _: Option<&crate::names::NamesWorld<'_>>, _: blaze_world::crate_list::CrateList<'static>, _: &crate::fetch::FetchEnv<'_>, _: crate::scripts::CommandProbes<'_>) -> Result<&'static ProcRunner<'static>, MakeError> {
         Err(MakeError::NoSandbox)
     }
 }

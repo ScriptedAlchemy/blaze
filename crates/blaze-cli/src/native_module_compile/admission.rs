@@ -20,7 +20,7 @@ use blaze_unit_graph::{UnitGraph, UnitId, UnitKind};
 use bstd::{cx::Cx, fs::{Dir, ReadWrite}, mem::Bytes};
 
 use super::{Hex64, SelfCompileError, capture};
-use crate::sweep::{self, FromMeta, NativeFact, Rows, Stamps};
+use crate::sweep::{self, FromMeta, NativeFact, Stamps};
 
 /// Only the module worker extracts this from a command-local proof. The engine needs both
 /// parts even on a hit, since its previous answer may belong to a different checkout.
@@ -245,9 +245,7 @@ impl CurrentInputs for Current<'_> {
             if extra.files.len() >= DEFAULT_LIMITS.rows {
                 return Err(ReceiptError::NativeReceiptLimit { kind: LimitKind::Rows, limit: DEFAULT_LIMITS.rows });
             }
-            let mut rows = Rows::new_in(self.cx.frame());
-            sweep::sweep_native_input(self.cx, self.sweep.root, &self.sweep.stamps, path, &mut rows, &mut extra.bytes)?;
-            let found = rows.rows.first().and_then(|leaf| leaf.native_input(name)).ok_or_else(unsettled)?;
+            let found = sweep::settled_native_input(self.cx, self.sweep.root, &self.sweep.stamps, path, &mut extra.bytes)?;
             extra.files.insert(self.cx.frame().alloc_str(name), found);
             found
         };

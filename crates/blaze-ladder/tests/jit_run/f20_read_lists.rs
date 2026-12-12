@@ -297,7 +297,7 @@ pub extern \"C-unwind\" fn main() -> i32 { 0 }
             let records_alloc = memory.handle();
             let log = frame.alloc(Log::new(f.crate_names, records_alloc));
             let records = &*frame.alloc(Records::new(f.keys, &load, log, &frame, records_alloc));
-            let names = NamesRecords { records, frame: &frame, lang_crates: &LANG_CRATES, body_sources: None };
+            let names = NamesRecords { records, frame: &frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None };
             let before = names.records.opened();
             assert_eq!(metadata(names.records, want), expected, "the same kind/name/container and expansion provenance");
             let opened = names.records.opened();
@@ -356,7 +356,7 @@ pub extern \"C-unwind\" fn main() -> i32 { 0 }
             let records_alloc = memory.handle();
             let log = frame.alloc(Log::new(f.crate_names, records_alloc));
             let records = &*frame.alloc(Records::new(f.keys, &load, log, &frame, records_alloc));
-            let names = NamesRecords { records, frame: &frame, lang_crates: &LANG_CRATES, body_sources: None };
+            let names = NamesRecords { records, frame: &frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None };
             let rows = metadata(names.records, want);
             if want == MemberWant::NameOnly {
                 assert_eq!(rows, expected);

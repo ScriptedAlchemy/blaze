@@ -187,6 +187,8 @@ pub enum EngineCheckError {
     /// A task needed the names world and it could not be made from the graph's record the
     /// crate list was read with (names.rs `made_or_make`).
     NamesWorld(crate::names::WorldRefused),
+    /// A reached proc macro's admitted module could not be bound for expansion.
+    ProcRunner(crate::proc_runner::MakeError),
     /// A build-script module lookup's source could not be made: its lock closure's files
     /// digest was not kept, or its package has no lock entry (names.rs `script_module_source`,
     /// units.rs `script_closure_digests`).
@@ -396,6 +398,7 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::ReadyHost { task, what } => write!(f, "{task:?}: {what} (engine_ready_check.rs)"),
             EngineCheckError::ReadyKinds(error) => write!(f, "the ready path's kinds: {error} (engine_ready_check.rs `drive_edit`)"),
             EngineCheckError::NamesWorld(why) => write!(f, "{why}"),
+            EngineCheckError::ProcRunner(why) => write!(f, "the proc-macro runner: {why}"),
             EngineCheckError::ScriptClosure(why) => write!(f, "{why}"),
             EngineCheckError::Lines(why) => write!(f, "{why} (engine_check.rs `lines_of`, `ready_setup`)"),
             EngineCheckError::Unoutlined(why) => write!(f, "{why}"),
@@ -6959,7 +6962,7 @@ fn checking<'f, 's: 'f>(
                 let store_path = std::path::Path::new(home).join(blaze_paths::home::ROOT);
                 names.configure_host_sysroot_disk_dir(&store_path, crate::graph::TRIPLE, toolchain, &producers);
             }
-            let names = Some(NamesStage::new(names, frame));
+            let mut names = Some(NamesStage::new(names, frame));
             let graph = Some(graph);
             let plan_list = names.as_ref().and_then(|stage| stage.names.as_ref()).map(|world| world.list());
             let mut found_places: SVec<'_, (Name, blaze_engine::pages::FilePlace)> = SVec::new_in(alloc);
@@ -7027,6 +7030,9 @@ fn checking<'f, 's: 'f>(
                 command_probes.publish_checked_dep_probe_hex(hex);
             } else {
                 command_probes.clear_checked_dep_probe_hex();
+            }
+            if let Some(stage) = names.as_mut() {
+                stage.macro_probes = ready_dep_probes.proc_macros;
             }
             phases.mark_cx(cx, "ready wake (the entering names from the stored pages, admitted, their tasks)", frame);
             Ok(Ok(blaze_own::Box::new_in(
@@ -7329,7 +7335,7 @@ fn checking<'f, 's: 'f>(
                 sweep::opened(slot, *probed, &mut rows);
             }
             phases.mark_cx(cx, "plan (files found and outlined)", frame);
-            let names = discovered.names.take().map(|mut world| {
+            let mut names = discovered.names.take().map(|mut world| {
                 world.set_unsafe_policy(unsafe_policy);
                 if let Some(home) = place.home {
                     let store_path = std::path::Path::new(home).join(blaze_paths::home::ROOT);
@@ -7340,7 +7346,7 @@ fn checking<'f, 's: 'f>(
             for one in discovered.published.iter() {
                 planned.push(Planned { name: one.name, phase: Phase::new(Stage::Units, one.wave), source: one.source, file: one.name });
             }
-            if let Some(stage) = &names {
+            if let Some(stage) = &mut names {
                 if let (Some(world), Some(lazy)) = (stage.names.as_ref(), lazy_sdk) {
                     let has_scoped_macro_or_script = {
                         let list = world.list();
@@ -7360,7 +7366,7 @@ fn checking<'f, 's: 'f>(
                         env.linux_sysroot = lazy.resolve_linux_sysroot_with_id(env.heap.alloc());
                     }
                 }
-                let planned_dep_probes = match (stage.names.as_ref(), discovered.get_mut(Name::unit_graph())) {
+                let mut planned_dep_probes = match (stage.names.as_ref(), discovered.get_mut(Name::unit_graph())) {
                     (Some(world), Some(graph_pub)) => crate::engine_scripts::plan_dep_probe_tags(
                         cx,
                         world,
@@ -7402,6 +7408,7 @@ fn checking<'f, 's: 'f>(
                     _ => None,
                 };
                 let names_scoped = preserved_names.as_ref().or(scoped.as_ref());
+                stage.macro_probes = core::mem::replace(&mut planned_dep_probes.proc_macros, Vec::new_in(frame));
                 planned.extend(scripts.plan(stage, &discovered, tools, &env, names_scoped, planned_dep_probes, alloc, frame)?);
                 let no_reads = Rows::new_in(frame);
                 planned.extend(scripts.plan_reads(followed_kept.as_ref().map_or(&no_reads, |followed: &sweep::Followed<'_>| &followed.now), env.caller_env, alloc));
@@ -7840,6 +7847,7 @@ fn checking<'f, 's: 'f>(
             &tools,
             workers,
             &env,
+            command_probes.with_env(&env),
             graph,
             scoped,
             names.as_ref(),
@@ -7909,11 +7917,6 @@ fn checking<'f, 's: 'f>(
     let side = lock_now.map(|lockfile| crate::proc_runner::MacroSide {
         lock: lockfile,
         place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
-        probes: command_probes.with_env(&env),
-        // PHASE-MEM-DEBT(Names): the proc macros' expansions on the process heap
-        // (proc_runner.rs `MacroSide::heap`, `&'static Heap`): made in a Names phase, read by
-        // the Scripts and Names phases after; the record is what should cross.
-        heap,
     });
     let handles = Handles {
         root,
@@ -11584,7 +11587,7 @@ fn bodies_phase<'r, 'm, 'p>(
     share_names_trees(rq);
     let (cx, frame, alloc, heap, tools, planned) = (rq.cx, rq.frame, rq.alloc, rq.heap, rq.tools, rq.planned);
     let body_tool = tools.of(Name { kind: blaze_drive::Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, probes: rq.handles.probes, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
     // Read standing impl tables and frozen heads lazily from `stored` whenever `Units` did not
     // move: even when `ImplBucket` tasks ran this request, their freshly built tables already live
     // in `rq.bodies.shelf` (checked first by `TableSet::paged`) while `StoredShelfOverlay` blocks
@@ -12654,6 +12657,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
     tools: &blaze_engine::Tools,
     workers: NonZeroU32,
     env: &FetchEnv<'_>,
+    probes: crate::scripts::CommandProbes<'_>,
     graph: Option<blaze_drive::Input>,
     scoped: Option<&ScopedUnits>,
     names_stage: Option<&NamesStage<'f>>,
@@ -12772,6 +12776,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
     let handles = crate::engine_bodies::Handles {
         root,
         env,
+        probes,
         graph,
         names: names_inputs,
         outlined: &outlined[..],
@@ -13105,7 +13110,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     share_names_trees(rq);
     let names_inputs = rq.names.as_ref().map(|stage| crate::engine_names::NamesInputs::stood(stage, names_stood));
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env, probes: rq.handles.probes, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
     // The crates' impl tables, overlaid with any `ImplBucket` entered in `ready_pre_heads`,
     // lazily paging all standing crates in place from CAS mmap.
     let entered_impl_bucket = pre_heads.iter().any(|one| one.done.name.kind == Kind::ImplBucket);
@@ -13364,7 +13369,7 @@ where
     share_names_trees(rq);
     let (cx, frame, alloc, heap, tools, pack_outlines, expansion_cache, env_clock) = (rq.cx, rq.frame, rq.alloc, rq.heap, rq.tools, rq.pack_outlines, rq.expansion_cache, &rq.env.clock);
     let body_tool = tools.of(Name { kind: blaze_drive::Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env: rq.env, probes: rq.handles.probes, graph: rq.graph, names: rq.names.as_ref().map(crate::engine_names::NamesInputs::ran), outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
     let crate::engine_bodies::BodiesStage { kept, shelf, .. } = &mut *rq.bodies;
     let once = heads_once.get_or_insert_with(|| {
         crate::engine_heads_once::HeadsOnce::new(heap, crate::engine_heads_once::OncePlant::Rule, rq.heads.head_sources)

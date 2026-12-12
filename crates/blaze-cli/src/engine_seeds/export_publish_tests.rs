@@ -110,7 +110,7 @@ fn records<'n>(f: &Fixture, frame: &'n Frame, memory: Alloc<'n>, bump: Bump<'n>)
     // Both the self-borrowing reader and every buffer it retains belong to this frame.
     let log = frame.alloc(Log::new(&["dep"], memory));
     let records = &*frame.alloc(Records::new(&CRATES, load, log, frame, memory));
-    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None }
+    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
 }
 
 fn named<'n>(records: &'n Records<'n>, name: &str) -> LibKey {
@@ -133,7 +133,7 @@ fn producer() -> ProducerId<CodeBuilder> {
 
 fn builder() -> Builder {
     Builder {
-        isa: Isa { os: Os::MacOs, lse: true }, tier: TierName::Reference,
+        isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: true }, tier: TierName::Reference,
         settings: Settings::baseline(OverflowChecks::Off, Panic::Unwind),
         toolchain: blaze_toolchain::PINNED, producer: producer(),
         edition: edition::PackageEdition::of_manifest("2021").expect("2021 edition"),
@@ -350,7 +350,7 @@ fn empty_library_completion_checks_the_actual_source_log_without_an_item() {
         });
         let log = frame.alloc(Log::new(&["dep"], memory.handle()));
         let records = &*frame.alloc(Records::new(&CRATES, load, log, &frame, memory.handle()));
-        let names = NamesRecords { records, frame: &frame, lang_crates: &LANG_CRATES, body_sources: None };
+        let names = NamesRecords { records, frame: &frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None };
         let b = builder();
         let maker: Maker<'_> = Maker::of_start(MakerOpts {
             names, entry: None, start: MakerStart::ByRule, typing: SecondCheck,

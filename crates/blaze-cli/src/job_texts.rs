@@ -217,10 +217,10 @@ pub(crate) trait EnvsByNeed<'n> {
 }
 
 /// A job's proc-macro runner ([`JobTexts::procs`]): none, one the command made already (the
-/// check's, made on a Names miss: engine_names.rs `runner`), or one made at the job's FIRST
+/// check's, prepared by `NamesInputs::runner_for`), or one made at the job's FIRST
 /// proc-macro call ([`ProcsByNeed`]: `blaze run` and `blaze test`, engine_start.rs
 /// `RunProcs`), so a command whose bodies call no proc macro never makes one. Whichever, it is
-/// the one runner `proc_runner::make` makes (the sandboxed wasm host, rules 9 and 10), and its
+/// the one runner `proc_runner::make` makes (the sandboxed native host, rules 9 and 10), and its
 /// answers are the records `check` keeps (rule 77).
 #[derive(Clone, Copy)]
 pub(crate) enum Procs<'n> {

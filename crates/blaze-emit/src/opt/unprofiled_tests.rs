@@ -11,7 +11,7 @@ use blaze_tier::{Arch, Machine, Names, Os, Outside, RoutinePlaces};
 use super::{EmitProfile, emit_opt_record_measured, emit_opt_record_with_profile};
 use crate::Isa;
 
-const LINUX: Isa = Isa { lse: true, os: crate::Os::Linux };
+const LINUX: Isa = Isa { arch: Arch::Arm64, lse: true, os: crate::Os::Linux };
 const LINUX_ARM64: Machine = Machine { arch: Arch::Arm64, os: Os::Linux, features: Machine::LSE };
 
 struct NoNames;

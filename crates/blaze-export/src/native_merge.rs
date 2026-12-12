@@ -910,7 +910,6 @@ mod tests {
             inits: None,
             native_inits_at: None,
             has_tls: false,
-            tls_desc_at: None,
             tls_count: 0,
             veneers: 0,
         }
@@ -920,16 +919,16 @@ mod tests {
     fn library_native_header_rebase_names_the_whole_loaded_image() {
         let mut img = image(true);
         img.fixups.iter_mut().find(|f| f.at == 0xC028).unwrap().to = FixTo::rebase(0);
-        let mut program = laid(&[(Symbol::of_name("rust_six"), 0x5000)]);
-        program.entry = 0;
-        let libraries = super::libraries(&img, alloc()).unwrap();
-        let m = merge(&program, &img, &exports(), libraries, alloc()).unwrap();
-        assert!(m.fixups.iter().any(|&(at, to)| at == 0xC028 + SHIFT && to == Chain::untagged(0).unwrap()));
-        // Control: the executable merge preserves its historical target translation.
-        program.entry = START;
-        let libraries = super::libraries(&img, alloc()).unwrap();
-        let m = merge(&program, &img, &exports(), libraries, alloc()).unwrap();
-        assert!(m.fixups.iter().any(|&(at, to)| at == 0xC028 + SHIFT && to == Chain::untagged(SHIFT).unwrap()));
+        with alloc = alloc() {
+            let mut program = LinearGuard::new(laid(&[(Symbol::of_name("rust_six"), 0x5000)]), |v| v.free());
+            // Only the executable translates a native header address by the image shift.
+            for (entry, target) in [(0, 0), (START, SHIFT)] {
+                program.entry = entry;
+                let libraries = super::libraries(&img).unwrap();
+                let m = LinearGuard::new(merge(&program, &img, &exports(), libraries).unwrap(), |v| v.free());
+                assert!(m.fixups.iter().any(|&(at, to)| at == 0xC028 + SHIFT && to == Chain::untagged(target).unwrap()));
+            }
+        }
     }
 
     fn exports() -> [CExport<'static>; 1] {

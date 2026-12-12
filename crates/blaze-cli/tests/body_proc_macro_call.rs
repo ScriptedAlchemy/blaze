@@ -17,9 +17,8 @@
 //! blaze-proc-macro's hook, `ProcMacros::run`, keyed by the module's digest, the export, the
 //! edition and the input tokens, running the native shared library directly in-process.
 //!
-//! Both fixtures start with the pinned toolchain and an empty module catalog.
-//! One exercises a body call directly. The other changes an included file
-//! outside the package and checks the type of that same call across commands.
+//! Each fixture starts with the pinned toolchain and an empty module catalog.
+//! Independent edits exercise the caller's tokens and the macro's included file.
 
 mod support;
 
@@ -57,8 +56,9 @@ fn workspace(dir: &Path) {
 /// `blaze check` in `dir` with the home `home`: its standard output and error, together, through
 /// a file; waited for in a loop bounded by [`DEADLINE`].
 fn check(dir: &Path, home: &Path) -> String {
-    let said = dir.with_extension("said");
-    check_with_output(dir, home, &said, "check").1
+    let result = check_status(dir, home, "check");
+    assert_complete_clean("check", &result);
+    result.1
 }
 
 /// A bounded `blaze check` that keeps its exit status as well as its combined output.
@@ -67,14 +67,15 @@ fn check_status(dir: &Path, home: &Path, label: &str) -> (Option<i32>, String) {
         "{}-{label}.said",
         dir.file_name().expect("workspace name").to_string_lossy()
     ));
-    check_with_output(dir, home, &said, label)
+    check_with_output(dir, home, &said, label, &[])
 }
 
-fn check_with_output(dir: &Path, home: &Path, said: &Path, label: &str) -> (Option<i32>, String) {
+fn check_with_output(dir: &Path, home: &Path, said: &Path, label: &str, args: &[&str]) -> (Option<i32>, String) {
     let file = File::create(said).unwrap_or_else(|error| panic!("making {}: {error}", said.display()));
     let file_err = file.try_clone().expect("the output file, twice");
     let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
         .arg("check")
+        .args(args)
         .current_dir(dir)
         .env("HOME", home)
         .env("CARGO_HOME", home.join(".cargo"))
@@ -88,19 +89,18 @@ fn check_with_output(dir: &Path, home: &Path, said: &Path, label: &str) -> (Opti
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > DEADLINE => {
-                let _ = child.kill();
-                let reaped = Instant::now();
-                while child.try_wait().ok().flatten().is_none() && reaped.elapsed() < REAP {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                panic!("`blaze check` ({label}) in {} did not end within {DEADLINE:?} (rule 18)", dir.display());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("waiting for `blaze check` ({label}) in {}: {error}", dir.display());
+            Ok(None) if started.elapsed() < DEADLINE => std::thread::sleep(Duration::from_millis(5)),
+            stopped => {
+                let killed = child.kill();
+                let reaping = Instant::now();
+                let reaped = loop {
+                    match child.try_wait() {
+                        Ok(None) if reaping.elapsed() < REAP => std::thread::sleep(Duration::from_millis(5)),
+                        result => break result,
+                    }
+                };
+                panic!("waiting for `blaze check` ({label}) in {} after {:?}: {stopped:?}, kill {killed:?}, reap {reaped:?}",
+                    dir.display(), started.elapsed());
             }
         }
     };
@@ -148,11 +148,43 @@ fn write_unrelated(dir: &Path, text: &str) {
 
 fn assert_complete_clean(label: &str, (status, said): &(Option<i32>, String)) {
     assert_eq!(*status, Some(0), "{label}: expected success, got {status:?}:\n{said}");
-    assert!(said.contains("0 errors: blaze check"), "{label}: clean closing verdict:\n{said}");
+    // include_str! outside the package can emit an include-outside-package warning.
+    let closing = said.lines().rev().find(|line| line.contains(": blaze check")).expect("missing check verdict");
+    assert!(closing.starts_with("0 errors:") || closing.starts_with("0 errors,"), "{label}: clean closing verdict:\n{said}");
     assert!(!said.contains("check is incomplete"), "{label}: the check was incomplete:\n{said}");
     let unchecked: Vec<&str> = said.lines().filter(|line| line.to_ascii_lowercase().contains("not checked")).collect();
     assert!(unchecked.is_empty(), "{label}: an item/body was unchecked: {unchecked:?}\n{said}");
     assert!(!said.contains(E0308), "{label}: the marker version should type check:\n{said}");
+}
+
+fn assert_caller_mismatch(label: &str, (status, said): &(Option<i32>, String)) {
+    assert_eq!(*status, Some(1), "{label}: expected the caller to fail with a type error:\n{said}");
+    let closing = said.lines().rev().find(|line| line.contains(": blaze check")).expect("missing check verdict");
+    assert!(closing.starts_with("1 error:") || closing.starts_with("1 error,"), "{label}: the caller should be the only error:\n{said}");
+    assert!(said.lines().any(|line| line.contains(E0308) && line.contains("app/src/main.rs")),
+        "{label}: the macro's result should give E0308 at the call site:\n{said}");
+    assert!(!said.contains("NOT checked") && !said.contains("check is incomplete"), "{label}: {said}");
+    assert!(!said.contains(NO_DEFINITION) && !said.contains("error[macro-call-failed]"), "{label}: {said}");
+}
+
+#[test]
+fn a_body_only_edit_expands_with_the_standing_macro_on_both_drivers() {
+    let base = fresh_home("body_proc_macro_standing", true);
+    let ws = base.join("ws");
+    let home = base.join("home");
+    workspace(&ws);
+    assert_complete_clean("cold", &check_status(&ws, &home, "cold"));
+    // New tokens on each command rule out a cache hit for the call itself.
+    // The macro, caller signature, dependencies and all other inputs stand.
+    for (driver, bad, good) in [("--driver=ready", "1u64", "2u32"), ("--driver=phases", "3u64", "4u32")] {
+        let edit = |tokens: &str| {
+            let source = format!("fn main() {{\n    let x: u32 = mac::same!({tokens});\n    let _ = x;\n}}\n");
+            write_file(&ws, "app/src/main.rs", &source);
+            check_with_output(&ws, &home, &base.join(format!("{tokens}.said")), driver, &[driver])
+        };
+        assert_caller_mismatch(driver, &edit(bad));
+        assert_complete_clean(driver, &edit(good));
+    }
 }
 
 #[test]
@@ -192,12 +224,7 @@ fn an_included_proc_macro_input_alone_changes_a_warm_body_call() {
     assert_complete_clean("unrelated control", &unrelated);
 
     write_marker(&ws, MARKER_V2);
-    let changed = check_status(&ws, &home, "changed");
-    let (changed_status, changed_said) = &changed;
-    assert_eq!(*changed_status, Some(1), "the included input alone must make the caller fail with a type error:\n{changed_said}");
-    assert!(changed_said.lines().any(|line| line.contains(E0308) && line.contains("app/src/main.rs")),
-        "the caller should receive the macro's changed type as E0308:\n{changed_said}");
-    assert!(!changed_said.contains("NOT checked") && !changed_said.contains("check is incomplete"), "{changed_said}");
+    assert_caller_mismatch("included input", &check_status(&ws, &home, "changed"));
 
     write_marker(&ws, MARKER_V1);
     let reverted = check_status(&ws, &home, "reverted");

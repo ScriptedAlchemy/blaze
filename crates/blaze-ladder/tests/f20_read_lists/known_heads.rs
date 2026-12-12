@@ -51,7 +51,7 @@ impl<'n> Load<'n> for BorrowedLoad<'_> {
 fn records<'n>(f: &Fixture, load: &'n dyn Load<'n>, frame: &'n blaze_mem::Frame, memory: Alloc<'n>) -> NamesRecords<'n> {
     let log = frame.alloc(Log::new(f.crate_names, memory));
     let records = &*frame.alloc(Records::new(f.keys, load, log, frame, memory));
-    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None }
+    NamesRecords { records, frame, lang_crates: &LANG_CRATES, body_sources: None, impl_shelf: None }
 }
 
 fn named<'a>(records: &'a Records<'a>, name: &str) -> LibKey {

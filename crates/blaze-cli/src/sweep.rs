@@ -747,13 +747,21 @@ impl NativeRead {
     }
 }
 
-/// Observe one known path while filling the sweep. An error leaves no row. A caller
-/// observing the compiler's own bytes instead uses [`read_native_input`] directly.
+/// Extend the command sweep before a worker consumes the file or a candidate
+/// asks about it. The compiler's separate read uses [`read_native_input`].
+pub(crate) fn settled_native_input<'p>(
+    cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, path: &RelPath<'p>, bytes: &mut Bytes<'_>,
+) -> Result<NativeFact, ReceiptError<'p>> {
+    read_native_input(cx, root, stamps, path, bytes)?.settled(path)
+}
+
+/// Exercise the persisted representation in the sweep and replay tests.
+#[cfg(test)]
 pub(crate) fn sweep_native_input<'p>(
     cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, path: &RelPath<'p>,
     rows: &mut Rows<'_>, bytes: &mut Bytes<'_>,
 ) -> Result<(), ReceiptError<'p>> {
-    read_native_input(cx, root, stamps, path, bytes)?.settled(path)?.push(path.as_str(), rows);
+    settled_native_input(cx, root, stamps, path, bytes)?.push(path.as_str(), rows);
     Ok(())
 }
 

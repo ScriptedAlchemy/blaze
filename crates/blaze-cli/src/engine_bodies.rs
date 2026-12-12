@@ -5000,6 +5000,7 @@ impl One<'_> {
 pub(crate) struct Handles<'h, 'e, 'n, 'o> {
     pub(crate) root: &'h Dir<ReadWrite>,
     pub(crate) env: &'h FetchEnv<'e>,
+    pub(crate) probes: crate::scripts::CommandProbes<'h>,
     /// The `UnitGraph`'s record as a reader takes it; `None`: the command has no graph.
     pub(crate) graph: Option<Input>,
     /// Each crate's names input, by the one seam (engine_names.rs `NamesInputs`): the stage's
@@ -8831,7 +8832,6 @@ impl<'f> BodiesStage<'f> {
         // records could be read" reads.
         let mut member_cells: Vec<CellId, Global> = Vec::new_in(Global);
         member_cells.push(graph_cell[0]);
-        let procs = names.stage().names.as_ref().and_then(|names| names.procs());
         let mut needed_units: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
         if self.pipelined_partial
             && let Some(reach) = plan_reach
@@ -8918,6 +8918,8 @@ impl<'f> BodiesStage<'f> {
             }
         }
 
+        let roots = stage1.jobs.iter().filter(|job| job.group_at.is_some()).map(|job| job.member);
+        let procs = names.runner_for(cx, store, handles.env, handles.probes, roots)?;
         // STAGE 2 (parallel when `jobs.len() >= 2 && workers > 1`, inline otherwise): open each
         // visited member's stretch records, open/make its `MemberRow`, list its owed files, and
         // match all entered entries into flat per-member scratch buffers (zero `.leak_static()`).

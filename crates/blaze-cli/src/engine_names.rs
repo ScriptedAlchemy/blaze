@@ -340,6 +340,11 @@ impl Admissions<'_> {
 pub(crate) struct NamesStage<'f> {
     pub(crate) names: Option<Names<'f>>,
     crate_names: Vec<Name, &'f Frame>,
+    /// Probe tags frozen by the module planner, sorted by module subject.
+    pub(crate) macro_probes: Vec<(ContentId, crate::engine_scripts::PlannedProbe), &'f Frame>,
+    /// Coordinator-only. Once a job's transitive producers settle and are
+    /// bound, every later job reaching that crate shares the same slots.
+    bound: Vec<core::cell::Cell<bool>, &'f Frame>,
     plan: core::cell::OnceCell<NamesDag<'f>>,
     admissions: Admissions<'f>,
     /// Only the current wave's wire headers, until the store puts them.
@@ -594,7 +599,9 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), published: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame), semantic_deps_pending: Vec::new_in(frame), semantic_deps_keys: Vec::new_in(frame) }
+        let slots = if list.macros().next().is_some() { crate_names.len() } else { 0 };
+        let bound = Vec::from_elem_in(core::cell::Cell::new(false), slots, frame);
+        NamesStage { names: Some(names), crate_names, bound, macro_probes: Vec::new_in(frame), plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(frame)), heads: Vec::new_in(frame), failed_out: work::failed_out(), made: Vec::new_in(frame), published: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(frame), reader_blooms: Vec::new_in(frame), semantic_deps_pending: Vec::new_in(frame), semantic_deps_keys: Vec::new_in(frame) }
     }
 
     /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
@@ -829,7 +836,6 @@ impl<'f> NamesStage<'f> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        let mut runner_cache: Option<Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, &'f str>> = None;
         let world = made.world();
         let crates = world.crates.as_slice();
         let all = world.sysroot;
@@ -852,6 +858,11 @@ impl<'f> NamesStage<'f> {
         let mut stack = Vec::new_in(&own);
         let mut scratch = Vec::new_in(&own);
         let mut answered = Vec::with_capacity_in(tasks.len(), &own);
+        // Reserve the whole wave before sharing the stage with the dispatcher.
+        // A duplicate must fail before any worker in this wave starts.
+        for task in tasks {
+            self.admissions.admit(task.planned.name)?;
+        }
         {
             let slots = Vec::from_iter_in((0..crates.len()).map(|_| OnceLock::new()), wave);
             let inputs = WaveInputs { crates, all, names: &self.crate_names, made: &self.made, failed_out, slots: &slots };
@@ -870,7 +881,6 @@ impl<'f> NamesStage<'f> {
                 for (i, task) in tasks.iter().enumerate() {
                     if board.stopping().is_some() { break; }
                     let name = task.planned.name;
-                    self.admissions.admit(name)?;
                     let Some(at) = names.crate_at(name.subject) else {
                         answered.push((i, Completion { done: crate::engine_tasks::failed(task, alloc), result: Err(refusal(name, "a `CrateScope` task of a crate the world does not hold")), scope_bytes: crate::names::metered::ScopeBytes::default() }));
                         continue;
@@ -881,7 +891,8 @@ impl<'f> NamesStage<'f> {
                         clock.names_admitted(name, crates[at].input.name)
                     });
                     let runner = if dag.is_none_or(|dag| dag.uses_proc_macro(at)) {
-                        *runner_cache.get_or_insert_with(|| Self::runner(&cx, names, made, &self.made, failed_out, store, handles, frame))
+                        NamesInputs::ran(self).runner_for(&cx, store, handles.env, handles.probes, [at])
+                            .map_err(|error| work::held_str(bstd::mem::format_in!(frame, "names not resolved: {error}").as_str(), frame))
                     } else {
                         Ok(None)
                     };
@@ -892,15 +903,12 @@ impl<'f> NamesStage<'f> {
                         (_, Some(why), _, _) => Err(Blocked::Shelf(why)),
                         (_, _, Some((input, true)), _) => Err(Blocked::Script(input.name)),
                         (_, _, _, Some((input, true))) => Err(Blocked::MacroModule(input.name)),
-                        (Ok(procs), None, _, _) => match NamesStage::publish_module(&cx, procs, at, macro_module, store, alloc) {
-                            Some(words) => Err(Blocked::ProcModule(work::held_str(words.as_str(), frame))),
-                            None => match procs.and_then(|p| p.exports_of(at).err()) {
-                                Some(error) => {
-                                    let krate = crates.get(at).map_or("", |c| c.input.name);
-                                    Err(Blocked::ProcModule(blaze_own::format_in!(&own, "crate `{krate}`: {error}").into_bump_str()))
-                                }
-                                None => Ok(procs),
-                            },
+                        (Ok(procs), None, _, _) => match procs.and_then(|p| p.exports_of(at).err()) {
+                            Some(error) => {
+                                let krate = crates.get(at).map_or("", |c| c.input.name);
+                                Err(Blocked::ProcModule(blaze_own::format_in!(&own, "crate `{krate}`: {error}").into_bump_str()))
+                            }
+                            None => Ok(procs),
                         },
                     };
                     let script_bytes = match (gate.is_ok(), script) {
@@ -1087,58 +1095,6 @@ impl<'f> NamesStage<'f> {
         Ok(())
     }
 
-    fn runner(
-        cx: &Cx,
-        names: &Names<'f>,
-        made: &crate::names::NamesWorld<'_>,
-        entries: &[(Name, Option<(Key, ContentId)>)],
-        failed_out: ContentId,
-        store: &mut dyn crate::store::Store<'_>,
-        handles: &Handles<'_, 'f>,
-        frame: &'f Frame,
-    ) -> Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, &'f str> {
-        if !made.world().crates.iter().any(|c| c.input.implicit.proc_macro) {
-            return Ok(None);
-        }
-        match (names.procs(), handles.side) {
-            (None, Some(side)) => {
-                let keys = NamesKeys { made: entries, failed_out, stood: None };
-                let mut inputs = |name| {
-                    let Some(input) = keys.input_of(name) else { return Ok(None) };
-                    crate::proc_runner::read_selection(cx, store, input).map(Some)
-                };
-                match crate::proc_runner::make(cx, made, *names.list(), side, &mut inputs) {
-                    Ok(runner) => {
-                        names.set_procs(runner);
-                        Ok(Some(runner))
-                    }
-                    Err(error) => {
-                        let words = bstd::mem::format_in!(frame, "names not resolved: the proc-macro runner: {error}");
-                        Err(work::held_str(words.as_str(), frame))
-                    }
-                }
-            }
-            (runner, _) => Ok(runner),
-        }
-    }
-
-    /// The runner may have been made before this crate's module settled.
-    /// Publish from the exact input the crate is about to record as a read.
-    fn publish_module<'a>(
-        cx: &Cx,
-        procs: Option<&crate::proc_runner::ProcRunner<'_>>,
-        at: usize,
-        macro_module: Option<(Input, bool)>,
-        store: &mut dyn crate::store::Store<'_>,
-        alloc: SharedAlloc<'a>,
-    ) -> Option<blaze_own::String<SharedAlloc<'a>>> {
-        let (Some(procs), Some((input, false))) = (procs, macro_module) else { return None };
-        match crate::proc_runner::read_selection(cx, store, input) {
-            Ok(selection) => procs.publish(at, input.name, selection).err().map(|error| blaze_own::format_in!(alloc, "{error}")),
-            Err(error) => Some(blaze_own::format_in!(alloc, "{error}")),
-        }
-    }
-
     fn file<'a>(&mut self, task: &EngineTask, answer: Completion<'a, 'f>, buffer: &mut Buffer<'a>) -> Result<(), CliError> {
         let name = task.planned.name;
         self.admissions.finish(name)?;
@@ -1307,13 +1263,54 @@ impl NamesKeys<'_> {
         stood.input(name)
     }
 
-    /// `name`'s input this command: entered, or standing (as [`NamesInputs::input_of`]).
-    pub(crate) fn input_of(&self, name: Name) -> Option<Input> {
+    /// Resolve the row once, preserving a failed producer separately from a missing row.
+    fn resolved(&self, name: Name) -> Result<Input, bool> {
         match self.entered(name) {
-            Some(entered) => entered,
-            None => self.standing(name).ok(),
+            Some(entered) => entered.ok_or(true),
+            None => self.standing(name),
         }
     }
+
+    /// `name`'s input this command: entered, or standing (as [`NamesInputs::input_of`]).
+    pub(crate) fn input_of(&self, name: Name) -> Option<Input> {
+        self.resolved(name).ok()
+    }
+}
+
+/// Walk the submitted jobs' dependencies once per command. A failed visit
+/// rolls back only the marks acquired by this walk, preserving earlier jobs.
+fn bind_macro_closure<I: IntoIterator<Item = usize>>(
+    bound: &[core::cell::Cell<bool>],
+    roots: impl IntoIterator<Item = usize>,
+    dag: Option<&NamesDag<'_>>,
+    deps: impl Fn(usize) -> I,
+    mut bind: impl FnMut(usize) -> Result<(), CliError>,
+    alloc: blaze_own::Alloc<'_>,
+) -> Result<(), CliError> {
+    let mut reached = Vec::new_in(alloc);
+    let visit = |at: usize| -> Result<bool, CliError> {
+        let mark = bound.get(at).ok_or(CliError::Text { what: "proc-macro dependency index outside the checked crate list" })?;
+        Ok(dag.is_none_or(|dag| dag.uses_proc_macro(at)) && !mark.replace(true))
+    };
+    let result = (|| -> Result<(), CliError> {
+        for root in roots {
+            if visit(root)? { reached.push(root); }
+        }
+        let mut next = 0;
+        while next < reached.len() {
+            let at = reached[next];
+            next += 1;
+            bind(at)?;
+            for dep in deps(at) {
+                if visit(dep)? { reached.push(dep); }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for &at in &reached { bound[at].set(false); }
+    }
+    result
 }
 
 /// THE NAMES INPUTS SEAM: what a crate's (or a build script's) names input is this command, the
@@ -1336,6 +1333,52 @@ impl<'h, 'n> NamesInputs<'h, 'n> {
         NamesInputs { stage, from: NamesFrom::Ran }
     }
 
+    /// Bind only the jobs' settled closures. Reading every restored module at
+    /// first use could bind yesterday's image for a still-running producer.
+    /// Ready uses the same walk with standing keys, even on a body-only edit
+    /// for which no CrateScope ran and no NamesWorld was made.
+    pub(crate) fn runner_for(
+        self,
+        cx: &Cx,
+        store: &mut dyn crate::store::Store<'_>,
+        env: &FetchEnv<'_>,
+        probes: crate::scripts::CommandProbes<'_>,
+        roots: impl IntoIterator<Item = usize>,
+    ) -> Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, CliError> {
+        use crate::engine_scripts::PlannedProbe;
+        use crate::proc_runner::{self, MakeError};
+        use blaze_world::crate_list::CrateGraph;
+
+        let Some(names) = self.stage.names.as_ref() else { return Ok(None) };
+        if self.bound.is_empty() { return Ok(None); }
+        let list = names.list();
+        let keys = self.keys();
+        let bind = |at: usize| -> Result<(), CliError> {
+            let Some(module) = macro_module_of(list, at) else { return Ok(()) };
+            let input = match keys.resolved(module) {
+                Ok(input) => input,
+                Err(true) => return Ok(()), // The failed producer owns the diagnostic.
+                Err(false) => return Err(EngineCheckError::MissingRecord { name: module }.into()),
+            };
+            let expected = PlannedProbe::for_macro(&self.macro_probes, module.subject)
+                .map_err(|why| EngineCheckError::ProcRunner(MakeError::Probes(why)))?;
+            let selection = proc_runner::read_selection(cx, store, input)?;
+            let runner = match names.procs() {
+                Some(runner) => runner,
+                None => {
+                    let runner = proc_runner::make(cx, names.made(), *list, env, probes)
+                        .map_err(EngineCheckError::ProcRunner)?;
+                    names.set_procs(runner);
+                    runner
+                }
+            };
+            runner.publish(at, module, selection, expected).map_err(EngineCheckError::ProcRunner)?;
+            Ok(())
+        };
+        bind_macro_closure(&self.bound, roots, self.dag(), |at| list.deps(at), bind, env.heap.alloc())?;
+        Ok(names.procs())
+    }
+
     /// The ready driver's: the stage's entries, and every other name as its standing row.
     pub(crate) fn stood(stage: &'h NamesStage<'n>, stood: Stood<'h>) -> NamesInputs<'h, 'n> {
         NamesInputs { stage, from: NamesFrom::Stood(stood) }
@@ -1344,11 +1387,6 @@ impl<'h, 'n> NamesInputs<'h, 'n> {
     /// `name`'s entry this command (`Some(None)`: entered and failed), or `None`: not entered.
     fn entered(&self, name: Name) -> Option<Option<Input>> {
         self.keys().entered(name)
-    }
-
-    /// `name`'s standing row, read by need ([`Stood::input`]); `Err(false)` on the phase path.
-    fn standing(&self, name: Name) -> Result<Input, bool> {
-        self.keys().standing(name)
     }
 
     /// This seam without the stage: what a `Sync` reader holds ([`NamesKeys`]).
@@ -1381,19 +1419,13 @@ impl<'h, 'n> NamesInputs<'h, 'n> {
 
     /// `name`'s input this command: entered, or standing ([`NamesFrom`]).
     pub(crate) fn input_of(&self, name: Name) -> Option<Input> {
-        match self.entered(name) {
-            Some(entered) => entered,
-            None => self.standing(name).ok(),
-        }
+        self.keys().input_of(name)
     }
 
     /// Whether `name` has a names row this command that failed (entered and failed, or its
     /// standing row failed): what a body's refusal names.
     pub(crate) fn failed(&self, name: Name) -> bool {
-        match self.entered(name) {
-            Some(entered) => entered.is_none(),
-            None => self.standing(name).err().unwrap_or(false),
-        }
+        matches!(self.keys().resolved(name), Err(true))
     }
 
     /// The stage itself for its world and plan (never an input: those are this seam's), for the
@@ -2198,7 +2230,8 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let world = made.world();
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
-            NamesStage::runner(cx, names, made, &stage.made, stage.failed_out, store, handles, frame)
+            NamesInputs::ran(stage).runner_for(cx, store, handles.env, handles.probes, [at])
+                .map_err(|error| work::held_str(bstd::mem::format_in!(frame, "names not resolved: {error}").as_str(), frame))
         } else {
             Ok(None)
         };
@@ -2221,12 +2254,9 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             (_, Some(reason), _, _) => Err((refused("a crate the toolchain shelf cannot build"), Some(blaze_own::format_in!(alloc, "crate `{krate}`: {reason}")))),
             (_, _, Some((input, true)), _) => Err((Why::Waited { on: input.name }, None)),
             (_, _, _, Some((input, true))) => Err((Why::Waited { on: input.name }, None)),
-            (Ok(procs), None, _, _) => match NamesStage::publish_module(cx, procs, at, macro_module, store, alloc) {
-                Some(words) => Err((refused("a proc-macro crate's compiled module is unavailable"), Some(words))),
-                None => match proc_module_gate(procs, at, krate, alloc) {
-                    Some(blocked) => Err(blocked),
-                    None => Ok(procs),
-                },
+            (Ok(procs), None, _, _) => match proc_module_gate(procs, at, krate, alloc) {
+                Some(blocked) => Err(blocked),
+                None => Ok(procs),
             },
         };
         let script_bytes = match (gate.is_ok(), script) {
@@ -4863,6 +4893,40 @@ impl WaveInputs<'_, '_> {
 mod proc_macro_reads_tests {
     use super::*;
     use blaze_world::crate_list::{HEADER_LEN, NONE, ROW, VERSION};
+
+    #[test]
+    fn macro_bindings_follow_only_submitted_roots_and_do_not_keep_failed_walks() {
+        // 0 reaches 3 twice. The other producer, 4, might still be changing.
+        let edges: [&[usize]; 6] = [&[1, 2, 5], &[3], &[3], &[], &[3], &[]];
+        let deps = |at: usize| edges[at].iter().copied();
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("names DAG");
+        let alloc = blaze_own::testing::heap().alloc();
+        let dag = build_names_dag(edges.len(), |_| true, deps, |at| matches!(at, 3 | 4), &frame).expect("acyclic");
+        for plan in [None, Some(&dag)] {
+            let bound = Vec::from_elem_in(core::cell::Cell::new(false), edges.len(), alloc);
+            let mut seen = Vec::new_in(alloc);
+            bind_macro_closure(&bound, [0, 0], plan, deps, |at| {
+                if matches!(at, 3 | 4) { seen.push(at); }
+                Ok(())
+            }, alloc).expect("first submitted caller");
+            assert_eq!(seen.as_slice(), &[3]);
+            assert_eq!(bound[5].get(), plan.is_none(), "the names DAG can prune an ordinary leaf");
+            assert!(!bound[4].get());
+            let failed = bind_macro_closure(&bound, [4], plan, deps, |_| {
+                Err(CliError::Text { what: "unreadable macro record" })
+            }, alloc);
+            assert!(failed.is_err());
+            assert!(!bound[4].get());
+            assert!(bound[3].get());
+            assert!(bind_macro_closure(&bound, [4, edges.len()], plan, deps, |_| Ok(()), alloc).is_err());
+            assert!(!bound[4].get());
+            bind_macro_closure(&bound, [0, 4], plan, deps, |at| {
+                seen.push(at);
+                Ok(())
+            }, alloc).expect("previously unrelated producer now reached");
+            assert_eq!(seen.as_slice(), &[3, 4]);
+        }
+    }
 
     fn encode_test_list<'a>() -> crate::guarded::Scratch<'a, u8> using alloc: blaze_own::Alloc<'a> {
         let mut str_heap = crate::guarded::Scratch::new();

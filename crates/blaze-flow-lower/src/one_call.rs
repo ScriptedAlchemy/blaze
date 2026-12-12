@@ -1325,7 +1325,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         for p in seen {
             self.param_origin(p);
         }
-        let selected = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+        let selected = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys, extra_assoc: &[] };
         let who = CallOwner {
             item: owner,
             uni: &self.uni,

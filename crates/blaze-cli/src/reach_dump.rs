@@ -140,7 +140,7 @@ mod tests {
 
     fn builder() -> Builder {
         Builder {
-            isa: Isa { os: Os::Linux, lse: true },
+            isa: Isa { arch: blaze_emit::Arch::Arm64, os: Os::Linux, lse: true },
             tier: TierName::Reference,
             settings: Settings::baseline(OverflowChecks::Off, Panic::Unwind),
             toolchain: blaze_toolchain::PINNED,

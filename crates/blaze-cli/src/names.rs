@@ -978,6 +978,7 @@ pub(crate) fn resolved_from_host_sysroot(
         left_package: blaze_own::Vec::new_in(Global),
         failed: None,
         failed_calls: blaze_own::Vec::new_in(Global),
+        caller_reads: blaze_own::Vec::new_in(kept),
         module_missing: blaze_own::Vec::new_in(kept),
         test_marks: blaze_own::Vec::new_in(Global),
         expansions,
@@ -1780,8 +1781,8 @@ pub struct Names<'f> {
     world: core::cell::OnceCell<NamesWorld<'f>>,
     /// What the world is made from by need: `None` for names made from a world.
     maker: Option<Maker<'f>>,
-    /// The command's proc-macro runner, made by the first `CrateScope` task after the world
-    /// (names/scope.rs `prepare`) and lent to every names and body job.
+    /// The first names, head or body job reaching an admitted macro creates
+    /// this runner. A body-only edit can use it without making the world.
     procs: core::cell::Cell<Option<&'static crate::proc_runner::ProcRunner<'static>>>,
     /// Crates whose names were resolved this command, and the unresolved paths among them.
     pub resolved: u32,

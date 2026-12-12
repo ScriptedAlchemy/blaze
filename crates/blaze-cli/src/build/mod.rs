@@ -776,7 +776,7 @@ fn export_program<'f>(
         }
         (front_res, prefetch)
     };
-    let (at, owner, found, native_export) = front_res?;
+    let (at, owner, found, crate::engine_native::ExportNative { key: native_key, public, layout: native_export }) = front_res?;
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
     let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let ids_snap = standing.store.snapshot()?;
@@ -933,7 +933,7 @@ fn export_program<'f>(
             maker.as_maker_mut(),
             &mut dist_store,
             &roots,
-            native_export.key,
+            native_key,
             checked.context(),
             false,
             output_path,
@@ -1319,10 +1319,7 @@ fn export_program<'f>(
         tls: assembled.tls_runtime,
         profile: export_profile,
         natives: native_export.image.as_ref(),
-        exports: match kind {
-            run_package::ExportKind::Binary => native_export.bindings.as_slice(),
-            run_package::ExportKind::Cdylib => native_export.public.as_slice(),
-        },
+        exports: native_export.bindings.as_slice(),
         inits: rust_inits.as_slice(),
         bootstrap_init: None,
         symbol_names: assembled.symbol_names.as_slice(),
@@ -1340,7 +1337,7 @@ fn export_program<'f>(
         output_path,
         &program_in,
         export_workers,
-        kind,
+        public.as_deref(),
         link_began,
         phases,
         watch,

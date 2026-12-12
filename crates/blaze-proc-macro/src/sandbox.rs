@@ -510,7 +510,7 @@ fn listing_digest(canon: &Path, entries: &[(Vec<u8>, Filetype)]) -> ContentId {
 }
 
 /// What a stat is answered by: the type and the size.
-fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
+pub fn stat_digest(filetype: Filetype, size: u64) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(READ_DOMAIN);
     hasher.update(&[filetype as u8]).update(&size.to_le_bytes());
     hasher.finish()

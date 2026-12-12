@@ -173,7 +173,7 @@ pub(crate) fn abort_dependency<'b>(
 /// (C9, wave-1119 t1515: 31 tempo tests NOT RUN), both passed no runner, so EVERY such call was
 /// refused (`Host(HostError { ask: ProcMacro, why: Refused })`; tempo: ruint's `uint!` in a
 /// dependency's `const`). It is `check`'s runner by the one maker (proc_runner.rs `make`: the
-/// sandboxed wasm host, rules 9 and 10) over the names world made by the one maker of it
+/// sandboxed native host, rules 9 and 10) over the names world made by the one maker of it
 /// (names.rs `world`) from the unit graph's record in the snapshot the check committed, so each
 /// call is keyed as `check` keys it and an expansion `check` kept is read by its key, never run
 /// again (rule 77); this command's new answers are kept at its end ([`end_procs`]).
@@ -201,8 +201,7 @@ pub(crate) struct RunProcs<'n, 'e> {
 }
 
 impl<'n> RunProcs<'n, '_> {
-    /// The runner, as engine_check.rs makes it on a Names miss (its `MacroSide`, engine_check.rs
-    /// `checking`), or why it could not be made, in the frame (rule 19).
+    /// Bind the check's admitted modules to its crate indices, or explain the refusal.
     pub(crate) fn make(&self) -> crate::job_texts::MadeProcs<'n> {
         let (cx, frame, env) = (self.cx, self.frame, self.env);
         let _cx = cx.span("run: the proc-macro runner, made at the first proc-macro call");
@@ -217,7 +216,8 @@ impl<'n> RunProcs<'n, '_> {
             }
         };
         let payload = match blaze_drive::record::open(bytes) {
-            Ok(blaze_drive::record::Stored::Whole(view)) => view.payload,
+            Ok(blaze_drive::record::Stored::Whole(view)) if view.name == self.graph.name && view.out == self.graph.out => view.payload,
+            Ok(blaze_drive::record::Stored::Whole(_)) => return Err(said(format_args!("no proc-macro runner: the stored unit graph differs from the checked task or output"))),
             Ok(blaze_drive::record::Stored::Shape(_)) => return Err(said(format_args!("no proc-macro runner: the unit graph's record is a shape, not a record"))),
             Err(error) => return Err(said(format_args!("no proc-macro runner: the unit graph's record is malformed: {error:?}"))),
         };
@@ -237,39 +237,33 @@ impl<'n> RunProcs<'n, '_> {
         let members = crate::names::member_dirs(Some(&laid));
         let names = crate::names::world(cx, self.root, sections.graph, Some(lockfile.lock), members, env)
             .map_err(|error| said(format_args!("no proc-macro runner: the names world: {error}")))?;
-        let world = names.made().ok_or_else(|| said(format_args!("no proc-macro runner: the names world was made and not kept (names.rs `world`)")))?;
-        if let Some(checkout_dirs) = members {
-            let list = names.list();
-            let proc_macros = list.macro_roots();
-            crate::units::emit_proc_macro_lock_files(cx, self.root, &stamps, proc_macros, lockfile.lock, checkout_dirs, None, &mut rows, frame)
-                .map_err(|error| {
-                    let refusal = said(format_args!("no proc-macro runner: macro files: {error}"));
-                    bstd::error::ignored(error, Ignore::SaidInRefusal);
-                    refusal
-                })?;
+        if names.list_bytes() != sections.list {
+            return Err(said(format_args!("no proc-macro runner: the workspace layout no longer matches the checked crate list")));
         }
-        let resolved_sdk = self.sdk.resolve(cx);
-        let side = crate::proc_runner::MacroSide {
-            lock: lockfile,
-            place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
-            probes: self.probes.with_env(env).with_sdk(resolved_sdk).with_checked_snapshot(),
-            heap: env.heap,
-        };
-        // Each macro crate's module is read from its `MacroModule` row of the check's answer
-        // (`Standing::names`), the record's own selection decoded in place from the committed
-        // snapshot: never a lookup the runner makes for itself.
-        let snapshot = self.snapshot;
-        let mut inputs = |name| {
-            let Some(input) = (self.names)(name) else { return Ok(None) };
-            let bytes = snapshot.get(input.at)
-                .map_err(|why| CliError::Store(crate::store::StoreFailure::SnapshotRead {
-                    reading: "a proc-macro module's record", of: "the check's answer", key: input.at, why,
-                }))?
-                .ok_or(CliError::Input { name, why: crate::work::InputWhy::Absent })?;
-            crate::proc_runner::from_record(input, bytes).map(Some)
-        };
-        crate::proc_runner::make(cx, world, *names.list(), &side, &mut inputs)
-            .map_err(|error| said(format_args!("no proc-macro runner: {error} (proc_runner.rs `make`)")))
+        let world = names.made().ok_or_else(|| said(format_args!("no proc-macro runner: the names world was made and not kept (names.rs `world`)")))?;
+        let probes = self.probes.with_env(env).with_sdk(self.sdk.resolve(cx)).with_checked_snapshot();
+        let list = names.list();
+        let plan = crate::engine_scripts::classify_dep_probe_tags(
+            cx, world.graph(), list.macro_roots(), &[], None, probes, frame,
+        ).map_err(|error| said(format_args!("no proc-macro runner: the checked probe plan: {error}")))?;
+        let runner = crate::proc_runner::make(cx, Some(world), *list, env, probes)
+            .map_err(|error| said(format_args!("no proc-macro runner: {error} (engine_start.rs)")))?;
+        // Only committed rows admitted by check may supply modules. No second
+        // source sweep or dependency-tool invocation belongs to this launch.
+        for at in 0..list.len() {
+            let Some(name) = crate::engine_names::macro_module_of(list, at) else { continue };
+            let Some(input) = (self.names)(name) else { continue };
+            let bytes = self.snapshot.get(input.at)
+                .map_err(|why| said(format_args!("reading the proc-macro record {name} at {:?}: {why:?}", input.at)))?
+                .ok_or_else(|| said(format_args!("the proc-macro record of {name} is missing from the check's snapshot")))?;
+            let selection = crate::proc_runner::from_record(input, bytes)
+                .map_err(|error| said(format_args!("reading the proc-macro record of {name}: {error}")))?;
+            let expected = crate::engine_scripts::PlannedProbe::for_macro(&plan.proc_macros, name.subject)
+                .map_err(|error| said(format_args!("the probe plan for {name}: {error}")))?;
+            runner.publish(at, name, selection, expected)
+                .map_err(|error| said(format_args!("the proc-macro record of {name}: {error}")))?;
+        }
+        Ok(runner)
     }
 }
 

@@ -284,16 +284,23 @@ pub(crate) struct ProgramImage<'w> {
     pub(crate) send: Option<NativeSend<'w>>,
 }
 
-/// The program's laid-out native image, Rust C exports, and Rust `.init_array`/`__mod_init_func`
-/// initializer statics for `blaze export` (`engine_export.rs`, `blaze_export::ProgramIn`).
+/// The program key and loader interface belong to the selected product. A host
+/// module has its own request key and supplies its own entry points.
 pub(crate) struct ExportNative<'a> {
     pub(crate) key: Key,
+    /// Only a cdylib publishes the root crate's exports, possibly an empty list.
+    pub(crate) public: Option<PublicSymbols<'a>>,
+    pub(crate) layout: NativeLayout<'a>,
+}
+
+type PublicSymbols<'a> = AVec<'a, (&'a str, blaze_code::record::Symbol)>;
+
+/// Native inputs common to programs and self-compiled host modules.
+pub(crate) struct NativeLayout<'a> {
     pub(crate) image: Option<blaze_native::image::Image<'a>>,
-    /// The selected library's public symbols, sorted by name.
-    pub(crate) public: AVec<'a, blaze_export::CExport<'a>>,
     /// Definitions requested by the native image's words, sorted by name.
     pub(crate) bindings: AVec<'a, blaze_export::CExport<'a>>,
-    /// The library items of the Rust functions the native image's C words call, for `run_roots`.
+    /// Root every public or internally bound function, once.
     pub(crate) items: AVec<'a, blaze_id::ItemKey>,
     /// Rust `#[link_section = ".init_array..."]` (Linux) or `"__DATA,__mod_init_func"` (macOS)
     /// initializer statics across all crates in the program closure: `(library item key, priority)`.
@@ -1107,33 +1114,6 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     let tables = tables.into_bump_slice();
     let outputs = outputs.into_bump_slice();
 
-    // Collect Rust initializer statics matching the target platform's section convention across
-    // EVERY crate in the closure (even when the program links no native C objects, e.g. pure-Rust
-    // `bstd` binaries on Linux that capture `(argc, argv, envp)` via `.init_array.00098`).
-    let mut inits: AVec<'s, (blaze_id::ItemKey, Option<u32>)> = Vec::new_in(alloc);
-    for table in tables.iter() {
-        for init in table.inits.iter() {
-            let matches_platform = match prepared.platform {
-                Platform::LinuxArm64 | Platform::LinuxX86_64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
-                Platform::MacosArm64 => {
-                    init.section == "__DATA,__mod_init_func"
-                        || init.section == "__DATA_CONST,__mod_init_func"
-                        || init.section.starts_with("__DATA,__mod_init_func,")
-                        || init.section.starts_with("__DATA_CONST,__mod_init_func,")
-                }
-            };
-            if matches_platform {
-                inits.push((init.item, init.priority));
-            }
-        }
-    }
-    inits.sort_unstable_by(|a, b| {
-        a.1.unwrap_or(u32::MAX)
-            .cmp(&b.1.unwrap_or(u32::MAX))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    inits.dedup_by(|later, kept| later.0 == kept.0);
-
     let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
     for (c, (table, output)) in crates.iter().zip(tables.iter().zip(outputs.iter().copied())) {
         linked.push(ProgramCrate { package: c.package, outputs: output, links: table });
@@ -1149,21 +1129,51 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         Ok(image) => image,
         Err(error) => return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
     };
+    let (layout, public) = native_layout(linked, image, kind == crate::run_package::ExportKind::Cdylib, alloc)
+        .map_err(|(name, why)| NativeError::Send {
+            words: held(bstd::mem::format_in!(out_frame, "export `{name}` symbol: {why:?}").as_str(), ask),
+        })?;
+    Ok(ExportNative { key, public, layout })
+}
+
+/// Resolve the image's C words against the whole closure. The loader may
+/// publish only the root crate, even when a word binds a dependency.
+fn native_layout<'s>(
+    linked: &[ProgramCrate<'s>],
+    image: blaze_native::image::Image<'s>,
+    publish_root: bool,
+    alloc: blaze_own::Alloc<'s>,
+) -> Result<(NativeLayout<'s>, Option<PublicSymbols<'s>>), (&'s str, blaze_ladder::symbols::SymbolError)> {
     let has_text = image.region(blaze_native::image::Region::Text).is_some_and(|r| r.len > 0);
     let has_extra_lib = image.libraries.iter().any(|l| {
         let install = l.install().as_bytes();
         install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX
     });
     let has_image = has_text || !image.words.is_empty() || image.inits != 0 || !image.tls.is_empty() || has_extra_lib;
-    // Native words may reach definitions from the dependency closure. Only the selected
-    // library's definitions are public loader symbols, even when it has no native image.
-    let strip_underscore = prepared.platform == Platform::MacosArm64;
-    let mut public: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
+    let strip_underscore = image.platform == Platform::MacosArm64;
+    let mut public: Option<PublicSymbols<'s>> = publish_root.then(|| Vec::new_in(alloc));
     let mut bindings: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
     let mut items: AVec<'s, blaze_id::ItemKey> = Vec::new_in(alloc);
-    for (index, table) in tables.iter().enumerate() {
-        let is_library_root = index == 0 && kind == crate::run_package::ExportKind::Cdylib;
-        if !is_library_root && image.words.is_empty() {
+    let mut inits: AVec<'s, (blaze_id::ItemKey, Option<u32>)> = Vec::new_in(alloc);
+    for (index, krate) in linked.iter().enumerate() {
+        let table = krate.links;
+        // Even a pure Rust module may need bstd's .init_array.00098.
+        for init in table.inits.iter() {
+            let matches_platform = match image.platform {
+                Platform::LinuxArm64 | Platform::LinuxX86_64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
+                Platform::MacosArm64 => {
+                    init.section == "__DATA,__mod_init_func"
+                        || init.section == "__DATA_CONST,__mod_init_func"
+                        || init.section.starts_with("__DATA,__mod_init_func,")
+                        || init.section.starts_with("__DATA_CONST,__mod_init_func,")
+                }
+            };
+            if matches_platform {
+                inits.push((init.item, init.priority));
+            }
+        }
+        let is_public = publish_root && index == 0;
+        if !is_public && image.words.is_empty() {
             continue;
         }
         for export in table.exports.iter() {
@@ -1172,27 +1182,34 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
                 let word = if strip_underscore { word.strip_prefix(b"_").unwrap_or(word) } else { word };
                 word == raw_name
             });
-            if !is_library_root && !needed {
+            if !is_public && !needed {
                 continue;
             }
             let checker = blaze_ladder::front2::keys::checker_of(export.item);
             let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
-                .map_err(|why| NativeError::Send { words: held(bstd::mem::format_in!(out_frame, "export `{}` symbol: {why:?}", export.name).as_str(), ask) })?;
-            let export_name = blaze_export::CExport { name: raw_name, symbol };
-            if is_library_root {
-                public.push(export_name);
+                .map_err(|why| (export.name, why))?;
+            if index == 0 && let Some(symbols) = public.as_mut() {
+                symbols.push((export.name, symbol));
             }
             if needed {
-                bindings.push(export_name);
+                bindings.push(blaze_export::CExport { name: raw_name, symbol });
             }
             if items.scan_for(&export.item).is_none() {
                 items.push(export.item);
             }
         }
     }
-    public.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    inits.sort_unstable_by(|a, b| {
+        a.1.unwrap_or(u32::MAX)
+            .cmp(&b.1.unwrap_or(u32::MAX))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    inits.dedup_by(|later, kept| later.0 == kept.0);
+    if let Some(symbols) = public.as_mut() {
+        symbols.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    }
     bindings.sort_unstable_by(|a, b| a.name.cmp(b.name));
-    Ok(ExportNative { key, image: has_image.then_some(image), public, bindings, items, inits })
+    Ok((NativeLayout { image: has_image.then_some(image), bindings, items, inits }, public))
 }
 
 /// One resolved host-module crate's native link inputs for [`layout_native_module_crates`].
@@ -1219,7 +1236,7 @@ pub(crate) fn layout_native_module_crates<'s>(
     fs: Option<&bstd::fs::Fs>,
     out_frame: &'s Frame,
     out_bump: blaze_own::Bump<'s>,
-) -> Result<Option<ExportNative<'s>>, std::string::String> {
+) -> Result<Option<NativeLayout<'s>>, std::string::String> {
     if crates.iter().all(|c| c.outputs.is_none() && c.table == EMPTY_LINK_TABLE) {
         return Ok(None);
     }
@@ -1247,30 +1264,6 @@ pub(crate) fn layout_native_module_crates<'s>(
         }
     }
     let tables = tables.into_bump_slice();
-
-    let mut inits: AVec<'s, (blaze_id::ItemKey, Option<u32>)> = Vec::new_in(alloc);
-    for table in tables.iter() {
-        for init in table.inits.iter() {
-            let matches_platform = match platform {
-                Platform::LinuxArm64 | Platform::LinuxX86_64 => init.section == ".init_array" || init.section.starts_with(".init_array."),
-                Platform::MacosArm64 => {
-                    init.section == "__DATA,__mod_init_func"
-                        || init.section == "__DATA_CONST,__mod_init_func"
-                        || init.section.starts_with("__DATA,__mod_init_func,")
-                        || init.section.starts_with("__DATA_CONST,__mod_init_func,")
-                }
-            };
-            if matches_platform {
-                inits.push((init.item, init.priority));
-            }
-        }
-    }
-    inits.sort_unstable_by(|a, b| {
-        a.1.unwrap_or(u32::MAX)
-            .cmp(&b.1.unwrap_or(u32::MAX))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    inits.dedup_by(|later, kept| later.0 == kept.0);
 
     let mut linked = Vec::with_capacity_in(crates.len(), out_frame);
     for (c, table) in crates.iter().zip(tables.iter()) {
@@ -1343,52 +1336,12 @@ pub(crate) fn layout_native_module_crates<'s>(
                 .as_str()
                 .to_owned()
         })?;
-    let has_text = image.region(blaze_native::image::Region::Text).is_some_and(|r| r.len > 0);
-    let has_extra_lib = image.libraries.iter().any(|l| {
-        let install = l.install().as_bytes();
-        install != LIB_SYSTEM && install != LIBC_LINUX && install != LIBM_LINUX
-    });
-    if !has_text && image.words.is_empty() && image.inits == 0 && image.tls.is_empty() && !has_extra_lib {
-        if inits.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(ExportNative {
-            image: None,
-            exports: Vec::new_in(alloc),
-            items: Vec::new_in(alloc),
-            inits,
-        }));
-    }
-    let strip_underscore = platform == Platform::MacosArm64;
-    let mut exports: AVec<'s, blaze_export::CExport<'s>> = Vec::new_in(alloc);
-    let mut items: AVec<'s, blaze_id::ItemKey> = Vec::new_in(alloc);
-    if !image.words.is_empty() {
-        for table in tables.iter() {
-            for export in table.exports.iter() {
-                let raw_name = export.name.as_bytes();
-                let needed = image.words.iter().any(|&word| {
-                    let word = if strip_underscore { word.strip_prefix(b"_").unwrap_or(word) } else { word };
-                    word == raw_name
-                });
-                if !needed {
-                    continue;
-                }
-                let checker = blaze_ladder::front2::keys::checker_of(export.item);
-                let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
-                    .map_err(|why| {
-                        bstd::mem::format_in!(out_frame, "resolving native export symbol {}: {why:?}", export.name)
-                            .as_str()
-                            .to_owned()
-                    })?;
-                exports.push(blaze_export::CExport { name: raw_name, symbol });
-                if items.scan_for(&export.item).is_none() {
-                    items.push(export.item);
-                }
-            }
-        }
-    }
-    exports.sort_unstable_by(|a, b| a.name.cmp(b.name));
-    Ok(Some(ExportNative { image: Some(image), exports, items, inits }))
+    let (layout, _) = native_layout(linked, image, false, alloc).map_err(|(name, why)| {
+        bstd::mem::format_in!(out_frame, "resolving native export symbol {name}: {why:?}")
+            .as_str()
+            .to_owned()
+    })?;
+    Ok((layout.image.is_some() || !layout.inits.is_empty()).then_some(layout))
 }
 
 /// The link table of the crate whose `CrateScope` record `scope` names: that record's `links`
@@ -1790,6 +1743,66 @@ mod tests {
         match native_links::open_table(&bytes, erased.handle()) {
             Ok(Table::Links(links)) => assert_eq!(links.decls.iter().map(|d| d.name).collect::<std::vec::Vec<_>>(), ["z"]),
             _ => panic!("the fixture's table does not open"),
+        }
+    }
+
+    /// One C export followed by a Linux initializer in the native link table format.
+    fn export_table<'a>(name: &str, item: u8, priority: u32, alloc: blaze_own::Alloc<'a>) -> AVec<'a, u8> {
+        let mut bytes = Vec::from_slice_in(&EMPTY_LINK_TABLE, alloc);
+        bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let len = u32::try_from(name.len()).expect("short name").to_le_bytes();
+        bytes.extend_from_slice(&len);
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&[item; 32]);
+        bytes.extend_from_slice(&len);
+        bytes.extend_from_slice(name.as_bytes());
+        let section = b".init_array";
+        bytes.extend_from_slice(&u32::try_from(section.len()).expect("short section").to_le_bytes());
+        bytes.extend_from_slice(section);
+        bytes.extend_from_slice(&[item + 1; 32]);
+        bytes.extend_from_slice(&priority.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_cdylib_binds_dependency_callbacks_without_publishing_them() {
+        let f = fixture(b"native export visibility");
+        let erased = blaze_own::Erased::new(&f.scratch);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let root = export_table("api", 1, 90, alloc);
+        let dep = export_table("callback", 3, 10, alloc);
+        let Table::Links(root_links) = native_links::open_table(&root, alloc).expect("root") else { panic!("root refused") };
+        let Table::Links(dep_links) = native_links::open_table(&dep, alloc).expect("dep") else { panic!("dependency refused") };
+        let crates = [
+            ProgramCrate { package: "root", links: &root_links, outputs: None },
+            ProgramCrate { package: "dep", links: &dep_links, outputs: None },
+        ];
+        let key = |n| blaze_id::ItemKey(ContentId([n; 32]));
+        for (publish_root, call_dep) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut image = native_links::program_layout(
+                &crates, &[], Platform::LinuxArm64, &f.producer, blaze_hash::FixedState, bump,
+            ).expect("layout without native objects");
+            // Model just the word a C object would reference.
+            assert!(image.words.is_empty());
+            if call_dep {
+                image.words.push(b"callback");
+            }
+            let (layout, public) = native_layout(&crates, image, publish_root, alloc).expect("resolve words");
+            assert_eq!(public.is_some(), publish_root);
+            if let Some(symbols) = public {
+                assert_eq!(symbols.len(), 1);
+                assert_eq!(symbols[0].0, "api");
+            }
+            assert_eq!(layout.image.is_some(), call_dep);
+            assert_eq!(layout.bindings.len(), usize::from(call_dep));
+            if call_dep {
+                assert_eq!(layout.bindings[0].name, b"callback");
+            }
+            assert_eq!(layout.items.contains(&key(1)), publish_root);
+            assert_eq!(layout.items.contains(&key(3)), call_dep);
+            assert_eq!(layout.inits.as_slice(), &[(key(4), Some(10)), (key(2), Some(90))]);
         }
     }
 

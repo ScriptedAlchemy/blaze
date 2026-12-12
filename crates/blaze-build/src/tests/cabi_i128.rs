@@ -236,7 +236,8 @@ mod native {
         let vias = [blaze_emit::Via::Address];
         let mut code = blaze_emit::Code::new_in(alloc);
         let os = if cfg!(target_os = "macos") { blaze_emit::Os::MacOs } else { blaze_emit::Os::Linux };
-        blaze_emit::emit(built.func.verified(), &vias[..built.refs.len()], blaze_emit::Isa { lse: false, os }, &mut code).expect("the host's C ABI emits");
+        let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: false, os };
+        blaze_emit::emit(built.func.verified(), &vias[..built.refs.len()], isa, &mut code).expect("the host's C ABI emits");
         let target = u64::try_from(target.addr()).expect("an AArch64 address fits u64");
         let resolve = |place: u32| {
             let place = usize::try_from(place).expect("the reference index fits usize");

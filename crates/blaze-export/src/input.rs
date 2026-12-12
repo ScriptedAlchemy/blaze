@@ -214,8 +214,8 @@ pub struct RecordsProgramIn<'r> {
     pub tls: Option<TlsRuntime>,
     pub profile: Option<Profile<'r>>,
     pub natives: Option<&'r Image<'r>>,
-    /// Every C name the program exports, sorted by name, each once. These are the public
-    /// loader symbols for Cdylib and also resolve native words calling Rust.
+    /// Rust definitions for the native image's C words, sorted by name, each once.
+    /// The dylib writer receives the library's public loader symbols separately.
     pub exports: &'r [CExport<'r>],
     pub inits: &'r [InitStatic],
     pub bootstrap_init: Option<Symbol>,

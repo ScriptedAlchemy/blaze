@@ -360,7 +360,7 @@ pub(super) fn link_export_program(
     output_path: &str,
     program_in: &RecordsProgramIn<'_>,
     export_workers: usize,
-    kind: crate::run_package::ExportKind,
+    public: Option<&[(&str, CodeSymbol)]>,
     link_began: bstd::clock::Instant,
     phases: &Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
@@ -383,19 +383,10 @@ pub(super) fn link_export_program(
     let mut next_slot_table_bytes: Option<AVec<'static, u8>> = None;
     let mut skip_exe_write = false;
     let mut placed: Option<AVec<'static, blaze_export::layout::Placed>> = None;
-    let is_cdylib = kind == crate::run_package::ExportKind::Cdylib;
-    let slot_path = (platform == Platform::MacosArm64 && !is_cdylib).then(|| {
+    let slot_path = (platform == Platform::MacosArm64 && public.is_none()).then(|| {
         crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"))
     });
-    let (exported, link_times, delta_report) = if is_cdylib {
-        let exported_symbols: AVec<(&str, blaze_code::record::Symbol)> = program_in
-            .exports
-            .iter()
-            .map(|export| {
-                let name = core::str::from_utf8(export.name).unwrap_or("");
-                (name, export.symbol)
-            })
-            .collect_in(heap.alloc());
+    let (exported, link_times, delta_report) = if let Some(exported_symbols) = public {
         let mut install_name = String::new_in(heap.alloc());
         match platform {
             Platform::MacosArm64 => {
@@ -408,7 +399,7 @@ pub(super) fn link_export_program(
         let (exported, link_times) = blaze_export::export_records_dylib_par(
             program_in,
             platform,
-            exported_symbols.as_slice(),
+            exported_symbols,
             install_name.as_str(),
             &mut exe_bytes,
             heap.alloc(),

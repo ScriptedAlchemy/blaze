@@ -4094,7 +4094,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
     // statics produced by dependency build scripts in link order (dependent before dependency,
     // Issue #2988). Fast-paths to `None` when every crate has no dep build script and an empty
     // link table.
-    let native_export: Option<crate::engine_native::ExportNative<'a>> =
+    let native_export: Option<crate::engine_native::NativeLayout<'a>> =
         if let Some(link_platform) = crate::native_image::platform() {
             let link_order = native_module_link_order(graph, unit_order, unit_to_pos, alloc);
             let mut layout_crates: OwnVec<crate::engine_native::NativeModuleCrate<'a>, Bump<'a>> =
@@ -5232,7 +5232,7 @@ fn emit_native_from_records<'a, 'p>(
     shim_idx: Option<usize>,
     module_name: &str,
     pm_crate_key: Option<CrateItemKey>,
-    native_export: Option<&crate::engine_native::ExportNative<'a>>,
+    native_export: Option<&crate::engine_native::NativeLayout<'a>>,
     worker_budget: usize,
     wave: Option<&NativeWaveCache>,
     slot: crate::engine_status::SlotHandle<'_>,
@@ -5670,7 +5670,7 @@ fn emit_native_from_records<'a, 'p>(
         tls: tls_runtime,
         profile: None,
         natives: native_export.and_then(|n| n.image.as_ref()),
-        exports: native_export.map_or(&[], |n| n.exports.as_slice()),
+        exports: native_export.map_or(&[], |n| n.bindings.as_slice()),
         inits: rust_inits.as_slice(),
         bootstrap_init,
         symbol_names: &[],

@@ -3502,7 +3502,7 @@ fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<
                 standing.place.sdk = Ok(sdk);
                 let summary = export_program(
                     &cx, standing, &picked, crate::run_package::ExportKind::Binary, &fs, Some("export-app"), TargetTriple::host().expect("supported host"),
-                    false, None, None, started, phases, &blaze_screen::Unwatched,
+                    false, None, None, None, started, phases, &blaze_screen::Unwatched,
                 )?;
                 assert_eq!(summary.completeness.target_bodies_total, 3);
                 assert_eq!(summary.completeness.errors, 0);

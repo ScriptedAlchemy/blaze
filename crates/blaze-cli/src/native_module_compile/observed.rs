@@ -5,11 +5,11 @@ use blaze_build_script::receipt::{Answer, DEFAULT_LIMITS, EnvAnswer, RelPath};
 use blaze_expand::{HostAsk, HostError, HostWhy, ProcCall, Produced, ReadAnswer, ReadKind};
 use blaze_fetch::FileBytes;
 use blaze_ids::Hasher;
-use blaze_proc_macro::sandbox;
+use blaze_proc_macro::{sandbox, vfs::Filetype};
 use blaze_scope::resolve::{Found, SourceTexts, Unread};
 
 use super::{CrateOrigin, FileUse, WorkerNativeSources};
-use crate::sweep::{self, NativeFact, Rows};
+use crate::sweep::{self, NativeFact};
 
 impl<'a: 'w, 'p, 'w> WorkerNativeSources<'a, 'p, 'w> {
     fn unknown(&self, path: &str, why: &'static str) -> Unread<'w> {
@@ -36,19 +36,26 @@ impl<'a: 'w, 'p, 'w> WorkerNativeSources<'a, 'p, 'w> {
         }
         let relative = RelPath::new(path, DEFAULT_LIMITS.path_bytes)
             .map_err(|_| self.unknown(path, "NativeReceiptPathRefused"))?;
-        let mut rows = Rows::new_in(self.frame);
-        sweep::sweep_native_input(self.cx, self.shared.checkout, &self.shared.stamps, &relative, &mut rows, bytes)
+        // Keep the independent sweep answer, without building a one-row
+        // certificate in the worker frame for every discovered path.
+        let fact = sweep::settled_native_input(self.cx, self.shared.checkout, &self.shared.stamps, &relative, bytes)
             .map_err(|error| {
                 self.observations.fail(path, error);
                 self.unknown(path, "ModuleInputSnapshotUnproved")
             })?;
-        let fact = rows.rows.first().and_then(|row| row.native_input(path))
-            .ok_or_else(|| self.unknown(path, "ModuleInputSnapshotUnproved"))?;
         self.observations.extend(path, fact).map_err(|why| self.unknown(path, why))?;
         Ok(fact)
     }
 
     fn checkout_bytes(&self, path: &str, usage: FileUse) -> Result<Option<&'w [u8]>, Unread<'w>> {
+        self.checkout_read(path, usage, |bytes| -> &'w [u8] { self.frame.alloc_slice_copy(bytes) })
+    }
+
+    /// Keep the command's first answer and the consuming read independent.
+    /// A sandbox digest can be checked in scratch without retaining another copy.
+    fn checkout_read<T>(
+        &self, path: &str, usage: FileUse, consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, Unread<'w>> {
         let mut bytes = self.scratch.borrow_mut();
         let expected = self.settled(path, &mut bytes)?;
         let answer = crate::native_compile_inputs::read_confined(self.cx, self.shared.checkout, &self.shared.stamps, path, &mut bytes)
@@ -67,7 +74,7 @@ impl<'a: 'w, 'p, 'w> WorkerNativeSources<'a, 'p, 'w> {
         }
         self.observations.file(path, usage, answer).map_err(|why| self.unknown(path, why))?;
         match answer {
-            Answer::Present(_) => Ok(Some(self.frame.alloc_slice_copy(bytes.as_slice()))),
+            Answer::Present(_) => Ok(Some(consume(bytes.as_slice()))),
             Answer::Absent => Ok(None),
             Answer::Refused(_) => Err(self.unknown(path, "NativeReceiptPathRefused")),
         }
@@ -174,10 +181,26 @@ impl<'a: 'w, 'p, 'w> WorkerNativeSources<'a, 'p, 'w> {
                 Some(sandbox::call_file_digest(call.file.map_err(|_| fail("unknown call file"))?))
             } else if let Some(name) = subject.strip_prefix("env:") {
                 self.read_env(krate, name)?.map(|value| sandbox::digest(value.as_bytes()))
-            } else if let Some(path) = subject.strip_prefix("file:") {
+            } else if let Some((kind, path)) = subject.split_once(':') {
+                let usage = match kind {
+                    "file" => FileUse::Source,
+                    "stat" | "lstat" => FileUse::Probe,
+                    "dir" => return Err(fail("native receipt cannot prove a directory listing")),
+                    "link" => return Err(fail("NativeReceiptPathRefused")),
+                    _ if kind.ends_with("-hex") => return Err(fail("NativeReceiptPathRefused")),
+                    _ => return Err(fail("native receipt cannot prove this sandbox subject")),
+                };
                 match self.shared.origins.get(krate) {
-                    Some(CrateOrigin::Checkout(_)) => self.checkout_bytes(path, FileUse::Source)
-                        .map_err(|_| fail("unproved sandbox file"))?.map(sandbox::digest),
+                    // The no-follow read proves a regular file or an explicit
+                    // absence. Stat and lstat agree on both. The receipt keeps
+                    // the stronger content fact used by module probe replay.
+                    Some(CrateOrigin::Checkout(_)) => self.checkout_read(path, usage, |bytes| {
+                        if usage == FileUse::Probe {
+                            sandbox::stat_digest(Filetype::RegularFile, bytes.len() as u64)
+                        } else {
+                            sandbox::digest(bytes)
+                        }
+                    }).map_err(|_| fail("unproved sandbox file"))?,
                     // The package was built exclusively from an admitted immutable pack.
                     Some(CrateOrigin::Pack { .. }) => continue,
                     _ => return Err(fail("unknown macro package")),
@@ -276,6 +299,61 @@ mod tests {
             assert!(rows.iter().any(|row| matches!(&row.subject, Subject::ProducerOutput { producer }
                 if producer.as_str() == Digest::sha256(b"producer").text()) && row.fact == Fact::Record(Digest::from_content(ContentId([3; 32])))));
         });
+    }
+
+    #[test]
+    fn macro_expansion_reads_are_workspace_relative_and_must_match_the_sandbox() {
+        use blaze_expand::{CallPath, ProcKind, Reads, TokenStream};
+        use blaze_own::Vec;
+
+        let actual = b"\xff\x00".as_slice();
+        for (bytes, size) in [(actual, 2u64), (b"changed".as_slice(), 2), (actual, 3)] {
+            with_sources(|cx, sources, capture| {
+                let alloc = sources.heap.alloc();
+                let reader = WorkerNativeSources::new_in(sources, cx, sources.capture.coordinator(), cx.frame());
+                let input = TokenStream::new_in(alloc);
+                let call = ProcCall {
+                    kind: ProcKind::FnLike, input: &input, attr_args: None,
+                    file: Ok("pkg/build.rs"), call_path: CallPath::Written,
+                };
+                let mut reads = Reads::new_in(alloc);
+                for (subject, answer) in [
+                    (sandbox::CALL_FILE, ReadAnswer::Digest(sandbox::call_file_digest("pkg/build.rs"))),
+                    ("env:CARGO_MANIFEST_DIR", ReadAnswer::Digest(sandbox::digest(b"/workspace/pkg"))),
+                    ("lstat:pkg/config", ReadAnswer::Absent),
+                    ("stat:shared.bin", ReadAnswer::Digest(sandbox::stat_digest(Filetype::RegularFile, size))),
+                    ("file:pkg/missing.rs", ReadAnswer::Absent),
+                    ("file:shared.bin", ReadAnswer::Digest(sandbox::digest(bytes))),
+                ] {
+                    reads.push(ReadKind::ProcMacro, subject, answer).expect("sandbox read");
+                }
+                let produced = Produced {
+                    tokens: TokenStream::new_in(alloc), origins: Vec::new_in(alloc), reads,
+                    diagnostics: Vec::new_in(alloc), text: Vec::new_in(alloc),
+                };
+                let result = reader.observed_expansion(0, &call, &produced);
+                if bytes != actual || size != 2 {
+                    assert!(result.is_err());
+                    let why = capture.seal(alloc).expect_err("mismatched sandbox digest must prevent publication");
+                    assert!(why.to_string().contains("ModuleInputChangedDuringCompile"));
+                    return;
+                }
+                result.expect("the sandbox and command agree");
+                let receipt = capture.seal(alloc).expect("checkout and environment reads");
+                let rows = receipt.rows();
+                assert_eq!(rows.len(), 5);
+                assert!(rows.iter().any(|row| matches!(&row.subject, Subject::ModuleProbe(path) if path.as_str() == "pkg/config")
+                    && row.fact == Fact::Content(Answer::Absent)));
+                assert!(rows.iter().any(|row| matches!(&row.subject, Subject::ModuleProbe(path) if path.as_str() == "shared.bin")
+                    && row.fact == Fact::Content(Answer::Present(Digest::checkout_file(actual)))));
+                assert!(rows.iter().any(|row| matches!(&row.subject, Subject::CheckoutFile(path) if path.as_str() == "shared.bin")
+                    && row.fact == Fact::Content(Answer::Present(Digest::checkout_file(bytes)))));
+                assert!(rows.iter().any(|row| matches!(&row.subject, Subject::CheckoutFile(path) if path.as_str() == "pkg/missing.rs")
+                    && row.fact == Fact::Content(Answer::Absent)));
+                assert!(rows.iter().any(|row| matches!(&row.subject, Subject::CompileEnv { name, .. } if name.as_str() == "CARGO_MANIFEST_DIR")
+                    && row.fact == Fact::Env(blaze_scope::resolve::compile_env_answer(Some("/workspace/pkg"), None))));
+            });
+        }
     }
 
     #[test]

@@ -1509,7 +1509,7 @@ impl<'a> CommandProbes<'a> {
     }
 
     /// Marks this handle as a start-time consumer (`run`/`test`/`export` via `Standing`) that
-    /// reuses the verified check-time probe identity snapshot when present.
+    /// requires the verified check-time snapshot for any probe-dependent unit.
     pub(crate) fn with_checked_snapshot(self) -> Self {
         Self { reuse_checked_dep_probes: true, ..self }
     }
@@ -1691,10 +1691,12 @@ impl<'a> CommandProbes<'a> {
         &self,
         cx: &Cx,
     ) -> Result<crate::native_module_compile::Hex64, ProbeSetupError> {
-        if self.reuse_checked_dep_probes
-            && let Some(hex) = self.inner.checked_dep_probe_hex.load()
-        {
-            return Ok(hex);
+        if self.reuse_checked_dep_probes {
+            return self.inner.checked_dep_probe_hex.load().ok_or_else(|| ProbeSetupError::from_str(
+                ProbeErrorKind::PlannedDrift,
+                "the checked answer has no dependency-probe identity for this module",
+                self.shared(),
+            ));
         }
         let spawn = self.spawn_setting(cx)?;
         let c_probes = self.c_probes(cx)?;
@@ -4066,14 +4068,15 @@ mod shared_command_probes_dst {
             .expect("start snapshot must return B");
         assert_eq!(start_hex, hex_b, "start snapshot must return phase-planned tag B, not stale preflight A or drifted C");
 
-        // 5. Clearing the published snapshot drops B so a subsequent fallback sees live C.
+        // 5. Clearing B must refuse a launch. Only a new check can admit C.
         holder.clear_checked_dep_probe_hex();
         let after_clear = holder
             .with_env(&env)
             .with_checked_snapshot()
             .dep_probe_identity_hex(&cx)
-            .expect("cleared snapshot falls back to live");
-        assert_eq!(after_clear, hex_c);
+            .expect_err("a live probe cannot replace the checked identity");
+        assert_eq!(after_clear.kind, ProbeErrorKind::PlannedDrift);
+        assert_eq!(check_probes.dep_probe_identity_hex(&cx).expect("live check"), hex_c);
     }
 
     fn checked_hex_slot_schedule(tape: &Tape, plant: super::CheckedHexPlant) -> Result<(), Broke> {

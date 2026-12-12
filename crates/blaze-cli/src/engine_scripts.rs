@@ -750,6 +750,21 @@ pub(crate) enum PlannedProbe {
 }
 
 impl PlannedProbe {
+    /// A single module can serve several feature sets. Its record uses the
+    /// aggregate tag of the subject, including when only one unit needs it.
+    pub(crate) fn for_macro(
+        plan: &[(ContentId, Self)],
+        subject: ContentId,
+    ) -> Result<Option<crate::native_module_compile::Hex64>, crate::scripts::ProbeSetupError> {
+        match plan.binary_search_by_key(&subject, |(id, _)| *id) {
+            Err(_) => Ok(None),
+            Ok(i) => match &plan[i].1 {
+                Self::Digest(tag) => Ok(Some(*tag)),
+                Self::Failed(why) => Err(why.duplicate()),
+            },
+        }
+    }
+
     pub(crate) fn source_hex(&self) -> crate::native_module_compile::Hex64 {
         match self {
             PlannedProbe::Digest(hex) => *hex,
@@ -870,7 +885,7 @@ fn scoped_module_sets<'f>(
 pub(crate) fn classify_dep_probe_tags<'f>(
     cx: &Cx,
     graph: &blaze_unit_graph::UnitGraph<'_>,
-    macro_roots: &[blaze_world::crate_list::MacroRoot],
+    roots: impl IntoIterator<Item = blaze_world::crate_list::MacroRoot>,
     script_units: &[(ContentId, blaze_unit_graph::UnitId)],
     scoped_sets: Option<&ScopedModuleSets<'_>>,
     probes: crate::scripts::CommandProbes<'_>,
@@ -891,7 +906,12 @@ pub(crate) fn classify_dep_probe_tags<'f>(
     //    - Record exact per-unit probe state in `proc_macro_units` for `macros::list`.
     //    - Aggregate per-subject probe state in `proc_macros` (errors win over `Digest`, never
     //      dropping a later duplicate's probe dependency or error).
+    let mut macro_roots = Vec::from_iter_in(roots, frame);
     if !macro_roots.is_empty() {
+        macro_roots.sort_unstable_by_key(|root| root.package);
+        if macro_roots.windows(2).any(|pair| pair[0].package == pair[1].package) {
+            return Err(CliError::Text { what: "one locked proc-macro package has conflicting module subjects" });
+        }
         let mut merge_subject = |subj: ContentId, entry: PlannedProbe| {
             if let Some((_, existing)) = planned.proc_macros.iter_mut().find(|(s, _)| *s == subj) {
                 if matches!(entry, PlannedProbe::Failed(_)) && !matches!(existing, PlannedProbe::Failed(_)) {
@@ -1064,18 +1084,10 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
             script_units.push((subject, unit));
         }
     }
-    let mut macro_roots = Vec::new_in(frame);
-    if has_proc_macros {
-        macro_roots.extend(world.list().macro_roots());
-        macro_roots.sort_unstable_by_key(|root| root.package);
-        if macro_roots.windows(2).any(|pair| pair[0].package == pair[1].package) {
-            return Err(CliError::Text { what: "one locked proc-macro package has conflicting module subjects" });
-        }
-    }
     classify_dep_probe_tags(
         cx,
         graph,
-        &macro_roots,
+        has_proc_macros.then(|| world.list().macro_roots()).into_iter().flatten(),
         script_units.as_slice(),
         scoped_sets.as_ref(),
         probes,
@@ -2916,6 +2928,7 @@ mod readiness_tests {
 
     #[test]
     fn module_worker_payloads_preserve_selection_receipts_and_probe_tags() {
+        use crate::proc_runner::admit_macro;
         use blaze_build_script::module_record::{Digest, NativeArtifacts, NativeOwner, NativeRequest, NativeSafety};
         use blaze_build_script::receipt::{DEFAULT_LIMITS, ReceiptSink};
 
@@ -2952,6 +2965,13 @@ mod readiness_tests {
             assert!(ModulePayload::decode(&made.payload, out, TargetKind::BuildScript).is_err());
             let tagged = ModulePayload::decode(&made.payload, out, TargetKind::ProcMacro);
             if kind == TargetKind::ProcMacro {
+                let other = crate::native_module_compile::Hex64::from_bytes([0xcd; 32]);
+                let decoded = crate::proc_runner::decode_selection(&made.payload, out).expect("canonical tagged selection");
+                assert_eq!(admit_macro(decoded, Some(probe)), Ok(selection));
+                assert!(admit_macro(decoded, Some(other)).is_err(), "same image, different valid tag");
+                assert!(admit_macro(decoded, None).is_err(), "unexpected tag");
+                assert!(admit_macro((selection, None), Some(probe)).is_err(), "missing tag");
+                assert_eq!(admit_macro((selection, None), None), Ok(selection));
                 let mut copy = work::Made::new_in(name, &frame);
                 tagged.expect("selected macro and probe").append_to(&mut copy);
                 assert_eq!(copy.payload.as_slice(), made.payload.as_slice());
@@ -2959,6 +2979,7 @@ mod readiness_tests {
                 assert!(ModulePayload::decode(&made.payload, out, kind).is_err());
             } else {
                 assert!(tagged.is_err());
+                assert!(admit_macro((selection, None), None).is_err(), "a build script cannot fill a macro slot");
             }
         }
     }
