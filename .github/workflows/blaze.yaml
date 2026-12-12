@@ -173,28 +173,35 @@ jobs:
           timeout 60 python3 .github/scripts/check_runner_labels.py '{}'
           timeout 60 python3 -m unittest discover -s .github/scripts -p test_check_runner_labels.py
 
-  # Upstream's CI runs reverse-dependency scoped `blaze test` after one bootstrap setup.
-  # `--remote-cache https://pkg.ix.dev` is the remote cache upstream CI runs; it is only
-  # an acceleration input and every missing/local failure remains a blaze failure.
+  # Workspace tests exercise the source compiler's ABI, native binding and child launcher.
+  # The independent distributed-core job below still uses the pinned bootstrap.
   blaze-tests:
     name: blaze workspace tests (${{ matrix.partition }}/8)
-    needs: changes
+    needs: [changes, source-compiler]
     if: needs.changes.outputs.tier != 'none'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        # Partition 5 needs the fork's feature selection, so cli-tests runs it with
-        # the verified source compiler. Keep the eight names required by r2.py.
+        # cli-tests supplies partition 5's publication features.
         partition: [0, 1, 2, 3, 4, 6, 7]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
+          persist-credentials: false
       - uses: ./.github/actions/locked-memory
-      - uses: ./.github/actions/blaze-bootstrap
       - uses: ./.github/actions/test-host
+      - uses: ./.github/actions/source-tests
+      - name: verify the workspace test compiler
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/source-binaries"
+          test "$(command -v blaze)" = "$bin/blaze"
+          test "$(command -v blaze-launcher)" = "$bin/blaze-launcher"
+          identity=$(jq -nc --arg bin "$bin" '{command:"verify",binaries:$bin,services:true}')
+          python3 .github/scripts/dist_build_identity.py "$identity"
       - name: package-scoped blaze tests
         run: |
           set -euo pipefail
@@ -232,6 +239,11 @@ jobs:
             timeout -k 30 7200 blaze test -p blaze-sys -p blaze-core \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
           fi
+      - name: confirm workspace tests kept the same binaries and source
+        run: |
+          identity=$(jq -nc --arg bin "$RUNNER_TEMP/source-binaries" '{command:"verify",binaries:$bin,services:true}')
+          python3 .github/scripts/dist_build_identity.py "$identity"
+
   distributed-core:
     name: distributed library controls with bootstrap blaze
     needs: [workflows]
@@ -389,17 +401,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/test-host
-      - uses: actions/download-artifact@v8
-        with:
-          name: source-compiler
-          path: ${{ runner.temp }}/source-package
-      - name: unpack the source compiler and shelf for CLI tests
-        run: |
-          mkdir "$RUNNER_TEMP/source-binaries"
-          tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries"
-          mkdir -p "$HOME/.blaze/v2"
-          tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$HOME/.blaze"
-          ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+      - uses: ./.github/actions/source-tests
       - name: test CLI publication and native inputs with the source compiler
         run: |
           set -euo pipefail

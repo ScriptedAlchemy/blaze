@@ -499,6 +499,52 @@ class AcceptanceGateTests(unittest.TestCase):
                 self.assertFalse(path.is_symlink(), path)
                 self.assertEqual((path / "pin").read_bytes(), b"source bytes")
 
+    def test_workspace_tests_use_one_matching_pair_and_the_committed_shelf(self):
+        action = ROOT / ".github/actions/source-tests/action.yml"
+        step = "install the source compiler and test shelf"
+        workflow = MAIN.read_text()
+        for name in ("cli-tests", "blaze-tests"):
+            job = workflow.split(f"  {name}:\n", 1)[1].split("\n\n  ", 1)[0]
+            self.assertIn("needs: [changes, source-compiler]", job)
+            self.assertIn("uses: ./.github/actions/source-tests", job)
+            self.assertNotIn("uses: ./.github/actions/blaze-bootstrap", job)
+        pin = (ROOT / "crates/blaze-toolchain/PINNED").read_text().strip()
+        for plant in ("clean", "missing pin", "wrong launcher", "stale"):
+            with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                producer = root / "source-package"
+                binaries = producer / "source-binaries"
+                binaries.mkdir(parents=True)
+                for name in ("blaze", "blaze-launcher"):
+                    program = binaries / name
+                    program.write_text("#!/bin/sh\nexit 90\n")
+                    program.chmod(0o700)
+                cut = producer / "toolchain-cut/toolchain"
+                cut.mkdir(parents=True)
+                (cut / ("other" if plant == "missing pin" else pin)).write_bytes(b"cut")
+                packed = self.run_shell("package the exact source binaries and toolchain", {"RUNNER_TEMP": str(producer)})
+                self.assertEqual(packed.returncode, 0, packed.stderr)
+                github_path = root / "path"
+                env = {**self.fixture(root), "HOME": str(root), "GITHUB_PATH": str(github_path)}
+                installed = subprocess.run([*shell_command(action, step), "-c", shell_step(action, step)],
+                                           cwd=ROOT, env={**os.environ, **env}, text=True, capture_output=True, timeout=15)
+                self.assertEqual(installed.returncode == 0, plant != "missing pin", installed.stderr)
+                if plant == "missing pin":
+                    self.assertFalse(github_path.exists())
+                    continue
+                self.assertEqual((root / ".blaze/v2/toolchain" / pin).read_bytes(), b"cut")
+                env["PATH"] = github_path.read_text().strip() + os.pathsep + env["PATH"]
+                if plant == "wrong launcher":
+                    (root / "source-binaries/blaze-launcher").rename(root / "commands/blaze-launcher")
+                if plant == "stale":
+                    env["IDENTITY_EXIT"] = "23"
+                before = self.run_shell("verify the workspace test compiler", env)
+                self.assertEqual(before.returncode == 0, plant == "clean", before.stderr)
+                if plant == "clean":
+                    env["IDENTITY_EXIT"] = "23"
+                    after = self.run_shell("confirm workspace tests kept the same binaries and source", env)
+                    self.assertEqual(after.returncode, 23, after.stderr)
+
     def test_cut_checks_the_source_pin_without_replacing_the_bootstrap_shelf(self):
         cut = shell_step(MAIN, "cut canonical shelf and library inputs with blaze-built scripts")
         self.assertIn('shelf: ($runner_temp + "/toolchain-cut/toolchain")', cut)
@@ -763,7 +809,7 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
     def trace(self, root):
         return [json.loads(line) for line in (root / "trace.jsonl").read_text().splitlines()]
 
-    def test_bootstrap_blaze_scoped_tests_cover_active_targets(self):
+    def test_source_blaze_scoped_tests_cover_active_targets(self):
         workflow = MAIN
         text = workflow.read_text()
         body = shell_step(workflow, "package-scoped blaze tests")

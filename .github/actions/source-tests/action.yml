@@ -1,0 +1,24 @@
+name: Source test toolchain
+description: Install the compiler pair and matching toolchain cut from this workflow run
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: source-compiler
+        path: ${{ runner.temp }}/source-package
+    - name: install the source compiler and test shelf
+      shell: bash
+      run: |
+        set -euo pipefail
+        bin="$RUNNER_TEMP/source-binaries"
+        mkdir "$bin"
+        tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$bin"
+        mkdir -p "$HOME/.blaze/v2"
+        mkdir "$HOME/.blaze/toolchain"
+        tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$HOME/.blaze"
+        pinned=$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)
+        [[ "$pinned" =~ ^[0-9a-f]{64}$ && -f "$HOME/.blaze/toolchain/$pinned" ]]
+        [[ ! -e "$HOME/.blaze/v2/toolchain" && ! -L "$HOME/.blaze/v2/toolchain" ]]
+        ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+        echo "$bin" >> "$GITHUB_PATH"
