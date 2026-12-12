@@ -749,14 +749,21 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
             blaze = root / "blaze"
             blaze.write_text(
                 '#!/bin/sh\n'
+                '[ "$1" = build ] && [ "$2" = --aot-experimental ] || exit 38\n'
                 'while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done\n'
                 '[ "$1" = -o ] || exit 1\n'
                 'printf "fixture" > "$2" && chmod 755 "$2"\n')
             blaze.chmod(0o700)
             env = dict(PATH=directory + os.pathsep + os.environ["PATH"])
-            def run(script):
-                return subprocess.run([".github/actions/script/" + script, str(output), "key", "scripts"],
+            def run(script, job="scripts"):
+                return subprocess.run([".github/actions/script/" + script, str(output), "key", job],
                                       env=env, cwd=ROOT, capture_output=True, text=True, timeout=15)
+            for job in ("lean", "release"):
+                with self.subTest(job=job):
+                    built = run("build.sh", job)
+                    self.assertEqual(built.returncode, 0, built.stderr)
+                    hit = run("check.sh", job)
+                    self.assertEqual(hit.returncode, 0, hit.stderr)
             built = run("build.sh")
             self.assertEqual(built.returncode, 0, built.stderr)
             hit = run("check.sh")

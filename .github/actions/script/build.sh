@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # build.sh DIR KEY JOB builds selected repository scripts with the pinned bootstrap blaze.
-# It uses --compile-all (eager code records, no AOT link) and places runnable launchers in DIR.
+# A cache hit restores only DIR. Link standalone executables so the next
+# runner never has to request a slot from the original compiler's store.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 die() { echo "::error::$*" >&2; echo "build.sh: $*" >&2; exit 1; }
@@ -35,9 +36,9 @@ run_bounded() {
 
 build_one() {
   local pkg_name=$1 bin_name=$2 out=$3
-  run_bounded 1800 blaze build --compile-all -p "$pkg_name" --bin "$bin_name" -o "$out" \
+  run_bounded 1800 blaze build --aot-experimental -p "$pkg_name" --bin "$bin_name" -o "$out" \
     --remote-cache https://pkg.ix.dev --stats \
-    || die "blaze build --compile-all -p $pkg_name --bin $bin_name failed"
+    || die "blaze build --aot-experimental -p $pkg_name --bin $bin_name failed"
   [ -x "$out" ] || die "blaze build produced no executable at $out"
 }
 
