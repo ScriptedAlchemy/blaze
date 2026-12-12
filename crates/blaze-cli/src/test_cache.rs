@@ -1533,6 +1533,50 @@ fn is_synthesized_dso_symbol(name: &str) -> bool {
     name == "__dso_handle"
 }
 
+/// A pure reference may still require the guest's identity before placement.
+/// Keep the binding requirement alongside the purity proof from the same scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PureBinding {
+    Independent,
+    GuestImage,
+}
+
+impl PureBinding {
+    /// Fold the code and all newly sent data in publication order. Keep the first
+    /// rejection and never lose a required load when a later binding is independent.
+    pub(crate) fn combine(first: Result<Self, NotKept>, next: Result<Self, NotKept>) -> Result<Self, NotKept> {
+        Ok(match (first?, next?) {
+            (Self::Independent, Self::Independent) => Self::Independent,
+            _ => Self::GuestImage,
+        })
+    }
+
+    fn observe<'a>(
+        &mut self,
+        space: Space,
+        name: Option<&'a str>,
+        grant: StdPurityGrant,
+    ) -> Result<(), (NotKept, PurityDetail<'a>)> {
+        let weak = space == Space::WeakOutside;
+        let Some(name) = name else {
+            let why = if weak { NotKept::Untraced } else { NotKept::Foreign };
+            return Err((why, PurityDetail::UnnamedOutside));
+        };
+        // Weak presence can vary with host libc even for otherwise pure names.
+        if weak {
+            if !is_synthesized_dso_symbol(name) && !grant.permits_weak(name) {
+                return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
+            }
+        } else if !grant.permits(name) && let Err(why) = classify_outside_symbol(name) {
+            return Err((why, PurityDetail::Symbol(name)));
+        }
+        if blaze_code::record::is_dso_bound_symbol(name) {
+            *self = Self::GuestImage;
+        }
+        Ok(())
+    }
+}
+
 /// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure
 /// (no wall clock, filesystem, environment, randomness, network, threads, process spawn, or
 /// unknown foreign calls), honoring an optional pinned-toolchain [`StdPurityGrant`]. Any impure or
@@ -1540,35 +1584,15 @@ fn is_synthesized_dso_symbol(name: &str) -> bool {
 pub(crate) fn check_record_purity_with_grant<'a>(
     bytes: &'a [u8],
     grant: StdPurityGrant,
-) -> Result<(), (NotKept, PurityDetail<'a>)> {
+) -> Result<PureBinding, (NotKept, PurityDetail<'a>)> {
     let Ok(view) = read_record(bytes) else {
         return Err((NotKept::Untraced, PurityDetail::Malformed));
     };
+    let mut binding = PureBinding::Independent;
     for i in 0..view.targets() {
         let target = view.target(i);
-        match target.space {
-            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
-            // test can branch on whether the weak address is null even for allowlisted names.
-            // Exceptions:
-            // - `__dso_handle` is unconditionally synthesized non-null by Blaze's own
-            //   launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
-            // - Explicitly permitted under a narrow audited `StdPurityGrant` (`grant.permits_weak`).
-            Space::WeakOutside => match view.name(target.symbol) {
-                Some(name) if is_synthesized_dso_symbol(name) || grant.permits_weak(name) => {}
-                Some(name) => return Err((NotKept::Untraced, PurityDetail::WeakOutside(name))),
-                None => return Err((NotKept::Untraced, PurityDetail::UnnamedOutside)),
-            },
-            Space::Outside => {
-                let Some(name) = view.name(target.symbol) else {
-                    return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
-                };
-                if !grant.permits(name)
-                    && let Err(why) = classify_outside_symbol(name)
-                {
-                    return Err((why, PurityDetail::Symbol(name)));
-                }
-            }
-            _ => {}
+        if matches!(target.space, Space::Outside | Space::WeakOutside) {
+            binding.observe(target.space, view.name(target.symbol), grant)?;
         }
     }
     // Check 4-byte-aligned AArch64 instruction words for raw `svc` syscalls or impure `mrs`
@@ -1597,63 +1621,43 @@ pub(crate) fn check_record_purity_with_grant<'a>(
             }
         }
     }
-    Ok(())
+    Ok(binding)
 }
 
 /// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure
 /// without any pinned-toolchain `std` grant.
-pub(crate) fn check_record_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotKept, PurityDetail<'a>)> {
+pub(crate) fn check_record_purity_detail<'a>(bytes: &'a [u8]) -> Result<PureBinding, (NotKept, PurityDetail<'a>)> {
     check_record_purity_with_grant(bytes, StdPurityGrant::None)
 }
 
 /// Checks whether a compiled `CodeRecord`'s machine code and external C targets are provably pure.
 #[cfg(test)]
 pub(crate) fn check_record_purity(bytes: &[u8]) -> Result<(), NotKept> {
-    check_record_purity_detail(bytes).map_err(|(why, _)| why)
+    check_record_purity_detail(bytes).map(|_| ()).map_err(|(why, _)| why)
 }
 
 /// Checks whether a static, thread-local, or vtable [`DatumView`] references only provably pure
 /// external C symbols (no function pointers to foreign C code or addresses of foreign C globals),
 /// returning the exact [`PurityDetail`] on rejection.
-pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotKept, PurityDetail<'a>)> {
+pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<PureBinding, (NotKept, PurityDetail<'a>)> {
     let Ok(view) = DatumView::read(bytes) else {
         return Err((NotKept::Untraced, PurityDetail::Malformed));
     };
+    let mut binding = PureBinding::Independent;
     for i in 0..view.targets() {
         let target = view.target(i);
-        match target.space {
-            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
-            // test can branch on whether the weak address is null even for allowlisted names.
-            // Exception: `__dso_handle` is unconditionally synthesized non-null by Blaze's own
-            // launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
-            Space::WeakOutside => {
-                if let Some(name) = view.name(target.symbol) {
-                    if is_synthesized_dso_symbol(name) {
-                        continue;
-                    }
-                    return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
-                }
-                return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
-            }
-            Space::Outside => {
-                let Some(name) = view.name(target.symbol) else {
-                    return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
-                };
-                if let Err(why) = classify_outside_symbol(name) {
-                    return Err((why, PurityDetail::Symbol(name)));
-                }
-            }
-            _ => {}
+        if matches!(target.space, Space::Outside | Space::WeakOutside) {
+            binding.observe(target.space, view.name(target.symbol), StdPurityGrant::None)?;
         }
     }
-    Ok(())
+    Ok(binding)
 }
 
 /// Checks whether a static, thread-local, or vtable [`DatumView`] references only provably pure
 /// external C symbols.
 #[cfg(test)]
 pub(crate) fn check_datum_purity(bytes: &[u8]) -> Result<(), NotKept> {
-    check_datum_purity_detail(bytes).map_err(|(why, _)| why)
+    check_datum_purity_detail(bytes).map(|_| ()).map_err(|(why, _)| why)
 }
 
 pub(crate) fn classify_outside_symbol(raw: &str) -> Result<(), NotKept> {
@@ -4053,7 +4057,7 @@ mod tests {
             let rec = build_record(sym);
             assert_eq!(
                 check_record_purity_with_grant(&rec, StdPurityGrant::None),
-                Ok(()),
+                Ok(PureBinding::Independent),
                 "pure runtime primitive `{sym}` must stay cacheable"
             );
         }
@@ -4103,8 +4107,8 @@ mod tests {
         );
 
         // 3. `StdPurityGrant::StdEnvEnviron` permits ONLY `_NSGetEnviron`/`environ`, never `getenv`/`open`/`pcre2_compile_8`/`write`.
-        assert_eq!(check_record_purity_with_grant(&build_record("_NSGetEnviron"), StdPurityGrant::StdEnvEnviron), Ok(()));
-        assert_eq!(check_record_purity_with_grant(&build_record("environ"), StdPurityGrant::StdEnvEnviron), Ok(()));
+        assert_eq!(check_record_purity_with_grant(&build_record("_NSGetEnviron"), StdPurityGrant::StdEnvEnviron), Ok(PureBinding::Independent));
+        assert_eq!(check_record_purity_with_grant(&build_record("environ"), StdPurityGrant::StdEnvEnviron), Ok(PureBinding::Independent));
         for refused in ["getenv", "CCRandomGenerateBytes", "write", "open", "pcre2_compile_8"] {
             let rec = build_record(refused);
             assert_eq!(
@@ -4115,8 +4119,8 @@ mod tests {
         }
 
         // 4. `StdPurityGrant::StdFdWrite` permits ONLY `write`/`writev`, never `open`/`read`/`_NSGetEnviron`/`pcre2_compile_8`.
-        assert_eq!(check_record_purity_with_grant(&build_record("write"), StdPurityGrant::StdFdWrite), Ok(()));
-        assert_eq!(check_record_purity_with_grant(&build_record("writev"), StdPurityGrant::StdFdWrite), Ok(()));
+        assert_eq!(check_record_purity_with_grant(&build_record("write"), StdPurityGrant::StdFdWrite), Ok(PureBinding::Independent));
+        assert_eq!(check_record_purity_with_grant(&build_record("writev"), StdPurityGrant::StdFdWrite), Ok(PureBinding::Independent));
         for refused in ["open", "openat", "read", "_NSGetEnviron", "pcre2_compile_8"] {
             let rec = build_record(refused);
             assert_eq!(
@@ -4132,7 +4136,7 @@ mod tests {
         let weak_tls_dtor = build_weak_record("__cxa_thread_atexit_impl");
         assert_eq!(
             check_record_purity_with_grant(&weak_tls_dtor, StdPurityGrant::StdLinuxTlsDtor),
-            Ok(()),
+            Ok(PureBinding::Independent),
             "StdLinuxTlsDtor must permit weak extern `__cxa_thread_atexit_impl`"
         );
         for other_grant in [StdPurityGrant::None, StdPurityGrant::StdEnvEnviron, StdPurityGrant::StdFdWrite] {
@@ -4295,6 +4299,18 @@ mod tests {
     }
 
     #[test]
+    fn pure_publications_keep_the_binding_of_every_referenced_datum() {
+        let independent = Ok(PureBinding::Independent);
+        let image = Ok(PureBinding::GuestImage);
+        assert_eq!(PureBinding::combine(independent, independent), independent);
+        assert_eq!(PureBinding::combine(image, independent), image);
+        let nested = PureBinding::combine(independent, image);
+        assert_eq!(PureBinding::combine(independent, nested), image);
+        assert_eq!(PureBinding::combine(image, Err(NotKept::Clock)), Err(NotKept::Clock));
+        assert_eq!(PureBinding::combine(Err(NotKept::Foreign), Err(NotKept::Clock)), Err(NotKept::Foreign));
+    }
+
+    #[test]
     fn check_purity_rejects_weak_outside_even_when_allowlisted() {
         let alloc = blaze_own::testing::heap().alloc();
         // Pure `ret` (0xd65f03c0).
@@ -4351,6 +4367,12 @@ mod tests {
         // Linker/launcher-synthesized `__dso_handle` is unconditionally non-null and immutable
         // across all Linux/macOS test runs (used via `extern_weak` in Linux `std` TLS destructors),
         // so both strong and weak references stay cacheable.
+        for weak in [false, true] {
+            assert_eq!(check_record_purity_detail(&build_record("__dso_handle", weak)), Ok(PureBinding::GuestImage));
+            assert_eq!(check_datum_purity_detail(&build_datum("__dso_handle", weak)), Ok(PureBinding::GuestImage));
+        }
+        assert_eq!(check_record_purity_detail(&build_record("memcpy", false)), Ok(PureBinding::Independent));
+        assert_eq!(check_datum_purity_detail(&build_datum("memcpy", false)), Ok(PureBinding::Independent));
         assert_eq!(
             check_record_purity(&build_record("__dso_handle", false)),
             Ok(()),

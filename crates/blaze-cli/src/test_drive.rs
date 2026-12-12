@@ -3102,6 +3102,11 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         // violating Rule 25 determinism and breaking `Effect::Look` undo-cache and flakiness
         // address matching (and for impure functions, bypassing per-test `NotKept` tracking).
         if keep.is_err() {
+            // A self-confined harness can already be uncacheable with a lazy library.
+            // Warm records may bind its DSO handle before the first child request.
+            if let Err(cause) = needs.flush_pending_native(&mut ahead) {
+                return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+            }
             let prep = self.suite_cache.borrow().prepublish_warm(
                 test_entry,
                 head,

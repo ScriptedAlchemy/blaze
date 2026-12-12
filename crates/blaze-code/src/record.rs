@@ -27,6 +27,14 @@ pub const OWN_RELRO: u32 = u32::MAX - 1;
 
 const NAME_DOMAIN: &str = "blaze-code outside name 1";
 
+/// These bindings must agree on a single guest image identity. The parent must send
+/// the guest library before publishing any of them, even in a cacheable test.
+pub const DSO_BOUND_NAMES: [&str; 5] = ["__dso_handle", "pthread_atfork", "__pthread_atfork", "atexit", "at_quick_exit"];
+
+pub fn is_dso_bound_symbol(name: &str) -> bool {
+    DSO_BOUND_NAMES.contains(&name)
+}
+
 /// What a target is, by an identity that does not move when the named thing's body is edited:
 /// for a function its item's stable id and type arguments by content; for an outside name the
 /// hash of the name ([`Symbol::of_name`]).

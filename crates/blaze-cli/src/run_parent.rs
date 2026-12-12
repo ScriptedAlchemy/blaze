@@ -6164,7 +6164,7 @@ impl<'a> Needs<'a> {
     }
 
     /// Arms a lazy native library to be delivered on demand ([`Self::flush_pending_native`])
-    /// before the first foreign/impure publication, instead of eagerly at start.
+    /// before the first image-dependent or impure publication.
     pub(crate) fn arm_lazy_native(&mut self, library: RecordId, words: &'a [Symbol]) {
         self.pending_native = Some((library, words));
     }

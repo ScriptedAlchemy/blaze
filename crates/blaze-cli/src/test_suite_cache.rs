@@ -60,7 +60,7 @@ use crate::run_parent::{
     Resolved, Start as _, Tally,
 };
 use crate::test_cache::{
-    EnteredFn, StdPurityGrant, check_datum_purity_detail, check_record_purity_detail, check_record_purity_with_grant,
+    EnteredFn, PureBinding, StdPurityGrant, check_datum_purity_detail, check_record_purity_detail, check_record_purity_with_grant,
     format_purity_detail,
 };
 use crate::test_loop::SuiteId;
@@ -88,7 +88,7 @@ struct CachedDatum {
     named: AVec<'static, Symbol>,
     entered: Option<CachedEntered>,
     unkeyed: bool,
-    purity: Result<(), NotKept>,
+    purity: Result<PureBinding, NotKept>,
     purity_detail: Option<AString<'static>>,
 }
 
@@ -101,7 +101,7 @@ pub(crate) struct CachedPub {
     pub named: AVec<'static, Symbol>,
     pub values: AVec<'static, u8>,
     pub lands: bool,
-    pub purity: Result<(), NotKept>,
+    pub purity: Result<PureBinding, NotKept>,
     pub purity_detail: Option<AString<'static>>,
     pub entered: Option<CachedEntered>,
     pub unkeyed: bool,
@@ -572,7 +572,7 @@ impl<'h> SuiteCache<'h> {
             let mut bytes = Vec::with_capacity_in(record.len(), self.tables);
             bytes.extend_from_slice(record);
             let (purity, purity_detail) = match check_record_purity_detail(record) {
-                Ok(()) => (Ok(()), None),
+                Ok(binding) => (Ok(binding), None),
                 Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
             };
             watch.see(Step::Answered(if made.found { Answered::Found } else { Answered::Made }));
@@ -724,7 +724,7 @@ impl<'h> SuiteCache<'h> {
                 (Err(NotKept::Untraced), Some(String::from_str_in("unkeyed static datum", self.tables)))
             } else {
                 match check_datum_purity_detail(s_datum) {
-                    Ok(()) => (Ok(()), None),
+                    Ok(binding) => (Ok(binding), None),
                     Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
                 }
             };
@@ -771,7 +771,7 @@ impl<'h> SuiteCache<'h> {
         } else {
             let grant = self.std_purity_grant(tabled, ids);
             match check_record_purity_with_grant(record, grant) {
-                Ok(()) => (Ok(()), None),
+                Ok(binding) => (Ok(binding), None),
                 Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
             }
         };
@@ -829,7 +829,7 @@ impl<'h> SuiteCache<'h> {
                 named.sort_unstable();
                 named.dedup();
                 let (v_purity, v_purity_detail) = match check_datum_purity_detail(vdatum) {
-                    Ok(()) => (Ok(()), None),
+                    Ok(binding) => (Ok(binding), None),
                     Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, tables))),
                 };
                 by_record.insert(record.0, CachedRecord::Datum(vtable.0));
@@ -1285,7 +1285,7 @@ impl<'h> SuiteCache<'h> {
         out_inline: &mut AVec<'_, (RecordId, &'s [u8])>,
         out_entered: &mut AVec<'_, &'s CachedEntered>,
         any_unkeyed: &mut bool,
-        datums_purity: &mut Result<(), NotKept>,
+        datums_purity: &mut Result<PureBinding, NotKept>,
         datums_purity_detail: &mut Option<&'s str>,
     ) -> Result<Option<&'s CachedPub>, ParentError> {
         let Some(entry) = self.pubs.get(&symbol.0) else {
@@ -1301,7 +1301,7 @@ impl<'h> SuiteCache<'h> {
         out_inline.clear();
         out_entered.clear();
         *any_unkeyed = entry.unkeyed;
-        *datums_purity = Ok(());
+        *datums_purity = Ok(PureBinding::Independent);
         *datums_purity_detail = None;
 
         out_declares.extend_from_slice(entry.declares.as_slice());
@@ -1330,11 +1330,11 @@ impl<'h> SuiteCache<'h> {
             if datum.unkeyed {
                 *any_unkeyed = true;
             }
-            if datums_purity.is_ok()
-                && let Err(why) = datum.purity
-            {
-                *datums_purity = Err(why);
-                *datums_purity_detail = datum.purity_detail.as_deref();
+            if datums_purity.is_ok() {
+                *datums_purity = PureBinding::combine(*datums_purity, datum.purity);
+                if datums_purity.is_err() {
+                    *datums_purity_detail = datum.purity_detail.as_deref();
+                }
             }
             out_data.push(Datum { symbol: static_sym, record: datum.record });
             if child.sent_records.insert(datum.record.0) {
@@ -1419,7 +1419,7 @@ impl<'h> SuiteCache<'h> {
                 }
             }
             let mut any_unkeyed = false;
-            let mut datums_purity = Ok(());
+            let mut datums_purity = Ok(PureBinding::Independent);
             let mut datums_purity_detail = None;
             let Some(entry) = self.gather_for_child(
                 sym,
@@ -2047,7 +2047,7 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
         let mut inline = Vec::new_in(self.alloc);
         let mut entered = Vec::new_in(self.alloc);
         let mut any_unkeyed = false;
-        let mut datums_purity = Ok(());
+        let mut datums_purity = Ok(PureBinding::Independent);
         let mut datums_purity_detail = None;
         let head = self.roots.head();
         let Some(entry) = cache.gather_for_child(
@@ -2078,8 +2078,8 @@ impl Resolve for ChildResolver<'_, '_, '_, '_> {
         self.tally.made += counts.made;
         self.tally.unkeyed += counts.unkeyed;
         self.tally.found += rows.saturating_sub(counts.made + counts.unkeyed);
-        let combined_purity = entry.purity.and(datums_purity);
-        if any_unkeyed || combined_purity.is_err() {
+        let combined_purity = PureBinding::combine(entry.purity, datums_purity);
+        if any_unkeyed || !matches!(combined_purity, Ok(PureBinding::Independent)) {
             *needs_native = true;
         }
         if self.keep.is_ok() {
@@ -2242,7 +2242,7 @@ mod preflight_tests {
                 named: d1_named,
                 entered: None,
                 unkeyed: false,
-                purity: Ok(()),
+                purity: Ok(PureBinding::Independent),
                 purity_detail: None,
             },
         );
@@ -2255,7 +2255,7 @@ mod preflight_tests {
                 named: Vec::new_in(alloc),
                 entered: None,
                 unkeyed: false,
-                purity: Ok(()),
+                purity: Ok(PureBinding::Independent),
                 purity_detail: None,
             },
         );
@@ -2272,7 +2272,7 @@ mod preflight_tests {
             named: fn_named,
             values: Vec::new_in(alloc),
             lands: false,
-            purity: Ok(()),
+            purity: Ok(PureBinding::Independent),
             purity_detail: None,
             entered: None,
             unkeyed: false,

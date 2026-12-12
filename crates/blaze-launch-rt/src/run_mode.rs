@@ -78,7 +78,7 @@ use blaze_code::datum::{self, DatumError, DatumView, FillError, Place as DatumPl
 use blaze_code::eh::{self, EhError, Entry, Placed};
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
-use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
+use blaze_code::record::{DSO_BOUND_NAMES, Space, Symbol as CodeSymbol, Target, is_dso_bound_symbol};
 use blaze_tier::record::{FormError, RecordView, place_resolved, read as read_record};
 use blaze_code::unwind::UnwindError;
 use blaze_launch::observe::{Kind as ObserveKind, Observe, ObserveWrite, Slotword};
@@ -4559,13 +4559,6 @@ mod hot_patch_tests;
 fn load_library<S: RecordFiles, B: Bind>(mode: &mut RunMode<'_>, source: &S, memory: &mut NativeMemory<'_, B>) -> Result<crate::native_lib::Loaded, RunModeError> {
     let natives = crate::native_lib::DlNatives::new(source.folder())?;
     load_library_opened(mode, natives, memory)
-}
-
-/// Symbols whose runtime semantics depend on a single consistent `__dso_handle` across the run.
-const DSO_BOUND_NAMES: [&str; 5] = ["__dso_handle", "pthread_atfork", "__pthread_atfork", "atexit", "at_quick_exit"];
-
-fn is_dso_bound_symbol(name: &str) -> bool {
-    DSO_BOUND_NAMES.contains(&name)
 }
 
 /// Whether the guest native library handle passed to `load_library_opened_with` is newly opened

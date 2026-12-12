@@ -1555,7 +1555,7 @@ fn the_native_library_is_the_first_frame() {
     println!("native: the library told first, its words slots 0 and 1; told late refused");
 }
 
-/// Asserts that `Needs::arm_lazy_native` sends NO `Down::Native` for pure records, sends
+/// Asserts that `Needs::arm_lazy_native` sends NO `Down::Native` for image-independent pure records, sends
 /// `Down::Native` BEFORE `Down::Publish` on the first foreign publication while reusing any
 /// already-declared word slot (and assigning fresh slots to remaining words in word order), and
 /// sends `Down::Native` at most once even if multiple foreign publications follow.
