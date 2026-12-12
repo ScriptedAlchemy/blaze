@@ -81,7 +81,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             adts,
             alloc,
             b: Builder::new_in(PTR_BITS, alloc),
-            layouts: Layouts::new_in(alloc),
+            layouts: Layouts::for_build_in(adts, alloc),
             panic: adts.panic(),
             refs: AllocVec::new_in(alloc),
             ref_ids: Vec::new_in(alloc),

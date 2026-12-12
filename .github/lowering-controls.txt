@@ -20,3 +20,8 @@ tests::arith_panics::the_control_no_check_on_rem_is_caught
 tests::arith_panics::the_edges_end_as_the_reference_defines
 tests::arith_panics::arithmetic_past_the_2048th_value_ends_as_the_reference_defines
 tests::arith_panics::tempo_overflow_sites_return_their_values
+layout::tests::tbi_result_refs_shrinks_16_to_8_on_aarch64_stays_16_on_x86_64
+layout::tests::tbi_node_enum_thin_ptrs_and_unit_vs_wide_str
+layout::tests::tbi_nonnull_box_option_niche_and_exclusions
+tests::tbi::one_word_transmute_requires_the_arm_layout_even_on_an_arm_host
+tests::tbi::tbi_aarch64_native_construct_match_deref_and_compare

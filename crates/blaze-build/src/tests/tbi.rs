@@ -9,6 +9,7 @@ use blaze_launch_rt::exec::Executable;
 use blaze_own::Alloc;
 use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 use blaze_typeck::UnOp;
+use crate::layout::LayoutArch;
 
 const U64: PNode = PNode::Uint(UintTy::U64);
 const ENUM: ItemKey = ItemKey(30);
@@ -46,8 +47,9 @@ fn variant_pat(body: &mut BodyBuf, name: &str, payload: PatId) -> PatId {
     body.pat(Pat::TupleStruct { path, elems, rest: None })
 }
 
-fn make_enum(left: &str, right: &str, empty: bool) -> (TestWorld, PNode, PNode, PNode) {
+fn make_enum(arch: LayoutArch, left: &str, right: &str, empty: bool) -> (TestWorld, PNode, PNode, PNode) {
     let mut world = TestWorld::new();
+    world.layout_arch = arch;
     let a = world.types.intern(U64).unwrap();
     let b = world.types.intern(U32).unwrap();
     let a = PNode::Ref(Mutbl::Not, a);
@@ -71,8 +73,8 @@ fn make_enum(left: &str, right: &str, empty: bool) -> (TestWorld, PNode, PNode, 
     (world, a, b, PNode::Adt(ENUM, args))
 }
 
-fn build_constructor(left: &str, right: &str, empty: bool) -> Built<Global> {
-    let (mut world, a, b, _) = make_enum(left, right, empty);
+fn build_constructor(arch: LayoutArch, left: &str, right: &str, empty: bool) -> Result<Built<Global>, std::string::String> {
+    let (mut world, a, b, _) = make_enum(arch, left, right, empty);
     world.func(MAIN.0, "main", &[U64, a, b], U64);
     world.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
     with alloc = blaze_own::testing::heap().alloc() {
@@ -101,11 +103,11 @@ fn build_constructor(left: &str, right: &str, empty: bool) -> Built<Global> {
         match_arms(&mut body, scrutinee, &[(zero, a), (wild, b)])
     };
     let root = body.call("transmute", &[value]);
-    build(&world, &body, root).unwrap()
+    build(&world, &body, root)
 }
 
 fn build_match(left: &str, right: &str, empty: bool, compare: bool) -> Built<Global> {
-    let (mut world, _, ref_u32, enum_node) = make_enum(left, right, empty);
+    let (mut world, _, ref_u32, enum_node) = make_enum(LayoutArch::Aarch64, left, right, empty);
     let enum_ty = world.types.intern(enum_node).unwrap();
     world.func(MAIN.0, "main", &[PNode::Ref(Mutbl::Not, enum_ty), ref_u32], U64);
     if compare {
@@ -190,10 +192,20 @@ fn contains_instruction(code: &[u8], mask: u32, bits: u32) -> bool {
 }
 
 #[test]
+fn one_word_transmute_requires_the_arm_layout_even_on_an_arm_host() {
+    for arch in [LayoutArch::X86_64, LayoutArch::Other] {
+        match build_constructor(arch, "Ok", "Err", false) {
+            Err(reason) => assert!(reason.contains("transmute between types of different sizes"), "{reason}"),
+            Ok(_) => panic!("the {arch:?} layout packed two reference variants into one word"),
+        }
+    }
+}
+
+#[test]
 fn tbi_aarch64_native_construct_match_deref_and_compare() {
     let (wide, narrow, other) = (0x1234_5678_89ab_cdefu64, 0x1122_3344u32, 0x5566_7788u32);
     for (left, right, empty) in [("Ok", "Err", false), ("A", "B", true)] {
-        let constructor = build_constructor(left, right, empty);
+        let constructor = build_constructor(LayoutArch::Aarch64, left, right, empty).unwrap();
         let deref = build_match(left, right, empty, false);
         let compare = build_match(left, right, empty, true);
         for profile in [None, Some(EmitProfile::Fast), Some(EmitProfile::Opt)] {

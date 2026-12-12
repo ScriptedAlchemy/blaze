@@ -292,6 +292,13 @@ pub struct Subst<'g, 't> {
 pub trait Adts {
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>>;
 
+    /// The layout contract of the program being built. Portable programs keep a common
+    /// representation across targets. A specialized program must use the same target for
+    /// all bodies, shims and layout queries, independently of the compiler's host.
+    fn layout_arch(&self) -> layout::LayoutArch {
+        layout::LayoutArch::Other
+    }
+
     /// The fn whose head made the opaque type `opaque` (an `impl Trait` in its return type, an
     /// `async fn`'s future; for a type alias's, the alias) and the opaque's index among its
     /// owner's: what names the question of its hidden type in a code entry's read list, so a

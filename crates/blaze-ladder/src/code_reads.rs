@@ -1207,6 +1207,10 @@ impl Adts for Recorded<'_, '_> {
         self.world.panic()
     }
 
+    fn layout_arch(&self) -> blaze_build::layout::LayoutArch {
+        self.world.layout_arch()
+    }
+
     fn nounwind(&self, owner: ItemKey) -> Option<bool> {
         let answer = self.world.nounwind(owner);
         self.log.ask(ReadKind::Nounwind, owner, 0, &[], Ok(self::answer(ReadKind::Nounwind, &answer)));

@@ -316,6 +316,7 @@ struct Struct {
 /// Fns and structs by one-segment name; one type table for all their types.
 struct TestWorld {
     types: PortableTys<'static>,
+    layout_arch: crate::layout::LayoutArch,
     /// What [`Adts::panic`] answers (tests/unwind.rs sets `Unwind`).
     panic: crate::Panic,
     /// What [`Adts::overflow_checks`] answers.
@@ -423,6 +424,7 @@ impl TestWorld {
         let alloc = blaze_own::testing::heap().alloc();
         TestWorld {
             types: PortableTys::new_in(alloc),
+            layout_arch: crate::layout::LayoutArch::Other,
             panic: crate::Panic::Abort,
             // The fixture's bodies were written for wrapping arithmetic (the release setting).
             overflow: crate::OverflowChecks::Off,
@@ -906,6 +908,10 @@ struct TestAdts<'a> {
 }
 
 impl Adts for TestAdts<'_> {
+    fn layout_arch(&self) -> crate::layout::LayoutArch {
+        self.world.layout_arch
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         self.world.adt_of(key)
     }

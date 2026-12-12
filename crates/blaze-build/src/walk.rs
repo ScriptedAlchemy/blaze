@@ -1129,7 +1129,7 @@ impl<'x, 'c, 't, 'id, A: Allocator + Copy> Walk<'x, 'c, 't, 'id, A> {
         trap_marks: guard(CapVec::new(), cap_alloc),
         copy_insts: 0,
         task_at: None,
-        ls: Layouts::new_in(alloc),
+        ls: Layouts::for_build_in(adts, alloc),
         layouts: guard(CapVec::new(), cap_alloc),
         layout_fields: guard(CapVec::new(), cap_alloc),
         layout_field_tys: guard(CapVec::new(), cap_alloc),

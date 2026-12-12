@@ -99,7 +99,7 @@ pub fn build_coroutine<A: Allocator + Copy>(
             adts,
             alloc,
             b: Builder::new_in(PTR_BITS, alloc),
-            layouts: Layouts::new_in(alloc),
+            layouts: Layouts::for_build_in(adts, alloc),
             panic: adts.panic(),
             co: None,
             tys: Vec::new_in(alloc),
@@ -230,7 +230,7 @@ fn build_poll_entry<A: Allocator + Copy>(
     let pin_args = subst.ground.intern_list(&[mut_unit]).map_err(full)?;
     let pin_ty = subst.ground.intern(PNode::Adt(items.pin, pin_args)).map_err(full)?;
 
-    let mut layouts = Layouts::new_in(alloc);
+    let mut layouts = Layouts::for_build_in(adts, alloc);
     let mut layout_of = |ty: PTy| -> Result<LayoutId, BuildError> {
         let mut lcx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch: subst.scratch };
         layouts.of(ty, &mut lcx).map_err(|error| BuildError::Layout { stmt: None, error })

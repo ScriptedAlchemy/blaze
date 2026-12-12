@@ -1470,6 +1470,11 @@ fn better(a: Option<Niche>, b: Option<Niche>) -> Option<Niche> {
 }
 
 impl<A: Allocator + Copy> Layouts<A> {
+    /// Use the program's layout contract for every 64-bit LIR builder.
+    pub fn for_build_in(adts: &dyn crate::Adts, alloc: A) -> Layouts<A> {
+        Layouts::with_target_in(PTR_BYTES as u8, adts.layout_arch(), alloc)
+    }
+
     pub fn new_in(alloc: A) -> Layouts<A> {
         Layouts::with_target_in(PTR_BYTES as u8, LayoutArch::Other, alloc)
     }

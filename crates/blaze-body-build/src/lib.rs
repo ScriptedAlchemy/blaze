@@ -349,7 +349,7 @@ fn build_with_abi<A: Allocator + Copy>(
         adts,
         alloc: alloc,
         b: Builder::new_in(PTR_BITS, alloc),
-        layouts: Layouts::new_in(alloc),
+        layouts: Layouts::for_build_in(adts, alloc),
         panic: adts.panic(),
         co: None,
         tys: Vec::new_in(alloc),
