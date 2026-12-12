@@ -496,36 +496,24 @@ impl<'a> SealedReceipt<'a> {
         rows.sort_by(|a, b| {
             a.subject.cmp(&b.subject).then_with(|| fact_order(a.fact).cmp(&fact_order(b.fact)))
         });
-        let alloc = *rows.allocator();
-        let mut sealed = Vec::new_in(alloc);
-        let mut bytes = HEADER_BYTES;
-        for row in rows.into_iter() {
-            validate_row(&row, limits)?;
-            if let Some(last) = sealed.last() {
-                if last.subject == row.subject {
-                    if last.fact == row.fact {
-                        continue;
-                    }
-                    return Err(ReceiptError::ConflictingModuleRead {
-                        subject: row.subject.clone(),
-                        first: last.fact.kind(),
-                        second: row.fact.kind(),
-                    });
-                }
-            }
-            let added = wire_row_len(&row);
-            if sealed.len() >= limits.rows || bytes.saturating_add(added) > limits.bytes {
-                let kind =
-                    if sealed.len() >= limits.rows { LimitKind::Rows } else { LimitKind::Bytes };
-                return Err(ReceiptError::NativeReceiptLimit {
-                    kind,
-                    limit: if kind == LimitKind::Rows { limits.rows } else { limits.bytes },
+        rows.dedup();
+        // Sorting groups every observation of a subject. After removing exact duplicates,
+        // adjacent rows with that subject necessarily disagree, even for two present digests.
+        for (first, second) in rows.iter().zip(rows.iter().skip(1)) {
+            if first.subject == second.subject {
+                return Err(ReceiptError::ConflictingModuleRead {
+                    subject: first.subject.clone(),
+                    first: first.fact.kind(),
+                    second: second.fact.kind(),
                 });
             }
-            bytes += added;
-            sealed.push(row);
         }
-        Ok(Self { rows: sealed })
+        // Each caller validated its rows. A merge can still exceed the total byte limit.
+        let bytes = rows.iter().fold(HEADER_BYTES, |sum, row| sum.saturating_add(wire_row_len(row)));
+        if bytes > limits.bytes {
+            return Err(ReceiptError::NativeReceiptLimit { kind: LimitKind::Bytes, limit: limits.bytes });
+        }
+        Ok(Self { rows })
     }
 }
 
@@ -737,12 +725,12 @@ pub fn encode<'a>(receipt: &SealedReceipt<'_>, alloc: Alloc<'a>) -> AString<'a> 
 fn write_receipt(out: &mut AString<'_>, receipt: &SealedReceipt<'_>) {
     let _ = writeln!(out, "{RECEIPT_FORMAT} rows {}", receipt.len());
     for row in receipt.rows() {
-        encode_row(out, row.clone());
+        encode_row(out, row);
     }
 }
 
-fn encode_row(out: &mut AString<'_>, row: Row<'_>) {
-    match row.subject {
+fn encode_row(out: &mut AString<'_>, row: &Row<'_>) {
+    match &row.subject {
         Subject::CheckoutFile(path) => match row.fact {
             Fact::Content(Answer::Present(digest)) => {
                 let _ = write!(out, "checkout-read {} ", digest.text());
@@ -847,6 +835,9 @@ pub fn decode<'a>(
     limits: Limits,
     alloc: Alloc<'a>,
 ) -> Result<SealedReceipt<'a>, ReceiptError<'a>> {
+    if text.len() > limits.bytes {
+        return Err(ReceiptError::NativeReceiptLimit { kind: LimitKind::Bytes, limit: limits.bytes });
+    }
     let mut lines = text.split('\n');
     let header =
         lines.next().ok_or(ReceiptError::InvalidModuleReceipt { detail: "missing header" })?;
@@ -862,21 +853,15 @@ pub fn decode<'a>(
     }
     let mut rows: Vec<Row<'a>, Alloc<'a>> =
         Vec::with_capacity_in(expected_count.min(limits.rows), alloc);
-    let mut bytes = text.len();
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if bytes > limits.bytes {
-            return Err(ReceiptError::NativeReceiptLimit {
-                kind: LimitKind::Bytes,
-                limit: limits.bytes,
-            });
-        }
-        let row = parse_row(line, limits, alloc)?;
         if rows.len() >= expected_count || rows.len() >= limits.rows {
             return Err(ReceiptError::InvalidModuleReceipt { detail: "more rows than header" });
         }
+        let row = parse_row(line, limits, alloc)?;
+        validate_row(&row, limits)?;
         rows.push(row);
     }
     if rows.len() != expected_count {
@@ -949,9 +934,6 @@ fn parse_row<'a>(
                 limits.unit_bytes,
             )?;
             let name = Text::owned(decode_text(name_wire, limits.name_bytes, alloc)?);
-            if validate_env_name(name.as_str(), limits.name_bytes).is_err() {
-                return Err(invalid("bad env name"));
-            }
             Ok(Row {
                 subject: Subject::CompileEnv { unit, name },
                 fact: Fact::Env(parse_env_answer(answer_wire)?),
@@ -1228,11 +1210,11 @@ mod tests {
         Digest::parse(core::str::from_utf8(&hex).unwrap()).unwrap()
     }
 
-    fn path(text: &str) -> RelPath<'static> {
+    fn path(text: &str) -> RelPath<'_> {
         RelPath::new(text, DEFAULT_LIMITS.path_bytes).unwrap()
     }
 
-    fn unit(text: &str) -> UnitKey<'static> {
+    fn unit(text: &str) -> UnitKey<'_> {
         UnitKey::new(text, DEFAULT_LIMITS.unit_bytes).unwrap()
     }
 
@@ -1241,7 +1223,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut sink = ReceiptSink::new(alloc, DEFAULT_LIMITS);
         let row = Row::checkout_read(path("src/lib.rs"), digest(1));
-        sink.record(row).unwrap();
+        sink.record(row.clone()).unwrap();
         sink.record(row).unwrap();
         let receipt = sink.seal().unwrap();
         assert_eq!(receipt.len(), 1);
@@ -1257,6 +1239,12 @@ mod tests {
         conflict.record(Row::checkout_absent(path("x.rs"))).unwrap();
         conflict.record(Row::checkout_read(path("x.rs"), digest(2))).unwrap();
         assert!(matches!(conflict.seal(), Err(ReceiptError::ConflictingModuleRead { .. })));
+
+        let mut changed = ReceiptSink::new(alloc, DEFAULT_LIMITS);
+        for byte in [1, 2, 1] {
+            changed.record(Row::checkout_read(path("x.rs"), digest(byte))).unwrap();
+        }
+        assert!(matches!(changed.seal(), Err(ReceiptError::ConflictingModuleRead { .. })));
     }
 
     #[test]
@@ -1328,12 +1316,12 @@ mod tests {
         }
     }
 
-    struct View {
-        files: &'static [(&'static str, Answer)],
-        envs: &'static [(&'static str, EnvAnswer)],
+    struct View<'a> {
+        files: &'a [(&'a str, Answer)],
+        envs: &'a [(&'a str, EnvAnswer)],
     }
 
-    impl CurrentInputs for View {
+    impl CurrentInputs for View<'_> {
         fn content<'a>(&self, subject: &Subject<'a>) -> Result<Answer, ReceiptError<'a>> {
             let path = match subject {
                 Subject::CheckoutFile(p) | Subject::ModuleProbe(p) => p.as_str(),
@@ -1390,9 +1378,11 @@ mod tests {
         let mut sink = ReceiptSink::new(alloc, DEFAULT_LIMITS);
         sink.record(Row::checkout_read(path("a.rs"), digest(1))).unwrap();
         let receipt = sink.seal().unwrap();
-        let same = View { files: &[("a.rs", Answer::Present(digest(1)))], envs: &[] };
+        let original = [("a.rs", Answer::Present(digest(1)))];
+        let same = View { files: &original, envs: &[] };
         assert!(matches!(replay(&receipt, &same, alloc).unwrap(), Replay::Holds(_)));
-        let changed = View { files: &[("a.rs", Answer::Present(digest(2)))], envs: &[] };
+        let updated = [("a.rs", Answer::Present(digest(2)))];
+        let changed = View { files: &updated, envs: &[] };
         assert!(matches!(replay(&receipt, &changed, alloc).unwrap(), Replay::Miss(_)));
     }
 
@@ -1413,9 +1403,10 @@ mod tests {
         sink.record(Row::compile_env(unit("u"), "EMPTY", EnvAnswer::Present(empty_env_fact)))
             .unwrap();
         let receipt = sink.seal().unwrap();
+        let envs = [("EMPTY", EnvAnswer::Present(empty_env_fact))];
         let view = View {
             files: &[("a.rs", Answer::Absent), ("dir", Answer::Refused(Refusal::Directory))],
-            envs: &[("EMPTY", EnvAnswer::Present(empty_env_fact))],
+            envs: &envs,
         };
         assert!(matches!(replay(&receipt, &view, alloc).unwrap(), Replay::Holds(_)));
 
@@ -1468,28 +1459,28 @@ mod tests {
         let view = View { files: &[("link.rs", Answer::Refused(Refusal::LinkPolicy))], envs: &[] };
         assert!(matches!(replay(&decoded, &view, alloc).unwrap(), Replay::Holds(_)));
     }
-}
 
-struct IoErrorInputs;
+    struct IoErrorInputs;
 
-impl CurrentInputs for IoErrorInputs {
-    fn content<'a>(&self, subject: &Subject<'a>) -> Result<Answer, ReceiptError<'a>> {
-        match subject {
-            Subject::CheckoutFile(path) | Subject::ModuleProbe(path) => {
-                Err(ReceiptError::ObservationFailed {
-                    path: Text::borrowed("a.rs"),
-                    reason: "test io failure",
-                })
+    impl CurrentInputs for IoErrorInputs {
+        fn content<'a>(&self, subject: &Subject<'a>) -> Result<Answer, ReceiptError<'a>> {
+            match subject {
+                Subject::CheckoutFile(path) | Subject::ModuleProbe(path) => {
+                    Err(ReceiptError::ObservationFailed {
+                        path: path.0.clone(),
+                        reason: "test io failure",
+                    })
+                }
+                _ => Ok(Answer::Absent),
             }
-            _ => Ok(Answer::Absent),
         }
-    }
 
-    fn env<'a>(&self, unit: UnitKey<'a>, name: Text<'a>) -> Result<EnvAnswer, ReceiptError<'a>> {
-        Err(ReceiptError::UnknownCompileEnv { unit, name })
-    }
+        fn env<'a>(&self, unit: UnitKey<'a>, name: Text<'a>) -> Result<EnvAnswer, ReceiptError<'a>> {
+            Err(ReceiptError::UnknownCompileEnv { unit, name })
+        }
 
-    fn record<'a>(&self, _subject: &Subject<'a>) -> Result<Digest, ReceiptError<'a>> {
-        Ok(digest(9))
+        fn record<'a>(&self, _subject: &Subject<'a>) -> Result<Digest, ReceiptError<'a>> {
+            Ok(digest(9))
+        }
     }
 }
