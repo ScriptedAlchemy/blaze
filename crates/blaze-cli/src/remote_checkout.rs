@@ -294,7 +294,7 @@ pub(crate) fn prepare_inner<'f>(
                         })?;
                     printed_resolution = true;
                 }
-                // 1. Fast path: already stored in `blaze-code-db` (`refs/commits/<sha>`) — zero
+                // 1. Fast path: already stored in the current `blaze-code-db` index — zero
                 //    network I/O and zero unpacked working-tree files on disk!
                 if let Some(tree) = crate::source_tree::SourceTree::try_open_cached_remote_pack(home, sha, heap) {
                     codedb_source_tree = Some(std::sync::Arc::new(tree));

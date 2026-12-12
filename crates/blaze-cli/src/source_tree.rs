@@ -23,7 +23,7 @@ use std::sync::{Arc, RwLock};
 use blaze_code_db::{
     BaseTree as CodeDbBaseTree, CodeDb, CodeDbConfig, CodeDbError, FileDelta, IngestOpts, LtHash,
     OverlayStats, RustFile, SnapshotDigest, WorkspaceFile, WorkspaceOverlay,
-    import_git_pack_into_tx, import_workspace,
+    import_git_pack_into_tx, import_workspace, ingest::SOURCE_INDEX_VERSION,
 };
 use blaze_core::DirName;
 use blaze_git::Oid;
@@ -322,7 +322,7 @@ impl SourceTree {
         if !std::path::Path::new(&db_path).is_file() {
             return None;
         }
-        let ref_name = format!("refs/commits/{sha_hex}");
+        let ref_name = commit_ref(sha_hex);
         let base = open_base_tree_from_file(&db_path, &ref_name, commit_oid, heap).ok()??;
         let snapshot = base.snapshot;
         Some(Self::from_base(TreeSource::RemotePack { commit_oid, snapshot }, base, false, true))
@@ -341,7 +341,7 @@ impl SourceTree {
     ) -> Result<Self, String> {
         let hex_bytes = commit_oid.hex();
         let sha_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
-        let ref_name = format!("refs/commits/{sha_hex}");
+        let ref_name = commit_ref(sha_hex);
 
         let base = match home_dir {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -373,7 +373,7 @@ impl SourceTree {
     ) -> Result<BaseTree, String> {
         let hex_bytes = head_tree_oid.hex();
         let oid_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
-        let ref_name = format!("refs/trees/{oid_hex}");
+        let ref_name = tree_ref(oid_hex);
         match home_dir {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some(home) => {
@@ -1055,6 +1055,14 @@ fn resolve_head_oid_in_dir(
 // `blaze-code-db` persistence helpers (`MappedFileIo` on Unix, `SimBlockIo` in tests)
 // ---------------------------------------------------------------------------
 
+fn commit_ref(sha_hex: &str) -> String {
+    format!("refs/{SOURCE_INDEX_VERSION}/commits/{sha_hex}")
+}
+
+fn tree_ref(oid_hex: &str) -> String {
+    format!("refs/{SOURCE_INDEX_VERSION}/trees/{oid_hex}")
+}
+
 fn remote_codedb_file_path(home_dir: &str, sha_hex: &str) -> String {
     format!("{}/.blaze/codedb/remote-{sha_hex}.blzdb", home_dir.trim_end_matches('/'))
 }
@@ -1070,7 +1078,7 @@ fn try_open_cached_local_tree(home_dir: &str, head_tree_oid: Oid, heap: &'static
     if !std::path::Path::new(&db_path).is_file() {
         return None;
     }
-    let ref_name = format!("refs/trees/{oid_hex}");
+    let ref_name = tree_ref(oid_hex);
     open_base_tree_from_file(&db_path, &ref_name, head_tree_oid, heap).ok()?
 }
 
@@ -1393,6 +1401,43 @@ mod tests {
     use blaze_code_db::export_snapshot_to_git_pack;
     use blaze_own::testing::heap as test_heap;
     use bstd::io::{Io, Limits, SimWorld};
+
+    #[test]
+    fn distinct_impl_heads_survive_reordering_and_one_body_edit() {
+        let tree = SourceTree::from_base(TreeSource::LocalDir, BaseTree::empty(test_heap()), true, true);
+        let path = "crates/demo/src/lib.rs";
+        let original = b"
+            impl<T> Lock<T> { fn read() -> u8 { 1 } }
+            impl<T: ?Sized> Lock<T> {}
+            impl<T> Compare<T> for Bag<T> {}
+            impl<T> Compare<[T]> for Bag<T> {}
+            impl<T> Visit for &Bag<T> {}
+            impl<T> Visit for &mut Bag<T> {}
+            impl<T> Lock<T> { fn write() {} }
+        ";
+        tree.record_disk_read(path, original, None);
+        assert_eq!(tree.drain_deltas(|row| {
+            assert_eq!(row.items.len(), 7);
+            assert!(row.items.windows(2).all(|pair| pair[0].key < pair[1].key));
+        }), 1);
+        // Move the distinct heads past one another. The two equal Lock heads
+        // keep their relative order and the first one's method alone changes.
+        let edited = b"
+            impl<T> Visit for &mut Bag<T> {}
+            impl<T> Visit for &Bag<T> {}
+            impl<T> Compare<[T]> for Bag<T> {}
+            impl<T> Compare<T> for Bag<T> {}
+            impl<T: ?Sized> Lock<T> {}
+            impl<T> Lock<T> { fn read() -> u8 { 2 } }
+            impl<T> Lock<T> { fn write() {} }
+        ";
+        tree.apply_workspace_edit(path, edited, None).expect("index the edited impl");
+        assert_eq!(tree.drain_deltas(|row| {
+            assert_eq!(row.items.len(), 1);
+            let change = row.items[0];
+            assert_ne!(change.before.expect("existing impl"), change.after.expect("same key after edit"));
+        }), 1);
+    }
 
     #[test]
     fn live_edits_match_cold_lthash_with_constant_delta_work() {

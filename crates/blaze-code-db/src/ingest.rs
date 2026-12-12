@@ -46,7 +46,12 @@ use crate::store::{CodeDb, CodeDbTx, read_asset_bytes};
 
 const DOMAIN_CRATE_KEY: &str = "blaze-code-db v1 crate-key";
 const DOMAIN_ITEM_KEY: &str = "blaze-code-db v1 item-key";
+const DOMAIN_CHAIN_KEY: &str = "blaze-code-db v1 item-chain-key";
 const ITEM_META_MAGIC: [u8; 4] = *b"BZIM";
+
+/// Namespace for snapshots indexed by source revision. Earlier snapshots used the
+/// display name alone for impls and cannot supply keys for a live item comparison.
+pub const SOURCE_INDEX_VERSION: &str = "v2";
 
 /// Input file passed to [`import_workspace`].
 #[derive(Clone, Copy, Debug)]
@@ -171,7 +176,12 @@ fn read_len_str<'b>(bytes: &'b [u8], cur: &mut usize) -> Option<&'b str> {
     Some(s)
 }
 
-/// Derives a deterministic, position-free [`blaze_id::ItemKey`] matching `ItemKey::crate_prefix`.
+enum ItemIdentity<'a> {
+    Named { name: &'a str, disambiguator: u32 },
+    Chain(ContentId),
+}
+
+/// Derives the key of a named item whose Merkle kind preserves its source kind.
 pub fn derive_item_key(
     crate_name: &str,
     module_path: &str,
@@ -179,15 +189,29 @@ pub fn derive_item_key(
     item_name: &str,
     disambiguator: u32,
 ) -> ItemKey {
+    item_key(crate_name, module_path, kind, ItemIdentity::Named { name: item_name, disambiguator })
+}
+
+fn item_key(crate_name: &str, module_path: &str, kind: ItemKind, identity: ItemIdentity<'_>) -> ItemKey {
     let crate_hash = blaze_blake3::derive_key(DOMAIN_CRATE_KEY, crate_name.as_bytes());
-    let mut h = Hasher::new_derive_key(DOMAIN_ITEM_KEY);
+    let mut h = Hasher::new_derive_key(match identity {
+        ItemIdentity::Named { .. } => DOMAIN_ITEM_KEY,
+        ItemIdentity::Chain(_) => DOMAIN_CHAIN_KEY,
+    });
     h.update(&crate_hash);
     h.update(&(module_path.len() as u32).to_le_bytes());
     h.update(module_path.as_bytes());
     h.update(&[kind.as_u8()]);
-    h.update(&(item_name.len() as u32).to_le_bytes());
-    h.update(item_name.as_bytes());
-    h.update(&disambiguator.to_le_bytes());
+    match identity {
+        ItemIdentity::Named { name, disambiguator } => {
+            h.update(&(name.len() as u32).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&disambiguator.to_le_bytes());
+        }
+        ItemIdentity::Chain(chain) => {
+            h.update(&chain.0);
+        }
+    }
     let mut raw = h.finalize();
     // Bytes 0..8 carry the crate prefix; byte 8 top bit is cleared for top-level module items.
     raw[..8].copy_from_slice(&crate_hash[..8]);
@@ -463,24 +487,13 @@ fn parse_rust_file_into<'id, A: Allocator>(
             move |v: CompactVec<u8>| v.drop_with(handle),
         );
 
-        let key = if merkle_kind == ItemKind::Impl && !impl_trait_slice.is_empty() {
-            let mut key_name = LinearGuard::new(
-                CompactString::new(),
-                move |s: CompactString| s.drop_with(handle),
-            );
-            with alloc = handle { key_name.try_push_str(impl_trait_slice) }
-                .map_err(|_| CodeDbError::AllocFailure)?;
-            with alloc = handle { key_name.try_push_str("::for::") }
-                .map_err(|_| CodeDbError::AllocFailure)?;
-            with alloc = handle { key_name.try_push_str(item_name_slice) }
-                .map_err(|_| CodeDbError::AllocFailure)?;
-            derive_item_key(
-                crate_name,
-                rel_path,
-                merkle_kind,
-                key_name.as_str(),
-                item.disambiguator,
-            )
+        // The outline counts equal heads for unnamed siblings. Two different impls can
+        // both be numbered zero and have the same display name (e.g. IntoIterator for
+        // &T and &mut T). Keep the head and ordinal together in the parser's chain.
+        // A union and a trait alias also lose their source kind in the Merkle format.
+        let key = if item.name.is_none() || matches!(item.detail, ItemDetail::Union | ItemDetail::TraitAlias) {
+            let chain = blaze_file_items::item_chain(&outline, item, source);
+            item_key(crate_name, rel_path, merkle_kind, ItemIdentity::Chain(chain))
         } else {
             derive_item_key(
                 crate_name,
