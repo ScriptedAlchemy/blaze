@@ -134,15 +134,17 @@ pub const COUNT_STUB: usize = 64;
 /// The bytes of a mark stub (AArch64), including its trailing body-word `.quad`.
 #[cfg(target_arch = "aarch64")]
 pub const MARK_STUB: usize = 48;
-/// The bytes of a hook stub (AArch64): `adr x16, .; b hook_entry; .quad slot; .quad body`.
+/// Three instructions, a 32-bit tag and an aligned body word (AArch64).
 #[cfg(target_arch = "aarch64")]
 pub const HOOK_STUB: usize = 24;
-/// The bytes of a span stub (AArch64): `adr x16, .; b span_entry; .quad slot; .quad body`.
+/// A span stub uses the hook layout with a slot tag.
 #[cfg(target_arch = "aarch64")]
-pub const SPAN_STUB: usize = 24;
-/// The bytes of a Rust global-allocator stub (AArch64): `adr x16, .; b alloc_entry; .quad op; .quad body`.
+pub const SPAN_STUB: usize = HOOK_STUB;
+/// A Rust global-allocator stub uses the hook layout with an operation tag.
 #[cfg(target_arch = "aarch64")]
-pub const ALLOC_STUB: usize = 24;
+pub const ALLOC_STUB: usize = HOOK_STUB;
+#[cfg(target_arch = "aarch64")]
+const STUB_TAG: usize = 12;
 /// The bytes of a veneer (AArch64): `ldr x17, .+8; br x17; .quad target`.
 #[cfg(target_arch = "aarch64")]
 pub const VENEER: usize = 16;
@@ -392,40 +394,51 @@ pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB
     Ok(bytes)
 }
 
-/// A hook stub at `at`: `adr x16, .; b entry; .quad 0; .quad body`. The branch is near (±128 MiB):
+/// A hook stub at `at` with slot zero. The branch is near (±128 MiB):
 /// `entry` is [`hook_entry`] or a [`veneer`] to it in the same mapping.
 #[cfg(target_arch = "aarch64")]
 pub fn hook_stub(at: u64, entry: u64, body: u64) -> Result<[u8; HOOK_STUB], OutOfReach> {
     hook_stub_slot(at, entry, 0, body)
 }
 
-/// A hook stub at `at` carrying its `slot` id at offset 8 so [`hook_resolve`] identifies the
-/// slot in one load with no table lookup: `adr x16, .; b entry; .quad slot; .quad body`.
+/// Push the stub address before branching. A veneer or a lazy entry thunk may clobber
+/// both scratch registers. The entry pops the pair before accessing caller arguments.
+/// The tag fills the last word before the aligned, independently published body address.
 #[cfg(target_arch = "aarch64")]
 pub fn hook_stub_slot(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; HOOK_STUB], OutOfReach> {
     use a64::*;
 
-    let delta = entry.wrapping_sub(at + 4) as i64;
+    let branch = at.wrapping_add(8);
+    let delta = entry.wrapping_sub(branch) as i64;
     if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
-        return Err(OutOfReach { what: "a hook stub's branch to the hook entry", from: at + 4, to: entry });
+        return Err(OutOfReach { what: "a hook stub's branch to the hook entry", from: branch, to: entry });
     }
-    let code: [u32; 2] = [adr_here(16), b(delta)];
+    let code = [adr_here(16), crate::arch::PUSH_STUB, b(delta)];
     let mut bytes = [0u8; HOOK_STUB];
     emit(&code, &mut bytes);
-    bytes[8..16].copy_from_slice(&u64::from(slot).to_le_bytes());
+    bytes[STUB_TAG..16].copy_from_slice(&slot.to_le_bytes());
     bytes[16..24].copy_from_slice(&body.to_le_bytes());
     Ok(bytes)
 }
 
-/// An entry+exit span stub at `at` carrying its `slot` id at offset 8:
-/// `adr x16, .; b entry; .quad slot; .quad body`, where `entry` is [`span_entry`] or a veneer.
+/// # Safety
+///
+/// `stub` must be the start of a live, 8-aligned [`hook_stub_slot`] mapping. Its tag
+/// is immutable after publication, even when the adjacent body word changes.
+#[cfg(target_arch = "aarch64")]
+unsafe fn stub_tag(stub: usize) -> u32 {
+    // SAFETY: the tag is a complete, 4-aligned word within that mapping.
+    u32::from_le(unsafe { ((stub + STUB_TAG) as *const u32).read() })
+}
+
+/// A hook carrying the slot id to [`span_entry`] or its veneer.
 #[cfg(target_arch = "aarch64")]
 pub fn span_stub(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; SPAN_STUB], OutOfReach> {
     hook_stub_slot(at, entry, slot, body)
 }
 
 /// A Rust global-allocator slot stub at `at` carrying its [`blaze_launch::telemetry::AllocHookKind`]
-/// at offset 8: `adr x16, .; b entry; .quad kind; .quad body`, where `entry` is [`alloc_entry`] or
+/// as the tag, where `entry` is [`alloc_entry`] or
 /// a veneer. Wraps `__rust_alloc`, `__rust_dealloc`, `__rust_realloc`, or `__rust_alloc_zeroed`
 /// (and their `__rdl_*` defaults) so every Rust allocator — `System`, `jemalloc`, `mimalloc`, or
 /// custom `#[global_allocator]` — emits live telemetry with zero code changes.
@@ -445,11 +458,12 @@ pub fn alloc_stub(
 ///
 /// # Safety
 ///
-/// Reached only by a branch from [`alloc_stub`] (directly or via [`veneer`]) with `x16 = stub`.
+/// Reached only from [`alloc_stub`] with the stub address in the pushed pair.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn alloc_entry() {
     core::arch::naked_asm!(
+        "ldp x16, x17, [sp], #16",
         "stp x29, x30, [sp, #-16]!",
         "mov x29, sp",
         "mov x4, x16",
@@ -465,8 +479,9 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
     use blaze_launch::telemetry::{AllocHookKind, AllocOp, Event};
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    // SAFETY: `stub` is an 8-aligned live `ALLOC_STUB` with `kind` at +8 and atomic `body` at +16.
-    let kind_raw = unsafe { *((stub + 8) as *const u64) } as u8;
+    // SAFETY: the entry popped an 8-aligned live allocation stub carrying the operation tag.
+    let kind_raw = unsafe { stub_tag(stub) } as u8;
+    // SAFETY: the aligned body word at +16 remains live and is published atomically.
     let body = unsafe { &*((stub + 16) as *const AtomicU64) }.load(Ordering::Acquire) as usize;
     let Some(kind) = AllocHookKind::from_raw(kind_raw) else {
         return 0;
@@ -533,7 +548,7 @@ extern "C" fn alloc_dispatch(a0: usize, a1: usize, a2: usize, a3: usize, stub: u
 }
 
 /// A veneer: `ldr x17, .+8; br x17; .quad target`, for a branch whose target is beyond
-/// ±128 MiB. It writes x17 alone, so x16 (a hook stub's own address) passes through it.
+/// ±128 MiB. It writes x17. The target may itself be a thunk that writes x16.
 /// The island of veneers per code-area span that the linker places is built on this.
 #[cfg(target_arch = "aarch64")]
 pub fn veneer(target: u64) -> [u8; VENEER] {
@@ -544,7 +559,7 @@ pub fn veneer(target: u64) -> [u8; VENEER] {
     bytes
 }
 
-/// Where a hook stub's branch arrives: x16 is the stub's own address. Saves x0 to x15, x18
+/// Pops the stub address into x16. Saves x0 to x15, x18
 /// and v0 to v7 (whole q registers), calls [`hook_resolve`] with the stub address and the
 /// caller's return address, restores them, then jumps to the body read from the stub's body
 /// word (x16 + 16). The frame is 288 bytes, so sp stays 16-aligned for the call; x29 and x30
@@ -555,12 +570,13 @@ pub fn veneer(target: u64) -> [u8; VENEER] {
 /// # Safety
 ///
 /// Reached only by a branch from a hook stub ([`hook_stub`]), directly or through a
-/// [`veneer`]: x16 is the stub's address and x30 the caller's return address. It does not
+/// [`veneer`], with the stub address at sp and the caller's return address in x30. It does not
 /// follow the C convention on entry or exit.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn hook_entry() {
     core::arch::naked_asm!(
+        "ldp x16, x17, [sp], #16",
         "stp x29, x30, [sp, #-288]!",
         "mov x29, sp",
         "stp x0, x1, [sp, #16]",
@@ -606,12 +622,12 @@ pub unsafe extern "C" fn hook_entry() {
 static HOOKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// What a hook stub calls: `stub` is the stub's address, `retaddr` the caller's return address.
-/// Reads the embedded slot id from `[stub + 8]` and pushes a [`crate::telemetry::EventKind::HookHit`]
+/// Reads the embedded slot id and pushes a [`crate::telemetry::EventKind::HookHit`]
 /// into the active shared-memory telemetry ring. Stores no slot word.
 #[cfg(target_arch = "aarch64")]
 extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
-    // SAFETY: `stub` is a live 24-byte `hook_stub_slot` whose bytes `8..16` hold `u64::from(slot)`.
-    let slot = unsafe { ((stub + 8) as *const u64).read() } as u32;
+    // SAFETY: the hook entry popped the address of its live, aligned stub.
+    let slot = unsafe { stub_tag(stub) };
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     crate::telemetry::emit_lossy(crate::telemetry::Event::hook_hit(
@@ -632,11 +648,12 @@ extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
 ///
 /// # Safety
 ///
-/// Reached only from a [`span_stub`] (`x16 = stub`, `x30 = caller's return address`).
+/// Reached only from a [`span_stub`] with the stub address at sp and the return address in x30.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn span_entry() {
     core::arch::naked_asm!(
+        "ldp x16, x17, [sp], #16",
         "stp x29, x30, [sp, #-288]!",
         "mov x29, sp",
         "stp x0, x1, [sp, #16]",
@@ -730,8 +747,8 @@ static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
 
 #[cfg(target_arch = "aarch64")]
 extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
-    // SAFETY: `stub` is a live 24-byte `span_stub` whose bytes `8..16` hold `u64::from(slot)`.
-    let slot = blaze_launch::Slot(unsafe { ((stub + 8) as *const u64).read() } as u32);
+    // SAFETY: the span entry popped the address of its live, aligned stub.
+    let slot = blaze_launch::Slot(unsafe { stub_tag(stub) });
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let outcome = {
@@ -1556,16 +1573,21 @@ mod tests {
         assert!(mark(0x1000, 8, MARK_SLOTS, 0).is_err());
     }
 
-    /// The hook stub: `adr x16, .; b hook_entry; .quad body`; and the veneer.
+    /// Check instruction positions, full-width tags, the body word and both branch limits.
     #[test]
     fn a_hook_stub_and_a_veneer_encode_to_known_bytes() {
-        let bytes = hook_stub(0x1000, 0x2000, 0xbeef).expect("in reach");
+        let bytes = hook_stub_slot(0x1000, 0x2000, 0xfedc_0123, 0xbeef).expect("in reach");
         assert_eq!(word(&bytes, 0), 0x1000_0010, "adr x16, .");
-        // (0x2000 - 0x1004) / 4 = 0x3ff.
-        assert_eq!(word(&bytes, 4), 0x1400_03ff, "b .+0xffc");
+        assert_eq!(word(&bytes, 4), 0xa9bf_47f0, "stp x16, x17, [sp, #-16]!");
+        assert_eq!(word(&bytes, 8), 0x1400_03fe, "b .+0xff8");
+        assert_eq!(word(&bytes, 12), 0xfedc_0123);
+        assert_eq!(body_offset(Kind::Hook), 16);
         assert_eq!(quad(&bytes, body_offset(Kind::Hook)), 0xbeef);
-        assert!(hook_stub(0x1000, 0x1004 + (1 << 27), 0).is_err(), "128 MiB forward is out of reach");
-        assert!(hook_stub(0x1000, 0x1004 + (1 << 27) - 4, 0).is_ok());
+        assert!(hook_stub(0x1000, 0x1008 + (1 << 27), 0).is_err(), "128 MiB forward is out of reach");
+        assert!(hook_stub(0x1000, 0x1008 + (1 << 27) - 4, 0).is_ok());
+        assert!(hook_stub(0x1000 + (1 << 27), 0x1008, 0).is_ok());
+        assert!(hook_stub(0x1000 + (1 << 27), 0x1004, 0).is_err());
+        assert!(hook_stub(0x1000, 0x100a, 0).is_err());
 
         let bytes = veneer(0x1122_3344_5566_7788);
         assert_eq!(word(&bytes, 0), 0x5800_0051, "ldr x17, .+8");
@@ -1732,15 +1754,15 @@ mod tests {
                 #[cfg(not(target_os = "macos"))]
                 Kind::Mark => panic!("the mark stub runs only on macOS here"),
                 Kind::Hook => {
-                    let words = read(self.hook, 1);
-                    assert_eq!(words[0], 0x1000_0010, "adr x16, .");
+                    let words = read(self.hook, 4);
+                    assert_eq!(&words[..4], &[0x1000_0010, 0xa9bf_47f0, 0x17ff_ffee, 42]);
                     let veneer = read(self.hook - 64, 2);
                     assert_eq!(&veneer[..2], &[0x5800_0051, 0xd61f_0220], "the veneer as it will run");
                     self.hook
                 }
                 Kind::Span => {
-                    let words = read(self.span, 1);
-                    assert_eq!(words[0], 0x1000_0010, "adr x16, .");
+                    let words = read(self.span, 4);
+                    assert_eq!(&words[..4], &[0x1000_0010, 0xa9bf_47f0, 0x17ff_ffee, 77]);
                     let veneer = read(self.span - 64, 2);
                     assert_eq!(&veneer[..2], &[0x5800_0051, 0xd61f_0220], "the span veneer as it will run");
                     self.span
@@ -1865,6 +1887,28 @@ mod tests {
         let hooked = HOOKED.load(core::sync::atomic::Ordering::Relaxed);
         sixteen_through(Kind::Hook);
         assert!(HOOKED.load(core::sync::atomic::Ordering::Relaxed) > hooked, "the hook ran");
+    }
+
+    #[test]
+    fn a_hook_finds_its_body_through_a_veneer_and_an_entry_thunk() {
+        extern "C" fn body(arg: u64) -> u64 {
+            arg ^ 0xcafe
+        }
+        let page = crate::sys::page().expect("a page");
+        let mut code = Code::map_with_data(page, page).expect("a mapping");
+        let base = code.base() as u64;
+        // The veneer overwrites x17. The real JIT entry thunk then overwrites x16,
+        // even when this test is linked directly and hook_entry has no thunk of its own.
+        code.write(0, &veneer(base + 16)).expect("veneer");
+        code.write(16, &crate::arch::thunk(base + 16, base + 32).expect("thunk")).expect("write thunk");
+        code.store(32, hook_entry as *const () as usize as u64).expect("entry word");
+        let stub = hook_stub_slot(base + 64, base, 42, body as *const () as usize as u64).expect("hook");
+        code.write(64, &stub).expect("write hook");
+        // SAFETY: the live mapping contains a hook forwarding to body with this C signature.
+        let call: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute((base + 64) as usize) };
+        let before = HOOKED.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(call(0x1234), body(0x1234));
+        assert!(HOOKED.load(core::sync::atomic::Ordering::Relaxed) > before);
     }
 
     #[test]

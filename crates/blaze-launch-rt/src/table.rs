@@ -218,6 +218,16 @@ impl Shared {
         self.stubs + arch::STUB_HEAD + slot.0 as usize * arch::STUB
     }
 
+    /// Inverse of `stub`. Only an exact stub start can request a slot's word.
+    fn stub_word(&self, stub: usize) -> Option<(Slot, usize)> {
+        let offset = stub.checked_sub(self.stubs)?.checked_sub(arch::STUB_HEAD)?;
+        if !offset.is_multiple_of(arch::STUB) {
+            return None;
+        }
+        let slot = Slot(u32::try_from(offset / arch::STUB).ok()?);
+        Some((slot, self.word(slot)?))
+    }
+
     /// The epoch last published.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
@@ -762,9 +772,12 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // `Arc<Shared>` whose count it leaked for exactly this, so the `Shared` lives as long as
     // the process, and a `Shared` is `Sync`.
     let shared = unsafe { &*context.cast::<Shared>() };
-    let slot = (stub - shared.stubs - arch::STUB_HEAD) / arch::STUB;
-    let Some(word) = u32::try_from(slot).ok().and_then(|slot| shared.word(Slot(slot))) else {
-        stop(slot, "its stub is not one of the launcher's");
+    let Some((slot, word)) = shared.stub_word(stub) else {
+        stub_wait::Line::new()
+            .text("blaze: the resolver received an invalid stub address ")
+            .number(stub as u64)
+            .text("\n")
+            .stop()
     };
     // A forked child of the program has the parent's words and stubs and none of its
     // threads: no control thread would ever answer. It stops and says so, where it would
@@ -788,7 +801,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // or takes a lock but the safepoint's report: a stub can fire inside a signal handler
     // (THREADS.md D6, stub_wait.rs).
     let thread = Thread(CURRENT.get());
-    let row = match shared.waiters.claim(slot as u32, thread.0) {
+    let row = match shared.waiters.claim(slot.0, thread.0) {
         Ok(row) => row,
         Err(full) => full.stop(),
     };
@@ -845,10 +858,10 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
 
 /// Stops the process: slot `slot` was called and has no code, for `why`. One `write` and
 /// `_exit`, as a stub in a signal handler may (`stub_wait::Line`).
-fn stop(slot: usize, why: &str) -> ! {
+fn stop(slot: Slot, why: &str) -> ! {
     stub_wait::Line::new()
         .text("blaze: the function of slot ")
-        .number(slot as u64)
+        .number(slot.0 as u64)
         .text(" was called and has no code: ")
         .text(why)
         .text("\n")
@@ -878,6 +891,23 @@ mod quiesce_tests {
         crate::driver_tests::init();
         let waiters = Waiters::reserve(core::num::NonZeroU32::new(8).expect("non-zero")).expect("reserve waiters");
         Shared::new(0, 0, 0, 0, 0..0, waiters, alloc)
+    }
+
+    #[test]
+    fn only_exact_stub_starts_identify_words() {
+        let heap = blaze_own::testing::heap();
+        let mut shared = test_shared(heap.shared());
+        shared.stubs = 0x1000;
+        shared.table = 0x2000;
+        shared.slots = 2;
+        let first = shared.stub(Slot(0));
+        let last = shared.stub(Slot(1));
+        assert_eq!(shared.stub_word(first), Some((Slot(0), 0x2000)));
+        assert_eq!(shared.stub_word(last), Some((Slot(1), 0x2008)));
+        for address in [0, shared.stubs, first - 1, first + 1, last - 1, last + arch::STUB, usize::MAX] {
+            assert_eq!(shared.stub_word(address), None);
+        }
+        assert_eq!(shared.stub_word(first + (1usize << 32) * arch::STUB), None);
     }
 
     #[test]

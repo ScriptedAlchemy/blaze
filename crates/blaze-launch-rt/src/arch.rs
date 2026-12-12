@@ -54,6 +54,15 @@ pub const THUNK: usize = 8;
 /// `blaze_code::a64`, its home.
 pub use blaze_code::a64::OutOfReach;
 
+/// A jump to a Rust function can pass through its entry thunk and even another lazy
+/// resolver. Both may overwrite IP0/IP1. Carry the stub address and context across
+/// that jump in a 16-byte stack slot, popped by the destination's first instruction.
+#[cfg(target_arch = "aarch64")]
+pub(crate) const PUSH_STUB: u32 = {
+    use blaze_code::a64::{Reg, stp_pre};
+    stp_pre(Reg::X16, Reg::X17, Reg::SP, -16).expect("one aligned pair below sp")
+};
+
 #[cfg(target_arch = "aarch64")]
 mod encode {
     pub(super) use blaze_code::a64::BR_X16;
@@ -174,8 +183,8 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
     let code = [
         ldr_literal(17, 16), //  0: ldr x17, context (at 16)
         ldr_literal(15, 20), //  4: ldr x15, entry (at 24)
-        BR_X15,              //  8: br  x15
-        0,                   // 12: (never run)
+        PUSH_STUB,           //  8: stp x16, x17, [sp, #-16]!
+        BR_X15,              // 12: br  x15
     ];
     let mut bytes = [0; STUB_HEAD];
     for (index, word) in code.iter().enumerate() {
@@ -233,9 +242,8 @@ pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
     Ok(bytes)
 }
 
-/// Where a stub's jump arrives, through the head: x16 is the stub's address and x17 the
-/// launcher's context. Every register an argument can be in is as the caller left it, and x30
-/// is the caller's return address.
+/// Where a stub's jump arrives, through the head. The stack pair holds the stub's address
+/// and the launcher's context. Argument registers and the return address are untouched.
 ///
 /// It keeps a frame record (x29, x30), so a walk of the stack passes through it; it has no
 /// unwind entry yet (launcher.md, step 3), so a panic cannot unwind through a stub that is
@@ -244,12 +252,13 @@ pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
 /// # Safety
 ///
 /// Reached only by a jump from a stub ([`stub`], through [`stub_head`]), never called from Rust: it
-/// does not follow the C convention on entry (its arguments are x16 and x17) or on exit (it
+/// does not follow the C convention on entry (the head pushed [`PUSH_STUB`]) or on exit (it
 /// leaves by a jump through the slot's word).
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 pub unsafe extern "C" fn resolver() {
     core::arch::naked_asm!(
+        "ldp x16, x17, [sp], #16",
         // x0 to x7 and x8 (the address of a returned aggregate), q0 to q7.
         "stp x29, x30, [sp, #-224]!",
         "mov x29, sp",
@@ -282,6 +291,19 @@ pub unsafe extern "C" fn resolver() {
         "br x16",
         resolve = sym crate::table::resolve,
     )
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn the_lazy_head_pushes_the_stub_and_context_before_branching() {
+    let bytes = stub_head(0x1234, 0x5678);
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!(word(0), 0x5800_0091, "ldr x17, .+16");
+    assert_eq!(word(4), 0x5800_00af, "ldr x15, .+20");
+    assert_eq!(word(8), 0xa9bf_47f0, "stp x16, x17, [sp, #-16]!");
+    assert_eq!(word(12), 0xd61f_01e0, "br x15");
+    assert_eq!(&bytes[16..24], &0x1234_u64.to_le_bytes());
+    assert_eq!(&bytes[24..32], &0x5678_u64.to_le_bytes());
 }
 
 /// Where a stub's jump arrives, through the head: r11 is the stub's address, the launcher's
