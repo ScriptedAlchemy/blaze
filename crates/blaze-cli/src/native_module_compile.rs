@@ -3303,6 +3303,9 @@ struct ScriptOutput<'a> {
 /// Walking this slice backwards settles every dependency before its consumers.
 struct NativeLinkOrder<'a>(crate::guarded::Scratch<'a, usize>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit { New, Active, Done }
+
 impl NativeLinkOrder<'_> {
     /// Link the unit closure first, then the toolchain's libraries and initialization
     /// statics. The synthetic macro shim between them has its own explicit exports.
@@ -4126,9 +4129,6 @@ fn native_module_link_order<'a>(
     unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
     alloc: Alloc<'a>,
 ) -> Result<NativeLinkOrder<'a>, SelfCompileError> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Visit { New, Active, Done }
-
     with alloc = alloc {
         let n = unit_order.len();
         if n == 0 || n != unit_to_pos.len() {

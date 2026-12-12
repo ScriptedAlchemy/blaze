@@ -47,6 +47,7 @@ use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
 use super::super::drop_with::{self, CandidateBinding, ImplPattern, MultiResolveOutcome};
+use super::super::heads::is_trait_container;
 use super::super::item_shown::ItemShown;
 use super::super::keys::{MemberKind, member_key_of};
 use super::super::reads::{Fact, FactKind};
@@ -1088,40 +1089,40 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
     if matches!(ItemShown::of(r.names, &*r.keys, k).path(), Some("core::mem::forget" | "core::mem::drop")) {
         return Ok(Callee::Forgets);
     }
-    let member = match r.keys.origin(k) {
-        Some(Origin::Member { container, kind, name, .. }) => {
-            let name: &str = name;
-            if desugar_containers.contains(&container) || desugar_containers.contains(&k) {
-                return Ok(Callee::Plain);
-            }
-            let into = name == "into";
-            if kind == MemberKind::Fn
-                && into
-                && matches!(ItemShown::of(r.names, &*r.keys, container).path(), Some("core::convert::Into"))
-            {
-                return Ok(Callee::Plain);
-            }
-            let to_closure = RESULT_TO_CLOSURE.contains(&name);
-            let on_result = if to_closure { Some(Callee::ErrorToClosure) } else { may_drop(&RESULT_MAY_DROP, name) };
-            let insert = option_insert_candidate(k, *container, option);
-            let on_option = may_drop(&OPTION_MAY_DROP, name);
-            let tests = match name {
-                "is_none" => Some(true),
-                "is_some" => Some(false),
-                _ => None,
-            };
-            Some((*container, name == "leak", name == "new", on_result, on_option, DROPS_HELD.contains(&name), insert, tests))
-        }
-        _ => None,
-    };
-    let Some((container, leak, new, on_result, on_option, drops_held, insert, tests)) = member else {
+    let Some(Origin::Member { container, kind, name }) = r.keys.origin(k) else {
         return generic_callee_kind(r, langs, k, alloc);
     };
-    if !(leak || new || on_result.is_some() || on_option.is_some() || drops_held || insert || tests.is_some()) {
+    let container = *container;
+    if desugar_containers.contains(&container) || desugar_containers.contains(&k) {
+        return Ok(Callee::Plain);
+    }
+    if *kind != MemberKind::Fn {
         return generic_callee_kind(r, langs, k, alloc);
     }
+    let name: &str = name;
+    let into = name == "into";
+    if into && matches!(ItemShown::of(r.names, &*r.keys, container).path(), Some("core::convert::Into")) {
+        return Ok(Callee::Plain);
+    }
+    let leak = name == "leak";
+    let new = name == "new";
+    let drops_held = DROPS_HELD.contains(&name);
+    let on_result = if RESULT_TO_CLOSURE.contains(&name) {
+        Some(Callee::ErrorToClosure)
+    } else {
+        may_drop(&RESULT_MAY_DROP, name)
+    };
+    let insert = option_insert_candidate(k, container, option);
+    let on_option = may_drop(&OPTION_MAY_DROP, name);
+    let tests = match name {
+        "is_none" => Some(true),
+        "is_some" => Some(false),
+        _ => None,
+    };
+    // An impl of a desugaring trait can have any method name. Identify
+    // its trait before narrowing the inherent-method cases by name.
     if !r.store.impls.contains_key(&container)
-        && !super::heads::is_trait_container(r.names, r.keys, r.store, container)
+        && !is_trait_container(r.names, r.keys, r.store, container)
     {
         if let Some(lib) = r.keys.library_in(r.names, container)
             && r.names.kind_of_item(lib) == Some(blaze_surface::ItemKind::Impl)
@@ -1132,15 +1133,15 @@ fn callee_kind<'n, 'a, S: NamesSource<'n>>(
     let Some(imp) = r.store.impls.get(&container) else {
         return generic_callee_kind(r, langs, k, alloc);
     };
-    if imp.trait_.is_some() {
-        if let Some(tr) = imp.trait_ {
-            let into = matches!(r.keys.origin(k), Some(Origin::Member { name, .. }) if name.as_ref() == "into");
-            if desugar_containers.contains(&tr)
-                || (into && matches!(ItemShown::of(r.names, &*r.keys, tr).path(), Some("core::convert::Into")))
-            {
-                return Ok(Callee::Plain);
-            }
+    if let Some(tr) = imp.trait_ {
+        if desugar_containers.contains(&tr)
+            || (into && matches!(ItemShown::of(r.names, &*r.keys, tr).path(), Some("core::convert::Into")))
+        {
+            return Ok(Callee::Plain);
         }
+        return generic_callee_kind(r, langs, k, alloc);
+    }
+    if !(leak || new || on_result.is_some() || on_option.is_some() || drops_held || insert || tests.is_some()) {
         return generic_callee_kind(r, langs, k, alloc);
     }
     let Ok(tc::PNode::Adt(self_adt, _)) = r.store.tys.view().node(imp.self_ty) else {

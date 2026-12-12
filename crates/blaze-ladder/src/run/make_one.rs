@@ -4586,7 +4586,6 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             return Ok(Phase2::Done);
         }
         BuildSink::Code { sink, lir_capture } => {
-            use blaze_core::wait::Clock as _;
             // Capture pre-LTO `BLZLIR02` BEFORE `bound.bind(&mut funcs)` appends soft-float
             // routines, producing byte-identical bytes to `build_lir_with_reach_in` (Rule 25).
             // Skip capture for Phase 2 cold witness trampolines (`skip_lir_capture`) so Tier-1

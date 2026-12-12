@@ -20,7 +20,7 @@ use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::Bytes;
 
-use crate::sweep::{self, LeafKind, NativeFact, NativeRead, Rows, Stamps};
+use crate::sweep::{self, NativeFact, NativeRead, NativeSnapshotError, Rows, Stamps};
 
 /// The command's mutable session for one native module compilation.
 ///
@@ -136,25 +136,11 @@ impl<'a> SweepInputs<'a> {
         records: impl IntoIterator<Item = RecordFact<'a>>,
         alloc: Alloc<'a>,
     ) -> Result<Self, ReceiptError<'a>> {
-        let mut files = Vec::new_in(alloc);
-        for leaf in rows.of(LeafKind::NativeInput) {
-            let path = rows.path(leaf);
-            let unsettled = || ReceiptError::SnapshotUnsettled { path: Text::borrowed(path) };
-            let answer = leaf.native_input(path).ok_or_else(unsettled)?;
-            if let NativeFact::File { stamp, .. } = answer
-                && !stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns())
-            {
-                return Err(unsettled());
+        let files = rows.native_snapshot(stamps, alloc, |path| path).map_err(|error| match error {
+            NativeSnapshotError::Unsettled(path) | NativeSnapshotError::Conflicting(path) => {
+                ReceiptError::SnapshotUnsettled { path: Text::borrowed(path) }
             }
-            files.push((path, answer));
-        }
-        files.sort_unstable_by_key(|(path, _)| *path);
-        for pair in files.windows(2) {
-            if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
-                return Err(ReceiptError::SnapshotUnsettled { path: Text::borrowed(pair[0].0) });
-            }
-        }
-        files.dedup_by_key(|(path, _)| *path);
+        })?;
         let mut admitted = ReceiptSink::new(alloc, receipt::DEFAULT_LIMITS);
         for env in envs {
             admitted.record(Row::compile_env(env.unit, env.name, env.answer))?;
@@ -271,7 +257,7 @@ mod tests {
     use bstd::path::Path;
 
     use super::*;
-    use crate::sweep::{ABSENT, FromMeta, POST_GRAPH_MACRO};
+    use crate::sweep::{ABSENT, FromMeta, LeafKind, POST_GRAPH_MACRO};
 
     #[test]
     fn replay_uses_the_explicit_sweep_answer_even_if_the_file_has_since_appeared() {
@@ -327,6 +313,16 @@ mod tests {
         assert_eq!(current.content(&probe), Ok(Answer::Present(digest)));
         assert_eq!(current.verify_publication(&receipt, alloc).expect("same command facts").rows(), 1);
         assert!(matches!(SweepInputs::new(&after, &initial, [], [], alloc), Err(ReceiptError::SnapshotUnsettled { .. })));
+        let same = after.rows[0].native_input(file).expect("settled file");
+        same.push(file, &mut after);
+        assert_eq!(after.native_files(&settled, cx.frame()).expect("one distinct answer"), &[(file, same)]);
+        NativeFact::Absent.push(file, &mut after);
+        assert!(matches!(SweepInputs::new(&after, &settled, [], [], alloc),
+            Err(ReceiptError::SnapshotUnsettled { path }) if path.as_str() == file));
+        match bstd::test::expect_err(after.native_files(&settled, cx.frame())) {
+            crate::CliError::NativeInput { why } => assert!(why.contains("conflicting native input snapshots for build.rs")),
+            other => panic!("wrong conflict refusal: {other}"),
+        }
     }
 
     #[test]

@@ -553,6 +553,8 @@ fn the_crate_list_reads_back_as_its_world() {
         assert_eq!(differ, 0, "{what}: the list differs from its world");
         for owner in 0..w.crates.len() {
             let row = list.find(w.crates[owner].input.key).expect("every crate has its row");
+            assert!(list.dependency_rows(row).eq(list.deps_named(row).map(|(_, dep)| dep)),
+                "{what}: dependency rows must match named edges in order");
             let by_world = check_scope(&w, owner, false, a()).ok().map(|s| {
                 let mut v: StdVec<([u8; 32], Seen)> = s.readers().iter().map(|(at, how)| (w.crates[*at].input.key.0.0, *how)).collect();
                 v.sort_unstable_by_key(|(k, _)| *k);

@@ -668,6 +668,22 @@ pub struct CrateList<'b> {
     sysroot: [u32; 5],
 }
 
+/// Checked dependency row numbers in declaration order. Graph walks do not
+/// need to decode each edge's name from the string heap.
+pub struct DependencyRows<'b>(core::slice::ChunksExact<'b, u8>);
+
+impl Iterator for DependencyRows<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        self.0.next().map(|dep| le32(dep, 8) as usize)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
 /// The first of `0..len` for which `before` is false (`before` true on a prefix).
 fn partition(len: usize, before: impl Fn(usize) -> bool) -> usize {
     let (mut lo, mut hi) = (0, len);
@@ -1019,14 +1035,17 @@ impl<'b> CrateList<'b> {
     pub fn member(&self, r: usize) -> bool {
         self.row(r)[FLAGS_AT] & MEMBER != 0
     }
-    /// Each dependency: the name it calls it, and its row.
-    pub fn deps_named(&self, r: usize) -> impl Iterator<Item = (&'b str, usize)> + '_ {
+    fn dependency_entries(&self, r: usize) -> core::slice::ChunksExact<'b, u8> {
         let row = self.row(r);
         let (start, count) = (le32(row, 56) as usize, le32(row, 60) as usize);
-        (start..start + count).map(move |e| {
-            let dep = &self.deps[e * DEP..(e + 1) * DEP];
-            (self.text(dep, 0), le32(dep, 8) as usize)
-        })
+        self.deps[start * DEP..(start + count) * DEP].chunks_exact(DEP)
+    }
+    pub fn dependency_rows(&self, r: usize) -> DependencyRows<'b> {
+        DependencyRows(self.dependency_entries(r))
+    }
+    /// Each dependency: the name it calls it, and its row.
+    pub fn deps_named(&self, r: usize) -> impl Iterator<Item = (&'b str, usize)> + '_ {
+        self.dependency_entries(r).map(move |dep| (self.text(dep, 0), le32(dep, 8) as usize))
     }
     /// The name of its `Script` part (kind byte, subject), when it has one.
     pub fn script(&self, r: usize) -> Option<[u8; 33]> {
@@ -1103,7 +1122,7 @@ impl<'b> CrateGraph<'b> for CrateList<'b> {
         self.row(at)[FLAGS_AT] & REFUSED != 0
     }
     fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
-        self.deps_named(at).map(|(_, row)| row)
+        self.dependency_rows(at)
     }
     fn sysroot(&self) -> [Option<usize>; 5] {
         self.sysroot.map(|r| (r != NONE).then_some(r as usize))

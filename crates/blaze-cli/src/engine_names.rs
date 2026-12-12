@@ -63,7 +63,7 @@ impl bstd::error::Why for Ignore {
             Ignore::AfterFirstFault => "after-first-fault: a slot that keeps the first fault of a pass (a pool, a store read inside a decoder's callback) already holds one, which the pass returns; this later one was met on the way out",
             Ignore::CoarserRead => "coarser-read: a failed task names the reads it failed under; a dependency whose exports' record does not read from the snapshot is named by its whole cell, which every change of its exports also moves, so no change is missed; the failure itself is the task's answer",
             Ignore::FreshSnapshot => "fresh-snapshot: the kept snapshot refused the dependency's key, so a fresh snapshot is taken and the record read from it, where a refusal is returned or said",
-            Ignore::SaidInRefusal => "said-in-refusal: the error's words are kept in the dependency's `Unreadable` row and the crate's refusal (\"the record of its dependency\"); the crate is refused, never checked as if it had read",
+            Ignore::SaidInRefusal => "said-in-refusal: the crate's refusal reports the failed dependency read or runner setup, and the crate is not checked with those inputs",
             Ignore::SaidAtVerify => "said-at-verify: the module bitmap is an aid to the rebind; the same key is read again where the dependency's exports are verified, and that refusal is the crate's failure, in words",
             Ignore::PrevNamesRead => "prev-names-read: reading the previous names record to compute finer Bloom wake masks failed; returning no mask wakes every reader of the module unconditionally",
         }
@@ -100,6 +100,12 @@ pub(crate) fn keep_first(slot: &mut Option<CliError>, fault: CliError) {
         None => *slot = Some(fault),
         Some(_) => bstd::error::ignored(fault, Ignore::AfterFirstFault),
     }
+}
+
+fn runner_refusal(error: CliError, frame: &Frame) -> &str {
+    let words = work::held_str(bstd::mem::format_in!(frame, "names not resolved: {error}").as_str(), frame);
+    bstd::error::ignored(error, Ignore::SaidInRefusal);
+    words
 }
 
 /// Where the rule that refuses a crate on this path is.
@@ -892,7 +898,7 @@ impl<'f> NamesStage<'f> {
                     });
                     let runner = if dag.is_none_or(|dag| dag.uses_proc_macro(at)) {
                         NamesInputs::ran(self).runner_for(&cx, store, handles.env, handles.probes, [at])
-                            .map_err(|error| work::held_str(bstd::mem::format_in!(frame, "names not resolved: {error}").as_str(), frame))
+                            .map_err(|error| runner_refusal(error, frame))
                     } else {
                         Ok(None)
                     };
@@ -1289,7 +1295,7 @@ fn bind_macro_closure<I: IntoIterator<Item = usize>>(
 ) -> Result<(), CliError> {
     let mut reached = Vec::new_in(alloc);
     let visit = |at: usize| -> Result<bool, CliError> {
-        let mark = bound.get(at).ok_or(CliError::Text { what: "proc-macro dependency index outside the checked crate list" })?;
+        let mark = bound.get(at).ok_or_else(|| CliError::Text { what: "proc-macro dependency index outside the checked crate list" })?;
         Ok(dag.is_none_or(|dag| dag.uses_proc_macro(at)) && !mark.replace(true))
     };
     let result = (|| -> Result<(), CliError> {
@@ -1347,7 +1353,6 @@ impl<'h, 'n> NamesInputs<'h, 'n> {
     ) -> Result<Option<&'static crate::proc_runner::ProcRunner<'static>>, CliError> {
         use crate::engine_scripts::PlannedProbe;
         use crate::proc_runner::{self, MakeError};
-        use blaze_world::crate_list::CrateGraph;
 
         let Some(names) = self.stage.names.as_ref() else { return Ok(None) };
         if self.bound.is_empty() { return Ok(None); }
@@ -1375,7 +1380,7 @@ impl<'h, 'n> NamesInputs<'h, 'n> {
             runner.publish(at, module, selection, expected).map_err(EngineCheckError::ProcRunner)?;
             Ok(())
         };
-        bind_macro_closure(&self.bound, roots, self.dag(), |at| list.deps(at), bind, env.heap.alloc())?;
+        bind_macro_closure(&self.bound, roots, self.dag(), |at| list.dependency_rows(at), bind, env.heap.alloc())?;
         Ok(names.procs())
     }
 
@@ -2231,7 +2236,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
             NamesInputs::ran(stage).runner_for(cx, store, handles.env, handles.probes, [at])
-                .map_err(|error| work::held_str(bstd::mem::format_in!(frame, "names not resolved: {error}").as_str(), frame))
+                .map_err(|error| runner_refusal(error, frame))
         } else {
             Ok(None)
         };
@@ -4915,10 +4920,17 @@ mod proc_macro_reads_tests {
             let failed = bind_macro_closure(&bound, [4], plan, deps, |_| {
                 Err(CliError::Text { what: "unreadable macro record" })
             }, alloc);
-            assert!(failed.is_err());
+            match bstd::test::expect_err(failed) {
+                CliError::Text { what } => assert_eq!(what, "unreadable macro record"),
+                other => panic!("wrong macro binding refusal: {other}"),
+            }
             assert!(!bound[4].get());
             assert!(bound[3].get());
-            assert!(bind_macro_closure(&bound, [4, edges.len()], plan, deps, |_| Ok(()), alloc).is_err());
+            let invalid = bind_macro_closure(&bound, [4, edges.len()], plan, deps, |_| Ok(()), alloc);
+            match bstd::test::expect_err(invalid) {
+                CliError::Text { what } => assert_eq!(what, "proc-macro dependency index outside the checked crate list"),
+                other => panic!("wrong dependency index refusal: {other}"),
+            }
             assert!(!bound[4].get());
             bind_macro_closure(&bound, [0, 4], plan, deps, |at| {
                 seen.push(at);

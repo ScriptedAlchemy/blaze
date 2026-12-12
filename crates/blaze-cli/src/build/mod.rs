@@ -408,7 +408,7 @@ fn write_placement_receipt(
     output_bytes: &[u8],
     placed: &[blaze_export::layout::Placed],
     walk: &blaze_ladder::body_ids::Walk<'_>,
-    outcomes: &[RowOutcome<'_>],
+    outcomes: &[RowOutcome],
     codes: &dyn blaze_ladder::code_records::CodeStore,
     frame: &Frame,
     heap: &'static blaze_own::Heap,

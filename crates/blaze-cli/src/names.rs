@@ -38,7 +38,7 @@ use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::Alloc;
 use blaze_unit_graph::{Records, StoreSources};
-use blaze_world::crate_list::{CrateGraph, CrateList};
+use blaze_world::crate_list::{CrateGraph, CrateList, Run, RunInputs};
 use blaze_world::{Fetched, Listed, Tree, World, WorldError};
 use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadOnly, ReadWrite};
@@ -47,6 +47,7 @@ use bstd::mem::{Bytes, Frame};
 
 use crate::CliError;
 use crate::fetch::FetchEnv;
+use crate::scripts::plan::{self as run_plan, Consumer, RunId};
 use crate::store::Store;
 
 pub(crate) mod expansion_texts;
@@ -2687,9 +2688,6 @@ fn make_world<'f>(
             scripts.push((at, Name::new(Kind::Script, subject)));
         }
     }
-    use blaze_world::crate_list::{Run, RunInputs};
-    use crate::scripts::plan::{self as run_plan, Consumer, RunId};
-
     let mut script_roots = std::vec::Vec::new_in(Global);
     let mut script_modules = std::vec::Vec::new_in(Global);
     let mut seeds = blaze_own::Vec::new_in(frame);

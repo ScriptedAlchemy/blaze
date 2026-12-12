@@ -8454,7 +8454,6 @@ fn checking<'f, 's: 'f>(
         // Each stage's tasks, times and memory, by the status's printer (engine_status.rs).
         let _ = crate::engine_status::write_status(board, crate::engine_status::Heading::End, board.now(clock), &mut text);
         {
-            use core::fmt::Write as _;
             let from = match (read_from_last, own_whole, own_scoped, base) {
                 (false, _, _, _) => "started from no answer",
                 (true, true, _, crate::engine_ready_edit::StoredBase::Own) => "started from this checkout's whole-workspace stored answer",

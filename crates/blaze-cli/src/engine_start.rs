@@ -245,7 +245,11 @@ impl<'n> RunProcs<'n, '_> {
         let list = names.list();
         let plan = crate::engine_scripts::classify_dep_probe_tags(
             cx, world.graph(), list.macro_roots(), &[], None, probes, frame,
-        ).map_err(|error| said(format_args!("no proc-macro runner: the checked probe plan: {error}")))?;
+        ).map_err(|error| {
+            let refusal = said(format_args!("no proc-macro runner: the checked probe plan: {error}"));
+            bstd::error::ignored(error, Ignore::SaidInRefusal);
+            refusal
+        })?;
         let runner = crate::proc_runner::make(cx, Some(world), *list, env, probes)
             .map_err(|error| said(format_args!("no proc-macro runner: {error} (engine_start.rs)")))?;
         // Only committed rows admitted by check may supply modules. No second
@@ -254,10 +258,18 @@ impl<'n> RunProcs<'n, '_> {
             let Some(name) = crate::engine_names::macro_module_of(list, at) else { continue };
             let Some(input) = (self.names)(name) else { continue };
             let bytes = self.snapshot.get(input.at)
-                .map_err(|why| said(format_args!("reading the proc-macro record {name} at {:?}: {why:?}", input.at)))?
+                .map_err(|why| {
+                    let refusal = said(format_args!("reading the proc-macro record {name} at {:?}: {why:?}", input.at));
+                    bstd::error::ignored(why, Ignore::SaidInRefusal);
+                    refusal
+                })?
                 .ok_or_else(|| said(format_args!("the proc-macro record of {name} is missing from the check's snapshot")))?;
             let selection = crate::proc_runner::from_record(input, bytes)
-                .map_err(|error| said(format_args!("reading the proc-macro record of {name}: {error}")))?;
+                .map_err(|error| {
+                    let refusal = said(format_args!("reading the proc-macro record of {name}: {error}"));
+                    bstd::error::ignored(error, Ignore::SaidInRefusal);
+                    refusal
+                })?;
             let expected = crate::engine_scripts::PlannedProbe::for_macro(&plan.proc_macros, name.subject)
                 .map_err(|error| said(format_args!("the probe plan for {name}: {error}")))?;
             runner.publish(at, name, selection, expected)

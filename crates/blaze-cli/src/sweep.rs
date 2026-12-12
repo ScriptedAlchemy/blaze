@@ -582,6 +582,11 @@ pub struct Rows<'f> {
 /// The checkout's lock, at its root: the one manifest row whose bytes name the workspace.
 const LOCK_ROW: &str = "Cargo.lock";
 
+pub(crate) enum NativeSnapshotError<'a> {
+    Unsettled(&'a str),
+    Conflicting(&'a str),
+}
+
 impl<'f> Rows<'f> {
     pub fn new_in(frame: &'f Frame) -> Rows<'f> {
         Rows { names: FrameTexts::new(), rows: Vec::new_in(frame), workspace: None }
@@ -620,23 +625,35 @@ impl<'f> Rows<'f> {
         self.rows.iter().filter(move |leaf| leaf.kind == kind)
     }
 
-    /// Freeze the confined observations for this command. A previously settled
-    /// stamp must still be admissible on the command's own clock.
-    pub(crate) fn native_files<'s>(&self, stamps: &impl Stamps, frame: &'s Frame) -> Result<&'s [(&'s str, NativeFact)], CliError> {
-        let mut files = Vec::new_in(frame);
-        for leaf in self.of(LeafKind::NativeInput) {
-            let path = self.path(leaf);
+    /// Replay borrows paths from the sweep. Workers retain them in the jobs
+    /// frame. Both need one settled, unambiguous answer per confined path.
+    pub(crate) fn native_snapshot<'r, 's, A: core::alloc::Allocator>(
+        &'r self, stamps: &impl Stamps, alloc: A, keep: impl Fn(&'r str) -> &'s str,
+    ) -> Result<Vec<(&'s str, NativeFact), A>, NativeSnapshotError<'s>> {
+        let mut files = Vec::new_in(alloc);
+        for leaf in &self.rows {
+            if leaf.kind != LeafKind::NativeInput { continue; }
+            let path = keep(self.path(leaf));
             let fact = leaf.native_input(path).filter(|fact| match fact {
                 NativeFact::File { stamp, .. } => stamp.settled(stamps.swept_at_ns(), stamps.granularity_ns()),
                 NativeFact::Absent => true,
-            }).ok_or_else(|| CliError::NativeInput { why: std::format!("ModuleInputSnapshotUnproved for {path}") })?;
-            files.push((crate::work::held_str(path, frame), fact));
+            }).ok_or(NativeSnapshotError::Unsettled(path))?;
+            files.push((path, fact));
         }
         files.sort_unstable_by_key(|(path, _)| *path);
         if let Some(pair) = files.windows(2).find(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1) {
-            return Err(CliError::NativeInput { why: std::format!("conflicting native input snapshots for {}", pair[0].0) });
+            return Err(NativeSnapshotError::Conflicting(pair[0].0));
         }
         files.dedup_by_key(|(path, _)| *path);
+        Ok(files)
+    }
+
+    pub(crate) fn native_files<'s>(&self, stamps: &impl Stamps, frame: &'s Frame) -> Result<&'s [(&'s str, NativeFact)], CliError> {
+        let files = self.native_snapshot(stamps, frame, |path| crate::work::held_str(path, frame))
+            .map_err(|error| CliError::NativeInput { why: match error {
+                NativeSnapshotError::Unsettled(path) => std::format!("ModuleInputSnapshotUnproved for {path}"),
+                NativeSnapshotError::Conflicting(path) => std::format!("conflicting native input snapshots for {path}"),
+            } })?;
         Ok(files.into_bump_slice())
     }
 

@@ -229,6 +229,23 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
 }
 
 impl ModuleJob<'_> {
+    /// A module panic belongs to this task. A returned refusal still has
+    /// to reach the coordinator even when it is draining the worker queue.
+    fn complete(
+        self, cx: &Cx, task: EngineTask, slot: crate::engine_status::SlotHandle<'_>,
+        heap: &'static blaze_own::Heap,
+    ) -> WorkerOutput {
+        let name = task.planned.name;
+        match work::unwinding(|| self.run(cx, task, slot, heap)) {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => WorkerOutput::Refused(error),
+            Err(work::Panicked) => {
+                let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
+                WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
+            }
+        }
+    }
+
     fn run(
         self,
         cx: &Cx,
@@ -526,7 +543,7 @@ impl<'s> ScriptQueue<'s> {
             if let Err(error) = run.handle.join(cx) { failure.get_or_insert(error); }
             // Frame cells have no destructor. Take every answer and keep the first
             // worker refusal, still joining all handles before reporting it.
-            if let Some((WorkerOutput::Refused(error), _, _)) = run.output.lock().take() {
+            if let Some((WorkerOutput::Refused(error), _, _)) = blaze_own::take_option(&mut *run.output.lock()) {
                 crate::engine_names::keep_first(&mut refused, error);
             }
             self.slots.release();
@@ -1824,14 +1841,7 @@ impl<'f> ScriptsStage<'f> {
                         let shown = board.show_kind(Stage::Scripts, work_kind, label, 0, board.now(clock));
                         let slot = shown.handle();
                         let result = match job {
-                            ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap)) {
-                                Ok(Ok(result)) => result,
-                                Ok(Err(error)) => WorkerOutput::Refused(error),
-                                Err(work::Panicked) => {
-                                    let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
-                                    WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
-                                }
-                            },
+                            ScriptWork::Module(job) => job.complete(cx, task, slot, heap),
                             ScriptWork::Script(job) => WorkerOutput::Run(crate::scripts::pooled(cx, &job, clock)),
                             #[cfg(test)]
                             ScriptWork::Double(runner, name, plant, producers) => WorkerOutput::Run(runner.run(cx, root, name, plant, producers)),
@@ -1839,7 +1849,7 @@ impl<'f> ScriptsStage<'f> {
                         let end = crate::engine_times::ns(clock.now().since_start());
                         shown.end(board.now(clock));
                         *output.lock() = Some((result, began, end));
-                        Ok::<_, CliError>(())
+                        Ok::<_, core::convert::Infallible>(())
                     });
                     queue.native_running += usize::from(lane == ScriptLane::Native);
                     // A script runs once: it was just taken from `waiting`, so a running task under
@@ -1895,7 +1905,7 @@ impl<'f> ScriptsStage<'f> {
             .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
         queue.slots.release();
         queue.joined_later.push(handle);
-        let Some((answer, start, end)) = output.lock().take() else {
+        let Some((answer, start, end)) = blaze_own::take_option(&mut *output.lock()) else {
             return Err(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name }.into());
         };
         let done = match answer {

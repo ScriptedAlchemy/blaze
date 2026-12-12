@@ -22,6 +22,7 @@ use blaze_typeck as tc;
 use blaze_typeck::regions::{Region, RegionError, each_slot_node};
 use blaze_typeck::{ItemKey, List, Name, PClause, PNode, PTy, PathIdx, PortableTys};
 
+use super::lifetimes::{AdtParamBound, adt_param_bound};
 use super::source::NamesSource;
 use crate::guarded::{Covariant, guard};
 use crate::resolve::{Kind, Ns, Paths, ResolveError};
@@ -4541,7 +4542,6 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             };
                             for slot in slots {
                                 if let SlotKind::ObjectDefault(at) = slot.kind {
-                                    use super::lifetimes::{AdtParamBound, adt_param_bound};
                                     let bound = if s.object_scope == ObjectScope::Signature {
                                         // Preserve item-head lowering: this walk is also used
                                         // to build the columns of signatures and declarations.
