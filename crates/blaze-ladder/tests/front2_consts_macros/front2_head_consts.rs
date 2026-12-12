@@ -2991,26 +2991,6 @@ fn main() {}
 /// `pattern_ty.rs::macro_ty` (`type A = dep::ty!();`) and `heads.rs::fn_head` (`fn ret() -> dep::ty!()`).
 #[test]
 fn cross_crate_type_macro_in_head_preserves_dollar_crate_hygiene_and_block_owner() {
-    use blaze_id::CrateItemKey;
-    use blaze_ids::ContentId;
-    use blaze_scope::graph::{CrateId, Sysroot};
-    use blaze_scope::resolve::{SourceTexts, resolve_crates};
-
-    struct WithDep<'t> {
-        base: &'t blaze_ladder::crates::Texts<'t>,
-        dep: usize,
-        files: &'t [(&'t str, &'t str)],
-    }
-
-    impl<'t> SourceTexts<'t> for WithDep<'t> {
-        fn read(&self, krate: usize, path: &str) -> Option<&'t str> {
-            if krate == self.dep {
-                return self.files.iter().find(|(p, _)| *p == path).map(|(_, t)| *t);
-            }
-            self.base.read(krate, path)
-        }
-    }
-
     const DEP: &str = "
 pub const N: isize = 5;
 pub const EXTRA: usize = 3;
@@ -3052,12 +3032,64 @@ fn gen_ret_ok() -> [u8; 3] { gen_unmarked_ret() }
 fn gen_ret_bad() -> [u8; 4] { gen_unmarked_ret() }
 fn main() {}
 ";
+    let got = check_cross_heads(APP, DEP, &["alias_ok", "alias_bad", "ret_ok", "ret_bad", "gen_ret_ok", "gen_ret_bad"]);
+    expect("cross-crate type macro with $crate hygiene and local enum", &got, &[true, false, true, false, true, false]);
+}
+
+/// Ask for ALL before any other use of the impl can precompute its type.
+/// Deferring ALL to its own lookup leaves an unresolved NeedConst in the row.
+#[test]
+fn an_associated_array_length_resolves_its_free_constant_before_classifying_the_leaf() {
+    const DEP: &str = "
+mod engine {
+    pub enum Stage { Parse, Check, Emit }
+    impl Stage {
+        pub const ALL: [Stage; STAGES] = [Stage::Parse, Stage::Check, Stage::Emit];
+    }
+    pub const STAGES: usize = 3;
+}
+pub use engine::{Stage, STAGES};
+";
+    const APP: &str = "
+use dep::Stage;
+const STAGES: usize = 4;
+#[derive(Clone, Debug)]
+struct Accounts { jobs: [Option<u32>; Stage::ALL.len()] }
+fn three(a: Accounts) -> [Option<u32>; 3] { a.jobs }
+fn four(a: Accounts) -> [Option<u32>; STAGES] { a.jobs }
+fn main() {}
+";
+    let got = check_cross_heads(APP, DEP, &["three", "four"]);
+    expect("re-exported associated array", &got, &[true, false]);
+    assert!(got[1].1.contains("E0308"), "the caller's same-named constant must give the wrong length: {got:?}");
+}
+
+fn check_cross_heads(app: &str, dep: &str, fns: &[&str]) -> blaze_own::AVec<'static, (String, String)> {
+    use blaze_id::CrateItemKey;
+    use blaze_ids::ContentId;
+    use blaze_scope::graph::{CrateId, Sysroot};
+    use blaze_scope::resolve::{SourceTexts, resolve_crates};
+
+    struct WithDep<'t> {
+        base: &'t blaze_ladder::crates::Texts<'t>,
+        dep: usize,
+        files: &'t [(&'t str, &'t str)],
+    }
+
+    impl<'t> SourceTexts<'t> for WithDep<'t> {
+        fn read(&self, krate: usize, path: &str) -> Option<&'t str> {
+            if krate == self.dep {
+                return self.files.iter().find(|(p, _)| *p == path).map(|(_, t)| *t);
+            }
+            self.base.read(krate, path)
+        }
+    }
 
     let alloc = test_alloc();
     let tc = open_toolchain();
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
-    let user_files = [("/user/src/main.rs".to_string(), APP.to_string())];
-    let dep_files = [("/dep/src/lib.rs", DEP)];
+    let user_files = [("/user/src/main.rs".to_string(), app.to_string())];
+    let dep_files = [("/dep/src/lib.rs", dep)];
     let user = UserCrate { name: "user", dir: "/user/", root: "/user/src/main.rs", files: &user_files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let mut crates = inputs.crates();
@@ -3082,14 +3114,14 @@ fn main() {}
     let texts = WithDep { base: &inputs.texts, dep: dep_at, files: &dep_files };
     let names_arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
     let names = resolve_crates(&crates, sysroot, &texts, &blaze_ladder::crates::ScratchSerial::new(blaze_scope::surface::BlockScopes::Modules).expect("the names scratch frames"), blaze_own::Bump::of(&names_arena)).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let sources = [SourceFile { path: "src/main.rs", text: APP }];
+    let sources = [SourceFile { path: "src/main.rs", text: app }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), &frame, alloc);
-    let (mut buckets, mut consts) = (None, Consts::default());
+    let (mut buckets, mut consts) = (None, Consts::new_in(alloc));
     let mut got = blaze_own::AVec::new_in(alloc);
-    for &n in &["alias_ok", "alias_bad", "ret_ok", "ret_bad", "gen_ret_ok", "gen_ret_bad"] {
+    for &n in fns {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
         let k = found.whole(1).unwrap_or_else(|| panic!("`{n}` not named")).key;
         let mut lens = 0;
@@ -3110,8 +3142,8 @@ fn main() {}
                     let mut records = Records { names: &names, keys: &mut front.keys, index: &front.index, store: &mut store, buckets: &mut buckets, order: BuildOrder::AsAsked, consts: Some((&mut consts, prepared)) };
                     break match check_body(&mut records, &body, &scope) {
                         Ok(done) if done.diags.is_empty() => "clean".to_string(),
-                        Ok(done) => format!("diags {:?}", done.diags),
-                        Err(CheckFail::Diags { diags, .. }) => format!("diags {diags:?}"),
+                        Ok(done) => format!("diags {} {:?}", done.diags[0].code.code(), done.diags),
+                        Err(CheckFail::Diags { diags, .. }) if !diags.is_empty() => format!("diags {} {diags:?}", diags[0].0.code()),
                         Err(e) => format!("not checked: {e}"),
                     };
                 }
@@ -3119,7 +3151,7 @@ fn main() {}
         };
         got.push((n.to_string(), outcome));
     }
-    expect("cross-crate type macro with $crate hygiene and local enum", &got, &[true, false, true, false, true, false]);
+    got
 }
 
 /// Regression for PR #2810 (`MarkMiss::NotInText` on `syn 2.0.119`'s `Option<Token![struct]>`):

@@ -8044,7 +8044,7 @@ impl<'n> Store<'n> {
                 // lookup can finish. A second array can ask for a different leaf of this
                 // same impl, whose lookup also needs the header. Publish the header before
                 // answering that second request so neither lookup blocks on the other.
-                Err(why) => match self.waits_on_running(self_ty, &declared_consts.0, &why) {
+                Err(why) => match self.waits_on_running(self_ty, name, &declared_consts.0, &why) {
                     Some(need) => {
                         self.const_waits.insert(mk, ConstWait { impl_: key, name, need });
                         self.fn_gaps.insert(mk, why);
@@ -8144,7 +8144,7 @@ impl<'n> Store<'n> {
     pub(super) fn record_remake_refusal(&mut self, mk: ItemKey, w: ConstWait, why: Why) {
         let ck = checker_of(w.impl_);
         let again = match self.impls.get(&ck) {
-            Some(h) => self.waits_on_running(h.self_ty, &h.consts, &why),
+            Some(h) => self.waits_on_running(h.self_ty, w.name, &h.consts, &why),
             None => None,
         };
         if let Some(next) = again {
@@ -8195,7 +8195,10 @@ impl<'n> Store<'n> {
     /// The running sibling leaf whose lookup must finish before this row can be remade.
     /// The row can name that leaf directly or need a different constant while the impl
     /// is being made for the running leaf.
-    fn waits_on_running(&self, self_ty: PTy, consts: &[(Name, ItemKey)], why: &Why) -> Option<LibKey> {
+    /// Never defer a row to its own lookup. For `ALL: [Stage; STAGES]`, looking
+    /// up `Stage::ALL` needs this row to decide whether it is a scalar leaf.
+    /// Its need for `STAGES` must reach the evaluator before that decision.
+    fn waits_on_running(&self, self_ty: PTy, member: Name, consts: &[(Name, ItemKey)], why: &Why) -> Option<LibKey> {
         if !matches!(why, Why::ConstPath(..) | Why::NeedConst(..)) {
             return None;
         }
@@ -8203,7 +8206,7 @@ impl<'n> Store<'n> {
             PNode::Adt(k, args) if args.len == 0 => k,
             _ => return None,
         };
-        super::const_inherent::running_sibling(&self.maps.inherents, adt, &|n| consts.iter().any(|&(c, _)| c == n))
+        super::const_inherent::running_sibling(&self.maps.inherents, adt, &|n| n != member && consts.iter().any(|&(c, _)| c == n))
     }
 
     /// A member fn's head: as [`Store::fn_head`], but a refusal other than a need is filed in
