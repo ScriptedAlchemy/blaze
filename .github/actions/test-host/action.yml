@@ -1,0 +1,21 @@
+name: Blaze test host
+description: Prepare hosted Linux runners for the test sandbox and workspace test partitions
+runs:
+  using: composite
+  steps:
+    - name: configure user namespaces and swap
+      shell: bash
+      run: |
+        if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        if [ ! -f /swapfile-blaze ]; then
+          avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if [ "${avail_gb:-0}" -ge 24 ]; then
+            sudo fallocate -l 16G /swapfile-blaze
+            sudo chmod 600 /swapfile-blaze
+            sudo mkswap /swapfile-blaze
+            sudo swapon /swapfile-blaze
+            sudo sysctl -w vm.swappiness=10
+          fi
+        fi

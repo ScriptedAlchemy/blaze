@@ -185,14 +185,14 @@ class AcceptanceGateTests(unittest.TestCase):
 
     def needs(self, tier="gate"):
         jobs = {name: {"result":"success", "outputs":{}} for name in
-                ("changes","scripts","workflows","lean","blaze-tests","distributed-core",
+                ("changes","scripts","workflows","lean","blaze-tests","cli-tests","distributed-core",
                  "source-compiler","production-acceptance")}
         jobs["changes"]["outputs"]["tier"] = tier
         jobs["source-compiler"]["outputs"]["source_smoke"] = "true"
         jobs["production-acceptance"]["outputs"] = {
             name:"true" for name in ("distributed_acceptance","forkfixes_acceptance","protocol_tests")}
         if tier == "none":
-            for name in ("blaze-tests","source-compiler","production-acceptance"):
+            for name in ("blaze-tests","cli-tests","source-compiler","production-acceptance"):
                 jobs[name] = {"result":"skipped", "outputs":{}}
         return jobs
 
@@ -225,7 +225,7 @@ class AcceptanceGateTests(unittest.TestCase):
         python = commands / "python3"
         python.write_text(
             "#!/bin/sh\ncase \"$1\" in\n"
-            " .github/scripts/dist_build_identity.py) exit \"${IDENTITY_EXIT:-0}\" ;;\n"
+            " .github/scripts/dist_build_identity.py) printf '%s\\n' \"$2\" >> \"$RUNNER_TEMP/identities\"; exit \"${IDENTITY_EXIT:-0}\" ;;\n"
             " harness/distv2.py) case \"$2\" in */dev-input.json) exit \"$DEV_EXIT\" ;;"
             " */release-input.json) exit \"$RELEASE_EXIT\" ;; *) exit 98 ;; esac ;;\n"
             " harness/blaze_cli.py) printf '%s\\n' \"${SMOKE_SAYS:-source CLI: every check passed}\"; exit \"${SMOKE_EXIT:-0}\" ;;\n"
@@ -249,12 +249,13 @@ class AcceptanceGateTests(unittest.TestCase):
         self.assertIn("    needs: [workflows]\n", header)
         self.assertNotIn("    if:", header)
         body = shell_step(MAIN,"distributed library models and planted controls")
-        self.assertIn("--run-all", body)
-        self.assertIn("--run-all", body)
+        self.assertIn("--run-all --format json", body)
         for name in ("blaze-dist","blaze-dist-local","blaze-wire","blaze-serve"):
             self.assertIn("-p " + name, body)
-        self.assertIn("for controls in .github/distributed-controls.txt .github/distributed-native-controls.txt", body)
-        self.assertIn('done < "$controls"', body)
+        for step in (body, shell_step(MAIN, "package-scoped blaze tests")):
+            self.assertIn("--rawfile required .github/distributed-controls.txt", step)
+            self.assertIn("--rawfile extra .github/distributed-native-controls.txt", step)
+            self.assertIn("-f .github/scripts/blaze-controls.jq", step)
         self.assertGreater(len(CONTROLS), 70)
         self.assertEqual(len(CONTROLS),len(set(CONTROLS)))
         self.assertEqual(len(NATIVE_CONTROLS),len(set(NATIVE_CONTROLS)))
@@ -265,35 +266,102 @@ class AcceptanceGateTests(unittest.TestCase):
         self.assertIn("blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve", text)
         self.assertIn("--run-all", text)
 
+    def control_rows(self, names, package):
+        tests = [{"event":"test", "test":f"{index:064x}", "path":f"{package}/lib:model/tests::{name}",
+                  "outcome":"passed", "ran_because":"run_all", "basis":None, "failure":None}
+                 for index, name in enumerate(names)]
+        summary = {"event":"summary", "result":"ok", "ran":len(tests), "passed":len(tests),
+                   "failed":0, "reused":0, "filtered_out":0, "flaky":0, "ignored":0, "benches":0}
+        return tests, summary
+
     def test_native_controls_must_execute_and_pipeline_failure_is_not_hidden_by_tee(self):
-        cases = [(None,0,"","ok",True), (CONTROLS[0],0,"","ok",False),
-                 (CONTROLS[-1],0,"","ok",False), (None,23,"","ok",False),
-                 ("all",0,"","ok",False)]
-        cases.extend((name,0,"","ok",False) for name in NATIVE_ONLY_CONTROLS)
-        # libtest prints this exact suffix for an expected-panic control. Its real
-        # success is required; a missing/wrong panic still prints FAILED and refuses.
-        cases.extend([
-            (None,0," - should panic","ok",True),
-            (None,0," - should panic","FAILED",False),
-            (None,0," - should panic","ignored",False),
-            (None,0," - compile fail","ok",False),
-            (None,0,"","ok trailing text",False),
-        ])
-        for omit, code, mode, outcome, accepted in cases:
-            with self.subTest(omit=omit,code=code,mode=mode,outcome=outcome), tempfile.TemporaryDirectory() as directory:
+        cases = [(None, 0), (None, 23), ("all", 0), (CONTROLS[0], 0), (CONTROLS[-1], 0)]
+        cases.extend((name, 0) for name in NATIVE_ONLY_CONTROLS)
+        cases.extend((plant, 0) for plant in (
+            "failed", "ignored", "kept", "wrong-reason", "suffix", "unqualified", "truncated",
+            "second-summary", "no-summary", "filtered", "bad-count", "old-output",
+            "duplicate-id", "missing-id", "negative", "incomplete", "extra-failure", "extra-banner",
+            "bootstrap", "ignored-sibling",
+        ))
+        for plant, code in cases:
+            with self.subTest(plant=plant, code=code), tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);env=self.fixture(root)
-                reported=[] if omit == "all" else [name for name in NATIVE_CONTROLS if name != omit]
+                reported=[] if plant == "all" else [name for name in NATIVE_CONTROLS if name != plant]
                 log=root/"tests.txt"
-                log.write_text("".join(
-                    f"test tests::{name}{mode} ... {outcome}\n" if name == CONTROLS[-1]
-                    else f"test tests::{name} ... ok\n" for name in reported))
-                for name in ("cargo","rustc","blaze"):
-                    program=root/"commands"/name
-                    program.write_text('#!/bin/sh\nif [ "$1" = test ]; then cat "$NATIVE_LOG"; exit "$NATIVE_EXIT"; fi\nexit 0\n')
-                    program.chmod(0o700)
+                tests, summary = self.control_rows(reported, "blaze-dist-local")
+                if plant in ("failed","ignored","kept"): tests[0]["outcome"] = plant
+                if plant == "wrong-reason": tests[0]["ran_because"] = "no_record"
+                if plant == "suffix": tests[0]["path"] += "_unrelated"
+                if plant == "unqualified": tests[0]["path"] = CONTROLS[0]
+                if plant == "filtered": summary["filtered_out"] = 1
+                if plant == "bad-count": summary["ran"] += 1
+                if plant == "duplicate-id": tests[0]["test"] = tests[1]["test"]
+                if plant == "missing-id": del tests[0]["test"]
+                if plant == "negative": summary["ignored"] = -1
+                if plant == "incomplete": tests.insert(0, {"errors":0,"not_checked":["borrows"]})
+                if plant in ("ignored-sibling", "extra-failure"):
+                    outcome = "ignored" if plant == "ignored-sibling" else "failed"
+                    tests.append(dict(tests[0], test="e"*64, path="blaze-wire/lib:wire/other",
+                                      outcome=outcome, ran_because=None))
+                    summary["ignored"] = int(outcome == "ignored")
+                rows = tests + [summary] * (0 if plant == "no-summary" else 2 if plant == "second-summary" else 1)
+                text = "".join(json.dumps(row) + "\n" for row in rows)
+                if plant == "truncated": text = text[:-2]
+                banner = "blaze 0.20261208.0 (src-538ecae4, nightly-2026-10-27)\n"
+                if plant == "bootstrap": text = banner + text
+                if plant == "extra-banner": text = banner + banner + text
+                if plant == "old-output": text = "".join(f"test tests::{name} ... ok\n" for name in reported)
+                log.write_text(text)
+                program=root/"commands/blaze"
+                program.write_text('#!/bin/sh\n[ "$1" = test ] || exit 97\ncat "$NATIVE_LOG"\nexit "$NATIVE_EXIT"\n')
+                program.chmod(0o700)
                 done=self.run_shell("distributed library models and planted controls",
                                     {**env,"NATIVE_LOG":str(log),"NATIVE_EXIT":str(code)})
-                self.assertEqual(done.returncode == 0, accepted, done.stdout+done.stderr)
+                self.assertEqual(done.returncode == 0, plant in (None,"bootstrap","ignored-sibling") and code == 0,
+                                 done.stderr)
+
+    def test_cli_and_store_require_fresh_controls_and_the_sealed_source_cli(self):
+        for suite in ("cli", "store"):
+            cli = suite == "cli"
+            step = ("test CLI publication and native inputs with the source compiler" if cli
+                    else "package-scoped blaze tests")
+            names = (ROOT / f".github/{suite}-controls.txt").read_text().splitlines()
+            self.assertIn("signed_scope_directory_excludes_a_scope_missing_a_d189_child" if cli
+                          else "the_oracle_catches_a_sweep_rebased_on_the_peer_manifest", names)
+            for plant in ["pass","missing","nonzero"] + (["stale"] if cli else []):
+                with self.subTest(suite=suite, plant=plant), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    env = self.fixture(root)
+                    program = root / ("source-binaries" if cli else "commands") / "blaze"
+                    program.parent.mkdir(exist_ok=True)
+                    program.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/args"\n'
+                                       'cat "$RUNNER_TEMP/tests"\nexit "$TEST_EXIT"\n')
+                    program.chmod(0o700)
+                    tests, summary = self.control_rows(names[1:] if plant == "missing" else names,
+                                                       "blaze-cli" if cli else "blaze-cas")
+                    (root/"tests").write_text("".join(json.dumps(row)+"\n" for row in tests + [summary]))
+                    env.update(TEST_EXIT="23" if plant == "nonzero" else "0",
+                               IDENTITY_EXIT="15" if plant == "stale" else "0")
+                    if cli:
+                        done = self.run_shell(step, env)
+                        checks = [json.loads(row) for row in (root/"identities").read_text().splitlines()]
+                        self.assertEqual(checks, [{"command":"verify", "binaries":str(program.parent),
+                                                   "services":True}] * (2 if plant == "pass" else 1))
+                    else:
+                        body = shell_step(MAIN, step).replace("${{ matrix.partition }}", "4")
+                        done = subprocess.run([*shell_command(MAIN, step), "-c", body], cwd=ROOT,
+                                              env={**os.environ, **env}, text=True, capture_output=True, timeout=30)
+                    self.assertEqual(done.returncode == 0, plant == "pass", done.stderr)
+                    if plant == "stale":
+                        self.assertFalse((root/"args").exists())
+                        continue
+                    argv = (root/"args").read_text().splitlines()
+                    if cli:
+                        self.assertEqual(argv[:5], ["test","-p","blaze-cli","--features","publish"])
+                    else:
+                        self.assertEqual(argv[1:9:2], ["-p"] * 4)
+                        self.assertEqual(argv[2:9:2], ["blaze-cas","blaze-build-script","blaze-proc-macro","blaze-world"])
+                    self.assertEqual(argv[-6:], ["--view","json","--","--run-all","--format","json"])
 
     def test_owner_field_bound_regression_runs_under_blaze_test(self):
         case = "suite::instance_holes::owner_field_bounds_select_only_the_matching_impl"
@@ -345,7 +413,7 @@ class AcceptanceGateTests(unittest.TestCase):
         # workflow does not hard-code every ABI case name in YAML.
         self.assertIn("-p blaze-build", body)
         self.assertIn("blaze test -p blaze-emit", body)
-        self.assertIn("missing executed distributed control", text)
+        self.assertIn("-f .github/scripts/blaze-controls.jq", body)
 
     def test_source_smoke_failure_or_absent_completion_cannot_issue_receipt(self):
         for code, said, identity_code in ((0,"source CLI: every check passed",0),

@@ -181,45 +181,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3 covers emission, tier records and native export. 4–6 cover the store, native
-        # runners, CLI (with publish for the signed-publication tests) and ladder.
-        # 7 covers blaze-sys and blaze-core. r2.py requires all eight job names.
-        partition: [0, 1, 2, 3, 4, 5, 6, 7]
+        # Partition 5 needs the fork's feature selection, so cli-tests runs it with
+        # the verified source compiler. Keep the eight names required by r2.py.
+        partition: [0, 1, 2, 3, 4, 6, 7]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
       - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/blaze-bootstrap
-      - name: configure user namespaces and swap
-        run: |
-          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
-            sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          if [ ! -f /swapfile-blaze ]; then
-            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-            if [ "${avail_gb:-0}" -ge 24 ]; then
-              sudo fallocate -l 16G /swapfile-blaze
-              sudo chmod 600 /swapfile-blaze
-              sudo mkswap /swapfile-blaze
-              sudo swapon /swapfile-blaze
-              sudo sysctl -w vm.swappiness=10
-            fi
-          fi
+      - uses: ./.github/actions/test-host
       - name: package-scoped blaze tests
         run: |
           set -euo pipefail
           if [ "${{ matrix.partition }}" = "0" ]; then
             log="$RUNNER_TEMP/blaze-tests-dist.log"
             timeout -k 30 3000 blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all 2>&1 | tee "$log"
-            for controls in .github/distributed-controls.txt .github/distributed-native-controls.txt; do
-              while IFS= read -r case_name; do
-                [ -n "$case_name" ] || continue
-                grep -Eq "^test ([[:alnum:]_]+::)*$case_name( - should panic)? \.\.\. ok[[:space:]]*$" "$log" \
-                  || { echo "::error::missing executed distributed control: $case_name"; exit 1; }
-              done < "$controls"
-            done
+              --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+            jq -Rne --rawfile required .github/distributed-controls.txt \
+              --rawfile extra .github/distributed-native-controls.txt -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "1" ]; then
             timeout -k 30 3000 blaze test -p blaze-launch-rt \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
@@ -232,11 +212,10 @@ jobs:
           elif [ "${{ matrix.partition }}" = "4" ]; then
             # The store (its deterministic simulation tests and planted-bug controls, rule 43)
             # and the native build-script and proc-macro runners.
+            log="$RUNNER_TEMP/blaze-tests-store.log"
             timeout -k 30 5400 blaze test -p blaze-cas -p blaze-build-script -p blaze-proc-macro -p blaze-world \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all
-          elif [ "${{ matrix.partition }}" = "5" ]; then
-            timeout -k 30 7200 blaze test -p blaze-cli --features publish \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all
+              --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+            jq -Rne --rawfile required .github/store-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "6" ]; then
             timeout -k 30 5400 blaze test -p blaze-ladder \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
@@ -262,16 +241,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/core-evidence"
+          log="$RUNNER_TEMP/core-evidence/tests.log"
           timeout -k 30 5400 blaze test -p blaze-dist -p blaze-dist-local -p blaze-wire -p blaze-serve \
-            --remote-cache https://pkg.ix.dev --stats -- --run-all 2>&1 | tee "$RUNNER_TEMP/core-evidence/tests.log"
-          for controls in .github/distributed-controls.txt .github/distributed-native-controls.txt; do
-            while IFS= read -r case_name; do
-              [ -n "$case_name" ] || continue
-              grep -Eq "^test ([[:alnum:]_]+::)*$case_name( - should panic)? \.\.\. ok[[:space:]]*$" \
-                "$RUNNER_TEMP/core-evidence/tests.log" \
-                || { echo "::error::missing executed library control: $case_name"; exit 1; }
-            done < "$controls"
-          done
+            --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+          jq -Rne --rawfile required .github/distributed-controls.txt \
+            --rawfile extra .github/distributed-native-controls.txt -f .github/scripts/blaze-controls.jq "$log"
       - name: keep evidence
         if: always()
         uses: actions/upload-artifact@v7
@@ -395,6 +369,42 @@ jobs:
             ${{ runner.temp }}/source-binaries/blaze-build.json
             ${{ runner.temp }}/blaze-fs/source-smoke/*.json
           if-no-files-found: warn
+
+  cli-tests:
+    name: blaze workspace tests (5/8)
+    needs: [changes, source-compiler]
+    if: needs.changes.outputs.tier != 'none'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/test-host
+      - uses: actions/download-artifact@v8
+        with:
+          name: source-compiler
+          path: ${{ runner.temp }}/source-package
+      - name: unpack the source compiler and shelf for CLI tests
+        run: |
+          mkdir "$RUNNER_TEMP/source-binaries"
+          tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries"
+          mkdir -p "$HOME/.blaze/v2"
+          tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$HOME/.blaze"
+          ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+      - name: test CLI publication and native inputs with the source compiler
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/source-binaries"
+          export PATH="$bin:$PATH"
+          identity=$(jq -nc --arg bin "$bin" '{command:"verify",binaries:$bin,services:true}')
+          python3 .github/scripts/dist_build_identity.py "$identity"
+          log="$RUNNER_TEMP/blaze-tests-cli.log"
+          timeout -k 30 7200 "$bin/blaze" test -p blaze-cli --features publish \
+            --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+          jq -Rne --rawfile required .github/cli-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
+          python3 .github/scripts/dist_build_identity.py "$identity"
 
   production-acceptance:
     name: source compiler distributed and migration acceptance
@@ -594,7 +604,7 @@ jobs:
 
   ci:
     name: ci
-    needs: [changes, scripts, workflows, lean, blaze-tests, distributed-core, source-compiler, production-acceptance]
+    needs: [changes, scripts, workflows, lean, blaze-tests, cli-tests, distributed-core, source-compiler, production-acceptance]
     if: always()
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
@@ -611,7 +621,7 @@ jobs:
               raise SystemExit(f"unknown acceptance tier: {tier!r}")
           required = ["changes", "scripts", "workflows", "lean", "distributed-core"]
           if tier != "none":
-              required += ["blaze-tests", "source-compiler", "production-acceptance"]
+              required += ["blaze-tests", "cli-tests", "source-compiler", "production-acceptance"]
           missing = [job for job in required if needs.get(job, {}).get("result") != "success"]
           failed = [job for job, value in needs.items() if value.get("result") in ("failure", "cancelled")]
           if missing or failed:
