@@ -65,6 +65,7 @@ use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrRecord, MAX_WORKERS};
 use crate::code_store::HomeCodeStore;
 use crate::compile_stats::{CompileTopStats, format_top_fn_tables};
 use crate::engine_check::{Standing, StoreMapped, check_for_start};
+use crate::engine_dist::prepared::ResultImage;
 use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts, write_start_profile};
 use crate::guarded::format_into;
@@ -1287,13 +1288,13 @@ fn export_program<'f>(
             let routines = maker.as_maker().prepare_routines().map_err(|why| {
                 box_err(ExportCliError::Native { shown: owned_fmt(format_args!("release routines: {why}"), frame, heap.alloc()) }, heap)
             })?;
-            let native = release::run(
+            let prepared = release::prepare(
                 names, closure.as_slice(), &builder, product, native_key.0, picked.bin, &walk,
-                root_count, &ids, outcomes.as_mut_slice(), row_lir_keys.as_slice(), lto_machine,
+                root_count, &ids, outcomes.as_slice(), row_lir_keys.as_slice(), lto_machine,
                 lto_producer, routines, lent, &mut codes, dist,
                 checked_export.as_ref().map(|(_, checked)| checked.context()), existing.as_ref(), frame, heap,
             )?;
-            use crate::engine_dist::prepared::ResultImage;
+            let native = prepared.install(outcomes.as_mut_slice());
             match &native.image {
                 ResultImage::UpToDate { bytes } => {
                     end_procs(cx, &maker_procs, standing.err, "export")?;

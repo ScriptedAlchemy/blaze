@@ -76,7 +76,16 @@ fn accepted_native_grants_require_every_bound_record_from_that_publication() {
             heap,
         )
     };
-    assert!(check(&received, &[]).is_ok());
+    // Every refusal below is `Compile`, carrying `check_publication`'s reason: pin each to its cause.
+    let expect_refusal = |result: Result<(), DistError>, cause: &str| {
+        match bstd::test::expect_err(result) {
+            DistError::Compile { shown } => {
+                assert!(shown.as_str().contains(cause), "expected {cause:?}, got {:?}", shown.as_str())
+            }
+            other => panic!("expected Compile error, got {other:?}"),
+        }
+    };
+    bstd::test::expect_ok(check(&received, &[]));
     for (wrong_output, wrong_recipe) in [
         (Output { symbol: Symbol([91; 32]), ..output }, CodeKey(id)),
         (Output { kind: OutputKind::Thunk, ..output }, CodeKey(id)),
@@ -92,17 +101,17 @@ fn accepted_native_grants_require_every_bound_record_from_that_publication() {
         }), output, CodeKey(id));
         assert!(matches!(result, Err(execute::Error::Receipt { .. })));
     }
-    assert!(check(&received, &side).is_err());
+    expect_refusal(check(&received, &side), "omitted or changed data");
     received.insert(side[0].key, (super::super::KIND_CODE, side[0].bytes));
-    assert!(check(&received, &side).is_ok());
-    assert!(check(&received, &[]).is_err());
+    bstd::test::expect_ok(check(&received, &side));
+    expect_refusal(check(&received, &[]), "contains records outside its grants");
     received.remove(&content);
-    assert!(check(&received, &side).is_err());
+    expect_refusal(check(&received, &side), "requires missing or changed record");
     received.insert(content, (super::super::KIND_CODE, b"another valid pack's value"));
-    assert!(check(&received, &side).is_err());
+    expect_refusal(check(&received, &side), "requires missing or changed record");
     received.insert(content, (super::super::KIND_POINTER, &raw));
-    assert!(check(&received, &side).is_err());
+    expect_refusal(check(&received, &side), "native grants publish immutable code values");
     received.insert(content, (super::super::KIND_CODE, &raw));
     received.remove(&binding);
-    assert!(check(&received, &side).is_err());
+    expect_refusal(check(&received, &side), "omitted");
 }

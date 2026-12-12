@@ -407,7 +407,9 @@ where
         });
         write_unit_plans(dist.report.as_ref().map(|path| path.as_str()), report, wire);
         let units = plans.iter().map(|plan| plan.unit.spec).collect_in(alloc);
-        let checked = request.checked.ok_or(DistError::NoCheckedLeaves)?;
+        let Some(checked) = request.checked else {
+            return Err(DistError::NoCheckedLeaves);
+        };
         let fp = unit_digest_of(
             request.program,
             request.builder,

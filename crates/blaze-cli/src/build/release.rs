@@ -27,6 +27,22 @@ pub(super) struct Placement {
     extra: AVec<'static, (Symbol, CodeKey)>,
 }
 
+/// Only owned replacements leave the planning pass. The captured LIR and datum
+/// views borrow the original walk rows until that pass and its compiler drop.
+pub(super) struct Prepared {
+    placement: Placement,
+    replacements: AVec<'static, (usize, RowOutcome)>,
+}
+
+impl Prepared {
+    pub(super) fn install(self, outcomes: &mut [RowOutcome]) -> Placement {
+        for (at, replacement) in self.replacements {
+            outcomes[at] = replacement;
+        }
+        self.placement
+    }
+}
+
 fn failure(why: fmt::Arguments<'_>, frame: &Frame, heap: &'static Heap) -> CliError {
     box_err(ExportCliError::Native { shown: owned_fmt(why, frame, heap.alloc()) }, heap)
 }
@@ -60,7 +76,7 @@ fn settings(machine: ExportLtoMachine, producer: LtoProducerId, routines: Option
 }
 
 #[expect(clippy::too_many_arguments, reason = "release joins the finished walk, compiler inputs, local store and optional coordinator")]
-pub(super) fn run<D: Driver>(
+pub(super) fn prepare<D: Driver>(
     names: NamesRecords<'_>,
     closure: &[CrateAt],
     builder: &Builder,
@@ -70,7 +86,7 @@ pub(super) fn run<D: Driver>(
     walk: &Walk<'_>,
     root_count: usize,
     ids: &crate::run_ids::RunIds<'_>,
-    outcomes: &mut [RowOutcome],
+    outcomes: &[RowOutcome],
     row_lir_keys: &[Option<[u8; 32]>],
     machine: ExportLtoMachine,
     producer: LtoProducerId,
@@ -82,7 +98,7 @@ pub(super) fn run<D: Driver>(
     existing: Option<&OutputImage>,
     frame: &Frame,
     heap: &'static Heap,
-) -> Result<Placement, CliError> {
+) -> Result<Prepared, CliError> {
     let alloc = heap.alloc();
     let fail = |why: fmt::Arguments<'_>| failure(why, frame, heap);
     if outcomes.len() != walk.len() || root_count > walk.len() {
@@ -149,7 +165,7 @@ pub(super) fn run<D: Driver>(
     }).map_err(|why| box_err(ExportCliError::Dist(why), heap))?;
     let mut extra = Vec::new_in(alloc);
     if matches!(image, ResultImage::UpToDate { .. }) {
-        return Ok(Placement { image, extra });
+        return Ok(Prepared { placement: Placement { image, extra }, replacements: Vec::new_in(alloc) });
     }
     let mut bindings = Vec::new_in(alloc);
     for (_, task) in work.tasks() {
@@ -185,12 +201,7 @@ pub(super) fn run<D: Driver>(
     if replacements.len() != functions.len() {
         return Err(fail(format_args!("incomplete release bindings for {program}")));
     }
-    // Only now can unkeyed stubs and their borrowed vtable slices be released.
-    drop(rows);
-    for (at, replacement) in replacements {
-        outcomes[at] = replacement;
-    }
-    Ok(Placement { image, extra })
+    Ok(Prepared { placement: Placement { image, extra }, replacements })
 }
 
 pub(super) fn machine_bytes<'a>(
