@@ -4946,3 +4946,104 @@ fn root_reach_bloom_and_replaced_index_hints_preserve_exact_touches_across_reope
     let res = store.commit_with(&[]).expect("commit resurrection");
     assert_eq!(store.core().segment_touched(dead_seg_id).expect("dead seg"), res.generation, "bogus unrooted hint must never suppress touching a dead segment");
 }
+
+blaze_sim::plants! {
+    enum RefreshPlant breaks RefreshFailure {
+        None,
+        SkipRefresh => RefreshFailure::PeerInvisible,
+    }
+}
+
+#[derive(Debug)]
+enum RefreshFailure {
+    PeerInvisible,
+}
+
+impl core::fmt::Display for RefreshFailure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the waiting handle cannot see the peer's committed record")
+    }
+}
+
+/// Two handles use the same simulated disk through the command's directory driver.
+/// Keep a mapped slice and a staged root alive across the peer's publication.
+fn run_refresh_peer_case(tape: &Tape, plant: RefreshPlant) -> Result<(), blaze_sim::Broken<RefreshFailure>> {
+    use super::lent::Lent;
+    let root = test_root();
+    let io = bstd::io::Io::sim(tape.next_u64("peer refresh disk"));
+    let directory = io.need_fs().expect("filesystem").root();
+    let folder = bstd::path::Path::new("plain").expect("store folder");
+    let open = |nonce, boot| {
+        let driver = directory.lend(&folder);
+        let config = cfg(nonce, boot, true, &root);
+        assert_eq!(driver.dir(), &config.dir);
+        Lent::new(Driven::with(driver, Path::new("/sim"), config, &root).expect("open store"), &root)
+    };
+    let base = key(411_001);
+    let peer = key(411_002);
+    let pending = key(411_003);
+    let writer = open(1, 1);
+    writer.put(&base, Namespace::LOCAL, TAG, b"base").expect("base record");
+    writer.commit().expect("base generation");
+
+    let reader = open(2, 1);
+    if tape.coin("eager reader") {
+        reader.map_all().expect("map base generation");
+    }
+    let lent = reader.get(&base).expect("base read").expect("base record");
+    assert!(!lent.own);
+    assert_eq!(lent.bytes, b"base");
+    reader.put(&pending, Namespace::LOCAL, TAG, b"pending").expect("stage pending record");
+    let name = "refresh-preserves-pending-root";
+    let pending_root = reader.root_for(name, &[pending], super::core::ROOT_LIFE_NS).expect("stage pending root");
+    assert!(reader.has_pending_roots());
+    assert_eq!(reader.generation(), 1);
+
+    writer.put(&peer, Namespace::LOCAL, TAG, b"peer").expect("peer record");
+    writer.commit().expect("peer generation");
+    assert_eq!(reader.head_generation_on_disk().expect("peer head"), 2);
+    assert!(reader.get(&peer).expect("stale probe").is_none());
+    assert_eq!(lent.bytes, b"base");
+
+    if matches!(plant, RefreshPlant::None) {
+        reader.refresh_from_peer().expect("refresh the original reader");
+    }
+    assert_eq!(lent.bytes, b"base");
+    assert_eq!(reader.get(&base).expect("base lookup").expect("base survived").bytes, b"base");
+    assert!(reader.has_pending_roots());
+    let own = reader.get(&pending).expect("pending lookup").expect("pending record survived");
+    assert!(own.own);
+    assert_eq!(own.bytes, b"pending");
+    let Some(visible) = reader.get(&peer).expect("peer lookup") else {
+        assert_eq!(reader.generation(), 1);
+        return Err(blaze_sim::Broken::Oracle(RefreshFailure::PeerInvisible));
+    };
+    assert_eq!(reader.generation(), 2);
+    assert!(!visible.own, "peer bytes must come from a committed segment");
+    assert_eq!(visible.bytes, b"peer");
+    let mapped = reader.mapped_of_named();
+    reader.refresh_from_peer().expect("refresh an unchanged head");
+    assert_eq!(reader.mapped_of_named(), mapped);
+    assert_eq!(reader.generation(), 2);
+    assert_eq!(reader.get(&peer).expect("repeat lookup").expect("peer remains").bytes, visible.bytes);
+    reader.commit().expect("commit the pending root");
+    assert_eq!(lent.bytes, b"base");
+    assert_eq!(visible.bytes, b"peer");
+
+    assert!(io.crash());
+    let reopened = open(3, 2);
+    assert_eq!(reopened.root_named(name), Some(pending_root));
+    assert_eq!(reopened.get(&pending).expect("committed lookup").expect("pending record published").bytes, b"pending");
+    assert_eq!(reopened.get(&peer).expect("peer lookup").expect("peer record retained").bytes, b"peer");
+    Ok(())
+}
+
+#[test]
+fn lent_refresh_from_peer_reads_verified_record_on_original_handle() {
+    blaze_sim::check(SimConfig::cases(16), |tape| run_refresh_peer_case(tape, RefreshPlant::None));
+}
+
+#[test]
+fn the_refresh_oracle_catches_a_reader_that_skips_refresh() {
+    blaze_sim::controls(SimConfig::cases(8), run_refresh_peer_case);
+}
