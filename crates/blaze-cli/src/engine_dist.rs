@@ -946,19 +946,22 @@ impl OutputImage {
         (blaze_cas::Key(ContentId::of("blaze distributed output receipt 1", &record)), record)
     }
 
-    pub(crate) fn kept<D: Driver>(
-        &self,
+    /// Dev and native release both consult the borrowed output observed before placement.
+    /// A receipt in the store alone cannot establish that the file is still present.
+    pub(crate) fn reusable_bytes<D: Driver>(
+        existing: Option<&Self>,
         inputs: Digest,
         lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     ) -> Result<Option<usize>, DistError> {
-        let (key, record) = self.receipt(inputs);
+        let Some(image) = existing else { return Ok(None) };
+        let (key, record) = image.receipt(inputs);
         let Some(held) = lent.get(&key).map_err(DistError::OutputReceipt)? else {
             return Ok(None);
         };
         if !blaze_keyed::kind::ReservedTag::Drive.is(held.tag) || held.bytes != record {
             return Err(DistError::BadOutputReceipt);
         }
-        Ok(Some(self.len))
+        Ok(Some(image.len))
     }
 
     pub(crate) fn keep<D: Driver>(

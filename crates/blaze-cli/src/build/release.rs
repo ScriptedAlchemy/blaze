@@ -159,9 +159,8 @@ pub(super) fn prepare<D: Driver>(
     let request = prepared::Request {
         names, closure, builder, product, native_image, compiler, checked, program, walk, rows: &rows, heap,
     };
-    let image = prepared::run(&request, &work, &mut backend, codes, dist, |inputs| match existing {
-        Some(image) => image.kept(inputs, lent),
-        None => Ok(None),
+    let image = prepared::run(&request, &work, &mut backend, codes, dist, |inputs| {
+        OutputImage::reusable_bytes(existing, inputs, lent)
     }).map_err(|why| box_err(ExportCliError::Dist(why), heap))?;
     let mut extra = Vec::new_in(alloc);
     if matches!(image, ResultImage::UpToDate { .. }) {

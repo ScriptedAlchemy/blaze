@@ -116,14 +116,18 @@ fn distributed_reuse_requires_both_the_checked_inputs_and_the_exact_executable()
     let inputs = [1; 32];
     let image = OutputImage::of(b"first");
     let home = open_home(Sim::new(208, Faults::default()), 1);
-    assert_eq!(image.kept(inputs, &home).unwrap(), None);
+    assert_eq!(bstd::test::expect_ok(OutputImage::reusable_bytes(Some(&image), inputs, &home)), None);
     image.keep(inputs, &home).expect("keep receipt");
     after_answer(&test_cx(), &home, 0).expect("commit");
     let next = open_home(home.into_store().into_driver(), 2);
-    assert_eq!(image.kept(inputs, &next).unwrap(), Some(5));
-    assert_eq!(image.kept([2; 32], &next).unwrap(), None);
-    assert_eq!(OutputImage::of(b"other").kept(inputs, &next).unwrap(), None);
-    assert_eq!(OutputImage::of(b"first").kept(inputs, &next).unwrap(), Some(5));
+    let reuse = |existing: Option<&OutputImage>, checked| {
+        bstd::test::expect_ok(OutputImage::reusable_bytes(existing, checked, &next))
+    };
+    assert_eq!(reuse(Some(&image), inputs), Some(5));
+    assert_eq!(reuse(None, inputs), None, "a receipt outlived the executable");
+    assert_eq!(reuse(Some(&image), [2; 32]), None);
+    assert_eq!(reuse(Some(&OutputImage::of(b"other")), inputs), None);
+    assert_eq!(reuse(Some(&OutputImage::of(b"first")), inputs), Some(5));
 }
 
 #[test]

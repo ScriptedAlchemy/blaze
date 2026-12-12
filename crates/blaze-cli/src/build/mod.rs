@@ -1010,10 +1010,7 @@ fn export_program<'f>(
             native_key,
             checked.context(),
             false,
-            |inputs| match existing {
-                Some(image) => image.kept(inputs, lent),
-                None => Ok(None),
-            },
+            |inputs| crate::engine_dist::OutputImage::reusable_bytes(existing.as_ref(), inputs, lent),
             reach_dump,
             alloc,
             frame,
