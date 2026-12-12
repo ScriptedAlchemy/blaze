@@ -200,6 +200,8 @@ pub enum FsError {
     NotFound { path: FileName },
     LimitExceeded { requested: u64, max: u64 },
     NoSpace { path: FileName },
+    /// Cleanup requested removal from a backend without a remove operation.
+    RemoveUnsupported { path: FileName },
     StaleHandle(HandleError),
     Io { path: Option<FileName>, message: ErrMessage },
 }
@@ -212,6 +214,10 @@ impl fmt::Display for FsError {
                 write!(f, "length {requested} exceeds cap {max}")
             }
             FsError::NoSpace { path } => write!(f, "no space left writing {path}"),
+            FsError::RemoveUnsupported { path } => {
+                f.write_str("DirectFsBackend does not implement remove for ")?;
+                f.write_str(path.as_str())
+            }
             FsError::StaleHandle(e) => write!(f, "stale handle: {e}"),
             FsError::Io { path: Some(p), message } => write!(f, "io error on {p}: {message}"),
             FsError::Io { path: None, message } => write!(f, "io error: {message}"),
@@ -590,13 +596,12 @@ impl<'io> Request for Remove<'io> {
 }
 
 impl Remove<'_> {
-    /// Ends this linear request unperformed, for a handler that cannot remove files: the path
-    /// it named comes back, so the handler's refusal names the file.
+    /// Consume an unsupported request and keep its original path in the refusal.
     #[blaze::consumes]
     #[inline]
-    pub fn refuse(self) -> FileName {
+    pub fn refuse_unsupported(self) -> FsError {
         let Self { dir: _, path } = self;
-        path
+        FsError::RemoveUnsupported { path }
     }
 }
 

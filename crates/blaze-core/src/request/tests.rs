@@ -1627,6 +1627,8 @@ fn direct_fs_handler_commits_chained_write_flush_without_effect_enum_bridge() {
     with_brand(|brand| {
         let mut handler = DirectFsHandler::new(&mut fs, TaskId(401), brand, h.alloc());
         let root = handler.root();
+        let cleanup = root.remove(tmp.clone()).refuse_unsupported();
+        assert!(matches!(cleanup, FsError::RemoveUnsupported { path } if path == tmp));
 
         let file = handler
             .perform(

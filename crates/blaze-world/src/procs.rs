@@ -7,6 +7,7 @@
 /// The files a macro called in a crate is shown: that crate's own package, whoever it is.
 pub mod files;
 
+use core::fmt::Display;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
@@ -115,7 +116,7 @@ impl MacroIdentity {
     }
 }
 
-/// The git folders the store's modules were built from, by `name version`: read from the
+/// The git folders the store's modules were built from, by `name version commit`: read from the
 /// module store's `identity` files (the lock does not name a git package's folder).
 pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsError> {
     let listing = modules.join("proc-macro/modules");
@@ -139,10 +140,7 @@ pub fn git_folders(modules: &Path) -> Result<BTreeMap<String, String>, ProcsErro
         {
             let key = std::format!("{name} {version} {commit}");
             if git_folders.insert(key, folder.to_string()).is_some_and(|prior| prior != folder) {
-                return Err(ProcsError::Store {
-                    at: entry.path(),
-                    error: std::io::Error::new(std::io::ErrorKind::InvalidData, "conflicting git folders for a locked proc-macro revision"),
-                });
+                return Err(ProcsError::ConflictingGitFolders { at: entry.path() });
             }
         }
     }
@@ -282,14 +280,20 @@ pub enum Unregistered {
 pub enum ProcsError {
     /// The module store's `proc-macro/modules` folder could not be listed.
     Store { at: PathBuf, error: std::io::Error },
+    /// Two stored identities disagree about the folder for the same package and revision.
+    ConflictingGitFolders { at: PathBuf },
     /// A path macro crate's files could not be read for its identity.
     Files { at: PathBuf, error: ModuleError },
 }
 
-impl core::fmt::Display for ProcsError {
+impl Display for ProcsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             ProcsError::Store { at, error } => write!(f, "the module store at {}: {error}", at.display()),
+            ProcsError::ConflictingGitFolders { at } => {
+                f.write_str("conflicting git folders for a locked proc-macro revision at ")?;
+                Display::fmt(&at.display(), f)
+            }
             ProcsError::Files { at, error } => write!(f, "the macro crate's files at {}: {error}", at.display()),
         }
     }

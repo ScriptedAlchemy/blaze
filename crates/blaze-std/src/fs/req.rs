@@ -673,15 +673,7 @@ impl<'io, 'a, 'b, 'h, B: DirectFsBackend> blaze_machine::Handler<FsRequest<'io, 
                     Perform::Stopped(s) => Perform::Stopped(s),
                 })
             }),
-            FsRequest::Remove(req) => Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(
-                FsError::Io {
-                    path: Some(req.refuse()),
-                    // alloc: error path when a direct backend lacks `remove`.
-                    message: alloc::string::String::from(
-                        "DirectFsBackend does not implement remove",
-                    ),
-                },
-            ))))),
+            FsRequest::Remove(req) => Ok(deliver(Perform::Answered(FsAnswer::Removed(Err(req.refuse_unsupported()))))),
             _ => unreachable!(
                 "AtomicPublishMachine only emits OpenWrite/WriteFrom/Flush/Close/RenameFlushed/SyncDir/Remove"
             ),

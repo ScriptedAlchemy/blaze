@@ -180,13 +180,19 @@ fn embedded_slot() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) }
 }
 
-fn embedded_config<'a>(exe: &Path, slot: &'a [u8]) -> Result<Option<&'a [u8]>, String> {
-    decode_patched_slot(slot).map_err(|why| match why {
-        StubSlotError::TruncatedHeader => format!("{} has a truncated embedded stub header", exe.display()),
-        StubSlotError::LengthOutOfRange => format!("{} has an out-of-range embedded stub length", exe.display()),
-        StubSlotError::InvalidLength(len) => format!("{} has an invalid embedded stub length ({len})", exe.display()),
-        StubSlotError::TruncatedPayload => format!("{} has an unreadable embedded stub payload", exe.display()),
-    })
+fn stop_stub_slot(exe: &Path, why: StubSlotError) -> ! {
+    let mut text = blaze_own::FixedString::<8192>::new();
+    text.show(blaze_own::OsStr::from_bytes(exe.as_os_str().as_bytes()));
+    match why {
+        StubSlotError::TruncatedHeader => text.str(" has a truncated embedded stub header"),
+        StubSlotError::LengthOutOfRange => text.str(" has an out-of-range embedded stub length"),
+        StubSlotError::InvalidLength(len) => text.str(" has an invalid embedded stub length (").int(len).str(")"),
+        StubSlotError::TruncatedPayload => text.str(" has an unreadable embedded stub payload"),
+    };
+    match text.text() {
+        Ok(message) => stop(CANNOT_RUN, message),
+        Err(blaze_own::Overflow { .. }) => stop(CANNOT_RUN, "embedded stub diagnostic exceeds the text limit"),
+    }
 }
 
 fn parse_owner_field(label: &str, raw: &str) -> Result<(u32, u32), String> {
@@ -1036,12 +1042,14 @@ fn ensure_viewer_and_open_explore(
         }
     }
     if active == Some(0) {
+        let local;
         let url = if std::env::var_os("BLAZE_EXPLORE_LOCAL").is_some() {
-            format!("http://127.0.0.1:{}/explore", cfg.port)
+            local = format!("http://127.0.0.1:{}/explore", cfg.port);
+            local.as_str()
         } else {
-            String::from(blaze_launch_rt::viewer::DEFAULT_EXPLORE_URL)
+            blaze_launch_rt::viewer::DEFAULT_EXPLORE_URL
         };
-        let _ = blaze_launch_rt::viewer::open_browser_url(&url);
+        let _ = blaze_launch_rt::viewer::open_browser_url(url);
     }
     std::process::exit(0);
 }
@@ -1275,9 +1283,9 @@ pub(crate) fn main() {
         run_mode(fd, &exe, os, shared);
     }
     // A patched stub forwards user flags such as --viewer to the program.
-    let embedded = match embedded_config(&exe, embedded_slot()) {
+    let embedded = match decode_patched_slot(embedded_slot()) {
         Ok(config) => config,
-        Err(why) => stop(CANNOT_RUN, &why),
+        Err(why) => stop_stub_slot(&exe, why),
     };
     if embedded.is_none() {
         let mut args = std::env::args();
@@ -1484,7 +1492,7 @@ pub(crate) fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Path, embedded_config, sidecar};
+    use super::{Path, decode_patched_slot, sidecar};
     use blaze_launch::{STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE};
 
     /// Patch a private copy. The process's real embedded slot remains immutable at runtime.
@@ -1502,12 +1510,12 @@ mod tests {
         let exe = Path::new("/nonexistent/blaze-stub");
         let mut slot = [0u8; STUB_SLOT_SIZE];
         patch(&mut slot, STUB_SLOT_MAGIC, b"mode=run\n");
-        let current = embedded_config(exe, &slot).expect("current header");
+        let current = decode_patched_slot(&slot).expect("current header");
         assert!(current.is_some(), "CONTROL: the current magic is a patched stub");
         let said = sidecar(exe, current).err().expect("the payload has no socket");
         assert!(said.contains("has no `socket`"), "CONTROL: the current magic's payload is read: {said}");
         patch(&mut slot, b"BLAZE_STUB_SLOT1", b"mode=run\n");
-        let previous = embedded_config(exe, &slot).expect("previous header");
+        let previous = decode_patched_slot(&slot).expect("previous header");
         assert!(previous.is_none(), "the previous magic is no patched stub");
         let said = sidecar(exe, previous).err().expect("no sidecar beside the exe");
         assert!(said.contains("sidecar") && said.contains("does not read"), "the previous magic's slot is ignored for the sidecar: {said}");
