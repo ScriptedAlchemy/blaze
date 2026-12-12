@@ -713,18 +713,38 @@ def capture_profile(root: Path, log: CommandLog, label: str) -> None:
     for name in ("profile.txt", "start.txt"):
         source = root / ".blaze" / name
         if source.is_file() and not source.is_symlink():
-            shutil.copy2(source, log.directory / f"{label}-{name}")
+            shutil.copy2(source, log.directory / f"{log.count:03d}-{label}-{name}")
+
+
+def check_export_heads(profile: Path, label: str) -> None:
+    """A successful export must account for every freeze in its own start profile."""
+    require(profile.is_file() and not profile.is_symlink(), f"{label}: missing fresh export profile")
+    text = profile.read_text()
+    counts = re.findall(r"^export +heads: \d+ taken, \d+ lowered, \d+ lowered for constants, \d+ attempts$", text, re.MULTILINE)
+    published = re.findall(
+        r"^export +head publication: (\d+) frozen, (\d+) put, (\d+) duplicate; "
+        r"(\d+) local, (\d+) open, (\d+) unlisted, (\d+) without names; \d+ retained, \d+ past root cap$",
+        text, re.MULTILINE,
+    )
+    require(len(counts) == len(published) == 1, f"{label}: expected one export head and publication report")
+    frozen, *outcomes = map(int, published[0])
+    require(frozen == sum(outcomes), f"{label}: publication did not account for all {frozen} frozen heads")
 
 
 def export_one(given: Input, root: Path, env: dict[str, str], log: CommandLog,
                package: str, binary: str | None, output: Path, extra: list[str], label: str,
                library: bool = False) -> tuple[dict, dict[str, int] | None]:
+    # A previous library or replay in this scratch project cannot witness this command.
+    profile = root / ".blaze" / "start.txt"
+    require(not profile.parent.is_symlink(), f"{label}: symlinked checkout state")
+    profile.unlink(missing_ok=True)
     record = log(export_args(given, package, binary, output, extra, library), root, env,
                  given.timeout, label)
     capture_profile(root, log, label)
     stats = None
     if not record["timed_out"] and record["returncode"] == 0:
         stats = parse_export_stats(record)
+        check_export_heads(profile, label)
     return record, stats
 
 

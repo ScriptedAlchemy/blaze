@@ -843,6 +843,15 @@ os._exit(0)
                         compiled = int(not replay or plant == ("compiled-library" if library else "compiled-program"))
                         if not replay or plant != "no-stats":
                             stderr = f"export stats: compiled={compiled} cached={int(replay and plant != 'zero-hits')}\n"
+                        if not (replay and not library and plant == "stale-profile"):
+                            profile = cwd / ".blaze" / "start.txt"
+                            profile.parent.mkdir(exist_ok=True)
+                            frozen = 4 if replay and plant == "lost-freeze" else 3
+                            profile.write_text(
+                                "export       heads: 1 taken, 3 lowered, 0 lowered for constants, 4 attempts\n"
+                                f"export       head publication: {frozen} frozen, 1 put, 0 duplicate; "
+                                "1 local, 1 open, 0 unlisted, 0 without names; 1 retained, 0 past root cap\n"
+                            )
                     else:
                         executions.append(Path(argv[0]))
                         stdout = "12\n"
@@ -861,7 +870,7 @@ os._exit(0)
                     self.assertNotEqual(executions[0], executions[1])
 
         for plant in (None, "missing-library", "missing-program", "library-bytes", "extra", "compiled-library",
-                      "compiled-program", "zero-hits", "no-stats", "repeated"):
+                      "compiled-program", "zero-hits", "no-stats", "stale-profile", "lost-freeze", "repeated"):
             check_replay(plant)
 
 
