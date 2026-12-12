@@ -212,6 +212,11 @@ fn world_from(options: WorldOptions<'_>) -> World {
     }
 }
 
+// A cold JIT can pause either side of a compiler gate before its first
+// message. Supervise those channels with the real operation budget. Protocol
+// time still advances only when the fixture drives the connector.
+const AGENT_LIMIT: Duration = Duration::from_secs(120);
+
 fn config(world: &World, blobs: &Blobs) -> agent::Config<DrivenConnector> {
     let alloc = blobs.alloc;
     agent::Config {
@@ -223,7 +228,7 @@ fn config(world: &World, blobs: &Blobs) -> agent::Config<DrivenConnector> {
         local: LocalPolicy::Never,
         namespace: Namespace::Main,
         source: [0; 32],
-        deadline: Duration::from_secs(120),
+        deadline: AGENT_LIMIT,
         holder: HolderConfig { heartbeat_ms: 50, retry_ms: 500, idle_ms: 5 },
         poll: Duration::from_millis(5),
     }
@@ -865,7 +870,7 @@ impl Granted for Holding {
         let alloc = self.alloc;
         if let Some(entered) = self.entered.take() {
             entered.send(()).unwrap();
-            self.release.take().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+            self.release.take().unwrap().recv_timeout(AGENT_LIMIT).expect("test releases the held compiler");
         }
         let mut values = Vec::with_capacity_in(names.len(), alloc);
         let mut emissions = Vec::with_capacity_in(names.len(), alloc);
@@ -929,13 +934,16 @@ fn a_cancelled_helper_releases_its_slot_only_after_its_compiler_stops() {
     scope(alloc, |s| {
         let (world, original, next) = (&world, &original, &next);
         let (never, cancelled) = (&never, &cancelled);
+        // Release all gates on an assertion failure before scope joins the workers.
+        let _gates = (ReleaseCompiler(&release_lead), ReleaseCompiler(&release_helper), ReleaseCompiler(&release_next));
+        let _cancel = CancelAgent(cancelled);
         let leading = s
             .spawn(move || {
                 agent::run(&config(world, &world.blobs), original, &mut lead, never)
                     .unwrap()
             })
             .unwrap();
-        lead_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        lead_waiting.recv_timeout(AGENT_LIMIT).expect("lead entered the first compile callback");
         let helping = s
             .spawn(move || {
                 agent::run(
@@ -946,7 +954,7 @@ fn a_cancelled_helper_releases_its_slot_only_after_its_compiler_stops() {
                 )
             })
             .unwrap();
-        helper_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        helper_waiting.recv_timeout(AGENT_LIMIT).expect("helper entered before cancellation");
         cancelled.store(true, Ordering::Release);
         let queued = observer_subscribes(&mut observer, next, alloc);
         let Answer::Claimed(claim) = observer
@@ -981,7 +989,7 @@ fn a_cancelled_helper_releases_its_slot_only_after_its_compiler_stops() {
             .unwrap();
         // The lead remains held until the next compiler actually enters. Its entry proves
         // that helper retirement and the exact ACK made the second builder available.
-        let entered = next_waiting.recv_timeout(Duration::from_secs(20));
+        let entered = next_waiting.recv_timeout(AGENT_LIMIT);
         // Release both gates before reporting a failed observation, so unwinding cannot
         // strand a compiler behind this test's own gate.
         let lead_released = release_lead.send(());
@@ -1017,6 +1025,8 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
     scope(alloc, |s| {
         let (world, original, occupied) = (&world, &original, &occupied);
         let (cancel_lead, cancel_helper, never) = (&cancel_lead, &cancel_helper, &never);
+        let _gates = (ReleaseCompiler(&release_lead), ReleaseCompiler(&release_helper), ReleaseCompiler(&release_occupied));
+        let _cancel = (CancelAgent(cancel_lead), CancelAgent(cancel_helper));
         let leading = s
             .spawn(move || {
                 agent::run(
@@ -1027,7 +1037,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
                 )
             })
             .unwrap();
-        lead_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        lead_waiting.recv_timeout(AGENT_LIMIT).expect("lead entered before promotion");
         let helping = s
             .spawn(move || {
                 agent::run(
@@ -1038,7 +1048,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
                 )
             })
             .unwrap();
-        helper_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        helper_waiting.recv_timeout(AGENT_LIMIT).expect("helper entered before promotion");
 
         cancel_lead.store(true, Ordering::Release);
         release_lead.send(()).unwrap();
@@ -1063,7 +1073,7 @@ fn cancellation_before_observing_promotion_retires_the_owned_current_slot() {
                 .unwrap()
             })
             .unwrap();
-        occupied_waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        occupied_waiting.recv_timeout(AGENT_LIMIT).expect("the other compiler occupied its slot");
         let queued = observer_subscribes(&mut observer, &next, alloc);
         let Answer::Claimed(claim) = observer
             .call(Command::Claim(blaze_dist_local::protocol::Claim {
@@ -1408,9 +1418,9 @@ fn an_agent_that_waits_asks_in_one_session_however_often() {
         let running = s.spawn(|| agent::run(&cfg, &unit, &mut compiler, &cancelled)).unwrap();
         let release_guard = ReleaseCompiler(&release);
         let cancel = CancelAgent(&cancelled);
-        waiting.recv_timeout(Duration::from_secs(20)).unwrap();
+        waiting.recv_timeout(AGENT_LIMIT).expect("compiler entered before repeated polls");
         let before_polls = world.connector.transactions().len();
-        let observe = Observe::new(&world, Duration::from_secs(20));
+        let observe = Observe::new(&world, AGENT_LIMIT);
         let polled = observe.until("multiple pending polls on one live session", |transactions| {
             let mut sessions = BTreeMap::new_in(alloc);
             for transaction in transactions.get(before_polls..).unwrap() {
