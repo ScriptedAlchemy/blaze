@@ -361,6 +361,32 @@ class AcceptanceGateTests(unittest.TestCase):
                 output=root/"output"
                 self.assertEqual(output.read_text() if output.exists() else "", "accepted=true\n" if wanted else "")
 
+    def test_source_shelf_is_portable_between_runners(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            producer = root / "producer"
+            consumer = root / "consumer"
+            producer.mkdir()
+            consumer.mkdir()
+            shelf = producer / ".blaze/toolchain"
+            shelf.mkdir(parents=True)
+            (shelf / "pin").write_bytes(b"source bytes")
+            (producer / ".blaze/v2").mkdir()
+            (producer / ".blaze/v2/toolchain").symlink_to(shelf, target_is_directory=True)
+            package = consumer / "source-package"
+            (package / "source-binaries").mkdir(parents=True)
+            (package / "source-binaries/blaze").write_bytes(b"CLI")
+            done = self.run_shell("package the exact source binaries and toolchain",
+                                  {"HOME": str(producer), "RUNNER_TEMP": str(package)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            producer.rename(root / "offline")
+            done = self.run_shell("verify the source compiler handoff",
+                                  {**self.fixture(consumer), "HOME": str(consumer)})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            for path in (consumer / ".blaze/v2/toolchain", consumer / "source-shelf/toolchain"):
+                self.assertFalse(path.is_symlink(), path)
+                self.assertEqual((path / "pin").read_bytes(), b"source bytes")
+
     def test_fault_profiles_both_run_and_preserve_the_first_failure(self):
         for dev, release in ((0, 0), (19, 0), (0, 23), (19, 23)):
             with self.subTest(dev=dev, release=release), tempfile.TemporaryDirectory() as directory:
@@ -482,6 +508,60 @@ class WorkerBridgeTests(unittest.TestCase):
 
 
 class CompilerWorkflowWiringTests(unittest.TestCase):
+    def test_every_selected_script_job_has_a_complete_binary_list(self):
+        for workflow in (MAIN, MAIN.with_name("release.yaml")):
+            jobs = [line.strip().split()[1] for line in workflow.read_text().splitlines()
+                    if line.strip().startswith("job: ")]
+            self.assertTrue(jobs)
+            for job in set(jobs):
+                with self.subTest(workflow=workflow.name, job=job):
+                    done = subprocess.run([".github/actions/script/bins.sh", job], cwd=ROOT,
+                                          text=True, capture_output=True, timeout=15)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertTrue(done.stdout.strip())
+                    for line in done.stdout.splitlines():
+                        self.assertEqual(len(line.split()), 3, line)
+
+    def test_bootstrap_publishes_only_the_installed_identity(self):
+        action = ROOT / ".github/actions/blaze-bootstrap/action.yml"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installer = root / "install.sh"
+            installer.write_text(
+                '#!/bin/sh\n'
+                'printf "BLAZE_BOOTSTRAP_VERSION=0.1.2\\nBLAZE_BOOTSTRAP_SHA256=verified\\n" >> "$GITHUB_ENV"\n')
+            installer.chmod(0o700)
+            env = dict(PATH=os.environ["PATH"], GITHUB_ACTION_PATH=directory,
+                       MANIFEST_PATH="fixture", GITHUB_ENV=str(root / "env"),
+                       GITHUB_OUTPUT=str(root / "output"))
+            # GitHub applies GITHUB_ENV only between steps, in fresh shells.
+            for name in ("install pinned blaze", "publish bootstrap identity"):
+                done = subprocess.run([*shell_command(action, name), "-c", shell_step(action, name)],
+                                      cwd=root, env=env, text=True, capture_output=True, timeout=15)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                env.update(line.split("=", 1) for line in (root / "env").read_text().splitlines())
+            self.assertEqual((root / "output").read_text().splitlines(), ["version=0.1.2", "sha256=verified"])
+
+    def test_native_codegen_partition_runs_all_three_packages_and_propagates_failure(self):
+        name = "package-scoped blaze tests"
+        body = shell_step(MAIN, name).replace("${{ matrix.partition }}", "3")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            blaze = root / "blaze"
+            blaze.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> argv\nexit "$TEST_EXIT"\n')
+            blaze.chmod(0o700)
+            for code in (0, 23):
+                with self.subTest(code=code):
+                    (root / "argv").write_text("")
+                    env = dict(PATH=directory + os.pathsep + os.environ["PATH"], TEST_EXIT=str(code))
+                    done = subprocess.run([*shell_command(MAIN, name), "-c", body], cwd=root, env=env,
+                                          text=True, capture_output=True, timeout=15)
+                    self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                    self.assertEqual((root / "argv").read_text().splitlines(), [
+                        "test", "-p", "blaze-emit", "-p", "blaze-tier", "-p", "blaze-export",
+                        "--remote-cache", "https://pkg.ix.dev", "--stats", "--", "--run-all",
+                    ])
+
     def fixture(self, root, *, fail="", code=0):
         (root / "bin").mkdir()
         (root / "pins").mkdir()
@@ -537,6 +617,30 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
                                       env=env, text=True, capture_output=True, timeout=15)
                 self.assertEqual(done.returncode, code, done.stdout + done.stderr)
                 self.assertEqual(self.trace(root), [["build.sh", env["SCRIPT_DIR"], env["SCRIPT_KEY"], "scripts"]])
+
+    def test_script_cache_accepts_produced_multicall_names_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "scripts"
+            blaze = root / "blaze"
+            blaze.write_text(
+                '#!/bin/sh\n'
+                'while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done\n'
+                '[ "$1" = -o ] || exit 1\n'
+                'printf "fixture" > "$2" && chmod 755 "$2"\n')
+            blaze.chmod(0o700)
+            env = dict(PATH=directory + os.pathsep + os.environ["PATH"])
+            def run(script):
+                return subprocess.run([".github/actions/script/" + script, str(output), "key", "scripts"],
+                                      env=env, cwd=ROOT, capture_output=True, text=True, timeout=15)
+            built = run("build.sh")
+            self.assertEqual(built.returncode, 0, built.stderr)
+            hit = run("check.sh")
+            self.assertEqual(hit.returncode, 0, hit.stderr)
+            gate = output / "gate"
+            gate.unlink()
+            gate.symlink_to("blaze-scripts")
+            self.assertNotEqual(run("check.sh").returncode, 0)
 
 
 if __name__ == "__main__":

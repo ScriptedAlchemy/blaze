@@ -17,12 +17,17 @@ outputs:
 runs:
   using: composite
   steps:
-    - id: install
+    - name: install pinned blaze
       shell: bash
       env:
         MANIFEST_PATH: ${{ inputs.manifest-path }}
       run: |
         set -euo pipefail
         "$GITHUB_ACTION_PATH/install.sh" "$MANIFEST_PATH"
+    - name: publish bootstrap identity
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
         echo "version=$BLAZE_BOOTSTRAP_VERSION" >> "$GITHUB_OUTPUT"
         echo "sha256=$BLAZE_BOOTSTRAP_SHA256" >> "$GITHUB_OUTPUT"

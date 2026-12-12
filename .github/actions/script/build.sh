@@ -8,8 +8,9 @@ die() { echo "::error::$*" >&2; echo "build.sh: $*" >&2; exit 1; }
 dir=$1 key=$2 job=$3
 
 command -v blaze >/dev/null 2>&1 || die "no blaze on PATH; run ./.github/actions/blaze-bootstrap first"
-mapfile -t rows < <("$here/bins.sh" "$job")
-[ "${#rows[@]}" -gt 0 ] || die "bins.sh $job returned no binaries"
+selection=$("$here/bins.sh" "$job")
+[ -n "$selection" ] || die "bins.sh $job returned no binaries"
+mapfile -t rows <<< "$selection"
 packages=$(printf '%s\n' "${rows[@]}" | awk '{print $1}' | sort -u)
 pkg=$(printf '%s\n' "$packages" | head -n 1)
 mapfile -t bins < <(printf '%s\n' "${rows[@]}" | awk '{print $3}')
@@ -49,7 +50,8 @@ if [ "$pkg" = scripts ] && [ "${#bins[@]}" -gt 1 ]; then
   newline=$'\n'
   for name in "${bins[@]}"; do
     if [[ "$newline$multicall$newline" == *"$newline$name$newline"* ]]; then
-      ln -sf blaze-scripts "$fresh/$name"
+      # The cache verifier requires a regular executable for every invocation name.
+      ln "$fresh/blaze-scripts" "$fresh/$name"
     else
       row=$(printf '%s\n' "${rows[@]}" | awk -v n="$name" '$3 == n {print; exit}')
       pkg_name=${row%% *}

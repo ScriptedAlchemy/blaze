@@ -20,7 +20,6 @@ case "$job" in
   lean) rows='scripts lean_gate' ;;
   cargo) rows=$(printf 'scripts %s\n' ci_storage ci_test sys_imports; echo 'scripts-release toolchain_cut') ;;
   source-compiler|native-release-build) rows='scripts-release toolchain_cut' ;;
-  production-acceptance) rows='scripts' ;;
   native-release-smoke) rows='scripts smoke' ;;
   release) rows=$(printf 'scripts-release %s\n' library_archive r2_put toolchain_cut) ;;
   scripts)

@@ -39,6 +39,7 @@ jobs:
       tier: ${{ steps.files.outputs.tier }}
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/blaze-bootstrap
       - uses: ./.github/actions/script
         with:
@@ -69,6 +70,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/blaze-bootstrap
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
@@ -102,6 +104,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/locked-memory
       - uses: ./.github/actions/blaze-bootstrap
       - uses: ./.github/actions/script
         with:
@@ -178,11 +181,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 4-6 cover the store, the proc-macro/build-script runners, the CLI (built as a trusted
-        # builder's, `--features publish`, so the signed-publication tests compile and run) and
-        # the ladder: the crates whose behaviour the fork's own fixes live in. 7 covers blaze-sys
-        # and blaze-core. blaze-export is not here yet: upstream's own tree cannot check its
-        # `tests/native_so.rs` (a lowering refusal, ledger 25); add it when that is fixed.
+        # 3 covers emission, tier records and native export. 4–6 cover the store, native
+        # runners, CLI (with publish for the signed-publication tests) and ladder.
+        # 7 covers blaze-sys and blaze-core. r2.py requires all eight job names.
         partition: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7
@@ -226,7 +227,7 @@ jobs:
             timeout -k 30 3000 blaze test -p blaze-typeck -p blaze-build \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
           elif [ "${{ matrix.partition }}" = "3" ]; then
-            timeout -k 30 3000 blaze test -p blaze-emit \
+            timeout -k 30 5400 blaze test -p blaze-emit -p blaze-tier -p blaze-export \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
           elif [ "${{ matrix.partition }}" = "4" ]; then
             # The store (its deterministic simulation tests and planted-bug controls, rule 43)
@@ -374,7 +375,8 @@ jobs:
       - name: package the exact source binaries and toolchain
         run: |
           tar -czf "$RUNNER_TEMP/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries" .
-          tar -czf "$RUNNER_TEMP/source-toolchain.tar.gz" -C "$HOME/.blaze/v2" toolchain
+          # v2/toolchain is an absolute link on the producer. Ship the directory it names.
+          tar -czf "$RUNNER_TEMP/source-toolchain.tar.gz" -C "$HOME/.blaze" toolchain
       - uses: actions/upload-artifact@v7
         with:
           name: source-compiler
@@ -417,10 +419,6 @@ jobs:
       - uses: ./.github/actions/apt
         with:
           packages: strace bubblewrap
-      - uses: ./.github/actions/blaze-bootstrap
-      - uses: ./.github/actions/script
-        with:
-          job: production-acceptance
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.13.5'
