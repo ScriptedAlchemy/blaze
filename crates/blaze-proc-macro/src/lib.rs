@@ -64,6 +64,8 @@ pub mod native_c_tasks;
 #[cfg(feature = "runtime")]
 pub mod native_facts;
 #[cfg(feature = "runtime")]
+pub mod native_lookup;
+#[cfg(feature = "runtime")]
 pub mod native_script;
 #[cfg(feature = "runtime")]
 pub mod native_setting;

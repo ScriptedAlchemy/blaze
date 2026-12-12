@@ -550,8 +550,8 @@ pub enum NativeMiss<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum NativeMatch<'a> {
-    Hit(VerifiedNativeModule<'a>),
+pub enum NativeMatch<'command, 'a> {
+    Hit(VerifiedNativeModule<'command, 'a>),
     Miss(NativeMiss<'a>),
 }
 
@@ -559,17 +559,20 @@ pub enum NativeMatch<'a> {
 /// to match the selection at use time. Neither an on-disk identity nor a decoded selection
 /// alone carries this proof.
 #[derive(Debug, PartialEq, Eq)]
-pub struct VerifiedNativeModule<'a> {
+pub struct VerifiedNativeModule<'command, 'a> {
     selection: NativeSelection,
     receipt: SealedReceipt<'a>,
     proof: CurrentProof,
-    command: core::marker::PhantomData<&'a ()>,
+    command: core::marker::PhantomData<&'command ()>,
 }
 
-impl<'a> VerifiedNativeModule<'a> {
+impl<'a> VerifiedNativeModule<'_, 'a> {
     pub fn selection(&self) -> NativeSelection { self.selection }
     pub fn receipt(&self) -> &SealedReceipt<'a> { &self.receipt }
     pub fn proof(&self) -> &CurrentProof { &self.proof }
+    /// The worker can pass the observed rows to the engine after relinquishing the
+    /// command-local proof. The rows alone never authorize another lookup.
+    pub fn into_receipt(self) -> SealedReceipt<'a> { self.receipt }
 }
 
 /// Read exactly one LF-terminated field. Paths occupy the whole value, so embedded spaces
@@ -710,13 +713,13 @@ impl<'s> NativeRequest<'s> {
 
     /// Authenticate the candidate before consulting any of its read names. Only a candidate
     /// for the same request and owner gets to query the current command's input capabilities.
-    pub fn verify<'a>(
+    pub fn verify<'command, 'a>(
         &self,
         key: Digest,
         text: &str,
-        current: &'a impl CurrentInputs,
+        current: &'command impl CurrentInputs,
         alloc: Alloc<'a>,
-    ) -> Result<NativeMatch<'a>, NativeError<'a>> {
+    ) -> Result<NativeMatch<'command, 'a>, NativeError<'a>> {
         self.validate()?;
         let Some(record) = open_native(key, text, alloc)? else {
             return Ok(NativeMatch::Miss(NativeMiss::LegacySchema));
