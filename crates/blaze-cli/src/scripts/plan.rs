@@ -57,10 +57,9 @@ impl core::fmt::Display for PlanError {
     }
 }
 
-/// The library/proc-macro unit that serves a script for this planner consumer. Standalone host
-/// producers must select a `for_host` unit; the merged `script_unit::served` helper intentionally
-/// has no consumer projection after the Wasm path was removed.
-fn served_for(graph: &UnitGraph<'_>, script: UnitId, consumer: Consumer) -> Option<UnitId> {
+/// Select the unit whose cfg and dependency edges a script sees. Only checked packages
+/// can be binary-only. A standalone host dependency requires a host library or proc macro.
+pub(crate) fn served_for(graph: &UnitGraph<'_>, script: UnitId, consumer: Consumer) -> Option<UnitId> {
     let mut first = None;
     for (at, unit) in graph.units.iter().enumerate() {
         if unit.build_script != Some(script) {
@@ -73,9 +72,15 @@ fn served_for(graph: &UnitGraph<'_>, script: UnitId, consumer: Consumer) -> Opti
         if matches!(unit.kind, blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro) {
             return Some(id);
         }
-        first.get_or_insert(id);
+        if consumer == Consumer::Checked {
+            first.get_or_insert(id);
+        }
     }
     first
+}
+
+pub(crate) fn host_served(graph: &UnitGraph<'_>, script: UnitId) -> Result<UnitId, PlanError> {
+    served_for(graph, script, Consumer::HostDependency).ok_or(PlanError::MissingHostServedLibrary { unit: script })
 }
 
 fn links_inputs_for<'g>(
@@ -194,10 +199,10 @@ pub(crate) fn runs<'a>(
         }
         *mark |= bit;
         let mut inputs = AVec::new_in(alloc);
-        let closure = links_closure_for(graph, id.unit, id.consumer);
-        if id.consumer == Consumer::HostDependency && served_for(graph, id.unit, id.consumer).is_none() {
-            return Err(PlanError::MissingHostServedLibrary { unit: id.unit });
+        if id.consumer == Consumer::HostDependency {
+            host_served(graph, id.unit)?;
         }
+        let closure = links_closure_for(graph, id.unit, id.consumer);
         for (unit, _, _) in closure {
             // A links producer is consumed with the same placement as the reader's projection.
             // Build-dependency walks below separately create host-only producer slots.

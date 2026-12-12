@@ -1076,9 +1076,9 @@ mod linux_sysroot_defer_tests {
     fn linux_sysroot_hashing_is_deferred_unless_a_native_script_is_selected() {
         assert!(!should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", false));
         assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", false));
-        assert!(should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", true));
-        // `pins/clang.json` pins `linux-host` for x86_64-unknown-linux-gnu.
-        assert!(should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
+        // ARM64 uses pinned trees. The x86_64 row has no host sysroot.
+        assert!(!should_resolve_linux_sysroot("aarch64-unknown-linux-gnu", true));
+        assert!(!should_resolve_linux_sysroot("x86_64-unknown-linux-gnu", true));
         assert!(!should_resolve_linux_sysroot("aarch64-apple-darwin", true));
     }
 }
@@ -2703,7 +2703,7 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
         crate_sources.insert(name, source);
     }
     let mut script_sources: SMap<'_, Name, blaze_ids::ContentId> = SMap::new_in(alloc);
-    for (name, source) in crate::scripts::parts_for(world, env, alloc) {
+    for (name, source) in crate::scripts::parts_for(world, env, alloc).sources {
         script_sources.insert(name, source);
     }
     let mut module_sources: SMap<'_, Name, blaze_ids::ContentId> = SMap::new_in(alloc);

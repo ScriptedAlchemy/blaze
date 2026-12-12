@@ -203,22 +203,6 @@ pub(crate) fn name_of(graph: &UnitGraph<'_>, script: UnitId, side: Side, alloc: 
     subject(graph, script, side, alloc).map(|subject| Name::new(Kind::Script, subject))
 }
 
-/// `(subject, unit, side)` of every planned run, sorted by subject, each once: checked-target,
-/// checked-macro and standalone host-dependency producers alike. The full-world path reads them
-/// from the names world's run table (`ListFacts::runs`), the light path from the validated crate
-/// list's (`CrateList::runs`); both hand their rows here, so the two paths agree on one
-/// projection (re-review C items 6 and 2).
-fn by_subject_from_runs<A: core::alloc::Allocator>(
-    runs: impl Iterator<Item = (ContentId, UnitId, Side)>,
-    alloc: A,
-) -> blaze_own::Vec<(ContentId, UnitId, Side), A> {
-    let mut out = blaze_own::Vec::new_in(alloc);
-    out.extend(runs);
-    out.sort_unstable_by_key(|(subject, _, _)| *subject);
-    out.dedup_by_key(|(subject, _, _)| *subject);
-    out
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MissingPlannedLinkEdge {
     pub reader: Name,
@@ -237,15 +221,11 @@ impl core::fmt::Display for MissingPlannedLinkEdge {
     }
 }
 
-pub(crate) fn planned_producer_name<'a>(
-    _graph: &UnitGraph<'_>,
+fn planned_producer_name(
     script: UnitId,
-    names: &'a crate::names::Names<'_>,
-    reader: Name,
-    _alloc: Alloc<'_>,
+    names: &crate::names::Names<'_>,
+    reader_run: blaze_world::crate_list::RunRow<'_>,
 ) -> Result<Name, MissingPlannedLinkEdge> {
-    let missing = MissingPlannedLinkEdge { reader, producer: script, side: Side::Target, host_dependency: false };
-    let Some(reader_run) = names.list().run(reader.subject.0) else { return Err(missing); };
     let found = reader_run.producers().find_map(|subject| {
         let run = names.list().run(subject)?;
         let matches = run.unit == script.0
@@ -256,7 +236,7 @@ pub(crate) fn planned_producer_name<'a>(
     match found {
         Some(name) => Ok(name),
         None => Err(MissingPlannedLinkEdge {
-            reader,
+            reader: Name::new(Kind::Script, ContentId(reader_run.subject)),
             producer: script,
             side: reader_run.side,
             host_dependency: reader_run.inputs.host_dependency,
@@ -264,25 +244,8 @@ pub(crate) fn planned_producer_name<'a>(
     }
 }
 
-/// Whether a `Script` task's name resolves to a standalone host-dependency producer row
-/// (`plan::Consumer::HostDependency`) or a regular checked run (`plan::Consumer::Checked`).
-/// Read from the validated CrateList run table, which the planner and names worker agree on
-/// (findings 3 + 8).
-pub(crate) fn run_kind_of<'a>(
-    names: &'a crate::names::Names<'_>,
-    name: Name,
-) -> crate::scripts::plan::Consumer {
-    names
-        .list()
-        .run(name.subject.0)
-        .map(|run| {
-            if run.inputs.host_dependency {
-                crate::scripts::plan::Consumer::HostDependency
-            } else {
-                crate::scripts::plan::Consumer::Checked
-            }
-        })
-        .unwrap_or(crate::scripts::plan::Consumer::Checked)
+fn run_kind_of(run: blaze_world::crate_list::RunRow<'_>) -> plan::Consumer {
+    if run.inputs.host_dependency { plan::Consumer::HostDependency } else { plan::Consumer::Checked }
 }
 
 /// Platform-neutral target C library sysroot identity hashed into a native `Script` task's
@@ -321,13 +284,11 @@ fn target_sysroot_kind<'h, 't>(
 
 /// Resolves the pinned cross-sysroot SHA-256 for `target`, auto-fetching Blaze's pinned
 /// sysroot archive first when `env.target_sysroot_env` is unset and `pins/clang.json` pins a URL.
-fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 32]> {
+fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Result<[u8; 32], ProbeSetupError> {
+    let shared = env.heap.shared();
     let scratch = match Frame::new(bstd::mem::Tag::Other) {
         Ok(frame) => frame,
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::SaidInSetup);
-            return None;
-        }
+        Err(_) => return Err(ProbeSetupError::from_str(ProbeErrorKind::FrameReserve, "reserving the cross sysroot frame", shared)),
     };
     let erased = blaze_own::Erased::new(&scratch);
     let alloc: Alloc<'_> = erased.handle();
@@ -348,7 +309,7 @@ fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 
             None,
         )
     {
-        bstd::error::ignored(err, Ignore::SaidInSetup);
+        return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, &err.to_string(), shared));
     }
     match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
         target,
@@ -356,11 +317,8 @@ fn cross_pinned_sysroot_sha256(env: &FetchEnv<'_>, target: &str) -> Option<[u8; 
         env.home,
         alloc,
     ) {
-        Ok((_, observed_sha256, _)) => Some(observed_sha256),
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::SaidInSetup);
-            None
-        }
+        Ok((_, observed_sha256, _)) => Ok(observed_sha256),
+        Err(error) => Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, &error.to_string(), shared)),
     }
 }
 
@@ -385,7 +343,7 @@ fn sdk_identity_for(env: &FetchEnv<'_>, host: &str, target: &str) -> Option<Nati
             Some(NativeSysrootId::Pinned(sha256))
         }
         Ok(TargetSysrootKind::CrossPinned(cross_target)) => {
-            cross_pinned_sysroot_sha256(env, cross_target).map(NativeSysrootId::Pinned)
+            cross_pinned_sysroot_sha256(env, cross_target).ok().map(NativeSysrootId::Pinned)
         }
         Err(_) => None,
     }
@@ -466,40 +424,47 @@ pub(crate) fn parts<A: core::alloc::Allocator>(
     parts
 }
 
+/// Keep the cross digest or its setup failure beside the sources it keyed. A host-only
+/// plan never opens a cross sysroot, even when the command specifies a target.
+pub(crate) struct ScriptParts<A: core::alloc::Allocator> {
+    pub(crate) sources: blaze_own::Vec<(Name, ContentId), A>,
+    pub(crate) cross: Option<Result<[u8; 32], ProbeSetupError>>,
+}
+
 /// Plan script sources from the current crate-list run rows. The caller grant is folded into the
 /// source only for workspace-member runs; registry/git/external packages never receive it.
 pub(crate) fn parts_for<A: core::alloc::Allocator>(
     names: &crate::names::Names<'_>,
     env: &FetchEnv<'_>,
     alloc: A,
-) -> blaze_own::Vec<(Name, ContentId), A> {
+) -> ScriptParts<A> {
     // Each run's target/SDK placement is the same projection execution uses for TARGET and
     // native setup. Standalone host-dependency producers are host runs even when their row is
     // Side::Target; only a checked target-side run sees the command's --target.
     let mut parts = blaze_own::Vec::new_in(alloc);
+    let host = sdk_identity_for(env, crate::graph::TRIPLE, crate::graph::TRIPLE);
+    let mut cross = None;
     for run in names.list().runs() {
         let ran_as = crate::scripts::RanAs::from_byte(run.inputs.ran_as)
             .expect("CrateList validates every run placement byte");
-        let run_kind = if run.inputs.host_dependency {
-            crate::scripts::plan::Consumer::HostDependency
-        } else {
-            crate::scripts::plan::Consumer::Checked
-        };
+        let run_kind = run_kind_of(run);
         let target = run_target(run.side, run_kind, env.target.as_str());
-        let sdk = sdk_identity_for(env, crate::graph::TRIPLE, target);
+        let sdk = if target == crate::graph::TRIPLE {
+            host
+        } else {
+            let planned = cross.get_or_insert_with(|| cross_pinned_sysroot_sha256(env, target));
+            planned.as_ref().ok().copied().map(NativeSysrootId::Pinned)
+        };
         let mut h = blaze_ids::Hasher::new(SOURCE_DOMAIN);
         h.id(&ContentId(run.subject)).id(&ContentId(run.inputs.source));
         h.update(&[mode_byte(MODE), C_MODE as u8, ran_as as u8]);
         let (bytes, len) = sdk_bytes(ran_as, sdk);
         h.update(&bytes[..len]);
-        parts.push((Name::new(Kind::Script, ContentId(run.subject)), h.finish()));
+        let source = h.finish();
+        let source = if run.inputs.member { env.caller_env.with_source(source) } else { source };
+        parts.push((Name::new(Kind::Script, ContentId(run.subject)), source));
     }
-    for (name, source) in &mut parts {
-        if names.script_run(name.subject).is_some_and(|run| run.inputs.member) {
-            *source = env.caller_env.with_source(*source);
-        }
-    }
-    parts
+    ScriptParts { sources: parts, cross }
 }
 
 /// The canonical target triple for one planned run: macro and standalone host-dependency runs
@@ -592,9 +557,6 @@ pub(crate) struct Scripts<'f> {
     graph: &'f UnitGraph<'f>,
     /// Lightweight toolchain + script-cfg world when `Names` has not built the full world yet.
     script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
-    /// (subject, script unit, side), sorted: each run a crate of the world reads, by the world's
-    /// own subject (names.rs `Names::script_runs`): the runs a `Script` part can name.
-    by_subject: blaze_own::Vec<(ContentId, UnitId, Side), &'f Frame>,
     sources: StoreSources<'f, 'f, 'f, SourcesDir<'f>>,
     lock: &'f Lock<'f>,
     /// Each checkout path package's lock entry, folder (checkout-relative), and kind (member vs
@@ -763,14 +725,7 @@ impl<'f> Scripts<'f> {
         members: Option<&[crate::graph::CheckoutDir]>,
         frame: &'f Frame,
     ) -> Result<Scripts<'f>, SetupError<'f>> {
-        // Walk the planner's run table directly: it holds every planned run (checked-target,
-        // checked-macro, and standalone host-dependency) with distinct subjects (plan::RunId).
-        // NamesWorld::script_runs drops standalone rows by walking `self.world.crates` (finding 6).
-        let _cx = cx.span("scripts: the world's runs by subject");
-        let mut rows: blaze_own::Vec<(ContentId, UnitId, Side), &'f Frame> = blaze_own::Vec::new_in(frame);
-        blaze_world::crate_list::ListFacts::runs(names, &mut |run| rows.push((ContentId(run.subject), UnitId(run.unit), run.side)));
-        let by_subject = by_subject_from_runs(rows.iter().copied(), frame);
-        Self::finish_open(cx, env, names.graph(), None, by_subject, graph_record, lock, members, frame)
+        Self::finish_open(cx, env, names.graph(), None, graph_record, lock, members, frame)
     }
 
     /// Lightweight scripts setup when no `Names` task has built the full world yet: decodes the
@@ -780,7 +735,6 @@ impl<'f> Scripts<'f> {
     pub(crate) fn open_light(
         cx: &Cx,
         env: &FetchEnv<'_>,
-        names: &crate::names::Names<'f>,
         graph_record: &'f [u8],
         lock: Option<&'f Lock<'static>>,
         members: Option<&[crate::graph::CheckoutDir]>,
@@ -817,11 +771,7 @@ impl<'f> Scripts<'f> {
             blaze_world::script_world(graph, listed, &NO_CHECKOUT, bump).map_err(|e| SetupError::Setting(said(frame, format_args!("script world: {e}"))))?
         };
         let sw: &'f blaze_world::ScriptWorld<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(sw, frame));
-        // Use the validated CrateList run table directly; light-path Names has no
-        // `script_runs` method, and the table already includes every planned run
-        // (checked-target, checked-macro, and standalone host-dependency producers).
-        let by_subject = by_subject_from_runs(names.list().runs().map(|run| (ContentId(run.subject), UnitId(run.unit), run.side)), frame);
-        Self::finish_open(cx, env, graph, Some(sw), by_subject, graph_record, lock, members, frame)
+        Self::finish_open(cx, env, graph, Some(sw), graph_record, lock, members, frame)
     }
 
     #[expect(clippy::too_many_arguments, reason = "shared Scripts constructor")]
@@ -830,7 +780,6 @@ impl<'f> Scripts<'f> {
         env: &FetchEnv<'_>,
         graph: &'f UnitGraph<'f>,
         script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
-        by_subject: blaze_own::Vec<(ContentId, UnitId, Side), &'f Frame>,
         graph_record: &'f [u8],
         lock: Option<&'f Lock<'static>>,
         members: Option<&[crate::graph::CheckoutDir]>,
@@ -851,7 +800,7 @@ impl<'f> Scripts<'f> {
         let folder = crate::fetch::sources_native(env, frame).ok_or(SetupError::NoHome)?;
         let dir = SourcesDir { folder: crate::work::held_str(folder.as_str(), frame), frame };
         let sources = StoreSources::new(lock, dir, blaze_fetch::pack::PackView::open_source_put, alloc).map_err(|error| SetupError::Sources(said(frame, format_args!("{error}"))))?;
-        Ok(Scripts { shared: None, graph_record, graph, script_world, by_subject, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
+        Ok(Scripts { shared: None, graph_record, graph, script_world, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
     }
 
     /// The shared setups opened this command: 1 once a job was made ready to run, else 0.
@@ -871,6 +820,7 @@ impl<'f> Scripts<'f> {
         cx: &Cx,
         env: &FetchEnv<'_>,
         probes: CommandProbes<'_>,
+        cross: Option<&Result<[u8; 32], ProbeSetupError>>,
         store: &mut dyn Store<'_>,
         tool: blaze_drive::Tool,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
@@ -883,7 +833,7 @@ impl<'f> Scripts<'f> {
         }
         let _cx = cx.span("scripts: the shared setup opened (the runtime, each side's probe answers, the native runner)");
         self.setups_opened = self.setups_opened.saturating_add(1);
-        let opened = Scripts::open_shared(cx, env, probes, store, tool, scripts_producer, workers, world, self.graph_record, frame).map_err(|error| said(frame, format_args!("{error}")));
+        let opened = Scripts::open_shared(cx, env, probes, cross, store, tool, scripts_producer, workers, world, self.graph_record, frame).map_err(|error| said(frame, format_args!("{error}")));
         self.shared = Some(opened);
         opened
     }
@@ -896,6 +846,7 @@ impl<'f> Scripts<'f> {
         cx: &Cx,
         env: &FetchEnv<'_>,
         probes: CommandProbes<'_>,
+        cross: Option<&Result<[u8; 32], ProbeSetupError>>,
         records: &mut dyn Store<'_>,
         tool: blaze_drive::Tool,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
@@ -929,16 +880,11 @@ impl<'f> Scripts<'f> {
                 Ok(run) => Ok(run),
                 Err(error) => Err(crate::work::held_str(error.detail.as_str(), frame)),
             };
-        let command_target_triple = env.target.as_str();
-        let cross_native: Option<Result<Arc<SharedNativeRun>, &'f str>> =
-            if command_target_triple == crate::graph::TRIPLE {
-                None
-            } else {
-                match probes.native_run(cx, workers, NativePlacement::CommandTarget) {
-                    Ok(run) => Some(Ok(run)),
-                    Err(error) => Some(Err(crate::work::held_str(error.detail.as_str(), frame))),
-                }
-            };
+        let cross_native = cross.map(|planned| match planned {
+            Ok(expected) => probes.native_run(cx, workers, NativePlacement::CommandTarget { expected: *expected })
+                .map_err(|error| crate::work::held_str(error.detail.as_str(), frame)),
+            Err(error) => Err(crate::work::held_str(error.detail.as_str(), frame)),
+        });
         let spawn_snapshot = match probes.spawn_setting_snapshot(cx) {
             Ok(spawn) => spawn,
             Err(error) => return Err(SetupError::Setting(said(frame, format_args!("{error}")))),
@@ -963,7 +909,7 @@ impl<'f> Scripts<'f> {
         // The edge's resolved root, copied into the frame the shared state lives in: never
         // resolved again here.
         let checkout = env.served.within(frame);
-        let linux_sysroot = if env.target.is_host() {
+        let linux_sysroot = if matches!(blaze_proc_macro::native_setting::host_sysroot(host), Ok(blaze_build_script::toolchain::Sysroot::LinuxHost)) {
             env.linux_sysroot.ok().flatten().map(|linux| linux.within(frame))
         } else {
             None
@@ -972,13 +918,8 @@ impl<'f> Scripts<'f> {
         // exactly: a missing identity means the key holds "no SDK", so a later runner open
         // failure on that placement is classified as filed vs. hole by the flag below, not by
         // matching substrings of the runner's error text (Rule 73).
-        let command_target_triple = env.target.as_str();
         let host_no_sdk = sdk_identity_for(env, crate::graph::TRIPLE, crate::graph::TRIPLE).is_none();
-        let target_no_sdk = if command_target_triple == crate::graph::TRIPLE {
-            host_no_sdk
-        } else {
-            sdk_identity_for(env, crate::graph::TRIPLE, command_target_triple).is_none()
-        };
+        let target_no_sdk = matches!(cross, Some(Err(_)));
         let c_probes = match probes.c_probes(cx) {
             Ok(Some(c_probes)) => c_probes,
             Ok(None) => return Err(SetupError::NoHome),
@@ -994,24 +935,53 @@ impl<'f> Scripts<'f> {
         Ok(shared)
     }
 
-    /// Revalidates the live Linux host sysroot against the command's pinned digest right before
-    /// coordinator-side publication of a native `Script` record (Codex #4730283376, Rule 21/25).
-    pub(crate) fn verify_linux_sysroot_unchanged<'a>(
+    /// Revalidate only the sysroot used by this script, just before publication.
+    pub(crate) fn verify_sysroot_unchanged<'a>(
         &self,
-        host: &str,
+        run: blaze_world::crate_list::RunRow<'_>,
         alloc: Alloc<'a>,
     ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
-        if let Some(Ok(shared)) = self.shared
-            && let Some(linux) = shared.linux_sysroot
-        {
-            linux.verify_unchanged(host, alloc)?;
+        if let Some(Ok(shared)) = self.shared {
+            let target = run_target(run.side, run_kind_of(run), shared.target.as_str());
+            shared.verify_sysroot_unchanged(target, alloc)?;
         }
         Ok(())
     }
+}
 
-    fn unit_of(&self, name: Name) -> Option<(UnitId, Side)> {
-        self.by_subject.binary_search_by_key(&name.subject, |(subject, _, _)| *subject).ok().map(|at| (self.by_subject[at].1, self.by_subject[at].2))
+impl Shared<'_> {
+    fn verify_sysroot_unchanged<'a>(
+        &self,
+        target: &'static str,
+        alloc: Alloc<'a>,
+    ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
+        use blaze_proc_macro::native_setting::NativeSettingError;
+        if target == crate::graph::TRIPLE {
+            if let Some(linux) = self.linux_sysroot {
+                linux.verify_unchanged(target, alloc)?;
+            }
+            return Ok(());
+        }
+        let missing = || NativeSettingError::PinnedSysrootInvalid {
+            words: blaze_own::String::from_str_in("the cross run has no matching pinned sysroot", alloc),
+        };
+        let Some(Ok(runner)) = &self.cross_native else { return Err(missing()) };
+        let blaze_build_script::toolchain::Sysroot::Pinned { sha256 } = runner.sysroot else { return Err(missing()) };
+        verify_cross_marker(target, runner.sdk.as_str(), sha256, alloc)
     }
+}
+
+fn verify_cross_marker<'a>(
+    target: &'static str,
+    path: &str,
+    expected: [u8; 32],
+    alloc: Alloc<'a>,
+) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
+    use blaze_proc_macro::native_setting::{NativeSettingError, resolve_verified_pinned_sysroot};
+    let (actual, observed, source) = resolve_verified_pinned_sysroot(target, Some(path), None, alloc)?;
+    blaze_build_script::toolchain::verify_pinned_sysroot(target, actual.as_str(), source, expected, |_| Some(observed))
+        .map_err(|error| NativeSettingError::PinnedSysrootInvalid { words: error.format_message(alloc) })?;
+    Ok(())
 }
 
 /// Builds the Linux native build-script setting strictly from the command's already-resolved
@@ -1047,10 +1017,15 @@ fn linux_native_setting_for_env<'f>(
     }
 }
 
-/// Shared handle to the single command-level [`blaze_proc_macro::native_setting::NativeRun`]
-/// (pinned clang shelf, resolved macOS SDK / Linux sysroot, placed fact shim, and jobserver fifo).
-/// Stored with [`blaze_own::SharedAlloc`] so the handle is naturally `Send + Sync` across pool
-/// workers, and ends the jobserver once when the last reference drops (Rule 30).
+/// All placements run under the same work folder and PID. A second jobserver would
+/// replace the first one's FIFO and restart the run IDs used for scratch directories.
+struct NativeCommand {
+    work: blaze_own::String<blaze_own::SharedAlloc<'static>>,
+    shim: blaze_own::String<blaze_own::SharedAlloc<'static>>,
+    jobs: blaze_proc_macro::jobserver::Jobserver,
+}
+
+/// One placement's SDK and the command's shared native tools.
 pub(crate) struct SharedNativeRun {
     shelf: blaze_own::String<blaze_own::SharedAlloc<'static>>,
     sdk: blaze_own::String<blaze_own::SharedAlloc<'static>>,
@@ -1062,10 +1037,9 @@ pub(crate) struct SharedNativeRun {
     sdk_extra_reads_nul: blaze_own::String<blaze_own::SharedAlloc<'static>>,
     sdk_version: blaze_own::String<blaze_own::SharedAlloc<'static>>,
     sysroot: blaze_build_script::toolchain::Sysroot,
-    work: blaze_own::String<blaze_own::SharedAlloc<'static>>,
-    shim: blaze_own::String<blaze_own::SharedAlloc<'static>>,
+    cross_target: Option<blaze_own::String<blaze_own::SharedAlloc<'static>>>,
+    command: Arc<NativeCommand>,
     deadline: core::time::Duration,
-    jobs: blaze_proc_macro::jobserver::Jobserver,
     fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
 }
 
@@ -1082,16 +1056,17 @@ impl SharedNativeRun {
             sdk_extra_reads: blaze_proc_macro::native_unit::Rpaths::from_nul(self.sdk_extra_reads_nul.as_str()),
             sdk_version: self.sdk_version.as_str(),
             sysroot: self.sysroot,
-            work: self.work.as_str(),
+            cross_target: self.cross_target.as_deref(),
+            work: self.command.work.as_str(),
             deadline: self.deadline,
-            jobs: &self.jobs,
-            shim: Some(self.shim.as_str()),
+            jobs: &self.command.jobs,
+            shim: Some(self.command.shim.as_str()),
             fs_root: &self.fs_root,
         }
     }
 }
 
-impl Drop for SharedNativeRun {
+impl Drop for NativeCommand {
     fn drop(&mut self) {
         end_jobs(&self.jobs);
     }
@@ -1332,10 +1307,11 @@ pub(crate) enum NativePlacement {
     /// target equals the host.
     Host,
     /// The command's `--target` triple, used only by target-side checked `Script` runs.
-    CommandTarget,
+    CommandTarget { expected: [u8; 32] },
 }
 
 pub(crate) struct SharedCommandProbes {
+    native_command: bstd::sync::Once<Result<Arc<NativeCommand>, ProbeSetupError>>,
     c_probes: bstd::sync::Once<Option<blaze_proc_macro::probe_clang::CProbeSetting>>,
     rustc_probes: bstd::sync::Once<Result<Option<blaze_proc_macro::script_probes::ScriptProbes>, ProbeSetupError>>,
     spawn_setting: bstd::sync::Once<Result<SpawnSetting, ProbeSetupError>>,
@@ -1357,6 +1333,7 @@ impl SharedCommandProbes {
     /// Creates an uninitialized lazy holder (zero I/O, zero allocations).
     pub(crate) fn new() -> Self {
         Self {
+            native_command: bstd::sync::Once::new("command.native_tools"),
             c_probes: bstd::sync::Once::new("command.c_probes"),
             rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
             spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
@@ -1371,16 +1348,7 @@ impl SharedCommandProbes {
 
     #[cfg(test)]
     pub(crate) fn new_with_plant(plant: ProbeOncePlant) -> Self {
-        Self {
-            c_probes: bstd::sync::Once::new("command.c_probes"),
-            rustc_probes: bstd::sync::Once::new("command.rustc_probes"),
-            spawn_setting: bstd::sync::Once::new("command.spawn_setting"),
-            native_run_host: bstd::sync::Once::new("command.native_run_host"),
-            native_run_target: bstd::sync::Once::new("command.native_run_target"),
-            fs_root: bstd::sync::Once::new("command.fs_root"),
-            checked_dep_probe_hex: CheckedHexSlot::new(),
-            plant,
-        }
+        Self { plant, ..Self::new() }
     }
 
     /// Pairs this shared command holder with the resolved command `env` (zero cost, `Copy`).
@@ -1492,12 +1460,10 @@ impl<'a> CommandProbes<'a> {
         placement: NativePlacement,
     ) -> Result<Arc<SharedNativeRun>, ProbeSetupError> {
         let shared = self.env.heap.shared();
-        let fs_root = self.fs_root(cx)?;
         let command_target = self.env.target.as_str();
         let placement_triple = match placement {
             NativePlacement::Host => crate::graph::TRIPLE,
-            NativePlacement::CommandTarget if command_target == crate::graph::TRIPLE => crate::graph::TRIPLE,
-            NativePlacement::CommandTarget => command_target,
+            NativePlacement::CommandTarget { .. } => command_target,
         };
         // Pick the placement's own slot first; the runner opens inside its initializer, once.
         let once = if placement_triple == crate::graph::TRIPLE {
@@ -1505,10 +1471,9 @@ impl<'a> CommandProbes<'a> {
         } else {
             &self.inner.native_run_target
         };
-        let (env, sdk) = (self.env, self.sdk);
         let slot = once
-            .get_or_make(cx, |_cx| {
-                Ok::<_, core::convert::Infallible>(open_native_run(env, sdk, workers, fs_root, shared, placement_triple))
+            .get_or_make(cx, |cx| {
+                Ok::<_, core::convert::Infallible>(open_native_run(cx, *self, workers, placement))
             })
             .map_err(|error| {
                 let mut msg = blaze_own::String::new_in(shared);
@@ -1519,7 +1484,16 @@ impl<'a> CommandProbes<'a> {
                 ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg)
             })?;
         match slot {
-            Ok(run) => Ok(Arc::clone(run)),
+            Ok(run) => {
+                if let NativePlacement::CommandTarget { expected } = placement
+                    && command_target != crate::graph::TRIPLE
+                    && (run.cross_target.as_deref() != Some(command_target)
+                        || run.sysroot != (blaze_build_script::toolchain::Sysroot::Pinned { sha256: expected }))
+                {
+                    return Err(ProbeSetupError::from_str(ProbeErrorKind::PlannedDrift, "the native runner differs from the planned cross sysroot", shared));
+                }
+                Ok(Arc::clone(run))
+            }
             Err(err) => Err(err.duplicate()),
         }
     }
@@ -1749,13 +1723,13 @@ impl<'a> CommandProbes<'a> {
 }
 
 fn open_native_run(
-    env: &FetchEnv<'_>,
-    sdk: Result<blaze_apple_sdk::Sdk<'_>, blaze_apple_sdk::SdkRefused<'_>>,
+    cx: &Cx,
+    probes: CommandProbes<'_>,
     workers: u32,
-    fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>,
-    shared: blaze_own::SharedAlloc<'static>,
-    placement: &str,
+    placement: NativePlacement,
 ) -> Result<Arc<SharedNativeRun>, ProbeSetupError> {
+    let env = probes.env;
+    let shared = env.heap.shared();
     let Some(home) = env.home else {
         return Err(ProbeSetupError::from_str(
             ProbeErrorKind::NativeRunOpen,
@@ -1778,10 +1752,7 @@ fn open_native_run(
             shared,
         ));
     };
-    // Whether we are opening the host placement or a cross target's. Cross-placement runners
-    // must NOT read env.linux_sysroot (it was hashed for host) or env.target_sysroot_env when
-    // their placement is not the command target (it names the command target's override).
-    let placement_is_host = placement == host;
+    let fs_root = probes.fs_root(cx)?;
     let ensure_shelf = || {
         blaze_proc_macro::clang_shelf::ensure_clang_shelf(
             blaze_proc_macro::clang_shelf::EnsureClangShelfOpts {
@@ -1799,8 +1770,12 @@ fn open_native_run(
     };
     let scratch_erased = blaze_own::Erased::new(&scratch);
     let scratch_alloc: Alloc<'_> = scratch_erased.handle();
-    let owned = match target_sysroot_kind(host, placement) {
-        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::MacosSdk)) => match sdk {
+    let target = match placement {
+        NativePlacement::Host => host,
+        NativePlacement::CommandTarget { .. } => env.target.as_str(),
+    };
+    let owned = match target_sysroot_kind(host, target) {
+        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::MacosSdk)) => match probes.sdk {
             Err(refused) => {
                 let text = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &refused));
                 return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, text.as_str(), shared));
@@ -1824,10 +1799,7 @@ fn open_native_run(
             }
         },
         Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::LinuxHost)) => {
-            // LinuxHost only happens when `placement == host`. env.linux_sysroot was resolved for
-            // host; cross placements never take this arm (they're CrossPinned).
-            let linux_for_this = if placement_is_host { env.linux_sysroot } else { Ok(None) };
-            if let Ok(Some(_)) = linux_for_this {
+            if let Ok(Some(_)) = env.linux_sysroot {
                 if let Err(error) = ensure_shelf() {
                     let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
                     let err_s = error.to_string();
@@ -1835,55 +1807,37 @@ fn open_native_run(
                     return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
                 }
             }
-            match linux_native_setting_for_env(home, linux_for_this, host, scratch_alloc, &scratch) {
+            match linux_native_setting_for_env(home, env.linux_sysroot, host, scratch_alloc, &scratch) {
                 Ok(owned) => owned,
                 Err(why) => return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, why, shared)),
             }
         }
-        Ok(kind @ (TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::Pinned { .. }) | TargetSysrootKind::CrossPinned(_))) => {
-            let (sysroot_target, expected_sha256) = match kind {
-                TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::Pinned { sha256 }) => (host, Some(sha256)),
-                TargetSysrootKind::CrossPinned(cross_target) => (cross_target, None),
-                TargetSysrootKind::Host(_) => unreachable!(),
-            };
+        Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::Pinned { .. })) => {
+            // The Linux host pins both installed trees. Cross markers identify a different
+            // layout, even if the command's target happens to name this host.
+            ensure_shelf().map_err(|error| ProbeSetupError::from_str(
+                ProbeErrorKind::NativeRunOpen, &error.to_string(), shared,
+            ))?;
+            let (setting, _) = blaze_proc_macro::native_setting::command_native_setting_for_linux_pinned(
+                home, NATIVE_WORK, host, scratch_alloc,
+            ).map_err(|error| ProbeSetupError::from_str(
+                ProbeErrorKind::NativeRunOpen, &error.to_string(), shared,
+            ))?;
+            setting
+        }
+        Ok(TargetSysrootKind::CrossPinned(sysroot_target)) => {
             if let Err(error) = ensure_shelf() {
                 let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
                 let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
                 msg.push_str(err_s.as_str());
                 return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
             }
-            // env.target_sysroot_env names `env.target`'s BLAZE_SYSROOT_<TRIPLE> override,
-            // so only apply it to runners whose placement == env.target. Host runners and
-            // command-target runners when env.target == host never use env.target_sysroot_env.
-            let effective_target_sysroot_env = if placement == env.target.as_str() {
-                env.target_sysroot_env
-            } else {
-                None
+            let NativePlacement::CommandTarget { expected } = placement else {
+                return Err(ProbeSetupError::from_str(ProbeErrorKind::PlannedDrift, "a host run requested a cross sysroot", shared));
             };
-            if effective_target_sysroot_env.is_none_or(|v| v.trim_end_matches('/').is_empty())
-                && blaze_proc_macro::clang_shelf::resolve_cross_sysroot_paths(home, sysroot_target).is_ok()
-                && let Err(error) = blaze_proc_macro::clang_shelf::ensure_cross_sysroot(
-                    blaze_proc_macro::clang_shelf::EnsureCrossSysrootOpts {
-                        home,
-                        target: sysroot_target,
-                        mode: env.shelf_mode,
-                        tls: blaze_proc_macro::clang_shelf::TlsCertPlaces {
-                            cert_file: env.cert_file,
-                            cert_dir: env.cert_dir,
-                        },
-                        heap: env.heap,
-                    },
-                    None,
-                )
-            {
-                let mut msg = blaze_own::String::from_str_in("the native runner's pinned sysroot: ", shared);
-                let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
-                msg.push_str(err_s.as_str());
-                return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
-            }
             let (sysroot_path, observed_sha256, source) = match blaze_proc_macro::native_setting::resolve_verified_pinned_sysroot(
                 sysroot_target,
-                effective_target_sysroot_env,
+                env.target_sysroot_env,
                 Some(home),
                 scratch_alloc,
             ) {
@@ -1897,7 +1851,7 @@ fn open_native_run(
                 sysroot_target,
                 sysroot_path.as_str(),
                 source,
-                expected_sha256.unwrap_or(observed_sha256),
+                expected,
                 |_| Some(observed_sha256),
             ) {
                 Ok(v) => v,
@@ -1945,23 +1899,8 @@ fn open_native_run(
     shim.push_str(shim_dir);
     shim.push('/');
     shim.push_str(blaze_build_script::fact_shim::SHIM_NAME);
-    let run = match blaze_proc_macro::native_setting::NativeRun::new(
-        blaze_proc_macro::native_setting::NativeRunOpts {
-            setting: owned,
-            shim: shim.as_str(),
-            workers,
-            fs_root,
-        },
-    ) {
-        Ok(run) => run,
-        Err(error) => {
-            let mut msg = blaze_own::String::new_in(shared);
-            let err_s = error.to_string();
-            msg.push_str(err_s.as_str());
-            return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
-        }
-    };
-    let s = run.setting();
+    let command = probes.inner.native_tools(cx, owned.work.as_str(), shim.as_str(), workers, shared)?;
+    let s = owned.setting(&command.jobs, &fs_root);
     let shelf = blaze_own::String::from_str_in(s.shelf, shared);
     let sdk = blaze_own::String::from_str_in(s.sdk, shared);
     let sdk_extra = s.sdk_extra.map(|v| blaze_own::String::from_str_in(v, shared));
@@ -1972,9 +1911,8 @@ fn open_native_run(
     let sdk_extra_reads_nul = blaze_own::String::from_str_in(s.sdk_extra_reads.as_nul(), shared);
     let sdk_version = blaze_own::String::from_str_in(s.sdk_version, shared);
     let sysroot = s.sysroot;
-    let work = blaze_own::String::from_str_in(s.work, shared);
+    let cross_target = s.cross_target.map(|target| blaze_own::String::from_str_in(target, shared));
     let deadline = s.deadline;
-    let shim = blaze_own::String::from_str_in(run.shim.as_str(), shared);
     Ok(Arc::new(SharedNativeRun {
         shelf,
         sdk,
@@ -1986,12 +1924,40 @@ fn open_native_run(
         sdk_extra_reads_nul,
         sdk_version,
         sysroot,
-        work,
-        shim,
+        cross_target,
+        command,
         deadline,
-        jobs: run.jobs,
-        fs_root: run.fs_root,
+        fs_root,
     }))
+}
+
+impl SharedCommandProbes {
+    fn native_tools(
+        &self,
+        cx: &Cx,
+        work: &str,
+        shim: &str,
+        workers: core::num::NonZeroU32,
+        shared: blaze_own::SharedAlloc<'static>,
+    ) -> Result<Arc<NativeCommand>, ProbeSetupError> {
+        let slot = self.native_command.get_or_make(cx, |_| {
+            let opened = blaze_proc_macro::native_setting::open_native_tools(work, shim, workers)
+                .map(|(placed, jobs)| Arc::new(NativeCommand {
+                    work: blaze_own::String::from_str_in(work, shared),
+                    shim: blaze_own::String::from_str_in(placed.as_str(), shared),
+                    jobs,
+                }))
+                .map_err(|error| ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, &error.to_string(), shared));
+            Ok::<_, core::convert::Infallible>(opened)
+        }).map_err(|error| ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, &error.to_string(), shared))?;
+        match slot {
+            Err(error) => Err(error.duplicate()),
+            Ok(command) if command.work.as_str() == work => Ok(Arc::clone(command)),
+            Ok(_) => Err(ProbeSetupError::from_str(
+                ProbeErrorKind::PlannedDrift, "the native work folder changed between script placements", shared,
+            )),
+        }
+    }
 }
 
 fn open_spawn_setting(
@@ -2259,6 +2225,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     env: &FetchEnv<'_>,
     probes: CommandProbes<'_>,
     planned_script_probes: &[(ContentId, crate::engine_scripts::PlannedProbe)],
+    cross: Option<&Result<[u8; 32], ProbeSetupError>>,
     tool: blaze_drive::Tool,
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     workers: u32,
@@ -2304,7 +2271,7 @@ pub(crate) fn job<'f: 'j, 'j>(
             // unit graph for script execution.
             let opened = match listed.made().filter(|made| made.has_open_packs()) {
                 Some(made) => Scripts::open(&cx, env, made, bytes, lock, members, frame),
-                None => Scripts::open_light(&cx, env, listed, bytes, lock, members, frame),
+                None => Scripts::open_light(&cx, env, bytes, lock, members, frame),
             };
             match opened {
                 Ok(opened) => *scripts = Some(Ok(opened)),
@@ -2318,12 +2285,17 @@ pub(crate) fn job<'f: 'j, 'j>(
         }
     }
     let Some(Ok(scripts)) = scripts.as_mut() else { return Err(CliError::Text { what: "the command's scripts, opened above, are not there" }) };
-    let Some((script, side)) = scripts.unit_of(task.name) else {
+    let Some(names) = names.as_ref() else { return Err(CliError::Text { what: "the names world, made above, is gone" }) };
+    let Some(run) = names.script_run(task.name.subject) else {
         return Ok(Prepared::Said { what: "a `Script` part names no build script of this command's graph", words: "a `Script` part names no build-script unit of this command's graph", hole: false });
+    };
+    let (script, side, consumer) = (UnitId(run.unit), run.side, run_kind_of(run));
+    let Some(unit) = scripts.graph.units.get(script.index()).filter(|unit| unit.kind == UnitKind::BuildScript) else {
+        return Ok(Prepared::Said { what: "invalid build-script unit", words: "the planned run does not name a build-script unit in this graph", hole: false });
     };
     // The crate of the list that reads this run: its cfg is the run's side's.
     let script_world = scripts.script_world;
-    let (world, raw_cfg): (&blaze_world::World<'_>, Option<&[(&str, Option<&str>)]>) = match names.as_ref().and_then(|n| n.made()).filter(|made| made.has_open_packs()) {
+    let (world, raw_cfg): (&blaze_world::World<'_>, Option<&[(&str, Option<&str>)]>) = match names.made().filter(|made| made.has_open_packs()) {
         Some(made) => {
             let world = made.world();
             let wanted = blaze_world::Script::Read { subject: task.name.subject };
@@ -2361,16 +2333,16 @@ pub(crate) fn job<'f: 'j, 'j>(
         }
     };
     let mut cfg: blaze_own::Vec<(&'j str, Option<&'j str>), &'j Frame> = blaze_own::Vec::new_in(jobs);
-    if let Some(raw_cfg) = raw_cfg {
+    if let Some(raw_cfg) = raw_cfg.filter(|_| consumer == plan::Consumer::Checked) {
         cfg.reserve(raw_cfg.len());
         for (name, value) in raw_cfg.iter() {
             cfg.push((crate::work::held_str(name, jobs), value.map(|value| crate::work::held_str(value, jobs))));
         }
-    } else if let Some(serves) = script_unit::served(scripts.graph, script).and_then(|u| scripts.graph.units.get(u.index())) {
+    } else if let Some(serves) = plan::served_for(scripts.graph, script, consumer).and_then(|u| scripts.graph.units.get(u.index())) {
         // A transitive `links_closure` producer run with no direct crate row on `side`
         // (Issue #2894): derive its `CARGO_CFG_*` from `side`'s base cfg (if macro side) plus
         // the served unit's features, or from the served unit's graph cfg on target side.
-        if side == Side::Macro
+        if consumer == plan::Consumer::Checked && side == Side::Macro
             && let Some(base) = world.crates.iter().find(|krate| krate.side == Side::Macro)
         {
             for &(name, value) in base.input.cfg.iter() {
@@ -2398,7 +2370,6 @@ pub(crate) fn job<'f: 'j, 'j>(
     let cfg: &'j [(&'j str, Option<&'j str>)] = cfg.into_bump_slice();
     // Copied out of `scripts`, which the sources' lookup below borrows mutably.
     let (graph, members, lock) = (scripts.graph, scripts.members, scripts.lock);
-    let unit = &graph.units[script.index()];
     // The links closure: each producing script's record (direct and upstream), asked for until
     // handed, and where its package's files are (a path in its metadata may name them).
     // The closure is the planner's own projection (`plan::links_closure_for`) for this run's
@@ -2406,20 +2377,11 @@ pub(crate) fn job<'f: 'j, 'j>(
     // walked. The planned producer table resolves each edge's exact subject. A build-dependency
     // output may also be in that table, but is not in this closure, so it never becomes DEP_*
     // metadata merely because it is a task input.
-    let planned_run = names.as_ref().and_then(|n| n.list().run(task.name.subject.0));
-    let consumer = if planned_run.is_some_and(|run| run.inputs.host_dependency) {
-        crate::scripts::plan::Consumer::HostDependency
-    } else {
-        crate::scripts::plan::Consumer::Checked
-    };
     let closure = crate::scripts::plan::links_closure_for(graph, script, consumer);
     let mut wants = std::vec::Vec::new_in(Global);
     // Its module, looked up by its own task (script_modules.rs, ruling D115 (c)): read, so a
     // rebuilt module reruns this run alone and an equal one moves nothing.
-    let Some(module_row) = names.as_ref().and_then(|n| n.script_module_for_run(task.name)) else {
-        return Ok(Prepared::Said { what: "a build script with no module lookup", words: "the build script read here has no unit in the graph to name its module by", hole: false });
-    };
-    let module_subject = module_row.subject;
+    let module_subject = ContentId(run.inputs.module);
     let module = crate::script_modules::name(module_subject);
     if !task.inputs.iter().any(|input: &Input| input.name == module) {
         wants.push(Want { name: module, home: Name::unit_graph() });
@@ -2446,14 +2408,13 @@ pub(crate) fn job<'f: 'j, 'j>(
         }
         None => None,
     };
-        let mut producers: blaze_own::Vec<Producer<'j>, &'j Frame> = blaze_own::Vec::with_capacity_in(closure.len(), jobs);
-        let edge_rows = crate::scripts::plan::links_edges_for(graph, script, consumer);
-        let mut edges: std::vec::Vec<script_unit::LinkEdge<'j>> = std::vec::Vec::new_in(Global);
-        for (parent, child, links, direct) in edge_rows.iter() {
-            let held_links: &'j str = jobs.alloc_str(links);
-            edges.push(script_unit::LinkEdge { parent: *parent, script: *child, links: held_links, direct: *direct });
-        }
-        let adjacency: &'j [script_unit::LinkEdge<'j>] = jobs.alloc_slice_copy(&edges);
+    let mut producers: blaze_own::Vec<Producer<'j>, &'j Frame> = blaze_own::Vec::with_capacity_in(closure.len(), jobs);
+    let edge_rows = plan::links_edges_for(graph, script, consumer);
+    let mut edges = blaze_own::Vec::with_capacity_in(edge_rows.len(), jobs);
+    for (parent, child, links, direct) in edge_rows {
+        edges.push(script_unit::LinkEdge { parent, script: child, links: jobs.alloc_str(links), direct });
+    }
+    let adjacency = edges.into_bump_slice();
     for (input, links, direct) in closure.iter() {
         // A producer of a reader on one side is that side's run (its `links` crate is a crate
         // of the same side's list).
@@ -2462,11 +2423,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         // standalone producer here, and plan::runs input edges point at that exact slot's
         // subject. A generic `name_of(side, ...)` call can return a subject no input carries
         // when the planner picked a distinct name for this producer (finding 2).
-        let erased = Erased::new(jobs);
-        let Some(names) = names.as_ref() else {
-            return Ok(Prepared::Said { what: "a `links` input has no planned names", words: said(jobs, "the script job has no validated crate-list names"), hole: false });
-        };
-        let dep = match planned_producer_name(graph, *input, names, task.name, erased.handle()) {
+        let dep = match planned_producer_name(*input, names, run) {
             Ok(dep) => dep,
             Err(missing) => {
                 return Ok(Prepared::Said {
@@ -2498,7 +2455,7 @@ pub(crate) fn job<'f: 'j, 'j>(
     };
     // The first job made ready opens what the pool shares; a job that only asked for inputs
     // (above) opened none.
-    let shared = match scripts.shared(&cx, env, probes, store, tool, scripts_producer, workers, world, frame) {
+    let shared = match scripts.shared(&cx, env, probes, cross, store, tool, scripts_producer, workers, world, frame) {
         Ok(shared) => shared,
         Err(words) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{words}")), hole: true }),
     };
@@ -2557,14 +2514,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(folded) => folded,
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
     };
-    // Resolve the run kind from the validated CrateList run table, which the planner and names
-    // worker agreed on (findings 3 + 8). A cross-target command's standalone host-dependency
-    // run must keep the host triple and cfg at runtime, not the command's --target.
-    let run_kind = names
-        .as_ref()
-        .map(|n| run_kind_of(n, task.name))
-        .unwrap_or(crate::scripts::plan::Consumer::Checked);
-    Ok(Prepared::Ready(ScriptJob { caller_env, name: task.name, shared, script, selected, side, run_kind, cfg, files, producers: producers.into_bump_slice(), adjacency, checkout: CheckoutReads::Hole, deps_digest }))
+    Ok(Prepared::Ready(ScriptJob { caller_env, name: task.name, shared, script, selected, side, run_kind: consumer, cfg, files, producers: producers.into_bump_slice(), adjacency, checkout: CheckoutReads::Hole, deps_digest }))
 }
 
 /// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
@@ -2782,13 +2732,8 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         deps_digest: job.deps_digest,
         producer: Some(shared.producer_id),
     };
-    // The one cfg this run sees matches the one the planner hashed into the source key
-    // (plan.rs `dependency_source`). A standalone host-dependency run (`plan::Consumer::HostDependency`)
-    // is always on the host with the host served unit's cfg; a checked target-side run also
-    // passes its world row cfg so execution and keying agree. Macro-side `run_kind` is Native
-    // (the wasm path was removed), so it no longer reaches this branch. The cfg is resolved by
-    // `prepare::prepare` earlier on for every legitimate run row, so we always pass it through.
-    let side_cfg = if job.cfg.is_empty() { None } else { Some(side_atoms(job.cfg, alloc.clone())) };
+    // Even an empty planned cfg is authoritative. None asks for the generic graph cfg.
+    let side_cfg = side_atoms(job.cfg, alloc);
     let checkout_prefix = match job.files {
         // Workspace-member packages live at the checkout root.
         Files::Member { .. } => Some(""),
@@ -2802,16 +2747,14 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // its error (`ScriptError`), so no read list makes it stand, and standing on its drive inputs
     // alone would keep it failed past the edit that fixes it (rule 21).
     let failed_hole = is_checkout && matches!(job.checkout, CheckoutReads::Kept { .. });
-    let ran = match script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, side_cfg.as_ref().map(|atoms| atoms.as_slice()), tree, root, &given, job.adjacency, alloc) {
+    let ran = match script_unit::outputs_given(&shared.runtime, &setting, graph, job.script, Some(side_cfg.as_slice()), tree, root, &given, job.adjacency, alloc) {
         Ok(ran) => ran,
         Err(error) => {
             let hole = failed_hole || error.is_host_environment_failure();
             return failed("a build script failed", format_args!("the build script of {package} failed: {error}"), hole);
         }
     };
-    if let Some(linux) = shared.linux_sysroot
-        && let Err(why) = linux.verify_unchanged(crate::graph::TRIPLE, alloc)
-    {
+    if let Err(why) = shared.verify_sysroot_unchanged(script_target, alloc) {
         let text = blaze_text::text_in(scratch, |out| {
             use blaze_text::{PutDisplay as _, Writes as _};
             out.str("the build script of ")
@@ -2820,7 +2763,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
                 .put_display(&why)
         });
         return failed_text(
-            "the Linux host sysroot changed during build-script execution",
+            "the build script's sysroot changed during execution",
             text.as_str(),
             true,
         );
@@ -3072,8 +3015,9 @@ mod shared_command_probes_dst {
 
     use super::{FetchEnv, ProbeErrorKind, ProbeOncePlant, ProbeSetupError, SharedCommandProbes};
 
-    fn sim_env<'a>(io: &Io) -> FetchEnv<'a> {
+    pub(super) fn sim_env<'a>(io: &Io) -> FetchEnv<'a> {
         FetchEnv {
+            caller_env: Default::default(),
             clock: io.need_clock().expect("sim clock"),
             checkout: "",
             served: crate::engine_script_reads::Served::Simulated,

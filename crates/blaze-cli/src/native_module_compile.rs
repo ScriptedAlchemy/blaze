@@ -2210,6 +2210,8 @@ pub(crate) enum SelfCompileError {
     /// deterministic inputs, so callers return `Did::Hole` and NEVER persist it as a cached
     /// `MacroModule` / `ScriptModule` refusal record (Issue #3075, Rule 21).
     HostToolUnavailable(std::string::String),
+    /// A native dependency script has no valid host-side unit to serve.
+    ScriptPlan(crate::scripts::plan::PlanError),
     /// Any compilation, resolution, linking, validation, or publication failure.
     Failed(std::string::String),
 }
@@ -2240,6 +2242,7 @@ impl core::fmt::Display for SelfCompileError {
                     )
                 }
             }
+            SelfCompileError::ScriptPlan(error) => write!(f, "dep build-script plan: {error}"),
             SelfCompileError::StoreError(msg)
             | SelfCompileError::HostToolUnavailable(msg)
             | SelfCompileError::Failed(msg) => f.write_str(msg),
@@ -3000,8 +3003,7 @@ fn scan_host_feature_rows<'a, 'tc>(
 
 /// Orders `(served_unit, build_script_unit)` pairs from `unit_order` so every upstream `links`
 /// producer's build script runs strictly before any downstream build script that reads its
-/// `DEP_<LINKS>_*` metadata (Issue #2894). Also pulls in any transitive `links_closure` producer
-/// scripts whose served unit is in `graph`.
+/// `DEP_<LINKS>_*` metadata (Issue #2894). Every transitive producer must serve a host library.
 fn order_dep_build_scripts(
     graph: &UnitGraph<'_>,
     unit_order: &[UnitId],
@@ -3030,9 +3032,8 @@ fn order_dep_build_scripts(
     for i in 0..initial_len {
         let bs_id = dep_scripts[i].1;
         for (up_bs, _, _) in crate::scripts::plan::links_closure_for(graph, bs_id, consumer) {
-            if seen_scripts.insert(up_bs)
-                && let Some(serves) = script_unit::served(graph, up_bs)
-            {
+            if seen_scripts.insert(up_bs) {
+                let serves = crate::scripts::plan::host_served(graph, up_bs).map_err(SelfCompileError::ScriptPlan)?;
                 dep_scripts.push((serves, up_bs));
             }
         }
@@ -3042,7 +3043,7 @@ fn order_dep_build_scripts(
     }
     // Topological sort over the host-consumer edges, same projection the planner and wave-1
     // drive use, so the order never pulls a producer from the wrong (cross) slot.
-    let topo = crate::scripts::plan::links_order_for(graph, crate::scripts::plan::Consumer::HostDependency)
+    let topo = crate::scripts::plan::links_order_for(graph, consumer)
         .map_err(|e| SelfCompileError::Failed(std::format!("dep build-script links order: {e}")))?;
     let mut rank: HashMap<UnitId, usize> = HashMap::with_capacity(topo.len());
     for (pos, bs_id) in topo.into_iter().enumerate() {
@@ -6657,7 +6658,7 @@ mod tests {
         units.push(mk_unit(1, "reader", UnitKind::BuildScript, &[], None, None));
         units.push(mk_unit(2, "meta", UnitKind::Lib, &[], Some(4), Some("meta")));
         units.push(mk_unit(2, "meta", UnitKind::BuildScript, &[], None, None));
-        let graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
+        let mut graph = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
         // Even when `unit_order` puts `meta` before `reader` (so `unit_order.iter().rev()` visits
         // `reader` first!), `order_dep_build_scripts` must place `meta` (4) strictly before `reader` (2).
@@ -6672,6 +6673,31 @@ mod tests {
         let pulled = super::order_dep_build_scripts(&graph, &partial_order, UnitId(0), CompileMode::ProcMacro)
             .expect("pulls transitive links producer");
         assert_eq!(pulled, std::vec![(UnitId(3), UnitId(4)), (UnitId(1), UnitId(2))]);
+
+        // The same script serves both libraries. The target row comes first, but wave 0
+        // must attach its outputs to the host library reached from the macro.
+        graph.units[3].for_host = false;
+        graph.units[3].feature_side = HostFeatureSide::Target;
+        graph.units.push(mk_unit(2, "meta", UnitKind::Lib, &[], Some(4), Some("meta")));
+        graph.units[1].deps[0].unit = UnitId(5);
+        let split = super::order_dep_build_scripts(&graph, &partial_order, UnitId(0), CompileMode::ProcMacro)
+            .expect("the host producer exists");
+        assert_eq!(split, std::vec![(UnitId(5), UnitId(4)), (UnitId(1), UnitId(2))]);
+
+        // Only the host library closes the cycle. A target-side walk would accept it.
+        graph.units[1].links = Some(Text::from_str_in("reader", alloc));
+        graph.units[5].deps.push(UnitDep { name: Text::from_str_in("reader", alloc), unit: UnitId(1) });
+        let cycle = super::order_dep_build_scripts(&graph, &partial_order, UnitId(0), CompileMode::ProcMacro)
+            .expect_err("host links cycle");
+        assert!(matches!(cycle, super::SelfCompileError::Failed(msg) if msg.contains("cycle")));
+
+        // Leave the reader's links edge intact through the target row alone.
+        graph.units[1].deps[0].unit = UnitId(3);
+        graph.units.pop().expect("remove the host library");
+        assert!(matches!(
+            super::order_dep_build_scripts(&graph, &partial_order, UnitId(0), CompileMode::ProcMacro),
+            Err(super::SelfCompileError::ScriptPlan(crate::scripts::plan::PlanError::MissingHostServedLibrary { unit: UnitId(4) }))
+        ));
     }
 
     #[test]

@@ -601,6 +601,7 @@ pub(crate) struct ScriptsStage<'f> {
     /// - `planned_script_probes` is keyed by `MacroModule` subject for build scripts.
     planned_macro_probes: Vec<(blaze_unit_graph::UnitId, PlannedProbe), &'f Frame>,
     planned_script_probes: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    planned_cross: Option<Result<[u8; 32], crate::scripts::ProbeSetupError>>,
     /// Each planned task's reads, by name, sorted: what its plan hands it.
     reads: Vec<(Name, Vec<Name, &'f Frame>), &'f Frame>,
     runs: Vec<RunPlan<'f>, &'f Frame>,
@@ -1207,6 +1208,7 @@ impl<'f> ScriptsStage<'f> {
             macros: None,
             planned_macro_probes: Vec::new_in(frame),
             planned_script_probes: Vec::new_in(frame),
+            planned_cross: None,
             reads: Vec::new_in(frame),
             runs: Vec::new_in(frame),
             completed: BTreeMap::new_in(frame),
@@ -1476,7 +1478,9 @@ impl<'f> ScriptsStage<'f> {
         }
         // The crate-list rows supply the module and producer reads for both checked scripts
         // and standalone host producers. A standing graph needs no decoding to plan them.
-        for (name, source) in crate::scripts::parts_for(names, env, frame) {
+        let parts = crate::scripts::parts_for(names, env, frame);
+        self.planned_cross = parts.cross;
+        for (name, source) in parts.sources {
             if let Some((allowed_scripts, _, _)) = &scoped_sets
                 && !allowed_scripts.contains(&name)
             {
@@ -1613,7 +1617,7 @@ impl<'f> ScriptsStage<'f> {
         let made = work::unwinding(|| {
             crate::scripts::job(
                 cx, handles.root, store, &mut self.scripts, &mut names.names, handles.env, handles.probes,
-                self.planned_script_probes.as_slice(), tool, scripts_producer,
+                self.planned_script_probes.as_slice(), self.planned_cross.as_ref(), tool, scripts_producer,
                 handles.workers.get(), handles.lock, handles.members, &drive, frame, jobs,
             )
         });
@@ -1887,14 +1891,18 @@ impl<'f> ScriptsStage<'f> {
             let task = &task;
             let done = self.completed.remove(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
             let Completed { drive, mut made, mut owed, mut worker } = done;
-            // Codex #4730283376: revalidate the pinned Linux host sysroot on the coordinator
+            // Revalidate the run's sysroot on the coordinator
             // right before filing and publishing a `Kind::Script` record so a sysroot mutation
             // between worker completion and coordinator publication can never publish stale outputs
             // under the earlier SDK key (Rule 21, Rule 25).
             if name.kind == Kind::Script
                 && made.is_ok()
                 && let Some(Ok(scripts)) = &self.scripts
-                && let Err(why) = scripts.verify_linux_sysroot_unchanged(crate::graph::TRIPLE, handles.env.heap.alloc())
+                && let Err(why) = scripts.verify_sysroot_unchanged(
+                    names.names.as_ref().and_then(|world| world.script_run(name.subject))
+                        .ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?,
+                    handles.env.heap.alloc(),
+                )
             {
                 let text = blaze_text::text_in(frame, |out| out.put_display(&why));
                 let words = work::held_str(text.as_str(), frame);
@@ -1902,7 +1910,7 @@ impl<'f> ScriptsStage<'f> {
                     failure: TaskFailure {
                         name,
                         why: Why::Refused {
-                            what: "the Linux host sysroot changed before publishing build-script outputs",
+                            what: "the sysroot changed before publishing build-script outputs",
                             rule: crate::scripts::RULE,
                         },
                     },

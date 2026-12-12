@@ -12,6 +12,7 @@ use edition::PackageEdition;
 
 use super::{MACRO_TARGET, links_closure, side_atoms};
 use super::plan::{Consumer, links_closure_for};
+use super::shared_command_probes_dst::sim_env;
 use blaze_proc_macro::script_sandbox::ScriptRoot;
 use blaze_proc_macro::script_unit;
 
@@ -240,7 +241,6 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
     use bstd::io::{Io, Limits, SimWorld};
 
     use super::{NativeSysrootId, RanAs, parts, sdk_identity_for_host};
-    use crate::fetch::FetchEnv;
     use crate::sdk::{LinuxHostSysroot, ResolvedLinuxHost};
 
     let linux_a = NativeSysrootId::LinuxHost([0x11; 32]);
@@ -254,33 +254,18 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
     assert_ne!(key(RanAs::Native, Some(linux_a)), key(RanAs::Native, None), "missing Linux sysroot must key distinctly from a resolved Linux sysroot");
 
     let io = Io::simulated(SimWorld::new(7, Limits::USUAL));
-    let mut env = FetchEnv {
-        clock: io.need_clock().expect("sim clock"),
-        checkout: "",
-        served: crate::engine_script_reads::Served::Simulated,
-        cert_file: None,
-        cert_dir: None,
-        rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
-        home: Some("/h"),
-        cargo_home: None,
-        start: None,
-        toolchain: blaze_toolchain::PINNED,
-        fs: io.need_fs().expect("sim fs"),
-        sdk: crate::sdk::NONE_IN_TESTS,
-        linux_sysroot: Ok(None),
-        exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
-        lan_peer: crate::fetch::LanPeerConfig::DISABLED,
-        shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
-        target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
-        target_given: false,
-        target_sysroot_env: None,
-        heap: blaze_own::testing::heap(),
-    };
+    let mut env = sim_env(&io);
     const LINUX_HOST: &str = "aarch64-unknown-linux-gnu";
     const MACOS_HOST: &str = "aarch64-apple-darwin";
-    assert!(sdk_identity_for_host(&env, LINUX_HOST).is_none(), "cleanly absent Linux sysroot yields None");
+    let blaze_build_script::toolchain::Sysroot::Pinned { sha256 } =
+        blaze_proc_macro::native_setting::host_sysroot(LINUX_HOST).expect("Linux host pin")
+    else {
+        panic!("the arm64 Linux host must have a pinned sysroot");
+    };
+    let pinned = Some(NativeSysrootId::Pinned(sha256));
+    assert!(sdk_identity_for_host(&env, LINUX_HOST) == pinned, "a missing system sysroot cannot erase the pin");
     env.linux_sysroot = Err("broken nix-support/libc-cflags");
-    assert!(sdk_identity_for_host(&env, LINUX_HOST).is_none(), "failed Linux sysroot probe yields None");
+    assert!(sdk_identity_for_host(&env, LINUX_HOST) == pinned, "a failed system probe cannot erase the pin");
     env.linux_sysroot = Ok(Some(ResolvedLinuxHost {
         sysroot: LinuxHostSysroot {
             dir: "/nix/store/abc-glibc-dev",
@@ -298,11 +283,9 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         sdk_version: "1111111111111111111111111111111111111111111111111111111111111111",
         id: [0x11; 32],
     }));
-    assert!(sdk_identity_for_host(&env, LINUX_HOST) == Some(linux_a), "resolved Linux host sysroot yields NativeSysrootId::LinuxHost");
+    assert!(sdk_identity_for_host(&env, LINUX_HOST) == pinned, "a system sysroot cannot replace the pin");
 
-    // Even when `SDKROOT` happens to resolve a valid macOS SDK alongside `linux_sysroot`,
-    // `sdk_identity_for_host` selects strictly by `host_sysroot(host)`: LinuxHost uses
-    // `linux_sysroot` and MacosSdk uses `env.sdk` (matching `open_shared`, Rule 21).
+    // Even with both system SDKs present, a pinned Linux host keeps its pinned identity.
     let mac_sdk = blaze_apple_sdk::resolve(
         Some("/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.0.sdk"),
         || Err(blaze_apple_sdk::XcrunFailed::NotMacos),
@@ -312,8 +295,8 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
     .expect("valid macOS SDK");
     env.sdk = Ok(mac_sdk);
     assert!(
-        sdk_identity_for_host(&env, LINUX_HOST) == Some(linux_a),
-        "Linux host must key by LinuxHost sysroot even when env.sdk is populated"
+        sdk_identity_for_host(&env, LINUX_HOST) == pinned,
+        "Linux host must key by its pinned sysroot even when env.sdk is populated"
     );
     assert!(
         sdk_identity_for_host(&env, MACOS_HOST) == Some(NativeSysrootId::Macos(mac_sdk.identity())),
@@ -323,21 +306,14 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         sdk_identity_for_host(&env, "riscv64gc-unknown-linux-gnu").is_none(),
         "unpinned host yields None"
     );
-    // Cross-target builds (`target != host`) must NEVER fall back to the host's `/usr` sysroot.
+    // No implicit cross sysroot may be taken from the host's home.
+    env.home = None;
     assert!(
         super::sdk_identity_for(&env, LINUX_HOST, "x86_64-unknown-linux-gnu").is_none(),
         "cross-target without pinned sysroot must yield None, never host LinuxHost"
     );
-    let cross_root = std::env::temp_dir().join(std::format!(
-        "blaze-cross-sysroot-test-{}-{}",
-        std::process::id(),
-        0u32
-    ));
-    let _ = std::fs::remove_dir_all(&cross_root);
-    std::fs::create_dir_all(cross_root.join("include")).expect("create cross include dir");
-    std::fs::write(cross_root.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("write features.h");
-    let cross_root_str = cross_root.to_str().expect("utf8 cross_root");
-    env.target_sysroot_env = Some(cross_root_str);
+    let cross_root = cross_sysroot();
+    env.target_sysroot_env = Some(cross_root.path().to_str().expect("utf8 cross root"));
     assert!(
         matches!(
             super::sdk_identity_for(&env, LINUX_HOST, "x86_64-unknown-linux-gnu"),
@@ -345,8 +321,6 @@ fn scripts_linux_native_sysroot_id_moves_key_and_handles_missing_sysroot() {
         ),
         "cross-target with BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU must key by NativeSysrootId::Pinned"
     );
-    drop(env);
-    let _ = std::fs::remove_dir_all(&cross_root);
 
     // Commands that did not resolve a Linux host sysroot leave `env.linux_sysroot = Ok(None)`:
     // `linux_native_setting_for_env` MUST refuse immediately without touching `/usr/include`.
@@ -378,97 +352,76 @@ fn scripts_no_sdk_refusal_names_both_attempts() {
     println!("refusal names both");
 }
 
-/// A cross-target command must key a standalone host-dependency producer with the host SDK,
-/// while a checked target-side run keys with the command target's pinned SDK. The test builds
-/// the real validated `Names` list and calls the production `parts_for` projection.
-#[test]
-fn scripts_parts_for_places_host_producer_and_target_run_by_their_own_side() {
-    use super::{RanAs, parts_for, run_target, sdk_bytes, sdk_identity_for};
-    use crate::fetch::FetchEnv;
+fn cross_sysroot() -> blaze_core::temp::TempDir {
+    let root = blaze_core::temp::TempDir::for_test("blaze-script-sysroot-");
+    std::fs::create_dir(root.path().join("include")).expect("create cross include dir");
+    std::fs::write(root.path().join("include/features.h"), b"#define __GLIBC__ 2\n").expect("write features.h");
+    root
+}
 
-    const HOST_SUBJECT: [u8; 32] = [0x11; 32];
-    const TARGET_SUBJECT: [u8; 32] = [0x22; 32];
-    const MACRO_SUBJECT: [u8; 32] = [0x33; 32];
-    const HOST_SOURCE: [u8; 32] = [0x44; 32];
-    const TARGET_SOURCE: [u8; 32] = [0x55; 32];
-    const MODULE: [u8; 32] = [0x66; 32];
-    let cross = match crate::graph::TargetTriple::host() {
-        Some(crate::graph::TargetTriple::Aarch64AppleDarwin) => crate::graph::TargetTriple::X86_64UnknownLinuxGnu,
-        Some(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu) => crate::graph::TargetTriple::X86_64UnknownLinuxGnu,
-        Some(crate::graph::TargetTriple::X86_64UnknownLinuxGnu) => crate::graph::TargetTriple::Aarch64UnknownLinuxGnu,
-        _ => crate::graph::TargetTriple::X86_64UnknownLinuxGnu,
-    };
-    let cross_target = cross.as_str();
+fn cross_target() -> crate::graph::TargetTriple {
+    use crate::graph::TargetTriple;
+    match TargetTriple::host().expect("supported host") {
+        TargetTriple::X86_64UnknownLinuxGnu => TargetTriple::Aarch64UnknownLinuxGnu,
+        _ => TargetTriple::X86_64UnknownLinuxGnu,
+    }
+}
 
-    // A minimal v-current CrateList: zero crate rows and two strictly ordered run rows. The
-    // rows intentionally share Side::Target; only the host-dependency byte distinguishes the
-    // standalone producer from the checked target-side run.
-    let mut heap = std::vec::Vec::new();
-    let mut run_bytes = |subject: [u8; 32], unit: u32, host_dependency: bool, source: [u8; 32], name: &str| -> [u8; 128] {
-        let mut row = [0u8; 128];
+/// A run-only CrateList, ordered by subject. Each row lists the unit, side, host-dependency
+/// flag, source and the exact subjects whose records the reader takes as inputs.
+fn run_names(rows: &[([u8; 32], u32, Side, bool, [u8; 32], &[[u8; 32]])]) -> crate::names::Names<'static> {
+    use blaze_world::crate_list::{HEADER_LEN, NONE, RUN, VERSION};
+
+    let heap = blaze_own::testing::heap().alloc();
+    let mut list = blaze_own::Vec::new_in(blaze_own::testing::bump());
+    list.resize(HEADER_LEN, 0u8);
+    list[..4].copy_from_slice(b"BZCL");
+    list[4..6].copy_from_slice(&VERSION.to_le_bytes());
+    for entry in list[20..40].chunks_exact_mut(4) {
+        entry.copy_from_slice(&NONE.to_le_bytes());
+    }
+    list[52..56].copy_from_slice(&u32::try_from(rows.len()).expect("runs").to_le_bytes());
+    let mut count = 0u32;
+    for &(subject, unit, side, host_dependency, source, producers) in rows {
+        let mut row = [0u8; RUN];
         row[..32].copy_from_slice(&subject);
         row[32..36].copy_from_slice(&unit.to_le_bytes());
-        row[36] = 0; // Side::Target
+        row[36] = u8::from(side == Side::Macro);
         row[37] = u8::from(host_dependency);
-        row[38] = 0; // not a workspace member
-        row[39] = 2; // RanAs::Native
-        let name_off = heap.len() as u32;
-        heap.extend_from_slice(name.as_bytes());
-        row[40..44].copy_from_slice(&name_off.to_le_bytes());
-        row[44..48].copy_from_slice(&(name.len() as u32).to_le_bytes());
-        let version_off = heap.len() as u32;
-        heap.extend_from_slice(b"1.0.0");
-        row[48..52].copy_from_slice(&version_off.to_le_bytes());
-        row[52..56].copy_from_slice(&5u32.to_le_bytes());
-        row[56..60].copy_from_slice(&0u32.to_le_bytes()); // producer start
-        row[60..64].copy_from_slice(&0u32.to_le_bytes()); // producer count
-        // Producer range is empty.
+        row[39] = super::RanAs::Native as u8;
+        let len = u32::try_from(producers.len()).expect("producer count");
+        row[56..60].copy_from_slice(&count.to_le_bytes());
+        row[60..64].copy_from_slice(&len.to_le_bytes());
+        count += len;
         row[64..96].copy_from_slice(&source);
-        row[96..128].copy_from_slice(&MODULE);
-        row
-    };
-    let host_row = run_bytes(HOST_SUBJECT, 7, true, HOST_SOURCE, "host-helper");
-    let target_row = run_bytes(TARGET_SUBJECT, 8, false, TARGET_SOURCE, "target-script");
-    // A third row is for the macro side (Side::Macro byte 1). `run_target(Side::Macro, _)` always
-    // resolves to TRIPLE, so this row's key must equal the host placement — it must NOT move with
-    // the command target.
-    let macro_row = run_bytes(MACRO_SUBJECT, 9, false, HOST_SOURCE, "macro-helper");
-    macro_row[36] = 1; // Side::Macro
-    let mut list = std::vec::Vec::new();
-    list.extend_from_slice(b"BZCL");
-    list.extend_from_slice(&blaze_world::crate_list::VERSION.to_le_bytes());
-    list.extend_from_slice(&0u16.to_le_bytes());
-    list.extend_from_slice(&0u32.to_le_bytes()); // crate rows
-    list.extend_from_slice(&0u32.to_le_bytes()); // dependency rows
-    list.extend_from_slice(&(heap.len() as u32).to_le_bytes());
-    for _ in 0..5 {
-        list.extend_from_slice(&u32::MAX.to_le_bytes());
+        row[96..128].copy_from_slice(&[0x66; 32]);
+        list.extend_from_slice(&row);
     }
-    list.extend_from_slice(&0u32.to_le_bytes()); // trees
-    list.extend_from_slice(&0u32.to_le_bytes()); // corrections
-    list.extend_from_slice(&0u32.to_le_bytes()); // modules
-    list.extend_from_slice(&3u32.to_le_bytes()); // runs
-    list.extend_from_slice(&0u32.to_le_bytes()); // producers
-    list.extend_from_slice(&0u32.to_le_bytes()); // macros
-    list.extend_from_slice(&host_row);
-    list.extend_from_slice(&target_row);
-    list.extend_from_slice(&macro_row);
-    list.extend_from_slice(&heap);
-    let leaked: &'static [u8] = std::boxed::Box::leak(list.into_boxed_slice());
-    let names = crate::names::Names::of_list(leaked, None, blaze_own::testing::heap().alloc())
-        .expect("the run-only list opens");
+    list[56..60].copy_from_slice(&count.to_le_bytes());
+    for row in rows {
+        for producer in row.5 {
+            list.extend_from_slice(producer);
+        }
+    }
+    crate::names::Names::of_list(list.into_bump_slice(), None, heap).expect("run-only crate list")
+}
 
-    // A real pinned cross sysroot marker lets the target placement resolve a content digest
-    // without network or a preinstalled sysroot.
-    let cross_root = std::env::temp_dir().join(std::format!(
-        "blaze-parts-for-placement-{}-{}",
-        std::process::id(),
-        0u32
-    ));
-    let _ = std::fs::remove_dir_all(&cross_root);
-    std::fs::create_dir_all(cross_root.join("include")).expect("create cross include dir");
-    std::fs::write(cross_root.join("include/features.h"), b"#define __GLIBC__ 2\n").expect("marker");
-    let cross_root_str = cross_root.to_str().expect("utf8 cross root");
+/// Host dependencies and macros use the host SDK even when a checked run targets a cross SDK.
+#[test]
+fn scripts_parts_for_places_host_producer_and_target_run_by_their_own_side() {
+    use super::{NativeSysrootId, RanAs, parts, parts_for, sdk_identity_for};
+    use blaze_ids::ContentId;
+
+    const HOST: [u8; 32] = [0x11; 32];
+    const TARGET: [u8; 32] = [0x22; 32];
+    const MACRO: [u8; 32] = [0x33; 32];
+    const SOURCE: [u8; 32] = [0x44; 32];
+    let names = run_names(&[
+        (HOST, 7, Side::Target, true, SOURCE, &[]),
+        (TARGET, 8, Side::Target, false, SOURCE, &[]),
+        (MACRO, 9, Side::Macro, false, SOURCE, &[]),
+    ]);
+    let cross_root = cross_sysroot();
     let host_sdk = blaze_apple_sdk::resolve(
         Some("/host-sdk"),
         || -> Result<&'static str, blaze_apple_sdk::XcrunFailed<'static>> { panic!("SDKROOT is set") },
@@ -479,78 +432,48 @@ fn scripts_parts_for_places_host_producer_and_target_run_by_their_own_side() {
     )
     .expect("a deterministic host SDK identity");
     let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(11, bstd::io::Limits::USUAL));
-    let mut env = FetchEnv {
-        caller_env: Default::default(),
-        clock: io.need_clock().expect("clock"),
-        checkout: "",
-        served: crate::engine_script_reads::Served::Simulated,
-        cert_file: None,
-        cert_dir: None,
-        rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
-        home: Some("/h"),
-        cargo_home: None,
-        start: None,
-        toolchain: blaze_toolchain::PINNED,
-        fs: io.need_fs().expect("fs"),
-        sdk: Ok(host_sdk),
-        linux_sysroot: Ok(None),
-        exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
-        lan_peer: crate::fetch::LanPeerConfig::DISABLED,
-        shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
-        target: cross,
-        target_given: true,
-        target_sysroot_env: Some(cross_root_str),
-        heap: blaze_own::testing::heap(),
+    let mut env = sim_env(&io);
+    env.sdk = Ok(host_sdk);
+    env.target = cross_target();
+    env.target_given = true;
+    env.target_sysroot_env = Some(cross_root.path().to_str().expect("utf8 cross root"));
+    let host = crate::graph::TRIPLE;
+    let host_id = sdk_identity_for(&env, host, host);
+    let cross_id = sdk_identity_for(&env, host, env.target.as_str());
+    assert!(matches!(cross_id, Some(NativeSysrootId::Pinned(_))));
+    assert!(host_id != cross_id, "the control needs two different SDK identities");
+    let alloc = env.heap.alloc();
+    let key = |subject, sdk| {
+        parts([(ContentId(subject), ContentId(SOURCE), RanAs::Native)].into_iter(), sdk, alloc)[0]
     };
-
-    assert_eq!(run_target(Side::Target, crate::scripts::plan::Consumer::HostDependency, cross_target), crate::graph::TRIPLE);
-    assert_eq!(run_target(Side::Target, crate::scripts::plan::Consumer::Checked, cross_target), cross_target);
-
-    let parts = parts_for(&names, &env, blaze_own::testing::heap().alloc());
-    let host_key = parts.iter().find(|(name, _)| name.subject.0 == HOST_SUBJECT).expect("host part").1;
-    let target_key = parts.iter().find(|(name, _)| name.subject.0 == TARGET_SUBJECT).expect("target part").1;
-    let macro_key = parts.iter().find(|(name, _)| name.subject.0 == MACRO_SUBJECT).expect("macro part").1;
-    let target_sdk_id = sdk_identity_for(&env, crate::graph::TRIPLE, cross_target);
-    let mut host_env = env;
-    host_env.target = crate::graph::TargetTriple::Aarch64AppleDarwin;
-    let host_command_parts = parts_for(&names, &host_env, blaze_own::testing::heap().alloc());
-    let host_command_host_key = host_command_parts.iter().find(|(name, _)| name.subject.0 == HOST_SUBJECT).expect("host part").1;
-    let host_command_target_key = host_command_parts.iter().find(|(name, _)| name.subject.0 == TARGET_SUBJECT).expect("target part").1;
-    let host_command_macro_key = host_command_parts.iter().find(|(name, _)| name.subject.0 == MACRO_SUBJECT).expect("macro part").1;
-
-    // Control: if parts_for incorrectly used the command target for every row, both rows would
-    // resolve the cross SDK for the host producer too. The host row must keep its host placement
-    // and therefore the same key when the command target changes; the checked target row must move.
-    assert_eq!(host_key, host_command_host_key, "a host producer's key moved with the command target");
-    assert_ne!(target_key, host_command_target_key, "a checked target run did not use the command target");
-    // Macro row: `run_target(Side::Macro, _)` always resolves to TRIPLE regardless of command
-    // target, so its key equals the host-placement identity. It must not move when the command
-    // target changes (it does not even reach the target sysroot).
+    let planned = parts_for(&names, &env, alloc);
     assert_eq!(
-        macro_key, host_command_macro_key,
-        "a Side::Macro run's key must stay on the host placement even when the command targets cross"
+        planned.sources.as_slice(),
+        &[key(HOST, host_id), key(TARGET, cross_id), key(MACRO, host_id)],
     );
-    let host_sdk_id_macro = sdk_identity_for(&env, crate::graph::TRIPLE, crate::graph::TRIPLE);
-    let (macro_bytes, macro_len) = sdk_bytes(RanAs::Native, host_sdk_id_macro);
-    let (host_bytes, host_len) = sdk_bytes(RanAs::Native, host_sdk_id_macro);
+    let expected = planned.cross.expect("cross placement").expect("planned sysroot");
+    assert!(Some(NativeSysrootId::Pinned(expected)) == cross_id);
+    let root_path = cross_root.path().to_str().expect("cross path");
+    super::verify_cross_marker(env.target.as_str(), root_path, expected, alloc).expect("unchanged marker");
+    std::fs::write(cross_root.path().join("include/features.h"), b"#define __GLIBC__ 3\n").expect("change marker");
+    assert!(super::verify_cross_marker(env.target.as_str(), root_path, expected, alloc).is_err());
+    let changed = parts_for(&names, &env, alloc);
+    assert_ne!(changed.cross.expect("cross placement").expect("changed marker"), expected);
+    assert_ne!(changed.sources[1], planned.sources[1]);
+    assert_eq!(changed.sources[0], planned.sources[0]);
+    assert_eq!(changed.sources[2], planned.sources[2]);
+    env.target = crate::graph::TargetTriple::host().expect("supported host");
+    env.target_given = false;
+    env.target_sysroot_env = None;
     assert_eq!(
-        &macro_bytes[..macro_len], &host_bytes[..host_len],
-        "a Side::Macro run's SDK bytes must equal the host placement's"
+        parts_for(&names, &env, alloc).sources.as_slice(),
+        &[key(HOST, host_id), key(TARGET, host_id), key(MACRO, host_id)],
     );
-
-    let host_sdk_id = sdk_identity_for(&host_env, crate::graph::TRIPLE, crate::graph::TRIPLE);
-    let (host_bytes, host_len) = sdk_bytes(RanAs::Native, host_sdk_id);
-    let (target_bytes, target_len) = sdk_bytes(RanAs::Native, target_sdk_id);
-    assert_ne!(&host_bytes[..host_len], &target_bytes[..target_len]);
-    drop(host_env);
-    let _ = std::fs::remove_dir_all(&cross_root);
-    println!("parts_for places host and target runs separately");
+    assert_ne!(key(TARGET, cross_id), key(TARGET, host_id));
 }
 
-/// Item 8: a `links`-bearing script reached only through the reader script's build-dependency
-/// edge is a task input but is not a `links` producer. A separate real direct `links` edge is
-/// the positive control. The adjacency is the same production planner projection `job` passes to
-/// `outputs_given`; no test hardcodes `direct: false`.
+/// A build dependency contributes a task input. Only the separate direct `links` edge
+/// contributes metadata to the reader.
 #[test]
 fn scripts_a_build_dependency_output_is_not_turned_into_dep_metadata() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -563,10 +486,16 @@ fn scripts_a_build_dependency_output_is_not_turned_into_dep_metadata() {
     units.push(unit(1, "linked", UnitKind::BuildScript, &[], None, None));
     // The reader script itself has the build-dependency edge to unit 4. Unit 4's library has
     // a build script (5) with `links = "builddep"`, but that is not a links edge from reader.
-    units.push(unit(0, "builddep-lib", UnitKind::Lib, &[], Some(5), Some("builddep")));
+    units.push(unit(2, "builddep-lib", UnitKind::Lib, &[], Some(5), Some("builddep")));
     units.push(unit(2, "builddep", UnitKind::BuildScript, &[], None, None));
+    units[4].for_host = true;
+    units[5].for_host = true;
     units[0].deps.push(UnitDep { name: t("builddep-lib"), unit: UnitId(4) });
     let graph = UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
+    let reader = super::plan::RunId { unit: UnitId(0), side: Side::Target, consumer: Consumer::Checked };
+    let plans = super::plan::runs(&graph, core::iter::once(reader), alloc).expect("reader plan");
+    let inputs = &plans.iter().find(|row| row.id == reader).expect("reader").inputs;
+    assert!(inputs.contains(&super::plan::RunId { unit: UnitId(5), side: Side::Target, consumer: Consumer::HostDependency }));
 
     let linked_outputs = blaze_build_script::outputs::Outputs::read(
         b"cargo::metadata=linked=yes\n",
@@ -593,10 +522,10 @@ fn scripts_a_build_dependency_output_is_not_turned_into_dep_metadata() {
     let tree = blaze_proc_macro::script_sandbox::mem_tree(core::iter::empty::<(&str, &[u8])>(), "", None);
     let edge_rows = super::plan::links_edges_for(&graph, UnitId(0), Consumer::Checked);
     assert_eq!(edge_rows, std::vec![(UnitId(0), UnitId(3), "linked", true)]);
-    let adjacency = std::vec![script_unit::LinkEdge { parent: UnitId(0), script: UnitId(3), links: "linked", direct: true }];
-    // Hand BOTH production inputs: direct `links` producer AND build-dependency producer
-    // (which carries `links = "builddep"` in its own served library but appears nowhere in
-    // the reader's adjacency — must not become DEP_* metadata or producer).
+    let adjacency: std::vec::Vec<_> = edge_rows.into_iter().map(|(parent, script, links, direct)| {
+        script_unit::LinkEdge { parent, script, links, direct }
+    }).collect();
+    // Even if both records are handed to the mounting step, only the links edge contributes.
     let given = [script_unit::GivenRun {
         script: UnitId(3),
         links: "linked",
@@ -608,7 +537,7 @@ fn scripts_a_build_dependency_output_is_not_turned_into_dep_metadata() {
         script: UnitId(5),
         links: "builddep",
         outputs: builddep_ref,
-        tree: tree.clone(),
+        tree,
         root: ScriptRoot::package(),
         direct: false,
     }];
@@ -623,12 +552,7 @@ fn scripts_a_build_dependency_output_is_not_turned_into_dep_metadata() {
         "a build-dependency task input must not be presented as a links producer"
     );
 
-    // The build-dependency record IS a production job input (passed as GivenRun), but its
-    // unit never appears in reader's adjacency — so `served_links` must keep it out of
-    // DEP_* metadata and producers. `direct: false` on its handed record signals a read,
-    // not a direct edges match.
-    assert!(builddep_ref.metadata().next().is_some(), "control: the build-dep record does carry metadata");
-    println!("build-dependency outputs stay task inputs, not DEP_* metadata");
+    assert_eq!(builddep_ref.metadata().next(), Some(("secret", "build-input")));
 }
 
 /// A standalone host-dependency producer must walk `links` through the `for_host` library the
@@ -696,244 +620,167 @@ fn scripts_planned_name_of_refuses_a_missing_exact_edge_without_fallback() {
     const READER: [u8; 32] = [0x11; 32];
     const PRODUCER: [u8; 32] = [0x22; 32];
     const SOURCE: [u8; 32] = [0x33; 32];
-    const MODULE: [u8; 32] = [0x44; 32];
-    let mut heap = std::vec::Vec::new();
-    let mut run_row = |subject: [u8; 32], unit: u32, host: bool, producers: &[[u8; 32]]| -> [u8; 128] {
-        let mut row = [0u8; 128];
-        row[..32].copy_from_slice(&subject);
-        row[32..36].copy_from_slice(&unit.to_le_bytes());
-        row[36] = 0;
-        row[37] = u8::from(host);
-        row[39] = 2;
-        let name_off = heap.len() as u32;
-        heap.extend_from_slice(b"producer");
-        row[40..44].copy_from_slice(&name_off.to_le_bytes());
-        row[44..48].copy_from_slice(&8u32.to_le_bytes());
-        let version_off = heap.len() as u32;
-        heap.extend_from_slice(b"1.0.0");
-        row[48..52].copy_from_slice(&version_off.to_le_bytes());
-        row[52..56].copy_from_slice(&5u32.to_le_bytes());
-        // The fixture has one shared producer table beginning at offset 0.
-        let start = 0u32;
-        row[56..60].copy_from_slice(&start.to_le_bytes());
-        row[60..64].copy_from_slice(&(producers.len() as u32).to_le_bytes());
-        row[64..96].copy_from_slice(&SOURCE);
-        row[96..128].copy_from_slice(&MODULE);
-        row
-    };
-    // Producer subjects are stored in a separate producer table. The reader edge names the
-    // producer subject, but the matching producer row is host-only while the reader is checked.
-    let reader_row = run_row(READER, 0, false, &[PRODUCER]);
-    let producer_row = run_row(PRODUCER, 1, true, &[]);
-    let mut list = std::vec::Vec::new();
-    list.extend_from_slice(b"BZCL");
-    list.extend_from_slice(&blaze_world::crate_list::VERSION.to_le_bytes());
-    list.extend_from_slice(&0u16.to_le_bytes());
-    list.extend_from_slice(&0u32.to_le_bytes());
-    list.extend_from_slice(&0u32.to_le_bytes());
-    list.extend_from_slice(&(heap.len() as u32).to_le_bytes());
-    for _ in 0..5 { list.extend_from_slice(&u32::MAX.to_le_bytes()); }
-    list.extend_from_slice(&0u32.to_le_bytes());
-    list.extend_from_slice(&0u32.to_le_bytes());
-    list.extend_from_slice(&0u32.to_le_bytes());
-    list.extend_from_slice(&2u32.to_le_bytes());
-    list.extend_from_slice(&1u32.to_le_bytes());
-    list.extend_from_slice(&0u32.to_le_bytes());
-    list.extend_from_slice(&reader_row);
-    list.extend_from_slice(&producer_row);
-    list.extend_from_slice(&PRODUCER);
-    list.extend_from_slice(&heap);
-    let leaked: &'static [u8] = std::boxed::Box::leak(list.into_boxed_slice());
-    let names = crate::names::Names::of_list(leaked, None, blaze_own::testing::heap().alloc()).expect("list opens");
     let reader = blaze_drive::Name::new(blaze_drive::Kind::Script, blaze_ids::ContentId(READER));
-    let graph = UnitGraph { units: AVec::new_in(blaze_own::testing::heap().alloc()), resolver: Resolver::V2, meta: AVec::new_in(blaze_own::testing::heap().alloc()), left_out: AVec::new_in(blaze_own::testing::heap().alloc()) };
-    let error = super::planned_producer_name(&graph, UnitId(1), &names, reader, blaze_own::testing::heap().alloc())
-        .expect_err("a host producer on the reader's checked edge must not satisfy a checked match");
-    let words = error.to_string();
-    assert!(words.contains("reader"), "{words}");
-    assert!(words.contains("unit 1"), "{words}");
-    assert!(words.contains("Target"), "{words}");
-    assert!(words.contains("host_dependency=false"), "{words}");
-    println!("missing exact planned edge is a typed refusal");
+    let lookup = |host| {
+        let names = run_names(&[
+            (READER, 0, Side::Target, false, SOURCE, &[PRODUCER]),
+            (PRODUCER, 1, Side::Target, host, SOURCE, &[]),
+        ]);
+        super::planned_producer_name(UnitId(1), &names, names.script_run(reader.subject).expect("reader"))
+    };
+    assert_eq!(lookup(false), Ok(blaze_drive::Name::new(blaze_drive::Kind::Script, blaze_ids::ContentId(PRODUCER))));
+    assert_eq!(lookup(true), Err(super::MissingPlannedLinkEdge {
+        reader, producer: UnitId(1), side: Side::Target, host_dependency: false,
+    }));
 }
 
-/// Round 5d (item 3): when a command targets a triple that differs from the host, the two
-/// placements must resolve to different `Once` slots, so a missing cross sysroot cannot poison
-/// the host placement. Both runners are typed by `NativePlacement` and classified by their own
-/// `host_no_sdk` / `target_no_sdk` flags (Rule 73 — no string-match inference).
+/// Host and cross settings must share both the FIFO and the sequence used for run folders.
+#[test]
+fn native_placements_share_one_jobserver_until_the_last_run_finishes() {
+    use super::SharedCommandProbes;
+    let io = bstd::io::Io::sim(44);
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("sim context");
+    let shared = blaze_own::testing::heap().shared();
+    let dir = blaze_core::temp::TempDir::for_test("blaze-script-tools-");
+    let work = dir.path().to_str().expect("work folder");
+    let shim = dir.path().join("shim");
+    std::fs::write(&shim, b"test shim").expect("write shim");
+    let workers = core::num::NonZeroU32::new(3).expect("workers");
+    let holder = SharedCommandProbes::new();
+    let host = holder.native_tools(&cx, work, shim.to_str().expect("shim path"), workers, shared).expect("host");
+    let first = host.jobs.next_run_id();
+    let cross = holder.native_tools(&cx, work, shim.to_str().expect("shim path"), workers, shared).expect("cross");
+    assert!(std::sync::Arc::ptr_eq(&host, &cross));
+    assert_eq!(cross.jobs.tokens(), 2);
+    assert_eq!(cross.jobs.next_run_id(), (first.0, first.1 + 1));
+    let fifo = std::path::PathBuf::from(host.jobs.fifo());
+    drop(holder);
+    drop(host);
+    assert!(fifo.exists());
+    assert_eq!(cross.jobs.next_run_id(), (first.0, first.1 + 2));
+    drop(cross);
+    assert!(!fifo.exists());
+}
+
+/// A failed open is sticky only for its placement. Zero workers force the real opener
+/// to refuse before it needs a shelf or SDK, even on a machine with a working toolchain.
 #[test]
 fn scripts_native_runner_splits_host_and_cross_placements_with_distinct_once_slots() {
-    use crate::scripts::NativePlacement;
+    use super::{NativePlacement, ProbeErrorKind, SharedCommandProbes};
+    use bstd::io::{Io, Limits, SimWorld};
 
     let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root sim cx");
-    // Pick a command target that does not match the host.
-    let cross_triple = match crate::graph::TargetTriple::host() {
-        Some(crate::graph::TargetTriple::Aarch64AppleDarwin) => crate::graph::TargetTriple::X86_64UnknownLinuxGnu,
-        Some(crate::graph::TargetTriple::Aarch64UnknownLinuxGnu) => crate::graph::TargetTriple::X86_64UnknownLinuxGnu,
-        Some(crate::graph::TargetTriple::X86_64UnknownLinuxGnu) => crate::graph::TargetTriple::Aarch64AppleDarwin,
-        _ => crate::graph::TargetTriple::X86_64UnknownLinuxGnu,
-    };
-    let mut env = sim_env(&io);
-    env.target = cross_triple;
-
-    let holder = SharedCommandProbes::new();
-    let probes = holder.with_env(&env);
-
-    // Exercise the host placement first — it opens cleanly under Io::simulated (sdk::NONE_IN_TESTS
-    // bypasses the actual SDK lookup; the once slot is all we need here).
-    let host_res = probes.native_run(&cx, 1, NativePlacement::Host);
-    // On a Darwin-host this test needs the real SDK, which Io::simulated cannot provide; the
-    // Once slot must still be populated. If the opener hits a real SDK/sysroot on this host
-    // (which the test environment may not have), that's fine — we still verify the slot split
-    // below.
-    let _ = host_res; // we just need side-effect: host slot initialized
-
-    // Exercise the command-target placement — it is a separate Once slot.
-    let target_res = probes.native_run(&cx, 1, NativePlacement::CommandTarget);
-    let _ = target_res;
-
-    // After both calls, the two Once slots are independently populated. They are NOT the same
-    // object because `Once` slots only open one placement triple.
-    assert!(
-        holder.native_run_host.get().is_some(),
-        "host placement once slot must be populated after NativePlacement::Host call"
-    );
-    assert!(
-        holder.native_run_target.get().is_some(),
-        "target placement once slot must be populated after NativePlacement::CommandTarget call"
-    );
-
-    // The two slots are independent: different `Once` names prove the split is wired to the
-    // two triples, not to a single cached result.
-    assert_eq!(holder.native_run_host.name(), "command.native_run_host");
-    assert_eq!(holder.native_run_target.name(), "command.native_run_target");
-    let host_slot_addr = holder.native_run_host as *const _ as usize;
-    let target_slot_addr = holder.native_run_target as *const _ as usize;
-    assert_ne!(
-        host_slot_addr, target_slot_addr,
-        "native_run_host and native_run_target must be distinct Once slots"
-    );
-
-    // Second call on each placement returns the same opened slot via the cache (Rule 30).
-    let host_res2 = probes.native_run(&cx, 1, NativePlacement::Host);
-    let target_res2 = probes.native_run(&cx, 1, NativePlacement::CommandTarget);
-    let _ = host_res2;
-    let _ = target_res2;
-    assert!(
-        holder.native_run_host.get().is_some() && holder.native_run_target.get().is_some(),
-        "both Once slots remain populated after repeated calls"
-    );
-
-    println!("cross-target command keeps host and cross Once slots independent");
+    let host = crate::graph::TargetTriple::host().expect("supported host");
+    for target in [cross_target(), host] {
+        let mut env = sim_env(&io);
+        env.target = target;
+        env.target_given = true;
+        let holder = SharedCommandProbes::new();
+        let probes = holder.with_env(&env);
+        let refused = |placement, workers| {
+            let Err(error) = probes.native_run(&cx, workers, placement) else {
+                panic!("expected a cached runner setup failure for {placement:?}");
+            };
+            assert_eq!(error.kind, ProbeErrorKind::NativeRunOpen);
+            error
+        };
+        let command = NativePlacement::CommandTarget { expected: [3; 32] };
+        let first = refused(command, 0);
+        assert!(first.detail.as_str().contains("worker count is 0"));
+        assert_eq!(holder.native_run_host.get().is_some(), target == host);
+        assert_eq!(holder.native_run_target.get().is_some(), target != host);
+        let second = refused(NativePlacement::Host, 0);
+        assert!(holder.native_run_host.get().is_some());
+        assert_eq!(holder.native_run_target.get().is_some(), target != host);
+        // With a valid worker count, opening afresh could not produce the original error.
+        assert_eq!(refused(NativePlacement::Host, 1).detail.as_str(), second.detail.as_str());
+        assert_eq!(refused(command, 1).detail.as_str(), first.detail.as_str());
+    }
 }
 
 
-/// Item 3 (Sol finding 6): on the split graph the host reader drives the real planner
-/// projection (`links_closure_for` / `links_edges_for`) and must consume the HOST subject row of
-/// a producer unit that has TWO subject rows (checked AND host, distinct outputs). A transitive
-/// mount from the host producer must be mounted; the checked subject's output must be ignored.
-/// Then removing the exact producer edge must yield a typed refusal.
+/// The host reader must use its host producer even if a checked run exists for the
+/// same script. The producer's own input is mounted upstream, without a direct DEP_* pair.
 #[test]
 fn scripts_host_job_on_split_graph_uses_the_host_subject_row_and_refuses_when_edge_missing() {
-    use blaze_unit_graph::{Resolver, UnitKind};
-
     let alloc = blaze_own::testing::heap().alloc();
-    let mut units = AVec::new_in(alloc.clone());
-    // Reader (host-dependency reader unit index 0) + its host server lib index 1.
-    units.push(unit(0, "reader-host", UnitKind::BuildScript, &[1], None, None));
-    units.push(unit(0, "reader-host-lib", UnitKind::Lib, &[2], Some(0), None));
-    units[1].for_host = true;
-    // Producer unit index 2 (Lib, for_host), depends on buildscript index 3. Buildscript 3
-    // carries links = "producer" in its lib row's links field.
-    units.push(unit(1, "producer-host", UnitKind::Lib, &[3], Some(3), Some("producer")));
-    units[2].for_host = true;
+    let mut units = AVec::new_in(alloc);
+    units.push(unit(0, "reader-host", UnitKind::BuildScript, &[], None, None));
+    units.push(unit(0, "reader-host", UnitKind::Lib, &[2], Some(0), None));
+    units.push(unit(1, "producer-host", UnitKind::Lib, &[4], Some(3), Some("producer")));
     units.push(unit(1, "producer-host", UnitKind::BuildScript, &[], None, None));
-    // Transitive producer: unit 4 (Lib) → unit 5 (BuildScript). Unit 3 (producer buildscript)
-    // transitively depends on this transitive buildscript via its own closure.
-    units.push(unit(2, "transitive", UnitKind::Lib, &[5], Some(5), Some("transitive")));
+    units.push(unit(2, "transitive", UnitKind::Lib, &[], Some(5), Some("transitive")));
     units.push(unit(2, "transitive", UnitKind::BuildScript, &[], None, None));
+    for u in units.iter_mut() {
+        u.for_host = true;
+        u.feature_side = blaze_unit_graph::HostFeatureSide::Host;
+    }
     let graph = UnitGraph { units, resolver: Resolver::V2, meta: AVec::new_in(alloc), left_out: AVec::new_in(alloc) };
 
-    // Planner adjacency for host-dependency consumer: reader buildscript (0) → producer
-    // buildscript (3) through the for_host server.
+    const READER: [u8; 32] = [1; 32];
+    const CHECKED: [u8; 32] = [2; 32];
+    const HOST: [u8; 32] = [3; 32];
+    const UPSTREAM: [u8; 32] = [4; 32];
+    let names_for = |inputs: &[[u8; 32]]| run_names(&[
+        (READER, 0, Side::Target, true, [11; 32], inputs),
+        (CHECKED, 3, Side::Target, false, [12; 32], &[]),
+        (HOST, 3, Side::Target, true, [13; 32], &[UPSTREAM]),
+        (UPSTREAM, 5, Side::Target, true, [14; 32], &[]),
+    ]);
+    let names = names_for(&[CHECKED, HOST, UPSTREAM]);
+    let reader = blaze_drive::Name::new(blaze_drive::Kind::Script, blaze_ids::ContentId(READER));
     let host_edges = super::plan::links_edges_for(&graph, UnitId(0), Consumer::HostDependency);
     assert_eq!(
         host_edges,
-        std::vec![(UnitId(0), UnitId(3), "producer", true)],
-        "host job must have one direct edge to the producer buildscript"
+        std::vec![(UnitId(0), UnitId(3), "producer", true), (UnitId(3), UnitId(5), "transitive", false)]
     );
     let host_adjacency: std::vec::Vec<script_unit::LinkEdge<'_>> = host_edges
         .iter()
         .map(|(parent, child, links, direct)| script_unit::LinkEdge { parent: *parent, script: *child, links, direct: *direct })
         .collect();
-    // The producer buildscript itself transitively mounts the transitive buildscript. We model
-    // that as a second LinkEdge (parent=3, script=5, direct=false). `served_links` must order
-    // 5 before 3 and mount 5's files into 3's DepProducer.
-    let full_adjacency = {
-        let mut v = host_adjacency;
-        v.push(script_unit::LinkEdge {
-            parent: UnitId(3), script: UnitId(5), links: "transitive", direct: false,
-        });
-        v
+    let record = |output: &[u8], dir: &str| {
+        let outputs = blaze_build_script::Outputs::read(
+            output, dir, blaze_build_script::instr::OutputLimits::DEFAULT, alloc,
+        ).expect("producer outputs");
+        let mut bytes = AVec::new_in(alloc);
+        outputs.encode(&mut bytes);
+        bytes
     };
-
-    // Two distinct outputs. host subject: role=host. If we handed checked subject (role=checked),
-    // the test would still pass the same way because both records have the same unit — so the
-    // real split-graph test lives at the names / planner layer above (see 5a round's test).
-    // Here we just assert the HOST record is the one whose metadata the reader consumes.
-    let host_outputs = blaze_build_script::outputs::Outputs::read(
-        b"cargo::metadata=role=host
-",
-        "/out/producer-host",
-        blaze_build_script::instr::OutputLimits::DEFAULT,
-        alloc,
-    ).expect("host outputs");
-    let mut h_bytes = AVec::new_in(alloc);
-    host_outputs.encode(&mut h_bytes);
-    let host_ref = blaze_build_script::outputs::OutputsRef::open(h_bytes.as_slice()).expect("host record");
-
-    let transitive_outputs = blaze_build_script::outputs::Outputs::read(
-        b"cargo::metadata=helper=mount-me
-",
-        "/out/transitive",
-        blaze_build_script::instr::OutputLimits::DEFAULT,
-        alloc,
-    ).expect("transitive outputs");
-    let mut t_bytes = AVec::new_in(alloc);
-    transitive_outputs.encode(&mut t_bytes);
-    let transitive_ref = blaze_build_script::outputs::OutputsRef::open(t_bytes.as_slice()).expect("transitive record");
-
-    let tree = blaze_proc_macro::script_sandbox::mem_tree(core::iter::empty::<(&str, &[u8])>(), "", None);
-    let given_host = [
-        script_unit::GivenRun { script: UnitId(3), links: "producer", outputs: host_ref, tree: tree.clone(), root: ScriptRoot::package(), direct: true },
-        script_unit::GivenRun { script: UnitId(5), links: "transitive", outputs: transitive_ref, tree: tree.clone(), root: ScriptRoot::package(), direct: true },
+    let records = [
+        (CHECKED, record(b"cargo::metadata=role=checked\n", "/out/checked")),
+        (HOST, record(b"cargo::metadata=role=host\n", "/out/host")),
+        (UPSTREAM, record(b"cargo::metadata=helper=mount-me\n", "/out/transitive")),
     ];
-
-    // Positive drive: host reader selects the HOST producer row's metadata.
-    let served = script_unit::served_links(&graph, UnitId(0), &full_adjacency, &given_host)
+    let mut given = AVec::new_in(alloc);
+    for (script, links, direct) in links_closure_for(&graph, UnitId(0), Consumer::HostDependency) {
+        let name = super::planned_producer_name(script, &names, names.script_run(reader.subject).expect("reader")).expect("planned input");
+        let (_, bytes) = records.iter().find(|(subject, _)| *subject == name.subject.0).expect("producer record");
+        given.push(script_unit::GivenRun {
+            script, links, direct,
+            outputs: blaze_build_script::OutputsRef::open(bytes.as_slice()).expect("open outputs"),
+            tree: blaze_proc_macro::script_sandbox::mem_tree(core::iter::empty(), "", None),
+            root: ScriptRoot::package(),
+        });
+    }
+    let served = script_unit::served_links(&graph, UnitId(0), &host_adjacency, &given)
         .expect("host adjacency validates");
     let dep_pairs: std::vec::Vec<(&str, &str, &str)> =
         served.deps.iter().map(|d| (d.links, d.key, d.value)).collect();
     assert_eq!(dep_pairs, [("producer", "role", "host")],
         "host reader must use host producer row's metadata, not a checked row's");
-    assert!(
-        served.deps.iter().any(|d| d.links == "transitive"),
-        "transitive producer must be present as upstream metadata of the host producer"
-    );
+    assert_eq!(served.producers.len(), 1);
+    let upstream = &served.producers[0].1.upstream;
+    assert_eq!(upstream.len(), 1);
+    assert_eq!(upstream[0].0, "transitive");
+    assert_eq!(upstream[0].1.out_dir, "/out/transitive");
 
-    // Typed refusal drive: adjacency still claims producer exists, but we omit its GivenRun.
-    // `served_links` must refuse, naming the reader and the absent producer.
-    let missing_adjacency = [script_unit::LinkEdge {
-        parent: UnitId(0), script: UnitId(3), links: "producer", direct: true,
-    }];
-    let given_missing = [script_unit::GivenRun {
-        script: UnitId(5), links: "transitive", outputs: transitive_ref,
-        tree: tree.clone(), root: ScriptRoot::package(), direct: true,
-    }];
-    let err = script_unit::served_links(&graph, UnitId(0), &missing_adjacency, &given_missing)
-        .expect_err("missing direct planned edge must be a typed refusal");
-    let words = format!("{err}");
-    assert!(words.contains("producer"), "{words}");
-    println!("host job picks host subject row and refuses a missing planned edge");
+    let missing = names_for(&[CHECKED, UPSTREAM]);
+    let err = super::planned_producer_name(UnitId(3), &missing, missing.script_run(reader.subject).expect("reader"))
+        .expect_err("the checked producer cannot replace the missing host edge");
+    assert_eq!(err, super::MissingPlannedLinkEdge { reader, producer: UnitId(3), side: Side::Target, host_dependency: true });
+    assert!(matches!(
+        script_unit::served_links(&graph, UnitId(0), &host_adjacency, &given[1..]),
+        Err(script_unit::UnitScriptError::Dependency { links, .. }) if links == "producer"
+    ));
 }

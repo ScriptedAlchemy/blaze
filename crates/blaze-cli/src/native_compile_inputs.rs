@@ -19,7 +19,7 @@ use bstd::path::Path;
 use blaze_build_script::module_record::Digest;
 use blaze_build_script::receipt::{
     self, Answer, CurrentInputs, EnvAnswer, Limits, ReceiptError, ReceiptSink, SealedReceipt,
-    Subject, Text, UnitKey,
+    Refusal, RelPath, Subject, Text, UnitKey,
 };
 use blaze_own::{Alloc, Vec};
 
@@ -114,31 +114,35 @@ impl<'a, 's, S: crate::sweep::Stamps> SweepInputs<'a, 's, S> {
         Self { cx, root, stamps, plant, frame, envs }
     }
 
-    /// Performs one confined sweep read and returns the typed answer plus content digest.
-    pub(crate) fn read_confined<'a>(&self, path: &'a str) -> Result<Answer, ReceiptError<'a>> {
-        if receipt::RelPath::new(path, DEFAULT_PATH_LIMIT).is_err() {
-            return Ok(Answer::Refused(receipt::Refusal::UnsupportedPath));
-        }
-        let path_ref = Path::new(path).map_err(|_| ReceiptError::ObservationFailed {
-            path: Text::borrowed(path),
-            reason: "invalid path",
-        })?;
-        let looked = match self.root.look(self.cx, &path_ref) {
-            Ok(looked) => looked,
-            Err(_) => return Err(observation_error(path, "filesystem look failed")),
+    /// Checks a compiler spelling before observing it. Replay already has a checked path.
+    pub(crate) fn read_confined<'p>(&self, path: &'p str) -> Result<Answer, ReceiptError<'p>> {
+        let Ok(path) = RelPath::new(path, receipt::DEFAULT_LIMITS.path_bytes) else {
+            return Ok(Answer::Refused(Refusal::UnsupportedPath));
         };
+        self.observe(&path)
+    }
+
+    fn observe<'p>(&self, path: &RelPath<'p>) -> Result<Answer, ReceiptError<'p>> {
+        // A decoded receipt owns its text. Only a failure needs to keep the spelling
+        // beyond this borrow of the subject.
+        let failed = |reason: &'static str| ReceiptError::ObservationFailed {
+            path: path.text().clone(),
+            reason,
+        };
+        if path.as_str() == "." {
+            return Ok(Answer::Refused(Refusal::Directory));
+        }
+        let Ok(path_ref) = Path::new(path.as_str()) else {
+            return Ok(Answer::Refused(Refusal::UnsupportedPath));
+        };
+        let looked = self.root.look(self.cx, &path_ref).map_err(|_| failed("filesystem look failed"))?;
         match looked.look.kind {
             EntryKind::Gone => return Ok(Answer::Absent),
-            EntryKind::Dir => return Ok(Answer::Refused(receipt::Refusal::Directory)),
-            EntryKind::Link => return Ok(Answer::Refused(receipt::Refusal::LinkPolicy)),
-            EntryKind::Other => return Ok(Answer::Refused(receipt::Refusal::UnsupportedPath)),
+            EntryKind::Dir => return Ok(Answer::Refused(Refusal::Directory)),
+            EntryKind::Link => return Ok(Answer::Refused(Refusal::LinkPolicy)),
+            EntryKind::Other => return Ok(Answer::Refused(Refusal::UnsupportedPath)),
             // Unknown means the system could not classify the entry: an observation failure.
-            EntryKind::Unknown => {
-                return Err(ReceiptError::ObservationFailed {
-                    path: Text::borrowed(path),
-                    reason: "entry kind unknown",
-                });
-            }
+            EntryKind::Unknown => return Err(failed("entry kind unknown")),
             EntryKind::File => {}
         }
         // SLICE 2b: replace this live-disk read with membership in the command's settled sweep
@@ -149,7 +153,7 @@ impl<'a, 's, S: crate::sweep::Stamps> SweepInputs<'a, 's, S> {
             self.root,
             self.stamps,
             self.plant,
-            path,
+            path_ref.as_str(),
             None,
             &mut bytes,
         ) {
@@ -157,23 +161,15 @@ impl<'a, 's, S: crate::sweep::Stamps> SweepInputs<'a, 's, S> {
             // A deterministic confined-policy answer remains a fact; operational failures stop
             // the replay before equality can turn them into Holds or a rebuild Miss.
             Err(crate::CliError::Fs(error)) => match error.kind {
-                FsKind::IsADirectory => return Ok(Answer::Refused(receipt::Refusal::Directory)),
-                FsKind::Confined(_) => return Ok(Answer::Refused(receipt::Refusal::LinkPolicy)),
-                _ => return Err(observation_error(path, "confined read failed")),
+                FsKind::IsADirectory => return Ok(Answer::Refused(Refusal::Directory)),
+                FsKind::Confined(_) => return Ok(Answer::Refused(Refusal::LinkPolicy)),
+                _ => return Err(failed("confined read failed")),
             },
-            Err(_) => {
-                return Err(ReceiptError::ObservationFailed {
-                    path: Text::borrowed(path),
-                    reason: "sweep read failed",
-                });
-            }
+            Err(_) => return Err(failed("sweep read failed")),
         };
         match found {
             // The no-follow look proved a file. A later None is a race/IO failure, not absence.
-            None => Err(ReceiptError::ObservationFailed {
-                path: Text::borrowed(path),
-                reason: "file vanished during read",
-            }),
+            None => Err(failed("file vanished during read")),
             Some((_stamp, id)) => Ok(Answer::Present(Digest::from_content(id))),
         }
     }
@@ -182,24 +178,20 @@ impl<'a, 's, S: crate::sweep::Stamps> SweepInputs<'a, 's, S> {
 impl<S: crate::sweep::Stamps> CurrentInputs for SweepInputs<'_, '_, S> {
     fn content<'a>(&self, subject: &Subject<'a>) -> Result<Answer, ReceiptError<'a>> {
         let path = match subject {
-            Subject::CheckoutFile(path) | Subject::ModuleProbe(path) => path.as_str(),
-            Subject::IncludeData { path, .. } => path.as_str(),
+            Subject::CheckoutFile(path) | Subject::ModuleProbe(path) | Subject::IncludeData { path, .. } => path,
             _ => {
                 return Err(ReceiptError::InvalidModuleReceipt {
                     detail: "content replay received non-content subject",
                 });
             }
         };
-        match self.read_confined(path) {
-            Ok(answer) => Ok(answer),
-            Err(error) => Err(error),
-        }
+        self.observe(path)
     }
 
     fn env<'a>(
         &self,
         unit: UnitKey<'a>,
-        name: blaze_build_script::receipt::Text<'a>,
+        name: Text<'a>,
     ) -> Result<EnvAnswer, ReceiptError<'a>> {
         match self
             .envs
@@ -220,8 +212,6 @@ impl<S: crate::sweep::Stamps> CurrentInputs for SweepInputs<'_, '_, S> {
         })
     }
 }
-
-const DEFAULT_PATH_LIMIT: usize = receipt::DEFAULT_LIMITS.path_bytes;
 
 /// Adapter session/worker failures. Observation failures use [`ReceiptError`] so replay cannot
 /// compare an operational failure as a fact.
@@ -246,6 +236,42 @@ impl fmt::Display for AdapterError {
 
 impl core::error::Error for AdapterError {}
 
-fn observation_error<'a>(path: &'a str, reason: &'static str) -> ReceiptError<'a> {
-    ReceiptError::ObservationFailed { path: Text::borrowed(path), reason }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bstd::fs::{Content, Unsynced};
+    use crate::sweep::{FromMeta, Plant};
+
+    #[test]
+    fn decoded_read_error_keeps_its_path_after_the_receipt_is_dropped() {
+        let io = bstd::io::Io::sim(17);
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("simulation context");
+        let root = io.need_fs().expect("simulated checkout").root();
+        let stamps = FromMeta::now(&io.need_clock().expect("simulated clock"));
+        let inputs = SweepInputs::new(&cx, &root, &stamps, Plant::None, cx.frame(), &[]);
+        let file = "build.rs";
+        let source = b"fn main() {}";
+        assert_eq!(inputs.read_confined(file), Ok(Answer::Absent));
+        assert_eq!(inputs.read_confined("."), Ok(Answer::Refused(Refusal::Directory)));
+        assert_eq!(inputs.read_confined("../build.rs"), Ok(Answer::Refused(Refusal::UnsupportedPath)));
+        root.publish_unsynced(&cx, &Path::new(file).expect("file"), Content::bytes(source), Unsynced::No)
+            .expect("publish source");
+        let digest = Digest::checkout_file(source);
+        assert_eq!(inputs.read_confined(file), Ok(Answer::Present(digest)));
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let limits = receipt::DEFAULT_LIMITS;
+        let mut session = Session::new(alloc, limits, 1).expect("one worker");
+        let path = RelPath::new(file, limits.path_bytes).expect("checkout path");
+        session.sink(0).expect("worker").record(receipt::Row::checkout_read(path, digest)).expect("row");
+        let error = {
+            let encoded = receipt::encode(&session.seal().expect("seal"), alloc);
+            let decoded = receipt::decode(encoded.as_str(), limits, alloc).expect("decode");
+            assert!(matches!(receipt::replay(&decoded, &inputs, alloc), Ok(receipt::Replay::Holds(_))));
+            let expired = cx.until(bstd::Deadline::at(core::time::Duration::ZERO));
+            let stopped = SweepInputs::new(&expired, &root, &stamps, Plant::None, cx.frame(), &[]);
+            receipt::replay(&decoded, &stopped, alloc).expect_err("a failed lookup cannot be replayed")
+        };
+        assert!(matches!(error, ReceiptError::ObservationFailed { path, .. } if path.as_str() == file));
+    }
 }

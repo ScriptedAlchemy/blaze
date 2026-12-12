@@ -129,6 +129,11 @@ impl<'a> RelPath<'a> {
         self.0.as_str()
     }
 
+    /// A replay error can retain the original spelling independently of the row borrow.
+    pub fn text(&self) -> &Text<'a> {
+        &self.0
+    }
+
     fn owned(text: AString<'a>) -> Result<Self, ReceiptError<'a>> {
         if !check_path(text.as_str(), usize::MAX) {
             return Err(ReceiptError::NativeReceiptPathRefused { path: Text::owned(text) });
@@ -1467,7 +1472,7 @@ mod tests {
             match subject {
                 Subject::CheckoutFile(path) | Subject::ModuleProbe(path) => {
                     Err(ReceiptError::ObservationFailed {
-                        path: path.0.clone(),
+                        path: path.text().clone(),
                         reason: "test io failure",
                     })
                 }
