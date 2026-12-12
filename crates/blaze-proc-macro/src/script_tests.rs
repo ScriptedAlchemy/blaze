@@ -314,16 +314,21 @@ fn native_script_runtime_rejects_stale_wasm_stages_and_dedups_and_refuses_open_s
     assert!(first.program.is_file());
     let second = rt.load("demo 0.1.0", bin).expect("stage second");
     assert!(!second.compiled, "second load hits staged binary");
-    assert_eq!(first.sha256, second.sha256);
+    assert_eq!(first.sha256(), second.sha256());
     assert_eq!(first.program, second.program);
     assert_eq!(rt.code_key(bin), rt.code_key(bin));
 
     // 3. `load_path` refuses stale `.wasm` files on disk and accepts native binaries.
-    let loaded_from_path = rt.load_path("demo 0.1.0", &first.program).expect("load_path");
-    assert_eq!(loaded_from_path.sha256, first.sha256);
+    let loaded_from_path = rt.load_path("demo 0.1.0", &first.program, first.sha256()).expect("load_path");
+    assert_eq!(loaded_from_path.sha256(), first.sha256());
+    fs::write(&first.program, b"replaced").expect("replace the store image after load");
+    assert!(rt.load_path("demo 0.1.0", &first.program, first.sha256()).is_err());
+    let staged = loaded_from_path.stage(&store).expect("stage the previously verified bytes");
+    assert_eq!(fs::read(staged.path()).unwrap().as_slice(), bin);
+    drop(staged);
     let wasm_file = store.join("stale.wasm");
     fs::write(&wasm_file, b"\0asm\x01\0\0\0").expect("write stale wasm");
-    assert!(matches!(rt.load_path("stale 0.1.0", &wasm_file), Err(e) if matches!(e.why, ScriptWhy::Load(_))));
+    assert!(matches!(rt.load_path("stale 0.1.0", &wasm_file, first.sha256()), Err(e) if matches!(e.why, ScriptWhy::Load(_))));
 
     // 4. World-writable store directory is refused with `ScriptWhy::OpenStore`.
     let open_root = store.join("build-script/native");

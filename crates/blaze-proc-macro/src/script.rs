@@ -13,7 +13,7 @@
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::{
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -149,12 +149,28 @@ pub struct ScriptRuntime {
 
 /// A compiled native host build-script binary ready to execute.
 pub struct LoadedScript {
-    /// Path to the native host executable (`script.bin`).
+    /// The source of the image, retained for diagnostics only.
     pub program: PathBuf,
+    image: crate::verified_exec::VerifiedExecutable,
     /// The SHA-256 of the binary's bytes, which the run's key holds.
-    pub sha256: [u8; 32],
+    sha256: [u8; 32],
     /// Whether this load materialized the binary on disk (false on cache hit or `load_path`).
     pub compiled: bool,
+}
+
+impl LoadedScript {
+    fn verified(package: &str, program: PathBuf, bytes: Vec<u8>, sha256: [u8; 32], compiled: bool) -> Result<Self, ScriptError> {
+        let image = crate::verified_exec::VerifiedExecutable::verify(
+            bytes, &blaze_hex::Hex(&sha256).to_string(), program.display().to_string(),
+        ).map_err(|error| ScriptError { package: package.to_owned(), why: ScriptWhy::Load(error.to_string()) })?;
+        Ok(Self { program, image, sha256, compiled })
+    }
+
+    pub fn sha256(&self) -> [u8; 32] { self.sha256 }
+
+    pub(crate) fn stage(&self, work: &Path) -> Result<crate::verified_exec::StagedPrivateFile, crate::verified_exec::VerifiedExecError> {
+        crate::verified_exec::StagedPrivateFile::stage_in_directory(&self.image, work, "script.bin")
+    }
 }
 
 /// What one run gave.
@@ -281,19 +297,24 @@ impl ScriptRuntime {
         sha256_hex(format!("{}\n{}\n", sha256_hex(binary), self.code_id).as_bytes())
     }
 
-    /// Loads an existing native host binary at `program`, verifying it is not stale Wasm bytecode.
-    pub fn load_path(&self, package: &str, program: &Path) -> Result<LoadedScript, ScriptError> {
-        let bytes = fs::read(program).map_err(|error| ScriptError {
+    /// Bind the bytes to the caller's selection before they can enter a prepared run.
+    pub fn load_path(&self, package: &str, program: &Path, sha256: [u8; 32]) -> Result<LoadedScript, ScriptError> {
+        let mut bytes = Vec::new();
+        let failed = |error: std::io::Error| ScriptError {
             package: package.to_owned(),
             why: ScriptWhy::Load(format!("{}: {error}", program.display())),
-        })?;
+        };
+        let file = fs::File::open(program).map_err(failed)?;
+        let limit = crate::native_lookup::ARTIFACT_BYTES;
+        file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(failed)?;
+        if bytes.len() > limit {
+            return Err(ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::Load(format!("{} exceeds the native module byte limit", program.display())),
+            });
+        }
         reject_wasm_magic(package, &bytes)?;
-        let sha256 = blaze_sha256::digest(&bytes);
-        Ok(LoadedScript {
-            program: program.to_path_buf(),
-            sha256,
-            compiled: false,
-        })
+        LoadedScript::verified(package, program.to_path_buf(), bytes, sha256, false)
     }
 
     /// Stages native host binary `bytes` under `<store>/build-script/native/<key>/script.bin`
@@ -325,13 +346,13 @@ impl ScriptRuntime {
         if program.is_file() {
             let existing = fs::read(&program).map_err(|e| io(&program, e))?;
             if blaze_sha256::digest(&existing) == sha256 {
-                return Ok(LoadedScript { program, sha256, compiled: false });
+                return LoadedScript::verified(package, program, existing, sha256, false);
             }
         }
         blaze_core::fs::write_unsynced(&program, bytes).map_err(|e| io(&program, e))?;
         #[cfg(unix)]
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).map_err(|e| io(&program, e))?;
-        Ok(LoadedScript { program, sha256, compiled: true })
+        LoadedScript::verified(package, program, bytes.to_vec(), sha256, true)
     }
 
     /// The record's base key of `script` run by `loaded` with `env`.
@@ -466,9 +487,10 @@ impl ScriptRuntime {
         let env_refs: Vec<(&str, &str)> = env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let extra_refs: Vec<&Path> = extra_reads.iter().map(PathBuf::as_path).collect();
 
+        let staged = loaded.stage(&work_dir).map_err(|error| named(ScriptWhy::Load(error.to_string())))?;
         let ran = run_native_build_script(
             &self.fs_root,
-            &loaded.program,
+            staged.path(),
             &canon_manifest,
             &canon_out,
             &extra_refs,

@@ -984,12 +984,7 @@ pub fn prepare_viewing_on<'a>(
     let package = package(&graph.units[script.index()]);
     let selected = crate::native_unit::selected_script(setting, &package, alloc).map_err(UnitScriptError::Native)?;
     let path = setting.store.join("build-script/modules").join(selected.key().text()).join("script.bin");
-    let loaded = runtime.load_path(&package, &path).map_err(UnitScriptError::Script)?;
-    if loaded.sha256 != selected.digest().content().0 {
-        return Err(UnitScriptError::ReadModule {
-            path, error: std::io::Error::new(std::io::ErrorKind::InvalidData, "script bytes disagree with the selected executable"),
-        });
-    }
+    let loaded = runtime.load_path(&package, &path, selected.digest().content().0).map_err(UnitScriptError::Script)?;
     let env = blaze_build_script::env(&given, alloc);
     let caller = setting.caller_env.for_root(root.seen());
     let mut script = Script {
