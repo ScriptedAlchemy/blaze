@@ -25,11 +25,13 @@ blaze-cad-out	1	0	0	2
 blaze-cad-picture	1	0	0	0
 blaze-cas	43	1	0	410
 blaze-check	42	1	0	107
-blaze-cli	1223	1	0	837
+# December sync retains the distributed build coordinator and native input checks.
+blaze-cli	1238	1	0	856
 blaze-columns	25	0	0	23
 blaze-comptime/rungs/derive-hello	0	1	0	0
 blaze-consteval	0	0	4	3
-blaze-core	542	1	0	1196
+# December sync keeps the fork's confined file operations and deferred Linux driver.
+blaze-core	542	1	0	1197
 blaze-data	1	0	0	0
 blaze-deflate	6	0	0	2
 blaze-ed25519	1	0	0	0
@@ -64,7 +66,8 @@ blaze-new	27	1	0	45
 blaze-own	17	0	0	3
 blaze-pg	0	0	7	38
 blaze-preview	0	0	0	1
-blaze-proc-macro	541	1	0	1172
+# December sync retains descriptor-bound native lookup, executable staging and tool tree checks.
+blaze-proc-macro	552	1	0	1215
 blaze-queue	0	0	3	0
 blaze-radix	1	1	0	22
 blaze-reclaim	1	1	0	8
