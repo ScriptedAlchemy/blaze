@@ -1150,13 +1150,9 @@ fn entry_to_value(entry: &TableEntry) -> Result<Value, String> {
     }
 }
 
-fn encode_jsonl_lines(values: &[Value]) -> String {
-    let mut out = String::new();
-    for val in values {
-        out.push_str(&json::to_string(val));
-        out.push('\n');
-    }
-    out
+fn append_jsonl_line(out: &mut String, value: &Value) {
+    out.push_str(&json::to_string(value));
+    out.push('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,26 +1399,33 @@ fn load_baselines(root: &Path) -> LoadedTable<BaselineEntry> {
 
 fn save_facts(root: &Path, entries: &mut [FactEntry]) -> Result<(), String> {
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    let values: Vec<Value> = entries.iter().map(fact_to_value).collect();
-    let content = encode_jsonl_lines(&values);
-    write_atomic(&TableKind::Facts.path_under(root), &content)
+    let mut content = String::new();
+    for entry in entries.iter() {
+        append_jsonl_line(&mut content, &fact_to_value(entry));
+    }
+    let path = TableKind::Facts.path_under(root);
+    write_atomic(&path, &content)
 }
 
 fn save_dead_ends(root: &Path, entries: &mut [DeadEndEntry]) -> Result<(), String> {
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    let values: Vec<Value> = entries.iter().map(dead_end_to_value).collect();
-    let content = encode_jsonl_lines(&values);
-    write_atomic(&TableKind::DeadEnds.path_under(root), &content)
+    let mut content = String::new();
+    for entry in entries.iter() {
+        append_jsonl_line(&mut content, &dead_end_to_value(entry));
+    }
+    let path = TableKind::DeadEnds.path_under(root);
+    write_atomic(&path, &content)
 }
 
 fn save_baselines(root: &Path, entries: &mut [BaselineEntry]) -> Result<(), String> {
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut values = Vec::with_capacity(entries.len());
+    let mut content = String::new();
     for entry in entries.iter() {
-        values.push(baseline_to_value(entry)?);
+        let value = baseline_to_value(entry)?;
+        append_jsonl_line(&mut content, &value);
     }
-    let content = encode_jsonl_lines(&values);
-    write_atomic(&TableKind::Baselines.path_under(root), &content)
+    let path = TableKind::Baselines.path_under(root);
+    write_atomic(&path, &content)
 }
 
 // ---------------------------------------------------------------------------

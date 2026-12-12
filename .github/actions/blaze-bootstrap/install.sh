@@ -119,7 +119,7 @@ root=$1
 blaze_home=${BLAZE_HOME:-$HOME/.blaze}
 bin_dir="$blaze_home/bin"
 # HomeShelf opens the user's shelf even when the reflink action relocates
-# the writable store and executables. The source cut replaces this same shelf.
+# the writable store and executables. The source cut has its own staging directory.
 shelf_dir="$HOME/.blaze/toolchain"
 v2_dir="$HOME/.blaze/v2"
 [ ! -L "$shelf_dir" ] || die "refusing symlinked shelf $shelf_dir"

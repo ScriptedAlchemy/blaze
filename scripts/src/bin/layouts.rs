@@ -257,16 +257,18 @@ struct Base {
 /// What is wrong with `rows` against `head`, and with each change since `base`.
 fn problems(head: &Head, rows: &BTreeMap<Key, Verdict>, base: Option<&Base>) -> Vec<String> {
     let mut out = Vec::new();
-    for (path, name) in head.consts.keys() {
-        if !rows.contains_key(&(path.clone(), name.clone())) {
+    for key in head.consts.keys() {
+        if !rows.contains_key(key) {
+            let (path, name) = key;
             out.push(format!(
                 "{path} defines {name}, a layout constant with no row in {LIST}: add `{path}\t{name}\tnone` \
                  (or `test <the crate's previous-layout test>`, or `not persisted: <why>`)"
             ));
         }
     }
-    for ((path, name), verdict) in rows {
-        if !head.consts.contains_key(&(path.clone(), name.clone())) {
+    for (key, verdict) in rows {
+        let (path, name) = key;
+        if !head.consts.contains_key(key) {
             out.push(format!("{LIST} has a row for {name} of {path}, which that file does not define: remove it"));
             continue;
         }
@@ -284,29 +286,37 @@ fn problems(head: &Head, rows: &BTreeMap<Key, Verdict>, base: Option<&Base>) -> 
             out.push(format!("{LIST}: the row of {name} of {path} names {test}, which no file of {krate} defines"));
         }
     }
-    let Some(base) = base else { return out };
-    for (key, verdict) in rows {
-        let (Some(was), Some(now)) = (base.consts.get(key), head.consts.get(key)) else { continue };
-        if was == now {
-            continue;
-        }
-        let (path, name) = key;
-        let was_persisted = base.rows.as_ref().and_then(|rows| rows.get(key)).is_some_and(Verdict::persisted);
-        match verdict {
-            Verdict::Untested => out.push(format!(
-                "{path}: {name} changed from `{was}` to `{now}` against {}, and its row in {LIST} names no previous-layout test: \
-                 write one in its crate that a file of the previous layout is handled and name it in the row ({RULE})",
-                base.name
-            )),
-            Verdict::NotPersisted(_) if was_persisted => out.push(format!(
-                "{path}: {name} changed from `{was}` to `{now}` against {}, and its row turned `not persisted` since then: \
-                 a layout that was persisted at the base still is ({RULE})",
-                base.name
-            )),
-            Verdict::NotPersisted(_) | Verdict::Test(_) => {}
+    if let Some(base) = base {
+        for (key, verdict) in rows {
+            if let Some(problem) = change_problem(head, base, key, verdict) {
+                out.push(problem);
+            }
         }
     }
     out
+}
+
+fn change_problem(head: &Head, base: &Base, key: &Key, verdict: &Verdict) -> Option<String> {
+    let was = base.consts.get(key)?;
+    let now = head.consts.get(key)?;
+    if was == now {
+        return None;
+    }
+    let (path, name) = key;
+    let was_persisted = base.rows.as_ref().and_then(|rows| rows.get(key)).is_some_and(Verdict::persisted);
+    match verdict {
+        Verdict::Untested => Some(format!(
+            "{path}: {name} changed from `{was}` to `{now}` against {}, and its row in {LIST} names no previous-layout test: \
+             write one in its crate that a file of the previous layout is handled and name it in the row ({RULE})",
+            base.name
+        )),
+        Verdict::NotPersisted(_) if was_persisted => Some(format!(
+            "{path}: {name} changed from `{was}` to `{now}` against {}, and its row turned `not persisted` since then: \
+             a layout that was persisted at the base still is ({RULE})",
+            base.name
+        )),
+        Verdict::NotPersisted(_) | Verdict::Test(_) => None,
+    }
 }
 
 fn split_z(text: &str) -> Vec<String> {

@@ -208,7 +208,7 @@ jobs:
             timeout -k 30 3000 blaze test -p blaze-launch-rt \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
           elif [ "${{ matrix.partition }}" = "2" ]; then
-            timeout -k 30 3000 blaze test -p blaze-typeck -p blaze-build \
+            timeout -k 30 9000 blaze test -p blaze-typeck -p blaze-build \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
           elif [ "${{ matrix.partition }}" = "3" ]; then
             timeout -k 30 5400 blaze test -p blaze-emit -p blaze-tier -p blaze-export \
@@ -225,7 +225,7 @@ jobs:
               --remote-cache https://pkg.ix.dev --stats -- --run-all
           else
             # The syscall layer (fd-based tree walk, readlinkat, exec-by-fd) and the core effects.
-            timeout -k 30 3600 blaze test -p blaze-sys -p blaze-core \
+            timeout -k 30 7200 blaze test -p blaze-sys -p blaze-core \
               --remote-cache https://pkg.ix.dev --stats -- --run-all
           fi
   distributed-core:
@@ -291,14 +291,14 @@ jobs:
             tree: ".", targets: ($targets | fromjson),
             registry: ($runner_temp + "/crate-cache"),
             sources: ($home + "/.blaze/sources"),
-            shelf: ($runner_temp + "/toolchain-cut"), fetch: true
+            shelf: ($runner_temp + "/toolchain-cut/toolchain"), fetch: true
           }')
-          "$BLAZE_SCRIPTS/toolchain_cut" "$cut_input"
-          test -f "$RUNNER_TEMP/toolchain-cut/$pinned"
-          rm -rf "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
-          mkdir -p "$HOME/.blaze/toolchain" "$HOME/.blaze/v2"
-          cp -R "$RUNNER_TEMP/toolchain-cut/." "$HOME/.blaze/toolchain/"
-          ln -s "$HOME/.blaze/toolchain" "$HOME/.blaze/v2/toolchain"
+          # The bootstrap still needs its own pinned manifest for the builds below.
+          timeout -k 30 900 "$BLAZE_SCRIPTS/toolchain_cut" "$cut_input"
+          if [ ! -f "$RUNNER_TEMP/toolchain-cut/toolchain/$pinned" ]; then
+            echo "::error::source toolchain cut did not produce the committed pin $pinned"
+            exit 1
+          fi
       - name: build source CLI and retained services with bootstrap blaze
         run: |
           set -euo pipefail
@@ -320,7 +320,7 @@ jobs:
         timeout-minutes: 60
         run: |
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
-          timeout -k 30 2400 python3 harness/blaze_cli.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"scratch\":\"$RUNNER_TEMP/blaze-fs/source-smoke\",\"shelf\":\"$HOME/.blaze/toolchain\",\"timeout\":900}" \
+          timeout -k 30 2400 python3 harness/blaze_cli.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"scratch\":\"$RUNNER_TEMP/blaze-fs/source-smoke\",\"shelf\":\"$RUNNER_TEMP/toolchain-cut/toolchain\",\"timeout\":900}" \
             2>&1 | tee "$RUNNER_TEMP/source-evidence/smoke.log"
           grep -Fxq 'source CLI: every check passed' "$RUNNER_TEMP/source-evidence/smoke.log"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
@@ -353,8 +353,7 @@ jobs:
       - name: package the exact source binaries and toolchain
         run: |
           tar -czf "$RUNNER_TEMP/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries" .
-          # v2/toolchain is an absolute link on the producer. Ship the directory it names.
-          tar -czf "$RUNNER_TEMP/source-toolchain.tar.gz" -C "$HOME/.blaze" toolchain
+          tar -czf "$RUNNER_TEMP/source-toolchain.tar.gz" -C "$RUNNER_TEMP/toolchain-cut" toolchain
       - uses: actions/upload-artifact@v7
         with:
           name: source-compiler

@@ -458,17 +458,23 @@ class AcceptanceGateTests(unittest.TestCase):
             consumer = root / "consumer"
             producer.mkdir()
             consumer.mkdir()
-            shelf = producer / ".blaze/toolchain"
+            bootstrap = producer / ".blaze/toolchain"
+            bootstrap.mkdir(parents=True)
+            (bootstrap / "pin").write_bytes(b"bootstrap bytes")
+            (producer / ".blaze/v2").mkdir()
+            (producer / ".blaze/v2/toolchain").symlink_to(bootstrap, target_is_directory=True)
+            package = consumer / "source-package"
+            shelf = package / "toolchain-cut/toolchain"
             shelf.mkdir(parents=True)
             (shelf / "pin").write_bytes(b"source bytes")
-            (producer / ".blaze/v2").mkdir()
-            (producer / ".blaze/v2/toolchain").symlink_to(shelf, target_is_directory=True)
-            package = consumer / "source-package"
             (package / "source-binaries").mkdir(parents=True)
             (package / "source-binaries/blaze").write_bytes(b"CLI")
             done = self.run_shell("package the exact source binaries and toolchain",
                                   {"HOME": str(producer), "RUNNER_TEMP": str(package)})
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual((bootstrap / "pin").read_bytes(), b"bootstrap bytes")
+            self.assertFalse(bootstrap.is_symlink())
+            shelf.rename(root / "offline-cut")
             producer.rename(root / "offline")
             done = self.run_shell("verify the source compiler handoff",
                                   {**self.fixture(consumer), "HOME": str(consumer)})
@@ -476,6 +482,15 @@ class AcceptanceGateTests(unittest.TestCase):
             for path in (consumer / ".blaze/toolchain", consumer / "source-shelf/toolchain"):
                 self.assertFalse(path.is_symlink(), path)
                 self.assertEqual((path / "pin").read_bytes(), b"source bytes")
+
+    def test_cut_checks_the_source_pin_without_replacing_the_bootstrap_shelf(self):
+        cut = shell_step(MAIN, "cut canonical shelf and library inputs with blaze-built scripts")
+        self.assertIn('shelf: ($runner_temp + "/toolchain-cut/toolchain")', cut)
+        self.assertIn('$RUNNER_TEMP/toolchain-cut/toolchain/$pinned', cut)
+        self.assertNotIn('$HOME/.blaze/toolchain', cut)
+        self.assertNotIn('$HOME/.blaze/v2/toolchain', cut)
+        smoke = shell_step(MAIN, "cold warm edited and exported hello with the source CLI")
+        self.assertIn('$RUNNER_TEMP/toolchain-cut/toolchain', smoke)
 
     def test_fault_profiles_both_run_and_preserve_the_first_failure(self):
         for dev, release in ((0, 0), (19, 0), (0, 23), (19, 23)):
