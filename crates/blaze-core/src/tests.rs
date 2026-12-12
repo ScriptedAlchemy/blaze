@@ -23,11 +23,13 @@ fn dir(what: &str) -> TempDir {
     TempDir::for_test(&format!("blaze-core-{what}-"))
 }
 
-/// As [`dir`], under `/tmp`: a Unix socket's whole path must fit in its address (about 104
-/// bytes), which a long temporary directory (a Nix shell's) leaves no room for.
+#[cfg(unix)]
+const DRIVER_SOCKET: &str = "run/daemon.sock";
+
+/// As [`dir`], with room for the driver's socket address.
 #[cfg(unix)]
 fn socket_dir(what: &str) -> TempDir {
-    TempDir::for_test_socket(&format!("blaze-core-{what}-"))
+    TempDir::for_test_socket(&format!("blaze-core-{what}-"), DRIVER_SOCKET)
 }
 
 /// What became of each step, by its tag. A clone is either done or refused for the file
@@ -1270,7 +1272,7 @@ fn every_watching_driver_tells_a_flush_after_the_changes_before_it() {
 #[cfg(unix)]
 fn processes_and_sockets(driver: &mut impl Driver) -> Vec<String> {
     use crate::{Address, Command, Sandbox};
-    let at = Address::Unix(name("run/daemon.sock"));
+    let at = Address::Unix(name(DRIVER_SOCKET));
     let sh = Box::new(Command {
         program: "/bin/sh".into(),
         args: vec!["-c".into(), "cat; echo err >&2; exit 3".into()],

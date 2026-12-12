@@ -1322,9 +1322,8 @@ impl Engine {
     /// What this harness assumes of the binary, held to the binary before any build; each miss
     /// is a `Failed` naming the assumption and what the binary said instead.
     fn preflight(&mut self) -> Result<(), Fault> {
-        // The probe's home holds a daemon socket: under the short `/tmp` where there is one, as
-        // engine.py chose. The error names the directory.
-        let tmp = crate::TempDir::for_socket("bz-pre-").map_err(|e| Fault::Os(format!("{}: {e}", os_error_name(&e))))?;
+        let socket = layout(Path::new("h")).socket;
+        let tmp = crate::TempDir::for_socket("bz-pre-", socket).map_err(|e| Fault::Os(format!("{}: {e}", os_error_name(&e))))?;
         self.preflight_in(tmp.path())
     }
 

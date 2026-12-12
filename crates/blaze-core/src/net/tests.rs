@@ -10,7 +10,7 @@ use crate::{Address, FileName, temp::TempDir};
 
 /// A directory for the test's sockets, removed when the guard drops.
 fn root(name: &str) -> TempDir {
-    TempDir::for_test_socket(&format!("bz-inherited-{name}-"))
+    TempDir::for_test_socket(&format!("bz-inherited-{name}-"), "blaze.sock")
 }
 
 fn inherited(fd: i32) -> Address {

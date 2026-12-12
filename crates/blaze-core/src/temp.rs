@@ -48,34 +48,40 @@ impl TempDir {
     /// process made. One left by a killed process of the same id is removed first: it is not
     /// this one's. `Err` names the directory that could not be made.
     pub fn new(prefix: &str) -> io::Result<TempDir> {
-        TempDir::new_in(&base(), prefix)
+        Self::create(base().join(Self::name(prefix)))
     }
 
-    /// A new directory as [`TempDir::new`] makes it, for one that will hold a Unix socket:
-    /// under `/tmp` where that is a directory, else under [`base`]. A socket's whole path must
-    /// fit in its address (104 bytes on macOS, 108 on Linux), which a long `TMPDIR` (macOS's
-    /// `/var/folders/...`, a Nix shell's) leaves no room for.
-    pub fn for_socket(prefix: &str) -> io::Result<TempDir> {
-        let short = Path::new("/tmp");
-        match short.is_dir() {
-            true => TempDir::new_in(short, prefix),
-            false => TempDir::new(prefix),
-        }
+    /// Make room for `socket` relative to the new directory. A sandbox can give us a
+    /// writable `TMPDIR` under a read-only `/tmp`. Choose the short root only when the
+    /// complete socket address would be too long, before attempting any writes.
+    pub fn for_socket(prefix: &str, socket: impl AsRef<Path>) -> io::Result<TempDir> {
+        let name = Self::name(prefix);
+        #[cfg(unix)]
+        let path = socket_directory(&base(), Path::new("/tmp"), &name, socket.as_ref())?;
+        #[cfg(not(unix))]
+        let path = {
+            let _ = socket;
+            base().join(name)
+        };
+        Self::create(path)
     }
 
     /// [`TempDir::for_socket`] for a test: a failure to make it fails the test, naming the
     /// directory.
-    pub fn for_test_socket(prefix: &str) -> TempDir {
-        match TempDir::for_socket(prefix) {
+    pub fn for_test_socket(prefix: &str, socket: impl AsRef<Path>) -> TempDir {
+        match TempDir::for_socket(prefix, socket) {
             Ok(dir) => dir,
             Err(e) => panic!("a test's socket directory: {e}"),
         }
     }
 
-    fn new_in(base: &Path, prefix: &str) -> io::Result<TempDir> {
+    fn name(prefix: &str) -> String {
         static MADE: AtomicU32 = AtomicU32::new(0);
         let n = MADE.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("{prefix}{}-{n}", std::process::id()));
+        format!("{prefix}{}-{n}", std::process::id())
+    }
+
+    fn create(path: PathBuf) -> io::Result<TempDir> {
         match std::fs::remove_dir_all(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -102,6 +108,23 @@ impl TempDir {
     pub fn join(&self, path: impl AsRef<Path>) -> PathBuf {
         self.path.join(path)
     }
+}
+
+#[cfg(unix)]
+fn socket_directory(assigned: &Path, short: &Path, name: &str, socket: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::net::SocketAddr;
+
+    if socket.as_os_str().is_empty() || !socket.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a socket path inside the temporary directory"));
+    }
+    let dir = assigned.join(name);
+    if SocketAddr::from_pathname(dir.join(socket)).is_ok() {
+        return Ok(dir);
+    }
+    let dir = short.join(name);
+    let path = dir.join(socket);
+    SocketAddr::from_pathname(&path).map_err(|error| named(&path, "is not a valid Unix socket address", error))?;
+    Ok(dir)
 }
 
 impl AsRef<Path> for TempDir {
@@ -158,6 +181,43 @@ mod tests {
     fn populate(dir: &TempDir) {
         std::fs::create_dir_all(dir.join("a/b")).unwrap();
         std::fs::write(dir.join("a/b/c"), b"x").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_complete_socket_address_selects_the_temporary_root() {
+        let short = Path::new("/s");
+        let assigned = short.join("t");
+        let socket = Path::new("run/daemon.sock");
+        assert_eq!(socket_directory(&assigned, short, "test-1-0", socket).unwrap(), assigned.join("test-1-0"));
+        // The directory itself fits. Adding the relative socket name takes it past
+        // sun_path on both macOS and Linux. The kernel counts bytes, including UTF-8.
+        let long = short.join("é".repeat(43));
+        let dir = long.join("test-1-0");
+        assert!(std::os::unix::net::SocketAddr::from_pathname(&dir).is_ok());
+        assert!(std::os::unix::net::SocketAddr::from_pathname(dir.join(socket)).is_err());
+        assert_eq!(socket_directory(&long, short, "test-1-0", socket).unwrap(), short.join("test-1-0"));
+        let oversized = "x".repeat(120);
+        for invalid in ["", "/outside", "../outside", oversized.as_str()] {
+            assert_eq!(socket_directory(&assigned, short, "test-1-0", Path::new(invalid)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_in_the_assigned_temp_directory_is_removed_with_its_guard() {
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let dir = TempDir::for_test_socket("bz-socket-", "blaze.sock");
+        let path = dir.join("blaze.sock");
+        let assigned = base().join(dir.file_name().unwrap()).join("blaze.sock");
+        if SocketAddr::from_pathname(&assigned).is_ok() {
+            assert_eq!(path, assigned);
+        }
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(path.exists());
+        drop(listener);
+        drop(dir);
+        assert!(directory_removed(path.parent().unwrap()));
     }
 
     /// The invariant: a `TempDir` is a new empty directory of its own, and is gone, with what
