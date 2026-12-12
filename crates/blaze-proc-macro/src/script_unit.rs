@@ -111,14 +111,15 @@ pub enum UnitScriptError {
     /// A direct dependency with `links` gave no outputs, so its metadata (`DEP_<LINKS>_*`)
     /// cannot be given: the script is not run without it.
     Dependency { package: String, dependency: String, links: String },
+    /// The edge and the producer record must describe the same reachable input.
+    InvalidLink { parent: UnitId, producer: UnitId, why: &'static str },
     /// The scripts' `links` inputs form a cycle through this script.
     LinksCycle { package: String },
     /// A native script's run (D65): its setting, binary, key, record or run.
     Native(NativeUnitError),
     /// A `links` dependency's metadata names a path the script cannot be served (brief S1).
     DepView { package: String, why: DepViewError },
-    /// A script placed native (D112) asked to run for a side's cfg (`target`): the native
-    /// runner builds for the machine, never for that side (ruling D115 (2), rule 3).
+    /// The command did not supply a native runner for the requested target.
     NativeOnSide { package: String, target: String },
 }
 
@@ -128,7 +129,7 @@ impl UnitScriptError {
     /// (Issue #3075, Rule 21: never persist as a cached refusal record).
     pub fn is_host_environment_failure(&self) -> bool {
         match self {
-            UnitScriptError::Lookup(_) | UnitScriptError::ReadModule { .. } => true,
+            UnitScriptError::Lookup(_) | UnitScriptError::ReadModule { .. } | UnitScriptError::NativeOnSide { .. } => true,
             UnitScriptError::Native(err) => err.is_host_environment_failure(),
             _ => false,
         }
@@ -154,12 +155,15 @@ impl core::fmt::Display for UnitScriptError {
                 f,
                 "the build script of {package} needs the metadata of {dependency} (`links = \"{links}\"`, its DEP_* variables), whose build script gave no outputs"
             ),
+            UnitScriptError::InvalidLink { parent, producer, why } => write!(
+                f, "invalid build-script links edge {} -> {}: {why}", parent.index(), producer.index()
+            ),
             UnitScriptError::LinksCycle { package } => write!(f, "the build script of {package} is in a cycle of `links` metadata"),
             UnitScriptError::Native(error) => write!(f, "{error}"),
             UnitScriptError::DepView { package, why } => write!(f, "the build script of {package}: {why}"),
             UnitScriptError::NativeOnSide { package, target } => write!(
                 f,
-                "the build script of {package} runs native (D112), and a native run builds for the machine, not for `{target}`: it is not run for that side (D115 (2))"
+                "the build script of {package} needs a native runner for `{target}` with a matching sysroot"
             ),
         }
     }
@@ -888,6 +892,35 @@ fn package(unit: &Unit<'_>) -> String {
     format!("{} {}", unit.name.as_str(), unit.version.as_str())
 }
 
+/// One consumer's environment inputs. A planned cfg, even an empty one, is authoritative.
+/// Only callers without a plan derive cfg from the unit the script serves.
+pub(super) fn script_given<'s, 'u>(
+    setting: &'s Setting<'_>,
+    graph: &'s UnitGraph<'u>,
+    script: UnitId,
+    side_cfg: Option<&'s [CfgAtom<'u>]>,
+    root: &'s ScriptRoot,
+    deps: &'s [DepMetadata<'s>],
+) -> Result<Given<'s, 'u>, UnitScriptError> {
+    let unit = script_endpoint(graph, script)?;
+    let id = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
+    let target_cfg = side_cfg.unwrap_or(&graph.units[id.index()].cfg);
+    Ok(Given {
+        package: PackageFacts {
+            name: unit.name.as_str(),
+            version: unit.version.as_str(),
+            meta: graph.meta_of(unit.package).map(|meta| meta.vars()),
+            links: unit.links.as_ref().map(|l| l.as_str()),
+        },
+        seen: root.seen(),
+        features: &unit.features,
+        target_cfg,
+        target: setting.target,
+        host: setting.host,
+        deps,
+    })
+}
+
 /// `script`'s module loaded and its inputs made: `tree` and `root` are its package's files
 /// and what it sees (`script_sandbox::dir_tree` of the workspace with `ScriptRoot::member(dir)`
 /// for a member, `mem_tree` with `ScriptRoot::package()` for a fetched package; D96). `deps` is
@@ -926,10 +959,8 @@ pub fn prepare_viewing<'a>(
     prepare_viewing_on(runtime, setting, graph, script, None, tree, root, deps, views, alloc)
 }
 
-/// [`prepare_viewing`] for the side whose cfg is `side_cfg` (sorted; `CARGO_CFG_*` and the
-/// `OUT_DIR` configuration are made from it): the cfg of the crate of the list the run is for
-/// (ruling D115 (2): a macro-side run sees wasm32-wasip1's atoms, with `setting.target` that
-/// triple). `None`: the served unit's cfg as the graph holds it.
+/// [`prepare_viewing`] with the consumer's sorted cfg for `CARGO_CFG_*` and `OUT_DIR`.
+/// Only `None` selects the served unit's graph cfg.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_viewing_on<'a>(
     runtime: &ScriptRuntime,
@@ -943,18 +974,13 @@ pub fn prepare_viewing_on<'a>(
     views: DepViews,
     alloc: Alloc<'a>,
 ) -> Result<Prepared<'a>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    if unit.kind != UnitKind::BuildScript {
-        return Err(UnitScriptError::NotAScript { unit: script });
-    }
-    let package = package(unit);
-    let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package.clone() })?;
-    let serves = &graph.units[serves.index()];
-    let features: Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
+    let given = script_given(setting, graph, script, side_cfg, &root, deps)?;
+    let package = package(&graph.units[script.index()]);
+    let features: Vec<&str> = given.features.iter().map(|f| f.as_str()).collect();
     let module = module_of_native_files(
         setting.store,
-        unit.name.as_str(),
-        unit.version.as_str(),
+        given.package.name,
+        given.package.version,
         &features,
         setting.host,
         setting.files_digest,
@@ -968,17 +994,6 @@ pub fn prepare_viewing_on<'a>(
     })?;
     let path = module.join("script.bin");
     let loaded = runtime.load_path(&package, &path).map_err(UnitScriptError::Script)?;
-    let facts = PackageFacts {
-        name: unit.name.as_str(),
-        version: unit.version.as_str(),
-        meta: graph.meta_of(unit.package).map(|meta| meta.vars()),
-        links: unit.links.as_ref().map(|l| l.as_str()),
-    };
-    let target_cfg: &[CfgAtom<'_>] = match side_cfg {
-        Some(cfg) => cfg,
-        None => &serves.cfg,
-    };
-    let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg, target: setting.target, host: setting.host, deps };
     let env = blaze_build_script::env(&given, alloc);
     let script = Arc::new(Script {
         package,
@@ -1000,10 +1015,10 @@ pub fn prepare_viewing_on<'a>(
     Ok(Prepared { loaded, script, env })
 }
 
-/// `script`'s outputs, run natively and confined via [`native_outputs`].
+/// `script`'s outputs from a confined native run.
 #[allow(clippy::too_many_arguments)]
 pub fn outputs<'a>(
-    _runtime: &ScriptRuntime,
+    runtime: &ScriptRuntime,
     setting: &Setting<'_>,
     graph: &UnitGraph<'_>,
     script: UnitId,
@@ -1012,13 +1027,8 @@ pub fn outputs<'a>(
     deps: &[DepMetadata<'_>],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    if unit.kind != UnitKind::BuildScript {
-        return Err(UnitScriptError::NotAScript { unit: script });
-    }
-    let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
     // No producers given: a `links` value is refused by name (brief N8), never passed as written.
-    native_outputs(setting, graph, script, serves, script, tree, root, deps, &[], alloc).map_err(UnitScriptError::Native)
+    outputs_viewing(runtime, setting, graph, script, tree, root, deps, &[], alloc)
 }
 
 /// [`outputs`] for a script whose `links` dependencies' runs are `producers` (each with its
@@ -1039,8 +1049,8 @@ pub fn outputs_viewing<'a>(
     outputs_viewing_on(runtime, setting, graph, script, None, tree, root, deps, producers, alloc)
 }
 
-/// [`outputs_viewing`] for the side whose cfg is `side_cfg`. Refused when `side_cfg` names a
-/// cross-target side (`setting.target != setting.host`, [`UnitScriptError::NativeOnSide`]).
+/// [`outputs_viewing`] with the consumer's planned cfg. A cross run needs a pinned
+/// sysroot verified for that target, independently of whether the cfg was supplied.
 #[allow(clippy::too_many_arguments)]
 pub fn outputs_viewing_on<'a>(
     _runtime: &ScriptRuntime,
@@ -1054,15 +1064,21 @@ pub fn outputs_viewing_on<'a>(
     producers: &[(&str, &DepProducer)],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    if unit.kind != UnitKind::BuildScript {
-        return Err(UnitScriptError::NotAScript { unit: script });
+    let given = script_given(setting, graph, script, side_cfg, &root, deps)?;
+    let runner_matches = if setting.target == setting.host {
+        setting.native.is_none_or(|runner| runner.cross_target.is_none())
+    } else {
+        setting.native.is_some_and(|runner| {
+            runner.cross_target == Some(setting.target)
+                && matches!(runner.sysroot, blaze_build_script::toolchain::Sysroot::Pinned { .. })
+        })
+    };
+    if !runner_matches {
+        return Err(UnitScriptError::NativeOnSide {
+            package: package(&graph.units[script.index()]), target: setting.target.to_owned(),
+        });
     }
-    if side_cfg.is_some() && setting.target != setting.host {
-        return Err(UnitScriptError::NativeOnSide { package: package(unit), target: setting.target.to_owned() });
-    }
-    let serves = served(graph, script).ok_or_else(|| UnitScriptError::ServesNothing { package: package(unit) })?;
-    native_outputs(setting, graph, script, serves, script, tree, root, deps, producers, alloc).map_err(UnitScriptError::Native)
+    native_outputs(setting, graph, script, tree, &root, given, producers, alloc).map_err(UnitScriptError::Native)
 }
 
 /// One run a reading script is served of: a script of its `links` closure ([`links_closure`]),
@@ -1122,99 +1138,108 @@ pub fn links_closure<'g>(graph: &'g UnitGraph<'_>, script: UnitId) -> Vec<(UnitI
     found
 }
 
+fn script_endpoint<'g, 'a>(graph: &'g UnitGraph<'a>, id: UnitId) -> Result<&'g Unit<'a>, UnitScriptError> {
+    graph.units.get(id.index()).filter(|unit| unit.kind == UnitKind::BuildScript)
+        .ok_or(UnitScriptError::NotAScript { unit: id })
+}
+
 /// The `links` metadata and producers build-script unit `script` is served from `given`, the
 /// runs of its [`links_closure`]: each producer made from its record upstream first, so each
 /// takes its own inputs' closures ([`DepProducer::closure`], one flatten); the metadata of each
-/// direct one is a pair of the reader's environment. A direct `links` input of `script` that
-/// `given` lacks is refused naming it ([`UnitScriptError::Dependency`]): a script is never run
-/// without a `DEP_<LINKS>_*` cargo gives it (rule 3).
+/// direct one is a pair of the reader's environment. Missing records are refused even for
+/// transitive inputs, whose files can be named by a direct producer's metadata.
 pub fn served_links<'g, 'r: 'g>(
     graph: &UnitGraph<'_>,
     script: UnitId,
     adjacency: &[LinkEdge<'_>],
     given: &'g [GivenRun<'r>],
 ) -> Result<ServedLinks<'g>, UnitScriptError> {
-    let unit = graph.units.get(script.index()).ok_or(UnitScriptError::NotAScript { unit: script })?;
-    // Validate EVERY edge this reader knows about, direct and transitive, before ordering.
-    // A missing transitive producer means a reader could forward its path without ever having
-    // run it — so we fail, naming the parent reader and the absent child producer (Rule 3;
-    // Sol re-review round-5a finding 4).
-    let mut all_producer_ids: Vec<UnitId> = Vec::new();
-    for edge in adjacency.iter() {
-        let Some(run) = given.iter().find(|run| run.script == edge.script) else {
-            return Err(UnitScriptError::Dependency {
-                package: package(&graph.units[edge.parent.index()]),
-                dependency: package(&graph.units[edge.script.index()]),
-                links: edge.links.to_owned(),
-            });
-        };
-        all_producer_ids.push(edge.script);
-        if edge.parent == script && edge.direct {
-            // Direct edges must also agree their flags/links name with the handed record.
-            if !run.direct || run.links != edge.links {
-                return Err(UnitScriptError::Dependency {
-                    package: package(unit),
-                    dependency: package(&graph.units[edge.script.index()]),
-                    links: edge.links.to_owned(),
-                });
-            }
-        }
-    }
-    // All producer ids that the reader's adjacency says should exist. Order `order_after` by
-    // every producer's parents — including any transitive one handed to a middle producer
-    // (reader → A → B where A gets B's files as an upstream). An absent producer was already
-    // refused above, so no skip in the sorter.
-    let mut ids = all_producer_ids;
+    let unit = script_endpoint(graph, script)?;
+    // In an acyclic plan every parent other than the reader must itself be a producer.
+    // Checking this before the sort also rules out disconnected components: following
+    // parents must end at the reader, or the sort will report a cycle.
+    let mut ids: Vec<_> = adjacency.iter().map(|edge| edge.script).collect();
     ids.sort_unstable();
     ids.dedup();
-    let inputs: Vec<Vec<UnitId>> = ids
-        .iter()
-        .map(|id| adjacency.iter().filter(|edge| edge.parent == *id).map(|edge| edge.script).collect())
-        .collect();
+    let mut inputs = vec![Vec::new(); ids.len()];
+    let mut runs = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        if id == script {
+            return Err(UnitScriptError::LinksCycle { package: package(unit) });
+        }
+        let producer = script_endpoint(graph, id)?;
+        let mut records = given.iter().filter(|run| run.script == id);
+        let record = records.next();
+        if records.next().is_some() {
+            return Err(UnitScriptError::InvalidLink { parent: script, producer: id, why: "ambiguous producer record" });
+        }
+        let mut direct = false;
+        for edge in adjacency.iter().filter(|edge| edge.script == id) {
+            let parent = script_endpoint(graph, edge.parent)?;
+            let invalid = |why| UnitScriptError::InvalidLink { parent: edge.parent, producer: id, why };
+            if edge.direct != (edge.parent == script) {
+                return Err(invalid("direct flag disagrees with reader"));
+            }
+            if edge.direct {
+                direct = true;
+            } else {
+                let at = ids.binary_search(&edge.parent).map_err(|_| invalid("parent is outside the reader's closure"))?;
+                inputs[at].push(id);
+            }
+            let Some(run) = record else {
+                return Err(UnitScriptError::Dependency {
+                    package: package(parent), dependency: package(producer), links: edge.links.to_owned(),
+                });
+            };
+            if run.links != edge.links {
+                return Err(invalid("producer record names different links"));
+            }
+        }
+        let run = record.ok_or(UnitScriptError::InvalidLink { parent: script, producer: id, why: "missing producer edge" })?;
+        if run.direct != direct {
+            return Err(UnitScriptError::InvalidLink { parent: script, producer: id, why: "producer direct flag disagrees with plan" });
+        }
+        runs.push(run);
+    }
     let order = order_after(&ids, &inputs).map_err(|_| UnitScriptError::LinksCycle { package: package(unit) })?;
     let mut deps: Vec<DepMetadata<'g>> = Vec::new();
-    let mut made: Vec<(UnitId, DepProducer)> = Vec::with_capacity(order.len());
+    let mut made: Vec<Option<DepProducer>> = vec![None; ids.len()];
     for id in order {
-        // Every id in `order` is from the reader's planned adjacency; `all_producer_ids` above
-        // verified it is in `given`. No silent skip.
-        let run = given.iter().find(|run| run.script == id).ok_or_else(|| UnitScriptError::Dependency {
-            package: package(unit),
-            dependency: package(&graph.units[id.index()]),
-            links: adjacency.iter().find(|edge| edge.script == id).map(|e| e.links.to_owned()).unwrap_or_default(),
-        })?;
-        let direct_edge = adjacency.iter().find(|edge| edge.parent == script && edge.script == id && edge.direct);
-        if let Some(edge) = direct_edge {
-            deps.extend(run.outputs.metadata().map(|(key, value)| DepMetadata { links: edge.links, key, value }));
+        let at = ids.binary_search(&id).map_err(|_| UnitScriptError::NotAScript { unit: id })?;
+        let run = runs[at];
+        let mut ups = Vec::with_capacity(inputs[at].len());
+        for &child in &inputs[at] {
+            let pos = ids.binary_search(&child).map_err(|_| UnitScriptError::NotAScript { unit: child })?;
+            let producer = made[pos].as_ref().ok_or(UnitScriptError::InvalidLink {
+                parent: id, producer: child, why: "producer did not precede reader",
+            })?;
+            ups.push((runs[pos].links, producer));
         }
-        let ups: Vec<(&str, &DepProducer)> =
-            adjacency.iter().filter(|edge| edge.parent == id).map(|edge| {
-                let producer = made.iter()
-                    .find(|(s, _)| *s == edge.script)
-                    .map(|(_, producer)| producer)
-                    .ok_or_else(|| UnitScriptError::Dependency {
-                        package: package(&graph.units[edge.parent.index()]),
-                        dependency: package(&graph.units[edge.script.index()]),
-                        links: edge.links.to_owned(),
-                    })?;
-                Ok((edge.links, producer))
-            }).collect::<Result<Vec<_>, UnitScriptError>>()?;
-        let upstream = DepProducer::closure(&ups);
-        made.push((id, DepProducer::of_record(blaze_own::Share::share(&run.tree), blaze_own::Share::share(&run.root), &run.outputs).with_upstream(upstream)));
+        let producer = DepProducer::of_record(
+            blaze_own::Share::share(&run.tree), blaze_own::Share::share(&run.root), &run.outputs,
+        ).with_upstream(DepProducer::closure(&ups));
+        if run.direct {
+            deps.extend(run.outputs.metadata().map(|(key, value)| DepMetadata { links: run.links, key, value }));
+        }
+        made[at] = Some(producer);
     }
-    let producers = given
-        .iter()
-        .filter_map(|run| {
-            let edge = adjacency.iter().find(|edge| edge.parent == script && edge.script == run.script && edge.direct)?;
-            made.iter().find(|(s, _)| *s == run.script).map(|(_, producer)| (edge.links, producer.clone()))
-        })
-        .collect();
+    // Preserve the handed record order. Other job inputs (e.g. build dependencies)
+    // have no planned edge and must never become metadata producers.
+    let mut producers = Vec::new();
+    for run in given.iter().filter(|run| run.direct) {
+        if let Ok(at) = ids.binary_search(&run.script) {
+            let producer = made[at].take().ok_or(UnitScriptError::InvalidLink {
+                parent: script, producer: run.script, why: "direct producer was not built",
+            })?;
+            producers.push((run.links, producer));
+        }
+    }
     Ok(ServedLinks { deps, producers })
 }
 
 /// `script`'s outputs for the side whose cfg is `side_cfg` ([`outputs_viewing_on`]), served the
-/// runs `given` of its `links` closure ([`served_links`]): THE run a command's `Script` task and
-/// the census's exporter both make, wasm or native as [`placed`] says, the producers' files
-/// served to either alike.
+/// runs `given` of its `links` closure ([`served_links`]). The command and census share
+/// this entry point so both see the same metadata and producer files.
 #[allow(clippy::too_many_arguments)]
 pub fn outputs_given<'a>(
     runtime: &ScriptRuntime,
@@ -1276,10 +1301,10 @@ pub fn links_order_adjacency(
     scripts.sort_unstable();
     scripts.dedup();
     let mut inputs: Vec<Vec<UnitId>> = vec![Vec::new(); scripts.len()];
-    for (parent, child) in adjacency {
-        if let Ok(at) = scripts.binary_search(parent) {
-            inputs[at].push(*child);
-        }
+    for &(parent, child) in adjacency {
+        let at = scripts.binary_search(&parent).map_err(|_| UnitScriptError::NotAScript { unit: parent })?;
+        script_endpoint(graph, child)?;
+        inputs[at].push(child);
     }
     order_after(&scripts, &inputs).map_err(|at| UnitScriptError::LinksCycle {
         package: package(&graph.units[scripts[at].index()]),

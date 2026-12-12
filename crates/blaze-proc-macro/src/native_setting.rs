@@ -126,6 +126,8 @@ pub struct OwnedNativeSetting<'a> {
     pub sdk_version: AString<'a>,
     /// Which sysroot model `pins/clang.json` selected for the host.
     pub sysroot: Sysroot,
+    /// Present only when constructed from a cross-target sysroot proof.
+    cross_target: Option<AString<'a>>,
     /// Exact installed-tree proofs when the host uses a content-pinned Linux ARM64 sysroot.
     pub linux_pinned_roots: Option<VerifiedLinuxPinnedRoots>,
     /// The resolved work folder, made if absent.
@@ -175,6 +177,7 @@ impl OwnedNativeSetting<'_> {
             sdk_extra_reads: Rpaths(self.sdk_extra_reads_nul.0.as_str()),
             sdk_version: self.sdk_version.as_str(),
             sysroot: self.sysroot,
+            cross_target: self.cross_target.as_deref(),
             work: self.work.as_str(),
             deadline: self.deadline,
             jobs,
@@ -243,14 +246,27 @@ impl core::fmt::Display for NativeRunError {
 
 impl core::error::Error for NativeRunError {}
 
+/// Place the shim and open the single jobserver shared by all targets of a command.
+/// The caller owns the jobserver and ends it after the last script finishes.
+pub fn open_native_tools(
+    work: &str,
+    shim: &str,
+    workers: core::num::NonZeroU32,
+) -> Result<(std::string::String, crate::jobserver::Jobserver), NativeRunError> {
+    let shim = crate::native_facts::place_shim(work, shim).map_err(NativeRunError::Shim)?;
+    let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts {
+        work, workers, id: std::process::id(),
+    }).map_err(NativeRunError::Jobs)?;
+    Ok((shim, jobs))
+}
+
 impl<'a> NativeRun<'a> {
     /// The runner over `opts.setting`: the shim copied into the work folder, then the
     /// jobserver made there. A failure of either is typed and names the path; nothing is left
     /// open by a failure (the jobserver is made last).
     pub fn new(opts: NativeRunOpts<'a, '_>) -> Result<NativeRun<'a>, NativeRunError> {
         let NativeRunOpts { setting, shim, workers, fs_root } = opts;
-        let shim = crate::native_facts::place_shim(setting.work.as_str(), shim).map_err(NativeRunError::Shim)?;
-        let jobs = crate::jobserver::Jobserver::new(crate::jobserver::JobserverOpts { work: setting.work.as_str(), workers, id: std::process::id() }).map_err(NativeRunError::Jobs)?;
+        let (shim, jobs) = open_native_tools(setting.work.as_str(), shim, workers)?;
         Ok(NativeRun { owned: setting, shim, jobs, fs_root })
     }
 
@@ -1375,20 +1391,28 @@ pub fn native_setting_from_resolved_linux<'a>(
     host: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    let (shelf, sysroot) = validate_shelf(shelf, host, alloc)?;
-    let sdk_version = match sysroot {
-        Sysroot::LinuxHost => String::from_str_in(linux.sdk_version, alloc),
-        Sysroot::Pinned { sha256 } => blaze_hex::encode_in(&sha256, alloc),
-        Sysroot::MacosSdk => {
-            return Err(NativeSettingError::NoSdk {
-                path: String::from_str_in(linux.sdk, alloc),
-                error: io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "resolved Linux host sysroot cannot be used with a macOS host SDK shelf",
-                ),
-            });
-        }
-    };
+    native_setting_from_resolved_linux_in(CLANG_JSON, shelf, linux, work, host, alloc)
+}
+
+pub(crate) fn native_setting_from_resolved_linux_in<'a>(
+    clang_json: &'a str,
+    shelf: &str,
+    linux: ResolvedLinuxSetting<'_>,
+    work: &str,
+    host: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
+    let (shelf, sysroot) = validate_shelf_in(clang_json, shelf, host, alloc)?;
+    if sysroot != Sysroot::LinuxHost {
+        return Err(NativeSettingError::NoSdk {
+            path: String::from_str_in(linux.sdk, alloc),
+            error: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a resolved Linux host sysroot requires a linux-host shelf",
+            ),
+        });
+    }
+    let sdk_version = String::from_str_in(linux.sdk_version, alloc);
     let mut sdk_rpaths: AVec<'a, AString<'a>> = Vec::with_capacity_in(linux.sdk_rpaths.len(), alloc);
     for rpath in linux.sdk_rpaths {
         sdk_rpaths.push(String::from_str_in(rpath, alloc));
@@ -1583,7 +1607,7 @@ pub fn native_setting_for_pinned<'a>(
         });
     }
     let sdk_version = blaze_hex::encode_in(&verified.sha256(), alloc);
-    finish_native_setting(
+    let mut setting = finish_native_setting(
         shelf,
         verified.as_sysroot(),
         sdk,
@@ -1596,7 +1620,9 @@ pub fn native_setting_for_pinned<'a>(
         sdk_version,
         work,
         alloc,
-    )
+    )?;
+    setting.cross_target = Some(String::from_str_in(verified.target(), alloc));
+    Ok(setting)
 }
 
 fn validate_shelf<'a>(
@@ -1678,6 +1704,7 @@ fn finish_native_setting<'a>(
         sdk_extra_reads_nul,
         sdk_version,
         sysroot,
+        cross_target: None,
         linux_pinned_roots: None,
         work,
         deadline: NATIVE_RUN_DEADLINE,

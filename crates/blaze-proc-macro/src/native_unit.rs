@@ -2,7 +2,7 @@
 //! closure and the command's mode, before anything runs) and, when native, run by
 //! [`native_outputs`]: its host binary from the module records (`script.bin`, built by the
 //! interim builder's `native` mode), the same environment the wasm path gives (the unit's own
-//! features, the served unit's cfg), its run key with the pinned compiler, the SDK's version
+//! features, the planned consumer's cfg), its run key with the pinned compiler, the SDK's version
 //! and any granted host tool's digest, run confined ([`crate::native_script::run_script`];
 //! nothing kept here: the `Script` task's record is the cache, D115). A native failure is a
 //! typed error: it is never tried again as wasm (rule 3), and a wasm failure never native.
@@ -14,7 +14,7 @@ use std::{env::var_os, fs::{DirBuilder, symlink_metadata}, io::ErrorKind, path::
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, symlink as unix_symlink};
 
 use blaze_build_script::{
-    env::{DepMetadata, Given, PackageFacts},
+    env::{DepMetadata, Given},
     module_record::{Executable, Selected},
     host_tools::{self, HostTool},
     key::{self, CMode, HostToolKey, KeyInputs, RunLimits, RunnerKey},
@@ -151,8 +151,11 @@ pub struct NativeSetting<'s> {
     pub sdk_extra_reads: Rpaths<'s>,
     /// The SDK's `Version` (macOS) or complete Linux host sysroot SHA-256 hex (Rule 21).
     pub sdk_version: &'s str,
-    /// Which sysroot model `pins/clang.json` selected for the host.
+    /// Which sysroot model this runner was opened with.
     pub sysroot: Sysroot,
+    /// The verified pinned sysroot's triple for a cross runner. Host runners have no
+    /// cross-target capability even when their own sysroot is pinned.
+    pub cross_target: Option<&'s str>,
     /// A folder of the command's own where packages held in records are written out and each
     /// run's `OUT_DIR` is made (`pkg/<key>`, `out/<key>`).
     pub work: &'s str,
@@ -1014,25 +1017,22 @@ fn cached_mem_pkg_folder(
     Ok(final_dir)
 }
 
-/// `script`'s outputs, run native and confined. `serves` is the unit it serves (its cfg is the
-/// script's `CARGO_CFG_*`), `because` the toolchain-class unit that made it native (for the
-/// error when no setting is given).
+/// `script`'s outputs, run native and confined. `given` carries the consumer's cfg for
+/// both the key and execution.
 /// `producers` are the runs of its `links` dependencies, each with its `links` (brief N8):
-/// `deps`' paths are resolved against them, laid read-only for the run.
+/// Paths in `given.deps` are resolved against them, laid read-only for the run.
 #[allow(clippy::too_many_arguments)]
-pub fn native_outputs<'a>(
+pub(super) fn native_outputs<'a>(
     setting: &crate::script_unit::Setting<'_>,
     graph: &UnitGraph<'_>,
     script: UnitId,
-    serves: UnitId,
-    because: UnitId,
     tree: Tree,
-    root: crate::script_sandbox::ScriptRoot,
-    deps: &[DepMetadata<'_>],
+    root: &crate::script_sandbox::ScriptRoot,
+    given: Given<'_, '_>,
     producers: &[(&str, &DepProducer)],
     alloc: Alloc<'a>,
 ) -> Result<ScriptRun<'a>, NativeUnitError> {
-    with alloc = alloc { native_outputs_in(setting, graph, script, serves, because, tree, root, deps, producers) }
+    with alloc = alloc { native_outputs_in(setting, graph, script, tree, root, given, producers) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1040,17 +1040,16 @@ fn native_outputs_in<'a>(
     setting: &crate::script_unit::Setting<'_>,
     graph: &UnitGraph<'_>,
     script: UnitId,
-    serves: UnitId,
-    because: UnitId,
     tree: Tree,
-    root: crate::script_sandbox::ScriptRoot,
-    deps: &[DepMetadata<'_>],
+    root: &crate::script_sandbox::ScriptRoot,
+    given: Given<'_, '_>,
     producers: &[(&str, &DepProducer)],
 ) -> Result<ScriptRun<'a>, NativeUnitError> using alloc: Alloc<'a> {
-    let unit = &graph.units[script.index()];
-    let (name, version) = (unit.name.as_str(), unit.version.as_str());
+    let (name, version) = (given.package.name, given.package.version);
+    let deps = given.deps;
     let pkg = || format!("{name} {version}");
     let Some(native) = setting.native else {
+        let Runner::Native { because } = placed(graph, script, setting.mode, alloc);
         let because = &graph.units[because.index()];
         return Err(NativeUnitError::NoNativeSetting { package: pkg(), because: format!("{} {}", because.name.as_str(), because.version.as_str()) });
     };
@@ -1093,7 +1092,7 @@ fn native_outputs_in<'a>(
         None => {
             // Standalone census/example callers own their lookup and pass no wave-0 proof. The
             // command path always supplies one through `script_unit::Setting::selected`.
-            let features: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
+            let features: std::vec::Vec<&str> = given.features.iter().map(|f| f.as_str()).collect();
             let module = crate::script_unit::module_of_native_files(
                 setting.store, name, version, &features, setting.host, setting.files_digest, setting.producer,
             ).map_err(NativeUnitError::Lookup)?.ok_or_else(|| NativeUnitError::NoModule {
@@ -1123,9 +1122,6 @@ fn native_outputs_in<'a>(
     .map_err(verified_exec_error)?;
     let program = format!("{module}/script.bin");
 
-    // The same environment as the wasm path: the unit's features, the served unit's cfg.
-    let serves_unit = &graph.units[serves.index()];
-    let facts = PackageFacts { name, version, meta: graph.meta_of(unit.package).map(|meta| meta.vars()), links: unit.links.as_ref().map(|l| l.as_str()) };
     // Brief N8: the key holds each `links` value in the record's form (the wasm sight: a
     // function of the producers' records alone) and what the producers serve (`views.key`
     // below), as a wasm reader's key does; the run is given the values as IT sees them (laid
@@ -1136,8 +1132,7 @@ fn native_outputs_in<'a>(
     for (dep, value) in deps.iter().zip(viewed.values.iter()) {
         keyed.push(DepMetadata { links: dep.links, key: dep.key, value: value.as_str() });
     }
-    let given = Given { package: facts, seen: root.seen(), features: &unit.features, target_cfg: &serves_unit.cfg, target: setting.target, host: setting.host, deps: &keyed };
-    let env = blaze_build_script::env(&given, alloc);
+    let env = blaze_build_script::env(&Given { deps: &keyed, ..given }, alloc);
     // The MAC is already folded into the Script task source; serve only the verified projection
     // to a member/checkout script. Packaged/git roots receive no caller grants.
     let env = setting.caller_env.for_root(root.seen()).serve(env, alloc);
@@ -1266,7 +1261,7 @@ fn native_outputs_in<'a>(
                 program: &program,
                 verified_executable: &verified_exec,
                 tree: &tree,
-                root: &root,
+                root,
                 env: &env,
                 deps: &dep_views,
                 target: setting.target,
@@ -1298,7 +1293,7 @@ fn native_outputs_in<'a>(
                 program: &program,
                 verified_executable: &verified_exec,
                 tree: &tree,
-                root: &root,
+                root,
                 env: &env,
                 deps: &dep_views,
                 target: setting.target,
@@ -2020,6 +2015,8 @@ mod tests {
     use edition::PackageEdition;
 
     use super::{NativeKeyParts, placed, runner_key, sdk_version};
+    use crate::script_unit::{Setting, UnitScriptError, outputs_given, script_given};
+    use crate::script_sandbox::{ScriptRoot, Tree};
 
     fn t(s: &str) -> Text<'static> {
         Text::from_str_in(s, blaze_own::testing::heap().alloc())
@@ -2046,6 +2043,69 @@ mod tests {
             build_script: build_script.map(UnitId),
             links: None,
         }
+    }
+
+    fn setting<'s>(store: &'s std::path::Path, host: &'s str, native: Option<super::NativeSetting<'s>>) -> Setting<'s> {
+        Setting {
+            selected: None,
+            caller_env: Default::default(),
+            store,
+            target: host,
+            host,
+            table: Default::default(),
+            probes: None,
+            c_probes: None,
+            c_mode: CMode::Built,
+            mode: Mode::Build,
+            native,
+            spawn_setting: crate::spawn_route::SpawnSetting::off().into(),
+            files_digest: None,
+            deps_digest: None,
+            producer: None,
+        }
+    }
+
+    #[test]
+    fn planned_cfg_including_empty_controls_the_native_environment_out_dir_and_key() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut units = Vec::new_in(alloc);
+        let mut script = unit("sys", UnitKind::BuildScript, &[], None);
+        script.features.push(t("tls"));
+        units.push(script);
+        let mut consumer = unit("sys", UnitKind::Lib, &[], Some(0));
+        consumer.cfg.push(CfgAtom::pair("target_os", "linux", alloc));
+        units.push(consumer);
+        let graph = UnitGraph { units, resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        let setting = setting(std::path::Path::new("/unused"), "aarch64-apple-darwin", None);
+        let root = ScriptRoot::package();
+        let run = |cfg: Option<&[CfgAtom<'_>]>| {
+            let given = script_given(&setting, &graph, UnitId(0), cfg, &root, &[]).expect("script input");
+            let env = blaze_build_script::env(&given, alloc);
+            let key = key::base(&KeyInputs {
+                module: [1; 32],
+                env: &env,
+                answers: Table::EMPTY.id(),
+                c_mode: CMode::Built,
+                limits: RunLimits::STANDARD,
+                runner: runner_key(Runner::Native { because: UnitId(0) }, &NativeKeyParts {
+                    compiler: [4; 32], target: setting.target, sysroot: "macos-sdk 27.2", host_tools: &[],
+                }),
+            }, &mut Vec::new_in(alloc));
+            (env, key)
+        };
+        let (graph_env, graph_key) = run(None);
+        let (empty_env, empty_key) = run(Some(&[]));
+        let (planned_env, planned_key) = run(Some(&[CfgAtom::pair("target_os", "macos", alloc)]));
+        assert_eq!(graph_env.get("CARGO_CFG_TARGET_OS"), Some("linux"));
+        assert_eq!(empty_env.get("CARGO_CFG_TARGET_OS"), None);
+        assert_eq!(planned_env.get("CARGO_CFG_TARGET_OS"), Some("macos"));
+        assert_eq!(empty_env.get("CARGO_FEATURE_TLS"), Some("1"));
+        assert_ne!(graph_env.get("OUT_DIR"), empty_env.get("OUT_DIR"));
+        assert_ne!(planned_env.get("OUT_DIR"), graph_env.get("OUT_DIR"));
+        assert_ne!(graph_key, empty_key);
+        assert_ne!(planned_key, graph_key);
+        assert_ne!(planned_key, empty_key);
+        assert_eq!(run(Some(&graph.units[1].cfg)).1, graph_key);
     }
 
     /// Every build script is placed natively across `Check`, `Build`, and `Run`, preserving the
@@ -2151,6 +2211,9 @@ mod tests {
 
     #[test]
     fn linux_reports_missing_host_tools_without_falling_back() {
+        use super::NativeUnitError::{MissingHostTool, NoModule};
+        use super::Sysroot;
+        use UnitScriptError::{Native, NativeOnSide};
         const LINUX: &str = "aarch64-unknown-linux-gnu";
         const MACOS: &str = "aarch64-apple-darwin";
         let alloc = blaze_own::testing::heap().alloc();
@@ -2163,6 +2226,9 @@ mod tests {
         units.push(unit("bindgen-cmake", UnitKind::BuildScript, &[1, 6], None)); // 5: no_wasm + cmake
         units.push(unit("bindgen", UnitKind::Lib, &[], None)); // 6
         units.push(unit("tikv-jemalloc-sys", UnitKind::BuildScript, &[3], None)); // 7: cc + needed_by sh/make/nm/hostname/uname
+        for (id, name) in [(0, "libz-ng-sys"), (2, "sha3-asm"), (4, "zstd-sys"), (5, "bindgen-cmake"), (7, "tikv-jemalloc-sys")] {
+            units.push(unit(name, UnitKind::Lib, &[], Some(id)));
+        }
         let graph = UnitGraph { units, resolver: Resolver::V3, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
 
         let store = std::env::temp_dir().join(format!("blaze-nu-missing-{}", std::process::id()));
@@ -2176,18 +2242,9 @@ mod tests {
         })
         .expect("jobserver");
         let (_fs_io, fs_root) = crate::record::native_fs_root_for_test(&work).expect("fs root");
-        let make_setting = |host: &'static str, sysroot| crate::script_unit::Setting {
-            selected: None,
-            caller_env: Default::default(),
-            store: store.as_path(),
-            target: host,
-            host,
-            table: std::sync::Arc::new(std::vec::Vec::new()),
-            probes: None,
-            c_probes: None,
-            c_mode: blaze_build_script::key::CMode::Built,
-            mode: Mode::Build,
-            native: Some(super::NativeSetting {
+        let runtime = crate::script::ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).expect("script runtime");
+        let make_setting = |host: &'static str, sysroot| {
+            let native = super::NativeSetting {
                 shelf: "/shelf",
                 sdk: "/usr",
                 sdk_extra: None,
@@ -2198,16 +2255,14 @@ mod tests {
                 sdk_extra_reads: super::Rpaths(""),
                 sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
                 sysroot,
+                cross_target: None,
                 work: work.to_str().expect("utf8"),
                 deadline: core::time::Duration::from_secs(60),
                 jobs: &jobs,
                 shim: None,
                 fs_root: &fs_root,
-            }),
-            spawn_setting: std::sync::Arc::new(crate::spawn_route::SpawnSetting::off()),
-            files_digest: None,
-            deps_digest: None,
-            producer: None,
+            };
+            setting(&store, host, Some(native))
         };
 
         assert_eq!(placed(&graph, UnitId(0), Mode::Build, alloc), Runner::Native { because: UnitId(1) });
@@ -2215,26 +2270,40 @@ mod tests {
         assert_eq!(placed(&graph, UnitId(7), Mode::Build, alloc), Runner::Native { because: UnitId(3) });
         assert_eq!(super::placed_in_store(store.as_path(), &graph, UnitId(7), Mode::Build, LINUX, alloc), Runner::Native { because: UnitId(3) });
 
-        let linux_setting = make_setting(LINUX, blaze_build_script::toolchain::Sysroot::LinuxHost);
-        let run_native = |setting: &crate::script_unit::Setting<'_>, script: UnitId, because: UnitId| {
-            let tree = crate::script_sandbox::Tree::Mem {
-                files: std::sync::Arc::new(std::vec::Vec::new()),
-                submodules: std::sync::Arc::from([]),
-                git: None,
-            };
-            super::native_outputs(setting, &graph, script, script, because, tree, crate::script_sandbox::ScriptRoot::package(), &[], &[], alloc)
+        let linux_setting = make_setting(LINUX, Sysroot::LinuxHost);
+        let run_native = |setting: &Setting<'_>, script: UnitId, cfg: Option<&[CfgAtom<'_>]>| {
+            let tree = Tree::Mem { files: Default::default(), submodules: [].into(), git: None };
+            outputs_given(&runtime, setting, &graph, script, cfg, tree, ScriptRoot::package(), &[], &[], alloc)
         };
-        assert!(matches!(run_native(&linux_setting, UnitId(0), UnitId(1)), Err(super::NativeUnitError::MissingHostTool { tool: "cmake", .. })));
-        assert!(matches!(run_native(&linux_setting, UnitId(2), UnitId(3)), Err(super::NativeUnitError::MissingHostTool { tool: "perl", .. })));
-        assert!(matches!(run_native(&linux_setting, UnitId(7), UnitId(3)), Err(super::NativeUnitError::MissingHostTool { tool: "hostname", .. })));
-        assert!(matches!(run_native(&linux_setting, UnitId(5), UnitId(1)), Err(super::NativeUnitError::MissingHostTool { tool: "cmake", .. })));
+        assert!(matches!(run_native(&linux_setting, UnitId(0), None), Err(Native(MissingHostTool { tool: "cmake", .. }))));
+        assert!(matches!(run_native(&linux_setting, UnitId(2), None), Err(Native(MissingHostTool { tool: "perl", .. }))));
+        assert!(matches!(run_native(&linux_setting, UnitId(7), None), Err(Native(MissingHostTool { tool: "hostname", .. }))));
+        assert!(matches!(run_native(&linux_setting, UnitId(5), None), Err(Native(MissingHostTool { tool: "cmake", .. }))));
 
         // Control: `cc`-only `zstd-sys` on Linux and `sha3-asm` / `tikv-jemalloc-sys` on macOS
         // proceed past the host-tool check (failing at `NoModule` on the empty test store).
-        assert!(matches!(run_native(&linux_setting, UnitId(4), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
-        let mac_setting = make_setting(MACOS, blaze_build_script::toolchain::Sysroot::MacosSdk);
-        assert!(matches!(run_native(&mac_setting, UnitId(2), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
-        assert!(matches!(run_native(&mac_setting, UnitId(7), UnitId(3)), Err(super::NativeUnitError::NoModule { .. })));
+        assert!(matches!(run_native(&linux_setting, UnitId(4), None), Err(Native(NoModule { .. }))));
+        let mac_setting = make_setting(MACOS, Sysroot::MacosSdk);
+        assert!(matches!(run_native(&mac_setting, UnitId(2), None), Err(Native(NoModule { .. }))));
+        assert!(matches!(run_native(&mac_setting, UnitId(7), None), Err(Native(NoModule { .. }))));
+
+        // Through the command's entry point, only the matching pinned cross runner
+        // reaches module lookup. Neither an empty nor an absent cfg grants access.
+        let pinned = Sysroot::Pinned { sha256: [9; 32] };
+        let mut cross = make_setting(MACOS, pinned);
+        cross.target = LINUX;
+        assert!(matches!(run_native(&cross, UnitId(4), None), Err(NativeOnSide { .. })));
+        cross.native.as_mut().unwrap().cross_target = Some("x86_64-unknown-linux-gnu");
+        assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(NativeOnSide { .. })));
+        cross.native.as_mut().unwrap().cross_target = Some(LINUX);
+        assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(Native(NoModule { .. }))));
+        cross.native.as_mut().unwrap().sysroot = Sysroot::MacosSdk;
+        assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(NativeOnSide { .. })));
+        cross.native.as_mut().unwrap().sysroot = pinned;
+        cross.target = MACOS;
+        assert!(matches!(run_native(&cross, UnitId(4), None), Err(NativeOnSide { .. })));
+        cross.native.as_mut().unwrap().cross_target = None;
+        assert!(matches!(run_native(&cross, UnitId(4), Some(&[])), Err(Native(NoModule { .. }))));
 
         jobs.end().expect("end jobs");
         let _ = std::fs::remove_dir_all(&store);
@@ -2270,6 +2339,7 @@ mod tests {
             sdk_extra_reads: super::Rpaths(""),
             sdk_version: "0000000000000000000000000000000000000000000000000000000000000000",
             sysroot: blaze_build_script::toolchain::Sysroot::LinuxHost,
+            cross_target: None,
             work: work_canon.to_str().expect("utf8"),
             deadline: core::time::Duration::from_secs(60),
             jobs: &jobs,

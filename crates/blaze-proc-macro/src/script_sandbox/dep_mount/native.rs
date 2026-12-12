@@ -396,6 +396,30 @@ mod tests {
         let pairs: Vec<(&str, &str, &str)> = served.deps.iter().map(|dep| (dep.links, dep.key, dep.value)).collect();
         assert_eq!(pairs, [("mid", "conf", "mid")], "only the direct producer's metadata is the reader's DEP_*");
         assert_eq!(served.producers.iter().map(|(links, _)| *links).collect::<Vec<_>>(), ["mid"]);
+        let upstream = &served.producers[0].1.upstream;
+        assert_eq!(upstream.len(), 1);
+        assert_eq!(upstream[0].0, "bot");
+        assert_eq!(upstream[0].1.out_dir, "/out/bot");
+
+        let [direct, transitive] = adjacency;
+        for invalid in [
+            crate::script_unit::LinkEdge { links: "not-bot", ..transitive },
+            crate::script_unit::LinkEdge { direct: true, ..transitive },
+        ] {
+            assert!(matches!(served_links(&graph, UnitId(0), &[direct, invalid], &both),
+                Err(UnitScriptError::InvalidLink { parent: UnitId(2), producer: UnitId(4), .. })));
+        }
+        assert!(matches!(served_links(&graph, UnitId(0), &[transitive], &both),
+            Err(UnitScriptError::InvalidLink { parent: UnitId(2), producer: UnitId(4), .. })));
+        for invalid in [UnitId(1), UnitId(u32::MAX)] {
+            for edge in [
+                crate::script_unit::LinkEdge { parent: invalid, ..transitive },
+                crate::script_unit::LinkEdge { script: invalid, ..transitive },
+            ] {
+                assert!(matches!(served_links(&graph, UnitId(0), &[direct, edge], &both),
+                    Err(UnitScriptError::NotAScript { unit }) if unit == invalid));
+            }
+        }
     }
 }
 
