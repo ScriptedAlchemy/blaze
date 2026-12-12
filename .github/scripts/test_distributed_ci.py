@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import dist_build_identity as identity
+import land
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = ROOT / ".github/workflows/blaze.yaml"
@@ -82,6 +83,47 @@ def shell_command(workflow: Path, name: str) -> list[str]:
     if declared != ["bash"]:
         raise AssertionError(f"{name}: unsupported shell policy {declared}")
     return ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail"]
+
+
+class ForkLandingTests(unittest.TestCase):
+    def test_fetch_and_all_push_destinations_belong_to_the_fork(self):
+        fork = "https://github.com/ScriptedAlchemy/blaze"
+        ssh = "git@github.com:ScriptedAlchemy/blaze.git"
+        other = "https://github.com/indexable-inc/blaze"
+        with patch.object(land, "run", side_effect=[fork, ssh]) as run:
+            land.require_fork_origin()
+            self.assertEqual([call.args for call in run.call_args_list], [
+                ("git", "remote", "get-url", "--all", "origin"),
+                ("git", "remote", "get-url", "--push", "--all", "origin"),
+            ])
+        for urls in ([other], [fork, other], [fork, ssh + "\n" + other], [fork, ""], [fork + "-other"]):
+            with self.subTest(urls=urls), patch.object(land, "run", side_effect=urls), self.assertRaises(SystemExit):
+                land.require_fork_origin()
+
+    def test_fork_state_and_blaze_verifier(self):
+        pr = {"baseRefName": "main", "commits": {"nodes": [{"commit": {"oid": "head", "tree": {"oid": "tree"}}}]}}
+        repo = {"pullRequest": pr, "main": {"target": {"oid": "main"}}}
+        with patch.object(land, "gh", side_effect=lambda *_: json.dumps({"data": {"repository": repo}})) as gh:
+            self.assertEqual(land.state(7)["head_tree"], "tree")
+            self.assertIn("owner=ScriptedAlchemy", gh.call_args.args)
+            self.assertIn("name=blaze", gh.call_args.args)
+            pr["baseRefName"] = "elsewhere"
+            with self.assertRaises(SystemExit):
+                land.state(7)
+        for code, output in ((0, "ok"), (1, "ok"), (0, "failed")):
+            with patch.object(land.subprocess, "run", return_value=subprocess.CompletedProcess([], code, output, "")) as run:
+                self.assertEqual(land.quote_refusal("quote", "tree") is None, code == 0 and output == "ok")
+                argv = run.call_args.args[0]
+                self.assertEqual(argv[:-1], ["blaze", "run", "-q", "-p", "scripts", "--bin", "smoke", "--"])
+                self.assertEqual(json.loads(argv[-1]), {"verify": {"quote": "quote", "tree": "tree"}})
+
+    def test_fork_requires_one_passing_aggregate_even_without_branch_protection(self):
+        gate = {"name": "ci", "workflow": "blaze", "bucket": "pass"}
+        self.assertTrue(land.gate_passed([gate]))
+        for checks in ([], [gate, gate], [{**gate, "workflow": "other"}], [{**gate, "bucket": "skipping"}],
+                       [gate, {**gate, "name": "proof", "bucket": "pending"}],
+                       [gate, {**gate, "name": "proof", "bucket": "fail"}]):
+            self.assertFalse(land.gate_passed(checks))
 
 
 class BuildIdentityTests(unittest.TestCase):

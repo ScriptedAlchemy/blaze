@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """land.py: lands the current branch on main, and waits for it.
 
     python3 .github/scripts/land.py '{"what": "what the branch does", "smoke": "smoke.txt"}'
@@ -24,10 +23,8 @@ branch must contain origin/main (`git merge origin/main` first), so the merge co
 head's; the quote must name that tree, clean, with verdict ok (smoke.rs decides, land.py only asks
 it: `smoke '{"verify": ...}'`). It pushes the branch, opens its pull request (titled "Merge
 <branch>: <what it does>", which with " (#N)" is the merge commit's subject) or takes the one
-already open, and puts the quote in its body. The pull request's run is the merge gate
-(blaze.yaml's single `ci` job, with no cargo: the gate's script checks and
-`blaze test` on Linux AArch64, on ix runners). The smoke verify below still
-builds `scripts` with cargo (a gap). Once it passes, the waiting asks smoke.rs
+already open, and puts the quote in its body. The fork's `blaze` workflow reports its
+aggregate result in the `ci` job. Once it passes, the waiting asks smoke.rs
 again about the body's quote and the head GitHub has, checks that main has not moved past the
 head, and merges with a merge commit, as `git merge --no-ff` would, pinned to that head.
 land.py waits until then and exits 0 with the commit main is at, or exits 1 and says why the pull request did not merge (a
@@ -41,24 +38,32 @@ So land.py killed, or run in the background by a tool that ends its process grou
 waiting going. `{"follow": true}` (this branch's pull request) or `{"follow": N}` follows it
 again, and starts it again if it is gone; running land.py again on the same branch does too.
 """
-import dataclasses, json, os, signal, subprocess, sys, time
+import dataclasses
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
-REPO = "indexable-inc/blaze"
+REPO = "ScriptedAlchemy/blaze"
 POLL = 20
-GIVE_UP = 3 * 3600
+# The source compiler and the production jobs run in sequence.
+GIVE_UP = 13 * 3600
+COMMAND_TIMEOUT = 120
 # A `gh` call that fails this many times in a row (the network, GitHub) ends the waiting.
 TRIES = 15
 EXIT = "land.py exit "
 # How the quote is checked: smoke.rs's own `verify`, built with the pinned toolchain, so the quote's
 # format is read in one place only.
-SMOKE = ["cargo", "+" + Path("pins/toolchain").read_text().strip(), "run", "--locked", "-q", "-p", "scripts", "--bin", "smoke", "--"]
+SMOKE = ["blaze", "run", "-q", "-p", "scripts", "--bin", "smoke", "--"]
 # The ceiling of one `smoke` verify, in seconds: a build of the scripts crate by the pinned
 # toolchain when it is not built yet (minutes), then a check that reads one text in milliseconds.
 # Past it something is wrong, and the merge waits for it.
 VERIFY_TIMEOUT = 900
 # What makes the quote, said in every refusal.
-SMOKE_RUN = ("cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- "
+SMOKE_RUN = ("blaze run -q -p scripts --bin smoke -- "
              "'{\"blaze\": \"<a release blaze built from this head>\", \"work\": \"<an empty directory>\"}' > smoke.txt")
 # The pull request body's smoke section, which land.py replaces whole on each run.
 QUOTE_START, QUOTE_END = "<!-- smoke quote (land.py writes this) -->", "<!-- end of the smoke quote -->"
@@ -80,7 +85,7 @@ def parse_input(argv):
     elif len(argv) == 1 and (argv[0] == "-" or argv[0].lstrip().startswith("{") or argv[0].endswith(".json")):
         try:
             text = (sys.stdin.read() if argv[0] == "-" else argv[0] if argv[0].lstrip().startswith("{")
-                    else open(argv[0]).read())
+                    else Path(argv[0]).read_text())
             value = json.loads(text)
         except (OSError, json.JSONDecodeError) as e:
             sys.exit(f"land.py: the input: {e}")
@@ -101,10 +106,20 @@ def parse_input(argv):
 
 
 def run(*args, check=True):
-    done = subprocess.run(args, capture_output=True, text=True)
+    done = subprocess.run(args, capture_output=True, text=True, timeout=COMMAND_TIMEOUT, check=False)
     if check and done.returncode:
         sys.exit(f"land.py: {' '.join(args)} failed:\n{done.stderr.strip() or done.stdout.strip()}")
     return done.stdout.strip()
+
+
+def require_fork_origin():
+    """Both the base we fetch and every destination of the push must be the fork."""
+    allowed = {prefix + REPO.lower() for prefix in
+               ("https://github.com/", "git@github.com:", "ssh://git@github.com/")}
+    for direction in ([], ["--push"]):
+        urls = run("git", "remote", "get-url", *direction, "--all", "origin").splitlines()
+        if not urls or any(url.lower().removesuffix(".git") not in allowed for url in urls):
+            sys.exit(f"land.py: origin must fetch and push only {REPO}")
 
 
 class GhFailed(Exception):
@@ -112,31 +127,41 @@ class GhFailed(Exception):
 
 
 def gh(*args):
-    done = subprocess.run(["gh", *args], capture_output=True, text=True)
+    done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=COMMAND_TIMEOUT, check=False)
     if done.returncode:
         raise GhFailed(done.stderr.strip() or done.stdout.strip())
     return done.stdout.strip()
 
 
 def state(number):
-    query = """query($number: Int!) { repository(owner: "indexable-inc", name: "blaze") {
+    owner, name = REPO.split("/")
+    query = """query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
       main: ref(qualifiedName: "refs/heads/main") { target { oid } }
-      pullRequest(number: $number) { state mergeable url headRefName body
+      pullRequest(number: $number) { state mergeable url headRefName baseRefName body
         autoMergeRequest { enabledAt } mergeCommit { oid }
         commits(last: 1) { nodes { commit { oid tree { oid } } } } } } }"""
-    out = json.loads(gh("api", "graphql", "-f", f"query={query}", "-F", f"number={number}"))["data"]["repository"]
+    out = json.loads(gh("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+                        "-f", f"name={name}", "-F", f"number={number}"))["data"]["repository"]
     pr = out["pullRequest"]
+    if pr["baseRefName"] != "main":
+        sys.exit(f"land.py: {REPO}#{number} does not target main")
     head = pr["commits"]["nodes"][0]["commit"]
     return {**pr, "head": head["oid"], "head_tree": head["tree"]["oid"], "main": out["main"]["target"]["oid"]}
 
 
 def required_checks(number):
     # `gh pr checks` exits non-zero while checks fail or are pending; its output is still the list.
-    out = run("gh", "pr", "checks", str(number), "--repo", REPO, "--required", "--json", "name,bucket,link", check=False)
+    out = run("gh", "pr", "checks", str(number), "--repo", REPO, "--json", "name,bucket,link,workflow", check=False)
     try:
         return json.loads(out or "[]")
     except json.JSONDecodeError:
         return []
+
+
+def gate_passed(checks):
+    # Fork branch protection may list no required checks. The aggregate must have run.
+    gate = [c["bucket"] for c in checks if c["workflow"] == "blaze" and c["name"] == "ci"]
+    return gate == ["pass"] and all(c["bucket"] in ("pass", "skipping") for c in checks)
 
 
 def refusal(why):
@@ -144,7 +169,7 @@ def refusal(why):
     return (f"land.py: refused: {why}\n"
             "  A merge carries the smoke quote of a release blaze built from its exact tree (rule proof-before-merge);\n"
             "  admin merges need the smoke quote too: rule 68. No flag skips it.\n"
-            f"  Run on the Mac or build VM: {SMOKE_RUN}\n"
+            f"  Run with the matching shelf: {SMOKE_RUN}\n"
             "  then: python3 .github/scripts/land.py '{\"what\": \"...\", \"smoke\": \"smoke.txt\"}'")
 
 
@@ -153,7 +178,7 @@ def quote_refusal(quote, tree):
     smoke.rs says it (this never reads the quote's format itself)."""
     asked = json.dumps({"verify": {"quote": quote, "tree": tree}})
     try:
-        done = subprocess.run([*SMOKE, asked], capture_output=True, text=True, timeout=VERIFY_TIMEOUT)
+        done = subprocess.run([*SMOKE, asked], capture_output=True, text=True, timeout=VERIFY_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         return f"`smoke` did not answer within {VERIFY_TIMEOUT} s"
     except OSError as e:
@@ -185,7 +210,7 @@ def files(number):
 
 def alive(pid_file):
     try:
-        pid = int(open(pid_file).read().strip())
+        pid = int(Path(pid_file).read_text().strip())
         os.kill(pid, 0)
         return pid
     except (OSError, ValueError):
@@ -229,11 +254,11 @@ def wait(number):
         if pr["mergeable"] == "CONFLICTING":
             end(1, f"land.py: {branch} conflicts with main: merge origin/main into it, smoke it again, then run land.py again")
         checks = required_checks(number)
-        failed = [c for c in checks if c["bucket"] == "fail"]
+        failed = [c for c in checks if c["bucket"] in ("fail", "cancel")]
         if failed:
             end(1, "land.py: the pull request's checks failed, so it did not merge:\n"
                 + "\n".join(f"  {c['name']}: {c['link']}" for c in failed))
-        if checks and all(c["bucket"] in ("pass", "skipping") for c in checks):
+        if gate_passed(checks):
             # The quote names the head's tree, and so does the merge commit: a head that
             # contains main merged with --no-ff takes nothing from main it lacks, so the merge's
             # tree is the head's. If main has moved past the head since the smoke, the merge's
@@ -252,7 +277,8 @@ def wait(number):
             if why:
                 end(1, refusal(f"the pull request's smoke quote, for head {pr['head'][:10]}: {why}"))
             merged = subprocess.run(["gh", "pr", "merge", str(number), "--repo", REPO, "--merge",
-                                     "--match-head-commit", pr["head"]], capture_output=True, text=True)
+                                     "--match-head-commit", pr["head"]], capture_output=True, text=True,
+                                    timeout=COMMAND_TIMEOUT, check=False)
             if merged.returncode:
                 end(1, f"land.py: gh pr merge failed:\n{merged.stderr.strip()}")
             say(f"checks passed and the smoke quote holds for {pr['head'][:10]}: merged")
@@ -275,7 +301,7 @@ def detach(number, log, pid_file):
         with open(log, "a") as out:
             child = subprocess.Popen([sys.executable, script, "--waiter", str(number)], stdin=subprocess.DEVNULL,
                                      stdout=out, stderr=subprocess.STDOUT, creationflags=flags)
-        open(pid_file, "w").write(str(child.pid))
+        Path(pid_file).write_text(str(child.pid))
         return
     sys.stdout.flush()
     if os.fork():
@@ -285,7 +311,7 @@ def detach(number, log, pid_file):
     os.setsid()
     grandchild = os.fork()
     if grandchild:
-        open(pid_file, "w").write(str(grandchild))
+        Path(pid_file).write_text(str(grandchild))
         os._exit(0)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
@@ -300,7 +326,7 @@ def start(number):
     """Starts the waiting for `number` unless a process is waiting already: its log and pid file."""
     log, pid_file = files(number)
     if not alive(pid_file):
-        if os.path.exists(log) and EXIT in open(log).read():
+        if os.path.exists(log) and EXIT in Path(log).read_text():
             # A waiting that ended before: its outcome stands unless the pull request moved on.
             os.rename(log, log + ".old")
         detach(number, log, pid_file)
@@ -314,7 +340,7 @@ def follow(number):
     print(f"land.py: waiting in the background; log {log} (land.py '{{\"follow\": {number}}}' follows it again)", flush=True)
     position, idle = 0, 0
     while True:
-        text = open(log).read() if os.path.exists(log) else ""
+        text = Path(log).read_text() if os.path.exists(log) else ""
         new, position = text[position:], len(text)
         for line in new.splitlines():
             if line.startswith(EXIT):
@@ -330,6 +356,7 @@ def follow(number):
 
 
 def main():
+    require_fork_origin()
     if sys.argv[1:2] == ["--waiter"]:
         return wait(int(sys.argv[2]))
     asked = parse_input(sys.argv[1:])
@@ -350,20 +377,22 @@ def main():
     run("git", "fetch", "-q", "origin", "main")
     if not run("git", "rev-list", "origin/main..HEAD"):
         sys.exit(f"land.py: {branch} has nothing that main does not have")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"]).returncode:
+    if subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"],
+                      timeout=COMMAND_TIMEOUT, check=False).returncode:
         sys.exit(refusal(f"{branch} does not contain origin/main, so the merge's tree would be one nothing ran on: "
                          "git merge origin/main, build a release blaze of the result, run the smoke on it, then land.py again"))
     if not asked.smoke:
         sys.exit(refusal("no `smoke` file was given"))
     try:
-        quote = open(asked.smoke).read()
+        quote = Path(asked.smoke).read_text()
     except OSError as e:
         sys.exit(refusal(f"the smoke file: {e}"))
     why = quote_refusal(quote, run("git", "rev-parse", "HEAD^{tree}"))
     if why:
         sys.exit(refusal(f"{asked.smoke}: {why}"))
 
-    pushed = subprocess.run(["git", "push", "-q", "-u", "origin", f"HEAD:refs/heads/{branch}"], capture_output=True, text=True)
+    pushed = subprocess.run(["git", "push", "-q", "-u", "origin", f"HEAD:refs/heads/{branch}"],
+                            capture_output=True, text=True, timeout=COMMAND_TIMEOUT, check=False)
     if pushed.returncode:
         sys.exit(f"land.py: origin's {branch} has commits this one does not (git pull, or push it yourself):\n{pushed.stderr.strip()}")
 
