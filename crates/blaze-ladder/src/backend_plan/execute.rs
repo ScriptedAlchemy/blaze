@@ -67,7 +67,7 @@ pub struct Compiled {
     pub recipe: CodeKey,
     pub content: CodeKey,
     /// Content address of the actual output's receipt, distinct for different recipes
-    /// even when LLVM makes byte-identical machine code.
+    /// even when two emits make byte-identical machine code.
     pub receipt: CodeKey,
     pub source: Source,
 }
@@ -105,13 +105,13 @@ impl<E: core::fmt::Display> core::fmt::Display for Error<E> {
                 write!(f, "invalid {:?} record for {}: {why}", output.kind, output.symbol)
             }
             Self::Missing(output) => {
-                write!(f, "LLVM omitted {:?} for {}", output.kind, output.symbol)
+                write!(f, "native emitter omitted {:?} for {}", output.kind, output.symbol)
             }
             Self::Unexpected(output) => {
-                write!(f, "LLVM emitted unrequested {:?} for {}", output.kind, output.symbol)
+                write!(f, "native emitter made unrequested {:?} for {}", output.kind, output.symbol)
             }
             Self::Repeated(output) => {
-                write!(f, "LLVM emitted {:?} twice for {}", output.kind, output.symbol)
+                write!(f, "native emitter made {:?} twice for {}", output.kind, output.symbol)
             }
         }
     }

@@ -1349,6 +1349,10 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
                 record: record.as_slice(),
                 vtable_data: vtable_data.as_slice(),
             },
+            RowOutcome::Native { content, vtable_data } => AssemblePayload::LtoInline {
+                record: super::release::machine_bytes(codes, symbol, *content, frame, heap)?,
+                vtable_data: vtable_data.as_slice(),
+            },
             RowOutcome::UnbuiltStub(stub_bytes) => AssemblePayload::UnbuiltStub { stub_bytes: stub_bytes.as_slice() },
             RowOutcome::Keyed(key) => {
                 let entry_bytes = entry_of(codes, *key)

@@ -57,6 +57,7 @@ use crate::code_store::HomeCodeStore;
 use crate::engine_seeds::CrateAt;
 use crate::run_ids::RunIds;
 
+pub(crate) mod prepared;
 pub(crate) mod reach;
 pub(crate) mod reach_inputs;
 

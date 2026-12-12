@@ -58,16 +58,28 @@ fn host_export_selects_dev_records_for_both_local_and_distributed_placement() {
     let host = TargetTriple::host().expect("host");
     let plain = crate::Flags::empty();
     assert_eq!(command_mode(host, &plain, false, false).unwrap(), BuildMode::JitOnCall);
-    assert_eq!(command_mode(host, &plain, true, false).unwrap(), BuildMode::DevExport);
-    assert_eq!(command_mode(host, &plain, true, true).unwrap(), BuildMode::DevExport);
+    assert_eq!(command_mode(host, &plain, true, false).unwrap(), BuildMode::Linked(ExportMode::Dev));
+    assert_eq!(command_mode(host, &plain, true, true).unwrap(), BuildMode::Linked(ExportMode::Dev));
     let jit = crate::Flags { jit: true, ..crate::Flags::empty() };
     assert_eq!(command_mode(host, &jit, true, false).unwrap(), BuildMode::JitOnCall);
     assert!(matches!(command_mode(host, &jit, true, true), Err(CliError::Usage(_))));
     let aot = crate::Flags { aot_experimental: true, ..crate::Flags::empty() };
-    assert_eq!(command_mode(host, &aot, true, false).unwrap(), BuildMode::StandaloneAot);
+    assert_eq!(command_mode(host, &aot, true, false).unwrap(), BuildMode::Linked(ExportMode::ThinLto));
     assert!(matches!(command_mode(host, &aot, true, true), Err(CliError::Usage(_))));
     let release = crate::Flags { release: true, ..crate::Flags::empty() };
-    assert_eq!(command_mode(host, &release, true, false).unwrap(), BuildMode::StandaloneAot);
+    if host.target_arch() == "aarch64" {
+        for distributed in [false, true] {
+            assert_eq!(command_mode(host, &release, true, distributed).unwrap(), BuildMode::Linked(ExportMode::NativeRelease));
+        }
+    } else {
+        assert_eq!(command_mode(host, &release, true, false).unwrap(), BuildMode::Linked(ExportMode::ThinLto));
+        assert!(matches!(command_mode(host, &release, true, true), Err(CliError::Usage(_))));
+    }
+    let pgo = crate::Flags { release: true, pgo_profile: Some("local.pgo"), ..crate::Flags::empty() };
+    assert!(matches!(command_mode(host, &pgo, true, true), Err(CliError::Usage(_))));
+    let aot_release = crate::Flags { release: true, aot_experimental: true, ..crate::Flags::empty() };
+    assert_eq!(command_mode(host, &aot_release, true, false).unwrap(), BuildMode::Linked(ExportMode::ThinLto));
+    assert!(matches!(command_mode(host, &aot_release, true, true), Err(CliError::Usage(_))));
     assert!(matches!(command_mode(host, &release, false, false), Err(CliError::Usage(_))));
     let bundle = crate::Flags { release: true, bundle: true, ..crate::Flags::empty() };
     assert!(matches!(command_mode(host, &bundle, true, false), Err(CliError::Usage(_))));
@@ -115,9 +127,10 @@ fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_confli
     let cdylib = run_package::ExportKind::Cdylib;
     assert_eq!(select_build_mode(host, false, false, false, binary).expect("default"), BuildMode::JitOnCall);
     assert_eq!(select_build_mode(host, true, false, false, binary).expect("--jit"), BuildMode::JitOnCall);
-    assert_eq!(select_build_mode(host, false, true, false, binary).expect("--aot-experimental"), BuildMode::StandaloneAot);
-    assert_eq!(select_build_mode(host, false, true, true, binary).expect("--aot-experimental --release"), BuildMode::StandaloneAot);
-    assert_eq!(select_build_mode(host, false, false, true, cdylib).expect("export --lib --release"), BuildMode::StandaloneAot);
+    let thin = BuildMode::Linked(ExportMode::ThinLto);
+    assert_eq!(select_build_mode(host, false, true, false, binary).expect("--aot-experimental"), thin);
+    assert_eq!(select_build_mode(host, false, true, true, binary).expect("--aot-experimental --release"), thin);
+    assert_eq!(select_build_mode(host, false, false, true, cdylib).expect("export --lib --release"), thin);
     match bstd::test::expect_err(select_build_mode(host, true, true, false, binary)) {
         CliError::Usage(msg) => assert!(msg.contains("not both"), "got {msg:?}"),
         other => panic!("expected Usage error, got {other:?}"),
@@ -134,8 +147,8 @@ fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_confli
         TargetTriple::Aarch64AppleDarwin
     };
     assert!(!cross.is_host());
-    assert_eq!(select_build_mode(cross, false, false, false, binary).expect("cross default"), BuildMode::StandaloneAot);
-    assert_eq!(select_build_mode(cross, false, true, false, binary).expect("cross --aot-experimental"), BuildMode::StandaloneAot);
+    assert_eq!(select_build_mode(cross, false, false, false, binary).expect("cross default"), thin);
+    assert_eq!(select_build_mode(cross, false, true, false, binary).expect("cross --aot-experimental"), thin);
     match bstd::test::expect_err(select_build_mode(cross, true, false, false, binary)) {
         CliError::Usage(msg) => assert!(msg.contains("--jit") && msg.contains("cross-compile"), "got {msg:?}"),
         other => panic!("expected Usage error, got {other:?}"),
@@ -3557,7 +3570,7 @@ fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<
                 standing.place.sdk = Ok(sdk);
                 let ExportResult::Linked(summary) = export_program(
                     &cx, standing, &picked, crate::run_package::ExportKind::Binary, &fs, Some("export-app"), TargetTriple::host().expect("supported host"),
-                    BuiltinProfile::Release, false, None, None, None, started, phases, &blaze_screen::Unwatched,
+                    ExportMode::ThinLto, false, None, None, None, started, phases, &blaze_screen::Unwatched,
                 )? else {
                     panic!("a fresh local build must link");
                 };

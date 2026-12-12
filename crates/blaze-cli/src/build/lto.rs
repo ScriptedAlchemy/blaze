@@ -1654,7 +1654,7 @@ pub(super) struct ExportLtoPhaseOut {
 }
 
 impl ExportLtoPhaseOut {
-    pub(super) fn dev(unified_stats: crate::run_parent::UnifiedFastPathStats, heap: &'static blaze_own::Heap) -> Self {
+    pub(super) fn without_lto(unified_stats: crate::run_parent::UnifiedFastPathStats, heap: &'static blaze_own::Heap) -> Self {
         Self {
             lto_times: ExportLtoTimes::default(),
             lto_bodies: 0,
@@ -1772,7 +1772,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, 'uh, 'ut, D: blaze_core::Driv
                     .flatten()
                     .map(DirectCallSource::LirStub),
                 RowOutcome::Lto { record, .. } => Some(DirectCallSource::Record(record.as_slice())),
-                RowOutcome::LtoCached(_) | RowOutcome::UnbuiltStub(_) | RowOutcome::DeadStripped => None,
+                RowOutcome::LtoCached(_) | RowOutcome::Native { .. } | RowOutcome::UnbuiltStub(_) | RowOutcome::DeadStripped => None,
             }
         } else {
             None

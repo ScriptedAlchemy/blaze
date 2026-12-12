@@ -14,7 +14,7 @@
 //!   |     -> pin_jit_cert_roots (.answer/.reach*) + O(1) renew_program(RUN_SHAPE) + keep_toolchain
 //!   |     -> clone/patch blaze-launcher binary + fast Mach-O ad-hoc re-sign
 //!   |
-//!   +-> BuildMode::DevExport (host export) or StandaloneAot (--aot-experimental)
+//!   +-> BuildMode::Linked (host dev or native release export, or experimental ThinLTO)
 //!         standing.map_all -> StoreMapped -> body_ids -> ReadableRunIds
 //!         -> WalkInputs/WalkState -> run_export_walk_phase [walk.rs, walk_cache.rs]
 //!         -> run_export_lto_phase [lto.rs] for optimized builds -> emit_tls_specials_if_row_present
@@ -29,6 +29,7 @@ mod error;
 mod jit;
 mod link;
 mod lto;
+mod release;
 mod walk;
 mod walk_cache;
 #[cfg(test)]
@@ -129,26 +130,40 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildMode {
     JitOnCall,
-    DevExport,
-    StandaloneAot,
+    Linked(ExportMode),
+}
+
+/// Local and distributed release share one grant plan. Only ThinLTO may
+/// consult the profile stored on this machine and change the call ABI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExportMode {
+    Dev,
+    NativeRelease,
+    ThinLto,
 }
 
 /// A plain host `export` links the dev records that workers also produce. The
 /// launcher remains the default for `build` and for explicit launcher requests.
 fn command_mode(target: TargetTriple, flags: &crate::Flags<'_>, export: bool, distributed: bool) -> Result<BuildMode, CliError> {
     let mode = if export && target.is_host() && flags.export_kind == run_package::ExportKind::Binary
-        && !flags.jit && !flags.compile_all && !flags.bundle && !flags.aot_experimental && !flags.release
+        && !flags.jit && !flags.compile_all && !flags.bundle && !flags.aot_experimental
         && flags.pgo_profile.is_none()
     {
-        BuildMode::DevExport
+        BuildMode::Linked(if !flags.release {
+            ExportMode::Dev
+        } else if target.target_arch() == "aarch64" {
+            ExportMode::NativeRelease
+        } else {
+            ExportMode::ThinLto
+        })
     } else {
         select_build_mode(target, flags.jit, flags.aot_experimental || (export && flags.release), flags.release, flags.export_kind)?
     };
-    if mode == BuildMode::StandaloneAot && (flags.compile_all || flags.bundle) {
+    if matches!(mode, BuildMode::Linked(_)) && (flags.compile_all || flags.bundle) {
         return Err(CliError::Usage("--compile-all and --bundle require the host JIT launcher"));
     }
-    if distributed && mode != BuildMode::DevExport {
-        return Err(CliError::Usage("distributed compilation requires a host dev executable from `blaze export`"));
+    if distributed && !matches!(mode, BuildMode::Linked(ExportMode::Dev | ExportMode::NativeRelease)) {
+        return Err(CliError::Usage("distributed compilation requires a host executable from `blaze export` or ARM64 `blaze export --release` without --pgo-profile or --aot-experimental"));
     }
     Ok(mode)
 }
@@ -178,7 +193,7 @@ fn select_build_mode(
         ));
     }
     if aot_experimental || !target.is_host() || kind == run_package::ExportKind::Cdylib {
-        Ok(BuildMode::StandaloneAot)
+        Ok(BuildMode::Linked(ExportMode::ThinLto))
     } else {
         Ok(BuildMode::JitOnCall)
     }
@@ -248,13 +263,8 @@ pub(crate) fn command(
             return Err(receipt_error(path.as_str(), "the receipt needs an absolute file path", heap));
         }
     }
-    if flags.release && dist.is_some() {
-        return Err(CliError::Usage(
-            "distributed release export is not supported by the merged Blaze AOT backend; use a local release build or distributed dev export",
-        ));
-    }
     if flags.export_kind == run_package::ExportKind::Cdylib && dist.is_some() {
-        return Err(CliError::Usage("distributed compilation currently serves dev executable exports; build a cdylib locally"));
+        return Err(CliError::Usage("distributed compilation serves executable exports; build a cdylib locally"));
     }
     let target = flags.target_triple()?;
     if flags.bundle && (flags.aot_experimental || !target.is_host() || !cfg!(unix)) {
@@ -286,8 +296,9 @@ pub(crate) fn command(
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, status_every.is_some())?;
     let line = crate::run_line::LineOpts { live: line.live && !flags.quiet, ..line };
     let profile_tag = match mode {
-        BuildMode::DevExport => "dev",
-        BuildMode::StandaloneAot => "aot",
+        BuildMode::Linked(ExportMode::Dev) => "dev",
+        BuildMode::Linked(ExportMode::NativeRelease) => "release",
+        BuildMode::Linked(ExportMode::ThinLto) => "aot",
         BuildMode::JitOnCall => "jit",
     };
     let init_target_name = select.bin.or(select.package);
@@ -301,7 +312,7 @@ pub(crate) fn command(
         let bg_live = if status_every.is_none() && bg.paths() { Some(bg) } else { None };
         let scope = match mode {
             BuildMode::JitOnCall => crate::engine_check::StartScope::Bin(select),
-            BuildMode::DevExport | BuildMode::StandaloneAot => {
+            BuildMode::Linked(_) => {
                 crate::engine_check::StartScope::Export(select, flags.export_kind)
             }
         };
@@ -338,9 +349,8 @@ pub(crate) fn command(
                     print_jit_summary(cx, &summary, wall_ns, stats, out, err)?;
                     Ok(Status::OK)
                 }
-                BuildMode::DevExport | BuildMode::StandaloneAot => {
-                    let profile = if mode == BuildMode::DevExport { BuiltinProfile::Dev } else { BuiltinProfile::Release };
-                    let summary = export_program(cx, standing, &picked, flags.export_kind, fs, output_flag, target, profile, flags.opt_all, flags.pgo_profile, dist.as_ref(), flags.reach_dump.map(crate::reach_dump::ReachDump::new), started_ns, phases, bg)?;
+                BuildMode::Linked(export_mode) => {
+                    let summary = export_program(cx, standing, &picked, flags.export_kind, fs, output_flag, target, export_mode, flags.opt_all, flags.pgo_profile, dist.as_ref(), flags.reach_dump.map(crate::reach_dump::ReachDump::new), started_ns, phases, bg)?;
                     if let Some(bundle_dir) = flags.emit_stream_bundle {
                         let path = match &summary {
                             ExportResult::Linked(linked) => linked.output,
@@ -481,6 +491,7 @@ fn write_placement_receipt(
                 blaze_ladder::code_records::content_key(entry).0.0
             }
             RowOutcome::Lto { record, .. } => blaze_ladder::code_records::content_key(record).0.0,
+            RowOutcome::Native { content, .. } => content.0.0,
             RowOutcome::Unkeyed(bytes) => blaze_ladder::code_records::content_key(bytes).0.0,
             RowOutcome::LirStub { stub, .. } => blaze_ladder::code_records::content_key(stub).0.0,
             RowOutcome::UnbuiltStub(_) | RowOutcome::DeadStripped => continue,
@@ -530,6 +541,7 @@ struct ExportSummary<'f> {
     tls_count: usize,
     compiled: usize,
     cached: usize,
+    release_walk: Option<(usize, usize, usize)>,
     edge_cache_hits: usize,
     unkeyed: usize,
     stubs: usize,
@@ -724,7 +736,7 @@ fn export_program<'f>(
     fs: &Fs,
     output_flag: Option<&str>,
     target: TargetTriple,
-    profile: BuiltinProfile,
+    export_mode: ExportMode,
     opt_all: bool,
     pgo_profile: Option<&str>,
     dist: Option<&crate::engine_dist::DistConfig>,
@@ -734,6 +746,10 @@ fn export_program<'f>(
     watch: &(dyn blaze_screen::Watch + Sync),
 ) -> Result<ExportResult<'f>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
+    let profile = match export_mode {
+        ExportMode::Dev => BuiltinProfile::Dev,
+        ExportMode::NativeRelease | ExportMode::ThinLto => BuiltinProfile::Release,
+    };
     let link_platform = crate::native_image::link_platform(target);
     let Some(platform) = link_platform.export_platform() else {
         return Err(box_err(
@@ -838,10 +854,10 @@ fn export_program<'f>(
     let workspace_id = crate::engine_start::workspace_anchor_id(list, heap.alloc());
     let build_shape = build_program_shape_for_target(picked, workspace_id, list.key(at), target, kind);
     let optimize = profile == BuiltinProfile::Release;
-    let build_shape = if optimize {
-        build_shape
-    } else {
-        blaze_ids::ContentId::of("blaze dev export shape 1", &build_shape.0)
+    let build_shape = match export_mode {
+        ExportMode::Dev => blaze_ids::ContentId::of("blaze dev export shape 1", &build_shape.0),
+        ExportMode::NativeRelease => blaze_ids::ContentId::of("blaze native release shape 1", &build_shape.0),
+        ExportMode::ThinLto => build_shape,
     };
     let ids_table = blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0);
     let today = crate::start_list::Today {
@@ -971,14 +987,14 @@ fn export_program<'f>(
     let receipt_path = dist.and_then(|dist| dist.artifact_keys.as_ref()).map(|path| path.as_str());
     let mut dist_fp: Option<blaze_wire::Digest> = None;
     let mut dist_reach = None;
-    if let Some((dist_cfg, checked)) = checked_export.as_ref() {
+    let existing = if dist.is_some_and(|config| config.permits_output_reuse()) {
+        link::existing_image(cx, fs, output_path, heap)?
+    } else {
+        None
+    };
+    if export_mode == ExportMode::Dev && let Some((dist_cfg, checked)) = checked_export.as_ref() {
         let _dist_span = cx.span("export: distributed dev code");
         let mut dist_store = crate::engine_dist::DistStore::new(&mut codes, dist_cfg.wire_alloc);
-        let existing = if dist_cfg.permits_output_reuse() {
-            link::existing_image(cx, fs, output_path, heap)?
-        } else {
-            None
-        };
         let (outcome, fp) = crate::engine_dist::run_distributed(
             cx,
             dist_cfg,
@@ -1038,7 +1054,7 @@ fn export_program<'f>(
     let outcomes = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let mut dep_typed_program = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
-    let persisted_pgo = if optimize {
+    let persisted_pgo = if export_mode == ExportMode::ThinLto {
         load_export_pgo(lent, build_shape, prefetched_ext_pgo.as_deref(), &mut dep_typed_program, heap)?
     } else {
         None
@@ -1203,7 +1219,9 @@ fn export_program<'f>(
 
     let lto_began = phases.now();
     phases.export_distributed_reach = dist_reach.as_ref().map(|_| counts.cached);
-    let lto_phase = if optimize {
+    let mut placement = None;
+    let mut release_walk = None;
+    let lto_phase = if export_mode == ExportMode::ThinLto {
         run_export_lto_phase(
             cx,
             standing.workers,
@@ -1262,8 +1280,44 @@ fn export_program<'f>(
         )?
     } else {
         let stats = unified.stats();
-        drop((row_lir_keys, pending_typed_batches, pending_body_ir_puts, unified, verified, edge_recorder, scratch, row_scratch));
-        lto::ExportLtoPhaseOut::dev(stats, heap)
+        drop((pending_typed_batches, pending_body_ir_puts, unified, verified, edge_recorder, scratch, row_scratch));
+        if export_mode == ExportMode::NativeRelease {
+            let _span = cx.span("export: native release grants");
+            let product = crate::engine_dist::program_roots_digest(picked.bin, &roots, builder.settings.panic);
+            let routines = maker.as_maker().prepare_routines().map_err(|why| {
+                box_err(ExportCliError::Native { shown: owned_fmt(format_args!("release routines: {why}"), frame, heap.alloc()) }, heap)
+            })?;
+            let native = release::run(
+                names, closure.as_slice(), &builder, product, native_key.0, picked.bin, &walk,
+                root_count, &ids, outcomes.as_mut_slice(), row_lir_keys.as_slice(), lto_machine,
+                lto_producer, routines, lent, &mut codes, dist,
+                checked_export.as_ref().map(|(_, checked)| checked.context()), existing.as_ref(), frame, heap,
+            )?;
+            use crate::engine_dist::prepared::ResultImage;
+            match &native.image {
+                ResultImage::UpToDate { bytes } => {
+                    end_procs(cx, &maker_procs, standing.err, "export")?;
+                    if let Some(why) = seen.refused() {
+                        return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
+                    }
+                    crate::store::roots::renew_program(lent, &today.name);
+                    return Ok(ExportResult::Reused { output: output_path, bytes: *bytes });
+                }
+                ResultImage::Ready { compiled, cached, fingerprint } => {
+                    // The walk captured IR and data. Only the grants emitted
+                    // machine code, and every native output has a recipe.
+                    release_walk = Some((counts.compiled, counts.cached, counts.unkeyed));
+                    counts.compiled = *compiled;
+                    counts.cached = *cached;
+                    counts.unkeyed = 0;
+                    dist_fp = *fingerprint;
+                    phases.export_distributed_reach = dist_fp.map(|_| walk.len());
+                }
+            }
+            placement = Some(native);
+        }
+        drop(row_lir_keys);
+        lto::ExportLtoPhaseOut::without_lto(stats, heap)
     };
     end_procs(cx, &maker_procs, standing.err, "build")?;
     if counts.stubs > 0 {
@@ -1287,7 +1341,7 @@ fn export_program<'f>(
     if let Some(dump) = reach_dump.as_ref()
         && !walk.is_empty()
     {
-        let label = if dist_reach.is_some() { "placement" } else { "solo" };
+        let label = if dist_fp.is_some() { "placement" } else { "solo" };
         dump.walk(label, &walk, &ids, &builder, maker.program(), heap.alloc())
             .map_err(|why| box_err(ExportCliError::ReachDump { shown: owned_str(why.into_text(heap.alloc()).as_str(), heap.alloc()) }, heap))?;
     }
@@ -1346,7 +1400,7 @@ fn export_program<'f>(
     // chunk-stealing workers with bounded per-worker frames and deterministic linear merge in
     // exact `0..N` order (Rule 25).
     let assemble_began = phases.now();
-    let assembled = assemble_export_rows(
+    let mut assembled = assemble_export_rows(
         cx,
         standing.workers,
         &env.clock,
@@ -1370,6 +1424,9 @@ fn export_program<'f>(
         frame,
         heap,
     )?;
+    if let Some(native) = &placement {
+        native.append_shared(&mut assembled, &codes, export_bump, frame, heap)?;
+    }
     let edge_cache_hits = walk.edge_cache_hits();
     let has_late_tls = !assembled.late_tls_program_roots.is_empty() || !assembled.late_tls_toolchain_roots.is_empty();
     if has_late_tls {
@@ -1540,6 +1597,7 @@ fn export_program<'f>(
         tls_count,
         compiled: counts.compiled,
         cached: counts.cached,
+        release_walk,
         edge_cache_hits,
         unkeyed: counts.unkeyed,
         stubs: counts.stubs,
@@ -1678,6 +1736,9 @@ fn print_summary(
         let _ = summary.exported.report(&mut report);
         for line in report.as_str().lines() {
             err.line(cx, format_args!("{noun}: {line}"))?;
+        }
+        if let Some((made, cached, unkeyed)) = summary.release_walk {
+            err.line(cx, format_args!("release walk: captured={made} cached={cached} unkeyed={unkeyed}"))?;
         }
         err.line(
             cx,

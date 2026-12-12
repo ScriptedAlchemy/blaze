@@ -1,5 +1,5 @@
 //! Immutable grants over a traversed unit. Each task describes the complete input to an
-//! emitter, including the ordered LLVM import closure or every thunk of a folded body.
+//! emitter, including the ordered import closure or every thunk of a folded body.
 //! Planning needs no object store and makes no assertion that any output has been emitted.
 
 use blaze_code::record::{Space, Symbol, Target};
@@ -10,6 +10,8 @@ use blaze_own::{ABTreeMap, AVec, Alloc, BTreeMap, BTreeSet, Vec};
 use crate::code_records::{CodeKey, StoreError};
 
 mod fold;
+mod emit_lir;
+pub mod lir;
 pub mod execute;
 pub use fold::{Constant, Fold, Mask, Member, Parameter};
 
@@ -56,7 +58,7 @@ pub struct Recipe<'a> {
 #[derive(Clone, Copy)]
 pub struct Summary<'a> {
     pub key: ContentId,
-    /// The verified canonical encoding used by the LLVM import decider.
+    /// The verified canonical encoding used by the import decider.
     pub bytes: &'a [u8],
 }
 
@@ -64,10 +66,9 @@ pub struct Summary<'a> {
 pub struct Release<'a> {
     pub recipe: Recipe<'a>,
     pub summary: Summary<'a>,
-    /// Transformations chosen before emission, if any. A pipeline that delegates all
-    /// transformations to LLVM needs only its pipeline identity and the ordered imports.
+    /// Transformation decisions or the identity of the optimizing pipeline.
     pub decisions: &'a [u8],
-    /// The LLVM decider's full ordered closure, with each imported instance listed once.
+    /// The ordered closure, with each imported instance listed once.
     pub imports: &'a [Symbol],
 }
 
@@ -76,7 +77,7 @@ pub enum Backend<'a> {
     Standalone,
     Foldable { recipe: Recipe<'a>, mask: Mask<'a> },
     Release(Release<'a>),
-    /// Native LLVM may generalize a profitable group of its prepared modules. Other modules
+    /// The native emitter may generalize a profitable group of its prepared modules. Other modules
     /// follow their original release decisions.
     ReleaseFold { release: Release<'a>, mask: Mask<'a> },
 }

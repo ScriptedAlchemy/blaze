@@ -365,6 +365,12 @@ pub(super) enum RowOutcome {
     /// its domain-separated [`lir_stub_ptr_key`] pointer and borrowed zero-copy via
     /// `entry_of(&codes, key)` (Rule 51).
     LirStubKeyed(CodeKey),
+    /// A verified native release binding. The code stays in the home store
+    /// and the carried vtables stay with the original walk row.
+    Native {
+        content: CodeKey,
+        vtable_data: Vec<(CodeSymbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
+    },
     /// Whole-program cross-function LTO-optimized `CodeRecord` emitted for the host CPU
     /// (`Machine::SME2 | Machine::CSSC | Machine::SHA3`), kept ephemeral in `SharedAlloc` so
     /// host-specific code never enters portable `HomeCodeStore` (Rule 25) and is freed cleanly
