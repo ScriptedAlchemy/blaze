@@ -1082,8 +1082,8 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_o
             let payload = &bytes[start..start + entry.len as usize];
             if entry.tag == TestIndex::TAG && payload.starts_with(&head::MAGIC) {
                 let head = Head::open(payload).expect("open suite head");
-                assert_eq!(head.len(), 5, "the four pure tests and the clock reader");
-                assert_eq!(head.rows().filter(|row| row.kept.last == Last::NotKept(NotKept::Clock)).count(), 1);
+                bstd::test::assert_eq!(head.len(), 5, "the four pure tests and the clock reader");
+                bstd::test::assert_eq!(head.rows().filter(|row| row.kept.last == Last::NotKept(NotKept::Clock)).count(), 1);
                 let mut asks = AVec::new_in(alloc);
                 for row in head.rows() {
                     match row.kept.last {
@@ -1103,7 +1103,7 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_o
                 reads.extend(head.reads());
                 heads.push(head::encode(&rows, &reads, alloc).expect("encode the head without timings"));
             } else if entry.tag == TestRun::TAG {
-                assert_eq!(payload, canonical.as_slice(), "the silent suite must only store canonical passes");
+                bstd::test::assert_eq!(payload, canonical.as_slice(), "the silent suite must only store canonical passes");
                 passes.push(entry.key);
             }
         }
@@ -1116,7 +1116,7 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (blaze_own::AVec<'static, blaze_o
     expected.dedup();
     passes.sort_unstable();
     passes.dedup();
-    assert_eq!(passes.as_slice(), expected.as_slice(), "kept passes must match the head's result slots");
+    bstd::test::assert_eq!(passes.as_slice(), expected.as_slice(), "kept passes must match the head's result slots");
     (heads, passes.len())
 }
 

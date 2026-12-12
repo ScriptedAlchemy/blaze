@@ -631,16 +631,16 @@ fn operand_cleanup_a_half_built_struct_update_drops_its_written_parts() {
 
 /// Every non-landing block of `built`, in layout order: the drops it calls (slot, offset and
 /// glue argument list, as a landing's are read) and whether it ends in `ret`.
-fn normal_blocks(built: &Built<Global>) -> Vec<(Vec<PartDrop, Global>, bool), Global> {
+fn normal_blocks(built: &Built<Global>, alloc: Alloc<'static>) -> blaze_own::AVec<'static, (blaze_own::AVec<'static, PartDrop>, bool)> {
     let view = built.func.view();
     let text = blaze_lir::print(view);
-    let mut out: Vec<(Vec<PartDrop, Global>, bool), Global> = Vec::new_in(Global);
+    let mut out = blaze_own::AVec::new_in(alloc);
     for n in 0..view.blocks() {
         let block = Block(n as u32);
         if view.block_kind(block).is_landing() {
             continue;
         }
-        let mut drops: Vec<PartDrop, Global> = Vec::new_in(Global);
+        let mut drops = blaze_own::AVec::new_in(alloc);
         let mut rets = false;
         for at in view.block(block) {
             match view.op(at) {
@@ -725,11 +725,10 @@ fn operand_cleanup_an_early_return_drops_the_operands_made_before_it() {
         let (built, mut ground) = built_from(&w, &b, root).unwrap_or_else(|e| panic!("{form:?}: the build failed: {e}"));
         let (gt, kt) = (glue_args(&mut ground, g), glue_args(&mut ground, k));
         let text = blaze_lir::print(built.func.view());
-        let blocks = normal_blocks(&built);
-        let mut rets: Vec<&Vec<PartDrop, Global>, Global> = Vec::new_in(Global);
-        rets.extend(blocks.iter().filter(|(_, r)| *r).map(|(d, _)| d));
-        assert_eq!(rets.len(), 2, "{form:?}: two blocks return, the early one first:\n{text}");
-        let p = rets[0];
+        let blocks = normal_blocks(&built, blaze_own::testing::heap().alloc());
+        let mut rets = blocks.iter().filter(|(_, r)| *r).map(|(d, _)| d.as_slice());
+        let p = rets.next().expect("the early return");
+        assert_eq!(rets.count(), 1, "{form:?}: one other block returns after the early return:\n{text}");
         let stored: &[PartDrop] = match form {
             ExitForm::Array => {
                 assert_eq!(p.len(), 3, "{form:?}: the early return drops y, the stored G and a: {p:?}\n{text}");
@@ -777,8 +776,9 @@ fn operand_cleanup_a_break_drops_the_operands_made_inside_its_target_only() {
     let (built, mut ground) = built_from(&w, &b, root).unwrap_or_else(|e| panic!("out of the tuple: the build failed: {e}"));
     let (gt, kt) = (glue_args(&mut ground, g), glue_args(&mut ground, k));
     let text = blaze_lir::print(built.func.view());
-    let mut out: Vec<PartDrop, Global> = Vec::new_in(Global);
-    for (d, _) in normal_blocks(&built).iter() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = blaze_own::AVec::new_in(alloc);
+    for (d, _) in normal_blocks(&built, alloc).iter() {
         out.extend(d.iter().copied());
     }
     assert_eq!(out.iter().filter(|d| d.ty == gt).count(), 1, "out of the tuple: the break drops the stored G{{1}} once: {out:?}\n{text}");
@@ -800,8 +800,8 @@ fn operand_cleanup_a_break_drops_the_operands_made_inside_its_target_only() {
     let (built, mut ground) = built_from(&w, &b, root).unwrap_or_else(|e| panic!("inside the tuple: the build failed: {e}"));
     let gt = glue_args(&mut ground, g);
     let text = blaze_lir::print(built.func.view());
-    let mut out: Vec<PartDrop, Global> = Vec::new_in(Global);
-    for (d, _) in normal_blocks(&built).iter() {
+    let mut out = blaze_own::AVec::new_in(alloc);
+    for (d, _) in normal_blocks(&built, alloc).iter() {
         out.extend(d.iter().copied());
     }
     assert!(out.iter().all(|d| d.ty != gt), "inside the tuple: no G is dropped alone, only `x` whole: {out:?}\n{text}");

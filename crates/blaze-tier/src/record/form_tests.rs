@@ -45,7 +45,7 @@ const RET: u32 = 0xD65F_03C0;
 
 #[test]
 fn machine_cfi_survives_the_direct_and_tier_forms() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut emitted = Emitted::new_in(alloc);
     emitted.code.extend_from_slice(&RET.to_le_bytes());
     let input = CfiInput { code_len: 4, code_align: 1, data_align: -8, has_lsda: true, initial: &[0x0c, 31, 0], instructions: &[] };

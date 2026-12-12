@@ -236,7 +236,10 @@ impl fmt::Display for ExportCliError {
             ExportCliError::ReachDump { shown } => write!(f, "blaze build: reach dump: {} (reach_dump.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
             ExportCliError::Roots { shown } => write!(f, "blaze build: program roots: {} (engine_export.rs)", shown.as_str()),
-            ExportCliError::Heads(why) => write!(f, "blaze build: completing frozen dependency heads: {why}"),
+            ExportCliError::Heads(why) => {
+                f.write_str("blaze build: completing frozen dependency heads: ")?;
+                fmt::Display::fmt(&**why, f)
+            }
             ExportCliError::NotChecked { krate, function, symbol, row, reached, compiled, cached, why } => write!(
                 f,
                 "blaze build: reached fn {:#x} in crate `{}` (symbol {}; row {row}/{reached}, {compiled} compiled, {cached} cached) may not be built: {why} (engine_export.rs)",
