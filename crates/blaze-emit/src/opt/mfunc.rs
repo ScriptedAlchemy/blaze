@@ -3647,11 +3647,11 @@ fn encode_vec_alu(
         }
         VecAluOp::Add => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
-            Ok(enc::add_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+            Ok(enc::add_v(true, sz, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
         }
         VecAluOp::Sub => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
-            Ok(enc::sub_v(sz, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+            Ok(enc::sub_v(true, sz, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
         }
         VecAluOp::Mul => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
@@ -3804,8 +3804,7 @@ fn encode_vec_alu(
         VecAluOp::InsGpr { lane } => {
             let rd = req_vec(inst, dst)?;
             let n = req_gpr_or_zr(inst, rn)?;
-            let imm5 = (u8_to_u32(lane) << (sz + 1)) | (1u32 << sz);
-            Ok(0x4e00_1c00 | ((imm5 & 0x1f) << 16) | (n << 5) | rd)
+            Ok(enc::ins_gpr(sz, u8_to_u32(lane), rd, n))
         }
         VecAluOp::InsElem0 { lane } => {
             let rd = req_vec(inst, dst)?;

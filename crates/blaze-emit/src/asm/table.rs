@@ -4,7 +4,7 @@
 //!
 //! Operands are read as LLVM's AArch64 assembler reads them (AArch64AsmParser.cpp): names and
 //! mnemonics in any case; `x0`..`x30`, `w0`..`w30`, `xzr`/`wzr`, `sp`/`wsp`, `lr`, `fp`;
-//! `b`/`h`/`s`/`d`/`q` `0`..`31`; `v<n>.<arrangement>`; an immediate with or without `#`, in
+//! `b`/`h`/`s`/`d`/`q` `0`..`31`; `v<n>.<arrangement>` or `v<n>.<element>[index]`; an immediate with or without `#`, in
 //! decimal or `0x` hex, with a sign; and a name (a system register, a condition, a barrier
 //! option). A statement whose mnemonic has no row, or whose operands no row of it takes, is
 //! refused naming the mnemonic or the statement; a value a row's shape takes but its field
@@ -32,6 +32,8 @@ enum Arg {
     Fp { reg: Reg, width: FpWidth },
     /// A vector register with its arrangement.
     Vec { reg: Reg, arr: Arr },
+    /// A single element of a 128-bit vector. Size is log2 of the element width in bytes.
+    Lane { reg: Reg, size: u32, index: i128 },
     Imm(i128),
     /// A `sym` operand placeholder (`$sym<index>` fed by `pass/asm.rs`).
     Sym(u32),
@@ -147,6 +149,13 @@ const ROWS: &[Row] = &[
     Row { mnemonic: "tbnz", encode: |o| test_branch(o, true) },     // b5 011011 1 b40 imm14 Rt
     Row { mnemonic: "mov", encode: mov_reg },              // orr (non-sp) or add #0 (with sp)
     Row { mnemonic: "mov", encode: mov_imm },              // movz/movn #imm16
+    Row { mnemonic: "fmov", encode: fmov },
+    Row { mnemonic: "mov", encode: insert_lane },
+    Row { mnemonic: "ins", encode: insert_lane },
+    Row { mnemonic: "mov", encode: extract_lane },
+    Row { mnemonic: "umov", encode: extract_lane },
+    Row { mnemonic: "sub", encode: |o| arithmetic_v(o, enc::sub_v) },
+    Row { mnemonic: "add", encode: |o| arithmetic_v(o, enc::add_v) },
     Row { mnemonic: "sub", encode: |o| arithmetic_imm(o, enc::sub_imm) }, // sf 1 0 100010 0 imm12 Rn Rd
     Row { mnemonic: "sub", encode: |o| arithmetic_reg(o, enc::sub) },     // sf 1 0 01011 00 0 Rm 000000 Rn Rd
     Row { mnemonic: "add", encode: |o| arithmetic_imm(o, enc::add_imm) }, // sf 0 0 100010 0 imm12 Rn Rd
@@ -298,10 +307,20 @@ fn arg(t: &[u8]) -> Arg {
         return gpr;
     }
     if let Some(dot) = t.iter().position(|&b| b == b'.') {
-        return match (reg_number(&t[..dot]), arrangement(&t[dot + 1..])) {
-            (Some((b'v', reg)), Some(arr)) => Arg::Vec { reg, arr },
-            _ => Arg::Other,
+        let Some((b'v', reg)) = reg_number(&t[..dot]) else { return Arg::Other };
+        let suffix = &t[dot + 1..];
+        if let Some(arr) = arrangement(suffix) {
+            return Arg::Vec { reg, arr };
+        }
+        let [element, b'[', index @ .., b']'] = suffix else { return Arg::Other };
+        let size = match element.to_ascii_lowercase() {
+            b'b' => 0,
+            b'h' => 1,
+            b's' => 2,
+            b'd' => 3,
+            _ => return Arg::Other,
         };
+        return number(super::trim(index)).map_or(Arg::Other, |index| Arg::Lane { reg, size, index });
     }
     if let Some((letter, reg)) = reg_number(t) {
         let width = match letter {
@@ -1008,6 +1027,46 @@ fn cmp_imm(ops: &Ops<'_>) -> Fit {
     }
 }
 
+fn fmov(ops: &Ops<'_>) -> Fit {
+    use Arg::{Fp, Gpr};
+    use FpWidth::{D, S};
+    match *ops.args() {
+        [Fp { reg: rd, width: D }, Gpr { reg: rn, wide: true, sp: false }] => Fit::Word(enc::fmov_to_d(rd, rn)),
+        [Gpr { reg: rd, wide: true, sp: false }, Fp { reg: rn, width: D }] => Fit::Word(enc::fmov_from_d(rd, rn)),
+        [Fp { reg: rd, width: S }, Gpr { reg: rn, wide: false, sp: false }] => Fit::Word(enc::fmov_to_s(rd, rn)),
+        [Gpr { reg: rd, wide: false, sp: false }, Fp { reg: rn, width: S }] => Fit::Word(enc::fmov_from_s(rd, rn)),
+        [Fp { reg: rd, width: D }, Fp { reg: rn, width: D }] => Fit::Word(enc::fmov_reg(true, rd, rn)),
+        [Fp { reg: rd, width: S }, Fp { reg: rn, width: S }] => Fit::Word(enc::fmov_reg(false, rd, rn)),
+        _ => Fit::No,
+    }
+}
+
+fn insert_lane(ops: &Ops<'_>) -> Fit {
+    let [lane, gpr] = *ops.args() else { return Fit::No };
+    move_lane(lane, gpr, true)
+}
+
+fn extract_lane(ops: &Ops<'_>) -> Fit {
+    let [gpr, lane] = *ops.args() else { return Fit::No };
+    move_lane(lane, gpr, false)
+}
+
+fn move_lane(lane: Arg, gpr: Arg, insert: bool) -> Fit {
+    let Arg::Lane { reg: vector, size, index } = lane else { return Fit::No };
+    let Arg::Gpr { reg, wide, sp: false } = gpr else { return Fit::No };
+    if wide != (size == 3) {
+        return Fit::No;
+    }
+    let Some(index) = u32::try_from(index).ok().filter(|&n| n < (16 >> size)) else {
+        return Fit::Bad { why: "a lane outside the vector", at: if insert { 0 } else { 1 } };
+    };
+    Fit::Word(if insert {
+        enc::ins_gpr(size, index, vector, reg)
+    } else {
+        enc::umov_lane(size, index, reg, vector)
+    })
+}
+
 fn fmadd(ops: &Ops<'_>) -> Fit {
     let [
         Arg::Fp { reg: rd, width },
@@ -1112,6 +1171,14 @@ fn three_v(ops: &Ops<'_>) -> Option<(Arr, Reg, Reg, Reg)> {
         }
         _ => None,
     }
+}
+
+fn arithmetic_v(ops: &Ops<'_>, encode: fn(bool, u32, Reg, Reg, Reg) -> u32) -> Fit {
+    let Some((arr, rd, rn, rm)) = three_v(ops) else { return Fit::No };
+    if arr.size == 3 && !arr.q {
+        return Fit::Bad { why: "the `1d` arrangement in vector arithmetic", at: 0 };
+    }
+    Fit::Word(encode(arr.q, arr.size, rd, rn, rm))
 }
 
 fn cmeq(ops: &Ops<'_>) -> Fit {

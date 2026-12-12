@@ -1518,14 +1518,14 @@ pub(crate) const fn dup_elem0_v(size: u32, rd: Reg, rn: Reg) -> u32 {
     0x4e00_0400 | ((1u32 << size) << 16) | (rn << 5) | rd
 }
 
-/// `add vd.T, vn.T, vm.T` (`Q=1`, `size = 0:16B, 1:8H, 2:4S, 3:2D`).
-pub(crate) const fn add_v(size: u32, rd: Reg, rn: Reg, rm: Reg) -> u32 {
-    0x4e20_8400 | (size << 22) | (rm << 16) | (rn << 5) | rd
+/// `add vd.T, vn.T, vm.T` (Q selects 128 bits, size is log2 of the lane width in bytes).
+pub(crate) const fn add_v(q: bool, size: u32, rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x0e20_8400 | (bit(q) << 30) | (size << 22) | (rm << 16) | (rn << 5) | rd
 }
 
-/// `sub vd.T, vn.T, vm.T` (`Q=1`, `size = 0:16B, 1:8H, 2:4S, 3:2D`).
-pub(crate) const fn sub_v(size: u32, rd: Reg, rn: Reg, rm: Reg) -> u32 {
-    0x6e20_8400 | (size << 22) | (rm << 16) | (rn << 5) | rd
+/// `sub vd.T, vn.T, vm.T` (same arrangement as [`add_v`]).
+pub(crate) const fn sub_v(q: bool, size: u32, rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x2e20_8400 | (bit(q) << 30) | (size << 22) | (rm << 16) | (rn << 5) | rd
 }
 
 /// `mul vd.T, vn.T, vm.T` (`Q=1`, `size = 0:16B, 1:8H, 2:4S`).
@@ -1627,11 +1627,20 @@ pub(crate) const fn faddp_v(double: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x6e20_d400 | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd
 }
 
+/// INS and UMOV encode the element size in the lowest set bit and the lane above it.
+const fn lane_imm5(size: u32, idx: u32) -> u32 {
+    (idx << (size + 1)) | (1u32 << size)
+}
+
+/// `ins vd.Ts[idx], wn/xn` (C7.2 INS, general).
+pub(crate) const fn ins_gpr(size: u32, idx: u32, rd: Reg, rn: Reg) -> u32 {
+    0x4e00_1c00 | (lane_imm5(size, idx) << 16) | (rn << 5) | rd
+}
+
 /// `umov wd/xd, vn.Ts[idx]` (C7.2 UMOV): `size = 0:B, 1:H, 2:S, 3:D`.
 pub(crate) const fn umov_lane(size: u32, idx: u32, rd: Reg, rn: Reg) -> u32 {
     let q = bit(size == 3);
-    let imm5 = (idx << (size + 1)) | (1u32 << size);
-    0x0e00_3c00 | (q << 30) | (imm5 << 16) | (rn << 5) | rd
+    0x0e00_3c00 | (q << 30) | (lane_imm5(size, idx) << 16) | (rn << 5) | rd
 }
 
 /// `ext vd.16b, vn.16b, vm.16b, #imm4` (C7.2 EXT byte extract/shift).
@@ -1727,11 +1736,6 @@ pub(crate) const fn rax1_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
 /// `tbl vd.16b, {vn.16b}, vm.16b` (NEON 16-byte single-table vectorized LUT lookup in 1 op!).
 pub(crate) const fn tbl1_v(rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x4e00_0000 | (rm << 16) | (rn << 5) | rd
-}
-
-/// `ins vd.d[lane], xn` (insert 64-bit GPR into 64-bit lane 0 or 1 of a 128-bit NEON vector).
-pub(crate) const fn ins_d_gpr(rd: Reg, lane: u32, rn: Reg) -> u32 {
-    0x4e08_1c00 | ((lane & 1) << 20) | (rn << 5) | rd
 }
 
 // -----------------------------------------------------------------------------
@@ -1861,11 +1865,6 @@ pub(crate) const fn ushr_4s_imm(rd: Reg, rn: Reg, shift: u32) -> u32 {
 /// `shl vd.4s, vn.4s, #shift` (`shift` in `0..=31`, C7.2.266).
 pub(crate) const fn shl_4s_imm(rd: Reg, rn: Reg, shift: u32) -> u32 {
     0x4f20_5400 | ((shift & 31) << 16) | (rn << 5) | rd
-}
-
-/// `ins vd.s[lane], wn` (`lane` in `0..=3`, C7.2.172).
-pub(crate) const fn ins_s_gpr(rd: Reg, lane: u32, rn: Reg) -> u32 {
-    0x4e04_1c00 | ((lane & 3) << 19) | (rn << 5) | rd
 }
 
 /// `ushr vd.2d, vn.2d, #shift` (`shift` in `1..=64`, C7.2.376).
