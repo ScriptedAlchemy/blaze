@@ -568,7 +568,13 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
     names.push((b"atexit", Resolution::Nonshared { stub: NonsharedStub::Atexit }));
     names.push((b"pthread_atfork", Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
     let mut libraries: AVec<'static, Linked<'static>> = Vec::new_in(a);
-    libraries.push(lib_system());
+    let Ok(Source::Linked(libc)) = source(
+        Platform::LinuxArm64,
+        Library { kind: LibraryKind::Dylib, name: "c" },
+    ) else {
+        panic!("`c` resolves through Linux's system-library table");
+    };
+    libraries.push(libc);
     let plan = Plan {
         objects: Vec::new_in(a),
         names,

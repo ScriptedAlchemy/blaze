@@ -28,16 +28,16 @@ fields are refused. The rows with C require the pinned native C backend on macOS
     steps   which of `cold`, `noop`, `edit`, `edition`, in that order (all by default); `edit`
             needs `cold`
     path    the PATH of the fixed environment: where `cc` is
-    shelf   an installed toolchain shelf to copy into each fresh home (default ~/.blaze/v2/toolchain)
+    shelf   an installed toolchain shelf to copy into each fresh home (default ~/.blaze/toolchain)
     clang_shelf
-            the pinned C toolchain unpacked (D112: `<home>/.blaze/v2/toolchain/clang`, one folder per
+            the pinned C toolchain unpacked (D112: `<home>/.blaze/toolchain/clang`, one folder per
             archive digest), copied into each fresh home beside the shelf: the build script of the
             local `-sys` crate compiles C with it. Blaze never fetches it (rule 3: each thing it
             needs and does not find is a refusal naming the path), so a home without it stops the
             C rows at `dlsym`. Checked before any row runs against pins/clang.json: the folder named
             by the host's archive digest, every member the native runs start or load
             (blaze_build_script toolchain.rs `SHELF_MEMBERS`), and each program's SHA-256 (default
-            ~/.blaze/v2/toolchain/clang)
+            ~/.blaze/toolchain/clang)
     workers optional number of Blaze workers per command
 
 Each step is `blaze run` under `env -i`-like conditions (ran.Command: the whole environment is
@@ -169,7 +169,7 @@ def clang_shelf(asked: Input) -> Path:
     root = (
         Path(asked.clang_shelf)
         if asked.clang_shelf is not None
-        else Path.home() / ".blaze/v2/toolchain/clang"
+        else Path.home() / ".blaze/toolchain/clang"
     )
     shelf = root / row["sha256"]
     if not shelf.is_dir():
@@ -201,8 +201,8 @@ def place(name: str, root: Path, asked: Input, clang: Path | None) -> bool:
     shutil.rmtree(root, ignore_errors=True)
     home = root / "home"
     home.mkdir(parents=True)
-    shelf = Path(asked.shelf) if asked.shelf is not None else Path.home() / ".blaze/v2/toolchain"
-    toolchain = home / ".blaze/v2/toolchain"
+    shelf = Path(asked.shelf) if asked.shelf is not None else Path.home() / ".blaze/toolchain"
+    toolchain = home / ".blaze/toolchain"
     # The Rust shelf can contain the host's clang shelf. Copy only the pinned C folder
     # verified for this run, including when it came from the same shelf.
     shutil.copytree(shelf, toolchain, ignore=lambda directory, _: {"clang"} if Path(directory) == shelf else set())

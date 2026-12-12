@@ -473,7 +473,7 @@ class AcceptanceGateTests(unittest.TestCase):
             done = self.run_shell("verify the source compiler handoff",
                                   {**self.fixture(consumer), "HOME": str(consumer)})
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            for path in (consumer / ".blaze/v2/toolchain", consumer / "source-shelf/toolchain"):
+            for path in (consumer / ".blaze/toolchain", consumer / "source-shelf/toolchain"):
                 self.assertFalse(path.is_symlink(), path)
                 self.assertEqual((path / "pin").read_bytes(), b"source bytes")
 

@@ -5,4 +5,4 @@ runs:
   steps:
     - name: install the Linux ARM64 C compiler and headers
       shell: bash
-      run: timeout -k 10 900 bash "$GITHUB_ACTION_PATH/install.sh" "$HOME/.blaze/v2/toolchain"
+      run: timeout -k 10 900 bash "$GITHUB_ACTION_PATH/install.sh" "$HOME/.blaze/toolchain"

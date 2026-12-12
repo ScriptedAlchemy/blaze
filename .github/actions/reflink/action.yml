@@ -92,7 +92,7 @@ runs:
         try:
             cache = Path(os.environ["RUNNER_TEMP"]) / "blaze-fs/cache"
             home = cache / "blaze"
-            store = home / "v2/store"
+            store = home / "store"
             target = home / "build/ci"
             directories = [store / "placed", home / "std", home / "build", target]
             for directory in directories:

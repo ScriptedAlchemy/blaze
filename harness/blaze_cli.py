@@ -197,7 +197,7 @@ def formatter_smoke(formatter: Path, root: Path, timeout: int) -> dict:
             raise Failed("formatter parse: refusal did not name its invalid source file")
         checks.append({"name": name, "returncode": observed["returncode"], "source_sha256": digest(source)})
         print(f"source formatter: {name} passed", flush=True)
-    if (home / ".blaze/v2/toolchain").exists():
+    if any((home / path).exists() for path in (".blaze/toolchain", ".blaze/v2/toolchain")):
         raise Failed("formatter created a toolchain shelf")
     return {"checks": checks, "dirty_sha256": before,
             "formatted_sha256": hashlib.sha256(FORMAT_CLEAN.encode()).hexdigest(), "path": "", "shelf": False}
@@ -241,8 +241,8 @@ def main(given: Input) -> None:
     receipt: dict = {"schema": 1, "complete": False, "binaries": before, "phases": [], "error": None}
     try:
         home, project = root / "home", root / "project"
-        (home / ".blaze/v2").mkdir(parents=True)
-        shutil.copytree(shelf, home / ".blaze/v2/toolchain")
+        (home / ".blaze").mkdir(parents=True)
+        shutil.copytree(shelf, home / ".blaze/toolchain")
         shutil.copytree(FIXTURE, project)
         env = {"HOME": str(home), "PATH": os.environ["PATH"], "LANG": "C.UTF-8", "TERM": "dumb",
                "BLAZE_NO_DAEMON": "1", "BLAZE_CORES": os.environ.get("BLAZE_CORES", "all")}

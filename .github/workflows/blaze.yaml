@@ -320,7 +320,7 @@ jobs:
         timeout-minutes: 60
         run: |
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
-          timeout -k 30 2400 python3 harness/blaze_cli.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"scratch\":\"$RUNNER_TEMP/blaze-fs/source-smoke\",\"shelf\":\"$HOME/.blaze/v2/toolchain\",\"timeout\":900}" \
+          timeout -k 30 2400 python3 harness/blaze_cli.py "{\"blaze\":\"$RUNNER_TEMP/source-binaries/blaze\",\"scratch\":\"$RUNNER_TEMP/blaze-fs/source-smoke\",\"shelf\":\"$HOME/.blaze/toolchain\",\"timeout\":900}" \
             2>&1 | tee "$RUNNER_TEMP/source-evidence/smoke.log"
           grep -Fxq 'source CLI: every check passed' "$RUNNER_TEMP/source-evidence/smoke.log"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
@@ -452,8 +452,8 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/source-binaries"
           tar -xzf "$RUNNER_TEMP/source-package/source-binaries.tar.gz" -C "$RUNNER_TEMP/source-binaries"
-          mkdir -p "$HOME/.blaze/v2" "$RUNNER_TEMP/dist-evidence" "$RUNNER_TEMP/source-shelf"
-          tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$HOME/.blaze/v2"
+          mkdir -p "$HOME/.blaze" "$RUNNER_TEMP/dist-evidence" "$RUNNER_TEMP/source-shelf"
+          tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$HOME/.blaze"
           tar -xzf "$RUNNER_TEMP/source-package/source-toolchain.tar.gz" -C "$RUNNER_TEMP/source-shelf"
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"verify\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
       - name: full distributed worker and fault acceptance

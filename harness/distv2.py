@@ -248,7 +248,7 @@ class Run:
         # Each home's `--reach-dump` files, in launch order (only with `reach_dump`).
         self.reach_dumps: dict[str, list[Path]] = {}
         self.artifacts: list[dict] = []
-        host_shelf = Path(os.environ.get("HOME", "")) / ".blaze" / "v2" / "toolchain"
+        host_shelf = Path(os.environ.get("HOME", "")) / ".blaze" / "toolchain"
         if host_shelf.is_dir():
             cached_shelf = self.root / ".toolchain-shelf"
             shutil.copytree(host_shelf, cached_shelf)
@@ -336,7 +336,7 @@ class Run:
         home_dir = self.root / home
         shelf = getattr(self, "shelf_source", None)
         if shelf is not None and shelf.is_dir():
-            dst = home_dir / ".blaze" / "v2" / "toolchain"
+            dst = home_dir / ".blaze" / "toolchain"
             if not dst.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 try:
@@ -517,7 +517,7 @@ class Run:
         # Profiles belong to the checkout, not HOME. Only a synchronous export with no
         # live peer can attribute these files to its numbered log. Latency exports use
         # start_export directly and retain their profiles outside their own timers.
-        profiles = project / ".blaze" / "v2"
+        profiles = project / ".blaze"
         exclusive = wait and all(client.poll() is not None for client, _, _ in self.clients)
         if exclusive:
             for name in ("profile.txt", "start.txt"):
@@ -740,7 +740,7 @@ def private_edit_handoff(run: Run, baseline: tuple[str, str]) -> None:
         check(wanted[0] != baseline[0] and wanted[1] != baseline[1], "the private body edit changes stdout and artifact bytes")
         check(run.behaviour("a") == wanted, "the private edit helper equals solo in bytes and behavior")
 
-        start_profile = run.project / ".blaze" / "v2" / "start.txt"
+        start_profile = run.project / ".blaze" / "start.txt"
         start_profile.unlink(missing_ok=True)
         code, output = run.build("b")
         require_build(code, output, "private edit primary builds", run.root / "logs" / f"b.{run.sequence}.log")
@@ -967,7 +967,7 @@ def latency_round(run: Run, placements: dict[str, dict[str, list[int]]], modes: 
         results = {}
         for mode in modes:
             # Removing the previous reports outside the timer proves that each copy comes from this export.
-            state = {home: projects[home] / ".blaze" / "v2" for home in placements[mode]}
+            state = {home: projects[home] / ".blaze" for home in placements[mode]}
             for directory in state.values():
                 for name in ("profile.txt", "start.txt"):
                     (directory / name).unlink(missing_ok=True)
@@ -1837,10 +1837,10 @@ def host_edit_fixture(path: Path) -> tuple[str, str]:
 
 def host_worker_env(root: Path, cores: int) -> dict:
     # Give every export its own persisted state. Only the compiler's staged shelf is copied.
-    shelf = Path.home() / ".blaze" / "v2" / "toolchain"
+    shelf = Path.home() / ".blaze" / "toolchain"
     evidence.require(shelf.is_dir(), f"staged toolchain shelf is missing: {shelf}")
     home = root / "home"
-    shutil.copytree(shelf, home / ".blaze" / "v2" / "toolchain")
+    shutil.copytree(shelf, home / ".blaze" / "toolchain")
     (root / "tmp").mkdir()
     env = {key: value for key, value in os.environ.items() if not key.startswith(("CARGO", "RUST", "BLAZE_"))}
     return {**env, "HOME": str(home), "TMPDIR": str(root / "tmp"), "XDG_CACHE_HOME": str(root / "cache"),
@@ -2085,7 +2085,7 @@ def host_latency_export(given: HostWorker, root: Path, project: Path, env: dict,
     if "BLAZE_DIST_SOCKET" in env:
         report_path = phase_dir / "report.jsonl"
         env = {**env, "BLAZE_DIST_REPORT": str(report_path)}
-    state = project / ".blaze" / "v2"
+    state = project / ".blaze"
     profiles = ("profile.txt", "start.txt")
     for name in profiles:
         (state / name).unlink(missing_ok=True)

@@ -875,8 +875,7 @@ mod quiesce_tests {
     use core::time::Duration;
 
     fn test_shared(alloc: SharedAlloc<'static>) -> Shared {
-        #[cfg(not(blaze_check))]
-        crate::stub_wait::tests::direct();
+        crate::driver_tests::init();
         let waiters = Waiters::reserve(core::num::NonZeroU32::new(8).expect("non-zero")).expect("reserve waiters");
         Shared::new(0, 0, 0, 0, 0..0, waiters, alloc)
     }
@@ -885,7 +884,7 @@ mod quiesce_tests {
     fn stop_and_wait_wakes_on_control_exit_guard_and_avoids_self_deadlock() {
         let heap = blaze_own::testing::heap();
         let shared = test_shared(heap.shared());
-        crate::stub_wait::tests::in_scope(|scope| {
+        crate::driver_tests::scope(|scope| {
             let control = scope.spawn(|| {
                 let _guard = shared.enter_control_thread();
                 // Calling `stop_and_wait` from the control thread itself must not self-deadlock.

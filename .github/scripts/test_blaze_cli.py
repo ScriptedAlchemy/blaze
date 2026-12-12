@@ -147,6 +147,8 @@ class SourceSmokeTests(unittest.TestCase):
     def test_every_source_phase_runs_and_exported_program_is_executed(self):
         result = self.exercise()
         self.assertIs(result["complete"], True)
+        copied = self.root / "run/home/.blaze/toolchain/content-addressed-fixture"
+        self.assertEqual(copied.read_bytes(), (self.root / "shelf" / copied.name).read_bytes())
         self.assertEqual([row["name"] for row in result["phases"]], list(smoke.PHASES))
         self.assertEqual(set(result["binaries"]), {"blaze", "blaze-launcher", "blaze-fact-shim"})
         self.assertEqual(len(result["artifact_sha256"]), 64)

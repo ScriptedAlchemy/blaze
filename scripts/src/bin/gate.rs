@@ -68,7 +68,9 @@ const CI_ONLY_STEPS: [(&str, &str); 1] = [
 ];
 
 /// The scripts another job of the workflow calls, each with why it is not a row.
-const CI_ONLY_SCRIPTS: [(&str, &str); 11] = [
+const CI_ONLY_SCRIPTS: [(&str, &str); 13] = [
+    ("changed", "the changes job selects test packages from the event's base and head before the gate runs (its selftest is a row)"),
+    ("library_archive", "the source compiler job prepares the pinned library inputs for its toolchain cut"),
     ("lean_gate", "the Lean job builds the proof packages and checks the axioms used by their theorems"),
     ("gate", "the runner itself, called by the `scripts` job's one gate step"),
     ("toolchain_cut", "cuts and verifies the pinned toolchain shelf for workspace and release jobs"),
@@ -456,6 +458,10 @@ fn selftest() {
     let exported = flow.replace("lake build", "\"$BLAZE_SCRIPTS/docs\" write");
     let lean = flow.replace("lake build", "\"$BLAZE_SCRIPTS/lean_gate\" check");
     expect(check_workflow(&lean).is_ok(), "the Lean job can run the proof gate");
+    let selection = flow.replace("toolchain_cut", "changed");
+    expect(check_workflow(&selection).is_ok(), "the changes job can select packages from the event");
+    let archive = flow.replace("toolchain_cut", "library_archive");
+    expect(check_workflow(&archive).is_ok(), "the source compiler job can prepare the library archive");
     expect(check_workflow(&exported).is_ok(), "a named diagnostic generator is accepted outside the gate");
     let elsewhere = flow.replace("lake build", "\"$BLAZE_SCRIPTS/rustcsites\"");
     expect(matches!(check_workflow(&elsewhere), Err(GateError::Script { line: 21, .. })), "a script another job calls is refused unless named");

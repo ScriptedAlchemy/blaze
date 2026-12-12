@@ -105,7 +105,7 @@ class RealSmokeTests(unittest.TestCase):
             self.invoke(code=0)
         self.assertEqual([name for name, _, _, _ in rows], ["smoke", "smoke", "smoke", "smoke-edition"])
         self.assertEqual([stdout for _, _, stdout, _ in rows], [rs.line(1), rs.line(1), rs.line(7), rs.EDITION])
-        home = self.root / "work" / "home" / ".blaze" / "v2"
+        home = self.root / "work" / "home" / ".blaze"
         self.assertTrue((home / "toolchain" / "manifest-record").is_file())
         for _, env, _, status in rows:
             self.assertEqual(status, 0)
@@ -121,7 +121,7 @@ class RealSmokeTests(unittest.TestCase):
 
         with patch.object(rs.ran, "run", side_effect=ran):
             self.invoke(code=0)
-        home = self.root / "work" / "home" / ".blaze" / "v2" / "toolchain"
+        home = self.root / "work" / "home" / ".blaze" / "toolchain"
         self.assertEqual((home / "manifest-record").read_text(), "synthetic shelf\n")
         for member in rs.CLANG_MEMBERS:
             self.assertTrue((home / "clang" / self.clang_digest / member).is_file(), member)

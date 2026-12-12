@@ -541,8 +541,8 @@ def observe(given: Input) -> int:
         shelf = Path(given.shelf).resolve(strict=True)
         if not shelf.is_dir() or not any(shelf.iterdir()) or any(path.is_symlink() for path in shelf.rglob("*")):
             raise Failed("the source observer shelf must be a nonempty directory without symlinks")
-        (home / ".blaze/v2").mkdir(parents=True)
-        shutil.copytree(shelf, home / ".blaze/v2/toolchain")
+        (home / ".blaze").mkdir(parents=True)
+        shutil.copytree(shelf, home / ".blaze/toolchain")
     config = out / "input.json"
     config.write_text(json.dumps(asdict(given), indent=2) + "\n", encoding="utf-8")
     python = str(Path(sys.executable).resolve(strict=True))

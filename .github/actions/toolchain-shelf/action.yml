@@ -7,7 +7,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        shelf="$HOME/.blaze/v2/toolchain"
+        shelf="$HOME/.blaze/toolchain"
         tc="$(cat pins/toolchain)"
         mkdir -p "$RUNNER_TEMP/toolchain-cut"
         cp crates/blaze-toolchain/PINNED "$RUNNER_TEMP/toolchain-cut/expected-pin"

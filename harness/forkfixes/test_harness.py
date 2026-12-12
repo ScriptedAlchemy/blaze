@@ -165,12 +165,12 @@ class ForkfixHarness(unittest.TestCase):
             root = Path(directory)
             initial = root / "initial"
             replay = root / "replay"
-            cas = initial / ".blaze/v2/store/f6s3"
+            cas = initial / ".blaze/store/f6s3"
             cas.mkdir(parents=True)
             (cas / "seg-one").write_bytes(b"cas bytes")
-            (initial / ".blaze/v2/store/CACHEDIR.TAG").write_bytes(b"tag")
+            (initial / ".blaze/store/CACHEDIR.TAG").write_bytes(b"tag")
             evidence = runner.clone_store(initial, replay, 5)
-            copied = replay / ".blaze/v2/store/f6s3/seg-one"
+            copied = replay / ".blaze/store/f6s3/seg-one"
             self.assertEqual(copied.read_bytes(), b"cas bytes")
             self.assertFalse(os.path.samefile(cas / "seg-one", copied))
             self.assertEqual(evidence["cas_files"], 1)
@@ -178,7 +178,7 @@ class ForkfixHarness(unittest.TestCase):
             self.assertEqual(evidence["store_files"], 3)
             self.assertEqual(len(evidence["cas_sha256"]), 64)
             broken = root / "broken"
-            (broken / ".blaze/v2/store").mkdir(parents=True)
+            (broken / ".blaze/store").mkdir(parents=True)
             with self.assertRaisesRegex(ValueError, "must have one CAS format"):
                 runner.clone_store(broken, root / "other-replay", 5)
             (cas.parent / "f5s3").mkdir()
@@ -189,7 +189,7 @@ class ForkfixHarness(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             initial = root / "initial"
-            source = initial / ".blaze/v2/store"
+            source = initial / ".blaze/store"
             cas = source / "f6s3"
             cas.mkdir(parents=True)
             (cas / "head").write_bytes(b"old head")
@@ -223,7 +223,7 @@ class ForkfixHarness(unittest.TestCase):
                 wait.assert_called_once()
                 fcntl.flock(gc, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-            snapshot = replay / ".blaze/v2/store"
+            snapshot = replay / ".blaze/store"
             self.assertEqual(evidence["store_files"], 3)
             for relative, data in {"gc.lock": b"lock bytes", "f6s3/head": b"new head",
                                    "f6s3/manifests-one": b"new manifest"}.items():
@@ -738,17 +738,17 @@ os._exit(0)
             with patch.object(runner.platform, "machine", return_value="aarch64"), patch.object(sys, "platform", "linux"):
                 home = root / "linux-home"
                 runner.copy_shelf(Path(given.shelf), home)
-                self.assertFalse((home / ".blaze/v2/toolchain/sysroot").exists())
+                self.assertFalse((home / ".blaze/toolchain/sysroot").exists())
                 self.assertEqual(runner.copy_clang(given, home)["sysroot"], sysroot.name)
-                self.assertEqual((home / ".blaze/v2/toolchain/sysroot" / sysroot.name / "stdlib.h").read_text(), "library")
+                self.assertEqual((home / ".blaze/toolchain/sysroot" / sysroot.name / "stdlib.h").read_text(), "library")
             with patch.object(runner.platform, "machine", return_value="arm64"), patch.object(sys, "platform", "darwin"):
                 runner.validate(given, directory)
                 home = root / "home"
                 runner.copy_shelf(Path(given.shelf), home)
-                self.assertFalse((home / ".blaze/v2/toolchain/clang").exists())
+                self.assertFalse((home / ".blaze/toolchain/clang").exists())
                 installed = runner.copy_clang(given, home)
                 self.assertEqual(installed["members"], {"clang-23": runner.digest(clang)})
-                copied = home / ".blaze/v2/toolchain/clang" / archive.name / "bin/clang"
+                copied = home / ".blaze/toolchain/clang" / archive.name / "bin/clang"
                 self.assertEqual(copied.readlink(), Path("clang-23"))
                 self.assertEqual(copied.read_text(), "pinned clang")
                 link.unlink()
@@ -777,12 +777,12 @@ os._exit(0)
                     if physical in homes:
                         self.assertEqual(physical, homes[-1])
                         return
-                    cas = physical / ".blaze/v2/store/f5s3/pack"
+                    cas = physical / ".blaze/store/f5s3/pack"
                     if homes:
-                        self.assertEqual({p.name for p in (physical / ".blaze/v2").iterdir()}, {"toolchain", "store"})
+                        self.assertEqual({p.name for p in (physical / ".blaze").iterdir()}, {"toolchain", "store"})
                         self.assertEqual(cas.read_bytes(), b"seed")
                         for earlier in homes:
-                            self.assertFalse(cas.samefile(earlier / ".blaze/v2/store/f5s3/pack"))
+                            self.assertFalse(cas.samefile(earlier / ".blaze/store/f5s3/pack"))
                     else:
                         cas.parent.mkdir(parents=True)
                         cas.write_bytes(b"seed")

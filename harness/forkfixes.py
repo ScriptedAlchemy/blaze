@@ -6,8 +6,8 @@ One JSON object, inline, a file, or `-`:
     blaze    the source `blaze` executable (its launcher and fact shim, when beside it,
              are hashed before and after the run too)
     scratch  a new or empty directory that receives all projects, homes and evidence
-    shelf    the canonical `.blaze/v2/toolchain` shelf copied into each isolated HOME;
-             omitted: `$HOME/.blaze/v2/toolchain` of the harness process
+    shelf    the canonical `.blaze/toolchain` shelf copied into each isolated HOME;
+             omitted: `$HOME/.blaze/toolchain` of the harness process
     only     case names to run (empty: all 23)
     timeout  seconds bounding each source command (1800 by default)
     source   the compiler source checkout (defaults to this checkout)
@@ -108,7 +108,7 @@ def validate(given: Input, harness_home: str | None) -> Input:
     if not shelf:
         if not harness_home:
             raise Failed("shelf was omitted and the harness process has no HOME")
-        shelf = str(Path(harness_home) / ".blaze/v2/toolchain")
+        shelf = str(Path(harness_home) / ".blaze/toolchain")
     shelf_path = Path(shelf)
     if not shelf_path.is_dir() or not any(shelf_path.iterdir()):
         raise Failed(f"shelf {shelf_path} is not a nonempty toolchain shelf")
@@ -203,7 +203,7 @@ def cleanup_logical_home(container: Path) -> None:
 
 def copy_shelf(shelf: Path, home: Path) -> None:
     """Place the immutable shelf in a fresh HOME, hard-linking its read-only packs when possible."""
-    destination = home / ".blaze/v2/toolchain"
+    destination = home / ".blaze/toolchain"
     destination.mkdir(parents=True)
     for source in sorted(shelf.iterdir()):
         if source.name in ("clang", "sysroot"):
@@ -242,7 +242,7 @@ def copy_clang(given: Input, home: Path) -> dict:
     host = f"{arch}-{system}"
     require(host in pins["targets"], f"pins/clang.json has no C toolchain for {host}")
     archive = shelf / pins["targets"][host]["sha256"]
-    destination = home / ".blaze/v2/toolchain"
+    destination = home / ".blaze/toolchain"
     copy_pinned_directory(archive, destination / "clang" / archive.name)
     members = pins["shelf_programs"][host]
     verified = {}
@@ -718,7 +718,7 @@ def export_args(given: Input, package: str, binary: str | None, output: Path,
 
 def capture_profile(root: Path, log: CommandLog, label: str) -> None:
     for name in ("profile.txt", "start.txt"):
-        source = root / ".blaze/v2" / name
+        source = root / ".blaze" / name
         if source.is_file() and not source.is_symlink():
             shutil.copy2(source, log.directory / f"{label}-{name}")
 
@@ -824,9 +824,9 @@ def tree_identity(hashes: dict[str, str]) -> str:
 
 
 def clone_store(initial_home: Path, replay_home: Path, lock_timeout: int) -> dict:
-    source = initial_home / ".blaze/v2/store"
+    source = initial_home / ".blaze/store"
     if not source.is_dir():
-        raise CaseFailed("the initial HOME has no .blaze/v2/store to replay")
+        raise CaseFailed("the initial HOME has no .blaze/store to replay")
     # Foreground commands have exited in this isolated HOME. Detached GC can still change the
     # store, so take its root lock before scanning and keep it until all copy checks finish.
     lock_path = source / "gc.lock"
@@ -850,7 +850,7 @@ def clone_store(initial_home: Path, replay_home: Path, lock_timeout: int) -> dic
             raise CaseFailed(f"fresh HOME must have one CAS format to replay, found {[path.name for path in formats]}")
         source_cas = formats[0]
         before = tree_hashes(source)
-        destination = replay_home / ".blaze/v2/store"
+        destination = replay_home / ".blaze/store"
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, destination)
         after = tree_hashes(destination)
@@ -910,7 +910,7 @@ def prepare_replay_home(given: Input, log: CommandLog, state: dict,
     store_evidence = clone_store(initial_home, replay_home, given.timeout)
     logical, container = logical_home(replay_home)
     state.setdefault("home_containers", []).append(container)
-    entries = {path.name for path in (replay_home / ".blaze/v2").iterdir()}
+    entries = {path.name for path in (replay_home / ".blaze").iterdir()}
     require(entries == {"store", "toolchain"},
             f"fresh {label} HOME starts with entries {sorted(entries)!r}, not only store and toolchain")
     replay_env = environment(logical)
