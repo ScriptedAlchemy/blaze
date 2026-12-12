@@ -391,6 +391,51 @@ jobs:
             ${{ runner.temp }}/blaze-fs/source-smoke/*.json
           if-no-files-found: warn
 
+  landing-smoke:
+    name: exact tree hello run, check and test
+    needs: [changes, source-compiler]
+    if: needs.changes.outputs.tier != 'none'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    outputs:
+      verified: ${{ steps.proof.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/test-host
+      - uses: ./.github/actions/reflink
+      - uses: ./.github/actions/source-tests
+      - name: produce and verify the landing quote
+        id: proof
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/source-binaries"
+          work="$RUNNER_TEMP/blaze-fs/landing"
+          smoke="$RUNNER_TEMP/blaze-fs/smoke"
+          identity=$(jq -nc --arg bin "$bin" '{command:"verify",binaries:$bin,services:true}')
+          python3 .github/scripts/dist_build_identity.py "$identity"
+          timeout -k 30 3000 "$bin/blaze" build --aot-experimental -p scripts --bin smoke -o "$smoke" --stats
+          request=$(jq -nc --arg blaze "$bin/blaze" --arg work "$work" '{blaze:$blaze,work:$work}')
+          timeout -k 30 720 "$smoke" "$request"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          digest=$(jq -er '.binaries.blaze' "$bin/blaze-build.json")
+          verify=$(jq -nc --arg tree "$tree" --arg binary "$digest" --rawfile quote "$work/quote.txt" \
+            '{verify:{tree:$tree,binary:$binary,quote:$quote}}')
+          timeout -k 5 30 "$smoke" "$verify" | grep -Fx 'ok'
+          python3 .github/scripts/dist_build_identity.py "$identity"
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+      - name: keep the landing quote and per-step logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: landing-smoke
+          path: |
+            ${{ runner.temp }}/blaze-fs/landing/quote.txt
+            ${{ runner.temp }}/blaze-fs/landing/logs
+          if-no-files-found: error
+
   cli-tests:
     name: blaze workspace tests (5/8)
     needs: [changes, source-compiler]
@@ -615,7 +660,7 @@ jobs:
 
   ci:
     name: ci
-    needs: [changes, scripts, workflows, lean, blaze-tests, cli-tests, distributed-core, source-compiler, production-acceptance]
+    needs: [changes, scripts, workflows, lean, blaze-tests, cli-tests, distributed-core, source-compiler, landing-smoke, production-acceptance]
     if: always()
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
@@ -632,13 +677,14 @@ jobs:
               raise SystemExit(f"unknown acceptance tier: {tier!r}")
           required = ["changes", "scripts", "workflows", "lean", "distributed-core"]
           if tier != "none":
-              required += ["blaze-tests", "cli-tests", "source-compiler", "production-acceptance"]
+              required += ["blaze-tests", "cli-tests", "source-compiler", "landing-smoke", "production-acceptance"]
           missing = [job for job in required if needs.get(job, {}).get("result") != "success"]
           failed = [job for job, value in needs.items() if value.get("result") in ("failure", "cancelled")]
           if missing or failed:
               raise SystemExit(f"required jobs did not succeed: {missing}; failures/cancellations: {failed}")
           if tier != "none":
               receipts = [("source-compiler", "source_smoke"),
+                          ("landing-smoke", "verified"),
                           ("production-acceptance", "distributed_acceptance"),
                           ("production-acceptance", "forkfixes_acceptance"),
                           ("production-acceptance", "protocol_tests")]

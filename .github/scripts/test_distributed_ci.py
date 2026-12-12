@@ -186,13 +186,14 @@ class AcceptanceGateTests(unittest.TestCase):
     def needs(self, tier="gate"):
         jobs = {name: {"result":"success", "outputs":{}} for name in
                 ("changes","scripts","workflows","lean","blaze-tests","cli-tests","distributed-core",
-                 "source-compiler","production-acceptance")}
+                 "source-compiler","landing-smoke","production-acceptance")}
         jobs["changes"]["outputs"]["tier"] = tier
         jobs["source-compiler"]["outputs"]["source_smoke"] = "true"
+        jobs["landing-smoke"]["outputs"]["verified"] = "true"
         jobs["production-acceptance"]["outputs"] = {
             name:"true" for name in ("distributed_acceptance","forkfixes_acceptance","protocol_tests")}
         if tier == "none":
-            for name in ("blaze-tests","cli-tests","source-compiler","production-acceptance"):
+            for name in ("blaze-tests","cli-tests","source-compiler","landing-smoke","production-acceptance"):
                 jobs[name] = {"result":"skipped", "outputs":{}}
         return jobs
 
@@ -212,7 +213,7 @@ class AcceptanceGateTests(unittest.TestCase):
                             changed[job]["result"] = outcome
                         done = self.run_shell("every required check passed", {"NEEDS":json.dumps(changed)})
                         self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
-        for job in ("source-compiler", "production-acceptance"):
+        for job in ("source-compiler", "landing-smoke", "production-acceptance"):
             for name in self.needs()[job]["outputs"]:
                 for value in (None, "", "false", True):
                     changed = self.needs()
@@ -225,7 +226,9 @@ class AcceptanceGateTests(unittest.TestCase):
         python = commands / "python3"
         python.write_text(
             "#!/bin/sh\ncase \"$1\" in\n"
-            " .github/scripts/dist_build_identity.py) printf '%s\\n' \"$2\" >> \"$RUNNER_TEMP/identities\"; exit \"${IDENTITY_EXIT:-0}\" ;;\n"
+            " .github/scripts/dist_build_identity.py)\n"
+            '   if [ "${FAIL_SECOND_IDENTITY:-}" = yes ] && [ -s "$RUNNER_TEMP/identities" ]; then exit 26; fi\n'
+            "   printf '%s\\n' \"$2\" >> \"$RUNNER_TEMP/identities\"; exit \"${IDENTITY_EXIT:-0}\" ;;\n"
             " harness/distv2.py) case \"$2\" in */dev-input.json) exit \"$DEV_EXIT\" ;;"
             " */release-input.json) exit \"$RELEASE_EXIT\" ;; *) exit 98 ;; esac ;;\n"
             " harness/blaze_cli.py) printf '%s\\n' \"${SMOKE_SAYS:-source CLI: every check passed}\"; exit \"${SMOKE_EXIT:-0}\" ;;\n"
@@ -476,6 +479,55 @@ class AcceptanceGateTests(unittest.TestCase):
                 self.assertEqual((root / "source-evidence/build-blaze.log").read_text(), "compiling blaze\n")
                 self.assertEqual((root / "identities").exists(), not fail)
 
+    def test_landing_quote_needs_the_exact_tree_binary_and_successful_verifier(self):
+        step = "produce and verify the landing quote"
+        for plant in ("pass", "compile", "run", "wrong-tree", "wrong-binary", "failed", "silent", "changed"):
+            with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.fixture(root)
+                binaries = root / "source-binaries"
+                binaries.mkdir()
+                (root / "blaze-fs").mkdir()
+                digest = "b" * 64 if plant == "wrong-binary" else "a" * 64
+                (binaries / "blaze-build.json").write_text(json.dumps({"binaries": {"blaze": digest}}))
+                compiler = binaries / "blaze"
+                compiler.write_text(
+                    '#!/bin/sh\n'
+                    '[ "$PLANT" != compile ] || exit 22\n'
+                    '[ "$1 $2 $3 $4 $5 $6 $7" = "build --aot-experimental -p scripts --bin smoke -o" ] || exit 98\n'
+                    'cp "$RUNNER_TEMP/commands/smoke" "$8"\n')
+                compiler.chmod(0o700)
+                smoke = root / "commands/smoke"
+                smoke.write_text("""#!/bin/sh
+set -eu
+request=$1
+field() { printf '%s' "$request" | jq -er "$1"; }
+if ! field 'has("verify")' >/dev/null; then
+    test "$PLANT" != run || exit 23
+    test "$(field .blaze)" = "$RUNNER_TEMP/source-binaries/blaze"
+    work=$(field .work)
+    mkdir "$work"
+    tree=$(git rev-parse 'HEAD^{tree}')
+    if [ "$PLANT" = wrong-tree ]; then tree=other; fi
+    echo "$tree" > "$work/quote.txt"
+    exit 0
+fi
+test "$(field .verify.quote)" = "$(field .verify.tree)"
+test "$(field .verify.binary)" = "$(printf '%064d' 0 | tr 0 a)"
+case "$PLANT" in
+    failed) echo ok; exit 24 ;;
+    silent) exit 0 ;;
+esac
+echo ok
+""")
+                smoke.chmod(0o700)
+                done = self.run_shell(step, {**env, "PLANT": plant,
+                                            "FAIL_SECOND_IDENTITY": "yes" if plant == "changed" else "no"})
+                self.assertEqual(done.returncode == 0, plant == "pass", done.stdout + done.stderr)
+                output = root / "output"
+                self.assertEqual(output.read_text() if output.exists() else "",
+                                 "verified=true\n" if plant == "pass" else "")
+
     def test_source_smoke_failure_or_absent_completion_cannot_issue_receipt(self):
         for code, said, identity_code in ((0,"source CLI: every check passed",0),
                                           (23,"source CLI: every check passed",0),
@@ -526,7 +578,7 @@ class AcceptanceGateTests(unittest.TestCase):
         action = ROOT / ".github/actions/source-tests/action.yml"
         step = "install the source compiler and test shelf"
         workflow = MAIN.read_text()
-        for name in ("cli-tests", "blaze-tests"):
+        for name in ("cli-tests", "blaze-tests", "landing-smoke"):
             job = workflow.split(f"  {name}:\n", 1)[1].split("\n\n  ", 1)[0]
             self.assertIn("needs: [changes, source-compiler]", job)
             self.assertIn("uses: ./.github/actions/source-tests", job)

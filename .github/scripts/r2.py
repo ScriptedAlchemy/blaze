@@ -228,6 +228,7 @@ REQUIRED_JOBS = frozenset((
     "changes", "harness gate and Python/Bun controls", "lean proofs", "actionlint and runner policy",
     "distributed library controls with bootstrap blaze",
     "source CLI, real hello and exact build identity",
+    "exact tree hello run, check and test",
     "source compiler distributed and migration acceptance", "ci",
     *(f"blaze workspace tests ({n}/8)" for n in range(8)),
 ))

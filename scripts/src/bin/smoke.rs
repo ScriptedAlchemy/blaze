@@ -1,8 +1,8 @@
 //! smoke: the proof that a built blaze does its job, quoted by every merge to main (AGENTS.md
 //! rule proof-before-merge). `DOC` below is what its usage error prints.
 //!
-//!     cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "/root/inst/blaze", "work": "/root/smoke-1113"}' > quote.txt
-//!     cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
+//!     blaze run -q -p scripts --bin smoke -- '{"blaze": "/root/inst/blaze", "work": "/root/smoke-1113"}' > quote.txt
+//!     blaze run -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
 //!
 //! The class it closes (2026-11-13): a check that the code compiles stood in for a check that
 //! the tool works. Three pull requests were merged on compile checks; the merged blaze
@@ -24,8 +24,8 @@
 /// What the usage error prints.
 const DOC: &str = r#"smoke: a built blaze doing its job on hello-world, as the quote a merge to main carries (rule proof-before-merge).
 
-    cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}' > quote.txt
-    cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
+    blaze run -q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}' > quote.txt
+    blaze run -q -p scripts --bin smoke -- '{"verify": {"quote": "<text>", "tree": "<git tree hash>"}}'
 
 A run (the quote on standard output and in <work>/quote.txt; what went wrong on standard error):
 
@@ -51,7 +51,8 @@ edit from the state the one before leaves). `check` and `test` always run. Exit 
 
 A verify: `quote` is any text holding exactly one quote (a pull request's body), `tree` the git
 tree hash of the commit being merged. Prints `ok` and exits 0 when the quote names that tree,
-clean, with every step ok; else prints why and exits 1. `.github/scripts/land.py` runs it.
+clean, with every step ok. The optional `binary` must equal the quoted SHA-256. CI supplies
+it from the sealed build. On a mismatch the verifier prints why and exits 1.
 
 The quote:
 
@@ -372,7 +373,7 @@ fn parse_line(line: &str) -> Result<Line, String> {
 }
 
 /// `Ok` when `text` holds the quote of a clean `tree` whose every step passed; else why not.
-fn verify(text: &str, tree: &str) -> Result<(), String> {
+fn verify(text: &str, tree: &str, binary: Option<&str>) -> Result<(), String> {
     let quote = parse_quote(text)?;
     if let Some(dirty) = &quote.dirty {
         return Err(format!(
@@ -384,6 +385,9 @@ fn verify(text: &str, tree: &str) -> Result<(), String> {
             "the quote names tree {}, and the commit being merged has tree {tree}: run the smoke on a release blaze built from that commit",
             quote.tree
         ));
+    }
+    if let Some(expected) = binary && quote.binary != expected {
+        return Err(format!("the quote names binary {}, expected {expected}", quote.binary));
     }
     if let Verdict::Failed(why) = &quote.verdict {
         return Err(format!("the quote's verdict is FAILED {why}: fix that; never run it again hoping it passes"));
@@ -406,6 +410,7 @@ struct Run {
 struct Verify {
     quote: String,
     tree: String,
+    binary: Option<String>,
 }
 
 /// What was asked: a run, or a verify of a quote.
@@ -418,7 +423,7 @@ enum Asked {
 const RUN_FIELDS: [&str; 4] = ["blaze", "work", "projects", "tree"];
 
 impl Input for Verify {
-    const FIELDS: &'static [&'static str] = &["quote", "tree"];
+    const FIELDS: &'static [&'static str] = &["quote", "tree", "binary"];
 
     fn parse(f: &Fields<'_>) -> Result<Verify, InputError> {
         let quote = f.str("quote", None)?;
@@ -426,7 +431,11 @@ impl Input for Verify {
         if !is_hex(&tree, &TREE_LENS) {
             return Err(InputError(format!("{} is a git tree hash (`git rev-parse <commit>^{{tree}}`), not {tree:?}", f.at("tree"))));
         }
-        Ok(Verify { quote, tree })
+        let binary = f.str_or_null("binary")?;
+        if let Some(digest) = &binary && !is_hex(digest, &SHA256_LENS) {
+            return Err(InputError(format!("{} must be a SHA-256 digest", f.at("binary"))));
+        }
+        Ok(Verify { quote, tree, binary })
     }
 }
 
@@ -899,7 +908,7 @@ fn main() {
     match args.as_slice() {
         [one] => match input::parse::<Asked>(one, SCRIPT) {
             Asked::Run(run) => smoke(&run),
-            Asked::Verify(asked) => match verify(&asked.quote, &asked.tree) {
+            Asked::Verify(asked) => match verify(&asked.quote, &asked.tree, asked.binary.as_deref()) {
                 Ok(()) => {
                     println!("ok");
                     exit(0)
@@ -952,6 +961,7 @@ mod tests {
             r#"{"blaze": "/b/blaze", "work": "/w", "projects": ["hello", "hello"]}"#,
             r#"{"blaze": "/b/blaze", "work": "/w", "projects": []}"#,
             r#"{"verify": {"quote": "q", "tree": "main"}}"#,
+            r#"{"verify": {"quote": "q", "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "binary": "short"}}"#,
             r#"{"verify": {"quote": "q", "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "admin": true}}"#,
             r#"{"verify": {"quote": "q", "tree": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"}, "blaze": "/b/blaze"}"#,
         ] {
@@ -1007,17 +1017,21 @@ mod tests {
 
     #[test]
     fn verify_holds_the_quote_to_the_tree() {
-        assert_eq!(verify(&all_ok().text(), TREE), Ok(()));
+        assert_eq!(verify(&all_ok().text(), TREE, None), Ok(()));
+        assert_eq!(verify(&all_ok().text(), TREE, Some(BINARY)), Ok(()));
+        let other_binary = "0".repeat(64);
+        let appended = format!("{}binary {other_binary}\n", all_ok().text());
+        assert!(verify(&appended, TREE, Some(&other_binary)).is_err_and(|why| why.contains("binary")));
         let other = "1111111111111111111111111111111111111111";
-        assert!(verify(&all_ok().text(), other).is_err_and(|why| why.contains(other)));
+        assert!(verify(&all_ok().text(), other, None).is_err_and(|why| why.contains(other)));
         let mut dirty = all_ok();
         dirty.dirty = Some(BINARY.to_owned());
-        assert!(verify(&dirty.text(), TREE).is_err());
+        assert!(verify(&dirty.text(), TREE, None).is_err());
         let failed = quote(
             [Word::Ok, Word::Failed, Word::Skipped, Word::Skipped, Word::Ok, Word::Ok],
             Verdict::Failed("hello no-op: exited 101".to_owned()),
         );
-        assert!(verify(&failed.text(), TREE).is_err_and(|why| why.contains("exited 101")));
+        assert!(verify(&failed.text(), TREE, None).is_err_and(|why| why.contains("exited 101")));
     }
 
     #[test]
