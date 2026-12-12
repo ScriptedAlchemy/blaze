@@ -169,7 +169,12 @@ fn a_1_mib_frame_touches_each_4096_bytes() {
 
 /// The child's switch: the canary file's path.
 #[cfg(all(target_arch = "aarch64", unix))]
-const PROBE_CHILD: &str = "BLAZE_EMIT_PROBE_CHILD";
+pub(super) const PROBE_CHILD: &str = "BLAZE_EMIT_PROBE_CHILD";
+
+#[cfg(all(target_arch = "aarch64", unix))]
+pub(super) fn probe_child(path: &str) {
+    native::child(path);
+}
 
 /// The cause, natively. A child process (this test binary again) maps, low to high, [canary
 /// 64 KiB, shared with a file the parent reads][guard 16 KiB, `PROT_NONE`][stack 256 KiB],
@@ -186,15 +191,11 @@ fn the_guard_stops_a_320_kib_frame() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    if let Ok(path) = std::env::var(PROBE_CHILD) {
-        native::child(&path);
-        return;
-    }
     let path = std::env::temp_dir().join(format!("blaze-emit-probe-canary-{}", std::process::id()));
     std::fs::write(&path, vec![0u8; native::CANARY]).expect("the canary file is written");
-    let exe = std::env::current_exe().expect("the test binary's path");
+    let exe = std::env::var_os("BLAZE_TEST_CHILD").expect("the suite's child entry");
     let mut child = Command::new(&exe)
-        .args(["--exact", "probe_tests::the_guard_stops_a_320_kib_frame", "--test-threads=1"])
+        .env_remove(crate::tests::TRAP_CHILD)
         .env(PROBE_CHILD, &path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())

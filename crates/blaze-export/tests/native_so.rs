@@ -24,6 +24,16 @@ mod load;
 #[path = "native_so/rust_cdylib.rs"]
 mod rust_cdylib;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn blaze_test_child() {
+    match load::child_case().as_deref() {
+        None => {}
+        Some("linux_libm") => bare_linux_so_links_libm_for_rtld_local_dlsym(),
+        Some(case) => panic!("unknown shared object case {case}"),
+    }
+}
+
 use blaze_export::native_so::{SoError, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region, TlsReloc};
@@ -389,5 +399,5 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    load::run(&file, "linux_libm", "bare_linux_so_links_libm_for_rtld_local_dlsym");
+    load::run(&file, "linux_libm");
 }

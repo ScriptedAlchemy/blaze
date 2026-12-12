@@ -292,6 +292,18 @@ mod enc_tls_tests;
 #[cfg(test)]
 mod probe_tests;
 
+/// A signal or a guard fault must end only the process running this case.
+#[cfg(all(test, target_arch = "aarch64", unix))]
+#[test]
+fn blaze_test_child() {
+    match (std::env::var_os(tests::TRAP_CHILD), std::env::var_os(probe_tests::PROBE_CHILD)) {
+        (Some(which), None) => tests::trap_child(which.to_str().expect("trap name")),
+        (None, Some(path)) => probe_tests::probe_child(path.to_str().expect("canary path")),
+        (None, None) => {}
+        (Some(_), Some(_)) => panic!("a child cannot run both the trap and the stack probe"),
+    }
+}
+
 #[cfg(test)]
 mod probe_place_tests;
 

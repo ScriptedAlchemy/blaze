@@ -208,6 +208,12 @@ pub mod utf8;
 #[allow(unsafe_code, reason = "the inotify driver: its system calls and the events it reads")]
 mod watch;
 pub mod wait;
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn blaze_test_child() {
+    wait::filtered::tests::take_over_this_binary();
+}
 pub mod wheel;
 pub mod world;
 pub mod listing;

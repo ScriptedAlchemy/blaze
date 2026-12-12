@@ -88,12 +88,10 @@ impl Case {
 }
 
 const CASE: &str = "BLAZE_LAUNCH_TEST_CASE";
-const CHILD: &str = "driver_tests::child";
 
 /// The sole environment dispatcher. With no case this is the ordinary parent run; every
 /// parent control instead launches this exact test and requires the case's distinctive exit.
-#[test]
-fn child() {
+pub(super) fn child() {
     let Some(named) = std::env::var_os(CASE) else { return; };
     let case = named.to_str().and_then(Case::parse).unwrap_or_else(|| panic!("{CASE} names no case: {named:?}"));
     init();
@@ -135,9 +133,8 @@ fn kill_and_reap(child: &mut Child, clock: &Monotonic) -> std::io::Result<()> {
 /// The signal cases and argument cases share startup, deadline, failure cleanup and output.
 pub(crate) fn run(case: Case) -> ChildOutput {
     init();
-    let exe = std::env::current_exe().expect("the test binary's path");
+    let exe = std::env::var_os(blaze_launch::TEST_CHILD_ENV).expect("the suite's child entry");
     let mut child = Command::new(exe)
-        .args([CHILD, "--exact", "--nocapture", "--test-threads=1"])
         .env_clear().env(CASE, case.name()).env("BLAZE_ARGS_PROBE", "before")
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
         .spawn().expect("the native test child starts");

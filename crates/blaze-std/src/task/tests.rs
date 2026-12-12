@@ -698,15 +698,8 @@ fn threads_now() -> u32 {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const NO_THREAD_CHILD: &str = "BSTD_TEST_NO_THREAD_CHILD";
 
-/// A program of the blaze edition that spawns nothing starts no thread: its world is made
-/// (the native driver, which starts its file threads at the first file effect), its `main`
-/// makes and joins a scope (which reads the topology and makes the pool's tables), and the
-/// platform's count of threads is the same at the end of `main` as before the world. The
-/// entry exits the process, so the program runs in a child: this test binary again, running
-/// only this test on one test thread, its status saying the counts matched.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn a_program_that_spawns_nothing_starts_no_thread() {
+pub(crate) fn no_thread_child() {
     if std::env::var_os(NO_THREAD_CHILD).is_some() {
         let before = threads_now();
         let root = std::env::temp_dir();
@@ -727,9 +720,15 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
         });
         unreachable!("the entry exits the process");
     }
-    let name = "task::tests::a_program_that_spawns_nothing_starts_no_thread";
-    let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args([name, "--exact", "--test-threads=1", "--nocapture"])
+}
+
+/// Opening the native world and joining an empty scope must leave the platform's
+/// thread count unchanged. The program exits, so the suite runs it in its own child.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_that_spawns_nothing_starts_no_thread() {
+    let exe = std::env::var_os("BLAZE_TEST_CHILD").expect("the suite's child entry");
+    let mut child = std::process::Command::new(exe)
         .env(NO_THREAD_CHILD, "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -749,6 +748,7 @@ fn a_program_that_spawns_nothing_starts_no_thread() {
     let mut said = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().expect("its standard error"), &mut said).expect("its words");
     assert!(status.success(), "the program that spawns nothing started a thread: {said}");
+    assert!(said.contains("threads before the world"), "the child never compared thread counts: {said}");
 }
 
 /// One batch of 64 tasks on `workers` workers, joined with `Batch::join_each`: task `key` makes

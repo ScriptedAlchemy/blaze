@@ -138,6 +138,11 @@ mod key;
 pub mod order;
 #[cfg(test)]
 mod order_tests;
+#[cfg(test)]
+#[test]
+fn blaze_test_child() {
+    order_tests::child();
+}
 mod plain;
 mod raw;
 #[cfg(test)]

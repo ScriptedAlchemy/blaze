@@ -13,6 +13,18 @@ use blaze_tier::record::{
 #[path = "load.rs"]
 mod load;
 
+/// Reconstruct the export in the fresh process before opening the exact bytes on disk.
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+pub(super) fn child() {
+    match load::child_case().as_deref() {
+        None => {}
+        Some("rust_record") => cdylib_has_no_entry_and_exports_reached_rust_records(),
+        Some("rust_data_tls") => cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls(),
+        Some("empty_library") => cdylib_can_be_empty_without_a_manufactured_function(),
+        Some(case) => panic!("unknown Rust library case {case}"),
+    }
+}
+
 const PLATFORM: Platform = if cfg!(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64")) { Platform::LinuxArm64 } else { Platform::MacosArm64 };
 
 fn record<'a>(
@@ -137,7 +149,7 @@ fn cdylib_has_no_entry_and_exports_reached_rust_records() {
         assert_eq!(u64::from_le_bytes(out[24..32].try_into().unwrap()), 0, "e_entry");
     }
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-    load::run(&out, program.name, "rust_cdylib::cdylib_has_no_entry_and_exports_reached_rust_records");
+    load::run(&out, program.name);
 }
 
 #[test]
@@ -186,7 +198,7 @@ fn cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls() {
     let report = export_records_dylib(&program, PLATFORM, &exports, program.name, &mut out, a).unwrap();
     assert_eq!(report.made, 1, "only the TLS initializer, never a fake main");
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-    load::run(&out, program.name, "rust_cdylib::cdylib_loader_rebases_data_binds_allocator_and_initializes_rust_tls");
+    load::run(&out, program.name);
 }
 
 #[test]
@@ -265,5 +277,5 @@ fn cdylib_can_be_empty_without_a_manufactured_function() {
     let report = export_records_dylib(&program, PLATFORM, &[], program.name, &mut out, a).unwrap();
     assert_eq!((report.functions, report.made), (0, 0));
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-    load::run(&out, program.name, "rust_cdylib::cdylib_can_be_empty_without_a_manufactured_function");
+    load::run(&out, program.name);
 }

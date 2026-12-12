@@ -233,6 +233,17 @@ fn inserts() -> impl Iterator<Item = (u64, u64)> {
 
 const CHILD: &str = "BLAZE_HASH_ORDER_CHILD";
 
+fn fixed_order() -> u64 {
+    let fixed: IndexMap<u64, u64, Global> = IndexMap::from_iter_in(inserts(), Global); // alloc: a test's map
+    order_of(fixed.iter().map(|(&key, &value)| (key, value)))
+}
+
+pub(super) fn child() {
+    if std::env::var_os(CHILD).is_some() {
+        println!("order:{}", fixed_order());
+    }
+}
+
 /// The invariant: an ordered map iterates in insertion order, whatever hashes its keys (the
 /// fixed seed, a key drawn at random), whatever its capacity, and in another process. The
 /// control is the cause: a hash map of the same inserts under two random keys iterates in two
@@ -244,13 +255,7 @@ const CHILD: &str = "BLAZE_HASH_ORDER_CHILD";
 )]
 fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
     let expected = order_of(inserts());
-    let fixed: IndexMap<u64, u64, Global> = IndexMap::from_iter_in(inserts(), Global); // alloc: a test's map
-    let own = order_of(fixed.iter().map(|(&key, &value)| (key, value)));
-    if std::env::var_os(CHILD).is_some() {
-        println!("order:{own}");
-        return;
-    }
-    assert_eq!(own, expected);
+    assert_eq!(fixed_order(), expected);
     for capacity in [0, 7, 4096] {
         let mut keyed: OrderMap<u64, u64, SipKey, Global> =
             OrderMap::with_capacity_and_hasher_in(capacity, SipKey::random(), Global); // alloc: a test's map
@@ -258,17 +263,13 @@ fn insertion_order_is_the_same_under_any_hasher_and_in_another_process() {
         assert_eq!(order_of(keyed.iter().map(|(&key, &value)| (key, value))), expected);
     }
     // Two more processes, each a run of this test that prints its order.
-    let this = std::env::current_exe().expect("the test's own program");
+    let this = std::env::var_os("BLAZE_TEST_CHILD").expect("the suite's child entry");
     for _ in 0..2 {
         let out = std::process::Command::new(&this)
-            .args([
-                "--exact",
-                "order_tests::insertion_order_is_the_same_under_any_hasher_and_in_another_process",
-                "--nocapture",
-            ])
             .env(CHILD, "1")
             .output()
             .expect("the test's own program runs");
+        assert!(out.status.success(), "the other process failed: {:?}", out.status);
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find_map(|it| it.split("order:").nth(1));
         assert_eq!(

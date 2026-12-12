@@ -9,13 +9,12 @@
 //! (2026-11-10): the workers' wait ring was refused, each worker ended, and the main thread
 //! parked with no bound.
 //!
-//! How a test binary uses it (this file's tests, and blaze-graph's `pool.rs`):
+//! How a test suite uses it:
 //!
 //! 1. It lists its cases, each a name and a function from the driver the process chose to what
 //!    it says when it passes.
-//! 2. It calls [`take_over`] with them from an entry of its `.init_array`, so a process started
-//!    with [`CASE`] set runs that case before libtest's `main`, as the process's one thread,
-//!    under the filter, and ends.
+//! 2. Its `blaze_test_child` entry calls [`take_over`] before any guest wait. A process
+//!    started with [`CASE`] set runs only that case under the filter and ends.
 //! 3. A test calls [`run`] with a case's name, whether the process is marked
 //!    ([`super::SANDBOXED`]), and a bound, and matches on [`Ended`]. The control of each such
 //!    test is the same case not marked: it waits on the ring, which the filter refuses, and
@@ -106,14 +105,14 @@ fn message(panic: &(dyn core::any::Any + Send)) -> &str {
 /// In a process started with [`CASE`] set: runs the case of `cases` it names under the filter,
 /// with the driver chosen as blaze's `main` chooses it, and ends the process: 0 having said
 /// what the case returned, 3 having said its panic, 4 for a name that is no case of `cases`.
-/// In any other process it returns at once. Called from an entry of the test binary's
-/// `.init_array`, before any other thread exists.
+/// In any other process it returns at once. The child entry installs the filter on
+/// the case's thread before it starts any other guest thread.
 #[allow(
     clippy::disallowed_methods,
     clippy::print_stdout,
     clippy::print_stderr,
     reason = "a test binary run again as another process: told so by a variable, speaking on its own output, and \
-              ended here, before libtest's `main`"
+              ended here, at the suite's child entry"
 )]
 pub fn take_over(cases: &[Case]) {
     let Some(name) = std::env::var_os(CASE) else { return };
@@ -157,7 +156,8 @@ fn run_case(case: impl FnOnce() -> String + UnwindSafe) -> Result<String, String
 /// When the process cannot be started or waited for.
 #[allow(clippy::disallowed_methods, reason = "a test's child: this test binary, run again")]
 pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
-    let exe = std::env::current_exe().unwrap_or_else(|why| panic!("this test binary's path: {why}"));
+    use super::reaping::Children as _;
+    let exe = std::env::var_os("BLAZE_TEST_CHILD").expect("the suite's child entry");
     let mut command = std::process::Command::new(exe);
     command
         .env(CASE, case)
@@ -173,8 +173,9 @@ pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
     let deadline = Some(Deadline::after(clock.now(), within));
     let pid = pid_t::try_from(child.id()).unwrap_or_else(|_| panic!("a pid past pid_t"));
     let what = "a test's case run again under a filter that refuses io_uring";
-    let waited =
-        super::exited(what, pid, deadline, &clock).unwrap_or_else(|why| panic!("`{case}`: {why}"));
+    // The parent is itself sandboxed. Only the new process chooses from the case's mark.
+    let waited = super::direct::Direct(&super::direct::Kernel)
+        .exited(what, pid, true, deadline, &clock).unwrap_or_else(|why| panic!("`{case}`: {why}"));
     let hung = waited == Waited::Deadline;
     if hung {
         child.kill().unwrap_or_else(|why| panic!("killing the hung case `{case}`: {why}"));
@@ -191,7 +192,7 @@ pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
@@ -278,18 +279,9 @@ mod tests {
         Case { name: "a park nothing ends", run: a_park_nothing_ends },
     ];
 
-    extern "C" fn take_over_this_binary() {
+    pub(crate) fn take_over_this_binary() {
         take_over(CASES);
     }
-
-    // SAFETY: the loader calls each entry of this section as a function as the binary loads,
-    // before `main`, when the process is one thread. The entry is an `extern "C" fn()`: the
-    // loader passes it `argc`, `argv` and `envp`, which the C calling convention lets it
-    // ignore. Anything but a function pointer there would be called as code.
-    #[used]
-    #[expect(unsafe_code, reason = "test support: .init_array entry runs a filtered case before libtest's main")]
-    #[unsafe(link_section = ".init_array")]
-    static TAKE_OVER: extern "C" fn() = take_over_this_binary;
 
     /// The invariant (tested): in a process the sandbox launcher marked, under a filter that
     /// refuses io_uring as the sandbox's does, every wait `blaze_core::wait` gives ends, on

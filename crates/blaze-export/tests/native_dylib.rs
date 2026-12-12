@@ -20,6 +20,12 @@ mod host;
 #[path = "native_dylib/rust_cdylib.rs"]
 mod rust_cdylib;
 
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+#[test]
+fn blaze_test_child() {
+    rust_cdylib::child();
+}
+
 use blaze_export::native_dylib::{DylibError, FLAT_LOOKUP, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};

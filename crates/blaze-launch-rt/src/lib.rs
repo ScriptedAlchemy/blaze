@@ -111,6 +111,11 @@ mod tests;
 #[cfg(test)]
 mod driver_tests;
 #[cfg(test)]
+#[test]
+fn blaze_test_child() {
+    driver_tests::child();
+}
+#[cfg(test)]
 mod poll_tests;
 #[cfg(all(test, unix))]
 mod unwind_pairs_tests;

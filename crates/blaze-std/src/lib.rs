@@ -420,6 +420,12 @@ pub mod sync;
 /// ANSI-aware word wrapping (`wrap_ansi_in`) and box-drawn Unicode/ASCII/Markdown tables.
 pub mod table;
 pub mod task;
+
+#[cfg(all(test, not(blaze_check), any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn blaze_test_child() {
+    task::tests::no_thread_child();
+}
 // What a run used and where its time went, kept per worker and merged into one `Report` at
 // exit (D178): spans, distributions, effects by kind, the pool, the longest chain.
 pub mod telemetry;

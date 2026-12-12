@@ -6,20 +6,26 @@ use std::path::Path;
 use std::process::Command;
 
 const CHILD_IMAGE: &str = "BLAZE_TEST_CDYLIB_IMAGE";
+const CHILD_CASE: &str = "BLAZE_TEST_CDYLIB_CASE";
 const VERIFIED: i32 = 42;
 
-pub(super) fn run(bytes: &[u8], case: &str, test: &str) {
+pub(super) fn child_case() -> Option<String> {
+    std::env::var_os(CHILD_IMAGE).map(|_| std::env::var(CHILD_CASE).expect("the library case to reconstruct"))
+}
+
+pub(super) fn run(bytes: &[u8], case: &str) {
     if let Some(path) = std::env::var_os(CHILD_IMAGE) {
+        assert_eq!(std::env::var(CHILD_CASE).as_deref(), Ok(case));
         let path = Path::new(&path);
         assert!(std::fs::read(path).unwrap() == bytes, "{} differs from the test's export", path.display());
         verify(path, case);
-        // libtest also exits successfully when an exact filter matches zero tests.
+        // A normal return from the dispatcher must never count as loader verification.
         std::process::exit(VERIFIED);
     }
     let extension = std::env::consts::DLL_EXTENSION;
     let status = crate::host::run(&format!("{case}.{extension}"), bytes, |path| {
-        let mut child = Command::new(std::env::current_exe().unwrap());
-        child.args(["--exact", test, "--nocapture"]).env(CHILD_IMAGE, path);
+        let mut child = Command::new(std::env::var_os("BLAZE_TEST_CHILD").expect("the suite's child entry"));
+        child.env(CHILD_CASE, case).env(CHILD_IMAGE, path);
         child
     });
     assert_eq!(status.code(), Some(VERIFIED), "loading {case}: {status}");

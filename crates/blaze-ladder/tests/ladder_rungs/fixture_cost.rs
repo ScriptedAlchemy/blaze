@@ -103,7 +103,7 @@ fn a_second_world_in_one_process_parses_no_toolchain_source() {
 /// Run by [`a_fresh_process_reads_the_world_an_earlier_one_made`] in a child process; on its
 /// own (no [`CHILD`] in the environment) it does nothing.
 #[test]
-fn fixture_cost_child() {
+pub(super) fn fixture_cost_child() {
     if std::env::var_os(CHILD).is_none() {
         return;
     }
@@ -115,9 +115,9 @@ fn fixture_cost_child() {
 fn a_fresh_process_reads_the_world_an_earlier_one_made() {
     // The first: this process, which makes the world if no binary made it before.
     let first = world();
-    let exe = std::env::current_exe().expect("this test binary's path");
+    let exe = std::path::PathBuf::from(std::env::var_os(blaze_launch::TEST_CHILD_ENV).expect("the suite's child entry"));
     let mut child = Command::new(&exe)
-        .args(["--exact", "fixture_cost_child", "--nocapture", "--test-threads=1"])
+        .env_remove(super::front2_rungs::ONE)
         .env(CHILD, "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

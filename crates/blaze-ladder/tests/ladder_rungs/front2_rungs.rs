@@ -41,6 +41,13 @@ use std::{
 use blaze_ladder::run::run;
 use rungs::{ladder, x};
 
+pub(super) const ONE: &str = "FRONT2_RUNGS_ONE";
+
+pub(super) fn child(rung: &str) {
+    let (word, rest) = verdict_of(rung);
+    println!("VERDICT {word} {rest}");
+}
+
 /// One rung to its verdict in this process, the toolchain library resolved here (`run::run`):
 /// the word and rest a child prints after `VERDICT `. The rungs' logic is rungs/x.rs's.
 fn verdict_of(rung: &str) -> (&'static str, String) {
@@ -53,10 +60,9 @@ fn verdict_of(rung: &str) -> (&'static str, String) {
 /// Runs `rung` in a child (this binary, `FRONT2_RUNGS_ONE=rung`) with a deadline: the word and
 /// rest of its verdict, `HUNG` when killed at the deadline, `CRASHED` when it gave none.
 fn run_child(rung: &str, deadline: Duration) -> (String, String) {
-    let exe = env::current_exe().expect("this test binary's path");
+    let exe = env::var_os(blaze_launch::TEST_CHILD_ENV).expect("the suite's child entry");
     let mut child = Command::new(exe)
-        .args(["every_x_rung_runs_right", "--exact", "--nocapture", "--test-threads=1"])
-        .env("FRONT2_RUNGS_ONE", rung)
+        .env(ONE, rung)
         .env_remove("FRONT2_RUNGS_OUT")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -105,12 +111,6 @@ fn append_out(line: &str) {
 
 #[test]
 fn every_x_rung_runs_right() {
-    // The child's side: one rung, in this process, one verdict line on stdout.
-    if let Ok(rung) = env::var("FRONT2_RUNGS_ONE") {
-        let (word, rest) = verdict_of(&rung);
-        println!("VERDICT {word} {rest}");
-        return;
-    }
     // Not run unless asked: every child here resolves the toolchain library itself, in a debug
     // build (two runs never printed a table); examples/front2_rungs.rs is the runner.
     if env::var_os("FRONT2_RUNGS").is_none() {

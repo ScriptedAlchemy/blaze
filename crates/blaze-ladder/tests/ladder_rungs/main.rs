@@ -16,3 +16,12 @@ mod hosted;
 mod ladder_front2;
 mod make_order;
 mod toolchain_store_reuse;
+
+#[test]
+fn blaze_test_child() {
+    if let Some(rung) = std::env::var_os(front2_rungs::ONE) {
+        front2_rungs::child(rung.to_str().expect("rung name"));
+    } else {
+        fixture_cost::fixture_cost_child();
+    }
+}

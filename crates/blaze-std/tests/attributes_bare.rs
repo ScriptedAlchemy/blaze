@@ -25,6 +25,11 @@ mod bare {
 /// Set in the child: only then does [`the_bare_main_in_a_child`] call `main`.
 const CHILD: &str = "BSTD_ATTRIBUTES_BARE_CHILD";
 
+#[test]
+fn blaze_test_child() {
+    the_bare_main_in_a_child();
+}
+
 /// How long the child may take: it runs one body that returns at once.
 const CHILD_MOST: Duration = Duration::from_secs(60);
 
@@ -43,9 +48,8 @@ fn the_bare_main_in_a_child() {
 /// body would end OK with nothing said, and fail this.
 #[test]
 fn a_main_with_no_parameter_runs_through_the_launcher() {
-    let exe = std::env::current_exe().expect("this test binary's path");
+    let exe = std::path::PathBuf::from(std::env::var_os("BLAZE_TEST_CHILD").expect("the suite's child entry"));
     let mut child = Command::new(&exe)
-        .args(["--exact", "the_bare_main_in_a_child", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

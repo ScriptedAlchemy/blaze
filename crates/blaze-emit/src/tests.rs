@@ -890,7 +890,7 @@ fn calls_through_an_address_and_a_slot() {
 
 // Traps: run in a child process of this test binary, which the `brk` stops with SIGTRAP.
 
-const TRAP_CHILD: &str = "BLAZE_EMIT_TRAP_CHILD";
+pub(super) const TRAP_CHILD: &str = "BLAZE_EMIT_TRAP_CHILD";
 
 /// The function that traps for `which`, and its arguments.
 fn trapping(which: &str) -> (Func<Global>, [u64; 4]) {
@@ -916,20 +916,22 @@ fn trapping(which: &str) -> (Func<Global>, [u64; 4]) {
 const TRAPS: [&str; 5] = ["udiv by zero", "srem by zero", "sdiv i64 MIN by -1", "sdiv i16 MIN by -1", "trap"];
 
 #[cfg(all(target_arch = "aarch64", unix))]
+pub(super) fn trap_child(which: &str) -> ! {
+    let (func, args) = trapping(which);
+    let code = emitted(func.view(), &[]).expect("emits");
+    let exec = run::place(&code, |_| unreachable!());
+    run::call(&exec, args);
+    panic!("{which} returned instead of trapping");
+}
+
+#[cfg(all(target_arch = "aarch64", unix))]
 #[test]
 fn traps_stop_with_sigtrap() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    if let Ok(which) = std::env::var(TRAP_CHILD) {
-        let (func, args) = trapping(&which);
-        let code = emitted(func.view(), &[]).expect("emits");
-        let exec = run::place(&code, |_| unreachable!());
-        run::call(&exec, args);
-        panic!("{which} returned instead of trapping");
-    }
-    let exe = std::env::current_exe().expect("the test binary's path");
+    let exe = std::env::var_os("BLAZE_TEST_CHILD").expect("the suite's child entry");
     for which in TRAPS {
         let (func, args) = trapping(which);
         let view = func.view();
@@ -941,7 +943,7 @@ fn traps_stop_with_sigtrap() {
         let reference = eval::run_in(func.view(), &vals, FUEL, Global).expect("the evaluator runs it");
         assert!(matches!(reference, Outcome::Trapped(_)), "{which}: the evaluator says {reference:?}");
         let mut child = Command::new(&exe)
-            .args(["--exact", "tests::traps_stop_with_sigtrap", "--test-threads=1"])
+            .env_remove(crate::probe_tests::PROBE_CHILD)
             .env(TRAP_CHILD, which)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
