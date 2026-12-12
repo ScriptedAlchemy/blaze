@@ -172,10 +172,8 @@ fn check_record<'a>(
     let mut scratch = Scratch::new(alloc);
     let text = scratch.identity(&dir)?;
     let failure = |error| LookupError::Record { key, error };
-    selected.check_identity(text, alloc).map_err(failure)?;
+    let (header, _) = selected.check_identity(text, alloc).map_err(failure)?;
     if let Some(output) = metadata.as_deref_mut() {
-        let header = NativeRequest::read_header(text).map_err(failure)?
-            .ok_or(dir.site.invalid("selected legacy module"))?;
         output.name.push_str(header.name);
         output.version.push_str(header.version);
     }

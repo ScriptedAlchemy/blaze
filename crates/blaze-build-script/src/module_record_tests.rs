@@ -99,7 +99,9 @@ fn only_the_current_compiler_receipt_holds_even_when_the_request_stands() {
     assert_eq!(hit.selection(), new.selection());
     assert_eq!(hit.receipt(), &current.facts);
     assert_eq!(hit.proof().rows(), current.facts.len());
-    hit.selection().check_identity(new.text(), alloc()).unwrap();
+    let (opened, reads) = hit.selection().check_identity(new.text(), alloc()).unwrap();
+    assert_eq!(opened, request);
+    assert_eq!(&reads, hit.receipt());
     assert_eq!(current.reads.get(), current.facts.len(), "no second replay on artifact open");
 }
 

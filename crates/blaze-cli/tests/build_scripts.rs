@@ -1,10 +1,6 @@
 //! `blaze check` runs a workspace member's build script as a `Script` task and its crate reads
 //! the run (decision D115; docs/plan/design/drive.md "Build scripts in the command").
 //!
-//! MOVE: /Volumes/Projects/blaze-int-1112-notes/staging/blaze-cli/tests/build_scripts.rs ->
-//! crates/blaze-cli/tests/build_scripts.rs (after the D115 batch: drive/proc-macro/cli d115-1,
-//! scope/world/cli d115-2, proc-macro/cli d115-4).
-//!
 //! The fixture is one member, `app`, with a `build.rs` and `src/main.rs`. Cargo's rule (The
 //! Cargo Book, "Build Scripts"): a package with a `build.rs` at its root runs it before
 //! building, and the script's `cargo::rustc-cfg=KEY` line "enables the given config option" for
@@ -26,17 +22,15 @@
 mod support;
 
 use core::fmt::Write as _;
-use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use blaze_build_script::module_record::{CheckoutRead, Digest};
+use blaze_build_script::safety::TargetKind;
 use support::fresh_home;
 
-/// One `blaze check` of the one small member; a hang is a bug (rule 18).
-const DEADLINE: Duration = Duration::from_secs(300);
-const REAP: Duration = Duration::from_secs(10);
+#[path = "support/native_module.rs"]
+mod native_module;
+use native_module::{assert_clean, engine_phases, inspect_revisions};
 
 const MAIN: &str = "#[cfg(from_script)]\nfn made() {}\n\nfn main() {\n    made();\n}\n";
 const BUILD: &str = "fn main() {\n    println!(\"cargo:rustc-cfg=from_script\");\n}\n";
@@ -99,46 +93,7 @@ fn run(dir: &Path, home: &Path, word: &str) -> (bool, String) {
 
 /// The pid also names this command's jobserver FIFO.
 fn run_with_args(dir: &Path, home: &Path, word: &str, args: &[&str]) -> (u32, bool, String) {
-    let said = dir.with_extension(word);
-    let file = File::create(&said).unwrap_or_else(|error| panic!("making {}: {error}", said.display()));
-    let file_err = file.try_clone().expect("the output file, twice");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
-        .arg(word)
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("CARGO_HOME", home.join(".cargo"))
-        .env("PWD", dir)
-        .env_remove("SDKROOT")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file))
-        .stderr(Stdio::from(file_err))
-        .spawn()
-        .expect("blaze starts");
-    let pid = child.id();
-    let started = Instant::now();
-    // Waiting for: `blaze check` of one member with a build script, at most DEADLINE.
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() > DEADLINE => {
-                let _ = child.kill();
-                let reaped = Instant::now();
-                // Waiting for: the killed child's exit, at most REAP.
-                while child.try_wait().ok().flatten().is_none() && reaped.elapsed() < REAP {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                panic!("`blaze {word}` in {} did not end within {DEADLINE:?} (rule 18)", dir.display());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("waiting for `blaze {word}` in {}: {error}", dir.display());
-            }
-        }
-    };
-    let text = std::fs::read_to_string(&said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()));
+    let (pid, status, text) = native_module::run(dir, home, word, args, &dir.with_extension(word));
     (pid, status.success(), text)
 }
 
@@ -150,10 +105,9 @@ fn a_scripts_cfg_reaches_a_cfg_item() {
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
     put_module(&home, &at.join("app"));
-    let (_, said) = check(&at, &home);
+    let (ok, said) = check(&at, &home);
+    assert_clean("script cfg", ok, &said);
     assert!(!said.contains("the build script of app"), "the script did not run:\n{said}");
-    // The status is not read: while the borrow check's findings stay notes, every check ends
-    // "incomplete: NOT checked: borrows" (`BORROWS_ARE_ERRORS`). The type check's own line is.
     assert!(
         said.contains("0 errors: blaze check") && !said.lines().any(|line| line.contains("`made`")),
         "the script's cfg did not reach #[cfg(from_script)]:\n{said}"
@@ -186,21 +140,6 @@ fn a_failed_script_is_a_finding_naming_it_and_its_unit() {
     println!("failed by name");
 }
 
-/// Each phase `engine-check` ran, from the profile it wrote in `dir` (engine_check.rs
-/// `profile_text`): (stage, wave, planned, entered).
-fn engine_phases(dir: &Path) -> Vec<(String, u32, u32, u32)> {
-    let at = dir.join(blaze_paths::checkout::PROFILE);
-    let text = std::fs::read_to_string(&at).unwrap_or_else(|error| panic!("reading {}: {error}", at.display()));
-    let mut lines = text.lines().skip_while(|line| !line.starts_with("engine phases")).skip(1);
-    let mut phases = Vec::new();
-    while let Some(line) = lines.next().filter(|line| line.starts_with("  ")) {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let number = |at: usize| words[at].trim_end_matches(':').parse::<u32>().unwrap_or_else(|_| panic!("a phase row's numbers: {line}"));
-        phases.push((words[0].to_owned(), number(1), number(2), number(3)));
-    }
-    phases
-}
-
 /// The `Scripts` stage of `engine-check` (end-state.md D157): the member's script runs as one
 /// `Script` task after its module's lookup, its crate's names read the run, and `engine-check`
 /// lists what `check` lists: nothing for `made()` (the script's cfg reached `#[cfg(from_script)]`).
@@ -218,8 +157,8 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
     put_module(&home, &at.join("app"));
-    let (_, said) = check(&at, &home);
-    // Not the status: every check ends "incomplete: NOT checked: borrows" for now.
+    let (ok, said) = check(&at, &home);
+    assert_clean("cold script check", ok, &said);
     assert!(said.contains("0 errors: blaze check") && !said.contains("not checked because"), "check of the fixture failed:\n{said}");
     assert!(!said.contains("runs no build script"), "the engine refused the build script:\n{said}");
     assert!(!said.contains("the build script of app"), "the script did not run:\n{said}");
@@ -234,53 +173,16 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
     assert_eq!(scripts, [(1, 1), (2, 1)], "one module lookup, then one run: {phases:?}");
     // The old name is the one command (2026-11-19, check_command.rs): over the stored answer it
     // lists what `check` listed and enters no phase.
-    let (_, again) = run(&at, &home, "engine-check");
+    let (ok, again) = run(&at, &home, "engine-check");
+    assert_clean("warm engine-check", ok, &again);
     assert!(again.contains("0 errors: blaze check") && !again.lines().any(|line| line.contains("`made`")), "`engine-check` is `check`'s old name: the same answer over the stored one:\n{again}");
     let rerun = engine_phases(&at);
     assert!(rerun.is_empty(), "`engine-check` after `check` (one command since 2026-11-19) enters no phase: {rerun:?}");
     println!("engine scripts: {phases:?}");
 }
 
-/// Read only the records actually published by this command. Both old and new
-/// revisions can stay in the store. The application diagnostic below independently
-/// tells us which revision the runner executed.
-fn inspect_revisions(home: &Path, mut visit: impl FnMut(Digest, &blaze_build_script::receipt::SealedReceipt<'_>)) {
-    use blaze_build_script::module_record::{NATIVE_SELECTION_BYTES, NativeSelection};
-    use blaze_build_script::receipt;
-
-    let alloc = blaze_own::testing::heap().alloc();
-    for entry in std::fs::read_dir(home.join(blaze_paths::home::BUILD_SCRIPT_MODULES)).unwrap() {
-        let dir = entry.unwrap().path();
-        let identity = std::fs::read_to_string(dir.join("identity")).unwrap();
-        let (prefix, footer) = identity.rsplit_once("\noutputs ").expect("sealed native identity");
-        let wire = blaze_hex::decode_lower_array::<NATIVE_SELECTION_BYTES>(footer.trim_end().as_bytes()).unwrap();
-        let selected = NativeSelection::decode(&wire).expect("native selection");
-        selected.check_identity(&identity, alloc).unwrap();
-        assert_eq!(dir.file_name().unwrap().to_str().unwrap(), selected.key().text());
-        let start = prefix.find(receipt::RECEIPT_FORMAT).expect("compiler reads");
-        let receipt = receipt::decode(&identity[start..prefix.len() + 1], receipt::DEFAULT_LIMITS, alloc).unwrap();
-        visit(selected.key(), &receipt);
-    }
-}
-
 fn script_revisions(home: &Path) -> Vec<(Digest, Digest)> {
-    use blaze_build_script::receipt::{Answer, Fact, Subject};
-    let mut revisions = Vec::new();
-    inspect_revisions(home, |key, receipt| {
-        let mut asset = None;
-        for row in receipt.rows() {
-            if let Subject::IncludeData { path, .. } = &row.subject {
-                assert_ne!(path.as_str(), "assets/unread.txt");
-                if path.as_str() == "assets/switch.txt" {
-                    let Fact::Content(Answer::Present(digest)) = row.fact else { panic!("missing asset answer") };
-                    asset = Some(digest);
-                }
-            }
-        }
-        revisions.push((asset.expect("body include missing from compiler receipt"), key));
-    });
-    revisions.sort_by(|a, b| a.0.text().cmp(b.0.text()));
-    revisions
+    native_module::include_revisions(home, TargetKind::BuildScript, "assets/switch.txt", "assets/unread.txt")
 }
 
 #[test]
@@ -310,6 +212,9 @@ fn main() { selected(); }
     let initial = coarse();
     let check_selection = |left: bool, warm: bool, args: &[&str]| {
         let (_, ok, said) = run_with_args(&ws, &home, "check", args);
+        if left {
+            assert_clean("included script input", ok, &said);
+        }
         assert!(!said.contains("NOT checked") && !said.contains("check is incomplete"), "{said}");
         assert_eq!(ok, left, "{said}");
         assert_eq!(said.lines().any(|line| line.contains("error[types]") && line.contains("selected_right")), !left, "{said}");
@@ -358,9 +263,9 @@ fn creating_a_previously_absent_module_candidate_wakes_the_script() {
     let initial = coarse();
     let clean = || {
         let (ok, said) = check(&ws, &home);
-        assert!(ok && !said.contains("NOT checked") && !said.contains("check is incomplete"), "{said}");
+        assert_clean("module candidate", ok, &said);
         let mut keys = Vec::new();
-        inspect_revisions(&home, |key, receipt| {
+        inspect_revisions(&home, TargetKind::BuildScript, |key, receipt| {
             for (path, expected) in [(flat, Answer::Absent), (nested, Answer::Present(Digest::checkout_file(source.as_bytes())))] {
                 assert!(receipt.rows().iter().any(|row| {
                     matches!(&row.subject, Subject::ModuleProbe(candidate) if candidate.as_str() == path)
@@ -394,21 +299,15 @@ fn engine_check_names_a_missing_script_module() {
     let base_ok = fresh_home("build_scripts_engine_self_compile", true);
     let (home_ok, at_ok) = (base_ok.join("home"), base_ok.join("ws"));
     workspace(&at_ok);
-    let (_, said_ok) = run(&at_ok, &home_ok, "engine-check");
+    let (ok, said_ok) = run(&at_ok, &home_ok, "engine-check");
+    assert_clean("empty script catalog", ok, &said_ok);
     assert!(
         said_ok.contains("0 errors: blaze check") && !said_ok.lines().any(|line| line.contains("`made`")),
         "self-compiled build.rs did not reach #[cfg(from_script)]:\n{said_ok}"
     );
-    let published = home_ok.join(blaze_paths::home::BUILD_SCRIPT_MODULES);
-    assert!(
-        std::fs::read_dir(&published)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .any(|e| e.path().join("script.bin").is_file()),
-        "expected self-compiled native build-script binary in {}",
-        published.display()
-    );
+    let mut published = Vec::new();
+    inspect_revisions(&home_ok, TargetKind::BuildScript, |key, _| published.push(key));
+    assert_eq!(published.len(), 1, "expected one self-compiled native build script: {said_ok}");
 
     // 2. Failure path: a broken build.rs fails MacroModule by name and holds `app` not checked.
     let base = fresh_home("build_scripts_engine_failed", true);
@@ -497,7 +396,8 @@ fn main() {
 }
 "#).unwrap();
 
-        let (pid, _, said) = run_with_args(&ws, &home, word, &["--workers", "16"]);
+        let (pid, ok, said) = run_with_args(&ws, &home, word, &["--workers", "16"]);
+        assert_clean("native jobserver", ok, &said);
         let area = store.join(blaze_build_script::outputs::FILE_AREA);
         let mut files = std::fs::read_dir(&area).unwrap_or_else(|e| panic!("{word}: {}: {e}\n{said}", area.display()));
         let report = files.next().unwrap_or_else(|| panic!("{word}: native probe produced no report\n{said}")).unwrap();

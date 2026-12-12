@@ -484,10 +484,14 @@ impl NativeSelection {
         Ok(())
     }
 
-    /// Re-open a selected record without replaying the command's checkout a second time.
-    pub fn check_identity<'a>(self, text: &str, alloc: Alloc<'a>) -> Result<(), NativeError<'a>> {
+    /// Return the request and reads authenticated by this selection. Opening a stored
+    /// identity does not replay the checkout or establish a current-input proof.
+    pub fn check_identity<'s, 'a>(
+        self, text: &'s str, alloc: Alloc<'a>,
+    ) -> Result<(NativeRequest<'s>, SealedReceipt<'a>), NativeError<'a>> {
         let record = open_native(self.key, text, alloc)?.ok_or(invalid("selected legacy native identity"))?;
-        self.check_artifacts(record.selection.artifacts)
+        self.check_artifacts(record.selection.artifacts)?;
+        Ok((record.request, record.receipt))
     }
 
     fn append_to(self, text: &mut AString<'_>) {

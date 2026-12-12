@@ -22,17 +22,15 @@
 
 mod support;
 
-use std::fs::{self, File};
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+#[path = "support/native_module.rs"]
+mod native_module;
 
+use std::fs;
+use std::path::Path;
+use blaze_build_script::module_record::Digest;
+use blaze_build_script::safety::TargetKind;
 use support::fresh_home;
 
-/// How long one `blaze check` of the two small members may take; a hang is a bug (rule 18).
-const DEADLINE: Duration = Duration::from_secs(300);
-/// How long the child killed at [`DEADLINE`] may take to be reaped (the kill is SIGKILL).
-const REAP: Duration = Duration::from_secs(10);
 /// The words of the finding this piece removes (blaze-scope resolve.rs `ExpandNote::NoDefinition`).
 const NO_DEFINITION: &str = "NoDefinition";
 
@@ -53,8 +51,7 @@ fn workspace(dir: &Path) {
     }
 }
 
-/// `blaze check` in `dir` with the home `home`: its standard output and error, together, through
-/// a file; waited for in a loop bounded by [`DEADLINE`].
+/// Require a complete check before examining its diagnostics.
 fn check(dir: &Path, home: &Path) -> String {
     let result = check_status(dir, home, "check");
     assert_complete_clean("check", &result);
@@ -71,40 +68,8 @@ fn check_status(dir: &Path, home: &Path, label: &str) -> (Option<i32>, String) {
 }
 
 fn check_with_output(dir: &Path, home: &Path, said: &Path, label: &str, args: &[&str]) -> (Option<i32>, String) {
-    let file = File::create(said).unwrap_or_else(|error| panic!("making {}: {error}", said.display()));
-    let file_err = file.try_clone().expect("the output file, twice");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
-        .arg("check")
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("CARGO_HOME", home.join(".cargo"))
-        .env("PWD", dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file))
-        .stderr(Stdio::from(file_err))
-        .spawn()
-        .expect("blaze starts");
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < DEADLINE => std::thread::sleep(Duration::from_millis(5)),
-            stopped => {
-                let killed = child.kill();
-                let reaping = Instant::now();
-                let reaped = loop {
-                    match child.try_wait() {
-                        Ok(None) if reaping.elapsed() < REAP => std::thread::sleep(Duration::from_millis(5)),
-                        result => break result,
-                    }
-                };
-                panic!("waiting for `blaze check` ({label}) in {} after {:?}: {stopped:?}, kill {killed:?}, reap {reaped:?}",
-                    dir.display(), started.elapsed());
-            }
-        }
-    };
-    let text = fs::read_to_string(said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()));
+    let (_, status, text) = native_module::run(dir, home, "check", args, said);
+    assert!(!text.is_empty(), "{label}: no check output ({status})");
     (status.code(), text)
 }
 
@@ -147,13 +112,7 @@ fn write_unrelated(dir: &Path, text: &str) {
 }
 
 fn assert_complete_clean(label: &str, (status, said): &(Option<i32>, String)) {
-    assert_eq!(*status, Some(0), "{label}: expected success, got {status:?}:\n{said}");
-    // include_str! outside the package can emit an include-outside-package warning.
-    let closing = said.lines().rev().find(|line| line.contains(": blaze check")).expect("missing check verdict");
-    assert!(closing.starts_with("0 errors:") || closing.starts_with("0 errors,"), "{label}: clean closing verdict:\n{said}");
-    assert!(!said.contains("check is incomplete"), "{label}: the check was incomplete:\n{said}");
-    let unchecked: Vec<&str> = said.lines().filter(|line| line.to_ascii_lowercase().contains("not checked")).collect();
-    assert!(unchecked.is_empty(), "{label}: an item/body was unchecked: {unchecked:?}\n{said}");
+    native_module::assert_clean(label, *status == Some(0), said);
     assert!(!said.contains(E0308), "{label}: the marker version should type check:\n{said}");
 }
 
@@ -197,13 +156,9 @@ fn a_body_call_of_a_fn_like_proc_macro_goes_to_the_runner() {
     assert!(!said.contains(NO_DEFINITION), "the body call was looked up as a source definition (NoDefinition):\n{said}");
     assert!(!said.contains("error[macro-call-failed]"), "the self-compiled native proc-macro failed to expand in body position:\n{said}");
     assert!(!said.contains("error[types]"), "type checking failed after expanding `mac::same!(1 + 2)`:\n{said}");
-    let modules_dir = user_home.join(blaze_paths::home::PROC_MACRO).join("modules");
-    let published: Vec<_> = std::fs::read_dir(&modules_dir)
-        .unwrap_or_else(|e| panic!("reading {}: {e}", modules_dir.display()))
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().join(blaze_proc_macro::module::NATIVE_MODULE_FILE).is_file())
-        .collect();
-    assert_eq!(published.len(), 1, "expected 1 self-compiled native proc-macro module in {}:\n{said}", modules_dir.display());
+    let mut published = Vec::new();
+    native_module::inspect_revisions(&user_home, TargetKind::ProcMacro, |key, _| published.push(key));
+    assert_eq!(published.len(), 1, "expected 1 self-compiled native proc-macro module:\n{said}");
 }
 
 #[test]
@@ -212,21 +167,54 @@ fn an_included_proc_macro_input_alone_changes_a_warm_body_call() {
     let ws = base.join("included");
     let home = base.join("home");
     causal_workspace(&ws);
+    let coarse = || blaze_proc_macro::module::package_files_digest_in(&ws.join("mac"), blaze_own::testing::heap().alloc())
+        .expect("macro package digest");
+    let initial = coarse();
+    let revisions = || {
+        assert_eq!(coarse(), initial, "the edit must leave the package digest unchanged");
+        native_module::include_revisions(&home, TargetKind::ProcMacro, "assets/marker.txt", "assets/unrelated.txt")
+    };
+    let assert_standing = || {
+        let phases = native_module::engine_phases(&ws);
+        assert!(!phases.iter().any(|(stage, _, _, entered)| stage == "Scripts" && *entered > 0),
+            "a standing module re-entered Scripts: {phases:?}");
+    };
 
     let cold = check_status(&ws, &home, "cold");
     assert_complete_clean("cold", &cold);
+    let first = revisions();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, Digest::checkout_file(MARKER_V1.as_bytes()));
 
     let warm = check_status(&ws, &home, "warm");
     assert_complete_clean("warm", &warm);
+    assert_standing();
+    assert_eq!(revisions(), first);
 
     write_unrelated(&ws, UNRELATED_V2);
     let unrelated = check_status(&ws, &home, "unrelated");
     assert_complete_clean("unrelated control", &unrelated);
+    assert_standing();
+    assert_eq!(revisions(), first);
 
     write_marker(&ws, MARKER_V2);
+    let (status, refusal) = check_with_output(&ws, &home, &base.join("ready.said"), "ready", &["--driver=ready"]);
+    assert!(status != Some(0) && refusal.contains("native module input changed"), "{refusal}");
+    assert_eq!(revisions(), first, "the refused command published a module");
     assert_caller_mismatch("included input", &check_status(&ws, &home, "changed"));
+    let second = revisions();
+    assert_eq!(second.len(), 2);
+    assert!(second.contains(&first[0]));
+    assert!(second.iter().any(|&(asset, key)| asset == Digest::checkout_file(MARKER_V2.as_bytes()) && key != first[0].1));
+    assert_caller_mismatch("warm changed input", &check_status(&ws, &home, "changed-warm"));
+    assert_standing();
+    assert_eq!(revisions(), second);
 
     write_marker(&ws, MARKER_V1);
-    let reverted = check_status(&ws, &home, "reverted");
+    let reverted = check_with_output(&ws, &home, &base.join("reverted.said"), "reverted", &["--driver=phases"]);
     assert_complete_clean("reverted", &reverted);
+    assert_eq!(revisions(), second, "reverting the include must reuse the original revision");
+    assert_complete_clean("warm revert", &check_status(&ws, &home, "reverted-warm"));
+    assert_standing();
+    assert_eq!(revisions(), second);
 }

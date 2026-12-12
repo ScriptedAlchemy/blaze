@@ -9,38 +9,17 @@
 //! ... like `mac::same!(..)`" from a crate that depends on it; Cargo's manifest says a path
 //! dependency is a package of this checkout, so its sources are the files under its folder.
 //!
-//! What blaze does with it (crates/blaze-cli/src/macros.rs): the `MacroModule` task gives
-//! `blaze_world::procs::identify` the member's folder from the layout's member directories, so
-//! the identity holds `files <sha256>` (`blaze_proc_macro::module::files_digest`: each file's
-//! path relative to the package and its bytes) and the module store is looked up under that
-//! key. This test's home has an empty module store, so the lookup ends in the one named line
-//! "mac 0.1.0: no compiled proc-macro module in .. (key <k>)": the module is built by the
-//! bootstrap builder (D52) from the same files under the same key.
-//!
-//! Checked: (1) no "a path macro crate whose folder was not given" (before the fix every member
-//! macro crate said it: macros.rs passed `|_| None` as the folder); (2) the same workspace at two
-//! different paths, under two homes, prints the same key (no machine path in it, rule 25);
-//! (3) one byte more in `mac/src/lib.rs` prints another key (the files are in it, rule 21).
-//!
-//! Expected (`--test member_macro_module`): "test blaze-cli: exit 0; 1 passed, 0 failed", the
-//! test printing "keyed: <64 hex> then <64 hex>".
-//! Control: with macros.rs's `list` passing `|_| None` again, it fails with "the folder of a
-//! member macro crate was not given".
+//! The check compiles the macro from an empty catalog. Each directory key must
+//! match its sealed compiler reads and the selected image. Relocating the same
+//! checkout preserves that key, while editing the macro source changes it.
 
 mod support;
+#[path = "support/native_module.rs"]
+mod native_module;
 
-use std::fs::File;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
+use blaze_build_script::safety::TargetKind;
 use support::fresh_home;
-
-/// How long one `blaze check` of the two small members may take; a hang is a bug (rule 18).
-const DEADLINE: Duration = Duration::from_secs(300);
-
-/// How long the child killed at [`DEADLINE`] may take to be reaped (the kill is SIGKILL).
-const REAP: Duration = Duration::from_secs(10);
 
 /// The words of the failure this piece removes (blaze-world procs.rs `PathWithoutFolder`).
 const NOT_GIVEN: &str = "a path macro crate whose folder was not given";
@@ -64,60 +43,18 @@ fn workspace(dir: &Path, lib: &str) {
     }
 }
 
-/// `blaze check` in `dir` with the home `home`: its standard output and error, together. Both
-/// go to files (no pipe can fill and stall the child); the child is waited for in a loop
-/// bounded by [`DEADLINE`], killed and reaped within [`REAP`] at it.
 fn check(dir: &Path, home: &Path) -> String {
-    let said = dir.with_extension("said");
-    let file = File::create(&said).unwrap_or_else(|error| panic!("making {}: {error}", said.display()));
-    let file_err = file.try_clone().expect("the output file, twice");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
-        .arg("check")
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("CARGO_HOME", home.join(".cargo"))
-        .env("PWD", dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(file))
-        .stderr(Stdio::from(file_err))
-        .spawn()
-        .expect("blaze starts");
-    let started = Instant::now();
-    // Waiting for: `blaze check` of pm-small's shape, at most DEADLINE.
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() > DEADLINE => {
-                let _ = child.kill();
-                let reaped = Instant::now();
-                // Waiting for: the killed child's exit, at most REAP.
-                while child.try_wait().ok().flatten().is_none() && reaped.elapsed() < REAP {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                panic!("`blaze check` in {} did not end within {DEADLINE:?} (rule 18)", dir.display());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("waiting for `blaze check` in {}: {error}", dir.display());
-            }
-        }
-    }
-    std::fs::read_to_string(&said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()))
+    let (_, status, text) = native_module::run(dir, home, "check", &[], &dir.with_extension("said"));
+    native_module::assert_clean("member macro", status.success(), &text);
+    text
 }
 
 /// The published module key(s) under `<home>/.blaze/proc-macro/modules` (64 hex chars each).
 fn published_keys(home: &Path, said: &str, at: &Path) -> Vec<String> {
     assert!(!said.contains(NOT_GIVEN), "the folder of a member macro crate was not given ({}):\n{said}", at.display());
     assert!(!said.contains("error[macro-call-failed]"), "the self-compiled native proc-macro failed ({}):\n{said}", at.display());
-    let dir = home.join(blaze_paths::home::PROC_MACRO).join("modules");
-    let mut keys: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|error| panic!("reading {} after check ({}): {error}\n{said}", dir.display(), at.display()))
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().join(blaze_proc_macro::module::NATIVE_MODULE_FILE).is_file())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
+    let mut keys = Vec::new();
+    native_module::inspect_revisions(home, TargetKind::ProcMacro, |key, _| keys.push(key.text().to_owned()));
     keys.sort();
     for k in &keys {
         assert_eq!(k.len(), 64, "a module key is a SHA-256 in hex: {k}");
@@ -160,6 +97,8 @@ fn an_edit_of_a_member_macro_crate_moves_its_module_lookup() {
     // Second check with unchanged files reuses the published module without compiling a new key.
     let keys1_again = published_keys(&home, &check(&at, &home), &at);
     assert_eq!(keys1_again, vec![k1.clone()], "unchanged files reuse the cached module");
+    let phases = native_module::engine_phases(&at);
+    assert!(phases.is_empty(), "unchanged member re-entered the engine: {phases:?}");
     // Editing one byte of `mac/src/lib.rs` moves the module key and self-compiles a second module.
     std::fs::write(at.join("mac/src/lib.rs"), format!("{LIB}\n")).expect("the edit of mac/src/lib.rs");
     let keys2 = published_keys(&home, &check(&at, &home), &at);
