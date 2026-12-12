@@ -5,7 +5,8 @@
 //! table; `R_AARCH64_RELATIVE` 1027, `R_AARCH64_GLOB_DAT` 1025, `R_AARCH64_ABS64` 257), and
 //! glibc's `<elf.h>` for the GNU program headers and `DT_FLAGS_1`.
 //!
-//! The file has no section headers: a loader reads program headers only.
+//! Loaders use the program headers. Section headers also describe exported definitions,
+//! the shared object's dynamic tables, custom sections and compiler provenance.
 //!
 //! | load | holds | protection |
 //! |---|---|---|
@@ -179,6 +180,7 @@ pub(crate) const DT_RELASZ: u64 = 8;
 pub(crate) const DT_RELAENT: u64 = 9;
 pub(crate) const DT_STRSZ: u64 = 10;
 pub(crate) const DT_SYMENT: u64 = 11;
+const DT_INIT: u64 = 12;
 const DT_SONAME: u64 = 14;
 const DT_DEBUG: u64 = 21;
 const DT_INIT_ARRAY: u64 = 25;
@@ -221,20 +223,65 @@ const STT_FUNC: u8 = 2;
 const SHDR: u64 = 64;
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHT_HASH: u32 = 5;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_NOBITS: u32 = 8;
+const SHT_DYNSYM: u32 = 11;
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
+const SHF_EXECINSTR: u64 = 0x4;
 const SHF_MERGE: u64 = 0x10;
 const SHF_STRINGS: u64 = 0x20;
 const SHSTRTAB: &[u8] = b"\0.comment\0.shstrtab\0";
 const SHSTR_COMMENT_OFF: u32 = 1;
 const SHSTR_SHSTRTAB_OFF: u32 = 10;
 
+// Directly after section zero. .comment and .shstrtab precede custom sections.
+const DSO_SECTIONS: [&str; 9] = [
+    ".text", ".dynamic", ".dynsym", ".dynstr", ".hash", ".rela.dyn", ".data.rel.ro", ".data", ".bss",
+];
+const DYNSYM: u32 = 3;
+const DYNSTR: u32 = 4;
+
 /// One resolved symbol exported by an ELF `ET_DYN` shared library (unprefixed C name, sorted & unique).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ElfExport<'n> {
     pub name: &'n str,
     pub at: u64,
-    pub is_func: bool,
+    /// Code length for functions. Statics and vtables are STT_OBJECT.
+    pub function_len: Option<u64>,
+}
+
+fn definition_section(laid: &Laid<'_, '_>, exp: &ElfExport<'_>) -> Result<u16, ExportError> {
+    if exp.function_len.is_some() {
+        return Ok(1);
+    }
+    let at = exp.at;
+    if (laid.got_at..laid.regular_const_end).contains(&at) {
+        return Ok(7);
+    }
+    if (laid.data_at..laid.regular_data_end).contains(&at) {
+        return Ok(8);
+    }
+    if (laid.zero_at..laid.zero_at + laid.zero_len).contains(&at) {
+        return Ok(9);
+    }
+    if let Some(index) = laid.placed_sections.iter().position(|s| at >= s.at && at - s.at < s.len) {
+        let section = 3 + DSO_SECTIONS.len() + index;
+        return u16::try_from(section).map_err(|_| ExportError::TooLarge { what: "st_shndx", len: section as u64 });
+    }
+    // An exported zero-size static may lie exactly at a region's end.
+    if at == laid.regular_const_end {
+        return Ok(7);
+    }
+    if at == laid.regular_data_end {
+        return Ok(8);
+    }
+    if at == laid.zero_at + laid.zero_len {
+        return Ok(9);
+    }
+    Err(ExportError::Remeasured { what: "the section of an exported static", measured: 1, written: 0 })
 }
 
 enum ElfKind<'e> {
@@ -260,15 +307,18 @@ fn elf_sysv_hash(name: &[u8]) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shdr(out: &mut Vec<u8>, name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, align: u64, entsize: u64) using alloc: Alloc<'_> {
+fn shdr(
+    out: &mut Vec<u8>, name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64,
+    link: u32, info: u32, align: u64, entsize: u64,
+) using alloc: Alloc<'_> {
     bytes::u32(out, name);
     bytes::u32(out, kind);
     bytes::u64(out, flags);
     bytes::u64(out, addr);
     bytes::u64(out, offset);
     bytes::u64(out, size);
-    bytes::u32(out, 0); // sh_link
-    bytes::u32(out, 0); // sh_info
+    bytes::u32(out, link);
+    bytes::u32(out, info);
     bytes::u64(out, align);
     bytes::u64(out, entsize);
 }
@@ -301,6 +351,16 @@ pub fn plan_for_arch(arch: ElfArch, native_libraries: Option<&[String]>, has_ini
     let init_entries = if has_inits { 2u64 } else { 0u64 };
     let dyn_count = DYN_COUNT + extra_libs + init_entries;
     Plan { page: arch.page(), text_at: TEXT_AT, const_head: dyn_count * 16 }
+}
+
+/// DT_SONAME takes the executable's DT_DEBUG slot. TLS adds DT_INIT,
+/// independent of the number of entries in the remaining constructor array.
+pub(crate) fn plan_dylib(arch: ElfArch, libraries: Option<&[String]>, has_array: bool, has_tls: bool) -> Plan {
+    let mut plan = plan_for_arch(arch, libraries, has_array);
+    if has_tls {
+        plan.const_head += 16;
+    }
+    plan
 }
 
 /// Computes the thread-pointer-relative byte offset of Rust's 8-byte `ROOT` pointer in the
@@ -613,9 +673,12 @@ fn write_image_par<R: ExportRunner>(
         ElfKind::Executable => &[],
         ElfKind::Dylib { exports, .. } => exports,
     };
-    // Program imports defined by the native image — or ELF linker-synthesized symbols such as
-    // `__dso_handle` (vaddr 0) and `__start_<sec>`/`__stop_<sec>` (`linkme` distributed slices) —
-    // become `R_AARCH64_RELATIVE` and leave `.dynsym`.
+    // Native definitions and linker-provided symbols such as __dso_handle
+    // and section bounds use relative relocations and leave .dynsym.
+    let platform = match arch {
+        ElfArch::Aarch64 => Platform::LinuxArm64,
+        ElfArch::X86_64 => Platform::LinuxX86_64,
+    };
     let direct = |import: u32| -> Option<u64> {
         if let Some(at) = native.and_then(|m| {
             m.direct
@@ -628,7 +691,7 @@ fn write_image_par<R: ExportRunner>(
         usize::try_from(import)
             .ok()
             .and_then(|imp_idx| laid.imports.get(imp_idx))
-            .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::LinuxArm64, is_dylib, imp.name))
+            .and_then(|imp| laid.resolve_synthetic(platform, is_dylib, imp.name))
     };
     let mut kept = LinearGuard::new(Vec::<u32>::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
     let mut row_of = LinearGuard::new(Vec::<u32>::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
@@ -729,13 +792,13 @@ fn write_image_par<R: ExportRunner>(
     }
     let export_sym_base = 1usize + kept.len() + native.map_or(0, |m| m.imports.len());
     for exp in exports {
-        let sym_kind = if exp.is_func { STT_FUNC } else { STT_OBJECT };
+        let sym_kind = if exp.function_len.is_some() { STT_FUNC } else { STT_OBJECT };
         bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
         bytes::u8(&mut meta, (STB_GLOBAL << 4) | sym_kind);
         bytes::u8(&mut meta, 0); // STV_DEFAULT
-        bytes::u16(&mut meta, 1); // non-zero defined section index (relocated by DSO load base)
+        bytes::u16(&mut meta, definition_section(laid, exp)?);
         bytes::u64(&mut meta, exp.at);
-        bytes::u64(&mut meta, 0);
+        bytes::u64(&mut meta, exp.function_len.unwrap_or(0));
         dynstr.extend_from_slice(exp.name.as_bytes());
         dynstr.push(0);
     }
@@ -944,22 +1007,39 @@ fn write_image_par<R: ExportRunner>(
             cur_rela += 24;
         }
     }
+    // A DSO's static TLS offset is known only once the loader places this
+    // module. Symbol zero selects this module, with ROOT after any C TLS.
+    // Keep this symbolic relocation after the entire DT_RELACOUNT prefix.
+    let rust_root = if is_dylib && let Some(desc) = laid.tls_desc_at {
+        let root = u64::try_from(blaze_code::tls::DESC_ROOT).ok()
+            .and_then(|off| desc.checked_add(off))
+            .ok_or(ExportError::TooLarge { what: "the TLS descriptor root", len: desc })?;
+        let template_offset = native.and_then(|m| m.tls).map_or(0, |t| up(t.memsz, 8));
+        bytes::u64(&mut meta, root);
+        bytes::u64(&mut meta, rel_tls_tprel);
+        bytes::u64(&mut meta, template_offset);
+        Some(root)
+    } else {
+        None
+    };
     let rela_len = u64_of(meta.len(), "meta offset")? - rela_at;
 
     // Single `PT_TLS` combining optional native C TLS (`[0, c_memsz)`) and optional Rust
     // `Space::Tls` 8-byte zero-initialized `ROOT` at `up(c_memsz, 8)`.
-    let tls_phdr = match (laid.has_tls, native.and_then(|m| m.tls.map(|t| (m, t)))) {
+    // Only an executable reserves a second slot for a hosted JIT.
+    let root_memsz = if is_dylib { 8 } else { TLS_ROOT_MEMSZ };
+    let tls_phdr = match (laid.tls_desc_at.is_some(), native.and_then(|m| m.tls.map(|t| (m, t)))) {
         (false, None) => None,
         (true, None) => Some(TlsPhdr {
             offset: laid.data_at,
             vaddr: laid.data_at,
             filesz: 0,
-            memsz: TLS_ROOT_MEMSZ,
+            memsz: root_memsz,
             align: TLS_ROOT_ALIGN,
         }),
         (has_rust_tls, Some((m, c_tls))) => {
             let align = if has_rust_tls { c_tls.align.max(TLS_ROOT_ALIGN) } else { c_tls.align };
-            let memsz = if has_rust_tls { up(c_tls.memsz, 8) + TLS_ROOT_MEMSZ } else { c_tls.memsz };
+            let memsz = if has_rust_tls { up(c_tls.memsz, 8) + root_memsz } else { c_tls.memsz };
             let filesz = c_tls.filesz;
             let (offset, vaddr) = if filesz == 0 {
                 (native_file + native_code_len, m.data_at)
@@ -987,17 +1067,26 @@ fn write_image_par<R: ExportRunner>(
     if meta_at + meta_len > 1 << 32 {
         return Err(ExportError::TooLarge { what: "the image's 4 GiB", len: meta_at + meta_len });
     }
-    // Non-alloc `.comment` section (compiler provenance stamp) + `.shstrtab` + section headers
-    // (null, `.comment`, `.shstrtab`, followed by any custom `#[link_section]` headers).
+    // Keep the provenance and custom sections on both products. A library
+    // also needs real definitions for every nonzero dynamic symbol index.
     let mut shstrtab = LinearGuard::new(Vec::<u8>::with_capacity(SHSTRTAB.len()), move |v| v.drop_with(alloc));
     shstrtab.extend_from_slice(SHSTRTAB);
+    let mut dso_names = [0u32; DSO_SECTIONS.len()];
+    if is_dylib {
+        for (offset, name) in dso_names.iter_mut().zip(DSO_SECTIONS.iter()) {
+            *offset = u32_of(shstrtab.len(), ".shstrtab offset")?;
+            shstrtab.extend_from_slice(name.as_bytes());
+            shstrtab.push(0);
+        }
+    }
     let mut custom_shname = LinearGuard::new(Vec::<u32>::with_capacity(laid.placed_sections.len()), move |v| v.drop_with(alloc));
     for sec in laid.placed_sections.iter() {
         custom_shname.push(u32_of(shstrtab.len(), ".shstrtab offset")?);
         shstrtab.extend_from_slice(sec.section.as_bytes());
         shstrtab.push(0);
     }
-    let shnum = 3u64.saturating_add(u64_of(laid.placed_sections.len(), "custom ELF sections")?);
+    let shstrndx = if is_dylib { 2 + DSO_SECTIONS.len() as u16 } else { 2 };
+    let shnum = u64::from(shstrndx) + 1 + u64_of(laid.placed_sections.len(), "custom ELF sections")?;
     let shnum16 = u16::try_from(shnum).map_err(|_| ExportError::TooLarge { what: "e_shnum", len: shnum })?;
     let comment_off = meta_off + meta_len;
     let comment_len = u64_of(producer.len().saturating_add(1), ".comment length")?;
@@ -1017,15 +1106,27 @@ fn write_image_par<R: ExportRunner>(
     if let Some(at) = soname_at {
         dyn_entries.push((DT_SONAME, u64::from(at)));
     }
-    let elf_inits = match laid.inits {
-        Some((vaddr, len)) => Some((vaddr, len)),
-        None => native.and_then(|m| m.inits).map(|i| (i.vaddr, i.len)),
+    let elf_inits = if rust_root.is_some() {
+        // Layout puts the TLS initializer first. Run it exactly once, before
+        // bootstrap, Rust and native constructors, even in a mixed image.
+        let Some((slot, len)) = laid.inits.filter(|&(_, len)| len >= 8) else {
+            return Err(ExportError::Remeasured { what: "the Rust TLS initializer slot", measured: 1, written: 0 });
+        };
+        let target = laid.fixups.binary_search_by_key(&slot, |fix| fix.at).ok()
+            .and_then(|i| laid.fixups.get(i));
+        let Some(FixTo::Rebase { target }) = target.map(|fix| fix.to) else {
+            return Err(ExportError::Remeasured { what: "the Rust TLS initializer relocation", measured: 1, written: 0 });
+        };
+        dyn_entries.push((DT_INIT, target));
+        (len > 8).then_some((slot + 8, len - 8))
+    } else {
+        laid.inits.or_else(|| native.and_then(|m| m.inits).map(|i| (i.vaddr, i.len)))
     };
     if let Some((vaddr, len)) = elf_inits {
         dyn_entries.push((DT_INIT_ARRAY, vaddr));
         dyn_entries.push((DT_INIT_ARRAYSZ, len));
     }
-    let dt_flags = if native.is_some_and(|m| m.static_tls) || (is_dylib && laid.has_tls) {
+    let dt_flags = if native.is_some_and(|m| m.static_tls) || rust_root.is_some() {
         DF_BIND_NOW | DF_STATIC_TLS
     } else {
         DF_BIND_NOW
@@ -1081,8 +1182,8 @@ fn write_image_par<R: ExportRunner>(
     bytes::u16(out, 56); // e_phentsize
     bytes::u16(out, phnum16);
     bytes::u16(out, 64); // e_shentsize
-    bytes::u16(out, shnum16); // e_shnum (null, .comment, .shstrtab, plus custom sections)
-    bytes::u16(out, 2); // e_shstrndx (.shstrtab)
+    bytes::u16(out, shnum16);
+    bytes::u16(out, shstrndx);
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
     if !is_dylib {
         let interp_len = u64_of(interp.len(), "PT_INTERP")? + 1;
@@ -1187,6 +1288,9 @@ fn write_image_par<R: ExportRunner>(
             parallel_copy(runner, &laid.data, dst);
         }
     }
+    if let Some(root) = rust_root {
+        bytes::set64(out, usize_of(root, "the TLS descriptor root")?, 0);
+    }
     if let Some(m) = native {
         let native_file_usize = usize_of(native_file, "native_file")?;
         if !m.bytes.is_empty()
@@ -1222,12 +1326,29 @@ fn write_image_par<R: ExportRunner>(
         dst.copy_from_slice(&shstrtab);
     }
     // Append section headers at `shoff`.
-    shdr(out, 0, 0, 0, 0, 0, 0, 0, 0);
-    shdr(out, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, 0, comment_off, comment_len, 1, 1);
-    shdr(out, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 1, 0);
+    shdr(out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    if is_dylib {
+        let [text, dynamic, dynsym, dynstr_name, hash, rela, relro, data, bss] = dso_names;
+        let rw = SHF_ALLOC | SHF_WRITE;
+        let hash_len = 4 * (2 + u64::from(nbucket) + u64::from(nsyms));
+        shdr(out, text, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
+            laid.text_at, laid.text_at, laid.text_len_bytes(), 0, 0, 16, 0);
+        shdr(out, dynamic, SHT_DYNAMIC, rw, laid.const_at, laid.const_at, dyn_bytes, DYNSTR, 0, 8, 16);
+        shdr(out, dynsym, SHT_DYNSYM, SHF_ALLOC,
+            meta_at + dynsym_at, meta_off + dynsym_at, dynstr_at - dynsym_at, DYNSTR, 1, 8, 24);
+        shdr(out, dynstr_name, SHT_STRTAB, SHF_ALLOC,
+            meta_at + dynstr_at, meta_off + dynstr_at, u64_of(dynstr.len(), ".dynstr size")?, 0, 0, 1, 0);
+        shdr(out, hash, SHT_HASH, SHF_ALLOC, meta_at + hash_at, meta_off + hash_at, hash_len, DYNSYM, 0, 4, 4);
+        shdr(out, rela, SHT_RELA, SHF_ALLOC, meta_at + rela_at, meta_off + rela_at, rela_len, DYNSYM, 0, 8, 24);
+        shdr(out, relro, SHT_PROGBITS, rw, laid.got_at, laid.got_at, laid.regular_const_end - laid.got_at, 0, 0, 8, 0);
+        shdr(out, data, SHT_PROGBITS, rw, laid.data_at, laid.data_at, laid.regular_data_end - laid.data_at, 0, 0, 8, 0);
+        shdr(out, bss, SHT_NOBITS, rw, laid.zero_at, laid.zero_at, laid.zero_len, 0, 0, 1, 0);
+    }
+    shdr(out, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, 0, comment_off, comment_len, 0, 0, 1, 1);
+    shdr(out, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 0, 0, 1, 0);
     for (sec, &name_off) in laid.placed_sections.iter().zip(custom_shname.iter()) {
         let flags = SHF_ALLOC | if sec.writable { SHF_WRITE } else { 0 };
-        shdr(out, name_off, SHT_PROGBITS, flags, sec.at, sec.at, sec.len, u64::from(sec.align), 0);
+        shdr(out, name_off, SHT_PROGBITS, flags, sec.at, sec.at, sec.len, 0, 0, u64::from(sec.align), 0);
     }
     let written_total = u64_of(out.len(), "ELF output length")?;
     if written_total != total_file_len {

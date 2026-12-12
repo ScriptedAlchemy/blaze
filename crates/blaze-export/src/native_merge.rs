@@ -423,8 +423,10 @@ fn resolve_direct(
     let mut direct = LinearGuard::new(Vec::new(), |v| v.free());
     let mut mangled = LinearGuard::new(Vec::new(), |v| v.free());
     for (k, import) in laid.imports.iter().enumerate() {
-        if add_underscore && laid.entry == 0 && import.is_dso_handle() {
-            direct.push((u32_of_usize(k, "a program import row")?, 0));
+        if laid.entry == 0 && import.name == "__dso_handle" {
+            let index = u32_of_usize(k, "a program import row")?;
+            let at = if add_underscore { 0 } else { laid.got_at + 8 * u64::from(index) };
+            direct.push((index, at));
             continue;
         }
         let needle: &[u8] = if add_underscore {
@@ -662,6 +664,7 @@ pub fn merge_elf<'i>(
     let words_reg = region(Region::Words)?;
     let mut relative = LinearGuard::new(Vec::with_capacity(image.fixups.len() + image.words.len()), |v| v.free());
     let mut other = LinearGuard::new(Vec::new(), |v| v.free());
+    let dso_handle = if laid.entry == 0 { laid.elf_dso_handle().unwrap_or(0) } else { 0 };
     for f in image.fixups.iter() {
         if !f.at.is_multiple_of(8) || f.at < got_at || f.at + 8 > init_end {
             return Err(MergeError::Shape { what: "a fixup outside writable file bytes, or not 8-aligned", at: f.at });
@@ -673,9 +676,9 @@ pub fn merge_elf<'i>(
                     .ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: address.get() + shift })?;
                 relative.push((target_at, moved.tagged(high8)));
             }
-            // The enclosing executable's ELF header stays at vaddr 0 (matching `elf.rs`'s
-            // `__dso_handle`), distinct from an ordinary zero-valued `Rebase` which moves by `shift`.
-            NativeFix::DsoHandle => relative.push((target_at, 0)),
+            // Use the same identity as the program. Executables and native-only
+            // images use their ELF header. Ordinary zero rebases still move.
+            NativeFix::DsoHandle => relative.push((target_at, dso_handle)),
             NativeFix::Import { index, addend } => {
                 let idx = usize::try_from(index).map_err(|_| MergeError::TooLarge { what: "an import index of the native image", len: u64::from(index) })?;
                 if idx >= image.imports.len() {
@@ -909,7 +912,7 @@ mod tests {
             tables_room: 0x8000 - START,
             inits: None,
             native_inits_at: None,
-            has_tls: false,
+            tls_desc_at: None,
             tls_count: 0,
             veneers: 0,
         }

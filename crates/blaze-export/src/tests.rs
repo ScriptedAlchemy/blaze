@@ -578,7 +578,7 @@ fn rust_tls_macho_and_elf_layout_and_determinism() {
             InitPlan::default(),
         )
         .unwrap();
-        assert!(laid.has_tls);
+        assert!(laid.tls_desc_at.is_some());
         assert_eq!(laid.tls_count, 3);
         let m = laid.entry;
         let at = |pc: u64| read32(&laid.text, pc - laid.text_at);

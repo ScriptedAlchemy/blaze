@@ -244,9 +244,9 @@ pub struct Laid<'a, 'r> {
     /// When `Some(at)`, the image offset inside `inits` reserved for `native_merge::merge_elf` to
     /// redirect native C `Region::Inits` relocations into the single ELF `DT_INIT_ARRAY`.
     pub native_inits_at: Option<u64>,
-    /// Whether the program has a Rust thread-local runtime (`TlsRuntime`): Linux emits `PT_TLS`
-    /// for the per-thread `ROOT` slot.
-    pub has_tls: bool,
+    /// The Rust TLS descriptor, when present. A shared object's loader writes
+    /// the thread-pointer-relative offset of its ROOT slot into this descriptor.
+    pub tls_desc_at: Option<u64>,
     /// Number of Rust thread-local statics (`Space::Tls`) laid out in `DESC.vars`.
     pub tls_count: u32,
     /// Number of synthesized 16-byte AArch64 `> 128 MiB` range-extension veneers emitted in
@@ -302,6 +302,14 @@ impl Laid<'_, '_> {
             .map(|p| p.at)
     }
 
+    /// The ELF shared object's imported __dso_handle has a private GOT cell.
+    /// Relocating that cell to itself gives both Rust and merged native code
+    /// the same address for the symbol and for its pointer value.
+    pub(crate) fn elf_dso_handle(&self) -> Option<u64> {
+        let index = self.imports.iter().position(|imp| imp.name == "__dso_handle")?;
+        Some(self.got_at + 8 * usize_to_u64(index))
+    }
+
     /// Resolves a linker-synthesized symbol (`__dso_handle`, ELF `__start_<sec>` / `__stop_<sec>`,
     /// Mach-O `section$start$<SEG>$<SEC>` / `section$end$<SEG>$<SEC>` / `segment$...` /
     /// `__mh_*_header`) to its image offset in `self`, or `None` for an ordinary external symbol.
@@ -315,6 +323,7 @@ impl Laid<'_, '_> {
         };
         let syn = synthetic::of_unmangled(native_platform, name.as_bytes())?;
         match syn {
+            Synthetic::DsoHandle if is_dylib && platform != Platform::MacosArm64 => self.elf_dso_handle(),
             Synthetic::DsoHandle => Some(0),
             Synthetic::DylibHeader => is_dylib.then_some(0),
             Synthetic::OtherHeader { kind } => (!is_dylib && kind == "an executable").then_some(0),
@@ -656,16 +665,16 @@ fn find_data(data: &[Data<'_>], by_target: &[u32], target: Target) -> Option<usi
 pub(crate) struct TlsPlan {
     /// The `Space::Static` symbol of the 40-byte `Desc` synthesized in writable data.
     pub descriptor: Symbol,
-    /// Initial value of `DESC.root`: `0` on macOS (written by `tls_init` at startup as
-    /// `key * 8`); `TLS_ROOT_OFFSET | ROOT_OWN` on Linux (`PT_TLS` static TLS slot).
+    /// Linux executables store `TLS_ROOT_OFFSET | ROOT_OWN`. macOS and
+    /// Linux shared libraries start at zero until loader initialization.
     pub initial_root: u64,
 }
 
 /// Initializer table and custom section layout inputs for [`lay_out_const_and_data`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InitPlan<'a, 'r> {
-    /// On macOS, the `tls_init` function symbol placed first in `__DATA_CONST,__mod_init_func`.
-    /// `None` on Linux (where the start wrapper calls `tls_init` directly).
+    /// First loader initializer on macOS and in Linux shared libraries.
+    /// Linux executable wrappers call `tls_init` directly.
     pub tls_init_fn: Option<Symbol>,
     /// Optional exporter-reserved bootstrap initializer function placed immediately after
     /// `tls_init_fn` (slot 0 on Linux and on macOS without TLS), strictly ahead of every user
@@ -1486,7 +1495,7 @@ impl<'r> ConstAndData<'r> {
         home: &[u64],
         data: &[Data<'r>],
         by_target: &[u32],
-        entry_member: usize,
+        entry_member: Option<usize>,
         plan: Plan,
         tail: u64,
         text: CapVec<u8>,
@@ -1560,7 +1569,7 @@ impl<'r> ConstAndData<'r> {
         }
         let additional_fixups = est_fixups.saturating_sub(fixups.len());
         fixups.reserve(additional_fixups);
-        // Emit `__mod_init_func` rebase (macOS TLS startup initializer).
+        // The loader runs the TLS initializer before all other constructors.
         if let (Some(at), Some(init_sym)) = (tls_init_at, tls_init_fn)
             && let Some(target) = home_of(Target { space: Space::Func, symbol: init_sym })
         {
@@ -1667,9 +1676,8 @@ impl<'r> ConstAndData<'r> {
         }
         fixups.sort_unstable_by_key(|f| f.at);
 
-        let entry_at = home[entry_member];
+        let entry_at = entry_member.map_or(0, |index| home[index]);
         let tls_count = u32::try_from(tls_targets.len()).unwrap_or(u32::MAX);
-        let has_tls = tls_desc.is_some();
         let placed_member = CapVec::from_slice(order);
         let mut placed_data = CapVec::with_capacity(by_target.len().saturating_add(usize::from(tls_desc.is_some())));
         for &d in by_target.iter() {
@@ -1713,7 +1721,7 @@ impl<'r> ConstAndData<'r> {
             tables_room: tail,
             inits,
             native_inits_at,
-            has_tls,
+            tls_desc_at: tls_desc.map(|(_, at)| at),
             tls_count,
             veneers: 0,
         };
@@ -4308,6 +4316,13 @@ fn plan_a64_veneers(
     Ok(final_cursor)
 }
 
+/// A library may start the ordering walk at an exported function, but the
+/// loader never enters it. Empty and data-only libraries need no function.
+pub(crate) enum LayoutEntry {
+    Executable(Symbol),
+    Library { first: Option<Symbol> },
+}
+
 /// `mold`-style parallel layout planner: runs parallel BOLT ordering, 256-way parallel radix ICF
 /// folding, 2-pass parallel prefix-sum offset assignment, const/data/fixup layout, and returns
 /// `(Laid, TextEmitPlan)` WITHOUT allocating or touching the `__text` byte buffer yet so Mach-O
@@ -4317,7 +4332,7 @@ fn plan_a64_veneers(
 pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     members: &[Member<'r>],
     data: &[Data<'r>],
-    entry: Symbol,
+    entry: LayoutEntry,
     profile: Option<Profile<'_>>,
     plan: Plan,
     tail: u64,
@@ -4347,11 +4362,20 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         }
     }
     let by_target = LinearGuard::new(check_data(data, tls_plan.map(|t| t.descriptor), page)?, move |v| v.drop_with(alloc));
-    let Some(entry_member) = find_member(members, &by_symbol, entry) else {
-        return Err(ExportError::NoEntry { symbol: entry });
+    let (first, executable) = match entry {
+        LayoutEntry::Executable(symbol) => (Some(symbol), true),
+        LayoutEntry::Library { first } => (first, false),
     };
+    let first_member = match first {
+        Some(symbol) => Some(find_member(members, &by_symbol, symbol).ok_or(ExportError::NoEntry { symbol })?),
+        None => None,
+    };
+    let entry_member = first_member.filter(|_| executable);
     let order = LinearGuard::new(
-        bolt_order_members(members, &by_symbol, entry_member, profile, page, is_x86_64, runner),
+        match first_member {
+            Some(index) => bolt_order_members(members, &by_symbol, index, profile, page, is_x86_64, runner),
+            None => CapVec::new(),
+        },
         move |v| v.drop_with(alloc),
     );
     times.order_ns = runner.now_ns().saturating_sub(t_order);
@@ -4718,7 +4742,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     with_brand(|brand| {
         let balloc = BrandedAlloc::new(alloc, brand);
         let (laid, text_plan) = lay_out_plan_par(
-            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, false, &balloc, runner, times,
+            members, data, LayoutEntry::Executable(entry), profile, plan, tail, tls_plan, init_plan, is_x86_64, false, &balloc, runner, times,
         )?;
         let laid = LinearGuard::new(laid, move |v| { with alloc = alloc { v.free(); } });
         let text_plan = LinearGuard::new(text_plan, move |v| { with alloc = alloc { v.free(); } });
@@ -5094,7 +5118,7 @@ fn hash_non_text_laid(laid: &Laid<'_, '_>, aux_digest: [u8; 32]) -> [u8; 32] {
             h.update(&[0]);
         }
     }
-    h.update(&[u8::from(laid.has_tls)]);
+    h.update(&[u8::from(laid.tls_desc_at.is_some())]);
     h.update(&laid.tls_count.to_le_bytes());
     h.update(&u64::try_from(laid.imports.len()).unwrap_or(u64::MAX).to_le_bytes());
     for imp in laid.imports.iter() {

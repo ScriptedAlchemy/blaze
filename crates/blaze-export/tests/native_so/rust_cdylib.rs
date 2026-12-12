@@ -4,16 +4,14 @@
 //! glibc's `<elf.h>` program/dynamic tags, and the AArch64 ABI relocation numbers.
 
 use super::{alloc, cstr, u16_at, u32_at, u64_at};
-use blaze_code::record::Symbol;
-use blaze_export::eh_out::EhSections;
-use blaze_export::elf;
-use blaze_export::input::{CExport, Platform};
-use blaze_export::layout::{FixTo, Fixup, Import, Laid, Placed};
+use blaze_code::record::{Space, Symbol, Target};
+use blaze_export::{
+    Data, DataPlace, DataWord, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier,
+    TlsRuntime, export_records_dylib,
+};
 use blaze_own::{AVec, Vec};
+use blaze_tier::record::{BasicDeclares, Emitted, declare, encode, read, seal};
 
-const CONST_AT: u64 = 0x1_0000;
-const DATA_AT: u64 = 0x2_0000;
-const END: u64 = 0x3_0000;
 const RET: u32 = 0xd65f_03c0;
 const MOV_W0_42: u32 = 0x5280_0540;
 
@@ -37,6 +35,7 @@ const DT_RELASZ: u64 = 8;
 const DT_INIT: u64 = 12;
 const DT_SONAME: u64 = 14;
 const DT_INIT_ARRAY: u64 = 25;
+const DT_INIT_ARRAYSZ: u64 = 27;
 const DT_FLAGS: u64 = 30;
 const DT_RELACOUNT: u64 = 0x6FFF_FFF9;
 const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
@@ -168,93 +167,98 @@ struct Fixture {
     mod_init_at: u64,
 }
 
-/// One exported function returning 42 at text_at, one TLS initializer after it, one `malloc`
-/// GOT import, a writable data word rebased to the exported function, and (for `tls`) the
-/// 40-byte descriptor at the start of data. The byte content is deliberately small; the test is
-/// of ELF structure, with the export also callable by the Linux loader proof.
+fn record(code: &[u32]) -> AVec<'static, u8> {
+    let mut emitted = Emitted::new_in(alloc());
+    for word in code {
+        emitted.code.extend_from_slice(&word.to_le_bytes());
+    }
+    declare(&mut emitted, &BasicDeclares).expect("fixture declarations");
+    let mut bytes = Vec::new_in(alloc());
+    encode(&seal(emitted).expect("fixture seal"), &mut bytes);
+    bytes
+}
+
+fn section(file: &[u8], name: &[u8]) -> Shdr {
+    let (rows, names) = sections(file);
+    let start = rows[names].offset as usize;
+    *rows.iter().find(|s| cstr(file, start + s.name as usize) == name).expect("fixture section")
+}
+
+/// Locate code independently of the export table and relocations. The ordering
+/// pass may move either function without changing what the loader should see.
+fn instruction(file: &[u8], text: Shdr, word: u32) -> u64 {
+    let start = text.offset as usize;
+    let code = &file[start..start + text.size as usize];
+    let mut matches = code.chunks_exact(4).enumerate().filter(|(_, insn)| *insn == word.to_le_bytes());
+    let (index, _) = matches.next().expect("fixture instruction");
+    assert!(matches.next().is_none(), "ambiguous fixture instruction");
+    text.addr + index as u64 * 4
+}
+
 fn fixture(tls: bool) -> Fixture {
+    library(tls, false)
+}
+
+/// Exercise the real record-to-DSO path. Two words name a local function and
+/// malloc. The synthesized TLS descriptor follows those writable words.
+fn library(tls: bool, bootstrap: bool) -> Fixture {
     let a = alloc();
-    let mut text: AVec<'static, u8> = Vec::new_in(a);
-    for inst in [MOV_W0_42, RET, RET, RET] {
-        text.extend_from_slice(&inst.to_le_bytes());
-    }
-    let text_at = elf::TEXT_AT;
-    let init_at = text_at + 8;
-    let plan = elf::plan_library_for(None, tls);
-    let got_at = CONST_AT + plan.const_head;
-    let malloc_at = got_at;
-    let mod_init_at = got_at + 8;
-    let mut konst: AVec<'static, u8> = Vec::new_in(a);
-    konst.resize((plan.const_head + 16) as usize, 0xEE);
-
-    let mut data: AVec<'static, u8> = Vec::new_in(a);
-    let desc_at = DATA_AT;
-    let data_word_at = if tls { DATA_AT + 40 } else { DATA_AT };
-    data.resize(if tls { 48 } else { 8 }, 0xEE);
-
-    let import_symbol = Symbol([1; 32]);
-    let export_symbol = Symbol([2; 32]);
-    let init_symbol = Symbol([3; 32]);
-    let mut imports: AVec<'static, Import<'static>> = Vec::new_in(a);
-    imports.push(Import { symbol: import_symbol, name: "malloc", weak: false });
-    let mut fixups: AVec<'static, Fixup> = Vec::new_in(a);
-    fixups.push(Fixup { at: malloc_at, to: FixTo::Bind { import: 0 } });
-    if tls {
-        fixups.push(Fixup { at: mod_init_at, to: FixTo::Rebase { target: init_at } });
-    }
-    fixups.push(Fixup { at: data_word_at, to: FixTo::Rebase { target: text_at } });
-    fixups.sort_unstable_by_key(|f| f.at);
-    let mut placed: AVec<'static, Placed> = Vec::new_in(a);
-    placed.push(Placed { symbol: export_symbol, at: text_at, len: 8, tier: None, folded: false });
-    placed.push(Placed { symbol: init_symbol, at: init_at, len: 4, tier: None, folded: false });
-
-    let laid = Laid {
-        page: elf::PAGE,
-        text_at,
-        text,
-        const_at: CONST_AT,
-        konst,
-        got_at,
-        data_at: DATA_AT,
-        data,
-        zero_at: if tls { DATA_AT + 48 } else { DATA_AT + 8 },
-        zero_len: 0,
-        end: END,
-        imports,
-        fixups,
-        entry: 0,
-        placed,
-        placed_member: Vec::new_in(a),
-        tables_room: 0,
-        // The one-slot init array is the Rust TLS initializer, which the writer emits as
-        // `DT_INIT` alone (no `DT_INIT_ARRAY` for an array of just that slot).
-        inits: tls.then_some((mod_init_at, 8)),
-        native_inits_at: None,
-        has_tls: tls,
-        tls_count: u32::from(tls),
-        tls_desc_at: tls.then_some(desc_at),
+    let answer = Symbol::of_name("answer");
+    let ender = Symbol::of_name("ender");
+    let malloc = Symbol::of_name("malloc");
+    let answer_bytes = record(&[MOV_W0_42, RET]);
+    let ender_bytes = record(&[RET]);
+    let functions = [
+        RecordFunction { symbol: answer, record: read(&answer_bytes).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: ender, record: read(&ender_bytes).unwrap(), tier: Tier::Fast },
+    ];
+    let words = [
+        DataWord { at: 0, target: Some(Target { space: Space::Func, symbol: answer }), addend: 0 },
+        DataWord { at: 8, target: Some(Target { space: Space::Outside, symbol: malloc }), addend: 0 },
+    ];
+    let datum = Symbol::of_name("fixture_words");
+    let data = [Data {
+        target: Target { space: Space::Static, symbol: datum },
+        place: DataPlace::Writable,
+        align: 8,
+        bytes: &[0; 16],
+        words: &words,
+        outside: &[(malloc, "malloc")],
+    }];
+    let program = RecordsProgramIn {
+        name: "fixture",
+        functions: &functions,
+        data: &data,
+        entry: Entry::Cdylib,
+        panic: Panic::Abort,
+        personality: None,
+        tls: tls.then_some(TlsRuntime { descriptor: Symbol::of_name("descriptor"), ender }),
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: bootstrap.then_some(ender),
+        symbol_names: &[],
+        producer: Some("fixture producer"),
     };
-    let mut eh_frame: AVec<'static, u8> = Vec::new_in(a);
-    eh_frame.extend_from_slice(&[0, 0, 0, 0]);
-    let eh_at = laid.text_end();
-    let eh = EhSections {
-        platform: Platform::LinuxArm64,
-        eh_frame_at: eh_at,
-        eh_frame,
-        except_tab_at: eh_at + 4,
-        except_tab: Vec::new_in(a),
-        unwind_info_at: eh_at + 4,
-        unwind_info: Vec::new_in(a),
-        eh_frame_hdr_at: eh_at + 4,
-        eh_frame_hdr: Vec::new_in(a),
-        functions: 0,
-        landing: 0,
-    };
-    let exports = [CExport { name: b"exported_len", symbol: export_symbol }];
-    let mut file: AVec<'static, u8> = Vec::new_in(a);
-    let seed = [7; 32];
-    let id = elf::write_library_native(&laid, &eh, None, &exports, "fixture", &seed, &mut file, a).expect("the shared object writes");
-    Fixture { file, id, text_at, init_at, malloc_at, desc_at, data_word_at, mod_init_at }
+    let mut file = Vec::new_in(a);
+    let exports = [("exported_len", answer), ("fixture_words", datum)];
+    let report = export_records_dylib(&program, Platform::LinuxArm64, &exports, "libfixture.so", &mut file, a)
+        .expect("the shared object writes");
+    assert_eq!(report.imports, 1 + u32::from(tls));
+    assert_eq!(report.made, u32::from(tls));
+    assert_eq!(blaze_export::read_producer(&file), Some("fixture producer"));
+    let text = section(&file, b".text");
+    let text_at = instruction(&file, text, MOV_W0_42);
+    assert_eq!(u32_at(&file, file_at(&phdrs(&file), text_at) + 4), RET);
+    // orr x1, x1, #ROOT_OWN at instruction 14 in the real ARM64 initializer.
+    let init_at = if tls { instruction(&file, text, 0xB241_0021) - 56 } else { 0 };
+    let got_at = section(&file, b".data.rel.ro").addr;
+    let malloc_at = got_at + 8 * u64::from(tls && Symbol::of_name("pthread_key_create") < malloc);
+    let mod_init_at = got_at + 8 * u64::from(report.imports);
+    let data_word_at = section(&file, b".data").addr;
+    let desc_at = data_word_at + 16;
+    Fixture { file, id: report.identity, text_at, init_at, malloc_at, desc_at, data_word_at, mod_init_at }
 }
 
 fn hash_lookup(file: &[u8], phdrs: &[Phdr], dynamic: &[(u64, u64)], name: &[u8]) -> usize {
@@ -287,8 +291,8 @@ fn rust_record_library_exports_symbols_and_relocates_tls() {
     assert_eq!(u16_at(file, 18), 183, "EM_AARCH64");
     assert_eq!(u64_at(file, 24), 0, "a library has no entry");
     assert_ne!(u64_at(file, 40), 0, "defined dynamic symbols need section headers");
-    assert_eq!(u16_at(file, 60), 8, "the writer's eight sections");
-    assert_eq!(u16_at(file, 62), 7, ".shstrtab is section 7");
+    assert_eq!(u16_at(file, 60), 12, "null, nine allocated sections, provenance and names");
+    assert_eq!(u16_at(file, 62), 11, ".shstrtab is section 11");
 
     let ph = phdrs(file);
     assert!(!ph.iter().any(|p| p.kind == PT_INTERP), "a dlopened library has no interpreter");
@@ -324,11 +328,14 @@ fn rust_record_library_exports_symbols_and_relocates_tls() {
             text_index = Some(k);
             assert_eq!(s.kind, SHT_PROGBITS);
             assert_eq!(s.flags & (SHF_ALLOC | SHF_EXECINSTR), SHF_ALLOC | SHF_EXECINSTR, ".text is allocated executable");
-            assert_eq!(s.addr, f.text_at);
-            assert_eq!(s.size, 16, "the fixture's four instructions");
+            assert_eq!(s.offset as usize, file_at(&ph, s.addr));
+            assert!(s.addr <= f.text_at && f.text_at + 8 <= s.addr + s.size);
+            assert!(s.addr <= f.init_at && f.init_at + 72 <= s.addr + s.size);
+            assert!(s.size >= 8 + 4 + 72, "answer, ender and synthesized initializer");
             assert_eq!(s.align, 16);
         } else if name == b".dynsym" {
             assert_eq!(k, 3, "the writer's fixed section order");
+            assert_eq!(s.link, 4, ".dynsym links .dynstr");
             assert_eq!(s.info, 1, "every fixture dynsym is global from row 1");
             assert_eq!((s.align, s.entsize), (8, 24));
         } else if name == b".dynstr" {
@@ -356,6 +363,12 @@ fn rust_record_library_exports_symbols_and_relocates_tls() {
     assert_eq!(u16_at(file, sym + 6) as usize, text_index, "the export is defined in .text");
     assert_eq!(u64_at(file, sym + 8), f.text_at, "the export value is its image offset");
     assert_eq!(u64_at(file, sym + 16), 8, "the export size is the function length");
+    let data_row = hash_lookup(file, &ph, &dyn_entries, b"fixture_words");
+    let data_sym = symtab + 24 * data_row;
+    assert_eq!(file[data_sym + 4], 0x11, "STB_GLOBAL | STT_OBJECT");
+    let data_section = sections[u16_at(file, data_sym + 6) as usize];
+    assert_eq!(cstr(file, shstr.offset as usize + data_section.name as usize), b".data");
+    assert_eq!(u64_at(file, data_sym + 8), f.data_word_at);
 
     let rela_at = file_at(&ph, tag(&dyn_entries, DT_RELA).expect("DT_RELA").1);
     let rela_len = tag(&dyn_entries, DT_RELASZ).expect("DT_RELASZ").1 as usize;
@@ -377,7 +390,9 @@ fn rust_record_library_exports_symbols_and_relocates_tls() {
         }
         if r_offset == f.malloc_at {
             saw_got = true;
-            assert_eq!(kind, R_AARCH64_GLOB_DAT, "a GOT import binds lazily through GLOB_DAT semantics");
+            assert_eq!(kind, R_AARCH64_GLOB_DAT, "the GOT word binds through GLOB_DAT");
+            let import = symtab + 24 * (r_info >> 32) as usize;
+            assert_eq!(cstr(file, strtab + u32_at(file, import) as usize), b"malloc");
         }
         if r_offset == f.mod_init_at {
             saw_init = true;
@@ -394,12 +409,100 @@ fn rust_record_library_exports_symbols_and_relocates_tls() {
         }
     }
     assert!(saw_got && saw_init && saw_data && saw_root, "GOT, init, data and TLS relocations all present");
-    let root_file = f.desc_at as usize + 8;
+    let root_file = file_at(&ph, f.desc_at + 8);
     assert_eq!(&file[root_file..root_file + 8], &[0; 8], "RELA leaves the relocated root cell zero");
 
     let again = fixture(true);
     assert_eq!(f.file, again.file, "shared-object bytes are deterministic");
     assert_eq!(f.id, again.id, "the content build id is deterministic");
+}
+
+#[test]
+fn tls_init_is_skipped_only_in_the_remaining_constructor_array() {
+    for tls in [false, true] {
+        let f = library(tls, true);
+        let ph = phdrs(&f.file);
+        let entries = dynamic(&f.file, &ph);
+        assert_eq!(tag(&entries, DT_INIT).map(|&(_, at)| at), tls.then_some(f.init_at));
+        let array = tag(&entries, DT_INIT_ARRAY).expect("bootstrap constructor array").1;
+        assert_eq!(array, f.mod_init_at + 8 * u64::from(tls));
+        assert_eq!(tag(&entries, DT_INIT_ARRAYSZ).expect("DT_INIT_ARRAYSZ").1, 8);
+        let rela = file_at(&ph, tag(&entries, DT_RELA).unwrap().1);
+        let count = tag(&entries, DT_RELACOUNT).unwrap().1 as usize;
+        let slot = (0..count).map(|i| rela + i * 24).find(|&at| u64_at(&f.file, at) == array)
+            .expect("bootstrap pointer relocation");
+        let target = u64_at(&f.file, slot + 16);
+        assert_ne!(target, f.init_at);
+        assert_eq!(u32_at(&f.file, file_at(&ph, target)), RET);
+    }
+}
+
+#[test]
+fn data_only_library_defines_objects_in_their_own_sections_without_an_entry() {
+    let a = alloc();
+    let constant = Symbol::of_name("constant");
+    let zero = Symbol::of_name("zero");
+    let data = [
+        Data {
+            target: Target { space: Space::Static, symbol: constant },
+            place: DataPlace::ReadOnly,
+            bytes: &[0x45; 8],
+            align: 8,
+            words: &[],
+            outside: &[],
+        },
+        Data {
+            target: Target { space: Space::Static, symbol: zero },
+            place: DataPlace::Zeroed { len: 64 },
+            bytes: &[],
+            align: 16,
+            words: &[],
+            outside: &[],
+        },
+    ];
+    let program = RecordsProgramIn {
+        name: "data_only",
+        functions: &[],
+        data: &data,
+        entry: Entry::Cdylib,
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let exports = [("constant", constant), ("zero", zero)];
+    for platform in [Platform::LinuxArm64, Platform::LinuxX86_64] {
+        let mut file = Vec::new_in(a);
+        let report = export_records_dylib(&program, platform, &exports, "libdata.so", &mut file, a).unwrap();
+        assert_eq!((report.functions, report.made), (0, 0));
+        assert_eq!(u64_at(&file, 24), 0);
+        assert_eq!(section(&file, b".text").size, 0);
+        let ph = phdrs(&file);
+        let entries = dynamic(&file, &ph);
+        let symtab = file_at(&ph, tag(&entries, DT_SYMTAB).unwrap().1);
+        let (rows, names) = sections(&file);
+        for (name, expected) in [("constant", ".data.rel.ro"), ("zero", ".bss")] {
+            let sym = symtab + 24 * hash_lookup(&file, &ph, &entries, name.as_bytes());
+            let row = rows[u16_at(&file, sym + 6) as usize];
+            let value = u64_at(&file, sym + 8);
+            assert_eq!(cstr(&file, rows[names].offset as usize + row.name as usize), expected.as_bytes());
+            assert_eq!(file[sym + 4], 0x11);
+            assert!(row.addr <= value && value < row.addr + row.size);
+            if name == "zero" {
+                assert_eq!(row.kind, 8, "SHT_NOBITS");
+                assert_eq!(value % 16, 0);
+            } else {
+                let offset = file_at(&ph, value);
+                assert_eq!(&file[offset..offset + 8], &[0x45; 8]);
+            }
+        }
+    }
 }
 
 #[test]

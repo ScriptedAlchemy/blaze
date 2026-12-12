@@ -22,14 +22,14 @@ use crate::input::{
     RecordsProgramIn, SectionStatic, Tier,
 };
 use crate::layout::{
-    DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
+    DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, LayoutEntry, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
     SlotExportContext, SlotTable, TextEmitPlan, TlsPlan, count_shared_stencils as layout_count_shared_stencils, dedup_by,
     hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
     relocate_delta_slot_bytes,
 };
 use crate::native_merge::{self, MergeError};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
-use crate::start::{main_of, start, tls_init_only};
+use crate::start::{main_of, start};
 use crate::{elf, macho};
 
 /// What a panic does in the exported file, said in its report. Unwind tables are written under
@@ -540,7 +540,7 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
-        start.entry.ok_or(ExportError::NoEntry { symbol: Symbol([0; 32]) })?,
+        LayoutEntry::Executable(start.entry.ok_or(ExportError::LibraryAsExecutable)?),
         program.profile,
         plan,
         room.saturating_add(ver_tail),
@@ -753,33 +753,28 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
     {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender });
     }
-    let tls_init_rec = LinearGuard::new(
-        match program.tls {
-            Some(tls) => Some(tls_init_only(tls, platform)?),
-            None => None,
-        },
-        move |record| {
-            if let Some((_, bytes)) = record {
-                bytes.drop_with(alloc);
-            }
-        },
-    );
-    let tls_init_sym = tls_init_rec.as_ref().map(|(sym, _)| *sym);
+    if let Some(symbol) = program.bootstrap_init
+        && !has(symbol)
+    {
+        return Err(ExportError::BootstrapInitNotPlaced { symbol });
+    }
+    let start = LinearGuard::new(start(Entry::Cdylib, program.tls, platform)?, move |s| {
+        with alloc = alloc { s.free() }
+    });
+    let tls_init_sym = start.tls_init;
     let layout_entry = exported_symbols
         .iter()
         .find_map(|&(_, sym)| has(sym).then_some(sym))
         .or_else(|| main_of(program.entry).filter(|m| has(*m)))
         .or_else(|| program.functions.first().map(|f| f.symbol))
-        .or(tls_init_sym)
-        .ok_or(ExportError::NoEntry { symbol: main_of(program.entry).unwrap_or(Symbol([0; 32])) })?;
+        .or(tls_init_sym);
 
-    let mut members = LinearGuard::new(Vec::<Member<'_>>::with_capacity(program.functions.len() + usize::from(tls_init_rec.is_some())), move |v| v.drop_with(alloc));
+    let mut members = LinearGuard::new(Vec::<Member<'_>>::with_capacity(program.functions.len() + start.records.len()), move |v| v.drop_with(alloc));
     for f in program.functions {
         members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
     }
-    if let Some((sym, bytes)) = tls_init_rec.as_ref() {
-        let view = read_record(bytes.as_slice()).map_err(|error| ExportError::Record { symbol: *sym, error })?;
-        members.push(Member { symbol: *sym, record: view, tier: None });
+    for (symbol, record) in start.views() {
+        members.push(Member { symbol, record, tier: None });
     }
 
     let natives = LinearGuard::new(match (program.natives, platform) {
@@ -823,11 +818,13 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             let arch = elf::ElfArch::of_platform(platform);
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
             let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
-            let has_rust_inits = !program.inits.is_empty() || tls_init_sym.is_some();
-            let has_inits = has_rust_inits || native_inits_len > 0;
-            let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
-            let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for_arch(arch, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
+            let rust_array = program.bootstrap_init.is_some() || !program.inits.is_empty();
+            let has_array = rust_array || native_inits_len > 0;
+            let native_tail_len = if rust_array || tls_init_sym.is_some() { native_inits_len } else { 0 };
+            // The dynamic loader assigns this module's TLS block. Its TPREL
+            // relocation writes the root offset before the initializer runs.
+            let plan = elf::plan_dylib(arch, libs, has_array, tls_init_sym.is_some());
+            (plan, 0u64, native_tail_len, 0u64)
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
@@ -847,7 +844,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
     let (laid, text_plan) = lay_out_plan_par(
         &members,
         program.data,
-        layout_entry,
+        LayoutEntry::Library { first: layout_entry },
         program.profile,
         plan,
         room.saturating_add(ver_tail),
@@ -864,7 +861,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
 
     // Resolve every requested `(c_name, Symbol)` to its placed function or static/vtable address.
     let mut fn_homes = LinearGuard::new(
-        Map::<Symbol, Option<u64>>::with_capacity(exported_symbols.len()),
+        Map::<Symbol, Option<(u64, u64)>>::with_capacity(exported_symbols.len()),
         move |m| m.drop_with(alloc),
     );
     for &(_, sym) in exported_symbols {
@@ -873,19 +870,19 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
     if !exported_symbols.is_empty() {
         for p in laid.placed.iter() {
             if let Some(slot) = fn_homes.get_mut(&p.symbol) {
-                *slot = Some(p.at);
+                *slot = Some((p.at, p.len));
             }
         }
     }
-    let mut resolved = LinearGuard::new(Vec::<(&str, u64, bool)>::with_capacity(exported_symbols.len()), move |v| v.drop_with(alloc));
+    let mut resolved = LinearGuard::new(Vec::<(&str, u64, Option<u64>)>::with_capacity(exported_symbols.len()), move |v| v.drop_with(alloc));
     for &(c_name, sym) in exported_symbols {
-        if let Some(Some(at)) = fn_homes.get(&sym).copied() {
-            resolved.push((c_name, at, true));
+        if let Some(Some((at, len))) = fn_homes.get(&sym).copied() {
+            resolved.push((c_name, at, Some(len)));
         } else if let Some(at) = laid
             .data_home(Target { space: Space::Static, symbol: sym })
             .or_else(|| laid.data_home(Target { space: Space::Vtable, symbol: sym }))
         {
-            resolved.push((c_name, at, false));
+            resolved.push((c_name, at, None));
         } else {
             return Err(ExportError::ExportNotPlaced { symbol: sym });
         }
@@ -980,8 +977,8 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             );
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
             let mut elf_exports = LinearGuard::new(Vec::<elf::ElfExport<'_>>::with_capacity(resolved.len()), move |v| v.drop_with(alloc));
-            for &(name, at, is_func) in resolved.iter() {
-                elf_exports.push(elf::ElfExport { name, at, is_func });
+            for &(name, at, function_len) in resolved.iter() {
+                elf_exports.push(elf::ElfExport { name, at, function_len });
             }
             let identity = elf::write_dylib_for_direct_par(
                 arch,

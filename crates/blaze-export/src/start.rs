@@ -51,6 +51,8 @@ const LDR_X0: u32 = 0xF940_0000; // ldr x0, [x0, _]
 const ADRP_X1: u32 = 0x9000_0001; // adrp x1, _
 const LDR_X1: u32 = 0xF940_0021; // ldr x1, [x1, _]
 const LDR_X1_X0: u32 = 0xF940_0001; // ldr x1, [x0]
+const LDR_X1_X0_8: u32 = 0xF940_0401; // ldr x1, [x0, #8]
+const ORR_X1_ROOT_OWN: u32 = 0xB241_0021; // orr x1, x1, #0x8000000000000000
 const LSL_X1_3: u32 = 0xD37D_F021; // lsl x1, x1, #3 (ubfm x1, x1, #61, #60)
 const STR_X1_X0_8: u32 = 0xF900_0401; // str x1, [x0, #8]
 const CBZ_W0_8: u32 = 0x3400_0040; // cbz w0, +8
@@ -91,10 +93,8 @@ pub struct Start {
     /// What the file's entry is: a made record's symbol, or the program's `main` itself.
     /// `None` for a loader-owned cdylib with no process entry.
     pub entry: Option<Symbol>,
-    /// On macOS, when the program uses Rust thread-locals, the `__mod_init_func` initializer
-    /// symbol (`tls_init`) that creates the pthread key and writes `DESC.root` before `main` and
-    /// before any native static constructors. `None` when there is no TLS or on Linux (where the
-    /// start wrapper calls `tls_init` directly).
+    /// Loader initializer for macOS and Linux shared objects using Rust TLS.
+    /// Linux executables call it directly from the start wrapper.
     pub tls_init: Option<Symbol>,
 }
 
@@ -161,7 +161,7 @@ fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> {
 }
 
 fn finish_start(symbol: Symbol, mut e: Emitted<'_>) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
-    e.relocs.sort_by_key(|r| (r.in_relro, r.at));
+    e.relocs.sort_unstable_by_key(|r| (r.in_relro, r.at));
     declare(&mut e, &StartBound).map_err(|error| ExportError::Record { symbol, error })?;
     let sealed = seal(e).map_err(|error| ExportError::Record { symbol, error })?;
     // The dependency's record encoder takes a vector with a stored allocator.
@@ -217,13 +217,19 @@ fn made_x64(
 
 /// The thread-local startup initializer: calls `pthread_key_create(&DESC.key, ender)`, traps on
 /// failure (`KEY_CREATE_FAILED` on ARM64, `ud2` on x86-64), and on macOS writes
-/// `DESC.root = DESC.key * 8` (on Linux, `DESC.root` is statically initialized to the `PT_TLS`
-/// root offset with `ROOT_OWN` set).
-fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
+/// `DESC.root = DESC.key * 8`. Linux executables have a static offset. For a Linux
+/// DSO the loader writes the offset first. AArch64 must set ROOT_OWN explicitly,
+/// while x86-64's negative TPOFF64 already has its high bit set.
+fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform, entry: Entry) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
     let desc = static_target(tls.descriptor);
     let ender = func(tls.ender);
-    match platform {
-        Platform::MacosArm64 => {
+    match (platform, entry) {
+        (Platform::MacosArm64, _) | (Platform::LinuxArm64, Entry::Cdylib) => {
+            let (load, adjust) = if platform == Platform::MacosArm64 {
+                (LDR_X1_X0, LSL_X1_3)
+            } else {
+                (LDR_X1_X0_8, ORR_X1_ROOT_OWN)
+            };
             let code = [
                 STP_FP_LR,             // 0
                 MOV_FP_SP,             // 4
@@ -238,16 +244,16 @@ fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Resul
                 BRK_KEY_CREATE_FAILED, // 40
                 ADRP_X0,               // 44: &DESC
                 LDR_X0,                // 48
-                LDR_X1_X0,             // 52: x1 = DESC.key
-                LSL_X1_3,              // 56: x1 = key * 8
-                STR_X1_X0_8,           // 60: DESC.root = key * 8
+                load,                  // 52: key or relocated root
+                adjust,                // 56: scale key or set ROOT_OWN
+                STR_X1_X0_8,           // 60: write DESC.root
                 LDP_FP_LR,             // 64
                 RET,                   // 68
             ];
             let sites = [(8, desc), (16, ender), (44, desc)];
             made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")))
         }
-        Platform::LinuxArm64 => {
+        (Platform::LinuxArm64, _) => {
             let code = [
                 STP_FP_LR,             // 0
                 MOV_FP_SP,             // 4
@@ -266,7 +272,7 @@ fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Resul
             let sites = [(8, desc), (16, ender)];
             made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")))
         }
-        Platform::LinuxX86_64 => {
+        (Platform::LinuxX86_64, _) => {
             let code: [u8; 32] = [
                 0x55, // push rbp
                 0x48, 0x89, 0xE5, // mov rbp, rsp
@@ -286,15 +292,6 @@ fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Resul
             made_x64(symbol, &code, &relocs, Some((20, RelocKind::GotPc32, "pthread_key_create", -4)))
         }
     }
-}
-
-/// Builds only the `tls_init` `bzcode10` record for a shared library (`export_records_dylib_par`),
-/// without any executable `main` wrapper or `_start` stub. Both Mach-O (`__mod_init_func`) and
-/// ELF (`DT_INIT_ARRAY`) run it automatically during `dlopen`.
-pub(crate) fn tls_init_only(tls: TlsRuntime, platform: Platform) -> Result<(Symbol, Vec<u8>), ExportError> using alloc: Alloc<'_> {
-    let init_sym = start_symbol("tls_init");
-    let bytes = tls_init_record(init_sym, tls, platform)?;
-    Ok((init_sym, bytes))
 }
 
 /// The AArch64 wrapper with dyld's (and `__libc_start_main`'s) C main signature, for the forms
@@ -492,7 +489,7 @@ pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Resul
     let mut wrapper_init = None;
     if let Some(tls) = tls {
         let init_sym = start_symbol("tls_init");
-        records.push((init_sym, tls_init_record(init_sym, tls, platform)?));
+        records.push((init_sym, tls_init_record(init_sym, tls, platform, entry)?));
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
             Platform::LinuxArm64 | Platform::LinuxX86_64 => {
@@ -504,13 +501,13 @@ pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Resul
             }
         }
     }
+    let Some(main) = main_of(entry) else {
+        return Ok(Start { records: LinearGuard::dismiss(records), entry: None, tls_init: tls_init_mod });
+    };
     let wrapper_symbol = start_symbol("wrapper");
     let wrapper_bytes = match platform {
         Platform::MacosArm64 | Platform::LinuxArm64 => wrapper_a64(wrapper_symbol, entry, wrapper_init)?,
         Platform::LinuxX86_64 => wrapper_x64(wrapper_symbol, entry, wrapper_init)?,
-    };
-    let Some(main) = main_of(entry) else {
-        return Ok(Start { records: LinearGuard::dismiss(records), entry: None, tls_init: tls_init_mod });
     };
     let c_main = match wrapper_bytes {
         Some(bytes) => {
