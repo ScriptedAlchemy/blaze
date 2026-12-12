@@ -727,6 +727,60 @@ fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, 'uh, 'ut, D: blaze_core
     }
 }
 
+/// A coordinator imports closed dependency heads from the same snapshot as its names.
+/// Workers share the checker's backing heads, but only the coordinator owns the freezes
+/// that can be published when the last source and position reads have succeeded.
+struct ExportHeads<'s> {
+    finder: crate::engine_seeds::DependencyFinder<&'s crate::store::StoreSnapshot>,
+    tools: blaze_engine::Tools,
+}
+
+impl ExportHeads<'_> {
+    fn finish<'n, T: blaze_ladder::run::make_one::Typing<blaze_ladder::run::make_one::RecordsProgram<'n>>>(
+        &self,
+        cx: &Cx,
+        standing: &mut Standing<'_, '_>,
+        phases: &mut Phases,
+        maker: crate::code_pool::SerialMaker<'n, crate::run_ids::Runnable, T>,
+    ) -> Result<(T, AVec<'static, blaze_cas::Key>), CliError> {
+        use crate::engine_seeds::publish::{Batch, CommitOpts, RootState};
+
+        let heap = standing.heap;
+        let span = cx.span("export: publish frozen dependency heads");
+        phases.export_heads = Some(maker.as_maker().head_counts());
+        let (finished, typing) = maker.finish_heads()
+            .map_err(|why| box_err(ExportCliError::Heads(blaze_own::Box::new_in(why, heap.alloc())), heap))?;
+        let batch = Batch::stage_export(&finished, &self.finder, heap.alloc()).map_err(CliError::HeadPublication)?;
+        let root = crate::engine_seeds::root_name(&self.tools, standing.frame);
+        let prior = RootState::read(&*standing.store, root.as_str())?;
+        let mut toolchain = AVec::new_in(heap.alloc());
+        toolchain.extend(batch.toolchain_keys().map(|key| blaze_cas::Key(key.0)));
+        let mut ledger = crate::engine_store::Ledger::new();
+        phases.export_head_publication = Some(batch.commit(CommitOpts {
+            cx: &span, store: &mut *standing.store, root: root.as_str(), prior, added: &[],
+            stage: blaze_engine::Stage::Heads, ledger: &mut ledger,
+        })?);
+        Ok((typing, toolchain))
+    }
+
+    /// An up-to-date linked image skips the final code checkpoint. Keep any newly
+    /// frozen toolchain records here before the program root is renewed.
+    fn finish_reused<'n, T: blaze_ladder::run::make_one::Typing<blaze_ladder::run::make_one::RecordsProgram<'n>>>(
+        &self,
+        cx: &Cx,
+        standing: &mut Standing<'_, '_>,
+        phases: &mut Phases,
+        maker: crate::code_pool::SerialMaker<'n, crate::run_ids::Runnable, T>,
+    ) -> Result<(), CliError> {
+        let (_, keys) = self.finish(cx, standing, phases, maker)?;
+        if !keys.is_empty() {
+            crate::store::roots::keep_toolchain(standing.lent, standing.toolchain, &keys, &[])
+                .map_err(|why| box_err(ExportCliError::KeepRoots { class: "reused export heads", why }, standing.heap))?;
+        }
+        Ok(())
+    }
+}
+
 /// Core whole-program reachability closure + `blaze_export::export` + atomic write.
 #[expect(clippy::too_many_arguments, reason = "build pipeline entry: each argument one handle or selected option")]
 fn export_program<'f>(
@@ -909,6 +963,15 @@ fn export_program<'f>(
     let maker_procs = crate::job_texts::MadeOnce::new(|| inputs.make());
     let procs = crate::job_texts::Procs::ByNeed(&maker_procs);
 
+    let head_tools = crate::engine_store::tools(&standing.tools);
+    let heads = ExportHeads {
+        finder: crate::engine_seeds::DependencyFinder::new(
+            found.snapshot(),
+            crate::engine_seeds::crates_by(list, &|name| (standing.names)(name).map(|input| input.at), heap.shared()),
+            crate::engine_seeds::tool_of(&head_tools),
+        ),
+        tools: head_tools,
+    };
     let scope_records = crate::front_load::ScopeRecords::new(found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap);
     let impl_shelf: Option<&dyn blaze_ladder::front2::buckets::ShelfSource> = Some(standing.impl_shelf);
     let crates = run_names::crates_of_by_need(cx, &found, owner, &mut *standing.store, &mut facts.bodies, &mut read, &scope_records, env, &pack_dirs, frame, heap).map_err(CliError::RunNames)?;
@@ -973,16 +1036,17 @@ fn export_program<'f>(
         ProductRoots::Initialized { .. } => unreachable!("product roots are unwrapped"),
     };
     let mut maker = CodePool::serial_maker_with_start::<crate::run_ids::Runnable, _>(
-        names,
-        maker_entry,
-        maker_start,
-        SharedTyping::new(typed.over(ids), &shared_front, heap.alloc()),
-        &builder,
-        Some(blaze_ladder::run::make_one::MakeWatch::silent()),
-        Some(&shared_front),
+        blaze_ladder::run::make_one::MakerOpts {
+            names, entry: maker_entry, start: maker_start,
+            typing: SharedTyping::new(typed.over(ids), &shared_front, heap.alloc()),
+            builder: &builder,
+            known_heads: Some(blaze_ladder::front2::tables::head::KnownSource { heads: &heads.finder, errors: heap.shared() }),
+            watch: Some(blaze_ladder::run::make_one::MakeWatch::silent()),
+            alloc: heap.alloc(),
+        },
         None,
         None,
-        heap.alloc(),
+        None,
     );
     let mut codes = HomeCodeStore::new(lent);
     let receipt_path = dist.and_then(|dist| dist.artifact_keys.as_ref()).map(|path| path.as_str());
@@ -1024,6 +1088,7 @@ fn export_program<'f>(
                 if let Some(why) = seen.refused() {
                     return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
                 }
+                heads.finish_reused(cx, &mut standing, phases, maker)?;
                 crate::store::roots::renew_program(lent, &today.name);
                 return Ok(ExportResult::Reused { output: output_path, bytes });
             }
@@ -1298,6 +1363,7 @@ fn export_program<'f>(
                     if let Some(why) = seen.refused() {
                         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
                     }
+                    heads.finish_reused(cx, &mut standing, phases, maker)?;
                     crate::store::roots::renew_program(lent, &today.name);
                     return Ok(ExportResult::Reused { output: output_path, bytes: *bytes });
                 }
@@ -1477,6 +1543,10 @@ fn export_program<'f>(
     )?;
     phases.mark_cx(cx, "export_link", frame);
 
+    // No executable, placement receipt or reusable output may escape a refused source read.
+    let (typing, head_keys) = heads.finish(cx, &mut standing, phases, maker)?;
+    with alloc = heap.alloc() { dep_typed_toolchain.extend_from_slice(&head_keys); }
+
     // Release immutable borrows of `codes` and `outcomes`, reclaiming heap buffers before I/O,
     // and overlap any remaining store checkpoint (e.g., late TLS specials) with writing the
     // output executable + sidecar (`Max`, never `Sum`, Rule 100).
@@ -1491,7 +1561,7 @@ fn export_program<'f>(
     drop(walk);
     drop(assembled);
     drop(outcomes);
-    let need_final_checkpoint = lent.needs_commit() || has_late_tls || dist_fp.is_some();
+    let need_final_checkpoint = lent.needs_commit() || !head_keys.is_empty() || has_late_tls || dist_fp.is_some();
     let io_ns = if need_final_checkpoint && cx.workers() > 1 {
         let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
         let slot_pair = linked
@@ -1516,7 +1586,7 @@ fn export_program<'f>(
                 &today,
                 builder.toolchain,
                 &mut codes,
-                &maker.typing().kept,
+                &typing.kept,
                 dep_typed_program.as_slice(),
                 dep_typed_toolchain.as_slice(),
                 lto_phase.lto_touched_keys.as_slice(),
@@ -1546,7 +1616,7 @@ fn export_program<'f>(
                 &today,
                 builder.toolchain,
                 &mut codes,
-                &maker.typing().kept,
+                &typing.kept,
                 dep_typed_program.as_slice(),
                 dep_typed_toolchain.as_slice(),
                 lto_phase.lto_touched_keys.as_slice(),

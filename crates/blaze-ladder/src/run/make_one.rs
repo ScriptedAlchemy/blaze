@@ -8232,7 +8232,13 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
     /// End this maker and hand its successful source freezes to an explicit persistent
     /// writer. No later make can append a cell or invalidate the completed session. Known
     /// cells are excluded, and origin lookups finish before the final source validity check.
-    pub fn finish_heads(mut self) -> Result<FinishedHeads<'n>, RunError> {
+    pub fn finish_heads(self) -> Result<FinishedHeads<'n>, RunError> {
+        self.finish_heads_with_typing().map(|(heads, _)| heads)
+    }
+
+    /// Return the typing state alongside the validated freezes so the final export
+    /// checkpoint can retain its records after the maker has been consumed.
+    pub fn finish_heads_with_typing(mut self) -> Result<(FinishedHeads<'n>, T), RunError> {
         let tabled = self.first_request.or(self.entry);
         if let Some(void) = self.void(tabled) {
             return Err(void);
@@ -8241,7 +8247,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         if let Some(void) = self.void(tabled) {
             return Err(void);
         }
-        Ok(FinishedHeads { source })
+        Ok((FinishedHeads { source }, self.typing))
     }
 
     /// Entries proved from this maker's already verified read answers.

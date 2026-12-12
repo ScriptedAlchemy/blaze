@@ -58,7 +58,7 @@ use blaze_ladder::body_ids::{BodyIds, Form, Make, One, Scratch, Walk, WalkError}
 use blaze_ladder::code_records::{Builder, CodeStore};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
 use blaze_ladder::run::make_one::export_lto::ExportLtoMachine;
-use blaze_ladder::run::make_one::{EmitMode, MakeWatch, NamesRecords, RecordsProgram, Typing};
+use blaze_ladder::run::make_one::{EmitMode, MakeWatch, MakerOpts, NamesRecords, RecordsProgram, Typing};
 use blaze_ladder::run::special::{MakerStart, Roots};
 use blaze_mem::Arena;
 use blaze_own::{Alloc, Heap, SharedAlloc};
@@ -235,18 +235,12 @@ impl CodePool {
     where
         T: Typing<RecordsProgram<'n>>,
     {
-        SerialMaker::new(worker::construct_maker_of_start(
-            names,
-            entry,
-            start,
-            typing,
-            builder,
-            watch,
+        Self::serial_maker_with_start(
+            MakerOpts { names, entry, start, typing, builder, watch, known_heads: None, alloc: tables },
             shared_front,
             lto_lir,
             export_override_crates,
-            tables,
-        ))
+        )
     }
 
     /// Runs one serial [`Walk::one`] step sealing `&G` inside [`PoolGrant<G>`] so `PoolGrant`
@@ -310,38 +304,22 @@ impl CodePool {
         )
     }
 
-    /// Convenience wrapper over [`CodePool::serial_maker`] with an explicit [`MakerStart`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "canonical serial maker constructor over ProductRoots forwarding to CodePool::serial_maker"
-    )]
+    /// Pass the complete record capabilities, including an export's authoritative head source.
     pub(crate) fn serial_maker_with_start<'n, G, T>(
-        names: NamesRecords<'n>,
-        entry: Option<ItemKey>,
-        start: MakerStart,
-        typing: T,
-        builder: &Builder,
-        watch: Option<MakeWatch<'n>>,
+        opts: MakerOpts<'n, '_, T>,
         shared_front: Option<&SharedLazyFrontHandle>,
         lto_lir: Option<(ExportLtoMachine, EmitMode, SharedAlloc<'static>)>,
         export_override_crates: Option<&[usize]>,
-        tables: Alloc<'static>,
     ) -> SerialMaker<'n, G, T>
     where
         T: Typing<RecordsProgram<'n>>,
     {
-        Self::serial_maker(
-            names,
-            entry,
-            start,
-            typing,
-            builder,
-            watch,
+        SerialMaker::new(worker::construct_maker_of_start(
+            opts,
             shared_front,
             lto_lir,
             export_override_crates,
-            tables,
-        )
+        ))
     }
 }
 

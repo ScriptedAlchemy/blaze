@@ -85,6 +85,19 @@ pub(crate) struct Batch<'h, 'a> {
 }
 
 impl<'h, 'a> Batch<'h, 'a> {
+    /// Use the same names and tool that admitted the imported heads. Only a consumed,
+    /// successfully completed maker supplies source freezes for this export.
+    pub(crate) fn stage_export<R: super::HeadRecords>(
+        finished: &'h blaze_ladder::run::make_one::FinishedHeads<'_>,
+        finder: &super::DependencyFinder<R>,
+        alloc: Alloc<'a>,
+    ) -> Result<Self, Invalid> {
+        Self::stage(StageOpts {
+            heads: finished.heads().map(|row| FreshHead { cell: row.cell, krate: row.krate, bytes: row.bytes }),
+            crates: finder.crates(), names: &|krate| krate.names_at, tool: finder.tool(), alloc,
+        })
+    }
+
     pub(crate) fn stage<'c, I>(opts: StageOpts<'a, 'c, I>) -> Result<Self, Invalid>
     where
         I: IntoIterator<Item = FreshHead<'h>>,

@@ -151,7 +151,7 @@ impl<'h> LazyVerifyingMaker<'_, 'h> {
         let want = MakerKind::of(self.entry, self.start);
         let shared_front = self.shared_front;
         let maker = self.maker.get_or_insert_with(|| {
-            CodePool::serial_maker_with_start(
+            CodePool::serial_maker(
                 self.names, self.entry, self.start, ByKind::new(self.typed.over(self.ids)),
                 self.builder, Some(self.make_watch), shared_front, None, None, self.tables,
             )

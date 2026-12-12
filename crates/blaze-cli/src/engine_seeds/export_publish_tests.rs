@@ -32,7 +32,7 @@ use bstd::mem::{Frame, TASK_FRAME, Tag};
 use bstd::test::BUDGET;
 
 use crate::code_pool::worker::fixture_maker;
-use super::publish::{Batch, CommitOpts, FreshHead, Published, RootState, StageOpts};
+use super::publish::{Batch, CommitOpts, Published, RootState};
 use super::{CrateAt, DependencyFinder, Key, Tool, dependency_key};
 use crate::engine_store::Ledger;
 use crate::store::{CommandStore, Facts, Home, Store as _};
@@ -247,12 +247,9 @@ fn command(f: &Fixture, io: &Io, publication: Publication) -> Outcome {
     let published = match publication {
         Publication::Omit => None,
         Publication::Keep => {
-            let batch = Batch::stage(StageOpts {
-                heads: completed.heads().map(|row| FreshHead { cell: row.cell, krate: row.krate, bytes: row.bytes }),
-                crates: provider.crates(), names: &|krate| krate.names_at, tool: provider.tool(), alloc: g,
-            }).expect("stage completed eligible heads");
+            let batch = Batch::stage_export(&completed, &provider, g).expect("stage completed eligible heads");
             let mut ledger = Ledger::new();
-            Some(batch.commit(CommitOpts { cx: &cx, store: &mut store, root: ROOT, prior, added: &[], stage: Stage::Bodies, ledger: &mut ledger })
+            Some(batch.commit(CommitOpts { cx: &cx, store: &mut store, root: ROOT, prior, added: &[], stage: Stage::Heads, ledger: &mut ledger })
                 .expect("publish and retain the completed heads"))
         }
     };

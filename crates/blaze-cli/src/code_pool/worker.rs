@@ -123,28 +123,16 @@ pub(crate) fn fixture_maker<'n>(
 ///
 /// Every worker pool (walk, Tier-0 JIT, Tier-1 opt, multi-suite test/bins, native self-compile)
 /// and every coordinator [`SerialMaker`] flows through this single site.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single canonical Maker construction site combining names, entry, start, typing, builder, watch, shared front, LTO mode, and overrides"
-)]
 pub(in crate::code_pool) fn construct_maker_of_start<'n, G, T>(
-    names: NamesRecords<'n>,
-    entry: Option<ItemKey>,
-    start: MakerStart,
-    typing: T,
-    builder: &Builder,
-    watch: Option<MakeWatch<'n>>,
+    opts: MakerOpts<'n, '_, T>,
     shared_front: Option<&SharedLazyFrontHandle>,
     lto_lir: Option<(ExportLtoMachine, EmitMode, SharedAlloc<'static>)>,
     export_override_crates: Option<&[usize]>,
-    tables: Alloc<'static>,
 ) -> Maker<'n, PoolGrant<G>, T>
 where
     T: Typing<RecordsProgram<'n>>,
 {
-    let mut maker = start_maker::<PoolGrant<G>, T>(MakerOpts {
-        names, entry, start, typing, builder, known_heads: None, watch, alloc: tables,
-    });
+    let mut maker = start_maker::<PoolGrant<G>, T>(opts);
     if let Some(sf) = shared_front {
         maker.share_front(SharedLazyFrontHandle::clone(sf));
     }
@@ -188,6 +176,12 @@ where
     #[inline]
     pub(crate) fn as_maker_mut(&mut self) -> &mut Maker<'n, PoolGrant<G>, T> {
         &mut self.inner
+    }
+
+    /// End all reads before the export publishes heads. The last checkpoint still needs
+    /// the typed body's retained keys, but cannot issue another request to this maker.
+    pub(crate) fn finish_heads(self) -> Result<(blaze_ladder::run::make_one::FinishedHeads<'n>, T), RunError> {
+        self.inner.finish_heads_with_typing()
     }
 
     #[inline]
@@ -1191,16 +1185,13 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     };
     let lto_lir = source.lto_lir_mode().map(|(m, mode)| (m, mode, shared));
     let mut maker = construct_maker_of_start::<S::Grant, S::Typing<'w>>(
-        parts.names,
-        source.maker_entry(),
-        source.maker_start(),
-        parts.typing,
-        source.builder(),
-        source.make_watch(),
+        MakerOpts {
+            names: parts.names, entry: source.maker_entry(), start: source.maker_start(), typing: parts.typing,
+            builder: source.builder(), known_heads: None, watch: source.make_watch(), alloc: heap.alloc(),
+        },
         Some(shared_front),
         lto_lir,
         source.export_override_crates(),
-        heap.alloc(),
     );
 
     let mut scratch: AVec<'_, u8> = Vec::new_in(heap.alloc());
@@ -1655,16 +1646,13 @@ fn run_tier_up_epoch<'w, 't, S: WorkerSource>(
                     ) {
                         Ok(parts) => {
                             let maker = construct_maker_of_start::<S::Grant, S::Typing<'w>>(
-                                parts.names,
-                                source.maker_entry(),
-                                source.maker_start(),
-                                parts.typing,
-                                source.builder(),
-                                source.make_watch(),
+                                MakerOpts {
+                                    names: parts.names, entry: source.maker_entry(), start: source.maker_start(), typing: parts.typing,
+                                    builder: source.builder(), known_heads: None, watch: source.make_watch(), alloc: tables,
+                                },
                                 Some(shared_front),
                                 None,
                                 source.export_override_crates(),
-                                tables,
                             );
                             maker_opt = Some(maker);
                         }
@@ -2287,16 +2275,13 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
                         let reader = typed.reader(wcx, side.crates.snapshot(), tables);
                         let typing = SharedTyping::new(reader, &shared_front, tables);
                         Ok(construct_maker_of_start::<Runnable, _>(
-                            names,
-                            job.entry,
-                            job.start,
-                            typing,
-                            &side.builder,
-                            Some(side.make_watch),
+                            MakerOpts {
+                                names, entry: job.entry, start: job.start, typing, builder: &side.builder,
+                                known_heads: None, watch: Some(side.make_watch), alloc: tables,
+                            },
                             Some(&shared_front),
                             None,
                             None,
-                            tables,
                         ))
                     },
                     Maker::made_for,

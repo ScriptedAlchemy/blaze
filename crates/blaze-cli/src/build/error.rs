@@ -87,6 +87,8 @@ pub enum ExportCliError {
     Builder(crate::run_parent::ParentError),
     /// Computing the program's entry roots failed.
     Roots { shown: ErrorText },
+    /// A source read or imported dependency head invalidated the completed export.
+    Heads(Box<blaze_ladder::run::RunError, Alloc<'static>>),
     /// A reached workspace body did not check clean (the call/reachability gate, D151).
     NotChecked {
         krate: ErrorText,
@@ -234,6 +236,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::ReachDump { shown } => write!(f, "blaze build: reach dump: {} (reach_dump.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
             ExportCliError::Roots { shown } => write!(f, "blaze build: program roots: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::Heads(why) => write!(f, "blaze build: completing frozen dependency heads: {why}"),
             ExportCliError::NotChecked { krate, function, symbol, row, reached, compiled, cached, why } => write!(
                 f,
                 "blaze build: reached fn {:#x} in crate `{}` (symbol {}; row {row}/{reached}, {compiled} compiled, {cached} cached) may not be built: {why} (engine_export.rs)",
