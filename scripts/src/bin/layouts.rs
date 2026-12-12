@@ -86,8 +86,21 @@ enum Verdict {
 }
 
 impl Verdict {
-    fn persisted(&self) -> bool {
-        !matches!(self, Verdict::NotPersisted(_))
+    /// A change to a previously persisted value still needs a test if its new row
+    /// claims to be transient. A missing base inventory makes no claim either way.
+    fn change_violation(&self, before: Option<&Verdict>) -> Option<&'static str> {
+        match self {
+            Verdict::Test(_) => None,
+            Verdict::Untested => Some(
+                "names no previous-layout test: write one in its crate that a file of the previous layout is handled and name it in the row",
+            ),
+            Verdict::NotPersisted(_) => match before {
+                Some(Verdict::Test(_)) | Some(Verdict::Untested) => {
+                    Some("turned `not persisted` since then: a layout that was persisted at the base still is")
+                }
+                Some(Verdict::NotPersisted(_)) | None => None,
+            },
+        }
     }
 }
 
@@ -297,26 +310,18 @@ fn problems(head: &Head, rows: &BTreeMap<Key, Verdict>, base: Option<&Base>) -> 
 }
 
 fn change_problem(head: &Head, base: &Base, key: &Key, verdict: &Verdict) -> Option<String> {
-    let was = base.consts.get(key)?;
-    let now = head.consts.get(key)?;
+    let Some(was) = base.consts.get(key) else { return None };
+    let Some(now) = head.consts.get(key) else { return None };
     if was == now {
         return None;
     }
+    let before = base.rows.as_ref().and_then(|rows| rows.get(key));
+    let Some(violation) = verdict.change_violation(before) else { return None };
     let (path, name) = key;
-    let was_persisted = base.rows.as_ref().and_then(|rows| rows.get(key)).is_some_and(Verdict::persisted);
-    match verdict {
-        Verdict::Untested => Some(format!(
-            "{path}: {name} changed from `{was}` to `{now}` against {}, and its row in {LIST} names no previous-layout test: \
-             write one in its crate that a file of the previous layout is handled and name it in the row ({RULE})",
-            base.name
-        )),
-        Verdict::NotPersisted(_) if was_persisted => Some(format!(
-            "{path}: {name} changed from `{was}` to `{now}` against {}, and its row turned `not persisted` since then: \
-             a layout that was persisted at the base still is ({RULE})",
-            base.name
-        )),
-        Verdict::NotPersisted(_) | Verdict::Test(_) => None,
-    }
+    Some(format!(
+        "{path}: {name} changed from `{was}` to `{now}` against {}, and its row in {LIST} {violation} ({RULE})",
+        base.name
+    ))
 }
 
 fn split_z(text: &str) -> Vec<String> {
@@ -512,6 +517,11 @@ fn selftest() {
     dodged.insert(key("crates/a/src/disk.rs", "LAYOUT"), Verdict::NotPersisted("said so".to_owned()));
     let said = problems(&head, &dodged, Some(&tested));
     expect(said.len() == 1 && said[0].contains("turned `not persisted`"), &format!("a row turned not persisted to pass: {said:?}"));
+    let transient = Verdict::NotPersisted("transport only".to_owned());
+    expect(transient.change_violation(None).is_none(), "no base row proves no earlier persistence");
+    expect(transient.change_violation(Some(&transient)).is_none(), "a transient row can stay transient");
+    expect(transient.change_violation(Some(&Verdict::Untested)).is_some(), "untested persisted data still needs a test");
+    expect(Verdict::Untested.change_violation(None).is_some(), "a changed persisted value needs a test even without a base row");
     // Planted: a constant with no row, a row with no constant, a test the crate lacks, a test
     // whose name says nothing of a layout.
     let mut missing = rows.clone();

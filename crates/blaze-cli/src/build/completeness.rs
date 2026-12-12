@@ -5,6 +5,7 @@ use blaze_ladder::front2::program::lazy::shared::{SingleflightClaim, TYPED_SINGL
 use blaze_ladder::front2::program::lazy::typed::is_local;
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld, Refused};
 use blaze_ladder::front2::project_records::{Listing, list_crate_with};
+use blaze_ladder::front2::source::NamesSource as _;
 use blaze_text::{PutDisplay as _, Show, Writes as _, show_with};
 use bstd::{Cx, fs::{Dir, ReadWrite}, out::Out};
 
@@ -121,7 +122,10 @@ fn drain_records<'n>(
                 check_one_body(world, body, shared, alloc, &mut stats)
             });
             for one in reached.iter() {
-                report_verdicts(cx, err, one.listed, &one.got.0, &one.got.1, alloc, &mut stats)?;
+                report_verdicts(
+                    cx, err, one.listed, |file| records.file_shown(krate, file),
+                    &one.got, alloc, &mut stats,
+                )?;
             }
         }
     }
@@ -178,11 +182,15 @@ fn report_verdicts<'n>(
     cx: &Cx,
     err: &Out,
     listed: blaze_ladder::front2::project_records::Listed<'n>,
-    types: &blaze_ladder::front2::project::BodyVerdict<'static>,
-    borrows: &blaze_ladder::front2::borrows::BorrowVerdict<'static>,
+    file_shown: impl Fn(u32) -> Option<&'n str>,
+    verdicts: &(
+        blaze_ladder::front2::project::BodyVerdict<'static>,
+        blaze_ladder::front2::borrows::BorrowVerdict<'static>,
+    ),
     alloc: blaze_own::Alloc<'static>,
     stats: &mut Stats,
 ) -> Result<(), ErrorText> {
+    let (types, borrows) = verdicts;
     // The initializer listing also contains declarations such as required trait
     // constants. Lowering identifies those by their explicit NoBody result.
     if matches!(types.refused, Some(Refused::NoBody)) {
@@ -193,6 +201,8 @@ fn report_verdicts<'n>(
         return Ok(());
     }
     stats.errors += 1;
+    // File numbers are local to the target crate. Read its display path only on a failure.
+    let path = listed.at.and_then(|at| file_shown(at.file));
     let heading = show_with(|out| {
         out.str("error: target completeness check failed for ");
         match listed.body {
@@ -200,6 +210,9 @@ fn report_verdicts<'n>(
             BodyRef::Member { container, name, .. } => out.put_display(&container).str("::").str(name),
         };
         if let Some(at) = listed.at {
+            if let Some(path) = path {
+                out.str(" in ").str(path);
+            }
             out.str(" at file ").int(at.file).str(", byte ").int(at.start);
         }
     });
@@ -220,7 +233,7 @@ fn report_verdicts<'n>(
         emit_line(cx, err, show_with(|out| _ = out.str("  type check gap: ").put_display(gap)), alloc)?;
     }
     if let Some(why) = &borrows.refused {
-        emit_line(cx, err, show_with(|out| _ = out.str("  borrow check refused: ").str(why.text())), alloc)?;
+        emit_line(cx, err, show_with(|out| _ = out.str("  borrow check refused: ").put_display(why)), alloc)?;
     }
     Ok(())
 }
