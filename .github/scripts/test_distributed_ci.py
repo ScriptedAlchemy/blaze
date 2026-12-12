@@ -288,7 +288,8 @@ class AcceptanceGateTests(unittest.TestCase):
             observed,
         )
 
-    def control_rows(self, names, package):
+    @staticmethod
+    def control_rows(names, package):
         tests = [{"event":"test", "test":f"{index:064x}", "path":f"{package}/lib:model/tests::{name}",
                   "outcome":"passed", "ran_because":"run_all", "basis":None, "failure":None}
                  for index, name in enumerate(names)]
@@ -387,14 +388,25 @@ class AcceptanceGateTests(unittest.TestCase):
 
     def test_owner_field_bound_regression_runs_under_blaze_test(self):
         case = "suite::instance_holes::owner_field_bounds_select_only_the_matching_impl"
-        passed = f"test {case} ... ok\n"
-        for log, code in ((passed, 0), ("running 0 tests\n", 0),
-                          (passed.replace(case, "unrelated"), 0), (passed, 23),
-                          (passed.replace("ok", "FAILED"), 0)):
-            with self.subTest(log=log, code=code), tempfile.TemporaryDirectory() as directory:
+        names = (ROOT / ".github/lowering-controls.txt").read_text().splitlines()
+        self.assertIn(case, names)
+        for plant, code in (("pass", 0), ("empty", 0), ("unrelated", 0), ("pass", 23),
+                            ("failed", 0), ("old-output", 0), ("absent", 0)):
+            with self.subTest(plant=plant, code=code), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 env = self.fixture(root)
                 saved = root / "tests.txt"
+                reported = [] if plant == "empty" else names
+                tests, summary = self.control_rows(reported, "blaze-typeck")
+                if plant == "unrelated":
+                    tests[names.index(case)]["path"] = "blaze-typeck/lib:model/unrelated"
+                if plant == "failed":
+                    tests[names.index(case)]["outcome"] = "failed"
+                log = "".join(json.dumps(row) + "\n" for row in tests + [summary])
+                if plant == "old-output":
+                    log = f"test {case} ... ok\n"
+                if plant == "absent":
+                    log = ""
                 saved.write_text(log)
                 blaze = root / "commands/blaze"
                 blaze.write_text(
@@ -406,15 +418,14 @@ class AcceptanceGateTests(unittest.TestCase):
                                       cwd=ROOT, env={**os.environ, **env, "CASE_ARGV": str(root / "argv.txt"),
                                                      "CASE_LOG": str(saved), "CASE_EXIT": str(code)},
                                       text=True, capture_output=True, timeout=30, check=False)
-                # The workflow step runs four package branches; the fixture exits 0/23 for every.
-                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                self.assertEqual(done.returncode == 0, plant == "pass" and code == 0, done.stdout + done.stderr)
+                if code:
+                    self.assertEqual(done.returncode, code)
                 argv = (root / "argv.txt").read_text().splitlines()
-                self.assertIn("-p", argv)
-                self.assertIn("blaze-typeck", argv)
-                self.assertIn("--run-all", argv)
+                self.assertEqual(argv[:7], ["test", "-p", "blaze-typeck", "-p", "blaze-build", "-p", "blaze-body-build"])
+                self.assertEqual(argv[-6:], ["--view", "json", "--", "--run-all", "--format", "json"])
 
     def test_abi_cases_are_included_in_blaze_scoped_test_partitions(self):
-        text = MAIN.read_text()
         cases = (
             "cabi::tests::classes_follow_the_fundamental_types_and_homogeneous_aggregates",
             "cabi::tests::sixteen_byte_alignment_rounds_to_an_even_register",
@@ -424,18 +435,16 @@ class AcceptanceGateTests(unittest.TestCase):
             "tests::cabi_i128::native::c_i128_last_register_pair_matches_host_abi",
             "tests::cabi_i128::native::c_i128_spilled_pair_matches_host_abi",
             "tests::cabi_i128::native::c_i128_aligned_stack_pair_matches_host_abi",
-            "sota::isel::abi_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole",
+            "tests::c_abi_wide_integers_stay_one_scalar_in_bodies_calls_and_shims",
         )
         body = shell_step(MAIN, "package-scoped blaze tests")
-        self.assertIn("-p blaze-build", body)
-        self.assertIn("-p blaze-emit", body)
-        # The named causal controls are executed by blaze test in these packages; the
-        # dedicated control step binds the complete distributed list to JSON output.
-        # Package-scoped `blaze test` executes the complete package test graphs; the
-        # workflow does not hard-code every ABI case name in YAML.
-        self.assertIn("-p blaze-build", body)
-        self.assertIn("blaze test -p blaze-emit", body)
-        self.assertIn("-f .github/scripts/blaze-controls.jq", body)
+        lowering = (ROOT / ".github/lowering-controls.txt").read_text().splitlines()
+        emission = (ROOT / ".github/emission-controls.txt").read_text().splitlines()
+        for case in cases:
+            self.assertIn(case, lowering)
+        self.assertIn("variadic_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole", emission)
+        for suite in ("lowering", "emission"):
+            self.assertIn(f"--rawfile required .github/{suite}-controls.txt", body)
 
     def test_source_smoke_failure_or_absent_completion_cannot_issue_receipt(self):
         for code, said, identity_code in ((0,"source CLI: every check passed",0),
@@ -687,18 +696,25 @@ class CompilerWorkflowWiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             blaze = root / "blaze"
-            blaze.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> argv\nexit "$TEST_EXIT"\n')
+            blaze.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/argv"\n'
+                             'cat "$RUNNER_TEMP/report"\nexit "$TEST_EXIT"\n')
             blaze.chmod(0o700)
-            for code in (0, 23):
-                with self.subTest(code=code):
-                    (root / "argv").write_text("")
-                    env = dict(PATH=directory + os.pathsep + os.environ["PATH"], TEST_EXIT=str(code))
-                    done = subprocess.run([*shell_command(MAIN, name), "-c", body], cwd=root, env=env,
+            names = (ROOT / ".github/emission-controls.txt").read_text().splitlines()
+            for code, missing in ((0, False), (23, False), (0, True)):
+                with self.subTest(code=code, missing=missing):
+                    tests, summary = AcceptanceGateTests.control_rows(names[1:] if missing else names, "blaze-emit")
+                    (root / "report").write_text("".join(json.dumps(row) + "\n" for row in tests + [summary]))
+                    env = dict(PATH=directory + os.pathsep + os.environ["PATH"], TEST_EXIT=str(code), RUNNER_TEMP=directory)
+                    done = subprocess.run([*shell_command(MAIN, name), "-c", body], cwd=ROOT, env=env,
                                           text=True, capture_output=True, timeout=15)
-                    self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+                    if missing:
+                        self.assertNotEqual(done.returncode, 0)
+                    else:
+                        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
                     self.assertEqual((root / "argv").read_text().splitlines(), [
                         "test", "-p", "blaze-emit", "-p", "blaze-tier", "-p", "blaze-export",
-                        "--remote-cache", "https://pkg.ix.dev", "--stats", "--", "--run-all",
+                        "--remote-cache", "https://pkg.ix.dev", "--stats", "--view", "json",
+                        "--", "--run-all", "--format", "json",
                     ])
 
     def fixture(self, root, *, fail="", code=0):

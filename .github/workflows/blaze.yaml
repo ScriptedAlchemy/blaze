@@ -206,13 +206,17 @@ jobs:
               --rawfile extra .github/distributed-native-controls.txt -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "1" ]; then
             timeout -k 30 3000 blaze test -p blaze-launch-rt \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all
+              --remote-cache https://pkg.ix.dev --stats -- --deadline 300s --run-all
           elif [ "${{ matrix.partition }}" = "2" ]; then
-            timeout -k 30 9000 blaze test -p blaze-typeck -p blaze-build \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all
+            log="$RUNNER_TEMP/blaze-tests-lowering.log"
+            timeout -k 30 9000 blaze test -p blaze-typeck -p blaze-build -p blaze-body-build \
+              --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+            jq -Rne --rawfile required .github/lowering-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "3" ]; then
+            log="$RUNNER_TEMP/blaze-tests-emission.log"
             timeout -k 30 5400 blaze test -p blaze-emit -p blaze-tier -p blaze-export \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all
+              --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+            jq -Rne --rawfile required .github/emission-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "4" ]; then
             # The store (its deterministic simulation tests and planted-bug controls, rule 43)
             # and the native build-script and proc-macro runners.

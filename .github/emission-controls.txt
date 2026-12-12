@@ -1,0 +1,6 @@
+variadic_tests::i128_placement_uses_the_target_pair_rule_and_spills_whole
+asm_table_tests::rows_match_the_a64_layouts
+asm_table_tests::refusals_name_the_token
+quad_tests::an_f128_add_calls_addtf3_in_q_registers
+opt::unprofiled_tests::a_run_record_of_a_function_that_may_be_hot_is_optimized
+opt::unprofiled_tests::a_run_record_of_a_cold_or_noreturn_function_is_fast
