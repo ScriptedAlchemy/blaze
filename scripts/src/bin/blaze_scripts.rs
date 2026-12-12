@@ -1,13 +1,12 @@
-//! blaze-scripts: single multicall binary dispatching all active gate scripts (`tools/gate.txt`)
-//! plus single-process batch runners (`selftests`, `ledgers`, `structure`, `ratchets`) so the gate
-//! runs 100% of its invariants in 6 parallel rows instead of 39 cold-started processes.
+//! blaze-scripts dispatches the gate's shared executable and its single-process batches
+//! (`selftests`, `ledgers`, `structure`, `ratchets`). The gate also has independent rows.
 //!
 //! Invocation:
-//! - Via symlink whose basename matches a bundled script (e.g. `$BLAZE_SCRIPTS/docs check`):
+//! - Via a hard link whose basename matches a bundled script (e.g. `$BLAZE_SCRIPTS/docs check`):
 //!   dispatches directly to that script with `argv[1..]`.
 //! - Directly as `blaze-scripts <script> [args...]` or `blaze_scripts <script> [args...]`.
 //! - Batch modes (called by `tools/gate.txt`):
-//!   - `blaze_scripts selftests` — runs every active gate script's `selftest` in one process.
+//!   - `blaze_scripts selftests` — runs the selftests assigned to that batch in one process.
 //!   - `blaze_scripts ledgers` — runs rules, reality, kb, docs, invariants, lean sources, lint
 //!     table, hash domains, and shaders stale in one process.
 //!   - `blaze_scripts structure '<json>'` — runs homes (`all`), thirdparty (`all`), and layouts
@@ -28,6 +27,8 @@ use blaze_script::input::{self, Fields, Input, InputError};
 mod allocs;
 #[path = "ambient.rs"]
 mod ambient;
+#[path = "changed.rs"]
+mod changed;
 #[path = "docs.rs"]
 mod docs;
 #[path = "domains.rs"]
@@ -56,6 +57,8 @@ mod reality;
 mod rules;
 #[path = "shaders.rs"]
 mod shaders;
+#[path = "sys_imports.rs"]
+mod sys_imports;
 #[path = "thirdparty.rs"]
 mod thirdparty;
 #[path = "untyped.rs"]
@@ -63,10 +66,11 @@ mod untyped;
 
 type Entry = fn(&[String]);
 
-/// All 18 active gate scripts in sorted order (read by `.github/actions/script/bins.sh scripts`).
+/// Sorted entry points for dispatch by executable name or subcommand.
 const SCRIPTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),
+    ("changed", changed::run_cli),
     ("docs", docs::run_cli),
     ("domains", domains::run_cli),
     ("dups", dups::run_cli),
@@ -81,11 +85,12 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("reality", reality::run_cli),
     ("rules", rules::run_cli),
     ("shaders", shaders::run_cli),
+    ("sys_imports", sys_imports::run_cli),
     ("thirdparty", thirdparty::run_cli),
     ("untyped", untyped::run_cli),
 ];
 
-/// Every active gate script exposing a CLI `selftest` (sorted; `domains` uses `#[cfg(test)]`).
+/// `changed` and `sys_imports` have their own gate rows. `domains` uses `#[cfg(test)]`.
 const SELFTESTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),
@@ -457,7 +462,7 @@ fn main() {
     if invoked == "blaze-scripts" || invoked == "blaze_scripts" || invoked == "scripts" {
         let Some(sub) = all.get(1) else {
             eprintln!(
-                "usage: blaze-scripts <script|selftests|ledgers|structure|ratchets> [args...]\n   or: <symlink-named-script> [args...]\n\nsupported scripts ({}): {}",
+                "usage: blaze-scripts <script|selftests|ledgers|structure|ratchets> [args...]\n   or: <script> [args...]\n\nsupported scripts ({}): {}",
                 SCRIPTS.len(),
                 supported_list(),
             );
@@ -516,7 +521,7 @@ mod tests {
 
     #[test]
     fn scripts_table_is_sorted_unique_and_complete() {
-        assert_eq!(SCRIPTS.len(), 18);
+        assert_eq!(SCRIPTS.len(), 20);
         for pair in SCRIPTS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "SCRIPTS must be strictly sorted: {} >= {}", pair[0].0, pair[1].0);
         }
@@ -524,6 +529,10 @@ mod tests {
             assert!(lookup(name).is_some(), "lookup failed for {name}");
         }
         assert_eq!(SELFTESTS.len(), 17);
+        for own_row in ["changed", "sys_imports"] {
+            assert!(lookup(own_row).is_some());
+            assert!(!SELFTESTS.iter().any(|(name, _)| *name == own_row));
+        }
         for pair in SELFTESTS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "SELFTESTS must be strictly sorted: {} >= {}", pair[0].0, pair[1].0);
         }

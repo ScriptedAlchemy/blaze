@@ -12,9 +12,6 @@ command -v blaze >/dev/null 2>&1 || die "no blaze on PATH; run ./.github/actions
 selection=$("$here/bins.sh" "$job")
 [ -n "$selection" ] || die "bins.sh $job returned no binaries"
 mapfile -t rows <<< "$selection"
-packages=$(printf '%s\n' "${rows[@]}" | awk '{print $1}' | sort -u)
-pkg=$(printf '%s\n' "$packages" | head -n 1)
-mapfile -t bins < <(printf '%s\n' "${rows[@]}" | awk '{print $3}')
 
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTDOCFLAGS RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
   CARGO_BUILD_TARGET CARGO_BUILD_JOBS CARGO_INCREMENTAL BLAZE_BACKEND BLAZE_OPT BLAZE_EMIT
@@ -29,8 +26,10 @@ run_bounded() {
   shift
   if command -v timeout >/dev/null 2>&1; then
     timeout -k 30 "$seconds" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout -k 30 "$seconds" "$@"
   else
-    "$@"
+    die "building scripts requires timeout or gtimeout"
   fi
 }
 
@@ -42,32 +41,20 @@ build_one() {
   [ -x "$out" ] || die "blaze build produced no executable at $out"
 }
 
-if [ "$pkg" = scripts ] && [ "${#bins[@]}" -gt 1 ]; then
-  build_one scripts blaze-scripts "$fresh/blaze-scripts"
-  multicall=$(
-    printf '%s\n' blaze_scripts
-    sed -nE 's/^[[:space:]]*\("([a-z0-9_]+)",[[:space:]]+[a-z0-9_]+::run_cli\),$/\1/p' scripts/src/bin/blaze_scripts.rs
-  )
-  newline=$'\n'
-  for name in "${bins[@]}"; do
-    if [[ "$newline$multicall$newline" == *"$newline$name$newline"* ]]; then
-      # The cache verifier requires a regular executable for every invocation name.
-      ln "$fresh/blaze-scripts" "$fresh/$name"
-    else
-      row=$(printf '%s\n' "${rows[@]}" | awk -v n="$name" '$3 == n {print; exit}')
-      pkg_name=${row%% *}
-      build_one "$pkg_name" "$name" "$fresh/$name"
+for row in "${rows[@]}"; do
+  read -r pkg target name <<< "$row"
+  if [ "$target" = blaze-scripts ]; then
+    if [ ! -f "$fresh/$target" ]; then
+      build_one "$pkg" "$target" "$fresh/$target"
     fi
-  done
-else
-  for row in "${rows[@]}"; do
-    pkg_name=${row%% *}
-    name=$(printf '%s\n' "$row" | awk '{print $3}')
-    build_one "$pkg_name" "$name" "$fresh/$name"
-  done
-fi
+    # Dispatch uses argv[0]. Cache entries must be regular executable files.
+    ln "$fresh/$target" "$fresh/$name"
+  else
+    build_one "$pkg" "$target" "$fresh/$name"
+  fi
+done
 
 echo "$key" > "$fresh/KEY"
 rm -rf "$dir"
 mv "$fresh" "$dir"
-echo "build.sh: ${#bins[@]} script(s) for job '$job' in $dir under $key"
+echo "build.sh: ${#rows[@]} script(s) for job '$job' in $dir under $key"

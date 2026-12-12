@@ -657,6 +657,8 @@ class CompilerWorkflowWiringTests(unittest.TestCase):
             self.assertIn(pin, refused.stderr)
 
     def test_every_selected_script_job_has_a_complete_binary_list(self):
+        source = (ROOT / "scripts/src/bin/blaze_scripts.rs").read_text()
+        entries = source.split("const SCRIPTS:", 1)[1].split("\n];", 1)[0]
         for workflow in (MAIN, MAIN.with_name("release.yaml")):
             jobs = [line.strip().split()[1] for line in workflow.read_text().splitlines()
                     if line.strip().startswith("job: ")]
@@ -669,6 +671,13 @@ class CompilerWorkflowWiringTests(unittest.TestCase):
                     self.assertTrue(done.stdout.strip())
                     for line in done.stdout.splitlines():
                         self.assertEqual(len(line.split()), 3, line)
+                        package, target, name = line.split()
+                        if target == "blaze-scripts":
+                            self.assertEqual(package, "scripts")
+                            if name != "blaze_scripts":
+                                self.assertIn(f'("{name}", {name}::run_cli)', entries)
+                        else:
+                            self.assertEqual(target, name)
 
     def test_bootstrap_publishes_only_the_installed_identity(self):
         action = ROOT / ".github/actions/blaze-bootstrap/action.yml"
@@ -781,24 +790,38 @@ sys.exit(int(os.environ["FAIL_CODE"]) if name == os.environ["FAIL_STAGE"] else 0
             blaze.write_text(
                 '#!/bin/sh\n'
                 '[ "$1" = build ] && [ "$2" = --aot-experimental ] || exit 38\n'
+                '[ "$3" = -p ] && [ "$5" = --bin ] || exit 39\n'
+                'printf "%s/%s\\n" "$4" "$6" >> "$BUILDS"\n'
                 'while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done\n'
                 '[ "$1" = -o ] || exit 1\n'
                 'printf "fixture" > "$2" && chmod 755 "$2"\n')
             blaze.chmod(0o700)
-            env = dict(PATH=directory + os.pathsep + os.environ["PATH"])
+            builds = root / "builds"
+            env = dict(PATH=directory + os.pathsep + os.environ["PATH"], BUILDS=str(builds))
             def run(script, job="scripts"):
                 return subprocess.run([".github/actions/script/" + script, str(output), "key", job],
                                       env=env, cwd=ROOT, capture_output=True, text=True, timeout=15)
-            for job in ("lean", "release"):
+            for job in ("lean", "release", "changes"):
                 with self.subTest(job=job):
+                    builds.write_text("")
                     built = run("build.sh", job)
                     self.assertEqual(built.returncode, 0, built.stderr)
                     hit = run("check.sh", job)
                     self.assertEqual(hit.returncode, 0, hit.stderr)
+                    if job == "changes":
+                        self.assertEqual(builds.read_text().splitlines(), ["scripts/blaze-scripts"])
+                        self.assertTrue((output / "changed").samefile(output / "blaze-scripts"))
+                    if job == "lean":
+                        self.assertEqual(builds.read_text().splitlines(), ["scripts/lean_gate"])
+            builds.write_text("")
             built = run("build.sh")
             self.assertEqual(built.returncode, 0, built.stderr)
             hit = run("check.sh")
             self.assertEqual(hit.returncode, 0, hit.stderr)
+            self.assertEqual(builds.read_text().splitlines().count("scripts/blaze-scripts"), 1)
+            for name in ("changed", "sys_imports", "gate", "blaze_scripts"):
+                with self.subTest(entry=name):
+                    self.assertTrue((output / name).samefile(output / "blaze-scripts"))
             gate = output / "gate"
             gate.unlink()
             gate.symlink_to("blaze-scripts")

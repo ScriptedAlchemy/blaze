@@ -49,9 +49,16 @@ fi
 selected=()
 while read -r pkg bin; do
   [ -f "$pkg/src/bin/$bin.rs" ] || die "$job requires $pkg/src/bin/$bin.rs"
-  case "$pkg/$bin" in
-    scripts/blaze_scripts) selected+=("$pkg blaze-scripts $bin") ;;
-    *) selected+=("$pkg $bin $bin") ;;
+  # The key and the build must agree on the link target even for a single
+  # invocation name. The ledger and the workspace runner have their own mains.
+  case "$job/$bin" in
+    scripts/ledger|scripts/ci_storage|scripts/ci_test) target=$bin ;;
+    scripts/*|changes/changed)
+      target=blaze-scripts
+      [ -f scripts/src/bin/blaze_scripts.rs ] || die "missing multicall target $target"
+      ;;
+    *) target=$bin ;;
   esac
+  selected+=("$pkg $target $bin")
 done <<< "$rows"
 printf '%s\n' "${selected[@]}"
