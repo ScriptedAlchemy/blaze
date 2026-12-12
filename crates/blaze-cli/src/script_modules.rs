@@ -3,13 +3,12 @@
 //! artifact claim. The worker also hands the engine the dynamic compiler reads of that claim.
 
 use blaze_build_script::module_record::NativeSelection;
-use blaze_drive::{Kind, Name, Task, TaskFailure, Why};
+use blaze_drive::{Kind, Name, TaskFailure, Why};
 use blaze_ids::ContentId;
 use blaze_keyed::proof::{Snapshot, scope};
 use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
 use bstd::cx::Cx;
 
-use crate::CliError;
 use crate::work::{Did, Made, held_str};
 
 pub(crate) use crate::scripts::RanAs;
@@ -196,25 +195,24 @@ pub(crate) fn run<'b>(
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     compile: Option<crate::native_module_compile::CompileInputs<'_>>,
     slot: crate::engine_status::SlotHandle<'_>,
-    task: &Task<'_>,
+    name: Name,
     held: &'b bstd::mem::Frame,
     observed: &mut crate::native_module_compile::ModuleReads,
-) -> Result<Did<'b>, CliError> {
+) -> Did<'b> {
     let _cx = cx.span("script module: look the module up");
-    let name = task.name;
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
     let Some(home) = home else {
-        return Ok(Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under the home, and HOME is not set"));
+        return Did::Hole(refused("no home: the module store is under it"), "the build-script module store is under the home, and HOME is not set");
     };
     let store = std::path::Path::new(home).join(blaze_paths::home::ROOT);
     let Wanted { script_unit, ran_as: _, package, version, features, files, deps, expected_probes } = wanted;
     let Some(inputs) = compile else {
         let producer = crate::producers::proc_macro_compiler_id(scripts_producer);
         let words = bstd::mem::format_in!(held, "no current compiler input view for {package} {version} producer {producer}");
-        return Ok(Did::Hole(refused("the native module inputs cannot be proved"), held_str(words.as_str(), held)));
+        return Did::Hole(refused("the native module inputs cannot be proved"), held_str(words.as_str(), held));
     };
     if inputs.producers.get::<blaze_ids::producer::Scripts>().id() != scripts_producer.id() {
-        return Ok(Did::Hole(refused("the native compiler changed"), "the planned and worker compiler identities disagree"));
+        return Did::Hole(refused("the native compiler changed"), "the planned and worker compiler identities disagree");
     }
     match crate::native_module_compile::compile_build_script(
         cx, &store, inputs, observed, script_unit, package, version, features, files, deps, expected_probes, slot,
@@ -225,13 +223,13 @@ pub(crate) fn run<'b>(
             made.out = selected_out(selected);
             made.payload.extend_from_slice(&selected.encode());
             observed.receipt = Some(module.into_receipt());
-            Ok(Did::Done(made))
+            Did::Done(made)
         }
         Err(why) => {
             // A failed compile may have read a missing file. Until its reads can be attached
             // to the failure, the engine must keep it owed.
             let words = bstd::mem::format_in!(held, "the build script of {package} {version}: native self-compilation failed: {why}");
-            Ok(Did::Hole(refused("native build-script module could not be established"), held_str(words.as_str(), held)))
+            Did::Hole(refused("native build-script module could not be established"), held_str(words.as_str(), held))
         }
     }
 }

@@ -11314,21 +11314,6 @@ impl blaze_ladder::front2::tables::recorder::ReadSink for CoveredHeadReads {
     fn binding(&self, _: ItemKey, _: blaze_surface::Namespace, _: &str) {}
 }
 
-/// Keep the evaluators' prepared definitions separate so an open head records the inputs
-/// of every definition it uses, including definitions a closed head already evaluated.
-struct BodyHeadConsts<'n> {
-    open: crate::engine_head_consts::HeadConsts<'n, 'n, Tables<'n, 'n>>,
-    closed: crate::engine_head_consts::HeadConsts<'n, 'n, Tables<'n, 'n>>,
-    covered_by_names: &'n core::cell::Cell<bool>,
-}
-
-impl<'n> ConstValues<'n> for BodyHeadConsts<'n> {
-    fn eval(&mut self, store: &mut blaze_ladder::front2::heads::Store<'n>, keys: &mut blaze_ladder::front2::keys::Keys, key: ItemKey) -> Result<(), blaze_ladder::front2::consts::ConstFail> {
-        let consts = if self.covered_by_names.get() { &mut self.closed } else { &mut self.open };
-        consts.eval(store, keys, key)
-    }
-}
-
 #[derive(Clone, Copy)]
 struct LazyFreezer<'n> {
     index: &'n blaze_ladder::front2::index::Index<'n>,
@@ -11506,13 +11491,15 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
         }
         self.freeze_depth.set(self.freeze_depth.get().saturating_add(1));
         let reset_guard = FreezeResetGuard { depth: &self.freeze_depth, reset: self.freeze_reset, exhausted: self.freeze_exhausted };
-        let covered_by_names = core::cell::Cell::new(self.heads.covered_by_names(cell));
         let froze_res = {
-            let mut consts = BodyHeadConsts {
-                open: crate::engine_head_consts::HeadConsts::new(self.tables.reading_into(self.evaluated), lazy.index, self.fb),
-                closed: crate::engine_head_consts::HeadConsts::new(self.tables.reading_into(&CoveredHeadReads), lazy.index, self.fb),
-                covered_by_names: &covered_by_names,
+            // Each freeze owns its prepared definitions. An open head must record even
+            // definitions evaluated by a previous freeze covered by a closed names key.
+            let reads: &'n dyn ReadSink = if self.heads.covered_by_names(cell) {
+                &CoveredHeadReads
+            } else {
+                self.evaluated
             };
+            let mut consts = crate::engine_head_consts::HeadConsts::new(self.tables.reading_into(reads), lazy.index, self.fb);
             let known = BodiesFlightKnown { names: self.names, heads: self.heads, flights: self.dep_flights };
             let known_source = blaze_ladder::front2::tables::head::KnownSource { heads: &known, errors: self.head_errors };
             let mut freezer = SeededHeads::new(SeededHeadsOpts {

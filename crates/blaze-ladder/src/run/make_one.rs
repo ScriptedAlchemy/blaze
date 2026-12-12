@@ -182,12 +182,8 @@ struct EntryLirCapture<'e> {
 /// entry (optionally also capturing encoded `BLZLIR02` bytes for release LTO), or hand back the
 /// verified LIR and resolved reference tables directly.
 enum BuildSink<'e, 'a, A: core::alloc::Allocator = Alloc<'a>> {
-    Code { sink: CodeSink<'e, 'a>, lir_capture: Option<EntryLirCapture<'e>> },
+    Entry { entry: &'e mut AVec<'a, u8>, lir_capture: Option<EntryLirCapture<'e>> },
     Lir { alloc: A, out: &'e mut Option<BuiltLir<A>>, declared: Option<&'e mut crate::body_ids::DeclaredList<'a>> },
-}
-
-enum CodeSink<'e, 'a> {
-    Entry(&'e mut AVec<'a, u8>),
 }
 
 /// How many bodies were checked for a walk's makes: the claim "a run that finds every record
@@ -1599,7 +1595,7 @@ fn make_instance_timed<'a, P: FrontEnd, T: Typing<P>>(
     let fn_guard = ResetOnDrop(fn_frame);
     let fn_erased = blaze_own::Erased::new(&*fn_guard.0);
     let fn_alloc = fn_erased.handle();
-    let mut sink = BuildSink::<Alloc<'a>>::Code { sink: CodeSink::Entry(entry), lir_capture };
+    let mut sink = BuildSink::<Alloc<'a>>::Entry { entry, lir_capture };
     run_instance_loop(program, typing, core, fn_alloc, checks, tabled, name, &mut sink)
 }
 
@@ -1644,7 +1640,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
                     c_text: blaze_own::Vec::new_in(out_alloc),
                 });
             }
-            BuildSink::Code { sink: CodeSink::Entry(entry), lir_capture } => {
+            BuildSink::Entry { entry, lir_capture } => {
                 let built = tag.build(fn_alloc)
                     .map_err(|error| RunError::Build { function: synthetic(), error, range: None })?;
                 if let Some(cap) = lir_capture.as_mut() {
@@ -1711,9 +1707,9 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     // undeclared `G<T>` symbols / `Failure::Unresolved`).
     let poly_sink = match &*sink {
         BuildSink::Lir { .. } => PolySink::Lir,
-        BuildSink::Code { sink: CodeSink::Entry(_), lir_capture: None, .. } => PolySink::Entry(0),
-        BuildSink::Code { sink: CodeSink::Entry(_), lir_capture: Some(EntryLirCapture { mode: EmitMode::Full, .. }), .. } => PolySink::Entry(1),
-        BuildSink::Code { sink: CodeSink::Entry(_), lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => PolySink::Entry(2),
+        BuildSink::Entry { lir_capture: None, .. } => PolySink::Entry(0),
+        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::Full, .. }), .. } => PolySink::Entry(1),
+        BuildSink::Entry { lir_capture: Some(EntryLirCapture { mode: EmitMode::LirOnly, .. }), .. } => PolySink::Entry(2),
     };
     let concrete = witness_specialization_context(name).is_some();
     let poly_plan = if concrete {
@@ -1730,7 +1726,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     };
     let (instance, pending_poly_cache, count_unique_after) = match poly_plan {
         PolyReusePlan::Hit { cache_key, rep_instance, extra_reads } => {
-            if let (Some(cached_entry), BuildSink::Code { sink: CodeSink::Entry(entry), lir_capture }) =
+            if let (Some(cached_entry), BuildSink::Entry { entry, lir_capture }) =
                 (core.work.poly_entries.get().0.get(&cache_key), &mut *sink)
             {
                 entry.extend_from_slice(cached_entry.prefix.as_slice());
@@ -1785,7 +1781,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         &mut pull_owners,
     )?;
     let entry_start = match &*sink {
-        BuildSink::Code { sink: CodeSink::Entry(entry), .. } => entry.len(),
+        BuildSink::Entry { entry, .. } => entry.len(),
         BuildSink::Lir { .. } => 0,
     };
     run_resolve_and_emit_phase2(
@@ -1803,7 +1799,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         sink,
     )?;
     if let Some((cache_key, extra_reads)) = pending_poly_cache
-        && let BuildSink::Code { sink: CodeSink::Entry(entry), lir_capture } = &mut *sink
+        && let BuildSink::Entry { entry, lir_capture } = &mut *sink
         && let Some(prefix_len) = core.work.last_entry_prefix_len
         && let Some(truncate_at) = entry_start.checked_add(prefix_len)
     {
@@ -4585,7 +4581,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             let _ = built_slot.take();
             return Ok(Phase2::Done);
         }
-        BuildSink::Code { sink, lir_capture } => {
+        BuildSink::Entry { entry, lir_capture } => {
             // Capture pre-LTO `BLZLIR02` BEFORE `bound.bind(&mut funcs)` appends soft-float
             // routines, producing byte-identical bytes to `build_lir_with_reach_in` (Rule 25).
             // Skip capture for Phase 2 cold witness trampolines (`skip_lir_capture`) so Tier-1
@@ -4699,26 +4695,22 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
             }
             let seal_from = work.clock.map(|c| c.now());
             let read_list = work.reads.seal(&mut work.ground, fn_alloc).map_err(|error| RunError::CodeRecord { function: name(), error: CodeRecordError::Reads(error) })?;
-            match sink {
-                CodeSink::Entry(entry) => {
-                    if let (Some(c), Some(from)) = (work.clock, seal_from) {
-                        work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
-                    }
-                    let emitted_from = work.clock.map(|c| c.now());
-                    let (made, direct_attempt) = make_entry_with_vtables_tracked(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
-                        .map_err(|error| RunError::CodeRecord { function: name(), error })?;
-                    if work.isa.arch == blaze_emit::Arch::Arm64 {
-                        work.direct_isel_stats.record(direct_attempt);
-                    }
-                    if let (Some(c), Some(from)) = (work.clock, emitted_from) {
-                        work.times.emit += c.now().saturating_sub(from);
-                        work.times.last = Some(MadeSizes::of(name(), built, &made));
-                    }
-                    work.last_entry_prefix_len =
-                        read_list_tail_bytes(&read_list).and_then(|tail| made.len().checked_sub(tail));
-                    entry.extend_from_slice(&made);
-                }
+            if let (Some(c), Some(from)) = (work.clock, seal_from) {
+                work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
             }
+            let emitted_from = work.clock.map(|c| c.now());
+            let (made, direct_attempt) = make_entry_with_vtables_tracked(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
+                .map_err(|error| RunError::CodeRecord { function: name(), error })?;
+            if work.isa.arch == blaze_emit::Arch::Arm64 {
+                work.direct_isel_stats.record(direct_attempt);
+            }
+            if let (Some(c), Some(from)) = (work.clock, emitted_from) {
+                work.times.emit += c.now().saturating_sub(from);
+                work.times.last = Some(MadeSizes::of(name(), built, &made));
+            }
+            work.last_entry_prefix_len =
+                read_list_tail_bytes(&read_list).and_then(|tail| made.len().checked_sub(tail));
+            entry.extend_from_slice(&made);
             let _ = built_slot.take();
             if let Some((at, part)) = from_coroutine {
                 work.stash[at].parts[part] = None;
@@ -5219,12 +5211,12 @@ fn interproc_poly_mode_for<A: core::alloc::Allocator>(
     allow_full_bfs: bool,
 ) -> InterprocPolyMode {
     match sink {
-        BuildSink::Code { sink: CodeSink::Entry(_), lir_capture: None, .. }
+        BuildSink::Entry { lir_capture: None, .. }
             if !has_shared_front && allow_full_bfs =>
         {
             InterprocPolyMode::Full
         }
-        BuildSink::Code { .. } | BuildSink::Lir { .. } => InterprocPolyMode::WitnessFree,
+        BuildSink::Entry { .. } | BuildSink::Lir { .. } => InterprocPolyMode::WitnessFree,
     }
 }
 
@@ -10000,8 +9992,8 @@ pub extern "C" fn main() -> i32 {
         let mut lir_out: Option<BuiltLir<blaze_own::Alloc<'_>>> = None;
 
         {
-            let sink = BuildSink::<blaze_own::Alloc<'_>>::Code {
-                sink: CodeSink::Entry(&mut entry),
+            let sink = BuildSink::<blaze_own::Alloc<'_>>::Entry {
+                entry: &mut entry,
                 lir_capture: None,
             };
             assert_eq!(
@@ -10026,8 +10018,8 @@ pub extern "C" fn main() -> i32 {
             );
         }
         {
-            let sink = BuildSink::<blaze_own::Alloc<'_>>::Code {
-                sink: CodeSink::Entry(&mut entry),
+            let sink = BuildSink::<blaze_own::Alloc<'_>>::Entry {
+                entry: &mut entry,
                 lir_capture: Some(EntryLirCapture {
                     machine,
                     shared,
@@ -10047,8 +10039,8 @@ pub extern "C" fn main() -> i32 {
             );
         }
         {
-            let sink = BuildSink::<blaze_own::Alloc<'_>>::Code {
-                sink: CodeSink::Entry(&mut entry),
+            let sink = BuildSink::<blaze_own::Alloc<'_>>::Entry {
+                entry: &mut entry,
                 lir_capture: Some(EntryLirCapture {
                     machine,
                     shared,

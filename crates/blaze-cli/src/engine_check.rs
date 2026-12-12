@@ -8432,7 +8432,7 @@ fn checking<'f, 's: 'f>(
                         return into.write_str(package).is_ok()
                             && into.write_str(" (standalone build-dependency module)").is_ok();
                     }
-                    if let Some(at) = world.script_module(name.subject).map(|module| module.crate_at) {
+                    if let Some(at) = world.script_module(name.subject).and_then(|module| module.crate_at) {
                         return crate_named(Some(world), at, " (its build script's module)", into);
                     }
                     let Some(run) = world.list().runs().find(|run| run.inputs.module == name.subject.0) else {

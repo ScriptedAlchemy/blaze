@@ -2872,7 +2872,7 @@ mod tests {
         let positive = sink.seal().expect("positive receipt");
         let current = now.now.native_files(&follow.stamps, frame).expect("frozen positive");
         let project = |files: &[(&str, NativeFact)], receipt: &blaze_build_script::receipt::SealedReceipt<'_>| {
-            native_reads(&cx, &root, &follow.stamps, files, receipt, heap.shared())
+            native_reads(&cx, &root, &follow.stamps, files, receipt, heap.shared()).map_err(CliError::from)
         };
         assert_refused!(project(frozen, &positive), CliError::NativeInput { .. }, "stale frozen negative");
         assert_refused!(project(current, &negative), CliError::NativeInput { .. }, "stale compiler receipt");

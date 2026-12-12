@@ -309,10 +309,12 @@ mod tests {
         clock.sleep(&cx, Duration::from_millis(50)).expect("advance simulation past stamp granularity");
         let settled = FromMeta::now(&clock);
         sweep::sweep_native_input(&cx, &root, &settled, &path, &mut after, &mut bytes).expect("settled source");
-        let current = SweepInputs::new(&after, &settled, [], [], alloc).expect("settled sweep");
-        assert_eq!(current.content(&probe), Ok(Answer::Present(digest)));
-        assert_eq!(current.verify_publication(&receipt, alloc).expect("same command facts").rows(), 1);
-        assert!(matches!(SweepInputs::new(&after, &initial, [], [], alloc), Err(ReceiptError::SnapshotUnsettled { .. })));
+        {
+            let current = SweepInputs::new(&after, &settled, [], [], alloc).expect("settled sweep");
+            assert_eq!(current.content(&probe), Ok(Answer::Present(digest)));
+            assert_eq!(current.verify_publication(&receipt, alloc).expect("same command facts").rows(), 1);
+            assert!(matches!(SweepInputs::new(&after, &initial, [], [], alloc), Err(ReceiptError::SnapshotUnsettled { .. })));
+        }
         let same = after.rows[0].native_input(file).expect("settled file");
         same.push(file, &mut after);
         assert_eq!(after.native_files(&settled, cx.frame()).expect("one distinct answer"), &[(file, same)]);

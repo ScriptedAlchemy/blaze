@@ -137,10 +137,8 @@ enum ModuleJob<'a> {
         compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
     Proc {
-        crates: Option<std::sync::Arc<crate::macros::MacroCrates>>,
-        home: Option<&'a str>,
-        checkout: &'a str,
-        graph: Option<Input>,
+        crates: std::sync::Arc<crate::macros::MacroCrates>,
+        home: &'a str,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
         compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
@@ -180,7 +178,30 @@ impl ModulePayload {
 enum WorkerOutput {
     Run(crate::scripts::PooledScript),
     Module(ModuleAnswer),
-    Refused(CliError),
+    Refused(ModuleError),
+}
+
+// Like a Names worker, a Scripts worker must never send frame-backed CliError
+// variants through its completion slot.
+const _: () = {
+    const fn crosses_a_thread<T: Send>() {}
+    crosses_a_thread::<WorkerOutput>();
+};
+
+enum ModuleError {
+    Invalid(&'static str),
+    Unseen { task: Name, read: Name },
+    Input(crate::engine_script_reads::NativeReadError),
+}
+
+impl From<ModuleError> for CliError {
+    fn from(error: ModuleError) -> Self {
+        match error {
+            ModuleError::Invalid(what) => Self::Text { what },
+            ModuleError::Unseen { task, read } => EngineCheckError::Unseen { task, read }.into(),
+            ModuleError::Input(error) => error.into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,48 +216,14 @@ impl ScriptLane {
     }
 }
 
-/// The one graph record a proc-module lookup was handed. The normal lookup uses
-/// `get_into` when building its identity table. Its table serves all following lookups.
-struct LookupStore<'a> {
-    name: Name,
-    graph: Option<(Key, &'a [u8])>,
-}
-
-impl LookupStore<'_> {
-    fn refused(&self) -> CliError {
-        EngineCheckError::Unseen { task: self.name, read: Name::unit_graph() }.into()
-    }
-}
-
-impl<'m> crate::store::Store<'m> for LookupStore<'_> {
-    fn get(&mut self, _: &Cx, _: Key) -> Result<Option<crate::store::Held<'m>>, CliError> { Err(self.refused()) }
-    fn get_into(&mut self, _: &Cx, key: Key, into: &mut bstd::mem::Bytes<'_>) -> Result<bool, CliError> {
-        let Some((given, bytes)) = self.graph else { return Err(self.refused()) };
-        if given != key { return Err(self.refused()); }
-        into.try_extend(bytes).map_err(|error| CliError::Store(crate::store::StoreFailure::Copy(error)))?;
-        Ok(true)
-    }
-    fn put(&mut self, _: &Cx, _: Key, _: &[u8]) -> Result<(), CliError> { Err(self.refused()) }
-    fn put_parts(&mut self, _: &Cx, _: Key, _: &[&[u8]]) -> Result<(), CliError> { Err(self.refused()) }
-    fn put_record(&mut self, _: &Cx, _: Key, _: blaze_keyed::kind::Tag, _: &[&[u8]], _: &[u8]) -> Result<blaze_keyed::store::Put, CliError> { Err(self.refused()) }
-    fn index_beside(&mut self, _: &Cx, _: Key, _: &[Key]) -> Result<(), CliError> { Err(self.refused()) }
-    fn map_all(&mut self, _: &Cx) -> Result<(), CliError> { Err(self.refused()) }
-    fn after_answer(&mut self, _: &Cx, _: &mut blaze_drive::profile::Profile) -> Result<(), CliError> { Err(self.refused()) }
-    fn public_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no public crate list") }
-    fn toolchain_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no toolchain crate list") }
-    fn keep_with_toolchain(&mut self, _: Key) -> Result<(), CliError> { Err(self.refused()) }
-    fn kept(&self) -> crate::store::StoreKept { crate::store::StoreKept::default() }
-}
-
 impl ModuleJob<'_> {
     /// A module panic belongs to this task. A returned refusal still has
     /// to reach the coordinator even when it is draining the worker queue.
     fn complete(
-        self, cx: &Cx, task: EngineTask, slot: crate::engine_status::SlotHandle<'_>,
+        self, cx: &Cx, name: Name, slot: crate::engine_status::SlotHandle<'_>,
         heap: &'static blaze_own::Heap,
     ) -> WorkerOutput {
-        let name = task.planned.name;
-        match work::unwinding(|| self.run(cx, task, slot, heap)) {
+        match work::unwinding(|| self.run(cx, name, slot, heap)) {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => WorkerOutput::Refused(error),
             Err(work::Panicked) => {
@@ -249,15 +236,11 @@ impl ModuleJob<'_> {
     fn run(
         self,
         cx: &Cx,
-        task: EngineTask,
+        name: Name,
         slot: crate::engine_status::SlotHandle<'_>,
         heap: &'static blaze_own::Heap,
-    ) -> Result<WorkerOutput, CliError> {
+    ) -> Result<WorkerOutput, ModuleError> {
         let frame = cx.frame();
-        let erased = blaze_own::Erased::new(frame);
-        let alloc = erased.handle();
-        let name = task.planned.name;
-        let drive = |inputs| drive_task(name, task.key, task.planned.source, inputs, Vec::new_in(alloc), alloc);
         let (kind, inputs) = match &self {
             Self::Build { compile, .. } => (TargetKind::BuildScript, *compile),
             Self::Proc { compile, .. } => (TargetKind::ProcMacro, *compile),
@@ -267,33 +250,29 @@ impl ModuleJob<'_> {
         let mut receipt = crate::native_module_compile::ModuleReads::new(heap.shared());
         let did = match self {
             Self::Build { wanted, home, scripts_producer, compile } => {
-                crate::script_modules::run(cx, home, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame, &mut receipt)?
+                crate::script_modules::run(cx, home, wanted, scripts_producer, compile, slot, name, frame, &mut receipt)
             }
             #[cfg(test)]
             Self::Fixture => unreachable!("a simulated lookup completes before opening the module store"),
-            Self::Proc { mut crates, home, checkout, graph, scripts_producer, compile } => {
-                let mut handed = LookupStore { name, graph: None };
-                let mut inputs = Vec::new_in(alloc);
-                inputs.extend(graph);
-                let rows = crate::sweep::Rows::new_in(frame);
-                let place = crate::macros::Place { home, checkout, members: None, rows: &rows };
-                crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, slot, &drive(inputs), frame, frame, &mut receipt)?
+            Self::Proc { crates, home, scripts_producer, compile } => {
+                crate::macros::run(cx, &crates, home, scripts_producer, compile, slot, name, frame, &mut receipt)
             }
         };
         let answer = match did {
             Did::Done(made) => {
                 let payload = ModulePayload::decode(&made.payload, made.out, kind)
-                    .ok_or_else(|| CliError::Text { what: "the native module lookup produced a malformed or mismatched selection proof" })?;
+                    .ok_or(ModuleError::Invalid("the native module lookup produced a malformed or mismatched selection proof"))?;
                 let (receipt, runtime) = receipt.finish(heap.shared());
-                let receipt = receipt.ok_or_else(|| CliError::Text { what: "a selected native module lacks its sealed compiler receipt" })?;
-                let inputs = inputs.ok_or_else(|| CliError::Text { what: "a selected native module lacks a command sweep" })?;
-                let reads = crate::engine_script_reads::native_reads(cx, inputs.root, &inputs.stamps, inputs.native_files, &receipt, heap.shared())?;
+                let receipt = receipt.ok_or(ModuleError::Invalid("a selected native module lacks its sealed compiler receipt"))?;
+                let inputs = inputs.ok_or(ModuleError::Invalid("a selected native module lacks a command sweep"))?;
+                let reads = crate::engine_script_reads::native_reads(cx, inputs.root, &inputs.stamps, inputs.native_files, &receipt, heap.shared())
+                    .map_err(ModuleError::Input)?;
                 ModuleAnswer::Found { out: made.out, payload, reads: ModuleEdges { compiler: reads, runtime } }
             }
             Did::Failed(failed) => ModuleAnswer::Failed(failed, None, false),
             Did::FailedSaying(failed, words) => ModuleAnswer::Failed(failed, Some(blaze_own::String::from_str_in(words, heap.shared())), false),
             Did::Hole(failed, words) => ModuleAnswer::Failed(failed, Some(blaze_own::String::from_str_in(words, heap.shared())), true),
-            Did::Need(wants) => return Err(EngineCheckError::Unseen { task: name, read: wants.first().map_or(name, |want| want.name) }.into()),
+            Did::Need(wants) => return Err(ModuleError::Unseen { task: name, read: wants.first().map_or(name, |want| want.name) }),
         };
         Ok(WorkerOutput::Module(answer))
     }
@@ -544,7 +523,7 @@ impl<'s> ScriptQueue<'s> {
             // Frame cells have no destructor. Take every answer and keep the first
             // worker refusal, still joining all handles before reporting it.
             if let Some((WorkerOutput::Refused(error), _, _)) = blaze_own::take_option(&mut *run.output.lock()) {
-                crate::engine_names::keep_first(&mut refused, error);
+                crate::engine_names::keep_first(&mut refused, error.into());
             }
             self.slots.release();
         }
@@ -1841,7 +1820,7 @@ impl<'f> ScriptsStage<'f> {
                         let shown = board.show_kind(Stage::Scripts, work_kind, label, 0, board.now(clock));
                         let slot = shown.handle();
                         let result = match job {
-                            ScriptWork::Module(job) => job.complete(cx, task, slot, heap),
+                            ScriptWork::Module(job) => job.complete(cx, name, slot, heap),
                             ScriptWork::Script(job) => WorkerOutput::Run(crate::scripts::pooled(cx, &job, clock)),
                             #[cfg(test)]
                             ScriptWork::Double(runner, name, plant, producers) => WorkerOutput::Run(runner.run(cx, root, name, plant, producers)),
@@ -1909,7 +1888,7 @@ impl<'f> ScriptsStage<'f> {
             return Err(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name }.into());
         };
         let done = match answer {
-            WorkerOutput::Refused(error) => return Err(error),
+            WorkerOutput::Refused(error) => return Err(error.into()),
             WorkerOutput::Run(pooled) => Completed::pooled(drive, pooled, frame)?,
             WorkerOutput::Module(answer) => {
                 let mut native = None;
@@ -2263,11 +2242,16 @@ impl<'f> ScriptsStage<'f> {
             let failure = TaskFailure { name, why: Why::Refused { what: "a proc-macro module's lookup with no lock read this command", rule: RULE } };
             return Ok(Dispatch::Answered(Completed::answer(drive, Did::FailedSaying(failure, "a proc-macro crate's module is looked up by its lock entry, and this command read no lock"))?));
         };
-        let graph = drive.inputs.iter().find(|input| input.name == Name::unit_graph()).copied();
-        if self.macros.is_none()
-            && let Some(home) = side.place.home
-        {
-            let graph = graph.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
+        let Some(home) = side.place.home else {
+            let failure = TaskFailure { name, why: Why::Refused { what: "no home: the module store is under it", rule: "macros.rs" } };
+            let did = Did::Hole(failure, "the proc-macro module store is under the home, and HOME is not set");
+            return Ok(Dispatch::Answered(Completed::answer(drive, did)?));
+        };
+        let crates = if let Some(listed) = &self.macros {
+            std::sync::Arc::clone(listed)
+        } else {
+            let graph = drive.inputs.iter().find(|input| input.name == Name::unit_graph()).copied()
+                .ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
             let scratch = Frame::with_reserve(crate::scripts::SCRIPT_FRAME, bstd::mem::Tag::Other)
                 .map_err(|_| CliError::Text { what: "a proc-macro lookup scratch frame could not be reserved" })?;
             let read = work::payload(cx, store, &graph, &scratch)?;
@@ -2285,14 +2269,18 @@ impl<'f> ScriptsStage<'f> {
                 Some(self.planned_macro_probes.as_slice()),
                 erased.handle(),
             ) {
-                Ok(listed) => self.macros = Some(std::sync::Arc::new(listed)),
+                Ok(listed) => {
+                    let listed = std::sync::Arc::new(listed);
+                    self.macros = Some(std::sync::Arc::clone(&listed));
+                    listed
+                }
                 Err(error) => {
                     let failed = TaskFailure { name, why: Why::Refused { what: "the macro crates could not be listed", rule: "macros.rs" } };
                     let words = bstd::mem::format_in!(frame, "the proc-macro crates of the graph could not be listed: {error}");
                     return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                 }
             }
-        }
+        };
         let compile = queue.ensure_compile_inputs(
             cx,
             store,
@@ -2301,14 +2289,7 @@ impl<'f> ScriptsStage<'f> {
             self.status_view,
         )?;
         let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
-        let lookup = ModuleJob::Proc {
-            crates: self.macros.as_ref().map(std::sync::Arc::clone),
-            home: side.place.home,
-            checkout: side.place.checkout,
-            graph,
-            scripts_producer,
-            compile,
-        };
+        let lookup = ModuleJob::Proc { crates, home, scripts_producer, compile };
         Ok(Dispatch::Run(ScriptWork::Module(lookup), drive))
     }
 

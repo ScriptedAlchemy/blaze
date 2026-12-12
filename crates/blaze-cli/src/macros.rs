@@ -18,7 +18,7 @@
 
 use std::alloc::Global;
 
-use blaze_drive::{Input, Kind, Name, Task, TaskFailure, Want, Why};
+use blaze_drive::{Kind, Name, TaskFailure, Why};
 use blaze_ids::ContentId;
 use blaze_keyed::proof::{Snapshot, scope};
 use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
@@ -31,8 +31,6 @@ use blaze_world::procs::{MacroIdentity, Unidentified, git_folders, identify};
 use bstd::cx::Cx;
 use bstd::mem::Frame;
 
-use crate::CliError;
-use crate::store::Store;
 use crate::work::{Did, Made, held_str};
 
 const SUBJECT_DOMAIN: &str = "blaze-cli macro crate 2";
@@ -241,8 +239,6 @@ pub(crate) fn part_source_with_dep_probes(source: ContentId, probes_hex: &str) -
 pub enum MacrosError {
     /// The graph record the task was handed does not decode.
     Graph(blaze_unit_graph::record::RecordRefused),
-    /// No lock was read this command (a graph needs one, so the layout is the tool's fault).
-    NoLock,
     /// The module store could not be listed, or a path crate's files read.
     Procs(blaze_world::procs::ProcsError),
     /// The command's derived-fact pin setting for dependency build scripts could not be opened.
@@ -253,7 +249,6 @@ impl core::fmt::Display for MacrosError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             MacrosError::Graph(refused) => write!(f, "the unit graph record at byte {}: {}", refused.at, refused.why),
-            MacrosError::NoLock => f.write_str("no lock was read this command"),
             MacrosError::Procs(error) => write!(f, "{error}"),
             MacrosError::Probes(error) => write!(f, "{error}"),
         }
@@ -417,75 +412,47 @@ fn classify_self_compile_error<'b>(
     Did::Hole(refused(what), held_str(words.as_str(), held))
 }
 
-/// One `MacroModule` task: asks for the graph's record, then looks its crate's module up.
+/// One `MacroModule` worker. The coordinator already read the graph with the command's
+/// lock and checkout, and shares the resulting identities across workers.
 #[expect(clippy::too_many_arguments, reason = "a task's edge: each argument one handle or frame of it")]
 pub(crate) fn run<'b>(
     cx: &Cx,
-    store: &mut dyn Store<'_>,
-    lock: Option<&crate::fetch::Lockfile<'_>>,
-    crates: &mut Option<std::sync::Arc<MacroCrates>>,
-    place: Place<'_, '_>,
+    crates: &MacroCrates,
+    home: &str,
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     compile: Option<crate::native_module_compile::CompileInputs<'_>>,
     slot: crate::engine_status::SlotHandle<'_>,
-    task: &Task<'_>,
-    frame: &Frame,
+    name: Name,
     held: &'b Frame,
     observed: &mut crate::native_module_compile::ModuleReads,
-) -> Result<Did<'b>, CliError> {
+) -> Did<'b> {
     let cx = cx.span("macro module: look the module up");
-    let name = task.name;
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
-    let Some(home) = place.home else {
-        return Ok(Did::Hole(refused("no home: the module store is under it"), "the proc-macro module store is under the home, and HOME is not set"));
-    };
     let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
-    if crates.is_none() {
-        let Some(graph) = task.inputs.iter().find(|input: &&Input| input.name == Name::unit_graph()) else {
-            let mut wants = blaze_own::Vec::with_capacity_in(1, held);
-            wants.push(Want { name: Name::unit_graph(), home: Name::unit_graph() });
-            return Ok(Did::Need(wants));
-        };
-        let read = crate::work::payload(&cx, store, graph, frame)?;
-        // The task's frame carries no header: erased here, for this task's scratch.
-        let scratch = blaze_own::Erased::new(frame);
-        let listed = match lock {
-            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, scratch.handle()),
-            None => Err(MacrosError::NoLock),
-        };
-        match listed {
-            Ok(listed) => *crates = Some(std::sync::Arc::new(listed)),
-            Err(error) => {
-                let words = bstd::mem::format_in!(held, "the proc-macro crates of the graph could not be listed: {error}");
-                return Ok(Did::Hole(refused("the macro crates could not be listed"), held_str(words.as_str(), held)));
-            }
-        }
-    }
-    let crates = crates.as_ref().expect("listed above");
     let at = crates.partition_point(|(subject, _)| *subject < name.subject);
     let Some(entry) = crates.get(at).filter(|(subject, _)| *subject == name.subject) else {
-        return Ok(Did::FailedSaying(refused("a macro crate the graph does not name"), "a `MacroModule` part names a crate this command's graph does not hold"));
+        return Did::FailedSaying(refused("a macro crate the graph does not name"), "a `MacroModule` part names a crate this command's graph does not hold");
     };
     let listed = match &entry.1 {
         Ok(listed) => listed,
         Err(MacroListFailure::Unidentified(why)) => {
             let words = bstd::mem::format_in!(held, "proc-macro module not looked up: {why}");
-            return Ok(Did::FailedSaying(refused("a macro crate without a module identity"), held_str(words.as_str(), held)));
+            return Did::FailedSaying(refused("a macro crate without a module identity"), held_str(words.as_str(), held));
         }
         Err(MacroListFailure::Probes(why)) => {
             let words = bstd::mem::format_in!(held, "proc-macro dependency probe identity refused: {why}");
             let failed = refused("the proc-macro's dependency probe identity could not be verified");
             let words = held_str(words.as_str(), held);
             // A refusal the graph it read makes stands with that graph; one of the live probes is a hole.
-            return Ok(if why.kind.is_a_graph_fact() { Did::FailedSaying(failed, words) } else { Did::Hole(failed, words) });
+            return if why.kind.is_a_graph_fact() { Did::FailedSaying(failed, words) } else { Did::Hole(failed, words) };
         }
     };
     let identity = &listed.identity;
     let Some(inputs) = compile else {
-        return Ok(Did::Hole(refused("the native proc-macro inputs cannot be proved"), "missing current compiler input view"));
+        return Did::Hole(refused("the native proc-macro inputs cannot be proved"), "missing current compiler input view");
     };
     if inputs.producers.get::<blaze_ids::producer::Scripts>().id() != scripts_producer.id() {
-        return Ok(Did::Hole(refused("the native compiler changed"), "the planned and worker compiler identities disagree"));
+        return Did::Hole(refused("the native compiler changed"), "the planned and worker compiler identities disagree");
     }
     match crate::native_module_compile::compile_proc_macro(
         &cx, &modules, inputs, observed, listed.unit, identity, listed.dep_probes, slot,
@@ -499,9 +466,9 @@ pub(crate) fn run<'b>(
                 made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
             }
             observed.receipt = Some(module.into_receipt());
-            Ok(Did::Done(made))
+            Did::Done(made)
         }
-        Err(why) => Ok(classify_self_compile_error(name, &identity.package, &identity.version, &why, held)),
+        Err(why) => classify_self_compile_error(name, &identity.package, &identity.version, &why, held),
     }
 }
 
