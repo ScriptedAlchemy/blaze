@@ -510,14 +510,22 @@ class AcceptanceGateTests(unittest.TestCase):
                 self.assertEqual(done.returncode == 0, plant in (None,"bootstrap","ignored-sibling") and code == 0,
                                  done.stderr)
 
-    def test_cli_and_store_require_fresh_controls_and_the_sealed_source_cli(self):
-        for suite in ("cli", "store"):
+    def test_source_suites_require_fresh_controls_and_the_sealed_source_cli(self):
+        cases = [
+            ("cli", None, ["blaze-cli"], "signed_scope_directory_excludes_a_scope_missing_a_d189_child"),
+            ("launch", "1", ["blaze-launch-rt", "blaze-launcher"],
+             "linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125"),
+            ("store", "4", ["blaze-cas", "blaze-build-script", "blaze-proc-macro", "blaze-world", "blaze-sim"],
+             "the_oracle_catches_a_sweep_rebased_on_the_peer_manifest"),
+            ("ladder", "6", ["blaze-ladder"], "site_file_tests::calls_definitions_and_traps_use_the_invocation_crates_file_name"),
+            ("core", "7", ["blaze-sys", "blaze-core"], "temp::tests::the_complete_socket_address_selects_the_temporary_root"),
+        ]
+        for suite, partition, packages, control in cases:
             cli = suite == "cli"
             step = ("test CLI publication and native inputs with the source compiler" if cli
                     else "package-scoped blaze tests")
             names = (ROOT / f".github/{suite}-controls.txt").read_text().splitlines()
-            self.assertIn("signed_scope_directory_excludes_a_scope_missing_a_d189_child" if cli
-                          else "the_oracle_catches_a_sweep_rebased_on_the_peer_manifest", names)
+            self.assertIn(control, names)
             for plant in ["pass","missing","nonzero"] + (["stale"] if cli else []):
                 with self.subTest(suite=suite, plant=plant), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
@@ -527,8 +535,7 @@ class AcceptanceGateTests(unittest.TestCase):
                     program.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$RUNNER_TEMP/args"\n'
                                        'cat "$RUNNER_TEMP/tests"\nexit "$TEST_EXIT"\n')
                     program.chmod(0o700)
-                    tests, summary = self.control_rows(names[1:] if plant == "missing" else names,
-                                                       "blaze-cli" if cli else "blaze-cas")
+                    tests, summary = self.control_rows(names[1:] if plant == "missing" else names, packages[0])
                     (root/"tests").write_text("".join(json.dumps(row)+"\n" for row in tests + [summary]))
                     env.update(TEST_EXIT="23" if plant == "nonzero" else "0",
                                IDENTITY_EXIT="15" if plant == "stale" else "0")
@@ -538,7 +545,8 @@ class AcceptanceGateTests(unittest.TestCase):
                         self.assertEqual(checks, [{"command":"verify", "binaries":str(program.parent),
                                                    "services":True}] * (2 if plant == "pass" else 1))
                     else:
-                        body = shell_step(MAIN, step).replace("${{ matrix.partition }}", "4")
+                        assert partition is not None
+                        body = shell_step(MAIN, step).replace("${{ matrix.partition }}", partition)
                         done = subprocess.run([*shell_command(MAIN, step), "-c", body], cwd=ROOT, check=False,
                                               env={**os.environ, **env}, text=True, capture_output=True, timeout=30)
                     self.assertEqual(done.returncode == 0, plant == "pass", done.stderr)
@@ -549,9 +557,9 @@ class AcceptanceGateTests(unittest.TestCase):
                     if cli:
                         self.assertEqual(argv[:5], ["test","-p","blaze-cli","--features","publish"])
                     else:
-                        self.assertEqual(argv[1:11:2], ["-p"] * 5)
-                        self.assertEqual(argv[2:11:2], ["blaze-cas","blaze-build-script","blaze-proc-macro","blaze-world","blaze-sim"])
-                    self.assertEqual(argv[-6:], ["--view","json","--","--run-all","--format","json"])
+                        self.assertEqual(argv[1:argv.index("--remote-cache")], [arg for pkg in packages for arg in ("-p", pkg)])
+                    deadline = ["--deadline", "300s"] if suite == "launch" else []
+                    self.assertEqual(argv[argv.index("--view"):], ["--view","json","--",*deadline,"--run-all","--format","json"])
 
     def test_owner_field_bound_regression_runs_under_blaze_test(self):
         case = "suite::instance_holes::owner_field_bounds_select_only_the_matching_impl"

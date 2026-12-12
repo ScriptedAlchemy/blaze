@@ -808,7 +808,7 @@ fn linux_guest_atexit_resolves_lazy_jit_slot_before_quiesce() {
 ///
 /// Exercises the real `blaze-launcher` child process with `Down::ThreadLocals`, a `Space::Tls`
 /// template (`0x1122_3344_5566_7788`), and the exact AArch64 `tls_addr_indexed` access sequence
-/// (`and x10, x10, #0x7fff_ffff_ffff_ffff; mrs x11, tpidr_el0; add x11, x11, x10; ...`):
+/// beginning with `sbfx x10, x10, #0, #63` to decode the signed displacement.
 /// 1. Main thread touches the thread-local (slow-path miss -> `getter` allocates table + copy from
 ///    template and writes table into `*root_at`), verifies initial value, mutates it to
 ///    `0xDEAD_BEEF_CAFE_BABE`, and re-reads via the inline fast path.
@@ -838,6 +838,7 @@ fn linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125() {
     const BLR_X16: u32 = 0xD63F_0200;
     const RET: u32 = 0xD65F_03C0;
     const INIT_VAL: u64 = 0x1122_3344_5566_7788;
+    const DECODE_ROOT_X10: u32 = 0x9340_F94A; // sbfx x10, x10, #0, #63
     const MAIN_VAL: u64 = 0xDEAD_BEEF_CAFE_BABE;
     const WORKER_VAL: u64 = 0x0000_0000_0000_9999;
 
@@ -983,7 +984,7 @@ fn linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125() {
     emit(&mut access_rec, MOV_FP_SP);
     emit_got_load(&mut access_rec, 9, t_desc); // x9 = desc
     emit(&mut access_rec, ldr_off(10, 9, 8)); // x10 = desc.root
-    emit(&mut access_rec, 0x9240_F94A); // and x10, x10, #0x7fffffffffffffff
+    emit(&mut access_rec, DECODE_ROOT_X10);
     emit(&mut access_rec, 0xD53B_D04B); // mrs x11, tpidr_el0
     emit(&mut access_rec, 0x8B0A_016B); // add x11, x11, x10
     emit(&mut access_rec, ldr_off(12, 11, 0)); // x12 = *root_at (table)
@@ -1068,6 +1069,18 @@ fn linux_aarch64_hosted_thread_local_runs_across_threads_without_exit_125() {
     emit(&mut main_rec, STP_FP_LR_PRE64);
     emit(&mut main_rec, MOV_FP_SP);
     emit(&mut main_rec, STP_X19_X20_16);
+    // The hosted ELF slot is positive, so clearing just bit 63 also reaches it.
+    // Exercise the same decoder with a negative displacement without dereferencing it.
+    let below = (-8i64).cast_unsigned();
+    emit_u64(&mut main_rec, 10, blaze_code::tls::linux_root_word(below).expect("signed root"));
+    emit(&mut main_rec, DECODE_ROOT_X10);
+    emit_u64(&mut main_rec, 9, below);
+    emit(&mut main_rec, cmp_rr(9, 10));
+    emit(&mut main_rec, b_eq(5));
+    emit(&mut main_rec, 0x5280_0120); // mov w0, #9
+    emit(&mut main_rec, LDP_X19_X20_16);
+    emit(&mut main_rec, LDP_FP_LR_POST64);
+    emit(&mut main_rec, RET);
     // First touch on main thread: expect `INIT_VAL`.
     emit_got_load(&mut main_rec, 16, t_access_m);
     emit(&mut main_rec, BLR_X16);

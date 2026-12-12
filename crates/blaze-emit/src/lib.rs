@@ -136,7 +136,8 @@
 //! (rule 45): libpthread's `_pthread_getspecific_direct` reads the thread's specific-data slots
 //! there, and a key from `pthread_key_create` is its slot's index; the test
 //! `the_direct_tsd_read_equals_pthread_getspecific` fails if an OS changes that layout. On Linux
-//! ([`Os::Linux`]) the launcher's own thread-local at `tpidr_el0 + root`, which the getter keeps.
+//! ([`Os::Linux`]) the getter keeps the table in the descriptor's root slot at
+//! `tpidr_el0` plus the signed displacement in the low 63 bits of `root`.
 //!
 //! # The subset
 //!

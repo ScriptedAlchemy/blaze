@@ -212,8 +212,10 @@ jobs:
             jq -Rne --rawfile required .github/distributed-controls.txt \
               --rawfile extra .github/distributed-native-controls.txt -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "1" ]; then
-            timeout -k 30 3000 blaze test -p blaze-launch-rt \
-              --remote-cache https://pkg.ix.dev --stats -- --deadline 300s --run-all
+            log="$RUNNER_TEMP/blaze-tests-launch.log"
+            timeout -k 30 5400 blaze test -p blaze-launch-rt -p blaze-launcher \
+              --remote-cache https://pkg.ix.dev --stats --view json -- --deadline 300s --run-all --format json | tee "$log"
+            jq -Rne --rawfile required .github/launch-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "2" ]; then
             log="$RUNNER_TEMP/blaze-tests-lowering.log"
             timeout -k 30 9000 blaze test -p blaze-typeck -p blaze-build -p blaze-body-build \
@@ -232,12 +234,16 @@ jobs:
               --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
             jq -Rne --rawfile required .github/store-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           elif [ "${{ matrix.partition }}" = "6" ]; then
+            log="$RUNNER_TEMP/blaze-tests-ladder.log"
             timeout -k 30 5400 blaze test -p blaze-ladder \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all
+              --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+            jq -Rne --rawfile required .github/ladder-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           else
             # The syscall layer (fd-based tree walk, readlinkat, exec-by-fd) and the core effects.
+            log="$RUNNER_TEMP/blaze-tests-core.log"
             timeout -k 30 7200 blaze test -p blaze-sys -p blaze-core \
-              --remote-cache https://pkg.ix.dev --stats -- --run-all
+              --remote-cache https://pkg.ix.dev --stats --view json -- --run-all --format json | tee "$log"
+            jq -Rne --rawfile required .github/core-controls.txt --arg extra "" -f .github/scripts/blaze-controls.jq "$log"
           fi
       - name: confirm workspace tests kept the same binaries and source
         run: |

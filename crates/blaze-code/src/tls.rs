@@ -23,8 +23,8 @@ pub const DESC_CAP: i32 = 24;
 pub const DESC_VARS: i32 = 32;
 pub const DESC_BYTES: usize = 40;
 
-/// Bit 63 of the descriptor's `root`: the Linux form, where the root is the launcher's own
-/// thread-local and the getter stores the table's address there itself.
+/// Bit 63 of the descriptor's `root` marks the Linux form. The getter writes the table's
+/// address into the slot named by the signed displacement in the remaining bits.
 pub const ROOT_OWN: u64 = 1 << 63;
 
 /// The Linux access sequence sign-extends the low 63 bits, leaving bit 63 for
