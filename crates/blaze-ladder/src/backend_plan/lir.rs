@@ -9,7 +9,7 @@ use crate::run::make_one::{BuiltCallee, BuiltLir, export_lto::decode_built_lir_b
 use blaze_ids::ContentId;
 use blaze_lir::{BlockKind, Builder, Flags, Full, Op, Ty};
 use blaze_lir::builder::{Param, Variadic};
-use blaze_lir::func::{Conv, Ext, ParamKind, ParamRec, RefKind, SigId};
+use blaze_lir::func::{Conv, Ext, FnAttrs, Inline, ParamKind, ParamRec, RefKind, SigId};
 use blaze_own::{ABTreeMap, AVec, Alloc, BTreeMap, Vec};
 use blaze_tier::Machine;
 use core::fmt;
@@ -43,8 +43,12 @@ struct Shape {
 /// leaves. It cannot change the ABI, debug identity or trap site of a caller.
 fn shape(body: &BuiltLir<Alloc<'_>>, alloc: Alloc<'_>) -> Option<Shape> {
     let v = body.func.view();
+    // A thunk adds a call frame. Keep special calling and optimization contracts
+    // on their own bodies, including naked entries and functions with target features.
+    let attrs = FnAttrs(v.head.attrs);
     if v.sigs.len() != 1 || v.head.sig != 0 || !v.refs.is_empty() || !v.features.is_empty()
         || !body.traps.is_empty() || !body.vtable_data.is_empty() || v.block_starts.len() != 1
+        || attrs.with_inline(Inline::None).0 & !FnAttrs::NOUNWIND != 0 || attrs.inline() == Inline::Always
     {
         return None;
     }
@@ -58,6 +62,13 @@ fn shape(body: &BuiltLir<Alloc<'_>>, alloc: Alloc<'_>) -> Option<Shape> {
         })
         || v.ops.get(pos).copied() != Some(Op::Iconst as u8)
         || !matches!(Ty(v.tys[pos]), Ty::I32 | Ty::I64)
+        // A reference-free block can still read the return address, perform
+        // an indirect call or execute inline assembly. Only fold integer leaves.
+        || !(pos + 1..v.len()).all(|i| matches!(v.op(i),
+            Op::Iconst | Op::IconstWide | Op::Add | Op::Sub | Op::Mul | Op::Neg
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
+            | Op::Rotl | Op::Rotr | Op::Trunc | Op::Sext | Op::Zext | Op::Freeze | Op::Return
+        ))
     {
         return None;
     }
@@ -214,6 +225,7 @@ impl Emit for Compiler<'_> {
             let mut b: Builder<Alloc<'a>, Full> = Builder::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &params[..pos], &[ret]);
             b.set_signature(sig);
+            b.set_attrs(FnAttrs(body.func.head.attrs));
             let inner = b.sig(Conv::C, Variadic::No, &params, &[ret]);
             let callee = b.reference(RefKind::Func, 0);
             let entry = b.create_block(BlockKind::Normal);

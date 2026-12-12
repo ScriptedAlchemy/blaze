@@ -217,7 +217,8 @@ def stored_path(platform_name, kind="", name=None):
 def load_stored(path):
     for candidate in (path, os.path.join(os.path.dirname(path), LEGACY.get(os.path.basename(path), ""))):
         if os.path.isfile(candidate):
-            result = json.load(open(candidate))
+            with open(candidate) as evidence:
+                result = json.load(evidence)
             if isinstance(result, dict) and "schema" in result and "runbench" not in result:
                 if wrong := benchschema.errors(result):
                     raise ValueError(f"{candidate}: stored benchmark evidence is incomplete: {'; '.join(wrong)}")
@@ -1106,7 +1107,8 @@ def main():
     if isinstance(given, Charts):
         charts()
         return 0
-    result = json.load(open(given.result))
+    with open(given.result) as evidence:
+        result = json.load(evidence)
     runtime = isinstance(result, dict) and "runbench" in result
     if runtime:
         wrong = runtime_wrong(result) if result["runbench"] else ["runbench.py wrote nothing"]

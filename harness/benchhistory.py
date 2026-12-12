@@ -207,7 +207,8 @@ def percentile(values, p):
 def live_line(files, machine, run_url=None):
     line = dict(suite="live", results={})
     for path in files:
-        latency = json.load(open(path))
+        with open(path) as evidence:
+            latency = json.load(evidence)
         if "modes" not in latency:
             raise SystemExit(f"{path}: not a live_latency.py result with metadata (no `modes`)")
         for field in ("date", "commit", "run_url"):
@@ -394,7 +395,8 @@ def main():
         raise SystemExit(__doc__)
     given = load(sys.argv[1])
     if isinstance(given, Build):
-        result = json.load(open(given.result))
+        with open(given.result) as evidence:
+            result = json.load(evidence)
         line = build_line(result, given.suite, given.run_url)
         default = f"{slug(platform(result))}{'' if given.suite == 'build' else '-' + given.suite}.jsonl"
         append(given.history or os.path.join(HISTORY, default), line)

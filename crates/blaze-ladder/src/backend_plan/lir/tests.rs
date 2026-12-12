@@ -31,6 +31,28 @@ fn leaf(literal: u128, op: Op) -> Vec<u8, SharedAlloc<'static>> {
 }
 
 #[test]
+fn only_ordinary_integer_leaves_can_acquire_a_thunk() {
+    let alloc = heap().alloc();
+    let bytes = leaf(3, Op::Xor);
+    let mut body = decode_built_lir_body_in(&bytes, alloc).unwrap();
+    body.func.head.attrs = FnAttrs(FnAttrs::NOUNWIND).with_inline(Inline::Never).0;
+    assert!(shape(&body, alloc).is_some());
+    for special in [
+        FnAttrs::NAKED, FnAttrs::COLD, FnAttrs::OPT_NONE, FnAttrs::GPU_CONVERGENT,
+        FnAttrs(0).with_inline(Inline::Always).0,
+    ] {
+        body.func.head.attrs = special;
+        assert!(shape(&body, alloc).is_none(), "special function attributes {special:#x}");
+    }
+    body.func.head.attrs = 0;
+    body.func.features.extend_from_slice(b"+lse");
+    assert!(shape(&body, alloc).is_none());
+    let divides = leaf(3, Op::Udiv);
+    let body = decode_built_lir_body_in(&divides, alloc).unwrap();
+    assert!(shape(&body, alloc).is_none(), "a divisor cannot become an unchecked parameter");
+}
+
+#[test]
 fn release_grants_emit_real_folded_and_separate_records_then_reuse_them() {
     let alloc = heap().alloc();
     let settings = ContentId([11; 32]);

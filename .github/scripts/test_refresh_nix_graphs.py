@@ -27,7 +27,8 @@ SPEC.loader.exec_module(graph)
 class GraphProcessTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.directory = Path(self.temp.name)
+        # getcwd() returns the physical path even when TMPDIR goes through a symlink.
+        self.directory = Path(self.temp.name).resolve()
         self.children = []
         self.descendants = []
         self.real_popen = subprocess.Popen
@@ -319,9 +320,10 @@ class RefreshTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / "repo"
+        scratch = Path(self.temp.name).resolve()
+        self.root = scratch / "repo"
         self.root.mkdir()
-        self.out = Path(self.temp.name) / "artifact"
+        self.out = scratch / "artifact"
         self.git("init", "-q")
         for directory in (self.root, self.root / "demo/life"):
             directory.mkdir(parents=True, exist_ok=True)
