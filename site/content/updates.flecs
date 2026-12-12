@@ -1,0 +1,24 @@
+// Historical pages from the fork. These precede updates/*.flecs so prerequisites resolve to pages.
+site {
+  updates : Page {
+    Title: {"Archived experiments"}
+    Description: {"Historical notes on the const macro experiments in the 2026 canary releases."}
+    P first("October 28, 2026 · [Const macros](/updates/const-macros)")
+    P trees("November 12, 2026 · [Const macros return trees](/updates/const-macro-trees)")
+
+    "const-macros" : Page {
+      Narrow
+      Title: {"Const macros"}
+      Description: {"How the October 28, 2026 canary expanded a derive in its own package."}
+      Lede history("Archived October 28, 2026 · Canary v0.20261028.9. This page describes the first experimental API.")
+      Section what("A macro in your own package") {
+        P derive("The canary let you write a derive as a function in the package that used it. The compiler’s const evaluator expanded the function directly, skipping compilation and loading of a separate WebAssembly proc macro crate.")
+        P how("The workspace opted in with `experimental = [\"const-macros\"]` in `workspace.metadata.blaze`. Each participating package set `const-macros = \"src/macros.rs\"` in `package.metadata.blaze`.")
+      }
+      Section stage("The first interface") {
+        P text("A derive took and returned text through `fn(&str) -> String`. The [November 12 canary](/updates/const-macro-trees) replaced that interface with typed syntax trees.")
+        Dim source("Read the [archived design](https://github.com/ScriptedAlchemy/blaze/blob/018397596a7a583c0e0896e4d7866d49c9bbdf8c/docs/future/const-macros.md).")
+      }
+    }
+  }
+}

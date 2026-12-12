@@ -24,7 +24,7 @@ from pathlib import Path
 RENDERER = Path(__file__).resolve().parent
 OUT = RENDERER / "target" / "site"
 FILES = ("site.wasm", "site-snapshot.wasm")
-REPO = "indexable-inc/blaze"
+REPO = "ScriptedAlchemy/blaze"
 ARTIFACT = "site-renderer"
 
 

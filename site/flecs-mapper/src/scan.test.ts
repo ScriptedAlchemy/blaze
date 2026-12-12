@@ -64,3 +64,15 @@ test('the const-macro-trees page retains its quoted prerequisite', () => {
 		assert.equal(source.slice(prerequisite.tgt.s, prerequisite.tgt.e), '"site.updates.const-macros"');
 	}
 });
+
+test('the archived const macro prerequisite resolves to a page with content', async () => {
+	const scripts = ['schema.flecs', 'updates.flecs', 'updates/const-macro-trees.flecs'].map((file) =>
+		readFileSync(path.resolve(import.meta.dirname, '../../content', file), 'utf8'),
+	);
+	const result = await run(wasm, scripts, ['site']);
+	assert.ok(result.ok, JSON.stringify(result));
+	const pages = result.entities.filter((entity) => entity.parent === 'site.updates');
+	const prerequisite = pages.find((page) => page.name === 'const-macros');
+	assert.ok(prerequisite?.components?.Title);
+	assert.equal(pages.find((page) => page.name === 'const-macro-trees')?.pairs?.Requires, 'site.updates.const-macros');
+});

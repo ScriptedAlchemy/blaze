@@ -84,6 +84,8 @@ jobs:
           timeout -k 30 1800 cargo +"$(cat ../pins/toolchain)" build --manifest-path explore/wasm/Cargo.toml \
             --locked --release -p blaze-explore-wasm --target wasm32-unknown-unknown \
             --target-dir "$GITHUB_WORKSPACE/site/explore/wasm/target"
+          # Keep all artifact members at the root expected by renderer/fetch.py.
+          cp explore/wasm/target/wasm32-unknown-unknown/release/blaze_explore_wasm.wasm renderer/target/site/explore_core.wasm
         env:
           # Flecs's C for wasm32 (flecs-c's build.rs): the runner's clang has the wasm32 backend.
           CC_wasm32_unknown_unknown: clang-18
@@ -105,6 +107,8 @@ jobs:
           node-version: 24
       - run: bun install --frozen-lockfile
       - run: bun run build
+      - name: Verify the explorer ships the compiled module
+        run: cmp renderer/target/site/explore_core.wasm dist/explore/explore_core.wasm
       - run: bun run check
       # Without the token there is nothing to deploy with: the build above is still checked, and
       # the run says what is missing instead of failing every push that touches the site.
