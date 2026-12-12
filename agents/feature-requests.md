@@ -536,3 +536,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind** `strictness/lint`
 - **Friction / Bug** A temporary store could see a peer's committed scope directory while the command's original handle still lacked the records. Checking the hit count alone missed this.
 - **Request** Use `Lent::refresh_from_peer` on the serving handle before checking a peer's result. Preserve pending writes, roots and live lends. Require a two-reader simulation that reads the reused bytes and catches a skipped refresh.
+
+### 2026-12-12 — Distinguish SP and XZR in ARM64 compare operands
+
+- **Area** `blaze-emit` machine instruction selection
+- **Kind** `strictness/lint`
+- **Friction / Bug** A zero half of an I128 constant became XZR in a compare-immediate operand that encodes register 31 as SP. Machine verification caught the invalid instruction on pass_input seed 25.
+- **Request** Give immediate and register comparisons constructors with typed operand roles. A register that may be XZR must require the register form or explicit materialization.

@@ -6533,9 +6533,11 @@ pub(super) fn emit_i128_alu_raw(
                         dst: MReg::V(extended), rn: MReg::V(second_count), imm12: 64,
                         shift12: false, wide: true, sets_flags: false,
                     }, MInstFlags::NONE);
+                    // A constant zero half arrives as XZR. The immediate form reads register
+                    // 31 as SP, while the register form reads it as zero in both operands.
                     let (_, vf) = push_i128_flag_writer(
                         mfunc, next_vflag,
-                        MOp::CmpImm { rn: first, imm12: 0, shift12: false, wide: true },
+                        MOp::CmpReg { rn: first, rm: MReg::XZR, shift: None, wide: true },
                         MInstFlags::NONE,
                     );
                     let select = mfunc.push_inst(MOp::Csel {
@@ -24964,6 +24966,43 @@ mod tests {
         std::eprintln!("misel accepted {flat_n} flat and {pass_n} pass_input function-modes; every one was made");
         // The proof the check ran; `pass_n` is printed (misel may refuse a whole corpus's forms).
         assert!(flat_n > 0, "misel accepted no flat function: {flat_n} flat, {pass_n} pass_input");
+    }
+
+    /// Seed 25 of pass_input counted the leading zeros of an all-zero I128. A zero
+    /// high half for Clz or low half for Ctz must select 64 plus the other half's count.
+    #[test]
+    fn i128_counts_accept_zero_in_either_half_in_both_modes() {
+        let alloc = test_alloc();
+        for value in [0u128, 8, 1 << 67, (1 << 127) | 1] {
+            for op in [Op::Clz, Op::Ctz] {
+                let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+                let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let input = b.iconst(Ty::I128, value);
+                let count = b.unary(op, Flags::NONE, input);
+                let result = b.convert(Op::Trunc, Flags::NONE, Ty::I64, count);
+                b.ret(&[result]);
+                let func = b.finish_verified().expect("I128 count verifies");
+                for fast_mode in [false, true] {
+                    let opts = MIseOpts { fast_mode, ..default_opts() };
+                    let (emitted, _, _) = emit_mfunc_ssa_a64(func.verified(), &NoNames, opts, alloc)
+                        .unwrap_or_else(|e| panic!("{op:?} {value:#x} fast_mode {fast_mode}: {e}"));
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("map count");
+                        // SAFETY: the mapped AAPCS64 leaf has no arguments or relocations and
+                        // returns one I64. The mapping lives through the call.
+                        let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
+                        let want = if op == Op::Clz { value.leading_zeros() } else { value.trailing_zeros() };
+                        assert_eq!(run(), u64::from(want), "{op:?} {value:#x} fast_mode {fast_mode}");
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    assert!(!emitted.code.is_empty());
+                }
+            }
+        }
     }
 
     /// Calls the leaf `(u64, u64) -> u64` in `code` on a thread whose stack holds a frame past

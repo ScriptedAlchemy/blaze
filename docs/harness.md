@@ -90,30 +90,28 @@ acceptance so their results cannot be confused.
 |---|---|---|
 | `blaze.yaml` (`changes`) | pull request, merge-queue entry, push to main | Classifies the changed paths and selects the required jobs. |
 | `blaze.yaml` (`scripts`) | every change | The complete `tools/gate.txt` list: Python and Bun controls, multicall checks, the fork's objective ledger, and the workspace ratchets. |
-| `blaze.yaml` (`lean`) | every change | the Lean proofs (`scripts/src/bin/lean_gate.rs`, [v2/plan/proofs.md](plan/proofs.md)): `lake build` of `lean/` and `lean/analysis` with the pinned Lean, no `sorry`, and each theorem of `lean/theorems.json` held to Lean's three axioms by `#print axioms` |
+| `blaze.yaml` (`lean`) | every change | [Lean proofs](plan/proofs.md) run through `scripts/src/bin/lean_gate.rs`. The pinned Lean builds `lean/` and `lean/analysis`. Each theorem in `lean/theorems.json` must use only Lean's three axioms and no `sorry`. |
 | `blaze.yaml` (`workflows`) | every change | actionlint over `.github/workflows` (below) |
-| `blaze.yaml` (`blaze-tests`) | a change of code | Four package-scoped `blaze test` partitions cover distributed, launcher, type/build and emit packages with `--run-all`. |
+| `blaze.yaml` (`blaze-tests`) | a change of code | Seven bootstrap partitions run the distributed, launcher, type/build, emit/export, store/script, ladder and system/core suites with `--run-all`. |
+| `blaze.yaml` (`cli-tests`) | a change of code | Partition 5 uses the verified source compiler and shelf to exercise CLI publication and native inputs. |
 | `blaze.yaml` (`distributed-core`) | every change | All targets and the tests of `blaze-wire`, `blaze-dist`, `blaze-dist-local` and `blaze-serve`, including named causal controls. This is native library evidence. |
 | `blaze.yaml` (`source-compiler`) | a change of code | Builds the CLI, launcher, fact shim, and retained services, verifies source and binary identity, and runs cold, warm, body-edit and invalid-source controls. |
 | `blaze.yaml` (`production-acceptance`) | a change of code | Runs the retained two-worker and fault acceptance against those sealed binaries and requires complete dev/release receipts. A missing compiler bridge is a failure. |
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
 | `fmt.yaml` | successful full main-push `blaze` CI, or manual main run | verified CI-only formatter artifact, two real formatting passes, and a retained candidate patch for normal PR admission |
-| `llvm.yaml` | a change of its recipe, by hand | the pinned LLVM (`pins/llvm.json`) built for each target by `.github/scripts/llvm.py` on hosted runners, and put into R2 (`.github/scripts/r2.py`) |
 | `release.yaml` | Release previews and publication | Builds and checks the five binaries and pinned shelf on macOS ARM64 and Linux ARM64; publishes qualified bundles to the fork's GitHub Releases. |
 | `site.yaml` | a change of the site, by hand | builds and checks `site/`; a push to main deploys it |
 
-The compiler jobs run for changes that touch an input listed by the `changes` job's
-classifier (`scripts/src/bin/gate_changes.rs`). That list covers the compiler and its tests,
-workspace manifests and lock, compiler and release scripts (`scripts/` and `scripts-release/`),
-toolchain pins, and the fork's acceptance helpers and fixtures. An unavailable or truncated
-comparison counts as code. Add inputs here when a required job starts reading them.
+On pull requests and merge queue entries, `scripts/src/bin/changed.rs` reports affected
+packages and their dependents. Both scoped and full selections run all eight partitions.
+Pushes to main and manual runs select the full suite.
 
 Jobs that run repository binaries get them from `.github/actions/script`. Its key binds the
 job's selected targets, local dependency sources, manifests and reachable lockfile entries,
-bootstrap digest, toolchain inputs, and runner image. A miss builds those targets from `scripts`
-or `scripts-release` with the digest-pinned bootstrap blaze (`blaze build --compile-all`). That
-cache does not qualify the source compiler. For a local gate, use the same runner and the same list with an explicit
-binaries directory: `blaze run -q -p scripts --bin gate -- '{"command":"run","scripts":"target/debug"}'`.
+bootstrap digest, toolchain inputs, build action and runner image. On a miss the pinned
+bootstrap runs `blaze build --aot-experimental` for the selected `scripts` or `scripts-release`
+targets. The cache contains standalone executables so a new runner can use them without
+the builder's JIT store. The source compiler still needs its own acceptance checks.
 
 A change reaches main through a **pull request** alone
 ([contributing.md](contributing.md#landing-a-change)), merged once `ci` passes on it: a change
@@ -169,14 +167,8 @@ made by this document. The upstream repository's ruleset does not establish this
 rules. Integration stays in its draft pull request until the required checks and production
 acceptance are complete; an absent receipt or skipped required job is not a pass.
 
-What is known to be wrong is written down, says why, and does not fail the run. Once it comes
-out right, it fails the run until it is taken off the list:
-
-- `harness/known-failures.toml`: Rust unit tests that are known to fail, by crate and full name,
-  each with a one-line cause. This file is retained for historical reference; the acceptance harnesses
-  (`test_distributed.py`, `test_real_smoke.py`, `test_exec_observer.py`) cover active checks.
-
-A failure joins the list only with an owner and a cause, in the change that explains it.
+`harness/known-failures.toml` is a historical record. The workflow requires the selected
+package tests and named controls to pass, including tests listed in that record.
 
 ## Release verification
 

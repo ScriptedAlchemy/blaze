@@ -3,6 +3,8 @@
 
 use core::ffi::{CStr, c_char, c_int};
 use core::sync::atomic::{AtomicPtr, Ordering};
+use blaze_sys::posix::proc::{getenv, unsetenv};
+use blaze_sys::posix::signal::exit_now;
 use super::{Loaded, ProcessArgs};
 use crate::driver_tests::{ArgumentCase, Case};
 
@@ -10,8 +12,13 @@ const PREFIX: &[u8] = b"BLAZE_ARGS_PROBE=";
 static ESCAPED_ARGV: AtomicPtr<*const c_char> = AtomicPtr::new(core::ptr::null_mut());
 static ESCAPED_ENV: AtomicPtr<c_char> = AtomicPtr::new(core::ptr::null_mut());
 
-#[cfg(target_os = "linux")]
-unsafe extern "C" { static mut environ: *mut *mut c_char; }
+// The isolated child exercises the C runtime's own environment growth and exit list.
+unsafe extern "C" {
+    #[cfg(target_os = "linux")]
+    static mut environ: *mut *mut c_char;
+    fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
+    fn atexit(callback: unsafe extern "C" fn()) -> c_int;
+}
 
 /// This child is the only caller, with no other test running or guest thread started.
 fn environment() -> *mut *mut c_char {
@@ -58,9 +65,9 @@ extern "C" fn escaped_at_exit() {
             && argv.read().read() == b'Q' as c_char
             && CStr::from_ptr(env).to_bytes() == b"BLAZE_ARGS_PROBE=Before"
     };
-    // SAFETY: this ends only the isolated child. A distinctive success proves atexit ran;
+    // This ends only the isolated child. A distinctive success proves atexit ran;
     // ordinary exit(0) or a skipped callback cannot pass the parent assertion.
-    unsafe { libc::_exit(if intact { 42 } else { 86 }) }
+    exit_now(if intact { 42 } else { 86 })
 }
 
 /// The shared process dispatcher invokes this body in an isolated child with exactly the
@@ -69,8 +76,8 @@ pub(crate) fn child_case(case: ArgumentCase) -> i32 {
     // SAFETY: this isolated child has one test; it alone changes its environment. Force libc
     // to own an array before capture, then remove a launcher-like variable, as run setup does.
     unsafe {
-        assert_eq!(libc::setenv(c"BLAZE_ARGS_TEMP".as_ptr(), c"temporary".as_ptr(), 1), 0);
-        assert_eq!(libc::unsetenv(c"BLAZE_ARGS_TEMP".as_ptr()), 0);
+        assert_eq!(setenv(c"BLAZE_ARGS_TEMP".as_ptr(), c"temporary".as_ptr(), 1), 0);
+        assert_eq!(unsetenv(c"BLAZE_ARGS_TEMP".as_ptr()), 0);
     }
     let original = environment();
     {
@@ -82,7 +89,7 @@ pub(crate) fn child_case(case: ArgumentCase) -> i32 {
             inits_at: inits.as_ptr() as u64, inits: 1,
         }, &args).expect("the C initializer");
         // SAFETY: this key is supplied by the parent and remains present after the initializer.
-        let value = unsafe { libc::getenv(c"BLAZE_ARGS_PROBE".as_ptr()) };
+        let value = unsafe { getenv(c"BLAZE_ARGS_PROBE".as_ptr()) };
         assert!(!value.is_null());
         // SAFETY: getenv returned the live value of the child's key; no concurrent mutation.
         let text = unsafe { CStr::from_ptr(value) }.to_bytes();
@@ -109,12 +116,12 @@ pub(crate) fn child_case(case: ArgumentCase) -> i32 {
         // SAFETY: this child's next libc environment growth copies our externally owned
         // array. Removing the key afterwards must not free the original process-owned bytes.
         unsafe {
-            assert_eq!(libc::setenv(c"BLAZE_ARGS_ADDED".as_ptr(), c"added".as_ptr(), 1), 0);
+            assert_eq!(setenv(c"BLAZE_ARGS_ADDED".as_ptr(), c"added".as_ptr(), 1), 0);
             assert_ne!(environment().cast_const().cast::<*const c_char>(), args.envp());
-            assert_eq!(libc::unsetenv(c"BLAZE_ARGS_PROBE".as_ptr()), 0);
-            assert!(libc::getenv(c"BLAZE_ARGS_PROBE".as_ptr()).is_null());
+            assert_eq!(unsetenv(c"BLAZE_ARGS_PROBE".as_ptr()), 0);
+            assert!(getenv(c"BLAZE_ARGS_PROBE".as_ptr()).is_null());
             assert_eq!(CStr::from_ptr(saved).to_bytes(), b"BLAZE_ARGS_PROBE=Before");
-            assert_eq!(libc::atexit(escaped_at_exit), 0);
+            assert_eq!(atexit(escaped_at_exit), 0);
         }
     }
     // ProcessArgs metadata has ended before the callback reads its escaped pointers.

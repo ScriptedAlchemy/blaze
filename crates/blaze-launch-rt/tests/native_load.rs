@@ -530,7 +530,7 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
 
     // 1. Control: a hand-laid `.so` that does NOT link/export `pthread_atfork` MUST fail
     //    `native_lib::bind` — proving `DlNatives::lookup` has NO silent fallback to launcher stubs.
-    let plain_folder = filed("nonshared-control");
+    let plain_folder = filed("nonshared-control", Fixture::Bound);
     let mut plain_mode = RunMode::new(alloc());
     told(&mut plain_mode);
     let mut plain_natives = DlNatives::new(plain_folder.as_os_str().as_encoded_bytes()).expect("folder fits");
@@ -545,7 +545,7 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
         ),
         "DlNatives::lookup must not silently fall back to launcher stubs when the guest .so lacks them"
     );
-    let _ = std::fs::remove_dir_all(&plain_folder);
+    remove_fixture(&plain_folder);
 
     // 2. Build a REAL guest ELF `.so` through `blaze_native::layout::lay` + `blaze_export::native_so::write`
     //    containing the synthesized glibc `libc_nonshared.a` stubs bound to this guest `.so`'s own `__dso_handle`.
@@ -670,5 +670,5 @@ fn glibc_nonshared_stubs_in_guest_so_bind_to_guest_dso_handle_without_launcher_f
         native_lib::bind(Some(&mut guest_natives), GUEST_LIB, sym, "blaze_no_such_nonshared_symbol", true),
         Ok(0)
     );
-    let _ = std::fs::remove_dir_all(&guest_folder);
+    remove_fixture(&guest_folder);
 }

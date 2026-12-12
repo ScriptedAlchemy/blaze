@@ -264,6 +264,8 @@ version = "1.0.0"
   changes("pinned Cargo toolchain", () => write("pins/toolchain", "nightly-other\n"));
   changes("pinned LLVM recipe", () => write("pins/llvm.json", '{"revision":"fixture-two"}\n'));
   changes("toolchain setup source", () => write(".github/actions/toolchain/action.yml", "# changed setup\n"));
+  changes("a JIT launcher cannot share the standalone script cache", () =>
+    replace(".github/actions/script/build.sh", "build --aot-experimental", "build --compile-all"));
   check("runner images cannot share compiled native scripts", () => {
     const before = successful(key({ ...environment, ImageOS: "fixture-linux", ImageVersion: "1" }));
     assert.notEqual(successful(key({ ...environment, ImageOS: "fixture-linux", ImageVersion: "2" })), before);
