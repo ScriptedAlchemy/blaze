@@ -59,7 +59,7 @@ pub(crate) fn run(
     let flags = crate::flags_in(args, cx.frame())?;
     refuse_not_taken(&flags)?;
     if !flags.quiet {
-        crate::print_blaze_version(cx, out)?;
+        crate::print_blaze_version(cx, err)?;
     }
     let status = crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)?;
     if status == Status::OK {

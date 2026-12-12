@@ -365,8 +365,7 @@ pub(crate) fn command(
     }
     if !flags.quiet {
         match command {
-            Command::Run => crate::print_blaze_version(cx, err)?,
-            Command::Test => crate::print_blaze_version(cx, out)?,
+            Command::Run | Command::Test => crate::print_blaze_version(cx, err)?,
             Command::Check => {}
         }
     }

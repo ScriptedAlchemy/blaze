@@ -179,6 +179,21 @@ fn run(dir: &Path, home: &Path, args: &[&str]) -> Said {
 }
 
 #[test]
+fn check_and_test_keep_the_version_out_of_the_json_stream() {
+    fixture("json-stdout", &[("Cargo.toml", MANIFEST), ("src/lib.rs", PASS)], |dir, home| {
+        let checked = run_cmd(dir, home, "check", &["--view", "json"]);
+        let tested = run_cmd(dir, home, "test", &["--view", "json", "--", "--run-all", "--format", "json"]);
+        for said in [&checked, &tested] {
+            assert_eq!(said.code, Some(0), "{}", evidence("command completed", said));
+            assert!(said.stderr.lines().any(|line| line.starts_with("blaze ")), "{}", evidence("version on stderr", said));
+            assert!(said.stdout.lines().all(|line| line.starts_with('{') && line.ends_with('}')), "{}", evidence("one JSON object per line", said));
+        }
+        assert!(checked.stdout.contains("\"command\":\"blaze check\""));
+        assert!(tested.stdout.contains("\"event\":\"summary\",\"result\":\"ok\",\"ran\":1,\"passed\":1"));
+    });
+}
+
+#[test]
 fn runnable_doctest_reuses_pass_until_source_or_parent_changes() {
     const DOC: &str = "/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn documented() {}\n";
     fixture("doctest-kept-result", &[("Cargo.toml", MANIFEST), ("src/lib.rs", DOC)], |dir, home| {
