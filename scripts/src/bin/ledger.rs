@@ -328,8 +328,41 @@ fn shown(c: &Check) -> String {
     format!("`{}{command}{given}`", name_of(&c.script)).replace('|', "\\|")
 }
 
+fn objective_counts(rows: &[Row]) -> String {
+    let mut met = 0;
+    let mut open = 0;
+    let mut blocked = 0;
+    let mut unknown = 0;
+    for row in rows {
+        match row.status.state.as_str() {
+            "met" => met += 1,
+            "open" => open += 1,
+            "blocked" => blocked += 1,
+            "?" => unknown += 1,
+            other => fail(SCRIPT, &format!("unrecognized objective state {other}")),
+        }
+    }
+    format!("{} objectives: {met} met, {open} open, {blocked} blocked, {unknown} not measured.", rows.len())
+}
+
+fn objective_line(row: &Row) -> String {
+    let mut checks: Vec<String> = row.checks.iter().map(shown).collect();
+    if !row.missing.is_empty() {
+        checks.push(format!("*write: {}*", row.missing));
+    }
+    let mut status = row.status.state.clone();
+    if !row.status.commit.is_empty() {
+        let commit: String = row.status.commit.chars().take(10).collect();
+        status.push_str(&format!(" `{commit}`"));
+    }
+    if !row.status.detail.is_empty() {
+        status.push_str(": ");
+        status.push_str(&row.status.detail);
+    }
+    format!("| {} | {} | {} | {} | {status} |", row.id, row.objective, checks.join("; "), row.known).replace('\n', " ")
+}
+
 fn table(ledger: &Ledger) -> String {
-    let count = |state: &str| ledger.rows.iter().filter(|r| r.status.state == state).count();
     let mut lines: Vec<String> = owned(&[
         "---",
         "status: plan",
@@ -348,40 +381,21 @@ fn table(ledger: &Ledger) -> String {
         "part of the work. `?` is not measured; \"last known\" is a lead, not a status.",
         "",
     ]);
-    lines.push(format!(
-        "{} objectives: {} met, {} open, {} blocked, {} not measured.",
-        ledger.rows.len(),
-        count("met"),
-        count("open"),
-        count("blocked"),
-        count("?")
-    ));
+    lines.push(objective_counts(&ledger.rows));
     lines.push(String::new());
     for (group, title, what) in GROUPS {
+        lines.push(format!("## {title}"));
         lines.extend(owned(&[
-            format!("## {title}").as_str(),
             "",
             what,
             "",
             "| id | objective | check | last known | status |",
             "|---|---|---|---|---|",
         ]));
-        for r in ledger.rows.iter().filter(|r| r.group == group) {
-            let mut checks: Vec<String> = r.checks.iter().map(shown).collect();
-            if !r.missing.is_empty() {
-                checks.push(format!("*write: {}*", r.missing));
+        for row in &ledger.rows {
+            if row.group == group {
+                lines.push(objective_line(row));
             }
-            let s = &r.status;
-            let commit: String = s.commit.chars().take(10).collect();
-            let status = format!(
-                "{}{}{}",
-                s.state,
-                if s.commit.is_empty() { String::new() } else { format!(" `{commit}`") },
-                if s.detail.is_empty() { String::new() } else { format!(": {}", s.detail) }
-            );
-            let cells = [r.id.clone(), r.objective.clone(), checks.join("; "), r.known.clone(), status];
-            let cells: Vec<String> = cells.iter().map(|c| c.replace('\n', " ")).collect();
-            lines.push(format!("| {} |", cells.join(" | ")));
         }
         lines.push(String::new());
     }
@@ -810,6 +824,16 @@ fn selftest() {
     let back: Ledger = input::parse(&text, SCRIPT);
     expect(back == met && dump(&back) == text, "the rows round-trip byte for byte");
     let page = table(&met);
+    let open = Row { status: Status::new("open", "", "", ""), ..b.clone() };
+    let blocked = Row { status: Status::new("blocked", "1234567890abcdef", "", "first\nsecond"), ..b.clone() };
+    expect(
+        objective_line(&blocked) == "| B | b | *write: a lint* |  | blocked `1234567890`: first second |",
+        "a row keeps one line and the short commit",
+    );
+    expect(
+        objective_counts(&[open, blocked]) == "2 objectives: 0 met, 1 open, 1 blocked, 0 not measured.",
+        "open and blocked count separately",
+    );
     expect(
         page.contains("| A | a | `budgets.py {\"budgets\": [\"noop\"]}` |  | met `abc` |"),
         &format!("A's line: {page}"),
