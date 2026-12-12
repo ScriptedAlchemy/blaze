@@ -1425,6 +1425,15 @@ mod tests {
         }
     }
 
+    /// The first read of the clock starts a one-second budget. The next exhausts it.
+    struct Expiring(core::cell::Cell<Duration>);
+
+    impl Clock for Expiring {
+        fn now(&self) -> Duration {
+            self.0.replace(Duration::from_secs(1))
+        }
+    }
+
     #[test]
     fn viewer_tracks_active_viewers_streams_live_ring_events_and_expires_idle() {
         crate::driver_tests::init();
@@ -1451,12 +1460,6 @@ mod tests {
         let mut head = [0u8; 512];
         // Expire the injected budget before the first read. The same stream must
         // still contain the whole handshake when the caller gives it time.
-        struct Expiring(core::cell::Cell<Duration>);
-        impl Clock for Expiring {
-            fn now(&self) -> Duration {
-                self.0.replace(Duration::from_secs(1))
-            }
-        }
         let expired = Expiring(core::cell::Cell::new(Duration::ZERO));
         assert_eq!(read_response(&mut ws, &mut head, Duration::from_secs(1), find_header_end, &expired), None);
         let hdr_end = read_response(&mut ws, &mut head, startup, find_header_end, &clock).expect("complete http response header");
