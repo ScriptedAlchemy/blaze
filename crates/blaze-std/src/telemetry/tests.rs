@@ -12,7 +12,7 @@ use blaze_sim::{Broken, Config, Tape, controls};
 
 use super::{
     Brief, Cell, CellOpts, ChainPlant, Dist, DistPlant, Exit, Field, Level, Partial, Report, ReportOpts, SPAN_PATH_ROWS, SpanKey, SpanPath,
-    Spans, Target, TaskRec, TelemetryError, TelemetryPlant, WaitRec, bucket, dist::Bracket, longest_chain,
+    SpanRow, Spans, Target, TaskRec, TelemetryError, TelemetryPlant, WaitRec, bucket, dist::Bracket, longest_chain,
     sampler::{
         NO_CALLER, OUTSIDE, Period, Regs, Ring, RingView, SamplerPlant, SamplerRow, Symbolize, Stack, Stop, fold, take, walk,
     },
@@ -480,6 +480,10 @@ fn late_span_stages_are_retained_and_overflow_conserves_usage_without_allocating
     counting.check().expect("the span table freed");
 }
 
+fn physical_span<'a>(rows: &'a [SpanRow], names: &[&str]) -> &'a SpanRow {
+    rows.iter().find(|row| row.key.path().is_some_and(|path| path.names() == names)).expect("the physical path's row")
+}
+
 /// Decision 1 of the module doc, "Spans across tasks": a span is its opener's value's life
 /// (one close, its wall time the opener's open to close), and the use of a task spawned under
 /// it is charged to its path by the worker that ran it: a task nested in the opener's stretch
@@ -517,12 +521,11 @@ fn a_parallel_spans_use_is_the_sum_over_workers_and_its_wall_is_the_openers() {
     report.merge(&opener_tally, &opener).expect("a merge");
     report.merge(&other_tally, &other).expect("a merge");
     report.finish(Exit::Returned).expect("a finish");
-    let row = |names: &[&str]| *report.spans().iter().find(|row| row.key.path().is_some_and(|path| path.names() == names)).expect("the path's row");
-    let bodies = row(&["check", "bodies"]);
+    let bodies = physical_span(report.spans(), &["check", "bodies"]);
     assert_eq!(bodies.count, 1, "one close: the opener's");
     assert_eq!(bodies.wall_ns, 30, "the wall is open to close on the opener");
     assert_eq!(bodies.sum.v[0], 20 + 100 + 50, "the opener's 20 (its inline task's 7 once) and worker 1's 150");
-    let check = row(&["check"]);
+    let check = physical_span(report.spans(), &["check"]);
     assert_eq!(check.count, 1);
     assert_eq!(check.sum.v[0], 21 + 100 + 50, "the parent's row holds the tasks' use too");
     // The inline task's record: its own time is its wall less its wait.
@@ -583,17 +586,16 @@ fn nested_inline_tasks_and_spans_never_double_subtract_or_underflow() {
     report.merge(&tally, &cell).expect("merge");
     report.finish(Exit::Returned).expect("finish");
 
-    let row = |names: &[&str]| *report.spans().iter().find(|r| r.path.names() == names).expect("span row");
-    let reach = row(&["answer: reach"]);
+    let reach = physical_span(report.spans(), &["answer: reach"]);
     assert_eq!(reach.sum.get(super::Field::Allocs), 10 + 9_369 + 50 + 20, "exact inclusive allocs for answer: reach (no double-subtraction or u64 underflow)");
     assert!(reach.sum.get(super::Field::Allocs) < 1_000_000, "alloc count must never underflow near u64::MAX");
 
-    let inner_span = row(&["outer_span", "inner_span"]);
+    let inner_span = physical_span(report.spans(), &["outer_span", "inner_span"]);
     assert_eq!(inner_span.sum.get(super::Field::Allocs), 535, "inner_span inclusive allocs = 500 (inner_t) + 35 (self)");
-    let outer_span = row(&["outer_span"]);
+    let outer_span = physical_span(report.spans(), &["outer_span"]);
     assert_eq!(outer_span.sum.get(super::Field::Allocs), 610, "outer_span inclusive allocs = 500 (inner_t) + 95 (outer_t) + 15 (self)");
 
-    let late_span = row(&["late_span"]);
+    let late_span = physical_span(report.spans(), &["late_span"]);
     assert_eq!(late_span.sum.get(super::Field::Allocs), 50, "non-LIFO span opened inside task must not subtract task's pre-span allocs");
 
     // Direct check on Brief::since: non-monotonic snapshot saturates to 0 rather than wrapping to ~u64::MAX.
