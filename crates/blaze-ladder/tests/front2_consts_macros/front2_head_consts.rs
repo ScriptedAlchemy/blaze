@@ -63,7 +63,7 @@ fn open_toolchain() -> Toolchain {
 /// tests/front2_const_open.rs `check_fns` does: its name and its outcome ("clean", the
 /// diagnostics, or the failure as printed). The test is the entry: the allocator it names
 /// here is handed down to every call.
-fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
+fn check_fns(text: &str, fns: &[&str]) -> blaze_own::AVec<'static, (String, String)> {
     let alloc = test_alloc();
     let tc = open_toolchain();
     let files = [("/hello-world/src/main.rs".to_string(), text.to_string())];
@@ -78,8 +78,8 @@ fn check_fns(text: &str, fns: &[&str]) -> Vec<(String, String)> {
     let mut front = Front2::new(&names, &frame, &sources, alloc).unwrap_or_else(|e| panic!("front2: {e}"));
     let prepared = Prepares::new_in(blaze_own::testing::bump());
     let mut store = Store::new(front.index.lang("sized"), front.frame, alloc);
-    let (mut buckets, mut consts) = (None, Consts::new_in(blaze_own::testing::heap().alloc()));
-    let mut got = Vec::new();
+    let (mut buckets, mut consts) = (None, Consts::new_in(alloc));
+    let mut got = blaze_own::AVec::new_in(alloc);
     for &n in fns {
         let found = names::path(&names, names.root(0), Namespace::Values, Written { kind: PathKind::Plain, segments: &[n] }, alloc).unwrap_or_else(|e| panic!("`{n}`: {e}"));
         let k = found.whole(1).unwrap_or_else(|| panic!("`{n}` not named")).key;

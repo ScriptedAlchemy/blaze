@@ -38,7 +38,7 @@ blaze-kit	0	0	0	2
 blaze-ladder	0	0	370	194
 blaze-launch	0	0	2	1
 blaze-launch-rt	49	0	0	32
-blaze-launcher	3	0	0	6
+blaze-launcher	3	0	0	5
 blaze-lex	0	0	0	1
 blaze-lint	4	0	0	0
 blaze-lint-defs	2	0	0	2
@@ -60,7 +60,7 @@ blaze-shell	0	0	7	236
 blaze-sim	0	0	0	31
 blaze-solve	0	0	0	16
 blaze-sqlite	0	0	15	5
-blaze-std	184	0	44	55
+blaze-std	183	0	44	55
 blaze-trace	0	0	0	2
 blaze-ty	0	0	15	0
 blaze-typeck	0	0	0	18

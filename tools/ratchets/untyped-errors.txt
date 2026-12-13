@@ -21,7 +21,7 @@ blaze-fmt	1	7	0	0	0
 blaze-ladder	1	15	0	0	0
 blaze-launch	1	0	0	0	0
 blaze-launch-rt	11	2	0	0	1
-blaze-launcher	4	0	0	0	0
+blaze-launcher	3	0	0	0	0
 blaze-lir	0	15	0	0	1
 blaze-lower	0	1	0	0	0
 blaze-proc-macro	21	2	0	0	0

@@ -25,7 +25,7 @@ blaze-body-eval	6	0	0	1	0	0	0	0	0	0
 blaze-body-flow	6	1	0	7	0	0	0	0	0	0
 blaze-body-lower	15	0	0	25	0	0	0	0	0	0
 blaze-bstd-convert	14	0	0	8	8	0	0	2	0	0
-blaze-build	142	2	0	420	0	0	4	3	0	0
+blaze-build	142	2	0	414	0	0	4	3	0	0
 blaze-build-script	168	0	0	120	3	0	0	0	0	0
 blaze-bytes	3	0	0	20	0	0	1	0	0	0
 blaze-bzip2	8	0	0	0	0	0	0	0	0	0
