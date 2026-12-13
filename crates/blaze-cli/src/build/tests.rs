@@ -118,21 +118,28 @@ fn placement_receipt_requires_a_published_executable_and_a_distinct_destination(
     let publish = |path: &str| {
         publish_placement_receipt(&cx, &fs, exe.to_str().expect("executable path"), path, b"receipt", heap)
     };
-    let refused = |path: &str| match bstd::test::expect_err(publish(path)) {
-        CliError::Export(error) => assert!(matches!(&*error, ExportCliError::ArtifactKeys { .. })),
+    let refused = |path: &str, reason: &str| match bstd::test::expect_err(publish(path)) {
+        CliError::Export(error) => match blaze_own::Box::into_inner(error) {
+            ExportCliError::ArtifactKeys { path: reported, why } => {
+                bstd::test::assert_eq!(reported.as_str(), path);
+                bstd::test::assert_eq!(why, reason);
+            }
+            other => panic!("expected an artifact keys error, got {other:?}"),
+        },
         other => panic!("expected a placement receipt refusal, got {other:?}"),
     };
     let keys = receipt.to_str().expect("receipt path");
-    refused(keys);
+    let unavailable = "the linked executable is missing or no longer executable";
+    refused(keys, unavailable);
     let saved_path = Path::new("out/keys.json").unwrap();
     assert!(fs.root().stat(&cx, &saved_path).unwrap().is_none());
     let path = Path::new("out/app").unwrap();
     fs.root().publish(&cx, &path, Content::bytes(b"program"), Durable::No).expect("write executable");
     fs.root().set_mode(&cx, &path, bstd::fs::FileMode::FILE, Durable::No).expect("plain file");
-    refused(keys);
+    refused(keys, unavailable);
     assert!(fs.root().stat(&cx, &saved_path).unwrap().is_none());
     fs.root().set_mode(&cx, &path, bstd::fs::FileMode::EXECUTABLE, Durable::No).expect("make executable");
-    refused(alias.to_str().expect("alias path"));
+    refused(alias.to_str().expect("alias path"), "the receipt would overwrite the executable");
     bstd::test::expect_ok(publish(keys));
     let mut program = bstd::mem::Bytes::new_in(cx.frame(), "read executable");
     fs.root().read_all(&cx, &path, &mut program).expect("read executable");
