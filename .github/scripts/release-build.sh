@@ -61,7 +61,9 @@ if [ "$phase" = all ] || [ "$phase" = check ]; then
   bounded 1200 blaze check -p blaze-fact-shim "${remote[@]}" .
   bounded 1200 blaze check -p blaze-launcher "${remote[@]}" .
   bounded 3000 blaze check -p blaze-build -p blaze-emit "${remote[@]}" .
-  bounded 6300 blaze check -p blaze-cli "${remote[@]}" .
+  # The standalone export alone spent 5045s checking target bodies, in
+  # addition to 2924s of setup and dependency checks on the four-core host.
+  bounded 12600 blaze check -p blaze-cli "${remote[@]}" --status-every 60 .
   if [ "$phase" = check ]; then exit 0; fi
 fi
 

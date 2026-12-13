@@ -108,13 +108,14 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.eligible == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 220
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.prepare.outputs.source }}
           persist-credentials: false
       - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/test-host
       - uses: ./.github/actions/reflink
       - uses: ./.github/actions/blaze-bootstrap
       - name: check the stamped release packages

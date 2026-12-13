@@ -87,6 +87,56 @@ def shell_command(workflow: Path, name: str) -> list[str]:
     return ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail"]
 
 
+def compile_walk(root, tree, env, target, plant=""):
+    """Run the real checkpoint protocol on a different compiler home from the link."""
+    producer = root / "walk"
+    producer.mkdir()
+    (root / "blaze-fs").mkdir(exist_ok=True)
+    (producer / "python3").symlink_to(sys.executable)
+    compiler = producer / "blaze"
+    compiler.write_text("""#!/usr/bin/env python3
+import os, signal, sys
+from pathlib import Path
+
+signal.alarm(6)
+plant = os.environ["WALK_PLANT"]
+if os.environ["BLAZE_RELEASE"]:
+    assert Path("crates/blaze-cli/RELEASE").read_text().strip() == os.environ["BLAZE_RELEASE"]
+home = Path(os.environ["BLAZE_HOME"])
+store = home / "store/f7s4"
+store.mkdir(parents=True)
+(home / "env-secret").write_bytes(b"private")
+(store / "head").write_bytes(b"head")
+(store / "manifests-0000000000000001").write_bytes(b"manifest")
+segment = store / "seg-0000000000000001"
+if plant == "link":
+    segment.symlink_to(home / "env-secret")
+elif plant != "absent":
+    segment.write_bytes(b"stub")
+if plant == "early":
+    sys.exit(143)
+print("blaze build: finished compiling in 14790.9s", flush=True)
+if plant == "deadline":
+    sys.exit(124)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(73 if plant == "error" else 143))
+print("blaze build: lto 0/1031733 (17758s, 1 workers)", flush=True)
+signal.pause()
+""")
+    compiler.chmod(0o700)
+    env.update(BLAZE_BOOTSTRAP_VERSION="0.20261208.0", BLAZE_BOOTSTRAP_SHA256="a" * 64,
+               BLAZE_HOME=str(root / "link"))
+    done = subprocess.run(["bash", str(STAGE_CLI), "walk", target, str(root / "blaze-fs/blaze")],
+                          cwd=tree, text=True, capture_output=True, timeout=15,
+                          env={**os.environ, **env, "PATH": f"{producer}:{env['PATH']}",
+                               "BLAZE_HOME": str(producer), "WALK_PLANT": plant,
+                               "GITHUB_OUTPUT": str(producer / "output")})
+    if not plant:
+        if done.returncode:
+            raise AssertionError(done.stdout + done.stderr)
+        env["CLI_CHECKPOINT"] = (producer / "output").read_text().strip().removeprefix("checkpoint=")
+    return done
+
+
 class ReleaseBuildTests(unittest.TestCase):
     """Execute the real shell in a private fixture with a recording bootstrap."""
 
@@ -156,6 +206,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 if [ "$name" = "$FAIL" ]; then exit 73; fi
+if [ "$name" = blaze ]; then
+  echo "build stats: functions=8 folded=0 stubs=0 data=0 tls=0 compiled=1 cached=7 edge_hits=6 unkeyed=0"
+fi
 if [ "$target" = linux ]; then
   cp "$RUNNER_TEMP/commands/linux" "$out"
 else
@@ -169,6 +222,7 @@ chmod 755 "$out" """)
                "RELEASE_TARGETS": targets}
         if phase == "assemble":
             env["GITHUB_OUTPUT"] = str(root / "output")
+            compile_walk(root, tree, env, targets)
             incoming = root / "standalone-cli/blaze"
             incoming.parent.mkdir()
             produced = subprocess.run(["bash", str(STAGE_CLI), "build", targets, str(incoming)],
@@ -751,10 +805,21 @@ class AcceptanceGateTests(unittest.TestCase):
         for suite in ("lowering", "emission"):
             self.assertIn(f"--rawfile required .github/{suite}-controls.txt", body)
 
+    def test_checkpoint_requires_acknowledged_stop_and_complete_regular_store_files(self):
+        for plant in ("early", "deadline", "error", "link", "absent"):
+            with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.fixture(root)
+                env["BLAZE_RELEASE"] = ""
+                done = compile_walk(root, ROOT, env, "aarch64-unknown-linux-gnu", plant)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertFalse((root / "walk/output").exists())
+                self.assertFalse((root / "blaze-fs/walk.tar.zst").exists())
+
     def test_source_build_keeps_progress_and_seals_only_after_all_programs_succeed(self):
         programs = ["blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve"]
         build = "build the standalone CLI"
-        for fail in ["", *programs, "receipt"]:
+        for fail in ["", *programs, "receipt", "wrong-bootstrap", "changed-store", "no-reuse", "stub"]:
             with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 env = self.fixture(root)
@@ -773,13 +838,31 @@ class AcceptanceGateTests(unittest.TestCase):
                     'echo "compiling $6" >&2\n'
                     'echo "$6" >> "$RUNNER_TEMP/built"\n'
                     '[ "$6" != "$FAIL" ] || exit 124\n'
+                    'if [ "$6" = blaze ]; then\n'
+                    '  test "$(cat "$BLAZE_HOME/store/f7s4/seg-0000000000000001")" = stub || exit 96\n'
+                    '  test ! -e "$BLAZE_HOME/env-secret" || exit 97\n'
+                    '  hits=8; stubs=0\n'
+                    '  [ "$FAIL" != no-reuse ] || hits=0\n'
+                    '  [ "$FAIL" != stub ] || stubs=1\n'
+                    '  echo "build stats: functions=9 folded=0 stubs=$stubs data=1 tls=0 compiled=1 cached=$hits edge_hits=0"\n'
+                    'fi\n'
                     'printf fixture > "$8" && chmod +x "$8"\n')
                 compiler.chmod(0o700)
                 env.update(FAIL=fail, SOURCE="current", TARGET="aarch64-unknown-linux-gnu", BLAZE_RELEASE="")
+                compile_walk(root, ROOT, env, env["TARGET"])
+                if fail == "wrong-bootstrap":
+                    env["BLAZE_BOOTSTRAP_SHA256"] = "b" * 64
+                elif fail == "changed-store":
+                    (root / "blaze-fs/walk.tar.zst").write_bytes(b"changed")
                 done = subprocess.run([*shell_command(STANDALONE, build), "-c", shell_step(STANDALONE, build)],
                                       cwd=ROOT, env={**os.environ, **env}, text=True, capture_output=True,
                                       timeout=30, check=False)
-                self.assertEqual((root / "build-blaze.log").read_text(), "compiling blaze\n")
+                if fail in ("wrong-bootstrap", "changed-store", "no-reuse", "stub"):
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertFalse((root / "output").exists())
+                    self.assertEqual((root / "built").exists(), fail in ("no-reuse", "stub"))
+                    continue
+                self.assertTrue((root / "build-blaze.log").read_text().startswith("compiling blaze\n"))
                 if fail == "blaze":
                     self.assertFalse((root / "output").exists())
                 else:

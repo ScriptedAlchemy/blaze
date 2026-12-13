@@ -19,7 +19,52 @@ permissions:
   contents: read
 
 jobs:
+  # The pinned compiler commits the complete walk before starting LTO. Each
+  # phase gets its own hosted deadline and only this run's store crosses jobs.
+  walk:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    outputs:
+      checkpoint: ${{ steps.walk.outputs.checkpoint }}
+    env:
+      BLAZE_CORES: all
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/test-host
+      - uses: ./.github/actions/reflink
+      - uses: ./.github/actions/blaze-bootstrap
+      - name: compile and checkpoint the standalone CLI
+        id: walk
+        shell: bash
+        env:
+          SOURCE: ${{ inputs.source }}
+          TARGET: ${{ inputs.target }}
+          BLAZE_RELEASE: ${{ inputs.version }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          bash .github/scripts/standalone-cli.sh walk "$TARGET" "$RUNNER_TEMP/blaze-fs/blaze"
+      - name: transfer the closed compiler store
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cli-walk-${{ inputs.target }}
+          path: ${{ runner.temp }}/blaze-fs/walk.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: keep walk progress
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: cli-walk-log-${{ inputs.target }}
+          path: ${{ runner.temp }}/build-blaze.log
+          if-no-files-found: warn
+
   compiler:
+    needs: walk
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     env:
@@ -32,8 +77,13 @@ jobs:
           ref: ${{ inputs.source }}
           persist-credentials: false
       - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/test-host
       - uses: ./.github/actions/reflink
       - uses: ./.github/actions/blaze-bootstrap
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: cli-walk-${{ inputs.target }}
+          path: ${{ runner.temp }}/blaze-fs
       - name: build the standalone CLI
         id: build
         shell: bash
@@ -41,6 +91,7 @@ jobs:
           SOURCE: ${{ inputs.source }}
           TARGET: ${{ inputs.target }}
           BLAZE_RELEASE: ${{ inputs.version }}
+          CLI_CHECKPOINT: ${{ needs.walk.outputs.checkpoint }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE"
           bash .github/scripts/standalone-cli.sh build "$TARGET" "$RUNNER_TEMP/blaze-fs/blaze"
