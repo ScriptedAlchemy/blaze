@@ -1552,7 +1552,7 @@ theorem blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.proof :
     blaze_core.world.disk.a_crash_keeps_what_a_barrier_ordered.spec.statement
 ```
 
-**`blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof`** (`BlazeCore.World.Disk`, `lean`): The statement blaze generates from blaze-core's theorem function a_crash_cuts_an_appended_file_to_a_prefix holds of its model: from every well-formed disk within the bounds, a file whose changes not synced are all appends and that no crash may undo is, after every cut a crash is allowed to make, still there, begins with all its durable bytes and is a prefix of what it read as; and nothing panics or fails to end.
+**`blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof`** (`BlazeCore.World.Disk`, `lean`): In the 2026-11-14 Lean model, every allowed crash on a well-formed disk within bounds leaves an append-only file whose name cannot be undone as a prefix containing its durable bytes. Evaluation terminates without panic. The current Rust model (D55) allows holes between unsynced sectors. Its replacement claim, a_crash_keeps_what_was_synced_of_an_appended_file, has simulation coverage and still needs a Lean proof.
 
 ```lean
 theorem blaze_core.world.disk.a_crash_cuts_an_appended_file_to_a_prefix.spec.proof :

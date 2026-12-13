@@ -550,3 +550,10 @@ Each row: a mistake blaze accepted or hid, found only by running. Model: claude-
 - **Kind** `missing primitive`
 - **Friction / Bug** Under a served harness, `current_exe()` names the launcher. Repeating a libtest filter starts it without an entry and exits 127 before the assertion.
 - **Request** Give an opted-in suite its own served child entry. Keep the row's sandbox, deadline and evidence, including across `env_clear()`. Test that changing only the child invalidates a passing parent.
+
+### 2026-12-12 — Bind a Lean proof to the Rust model it covers
+
+- **Area** `blaze check`, `lean_gate` and the invariant inventory
+- **Kind** `strictness/lint`
+- **Friction / Bug** The bootstrap prover refused all 16 core theorems. The separate Lean check passed on a disk model that predates D55 and still proves the old prefix claim.
+- **Request** Record the Rust statement and model input digests beside each generated Lean statement. Report missing, renamed or changed inputs before crediting a proof to current code. Exercise the check with the change from prefix cuts to independent sector tears.
