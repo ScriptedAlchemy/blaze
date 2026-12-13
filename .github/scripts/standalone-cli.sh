@@ -56,18 +56,30 @@ PY
 }
 
 pack_store() {
-  # The bootstrap owns this format. Only move the closed CAS files, never
-  # the install's env-secret, tools, credentials or checkout.
-  local dir="$BLAZE_HOME/store/f7s4" leaf
-  [[ -d "$dir" && ! -L "$dir" && -s "$dir/head" ]] || die "missing committed bootstrap store"
+  # A warm unit graph still opens registry bodies by source key (body_types.rs).
+  # The compiler keeps those packs under HOME and the CAS under BLAZE_HOME.
+  # Never transfer the install's env-secret, tools, credentials or checkout.
+  local leaf
+  [[ -d "$store" && ! -L "$store" && -s "$store/head" ]] || die "missing committed bootstrap store"
+  [[ -d "$sources" && ! -L "$sources" ]] || die "missing registry source packs"
   (
-    cd "$dir"
-    files=(head manifests-* seg-*)
-    for leaf in "${files[@]}"; do
+    cd "$store"
+    files=()
+    for leaf in head manifests-* seg-*; do
       [[ "$leaf" = head || "$leaf" =~ ^(manifests|seg)-[a-f0-9]{16}$ ]] &&
         [[ -f "$leaf" && ! -L "$leaf" ]] || die "invalid store member: $leaf"
+      files+=("store/f7s4/$leaf")
     done
-    timeout -k 30 900 tar -cf - "${files[@]}" | zstd -T2 -1 -o "$archive"
+    cd "$sources"
+    packs=()
+    for leaf in *; do
+      [[ "$leaf" =~ ^[a-f0-9]{64}$ && -f "$leaf" && ! -L "$leaf" ]] &&
+        [[ "$(head -c 8 "$leaf")" = BLZFPK05 ]] || die "invalid registry source pack: $leaf"
+      packs+=("sources/$leaf")
+    done
+    echo "Transferring ${#files[@]} store files and ${#packs[@]} registry source packs"
+    timeout -k 30 900 tar -cf - -C "$BLAZE_HOME" "${files[@]}" -C "$HOME/.blaze" "${packs[@]}" |
+      zstd -T2 -1 -o "$archive"
   )
 }
 
@@ -76,16 +88,21 @@ case "$mode" in
     [[ "${BLAZE_BOOTSTRAP_VERSION:-}" = 0.20261208.0 && "${BLAZE_BOOTSTRAP_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] ||
       die "check the pinned compiler's checkpoint protocol before changing bootstrap"
     archive="$RUNNER_TEMP/blaze-fs/walk.tar.zst"
-    domain="blaze-cli-walk-v1-$BLAZE_BOOTSTRAP_SHA256"
+    domain="blaze-cli-walk-v2-$BLAZE_BOOTSTRAP_SHA256"
     log="$RUNNER_TEMP/build-blaze.log"
     store="${BLAZE_HOME:?}/store/f7s4"
+    sources="${HOME:?}/.blaze/sources"
     [[ ! -e "$store" && ! -L "$store" ]] || die "bootstrap store already exists"
     if [[ "$mode" = build ]]; then
       key=$(receipt "$archive" "$domain")
       [[ "${CLI_CHECKPOINT:-}" =~ ^[0-9a-f]{64}$ && "$key" = "$CLI_CHECKPOINT" ]] ||
         die "wrong CLI walk for this source, bootstrap, target or release"
-      mkdir -p "$store"
-      timeout -k 30 900 zstd -dc "$archive" | tar -xf - -C "$store"
+      unpack=$(mktemp -d "$RUNNER_TEMP/blaze-fs/inputs.XXXXXXXX")
+      timeout -k 30 900 zstd -dc "$archive" | tar -xf - -C "$unpack"
+      mkdir -p "$BLAZE_HOME/store" "$HOME/.blaze"
+      [[ ! -e "$sources" && ! -L "$sources" ]] || die "registry source directory already exists"
+      mv "$unpack/sources" "$sources"
+      mv "$unpack/store/f7s4" "$store"
     fi
     if [[ -n "$release" ]]; then
       marker=crates/blaze-cli/RELEASE

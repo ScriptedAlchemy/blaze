@@ -106,6 +106,13 @@ home = Path(os.environ["BLAZE_HOME"])
 store = home / "store/f7s4"
 store.mkdir(parents=True)
 (home / "env-secret").write_bytes(b"private")
+sources = Path.home() / ".blaze/sources"
+sources.mkdir(parents=True)
+pack = sources / ("d" * 64)
+if plant == "source-link":
+    pack.symlink_to(home / "env-secret")
+elif plant != "no-source":
+    pack.write_bytes(b"corrupt" if plant == "bad-source" else b"BLZFPK05registry")
 (store / "head").write_bytes(b"head")
 (store / "manifests-0000000000000001").write_bytes(b"manifest")
 segment = store / "seg-0000000000000001"
@@ -123,12 +130,12 @@ print("blaze build: lto 0/1031733 (17758s, 1 workers)", flush=True)
 signal.pause()
 """)
     compiler.chmod(0o700)
-    env.update(BLAZE_BOOTSTRAP_VERSION="0.20261208.0", BLAZE_BOOTSTRAP_SHA256="a" * 64,
+    env.update(HOME=str(root / "home"), BLAZE_BOOTSTRAP_VERSION="0.20261208.0", BLAZE_BOOTSTRAP_SHA256="a" * 64,
                BLAZE_HOME=str(root / "link"))
     done = subprocess.run(["bash", str(STAGE_CLI), "walk", target, str(root / "blaze-fs/blaze")],
                           cwd=tree, text=True, capture_output=True, timeout=15,
                           env={**os.environ, **env, "PATH": f"{producer}:{env['PATH']}",
-                               "BLAZE_HOME": str(producer), "WALK_PLANT": plant,
+                               "BLAZE_HOME": str(producer), "HOME": str(producer / "home"), "WALK_PLANT": plant,
                                "GITHUB_OUTPUT": str(producer / "output")})
     if not plant:
         if done.returncode:
@@ -806,7 +813,7 @@ class AcceptanceGateTests(unittest.TestCase):
             self.assertIn(f"--rawfile required .github/{suite}-controls.txt", body)
 
     def test_checkpoint_requires_acknowledged_stop_and_complete_regular_store_files(self):
-        for plant in ("early", "deadline", "error", "link", "absent"):
+        for plant in ("early", "deadline", "error", "link", "absent", "no-source", "bad-source", "source-link"):
             with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 env = self.fixture(root)
@@ -840,6 +847,7 @@ class AcceptanceGateTests(unittest.TestCase):
                     '[ "$6" != "$FAIL" ] || exit 124\n'
                     'if [ "$6" = blaze ]; then\n'
                     '  test "$(cat "$BLAZE_HOME/store/f7s4/seg-0000000000000001")" = stub || exit 96\n'
+                    '  test "$(cat "$HOME"/.blaze/sources/*)" = BLZFPK05registry || exit 98\n'
                     '  test ! -e "$BLAZE_HOME/env-secret" || exit 97\n'
                     '  hits=8; stubs=0\n'
                     '  [ "$FAIL" != no-reuse ] || hits=0\n'
