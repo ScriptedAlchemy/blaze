@@ -100,7 +100,8 @@ acceptance so their results cannot be confused.
 | `blaze.yaml` (`blaze-tests`) | a change of code | Seven partitions use the verified source compiler, launcher and shelf to run the distributed, launcher, type/build, emit/export, store/script/simulation, ladder and system/core suites with `--run-all`. |
 | `blaze.yaml` (`cli-tests`) | a change of code | Partition 5 uses the verified source compiler and shelf to exercise CLI publication and native inputs. |
 | `blaze.yaml` (`distributed-core`) | every change | The pinned bootstrap independently runs `blaze-wire`, `blaze-dist`, `blaze-dist-local` and `blaze-serve`, including named causal controls. |
-| `blaze.yaml` (`source-compiler`) | a change of code | Bundles the CLI with its JIT records, builds the launcher, fact shim and retained services, verifies source and binary identity, and runs cold, warm, body-edit and invalid-source controls. |
+| `blaze.yaml` (`source-cli`) | a change of code | Builds a standalone AOT CLI in its own job and records a digest covering the commit, tree, target, version and executable. |
+| `blaze.yaml` (`source-compiler`) | a change of code | Verifies the transferred CLI against the producing job's digest, builds the launcher, fact shim and retained services, verifies the full set, and runs cold, warm, body-edit and invalid-source controls. |
 | `blaze.yaml` (`production-acceptance`) | a change of code | Runs the retained two-worker and fault acceptance against those sealed binaries and requires complete dev/release receipts. A missing compiler bridge is a failure. |
 | `blaze.yaml` (`ci`) | always | whether every job the tier expected ran and succeeded: the one check the branch rules require |
 | `fmt.yaml` | successful full main-push `blaze` CI, or manual main run | verified CI-only formatter artifact, two real formatting passes, and a retained candidate patch for normal PR admission |

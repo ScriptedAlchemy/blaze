@@ -69,7 +69,7 @@ commit like any other file. A plain clone builds:
     git clone https://github.com/ScriptedAlchemy/blaze && cd blaze
     # Install the digest-pinned CI bootstrap from .github/blaze-bootstrap.json,
     # then build the current tree with blaze:
-    blaze build --bundle -p blaze-cli --bin blaze -o target/blaze
+    blaze build --aot-experimental -p blaze-cli --bin blaze -o target/blaze
 
 The fork bootstraps from the exact upstream release pinned in
 [`.github/blaze-bootstrap.json`](../.github/blaze-bootstrap.json): `0.20261208.0` for
@@ -270,8 +270,8 @@ records, how to read it and the method.
 - Run the gate on the platform available and state which platforms were not tested. This
   fork's `.github/workflows/blaze.yaml` uses GitHub-hosted ARM64 runners and the
   digest-pinned upstream blaze bootstrap to build and test the current source. The required
-  `ci` check includes `source-compiler`, which embeds the reachable JIT records in the CLI
-  for fresh runners. The `production-acceptance` job exercises that CLI and the retained
+  `ci` check requires `source-cli` to build a standalone executable and `source-compiler`
+  to verify it on a fresh runner. The `production-acceptance` job exercises that CLI and the retained
   distributed protocol. See [the harness](harness.md#ci) for the required evidence.
 - [Installing](install.md) and [releasing](release.md) describe the supported prebuilt route.
   Release artifacts carry their source and executable identities, the generated shelf, and
@@ -424,13 +424,13 @@ remove the local branch (`git branch -D <branch>`).
 ## The build that ships
 
 The active fork release workflow (`.github/workflows/release.yaml`) builds the complete native
-archives with the digest-pinned bootstrap blaze and Blaze's AOT backend. The Linux job builds and
-smokes `aarch64-unknown-linux-gnu` on GitHub-hosted ARM64. A separate Linux ARM64 job cross-builds
-`aarch64-apple-darwin`; the resulting Mach-O archive is transferred to `macos-15` for a real install
-and hello-world smoke. The retained LLVM feature's native C++ build-script closure is not used by
-this bootstrap path, so release receipts name the `blaze-bootstrap-aot-v1` contract. The fork's
-LLVM backend and its Cargo feature have been removed (sync-20261211 rule 24). The long-term rule
-remains blaze builds blaze with no cargo/rustc in the product path.
+archives with the digest-pinned bootstrap blaze and Blaze's AOT backend. Each target gets
+a separate compiler job on GitHub-hosted Linux ARM64. The packaging job checks the compiler's
+digest against its source, target and stamped version before building the companion programs.
+The Linux archive runs on `aarch64-unknown-linux-gnu`. The cross-built `aarch64-apple-darwin`
+archive goes to `macos-15` for a real install and hello-world smoke. Release receipts name
+the `blaze-bootstrap-aot-v1` contract. The fork's LLVM backend and its Cargo feature have been
+removed. Blaze builds Blaze without cargo or rustc in the product path.
 
 Neither PGO training nor pinned PGO profiles work yet: blaze refuses `-C profile-generate`, since its linker writes no profile sections (`crates/blaze-code`), and the profiles pinned earlier were cargo's.
 

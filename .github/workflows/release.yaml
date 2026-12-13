@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release.yaml"
+      - ".github/workflows/standalone-cli.yaml"
+      - ".github/scripts/standalone-cli.sh"
       - ".github/blaze-bootstrap.json"
       - ".github/actions/blaze-bootstrap/**"
       - ".github/scripts/release-build.sh"
@@ -47,6 +49,9 @@ permissions:
 defaults:
   run:
     shell: bash
+
+env:
+  BLAZE_CORES: all
 
 jobs:
   prepare:
@@ -117,9 +122,27 @@ jobs:
           BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
         run: bash .github/scripts/release-build.sh check
 
+  linux_cli:
+    needs: prepare
+    if: needs.prepare.outputs.eligible == 'true'
+    uses: ./.github/workflows/standalone-cli.yaml
+    with:
+      source: ${{ needs.prepare.outputs.source }}
+      target: aarch64-unknown-linux-gnu
+      version: ${{ needs.prepare.outputs.version }}
+
+  darwin_cli:
+    needs: prepare
+    if: needs.prepare.outputs.eligible == 'true'
+    uses: ./.github/workflows/standalone-cli.yaml
+    with:
+      source: ${{ needs.prepare.outputs.source }}
+      target: aarch64-apple-darwin
+      version: ${{ needs.prepare.outputs.version }}
+
   native_build:
     name: build release ${{ matrix.target }}
-    needs: prepare
+    needs: [prepare, linux_cli, darwin_cli]
     if: needs.prepare.outputs.eligible == 'true'
     strategy:
       fail-fast: false
@@ -153,11 +176,23 @@ jobs:
             uname -m
             getconf GNU_LIBC_VERSION
           } | tee "$root/build-host.log"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: standalone-cli-${{ matrix.target }}
+          path: ${{ runner.temp }}/standalone-cli
       - name: build and archive the selected target and its native smoke driver
         timeout-minutes: 350
         env:
           BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
-        run: bash .github/scripts/release-build.sh package
+          LINUX_RECEIPT: ${{ needs.linux_cli.outputs.receipt }}
+          DARWIN_RECEIPT: ${{ needs.darwin_cli.outputs.receipt }}
+        run: |
+          case "$RELEASE_TARGETS" in
+            aarch64-unknown-linux-gnu) export CLI_RECEIPT="$LINUX_RECEIPT" ;;
+            aarch64-apple-darwin) export CLI_RECEIPT="$DARWIN_RECEIPT" ;;
+            *) exit 1 ;;
+          esac
+          bash .github/scripts/release-build.sh assemble
       - name: keep qualified build packages for native installation
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

@@ -1,0 +1,60 @@
+name: standalone CLI
+on:
+  workflow_call:
+    inputs:
+      source:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      version:
+        type: string
+        default: ""
+    outputs:
+      receipt:
+        value: ${{ jobs.compiler.outputs.receipt }}
+
+permissions:
+  contents: read
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    env:
+      BLAZE_CORES: all
+    outputs:
+      receipt: ${{ steps.build.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
+      - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/reflink
+      - uses: ./.github/actions/blaze-bootstrap
+      - name: build the standalone CLI
+        id: build
+        shell: bash
+        env:
+          SOURCE: ${{ inputs.source }}
+          TARGET: ${{ inputs.target }}
+          BLAZE_RELEASE: ${{ inputs.version }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          bash .github/scripts/standalone-cli.sh build "$TARGET" "$RUNNER_TEMP/blaze-fs/blaze"
+      - name: transfer the standalone CLI
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: standalone-cli-${{ inputs.target }}
+          path: ${{ runner.temp }}/blaze-fs/blaze
+          if-no-files-found: error
+          compression-level: 0
+      - name: keep compiler progress
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: standalone-cli-log-${{ inputs.target }}
+          path: ${{ runner.temp }}/build-blaze.log
+          if-no-files-found: warn

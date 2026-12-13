@@ -24,6 +24,8 @@ import land
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = ROOT / ".github/workflows/blaze.yaml"
+STANDALONE = ROOT / ".github/workflows/standalone-cli.yaml"
+STAGE_CLI = ROOT / ".github/scripts/standalone-cli.sh"
 CONTROLS = (ROOT / ".github/distributed-controls.txt").read_text().splitlines()
 NATIVE_ONLY_CONTROLS = (ROOT / ".github/distributed-native-controls.txt").read_text().splitlines()
 NATIVE_CONTROLS = CONTROLS + NATIVE_ONLY_CONTROLS
@@ -88,7 +90,7 @@ def shell_command(workflow: Path, name: str) -> list[str]:
 class ReleaseBuildTests(unittest.TestCase):
     """Execute the real shell in a private fixture with a recording bootstrap."""
 
-    def build(self, root, targets, phase, fail=""):
+    def build(self, root, targets, phase, fail="", plant=""):
         tree = root / "tree"
         cli = tree / "crates/blaze-cli"
         cli.mkdir(parents=True)
@@ -109,6 +111,12 @@ class ReleaseBuildTests(unittest.TestCase):
             command.chmod(0o755)
 
         program("timeout", 'test "$1" = -k; shift 3; exec "$@"')
+        program("git", """
+case "$1" in
+  rev-parse) echo "${FIXTURE_COMMIT:-first}"; echo "${FIXTURE_TREE:-tree}" ;;
+  diff) test "${DIRTY:-no}" = no ;;
+  *) exit 95 ;;
+esac""")
         program("library_archive", 'test "$#" = 1')
         program("toolchain_cut", 'touch "$(jq -r .shelf <<< "$1")/$(cat crates/blaze-toolchain/PINNED)"')
         program("readelf", 'echo "ELF64 AArch64"')
@@ -137,6 +145,7 @@ if [ "$1" = check ]; then
   if [ "$FAIL" = check ]; then exit 73; fi
 fi
 if [ "$1" != build ]; then exit 0; fi
+test "$2" = --aot-experimental
 target=linux
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -158,6 +167,37 @@ chmod 755 "$out" """)
                "HOME": str(root / "home"), "PATH": f"{commands}:{os.environ['PATH']}",
                "RELEASE_WORK": str(root / "work"), "RUNNER_TEMP": str(root), "PIN": "a" * 64,
                "RELEASE_TARGETS": targets}
+        if phase == "assemble":
+            env["GITHUB_OUTPUT"] = str(root / "output")
+            incoming = root / "standalone-cli/blaze"
+            incoming.parent.mkdir()
+            produced = subprocess.run(["bash", str(STAGE_CLI), "build", targets, str(incoming)],
+                                      cwd=tree, env=env, text=True, capture_output=True, check=False, timeout=15)
+            self.assertEqual(marker.read_bytes(), b"dev-marker-with-no-newline")
+            if fail == "blaze":
+                self.assertEqual(produced.returncode, 73, produced.stderr)
+                self.assertFalse((root / "output").exists())
+                return produced
+            self.assertEqual(produced.returncode, 0, produced.stderr)
+            incoming.chmod(0o644)
+            env["CLI_RECEIPT"] = (root / "output").read_text().strip().removeprefix("receipt=")
+            if plant == "commit":
+                env["FIXTURE_COMMIT"] = "second"
+            elif plant == "tree":
+                env["FIXTURE_TREE"] = "other"
+            elif plant == "dirty":
+                env["DIRTY"] = "yes"
+            elif plant == "version":
+                env["BLAZE_RELEASE"] = "0.0.124"
+            elif plant == "target":
+                env["RELEASE_TARGETS"] = "aarch64-apple-darwin"
+            elif plant == "missing":
+                del env["CLI_RECEIPT"]
+            elif plant == "bytes":
+                incoming.write_bytes(incoming.read_bytes() + b"changed")
+            elif plant == "symlink":
+                incoming.rename(root / "other")
+                incoming.symlink_to(root / "other")
         result = subprocess.run(["bash", str(ROOT / ".github/scripts/release-build.sh"), phase],
                                 cwd=tree, env=env, text=True, capture_output=True, check=False, timeout=15)
         self.assertEqual(marker.read_bytes(), b"dev-marker-with-no-newline")
@@ -167,6 +207,24 @@ chmod 755 "$out" """)
             self.assertTrue(commands_run)
             self.assertTrue(all(command.startswith(("check ", "build ")) for command in commands_run), commands_run)
         return result
+
+    def test_standalone_handoff_binds_checkout_target_version_and_binary_before_packaging(self):
+        linux = "aarch64-unknown-linux-gnu"
+        for target in (linux, "aarch64-apple-darwin"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                result = self.build(root, target, "assemble")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((root / "builds").read_text().count("--bin blaze "), 1)
+                self.assertEqual(json.loads((root / "packaged").read_text())["target"], target)
+        for plant in ("commit", "tree", "dirty", "version", "target", "missing", "bytes", "symlink", "compiler"):
+            with self.subTest(plant=plant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                result = self.build(root, linux, "assemble", "blaze" if plant == "compiler" else "", plant)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len((root / "builds").read_text().splitlines()), 1)
+                self.assertFalse((root / "native").exists())
+                self.assertFalse((root / "packaged").exists())
 
     def test_only_selected_targets_execute_on_the_build_host(self):
         linux, mac = "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"
@@ -409,14 +467,14 @@ class AcceptanceGateTests(unittest.TestCase):
     def needs(self, tier="gate"):
         jobs = {name: {"result":"success", "outputs":{}} for name in
                 ("changes","scripts","workflows","lean","blaze-tests","cli-tests","distributed-core",
-                 "source-compiler","landing-smoke","production-acceptance")}
+                 "source-cli","source-compiler","landing-smoke","production-acceptance")}
         jobs["changes"]["outputs"]["tier"] = tier
         jobs["source-compiler"]["outputs"]["source_smoke"] = "true"
         jobs["landing-smoke"]["outputs"]["verified"] = "true"
         jobs["production-acceptance"]["outputs"] = {
             name:"true" for name in ("distributed_acceptance","forkfixes_acceptance","protocol_tests")}
         if tier == "none":
-            for name in ("blaze-tests","cli-tests","source-compiler","landing-smoke","production-acceptance"):
+            for name in ("blaze-tests","cli-tests","source-cli","source-compiler","landing-smoke","production-acceptance"):
                 jobs[name] = {"result":"skipped", "outputs":{}}
         return jobs
 
@@ -695,29 +753,45 @@ class AcceptanceGateTests(unittest.TestCase):
 
     def test_source_build_keeps_progress_and_seals_only_after_all_programs_succeed(self):
         programs = ["blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve"]
-        for fail in ["", *programs]:
+        build = "build the standalone CLI"
+        for fail in ["", *programs, "receipt"]:
             with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 env = self.fixture(root)
+                (root / "blaze-fs").mkdir()
+                git = root / "commands/git"
+                git.write_text('#!/bin/sh\ncase "$1" in rev-parse) echo current ;; diff) exit 0 ;; *) exit 92 ;; esac\n')
+                git.chmod(0o700)
                 compiler = root / "commands/blaze"
                 compiler.write_text(
                     '#!/bin/sh\n'
-                    '[ "$1" = build ] && [ "$5" = --bin ] || exit 93\n'
+                    '[ "$1" = build ] && [ "$2" = --aot-experimental ] && [ "$5" = --bin ] || exit 93\n'
                     'case "$6" in\n'
-                    '  blaze) [ "$2" = --bundle ] && [ "$4" = blaze-cli ] || exit 94 ;;\n'
-                    '  *) [ "$2" = --aot-experimental ] && [ "$4" = "$6" ] || exit 95 ;;\n'
+                    '  blaze) [ "$4" = blaze-cli ] || exit 94 ;;\n'
+                    '  *) [ "$4" = "$6" ] || exit 95 ;;\n'
                     'esac\n'
                     'echo "compiling $6" >&2\n'
                     'echo "$6" >> "$RUNNER_TEMP/built"\n'
                     '[ "$6" != "$FAIL" ] || exit 124\n'
-                    'printf fixture > "$8"\n')
+                    'printf fixture > "$8" && chmod +x "$8"\n')
                 compiler.chmod(0o700)
-                done = self.run_shell("build source CLI and retained services with bootstrap blaze",
-                                      {**env, "FAIL": fail})
-                self.assertEqual(done.returncode, 124 if fail else 0, done.stderr)
-                expected = programs[:programs.index(fail) + 1] if fail else programs
+                env.update(FAIL=fail, SOURCE="current", TARGET="aarch64-unknown-linux-gnu", BLAZE_RELEASE="")
+                done = subprocess.run([*shell_command(STANDALONE, build), "-c", shell_step(STANDALONE, build)],
+                                      cwd=ROOT, env={**os.environ, **env}, text=True, capture_output=True,
+                                      timeout=30, check=False)
+                self.assertEqual((root / "build-blaze.log").read_text(), "compiling blaze\n")
+                if fail == "blaze":
+                    self.assertFalse((root / "output").exists())
+                else:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    env["CLI_RECEIPT"] = (root / "output").read_text().strip().removeprefix("receipt=")
+                    if fail == "receipt":
+                        env["CLI_RECEIPT"] = "a" * 64
+                    (root / "blaze-fs").rename(root / "standalone-cli")
+                    done = self.run_shell("verify the source CLI and build its retained services", env)
+                self.assertEqual(done.returncode, 1 if fail == "receipt" else 124 if fail else 0, done.stderr)
+                expected = ["blaze"] if fail == "receipt" else programs[:programs.index(fail) + 1] if fail else programs
                 self.assertEqual((root / "built").read_text().splitlines(), expected)
-                self.assertEqual((root / "source-evidence/build-blaze.log").read_text(), "compiling blaze\n")
                 self.assertEqual((root / "identities").exists(), not fail)
 
     def test_landing_requires_the_source_compilers_native_shim_refusal(self):

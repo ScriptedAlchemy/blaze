@@ -18,7 +18,7 @@ bounded() {
 release=${BLAZE_RELEASE:-}
 [[ "$release" =~ ^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "BLAZE_RELEASE must be canonical 0.<number>.<number>"
 phase=${1:-all}
-case "$phase" in check|package|all) ;; *) die "expected check, package or all" ;; esac
+case "$phase" in check|package|assemble|all) ;; *) die "expected check, package, assemble or all" ;; esac
 command -v timeout >/dev/null 2>&1 || die "timeout is required to bound release commands"
 command -v blaze >/dev/null 2>&1 || die "blaze is not on PATH; run ./.github/actions/blaze-bootstrap"
 
@@ -41,6 +41,12 @@ work=${RELEASE_WORK:-$RUNNER_TEMP/blaze-release}
 mkdir -p "$work"
 work=$(cd "$work" && pwd -P)
 [[ "$work/" != "$(pwd -P)/"* ]] || die "release work must be outside the checkout"
+if [ "$phase" = assemble ]; then
+  [[ ${#target_arr[@]} = 1 ]] || die "a standalone CLI receipt covers one target"
+  cli_dir="$work/binaries/${target_arr[0]}"
+  mkdir -p "$cli_dir"
+  bash "$(dirname "$0")/standalone-cli.sh" receive "${target_arr[0]}" "$cli_dir/blaze"
+fi
 marker=crates/blaze-cli/RELEASE
 backup=$(mktemp "$work/RELEASE.XXXXXX")
 cp "$marker" "$backup"
@@ -51,7 +57,7 @@ printf '%s\n' "$release" > "$marker"
 # it uses. The release shelf itself is cut and checked against PINNED below.
 # The same checks apply to both Linux-hosted builds. Run them once in an
 # independent required job so they have their own deadline beside the cold AOT build.
-if [ "$phase" != package ]; then
+if [ "$phase" = all ] || [ "$phase" = check ]; then
   bounded 1200 blaze check -p blaze-fact-shim "${remote[@]}" .
   bounded 1200 blaze check -p blaze-launcher "${remote[@]}" .
   bounded 3000 blaze check -p blaze-build -p blaze-emit "${remote[@]}" .
@@ -108,7 +114,11 @@ for target in "${target_arr[@]}"; do
   target_bin="$work/binaries/$target"
   scripts="$work/handoff/$target/scripts"
   mkdir -p "$target_bin" "$scripts"
-  build_program "$target" blaze-cli blaze "$target_bin/blaze"
+  if [ "$phase" = assemble ]; then
+    verify_binary "$target" "$target_bin/blaze"
+  else
+    build_program "$target" blaze-cli blaze "$target_bin/blaze"
+  fi
   build_program "$target" blaze-launcher blaze-launcher "$target_bin/blaze-launcher"
   build_program "$target" blaze-fact-shim blaze-fact-shim "$target_bin/blaze-fact-shim"
   build_program "$target" blaze-dist-local blaze-dist-local "$target_bin/blaze-dist-local"

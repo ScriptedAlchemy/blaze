@@ -293,9 +293,17 @@ jobs:
           path: ${{ runner.temp }}/core-evidence
           if-no-files-found: warn
 
+  source-cli:
+    needs: [changes, workflows]
+    if: needs.changes.outputs.tier != 'none'
+    uses: ./.github/workflows/standalone-cli.yaml
+    with:
+      source: ${{ github.sha }}
+      target: aarch64-unknown-linux-gnu
+
   source-compiler:
     name: source CLI, real hello and exact build identity
-    needs: [changes, workflows]
+    needs: [changes, workflows, source-cli]
     if: needs.changes.outputs.tier != 'none'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
@@ -334,15 +342,17 @@ jobs:
             echo "::error::source toolchain cut did not produce the committed pin $pinned"
             exit 1
           fi
-      - name: build source CLI and retained services with bootstrap blaze
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: standalone-cli-aarch64-unknown-linux-gnu
+          path: ${{ runner.temp }}/standalone-cli
+      - name: verify the source CLI and build its retained services
+        env:
+          CLI_RECEIPT: ${{ needs.source-cli.outputs.receipt }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/source-binaries" "$RUNNER_TEMP/source-evidence"
-          # The test jobs start with an empty store. Embed all reachable records in the CLI
-          # so they can run it without the build host. Release archives use the AOT backend.
-          timeout -k 30 16200 blaze build --bundle -p blaze-cli --bin blaze \
-            -o "$RUNNER_TEMP/source-binaries/blaze" --remote-cache https://pkg.ix.dev --stats \
-            2>&1 | tee "$RUNNER_TEMP/source-evidence/build-blaze.log"
+          bash .github/scripts/standalone-cli.sh receive aarch64-unknown-linux-gnu "$RUNNER_TEMP/source-binaries/blaze"
           timeout -k 30 3600 blaze build --aot-experimental -p blaze-launcher --bin blaze-launcher \
             -o "$RUNNER_TEMP/source-binaries/blaze-launcher" --remote-cache https://pkg.ix.dev --stats
           timeout -k 30 3600 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim \
@@ -697,7 +707,7 @@ jobs:
 
   ci:
     name: ci
-    needs: [changes, scripts, workflows, lean, blaze-tests, cli-tests, distributed-core, source-compiler, landing-smoke, production-acceptance]
+    needs: [changes, scripts, workflows, lean, blaze-tests, cli-tests, distributed-core, source-cli, source-compiler, landing-smoke, production-acceptance]
     if: always()
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
@@ -714,7 +724,7 @@ jobs:
               raise SystemExit(f"unknown acceptance tier: {tier!r}")
           required = ["changes", "scripts", "workflows", "lean", "distributed-core"]
           if tier != "none":
-              required += ["blaze-tests", "cli-tests", "source-compiler", "landing-smoke", "production-acceptance"]
+              required += ["blaze-tests", "cli-tests", "source-cli", "source-compiler", "landing-smoke", "production-acceptance"]
           missing = [job for job in required if needs.get(job, {}).get("result") != "success"]
           failed = [job for job, value in needs.items() if value.get("result") in ("failure", "cancelled")]
           if missing or failed:
