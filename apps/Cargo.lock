@@ -136,7 +136,6 @@ dependencies = [
  "blaze-hash",
  "blaze-machine",
  "blaze-own",
- "blaze-pqc",
  "blaze-sha1",
  "blaze-std",
  "rustls",
@@ -400,7 +399,6 @@ dependencies = [
 name = "blaze-cir"
 version = "0.0.0"
 dependencies = [
- "blaze-hlir",
  "blaze-hw-probe",
  "blaze-ids",
  "blaze-lir",
@@ -452,6 +450,7 @@ dependencies = [
  "blaze-rng",
  "blaze-spin",
  "blaze-sys",
+ "blaze-text",
 ]
 
 [[package]]
@@ -858,7 +857,6 @@ dependencies = [
  "blaze-blake3",
  "blaze-ed25519",
  "blaze-sha256",
- "rustls",
 ]
 
 [[package]]
@@ -1033,7 +1031,10 @@ dependencies = [
 name = "blaze-silicon"
 version = "0.0.0"
 dependencies = [
+ "blaze-core",
  "blaze-hw-probe",
+ "blaze-std",
+ "blaze-text",
 ]
 
 [[package]]

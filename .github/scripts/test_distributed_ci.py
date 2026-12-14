@@ -532,14 +532,16 @@ class AcceptanceGateTests(unittest.TestCase):
     def needs(self, tier="gate"):
         jobs = {name: {"result":"success", "outputs":{}} for name in
                 ("changes","scripts","workflows","lean","blaze-tests","cli-tests","distributed-core",
-                 "source-cli","source-compiler","landing-smoke","production-acceptance")}
+                 "source-cli","source-compiler","source-formatter","landing-smoke","production-acceptance")}
         jobs["changes"]["outputs"]["tier"] = tier
         jobs["source-compiler"]["outputs"]["source_smoke"] = "true"
+        jobs["source-formatter"]["outputs"]["verified"] = "true"
         jobs["landing-smoke"]["outputs"]["verified"] = "true"
         jobs["production-acceptance"]["outputs"] = {
             name:"true" for name in ("distributed_acceptance","forkfixes_acceptance","protocol_tests")}
         if tier == "none":
-            for name in ("blaze-tests","cli-tests","source-cli","source-compiler","landing-smoke","production-acceptance"):
+            for name in ("blaze-tests","cli-tests","source-cli","source-compiler","source-formatter",
+                         "landing-smoke","production-acceptance"):
                 jobs[name] = {"result":"skipped", "outputs":{}}
         return jobs
 
@@ -559,7 +561,7 @@ class AcceptanceGateTests(unittest.TestCase):
                             changed[job]["result"] = outcome
                         done = self.run_shell("every required check passed", {"NEEDS":json.dumps(changed)})
                         self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
-        for job in ("source-compiler", "landing-smoke", "production-acceptance"):
+        for job in ("source-compiler", "source-formatter", "landing-smoke", "production-acceptance"):
             for name in self.needs()[job]["outputs"]:
                 for value in (None, "", "false", True):
                     changed = self.needs()
@@ -1012,6 +1014,20 @@ echo ok
                 self.assertEqual(done.returncode == 0,wanted,done.stdout+done.stderr)
                 output=root/"output"
                 self.assertEqual(output.read_text() if output.exists() else "", "accepted=true\n" if wanted else "")
+
+    def test_formatter_runs_independently_but_is_required_before_ci_can_pass(self):
+        workflow = MAIN.read_text()
+        job = workflow.split("\n  source-formatter:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("needs: [changes, workflows]", job)
+        self.assertIn("uses: ./.github/actions/blaze-bootstrap", job)
+        self.assertIn("--manifest-path apps/Cargo.toml", job)
+        self.assertIn("verified: ${{ steps.smoke.outputs.verified }}", job)
+        self.assertLess(job.index("fmt-seal"), job.index("harness/blaze_cli.py"))
+        self.assertLess(job.index("fmt-verify"), job.index("verified=true"))
+        self.assertLess(job.index("verified=true"), job.index("actions/upload-artifact"))
+        aggregate = workflow.split("\n  ci:\n", 1)[1]
+        needs = next(line for line in aggregate.splitlines() if line.strip().startswith("needs:"))
+        self.assertIn("source-formatter", needs)
 
     def test_source_shelf_is_portable_between_runners(self):
         with tempfile.TemporaryDirectory() as directory:

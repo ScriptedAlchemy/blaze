@@ -228,6 +228,7 @@ REQUIRED_JOBS = frozenset((
     "changes", "harness gate and Python/Bun controls", "lean proofs", "actionlint and runner policy",
     "distributed library controls with bootstrap blaze",
     "source CLI, real hello and exact build identity",
+    "source formatter and standalone checks",
     "exact tree hello run, check and test",
     "source compiler distributed and migration acceptance", "ci",
     *(f"blaze workspace tests ({n}/8)" for n in range(8)),
@@ -1754,6 +1755,11 @@ def selftest() -> None:
 
         def test_full_main_ci_rejects_every_untrusted_origin_and_incomplete_gate(self) -> None:
             full_main_run(ci_fixture(), 9, commits[0], 1)
+            incomplete = ci_fixture()
+            jobs = incomplete.rows["actions/runs/9/jobs?filter=latest"]
+            jobs[:] = [job for job in jobs if job["name"] != "source formatter and standalone checks"]
+            with self.assertRaises(NotFullCI):
+                full_main_run(incomplete, 9, commits[0], 1)
             changes = {
                 "event": "pull_request", "head_branch": "other", "head_sha": commits[1],
                 "status": "in_progress", "conclusion": "failure", "workflow_id": 99,
