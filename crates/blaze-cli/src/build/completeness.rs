@@ -123,7 +123,7 @@ fn drain_records<'n>(
             });
             for one in reached.iter() {
                 report_verdicts(
-                    cx, err, one.listed, |file| records.file_shown(krate, file),
+                    cx, err, one.listed, |owner, file| records.file_shown(owner, file),
                     &one.got, alloc, &mut stats,
                 )?;
             }
@@ -182,7 +182,7 @@ fn report_verdicts<'n>(
     cx: &Cx,
     err: &Out,
     listed: blaze_ladder::front2::project_records::Listed<'n>,
-    file_shown: impl Fn(u32) -> Option<&'n str>,
+    file_shown: impl Fn(usize, u32) -> Option<&'n str>,
     verdicts: &(
         blaze_ladder::front2::project::BodyVerdict<'static>,
         blaze_ladder::front2::borrows::BorrowVerdict<'static>,
@@ -202,7 +202,7 @@ fn report_verdicts<'n>(
     }
     stats.errors += 1;
     // File numbers are local to the target crate. Read its display path only on a failure.
-    let path = listed.at.and_then(|at| file_shown(at.file));
+    let path = listed.at.and_then(|at| file_shown(at.krate, at.file));
     let heading = show_with(|out| {
         out.str("error: target completeness check failed for ");
         match listed.body {

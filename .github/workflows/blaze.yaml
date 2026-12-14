@@ -353,14 +353,14 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/source-binaries" "$RUNNER_TEMP/source-evidence"
           bash .github/scripts/standalone-cli.sh receive aarch64-unknown-linux-gnu "$RUNNER_TEMP/source-binaries/blaze"
-          timeout -k 30 3600 blaze build --aot-experimental -p blaze-launcher --bin blaze-launcher \
-            -o "$RUNNER_TEMP/source-binaries/blaze-launcher" --remote-cache https://pkg.ix.dev --stats
-          timeout -k 30 3600 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim \
-            -o "$RUNNER_TEMP/source-binaries/blaze-fact-shim" --remote-cache https://pkg.ix.dev --stats
-          timeout -k 30 3600 blaze build --aot-experimental -p blaze-dist-local --bin blaze-dist-local \
-            -o "$RUNNER_TEMP/source-binaries/blaze-dist-local" --remote-cache https://pkg.ix.dev --stats
-          timeout -k 30 3600 blaze build --aot-experimental -p blaze-serve --bin blaze-serve \
-            -o "$RUNNER_TEMP/source-binaries/blaze-serve" --remote-cache https://pkg.ix.dev --stats
+          # WORKAROUND for 0.20261208.0. Reusing launcher LTO results when
+          # linking the Linux shim left an unresolved function on two runners.
+          # Keep the pinned shelf in HOME and isolate each program's local store.
+          for program in blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
+            store=$(mktemp -d "$RUNNER_TEMP/blaze-fs/$program.XXXXXXXX")
+            BLAZE_HOME="$store" BLAZE_CACHE="$store/store" timeout -k 30 3600 blaze build --aot-experimental \
+              -p "$program" --bin "$program" -o "$RUNNER_TEMP/source-binaries/$program" --remote-cache https://pkg.ix.dev --stats
+          done
           chmod 755 "$RUNNER_TEMP/source-binaries/"*
           python3 .github/scripts/dist_build_identity.py "{\"command\":\"seal\",\"binaries\":\"$RUNNER_TEMP/source-binaries\",\"services\":true}"
       - name: cold warm edited and exported hello with the source CLI
@@ -377,7 +377,8 @@ jobs:
         timeout-minutes: 30
         run: |
           mkdir -p "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
-          timeout -k 30 1800 blaze build --manifest-path apps/Cargo.toml --aot-experimental -p blaze-fmt --bin blaze-fmt \
+          store=$(mktemp -d "$RUNNER_TEMP/blaze-fs/blaze-fmt.XXXXXXXX")
+          BLAZE_HOME="$store" BLAZE_CACHE="$store/store" timeout -k 30 1800 blaze build --manifest-path apps/Cargo.toml --aot-experimental -p blaze-fmt --bin blaze-fmt \
             -o "$RUNNER_TEMP/source-formatter/blaze-fmt" --remote-cache https://pkg.ix.dev --stats
           input=$(python3 -c 'import json,os; print(json.dumps({"kind":"fmt-seal","dir":os.environ["RUNNER_TEMP"]+"/source-formatter"}))')
           timeout 30 python3 .github/scripts/r2.py "$input"

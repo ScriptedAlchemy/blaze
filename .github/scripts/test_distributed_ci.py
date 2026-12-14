@@ -213,6 +213,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 if [ "$name" = "$FAIL" ]; then exit 73; fi
+if [ "$name" != blaze ]; then
+  mkdir "$BLAZE_HOME/only-one-link"
+  test "$BLAZE_CACHE" = "$BLAZE_HOME/store"
+fi
 if [ "$name" = blaze ]; then
   echo "build stats: functions=8 folded=0 stubs=0 data=0 tls=0 compiled=1 cached=7 edge_hits=6 unkeyed=0"
 fi
@@ -853,6 +857,9 @@ class AcceptanceGateTests(unittest.TestCase):
                     '  [ "$FAIL" != no-reuse ] || hits=0\n'
                     '  [ "$FAIL" != stub ] || stubs=1\n'
                     '  echo "build stats: functions=9 folded=0 stubs=$stubs data=1 tls=0 compiled=1 cached=$hits edge_hits=0"\n'
+                    'else\n'
+                    '  mkdir "$BLAZE_HOME/only-one-link" || exit 99\n'
+                    '  test "$BLAZE_CACHE" = "$BLAZE_HOME/store" || exit 100\n'
                     'fi\n'
                     'printf fixture > "$8" && chmod +x "$8"\n')
                 compiler.chmod(0o700)
@@ -879,6 +886,7 @@ class AcceptanceGateTests(unittest.TestCase):
                     if fail == "receipt":
                         env["CLI_RECEIPT"] = "a" * 64
                     (root / "blaze-fs").rename(root / "standalone-cli")
+                    (root / "blaze-fs").mkdir()
                     done = self.run_shell("verify the source CLI and build its retained services", env)
                 self.assertEqual(done.returncode, 1 if fail == "receipt" else 124 if fail else 0, done.stderr)
                 expected = ["blaze"] if fail == "receipt" else programs[:programs.index(fail) + 1] if fail else programs

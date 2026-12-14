@@ -104,6 +104,11 @@ verify_binary() {
 build_program() {
   local target=$1 package=$2 binary=$3 out=$4 seconds=3600
   local args=()
+  # WORKAROUND for cross-program LTO reuse in bootstrap 0.20261208.0.
+  # HOME continues to supply the verified compiler shelf and registry sources.
+  local -x BLAZE_HOME BLAZE_CACHE
+  BLAZE_HOME=$(mktemp -d "$work/$binary.XXXXXXXX")
+  BLAZE_CACHE="$BLAZE_HOME/store"
   if [ "$target" != aarch64-unknown-linux-gnu ]; then args=(--target "$target"); fi
   if [ "$binary" = blaze ]; then seconds=16200; fi
   bounded "$seconds" blaze build --aot-experimental "${args[@]}" -p "$package" --bin "$binary" -o "$out" "${remote[@]}" \

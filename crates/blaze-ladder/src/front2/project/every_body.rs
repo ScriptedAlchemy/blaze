@@ -121,7 +121,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 // Written in its file when its kept text is a slice of the file's (its
                 // enclosing body's text is); a copy (an expansion wrote it) has no place.
                 let at = match (l.at, self.store.locals.head(ck)) {
-                    (Some(outer), Some(head)) => self.front.names.own_file(outer.file).and_then(|file| offset_in(file, head.text)).map(|start| BodyAt { file: outer.file, start }),
+                    (Some(outer), Some(head)) => self.front.names.listing_file(outer.krate, outer.file)
+                        .and_then(|file| offset_in(file, head.text))
+                        .map(|start| BodyAt { start, ..outer }),
                     _ => None,
                 };
                 with alloc = alloc {

@@ -278,7 +278,7 @@ fn list_owed_files<'n, 'a>(
                         continue;
                     }
                     let Some(start) = start_in(file, it.text) else { continue };
-                    out.push(Listed { body: BodyRef::Free(key), at: Some(BodyAt { file, start }), entry: Some((file, it.item)) });
+                    out.push(Listed { body: BodyRef::Free(key), at: Some(BodyAt { krate: 0, file, start }), entry: Some((file, it.item)) });
                 }
                 ItemKind::Impl | ItemKind::Trait => {
                     let is_trait = id.kind == ItemKind::Trait;
@@ -298,7 +298,7 @@ fn list_owed_files<'n, 'a>(
                         let Some(start) = start_in(file, m.text) else { return };
                         out.push(Listed {
                             body: BodyRef::Member { container: key, is_trait, kind, name },
-                            at: Some(BodyAt { file, start }),
+                            at: Some(BodyAt { krate: 0, file, start }),
                             entry: Some((file, m.item)),
                         });
                     });

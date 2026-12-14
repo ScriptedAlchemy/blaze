@@ -43,6 +43,12 @@ pub trait BodySource<'n>: NamesSource<'n> {
     /// (crate 0), as it is now.
     fn own_file(self, file: u32) -> Option<&'n str>;
 
+    /// Resolve a listed body's file with the same reads for outer and nested items.
+    /// The root's outline lookup has its own read tracking in the tables view.
+    fn listing_file(self, krate: usize, file: u32) -> Option<&'n str> {
+        if krate == 0 { self.own_file(file) } else { self.file_text(krate, file) }
+    }
+
     /// Calls `each` once with the text of file `file` of the program's own crate and its
     /// outline; `false`, `each` not called, when there is no such text. An outline made for
     /// the call is made in `alloc`.
@@ -172,7 +178,7 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, 
         let base = match files.iter().find(|(f, _)| *f == file) {
             Some((_, base)) => *base,
             None => {
-                let base = if krate == 0 { names.own_file(file) } else { names.file_text(krate, file) };
+                let base = names.listing_file(krate, file);
                 with alloc = alloc { files.push((file, base)); }
                 base
             }
@@ -199,7 +205,7 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, 
                     At::File(file) => Some((file, p.item)),
                     At::Expansion(_) => None,
                 });
-                let at = file.and_then(|(file, _)| start_in(file, it.text).map(|start| BodyAt { file, start }));
+                let at = file.and_then(|(file, _)| start_in(file, it.text).map(|start| BodyAt { krate, file, start }));
                 // A text outside its file's (a macro wrote it) has no entry in the file's outline.
                 let entry = if at.is_some() { file } else { None };
                 out.push(Listed { body: BodyRef::Free(key), at, entry });
@@ -230,7 +236,7 @@ fn list_in<'n, 'a, S: BodySource<'n>>(names: S, krate: usize, listing: Listing, 
                     if is_trait && kind == MemberKind::Fn && m.text.trim_end().ends_with(';') {
                         return;
                     }
-                    let at = file.and_then(|file| start_in(file, m.text).map(|start| BodyAt { file, start }));
+                    let at = file.and_then(|file| start_in(file, m.text).map(|start| BodyAt { krate, file, start }));
                     let entry = match (at, m.written_by) {
                         (Some(at), None) => Some((at.file, m.item)),
                         _ => None,

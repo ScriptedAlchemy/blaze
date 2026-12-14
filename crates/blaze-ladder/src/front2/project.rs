@@ -62,10 +62,11 @@ pub enum BodyRef<'n> {
     Member { container: LibKey, is_trait: bool, kind: MemberKind, name: &'n str },
 }
 
-/// Where a body is written: its item's file (an index into the crate's files) and its start
-/// in that file, or `None` when a macro wrote it.
+/// A file index is local to its crate. An export can list both a binary and its
+/// library in the same world, including items nested in either crate's bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyAt {
+    pub krate: usize,
     pub file: u32,
     pub start: u32,
 }

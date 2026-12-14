@@ -22,7 +22,10 @@ fi
 for program in blaze blaze-launcher blaze-fact-shim blaze-dist-local blaze-serve; do
   package=$program seconds=3600
   if [[ "$program" == blaze ]]; then package=blaze-cli seconds=16200; fi
-  timeout -k 30 "$seconds" blaze build --offline --aot-experimental "${args[@]}" \
+  # WORKAROUND for bootstrap 0.20261208.0. As in release-build.sh, never
+  # feed one program's LTO records into the next standalone link.
+  store=$(mktemp -d "$HOME/$program.XXXXXXXX")
+  BLAZE_HOME="$store" BLAZE_CACHE="$store/store" timeout -k 30 "$seconds" blaze build --offline --aot-experimental "${args[@]}" \
     -p "$package" --bin "$program" -o "$dest/bin/$program"
   test -x "$dest/bin/$program"
 done

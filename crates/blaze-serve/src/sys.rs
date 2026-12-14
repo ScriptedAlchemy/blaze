@@ -12,7 +12,7 @@ use core::time::Duration;
 use blaze_own::{String, Vec};
 pub(crate) use blaze_sys::posix::io::{OwnedFd, PollEvents, PollFd};
 use blaze_sys::posix::io::{
-    CWD, ClockId, OpenFlags, clock_gettime as sys_read_clock, dup_at_least, fsync,
+    CWD, ClockId, FlockOp, OpenFlags, clock_gettime as sys_read_clock, dup_at_least, flock, fsync,
     openat, poll as sys_poll, pread, read as sys_read, write as sys_write,
 };
 #[cfg(target_os = "linux")]
@@ -34,7 +34,7 @@ pub(crate) use blaze_sys::{Errno, Fd, Timespec};
 
 #[cfg(target_os = "linux")]
 use blaze_sys::linux::{
-    LockOp, Shutdown, SockFlags, accept4, flock as sys_flock, futex_wait_bitset, futex_wake,
+    Shutdown, SockFlags, accept4, futex_wait_bitset, futex_wake,
     mkdirat, shutdown as linux_shutdown,
 };
 #[cfg(target_os = "linux")]
@@ -374,26 +374,10 @@ pub(crate) fn fsync_fd(fd: Fd) -> Result<(), Errno> {
 ///
 /// Returns `Ok(true)` if acquired, `Ok(false)` if another holder owns it (`EAGAIN`/`EWOULDBLOCK`).
 pub(crate) fn try_flock_exclusive(fd: Fd) -> Result<bool, Errno> {
-    #[cfg(target_os = "linux")]
-    {
-        match sys_flock(fd, LockOp::EXCLUSIVE.with(LockOp::NONBLOCK)) {
-            Ok(()) => Ok(true),
-            Err(Errno::Again) => Ok(false),
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // LOCK_EX (2) | LOCK_NB (4)
-        const LOCK_EX_NB: i32 = 2 | 4;
-        // SAFETY: `flock` takes two integers and no memory.
-        let rc = unsafe { blaze_sys::macos::cold::flock(fd.raw(), LOCK_EX_NB) };
-        if rc == 0 {
-            Ok(true)
-        } else {
-            let err = blaze_sys::posix::signal::errno();
-            if err == Errno::Again { Ok(false) } else { Err(err) }
-        }
+    match flock(fd, FlockOp::ExclusiveNonBlock) {
+        Ok(()) => Ok(true),
+        Err(Errno::Again) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

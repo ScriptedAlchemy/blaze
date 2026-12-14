@@ -352,6 +352,10 @@ if pathlib.Path(sys.argv[0]).name == "toolchain_cut":
     assert args == dict(tree=".", registry="cached crates", shelf=args["shelf"], fetch=False, macro_side=True)
     (pathlib.Path(args["shelf"]) / os.environ["MANIFEST"]).write_text("record")
 else:
+    if "toolchain_cut" not in sys.argv:
+        home = pathlib.Path(os.environ["BLAZE_HOME"])
+        (home / "only-one-link").mkdir()
+        assert pathlib.Path(os.environ["BLAZE_CACHE"]) == home / "store"
     with open("builds", "a") as builds:
         print(json.dumps(sys.argv[1:]), file=builds)
     shutil.copy(sys.argv[0], sys.argv[sys.argv.index("-o") + 1])

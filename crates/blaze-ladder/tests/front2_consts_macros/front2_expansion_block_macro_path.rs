@@ -30,7 +30,7 @@ use blaze_drive::key::{ABSENT, Key, Kind, Name};
 use blaze_engine::{CellId, Made, Phase, Planned, SVec, Stage, Task};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
-use blaze_ladder::front2::project_records::{Listed, Listing, list_with};
+use blaze_ladder::front2::project_records::{Listed, Listing, list_crate_with, list_with};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::front2::tables::recorder::{Recorder, RecorderOpts};
 use blaze_ladder::front2::tables::task::{BodyFrame, BodyOut, Facts, Make, MakeRefused, SaidWhat, check_body, verdict_bytes};
@@ -322,13 +322,18 @@ const DEP_AT: usize = 1;
 const CORE_AT: usize = 2;
 const LANG: &[usize] = &[APP_AT, DEP_AT, CORE_AT];
 
+const WORKER: &str = "pub fn outer() { const FIRST: u32 = 1; fn nested() { const SECOND: u32 = 2; } }";
+
 struct Texts;
 
 impl SourceTexts<'static> for Texts {
     fn read(&self, krate: usize, path: &str) -> Option<&'static str> {
         match (krate, path) {
             (APP_AT, "/app/lib.rs") => Some(APP),
+            (APP_AT, "/client/lib.rs") => Some("#![no_std]\npub fn client() {}"),
             (DEP_AT, "/dep/lib.rs") => Some(DEP),
+            (DEP_AT, "/service/lib.rs") => Some("#![no_std]\npub mod worker;"),
+            (DEP_AT, "/service/worker.rs") => Some(WORKER),
             (APP_AT, "/tempo/lib.rs") => Some(TEMPO),
             (DEP_AT, "/evm2/lib.rs") => Some(EVM2),
             (APP_AT, "/nybbles/lib.rs") => Some(NYBBLES),
@@ -418,6 +423,32 @@ fn reader(kept: &'static Kept) -> &'static Records<'static> {
     let frame: &'static blaze_mem::Frame = Box::leak(Box::new(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the reader's frame")));
     let log: &'static Log<'static> = Box::leak(Box::new(Log::new(Vec::leak(kept.crate_names.clone()), g)));
     Box::leak(Box::new(Records::new(Vec::leak(kept.keys.clone()), kept, log, frame, g)))
+}
+
+/// Export checks every crate of the selected package in one world. Only the
+/// library has a second file. Looking for its locals in the binary used to
+/// issue a missing file row for each local item and discard their positions.
+#[test]
+fn nested_items_keep_their_library_file_during_export() {
+    let records = reader(kept_of(&[
+        input("app", "/client/lib.rs", &[("dep", DEP_AT), ("core", CORE_AT)]),
+        input("dep", "/service/lib.rs", &[("core", CORE_AT)]),
+        input("core", "/core/lib.rs", &[]),
+    ]));
+    let frame = blaze_own::testing::bump().alloc_val(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("body frame"));
+    let mut world = ProjectWorld::from_records(records, frame, LANG, a()).unwrap_or_else(|e| panic!("body world: {e}"));
+    let roots = list_crate_with(records, DEP_AT, Listing::FnsAndInitializers, a());
+    let outer = roots.iter().find(|root| root.at.is_some_and(|at| at.file == 1 && at.start == 0)).expect("worker::outer");
+    let reached = world.each_from(core::slice::from_ref(outer), a(), |w, b| w.check_borrows(b, a()));
+    assert!(records.errors().is_empty(), "unexpected source errors: {:?}", records.errors());
+    bstd::test::assert_eq!(reached.len(), 4);
+    for (name, declaration) in [("FIRST", "const FIRST"), ("nested", "fn nested"), ("SECOND", "const SECOND")] {
+        let one = reached.iter().find(|one| one.within.is_some_and(|(_, local)| local == name)).expect("local body");
+        let at = one.listed.at.expect("written local has a file");
+        bstd::test::assert_eq!(at.krate, DEP_AT);
+        bstd::test::assert_eq!(at.file, 1);
+        bstd::test::assert_eq!(at.start as usize, WORKER.find(declaration).expect("declaration in worker.rs"));
+    }
 }
 
 /// The app's bodies as the command lists them, by their item keys.

@@ -15,7 +15,7 @@ use blaze_int::Int as _;
 use blaze_own::{Arc, Box, Share, String, Vec, VecDeque, format_in};
 pub(crate) use blaze_sys::posix::io::{OwnedFd, PollEvents, PollFd};
 use blaze_sys::posix::io::{
-    CWD, ClockId, OpenFlags, Timeval, clock_gettime as sys_read_clock, nanosleep, openat,
+    CWD, ClockId, FlockOp, OpenFlags, Timeval, clock_gettime as sys_read_clock, flock, nanosleep, openat,
     poll as sys_poll, read as sys_read, set_nonblocking as sys_set_nonblocking,
     write as sys_write,
 };
@@ -40,7 +40,7 @@ use blaze_wire::{Digest, WireAlloc, WireString};
 
 #[cfg(target_os = "linux")]
 use blaze_sys::linux::{
-    LockOp, SockFlags, accept4, fchmod as linux_fchmod, flock as sys_flock, futex_wait_bitset,
+    SockFlags, accept4, fchmod as linux_fchmod, futex_wait_bitset,
     futex_wake, getdents64, mkdirat,
 };
 #[cfg(target_os = "linux")]
@@ -806,41 +806,16 @@ pub fn remove_tree<A: Allocator + Clone>(root: &str, alloc: A) {
 /// Attempts a non-blocking exclusive `flock` on `fd`.
 /// Returns `Ok(true)` if acquired, `Ok(false)` if contended (`EAGAIN`).
 pub(crate) fn try_flock_exclusive(fd: Fd) -> Result<bool, Errno> {
-    #[cfg(target_os = "linux")]
-    {
-        match sys_flock(fd, LockOp::EXCLUSIVE.with(LockOp::NONBLOCK)) {
-            Ok(()) => Ok(true),
-            Err(Errno::Again) => Ok(false),
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        const LOCK_EX_NB: i32 = 2 | 4;
-        // SAFETY: `flock` takes two integers and no memory.
-        let rc = unsafe { blaze_sys::macos::cold::flock(fd.raw(), LOCK_EX_NB) };
-        if rc == 0 {
-            Ok(true)
-        } else {
-            let err = blaze_sys::posix::signal::errno();
-            if err == Errno::Again { Ok(false) } else { Err(err) }
-        }
+    match flock(fd, FlockOp::ExclusiveNonBlock) {
+        Ok(()) => Ok(true),
+        Err(Errno::Again) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 
 /// Releases an `flock` held on `fd`.
 pub(crate) fn unlock_flock(fd: Fd) -> Result<(), Errno> {
-    #[cfg(target_os = "linux")]
-    {
-        sys_flock(fd, LockOp::UNLOCK)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        const LOCK_UN: i32 = 8;
-        // SAFETY: `flock` takes two integers and no memory.
-        let rc = unsafe { blaze_sys::macos::cold::flock(fd.raw(), LOCK_UN) };
-        if rc == 0 { Ok(()) } else { Err(blaze_sys::posix::signal::errno()) }
-    }
+    flock(fd, FlockOp::Unlock)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1852,6 +1827,25 @@ struct Trampoline<F, T> {
     alloc: WireAlloc,
 }
 
+extern "C" fn thread_entry<F: FnOnce() -> T + Send, T: Send>(raw: *mut c_void) -> *mut c_void {
+    // SAFETY: spawn_raw passes this monomorphization its own boxed payload exactly once.
+    let boxed: Box<Trampoline<F, T>, WireAlloc> = unsafe {
+        let ptr = raw.cast::<Trampoline<F, T>>();
+        let alloc = (*ptr).alloc;
+        Box::from_raw_in(ptr, alloc)
+    };
+    let Trampoline { func, result_slot, completed, .. } = Box::into_inner(boxed);
+    let value = func();
+    // SAFETY: the child has exclusive write access until JoinHandle::join returns.
+    unsafe {
+        *result_slot = Some(value);
+    }
+    // The captures are gone and the result is stored before the scope releases borrows.
+    // The completion ticket owns its counter through the final wake.
+    drop(completed);
+    core::ptr::null_mut()
+}
+
 fn spawn_raw<'scope, F, T>(
     func: F,
     completed: Option<ScopeCompletion>,
@@ -1866,31 +1860,12 @@ where
     let payload = Box::new_in(Trampoline { func, result_slot: slot_ptr, completed, alloc }, alloc);
     let (payload_ptr, _) = Box::into_raw_with_allocator(payload);
 
-    extern "C" fn entry<F: FnOnce() -> T + Send, T: Send>(raw: *mut c_void) -> *mut c_void {
-        // SAFETY: `raw` was produced by `Box::into_raw_with_allocator` with `WireAlloc`.
-        let boxed: Box<Trampoline<F, T>, WireAlloc> = unsafe {
-            let ptr = raw.cast::<Trampoline<F, T>>();
-            let alloc = (*ptr).alloc;
-            Box::from_raw_in(ptr, alloc)
-        };
-        let Trampoline { func, result_slot, completed, .. } = Box::into_inner(boxed);
-        let value = func();
-        // SAFETY: `result_slot` remains uniquely owned until `JoinHandle::join`.
-        unsafe {
-            *result_slot = Some(value);
-        }
-        // `func` and its captures are gone and the result is stored before the scope may
-        // release borrowed data. The completion ticket owns its counter through the final wake.
-        drop(completed);
-        core::ptr::null_mut()
-    }
-
     #[cfg(target_os = "linux")]
     {
         let mut handle: RawThread = 0;
         // SAFETY: valid thread handle pointer, null default attrs, valid entry + payload.
         let rc = unsafe {
-            pthread_create(&raw mut handle, core::ptr::null(), entry::<F, T>, payload_ptr.cast())
+            pthread_create(&raw mut handle, core::ptr::null(), thread_entry::<F, T>, payload_ptr.cast())
         };
         if rc != 0 {
             // Reclaim payload and slot on spawn failure.
@@ -1917,7 +1892,7 @@ where
             blaze_sys::posix::thread::pthread_create(
                 &raw mut handle,
                 core::ptr::null(),
-                entry::<F, T>,
+                thread_entry::<F, T>,
                 payload_ptr.cast(),
             )
         };
