@@ -133,30 +133,116 @@ fn root_name_with<'f>(prefix: &str, input: &[u8], frame: &'f Frame) -> blaze_own
     name
 }
 
+/// Build a deterministically-ordered witness digest for a feature request. Default features
+/// collapse to [`NO_ROOT`] so the BEB3 bases record hashes only non-default requests; this
+/// witness is written on every whole-workspace `SaveBase::Keep` entry and cross-checked on
+/// adoption (finding 7).
+pub(crate) fn features_witness<'f>(features: crate::graph::FeatureAsk<'_>, frame: &'f Frame) -> ContentId {
+    if features.is_default() {
+        return NO_ROOT;
+    }
+    let mut tokens = blaze_own::Vec::new_in(frame);
+    for raw in features.features.iter() {
+        for item in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|item| !item.is_empty()) {
+            tokens.push(item);
+        }
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    let mut encoded = blaze_own::Vec::new_in(frame);
+    encoded.push(u8::from(features.all_features));
+    encoded.push(u8::from(features.no_default_features));
+    for token in tokens.iter() {
+        encoded.extend_from_slice(token.as_bytes());
+        encoded.push(0);
+    }
+    ContentId::of("blaze-cli engine-check features 1", encoded.as_slice())
+}
+
 fn with_features<'f>(mut name: blaze_own::String<&'f Frame>, features: crate::graph::FeatureAsk<'_>, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
-    if !features.is_default() {
-        let mut tokens = blaze_own::Vec::new_in(frame);
-        for raw in features.features.iter() {
-            for item in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|item| !item.is_empty()) {
-                tokens.push(item);
-            }
-        }
-        tokens.sort_unstable();
-        tokens.dedup();
-        let mut encoded = blaze_own::Vec::new_in(frame);
-        encoded.push(u8::from(features.all_features));
-        encoded.push(u8::from(features.no_default_features));
-        for token in tokens.iter() {
-            encoded.extend_from_slice(token.as_bytes());
-            encoded.push(0);
-        }
-        let fid = ContentId::of("blaze-cli engine-check features 1", encoded.as_slice());
+    let fid = features_witness(features, frame);
+    if fid != NO_ROOT {
         name.push('.');
         for byte in &fid.0[..8] {
             let _ = write!(name, "{byte:02x}");
         }
     }
     name
+}
+
+/// Extract `(features_witness, target_witness)` from a root name like
+/// `engine.<checkout>[.s.<scope_hex>][.XXXXXXXX][.t.<triple>]`. Returns [`NO_ROOT`] for either
+/// when the suffix is absent. Used by [`keep_base`] when writing BEB3 entries and by cross-
+/// workspace adoption callers to verify qualifiers match before adopting (finding 7).
+pub(crate) fn qualifiers_from_root_name(name: &str) -> (ContentId, ContentId) {
+    // Strip `.t.<triple>` suffix first — it always comes last (`root_name_for_target`).
+    let (sans_target, target_witness) = match name.rfind(".t.") {
+        None => (name, NO_ROOT),
+        Some(idx) => {
+            let triple = &name[idx + 3..];
+            let wit = ContentId::of("blaze-cli engine-check target 1", triple.as_bytes());
+            (&name[..idx], wit)
+        }
+    };
+    // Features suffix: exactly 8 hex chars after '.', where the preceding char is NOT 's'
+    // (that would be `.s.<scope_hex>`).
+    let features_witness = {
+        let b = sans_target.as_bytes();
+        if b.len() > 9
+            && b[b.len() - 9] == b'.'
+            && b[b.len() - 10] != b's'
+            && b[b.len() - 8..].iter().all(|c| c.is_ascii_hexdigit())
+        {
+            let hex = &sans_target[sans_target.len() - 8..];
+            ContentId::of("blaze-cli engine-check features 2", hex.as_bytes())
+        } else {
+            NO_ROOT
+        }
+    };
+    (features_witness, target_witness)
+}
+
+/// Extract `(features_witness, target_witness)` from a root name. The root name's tail is
+/// `<hex>[.t.<triple>]`. We return [`NO_ROOT`] for either when the suffix is absent so callers
+/// can compare `with_features` against `FeatureAsk::DEFAULT`. Used by [`keep_base`] when writing
+/// BEB3 entries and by cross-worktree adoption callers (finding 7).
+pub(crate) fn qualifiers_from_root_name(name: &str) -> (ContentId, ContentId) {
+    // Strip `.t.<triple>` suffix if present. The triple always comes last after `.t.` (see
+    // `root_name_for_target`).
+    let (sans_target, target_witness) = match name.find(".t.") {
+        None => (name, NO_ROOT),
+        Some(idx) => {
+            let triple = &name[idx + 3..];
+            let wit = ContentId::of("blaze-cli engine-check target 1", triple.as_bytes());
+            (&name[..idx], wit)
+        }
+    };
+    // Now sans_target = `<root>[.s.<hex>][.features_hex]`. A feature suffix is exactly 8 hex
+    // chars after a '.' where the '.' is NOT preceded by 's' (which would be `.s.<scope_hex>`).
+    let features_witness = {
+        let b = sans_target.as_bytes();
+        if b.len() > 9
+            && b[b.len() - 9] == b'.'
+            && b[b.len() - 10] != b's'
+            && b[b.len() - 8..].iter().all(|c| c.is_ascii_hexdigit())
+        {
+            let hex = &sans_target[sans_target.len() - 8..];
+            ContentId::of("blaze-cli engine-check features 2", hex.as_bytes())
+        } else {
+            NO_ROOT
+        }
+    };
+    (features_witness, target_witness)
+}
+
+/// Witness digest for a target request. Host target collapses to [`NO_ROOT`]; cross-targets
+/// carry the exact triple bytes so BEB3 never admits a cross-target base as host-equivalent.
+pub(crate) fn target_witness(target: crate::graph::TargetTriple) -> ContentId {
+    if target.is_host() {
+        NO_ROOT
+    } else {
+        ContentId::of("blaze-cli engine-check target 1", target.as_str().as_bytes())
+    }
 }
 
 /// The root the checkout's stored answer hangs from, whichever tools wrote it (the module's doc,
@@ -408,11 +494,13 @@ pub(crate) const BASES_ROOT: &str = "engine.bases";
 /// base names (in key order; the record says which is whose).
 pub(crate) const BASES_KEPT_ROOT: &str = "engine.bases.kept";
 /// The bases record's form: magic, entries u32, then each entry (workspace 32, lock 32 (zero
-/// for a layout that read none), layout 32, root manifest 32 (zero for none), pointer 32, its
-/// counter u64), newest first. `BEB1` (no root manifest) is another form: rewritten.
-const BASES_MAGIC: &[u8; 4] = b"BEB2";
-const BASES_DOMAIN: &str = "blaze-cli engine-check bases 2";
-const BASE_ENTRY: usize = 32 * 5 + 8;
+/// for a layout that read none), layout 32, root manifest 32 (zero for none), pointer 32,
+/// feature-coverage witness 32 (`NO_ROOT` for `FeatureAsk::DEFAULT`), target witness 32
+/// (`NO_ROOT` for the host target), and its counter u64), newest first. `BEB1` (no root
+/// manifest), `BEB2` (no feature/target witness), and older forms are rewritten.
+const BASES_MAGIC: &[u8; 4] = b"BEB3";
+const BASES_DOMAIN: &str = "blaze-cli engine-check bases 3";
+const BASE_ENTRY: usize = 32 * 7 + 8;
 /// The checkout's root manifest, the first file every layout reads (its row's path).
 const ROOT_MANIFEST: &str = "Cargo.toml";
 /// No root manifest row: the entry's [`Base::root`].
@@ -521,6 +609,14 @@ pub(crate) struct Base {
     /// rows with none: how a checkout with no lock on disk finds its base ([`pick_by_root`]).
     pub(crate) root: ContentId,
     pub(crate) pointer: Key,
+    /// Feature-coverage witness: [`NO_ROOT`] when [`FeatureAsk::DEFAULT`], else the digest of
+    /// [`with_features`]'s encoding. Two worktrees with the same source and lock but different
+    /// feature requests (e.g. one default, one `--no-default-features`) carry distinct feature
+    /// witnesses and never adopt each other's base (rule 21).
+    pub(crate) features: ContentId,
+    /// Target witness: [`NO_ROOT`] for the host target, else the exact cross-target triple.
+    /// Host-only and cross-target bases must never adopt each other.
+    pub(crate) target: ContentId,
     pub(crate) seq: u64,
 }
 
@@ -551,8 +647,17 @@ pub(crate) fn decode_bases<'f>(bytes: &[u8], frame: &'f Frame) -> Option<blaze_o
     let mut out = blaze_own::Vec::with_capacity_in(count, frame);
     for entry in rest.chunks_exact(BASE_ENTRY) {
         let id = |at: usize| ContentId(entry[at..at + 32].try_into().expect("32 bytes"));
-        let seq = u64::from_le_bytes(entry[160..168].try_into().expect("eight bytes"));
-        out.push(Base { workspace: id(0), lock: id(32), layout: id(64), root: id(96), pointer: Key(id(128)), seq });
+        let seq = u64::from_le_bytes(entry[224..232].try_into().expect("eight bytes"));
+        out.push(Base {
+            workspace: id(0),
+            lock: id(32),
+            layout: id(64),
+            root: id(96),
+            pointer: Key(id(128)),
+            features: id(160),
+            target: id(192),
+            seq,
+        });
     }
     // Newest first, each seq once: else not a record this writer made.
     out.windows(2).all(|pair| pair[0].seq > pair[1].seq).then_some(out)
@@ -569,6 +674,8 @@ pub(crate) fn encode_bases<'f>(bases: &[Base], frame: &'f Frame) -> blaze_own::V
         out.extend_from_slice(&base.layout.0);
         out.extend_from_slice(&base.root.0);
         out.extend_from_slice(&base.pointer.0.0);
+        out.extend_from_slice(&base.features.0);
+        out.extend_from_slice(&base.target.0);
         out.extend_from_slice(&base.seq.to_le_bytes());
     }
     out
@@ -2664,7 +2771,20 @@ fn keep_base<'m, D: Driver, S: Sharing>(
         None => (blaze_own::Vec::new_in(frame), false),
     };
     let Some(workspace) = workspace_of_rows(&old_bases, rows.workspace, layout, lock) else { return Ok(BaseKept::Unknown) };
-    let now = Base { workspace: workspace.id, lock, layout, root: root_of(rows), pointer, seq: 0 };
+    // Extract feature and target witnesses from `name` (the writer's root name carries both
+    // suffixes: `.XXXXXXXX` for non-default features, `.t.<triple>` for cross-target). Default
+    // features and the host target collapse to [`NO_ROOT`].
+    let (features_wit, target_wit) = qualifiers_from_root_name(name);
+    let now = Base {
+        workspace: workspace.id,
+        lock,
+        layout,
+        root: root_of(rows),
+        pointer,
+        features: features_wit,
+        target: target_wit,
+        seq: 0,
+    };
     let bases = with_base(&old_bases, now, frame);
     let bytes = encode_bases(&bases, frame);
     let record = Key(ContentId::of(BASES_DOMAIN, &bytes));
@@ -2953,6 +3073,13 @@ pub(crate) struct LoadedBase<'m, 'a> {
     pub(crate) lines: crate::engine_lines::Last<'m, 'a>,
     pub(crate) root: Root<'a>,
     pub(crate) aux: BaseAux,
+    /// The base's feature-coverage witness (`NO_ROOT` for default features, else the digest of
+    /// [`with_features`]'s encoding). Stored here so callers can compare it against the current
+    /// request's [`FeatureAsk`] before adopting a cross-worktree base (finding 7).
+    pub(crate) features: ContentId,
+    /// The base's target witness (`NO_ROOT` for the host, else the cross-target triple).
+    /// Cross-worktree certificate adoption requires target equality.
+    pub(crate) target: ContentId,
 }
 
 /// How [`open_named_base`] checks that a stored answer's CAS reach roots are still live in the
@@ -3144,7 +3271,13 @@ pub(crate) fn open_named_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
         ReachCheck::None => {}
     }
     let aux = read_base_aux(store, name, frame)?;
-    Ok(Some(LoadedBase { pointer, lines, root, aux }))
+    // `open_named_base` is used for this checkout's own roots and for `tool-base`, where
+    // features/target are already encoded in `name`; BEB3 carries real witnesses only on
+    // `open_base_for_tools`'s `Base` entries. We fill these with `NO_ROOT` so callers that
+    // compare them against witnesses from `open_base_for_tools`'s LoadedBase always see a
+    // consistent default — this checkout's own roots never enter the cross-worktree adopt
+    // path. Engine_check's `other_certifies` guard already checks `BaseFrom::OtherWorkspace`.
+    Ok(Some(LoadedBase { pointer, lines, root, aux, features: NO_ROOT, target: NO_ROOT }))
 }
 
 /// Opens the best readable workspace base from [`BASES_ROOT`] for the checkout at `dir_root`:
@@ -3152,6 +3285,10 @@ pub(crate) fn open_named_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
 /// else same root manifest; newest first), skipping `exclude` and any unreadable or
 /// partially-evicted base, and preferring a base written under `tools` (`certifies_under(tools)`)
 /// before falling back to any readable base when `!require_current_tools`.
+///
+/// The caller's `features_witness` and `target_witness` MUST match every candidate base's
+/// witness on adoption (finding 7); this function filters out bases whose witnesses differ
+/// so `open_fallback_base` never picks one.
 #[expect(clippy::too_many_arguments, reason = "workspace base open helper: each argument one handle or constraint")]
 pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     cx: &Cx,
@@ -3159,6 +3296,8 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
     dir_root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     tools: &Tools,
+    features_witness: ContentId,
+    target_witness: ContentId,
     exclude: Option<Key>,
     require_current_tools: bool,
     alloc: SharedAlloc<'a>,
@@ -3193,6 +3332,14 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
         if exclude == Some(base.pointer) {
             continue;
         }
+        // Finding 7: the caller's feature and target requests must match what the base was
+        // written with, else its answer over the whole workspace is not compatible. We cannot
+        // read the pointer to find its features/target before opening the base root (the
+        // pointer page lives in the base's root shards, which may have been pruned), so we
+        // compare against the BEB3 witnesses the base entry itself carries.
+        if base.features != features_witness || base.target != target_witness {
+            continue;
+        }
         let Ok(pointer) = pointer_at(cx, store, base.pointer)? else { continue };
         let current = pointer.certifies_under(tools);
         if require_current_tools && !current {
@@ -3208,7 +3355,7 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
             continue;
         }
         let aux = read_base_aux(store, prefix.as_str(), frame)?;
-        let loaded = LoadedBase { pointer, lines, root, aux };
+        let loaded = LoadedBase { pointer, lines, root, aux, features: base.features, target: base.target };
         if current {
             return Ok(Some(loaded));
         }

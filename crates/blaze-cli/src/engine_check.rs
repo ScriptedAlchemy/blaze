@@ -3438,6 +3438,10 @@ pub(crate) struct Checked {
     pub(crate) times: std::vec::Vec<crate::engine_times::PhaseTime, std::alloc::Global>,
     /// The certificate stood: nothing the stored answer read moved, no task entered.
     pub(crate) certified: bool,
+    /// A scoped check certified directly against this checkout's own whole-workspace answer root
+    /// (`root_name`) rather than its disjoint scoped root (`scoped_root_name`), so callers that
+    /// open `Standing` read `root_name`.
+    pub(crate) used_whole_root: bool,
     /// Whether the request started from the stored answer, and why not when one was there.
     pub(crate) from_last: bool,
     pub(crate) unreadable: Option<crate::engine_answer::Unreadable>,
@@ -4083,7 +4087,11 @@ fn checking<'f, 's: 'f>(
         {
             return Ok(Some((loaded, FallbackFrom::OwnWhole)));
         }
-        if let Some(loaded) = crate::engine_answer::open_base_for_tools(cx, store, lent, root, tools, exclude, require_current_tools, alloc, frame)? {
+    // Finding 7: the whole_root already carries feature and target encoding
+    // (`with_features` + `.t.<triple>`), so we extract both witnesses here and demand that
+    // every candidate BEB3 base matches. Default features / host target collapse to NO_ROOT.
+    let (features_wit, target_wit) = crate::engine_answer::qualifiers_from_root_name(whole_root);
+    if let Some(loaded) = crate::engine_answer::open_base_for_tools(cx, store, lent, root, tools, features_wit, target_wit, exclude, require_current_tools, alloc, frame)? {
             return Ok(Some((loaded, FallbackFrom::OtherWorkspace)));
         }
         if include_tool_base
@@ -6055,6 +6063,7 @@ fn checking<'f, 's: 'f>(
             bodies: bodies.notes(&outlined, frame),
             times: phase_times,
             certified: false,
+            used_whole_root: false,
             from_last: read_from_last,
             unreadable,
             #[cfg(test)]
