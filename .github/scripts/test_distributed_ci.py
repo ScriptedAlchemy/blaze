@@ -1015,12 +1015,12 @@ echo ok
                 output=root/"output"
                 self.assertEqual(output.read_text() if output.exists() else "", "accepted=true\n" if wanted else "")
 
-    def test_formatter_runs_independently_but_is_required_before_ci_can_pass(self):
+    def test_formatter_uses_the_verified_source_compiler_and_is_required_for_ci(self):
         workflow = MAIN.read_text()
         job = workflow.split("\n  source-formatter:\n", 1)[1].split("\n\n  ", 1)[0]
-        self.assertIn("needs: [changes, workflows]", job)
-        self.assertIn("uses: ./.github/actions/blaze-bootstrap", job)
-        self.assertIn("--manifest-path apps/Cargo.toml", job)
+        self.assertIn("needs: [changes, source-compiler]", job)
+        self.assertIn("uses: ./.github/actions/source-tests", job)
+        self.assertNotIn("uses: ./.github/actions/blaze-bootstrap", job)
         self.assertIn("verified: ${{ steps.smoke.outputs.verified }}", job)
         self.assertLess(job.index("fmt-seal"), job.index("harness/blaze_cli.py"))
         self.assertLess(job.index("fmt-verify"), job.index("verified=true"))
@@ -1028,6 +1028,35 @@ echo ok
         aggregate = workflow.split("\n  ci:\n", 1)[1]
         needs = next(line for line in aggregate.splitlines() if line.strip().startswith("needs:"))
         self.assertIn("source-formatter", needs)
+
+    def test_formatter_refuses_a_changed_compiler_before_and_after_building(self):
+        for failure, status in (("before", 25), ("build", 37), ("after", 26), ("", 0)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = self.fixture(root)
+                (root / "blaze-fs").mkdir()
+                binaries = root / "source-binaries"
+                binaries.mkdir()
+                compiler = binaries / "blaze"
+                compiler.write_text(
+                    '#!/bin/sh\n'
+                    'test -s "$RUNNER_TEMP/identities" || exit 90\n'
+                    'test "$*" = "build --manifest-path apps/Cargo.toml --aot-experimental -p blaze-fmt '
+                    '--bin blaze-fmt -o $RUNNER_TEMP/source-formatter/blaze-fmt --remote-cache https://pkg.ix.dev --stats" || exit 91\n'
+                    'test "$BLAZE_CACHE" = "$BLAZE_HOME/store" || exit 92\n'
+                    'touch "$RUNNER_TEMP/built"\n'
+                    'exit "$BUILD_EXIT"\n')
+                compiler.chmod(0o700)
+                env.update(IDENTITY_EXIT="25" if failure == "before" else "0",
+                           FAIL_SECOND_IDENTITY="yes" if failure == "after" else "no",
+                           BUILD_EXIT="37" if failure == "build" else "0")
+                done = self.run_shell("build the separate CI formatter with blaze", env)
+                self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                self.assertEqual((root / "built").exists(), failure != "before")
+                calls = (root / "identities").read_text().splitlines()
+                self.assertEqual([json.loads(line) for line in calls],
+                                 [{"command": "verify", "services": True, "binaries": str(binaries)}]
+                                 * (1 if failure else 2))
 
     def test_source_shelf_is_portable_between_runners(self):
         with tempfile.TemporaryDirectory() as directory:

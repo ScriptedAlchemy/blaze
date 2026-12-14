@@ -396,11 +396,12 @@ jobs:
             ${{ runner.temp }}/blaze-fs/source-smoke/*.json
           if-no-files-found: warn
 
-  # The formatter has its own workspace lock and builds with the bootstrap.
-  # Its failure must block CI while allowing the source compiler suites to run.
+  # The pinned bootstrap looks up library-local items in the binary's file
+  # table. Use the source compiler's owning-crate lookup for the apps workspace.
+  # Keep the formatter separate so the workspace tests can run alongside it.
   source-formatter:
     name: source formatter and standalone checks
-    needs: [changes, workflows]
+    needs: [changes, source-compiler]
     if: needs.changes.outputs.tier != 'none'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -411,24 +412,29 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/locked-memory
+      - uses: ./.github/actions/test-host
       - uses: ./.github/actions/reflink
-      - uses: ./.github/actions/blaze-bootstrap
+      - uses: ./.github/actions/source-tests
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - name: build the separate CI formatter with blaze
         timeout-minutes: 30
         run: |
+          bin="$RUNNER_TEMP/source-binaries"
+          identity=$(jq -nc --arg bin "$bin" '{command:"verify",binaries:$bin,services:true}')
+          python3 .github/scripts/dist_build_identity.py "$identity"
           mkdir -p "$RUNNER_TEMP/source-formatter" "$RUNNER_TEMP/formatter-evidence"
           store=$(mktemp -d "$RUNNER_TEMP/blaze-fs/blaze-fmt.XXXXXXXX")
-          BLAZE_HOME="$store" BLAZE_CACHE="$store/store" timeout -k 30 1800 blaze build --manifest-path apps/Cargo.toml --aot-experimental -p blaze-fmt --bin blaze-fmt \
+          BLAZE_HOME="$store" BLAZE_CACHE="$store/store" timeout -k 30 1800 "$bin/blaze" build --manifest-path apps/Cargo.toml --aot-experimental -p blaze-fmt --bin blaze-fmt \
             -o "$RUNNER_TEMP/source-formatter/blaze-fmt" --remote-cache https://pkg.ix.dev --stats
-          input=$(python3 -c 'import json,os; print(json.dumps({"kind":"fmt-seal","dir":os.environ["RUNNER_TEMP"]+"/source-formatter"}))')
-          timeout 30 python3 .github/scripts/r2.py "$input"
+          python3 .github/scripts/dist_build_identity.py "$identity"
       - name: real standalone formatter checks without Rust or a shelf
         id: smoke
         timeout-minutes: 10
         run: |
+          input=$(python3 -c 'import json,os; print(json.dumps({"kind":"fmt-seal","dir":os.environ["RUNNER_TEMP"]+"/source-formatter"}))')
+          timeout 30 python3 .github/scripts/r2.py "$input"
           input=$(python3 -c 'import json,os; print(json.dumps({"formatter":os.environ["RUNNER_TEMP"]+"/source-formatter/blaze-fmt","scratch":os.environ["RUNNER_TEMP"]+"/formatter-smoke","timeout":60}))')
           timeout -k 15 420 python3 harness/blaze_cli.py "$input" \
             2>&1 | tee "$RUNNER_TEMP/formatter-evidence/smoke.log"
