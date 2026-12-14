@@ -830,7 +830,7 @@ class AcceptanceGateTests(unittest.TestCase):
     def test_source_build_keeps_progress_and_seals_only_after_all_programs_succeed(self):
         programs = ["blaze", "blaze-launcher", "blaze-fact-shim", "blaze-dist-local", "blaze-serve"]
         build = "build the standalone CLI"
-        for fail in ["", *programs, "receipt", "wrong-bootstrap", "changed-store", "no-reuse", "stub"]:
+        for fail in ["", *programs, "receipt", "wrong-bootstrap", "changed-store", "no-reuse", "stub", "reclaim"]:
             with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 env = self.fixture(root)
@@ -838,6 +838,20 @@ class AcceptanceGateTests(unittest.TestCase):
                 git = root / "commands/git"
                 git.write_text('#!/bin/sh\ncase "$1" in rev-parse) echo current ;; diff) exit 0 ;; *) exit 92 ;; esac\n')
                 git.chmod(0o700)
+                sudo = root / "commands/sudo"
+                sudo.write_text(
+                    '#!/bin/sh\n'
+                    '[ "$*" = "-n sysctl -w vm.swappiness=60 vm.watermark_scale_factor=250" ] || exit 87\n'
+                    '[ "$FAIL" != reclaim ] || exit 58\n'
+                    'touch "$RUNNER_TEMP/reclaim"\n')
+                sudo.chmod(0o700)
+                memory = root / "commands/awk"
+                memory.write_text(
+                    '#!/bin/sh\n'
+                    '[ "$2 $3 $4" = "/proc/meminfo /proc/vmstat /proc/buddyinfo" ] || exit 88\n'
+                    'printf "%s\\n" "MemAvailable: 20 kB" "SwapFree: 30 kB" "compact_fail 2" "Node 0, zone Normal 4" | '
+                    'command -p awk "$1"\n')
+                memory.chmod(0o700)
                 compiler = root / "commands/blaze"
                 compiler.write_text(
                     '#!/bin/sh\n'
@@ -848,6 +862,10 @@ class AcceptanceGateTests(unittest.TestCase):
                     'esac\n'
                     'echo "compiling $6" >&2\n'
                     'echo "$6" >> "$RUNNER_TEMP/built"\n'
+                    'if [ "$6" = blaze ]; then\n'
+                    '  test -f "$RUNNER_TEMP/reclaim" || exit 89\n'
+                    '  echo "blaze build: finished checking in 182.9s" >&2\n'
+                    'fi\n'
                     '[ "$6" != "$FAIL" ] || exit 124\n'
                     'if [ "$6" = blaze ]; then\n'
                     '  test "$(cat "$BLAZE_HOME/store/f7s4/seg-0000000000000001")" = stub || exit 96\n'
@@ -872,6 +890,15 @@ class AcceptanceGateTests(unittest.TestCase):
                 done = subprocess.run([*shell_command(STANDALONE, build), "-c", shell_step(STANDALONE, build)],
                                       cwd=ROOT, env={**os.environ, **env}, text=True, capture_output=True,
                                       timeout=30, check=False)
+                if fail == "reclaim":
+                    self.assertEqual(done.returncode, 58, done.stderr)
+                    self.assertFalse((root / "built").exists())
+                    self.assertFalse((root / "output").exists())
+                    continue
+                if fail not in ("wrong-bootstrap", "changed-store"):
+                    for phase in ("start", "checked", "exit"):
+                        self.assertIn(f"Compiler memory ({phase})\nMemAvailable: 20 kB\nSwapFree: 30 kB\n"
+                                      "compact_fail 2\nNode 0, zone Normal 4\n", done.stdout)
                 if fail in ("wrong-bootstrap", "changed-store", "no-reuse", "stub"):
                     self.assertNotEqual(done.returncode, 0)
                     self.assertFalse((root / "output").exists())

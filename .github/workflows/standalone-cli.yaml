@@ -94,7 +94,25 @@ jobs:
           CLI_CHECKPOINT: ${{ needs.walk.outputs.checkpoint }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE"
-          bash .github/scripts/standalone-cli.sh build "$TARGET" "$RUNNER_TEMP/blaze-fs/blaze"
+          # The warm compiler reached 15 GB resident and io_uring_setup returned
+          # ENOMEM opening the Darwin SDK just after checking. On this runner
+          # only, restore Linux's normal swap preference and start background
+          # reclaim earlier (2.5% of managed pages between watermarks).
+          sudo -n sysctl -w vm.swappiness=60 vm.watermark_scale_factor=250
+          memory() {
+            echo "Compiler memory ($1)"
+            awk '/^(MemTotal:|MemFree:|MemAvailable:|AnonPages:|Cached:|SwapTotal:|SwapFree:|Unevictable:|Mlocked:|pswpin |pswpout |allocstall_|compact_fail |compact_success |oom_kill |Node )/' \
+              /proc/meminfo /proc/vmstat /proc/buddyinfo
+          }
+          memory start
+          trap 'memory exit' EXIT
+          bash .github/scripts/standalone-cli.sh build "$TARGET" "$RUNNER_TEMP/blaze-fs/blaze" |
+            while IFS= read -r line; do
+              printf '%s\n' "$line"
+              if [[ "$line" == "blaze build: finished checking in "* ]]; then
+                memory checked
+              fi
+            done
       - name: transfer the standalone CLI
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
