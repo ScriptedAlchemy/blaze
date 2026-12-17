@@ -1,7 +1,7 @@
 {
   "id": "formatter-conditional-module-errors",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, distributed review lane",
+  "who": "GPT-6 Astra Pro, distributed review lane",
   "where": "crates/blaze-fmt/src/modules.rs and crates/blaze-fmt/tests/format.rs",
   "what": "Independent review of PR 86 found that find_mods_outside_of_ast discarded parse failures from existing cfg_attr paths. Per-file parser checkpoints correctly let valid default modules and siblings succeed, which left the public formatter result successful after an actual conditional module parse failure. Repeated paths also treated source-map presence after a failed parse as successful parsing. Full CI run 46310862454 later caught the deliberately malformed bad.rs fixture in syntax::tests::self_hosting_parsing: the initial formatter qualification checked Cargo target discovery but missed the broader syntax source census.",
   "cost": "A partial formatter result could qualify as complete, and a failed file reached through another alternative could enter the output map with its declaration's source span.",

@@ -1,7 +1,7 @@
 {
   "id": "called-head-attribution-depth",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro (Jamarcus), attribution_impl lane",
+  "who": "GPT-6 Astra Pro, attribution_impl lane",
   "where": "crates/blaze-ladder/src/run/make_one.rs; crates/blaze-std/src/telemetry/spans.rs; crates/blaze-cli/src/engine_dist/tests.rs",
   "what": "The first called-head instrumentation proposal added two children below a parent already at depth four. Independent source review found SPAN_DEPTH = 4 would fold both names into the same deeper row, so the proposed split would not be visible.",
   "cost": "Required a bounded-depth change and additional assertions in the existing telemetry test before candidate compilation; no failed runtime result or elapsed cost was measured.",

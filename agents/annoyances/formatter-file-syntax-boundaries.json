@@ -1,7 +1,7 @@
 {
   "id": "formatter-file-syntax-boundaries",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "who": "GPT-6 Astra Pro, CI integration lane",
   "where": "crates/blaze-fmt/src/parse and the owned reflection library",
   "what": "The first actual complete workspace formatter trial refused reflect/extended.rs at its where const predicate, then reported 86 module-resolution failures. Reading the adjacent inline for expression showed that its lowering would erase the inline marker. The first full pass separately reached its unchanged 300-second deadline; the normal log does not establish which work caused that timeout.",
   "cost": "Standalone formatter controls passed, but they had not represented the owned language extensions or a mixed sequence of failed and successful module parses. The repository-wide formatter remained unqualified.",

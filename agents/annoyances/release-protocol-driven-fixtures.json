@@ -1,7 +1,7 @@
 {
   "id": "release-protocol-driven-fixtures",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, root with independent CI review and protocol/agent lanes",
+  "who": "GPT-6 Astra Pro, root with independent CI review and protocol/agent lanes",
   "where": "crates/blaze-dist-local/tests/unix.rs::Fixture and tests/agent.rs::World",
   "what": "PR86 run 46252826749 passed all nine workspace shards, 392 native protocol tests, both distributed fault profiles and 23 migrations, then its source protocol observer failed unix/an_older_session_cannot_bind_later_work_beyond_its_immutable_lifetime_ceiling at Fixture.client with Io(Again). The local package executed 134 cases, 133 passed; wire and serve did not run after the failure.",
   "cost": "The full PR CI failed after the production acceptance stages. A separate timestamped diagnosis on the unchanged source and original five-binary artifact was required to distinguish the failed IO operation from the test's total elapsed time.",

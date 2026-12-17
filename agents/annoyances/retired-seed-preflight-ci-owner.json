@@ -1,7 +1,7 @@
 {
   "id": "retired-seed-preflight-ci-owner",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, CI review lane",
+  "who": "GPT-6 Astra Pro, CI review lane",
   "where": ".github/scripts/seed_preflight.py, test_seed_preflight.py, test_distributed_ci.py and tools/gate.txt",
   "what": "The final PR gate at aa7879433ef2f73b385cadf763d2accab0976710 failed after 67 of 68 rows passed. Its obsolete seed test suite ran 30 tests with 21 FileNotFoundError exceptions for .github/actions/blaze/action.yml, deleted by 9f4e5bdd09cf0278bffe5f2a911b68bca231fb5c. The bounded local reproduction matched: 30 tests, 21 errors.",
   "cost": "The missing bootstrap owner blocked otherwise executed CI gates and required another source-qualified release smoke before the PR could advance.",

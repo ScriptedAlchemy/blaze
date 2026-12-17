@@ -1,7 +1,7 @@
 {
   "id": "pr83-context-scope-history",
   "date": "2026-11-28",
-  "who": "Jamarcus, cache-identity and protocol-validation lanes",
+  "who": "Cache identity and protocol validation reviewers",
   "where": "crates/blaze-cli/src/engine_dist/reach_inputs.rs",
   "what": "Run 46120488242's dev intact-cache consumer scheduled app compilation. Its complete 486-row receipt differed from the producer only in mathy's stored CrateScope output, repeated in Program and RunIds. All 335 body rows and every source leaf agreed. Run 46130059792 then produced equal 686-row normalized contexts and identical app units; intact consumed the publication with zero grants or compilation, but placement refused row 3520. Only the diagnostic raw mathy scope output differed. The exact placement mismatch condition was not retained.",
   "cost": "Fresh consumers could not reuse a completed dev publication despite equal checked body and source inputs; the production acceptance gate failed.",

@@ -1,7 +1,7 @@
 {
   "id": "profile-cpu-tests-mixed-clocks",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, PR 86 integration lane",
+  "who": "GPT-6 Astra Pro, PR 86 integration lane",
   "where": "crates/blaze-profile/src/clock.rs and crates/blaze-profile/src/flight.rs CPU ownership tests",
   "what": "Full CI run 46310862454 measured 1,547,910 ns for the test's nominal 2 ms held child and failed its unchanged 5% plus 300 us accounting bound. The test advanced a fake CPU counter after busy-spinning but read real hardware ticks throughout recording, so scheduling delay changed one input independently of the other.",
   "cost": "An ownership test could fail under host scheduling variation without establishing a defect in the recorder's documented stretch attribution rule.",

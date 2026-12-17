@@ -1,7 +1,7 @@
 {
   "id": "formatter-counted-source-identity",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "who": "GPT-6 Astra Pro, CI integration lane",
   "where": "crates/blaze-fmt/src/pairs.rs::tests::with_context",
   "what": "The first native run of the counted pair controls compiled, but all three new cases panicked at config/file_lines.rs:42 while emitting their actual comment diagnostics; the other 16 library cases passed.",
   "cost": "The native all-targets run stopped before its integration targets, so none of the four new runtime claims could be admitted from that run.",
