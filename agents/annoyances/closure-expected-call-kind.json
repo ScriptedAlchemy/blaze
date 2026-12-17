@@ -1,7 +1,7 @@
 {
   "id": "closure-expected-call-kind",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, independent CI review lane",
+  "who": "GPT-6 Astra Pro, independent CI review lane",
   "where": "crates/blaze-typeck/src/infer/mod.rs::closure_hint and rules/closure.rs::analyze_closures",
   "what": "Source protocol run 46265804727 refused held_phase_pack and an_agent_that_waits_asks_in_one_session_however_often with NestedOutlives Env->Late at the nested mutable spawn expressions, leaving three tests NOT_BUILT. Corrected candidate 8c5371b0 reproduced the same three refusals in run 46267254199 while all 143 executed local cases passed; native compilation accepted these callbacks.",
   "cost": "The release candidate's source protocol proof could not admit all 404 cases, despite native protocol execution succeeding.",

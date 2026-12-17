@@ -1,7 +1,7 @@
 {
   "id": "formatter-pair-eager-layouts",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "who": "GPT-6 Astra Pro, CI integration lane",
   "where": "crates/blaze-fmt/src/pairs.rs and crates/gpu/src/math.rs",
   "what": "The complete workspace formatter hit its 300-second bound after announcing gpu/src/math.rs. Exact-artifact diagnostic run46286804098 (https://github.com/ScriptedAlchemy/blaze/actions/runs/46286804098), source6ca13cb7362950631e7541a3175b7cd7512c1ece/tree0560bfb42f8596387356f03da4587a4f89516dfb, formatter SHA256fed8a1b3fc34b393f81670598d439211468fc986af81c285da8dd17728929b25 measured nested polynomial depths 6 and 10 at 0.02209 and 4.84260 seconds; depth 14 and the unchanged GPU math file each timed out at 15 seconds, while an equal-token flat control finished in 0.00626 seconds.",
   "cost": "A source-bound formatter with passing standalone behavior could not finish either full workspace qualification. The degree-10 case spent 4.83 user CPU seconds with no major faults or filesystem input, isolating CPU layout work rather than transport or toolchain startup.",

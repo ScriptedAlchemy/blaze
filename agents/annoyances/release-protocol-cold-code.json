@@ -1,7 +1,7 @@
 {
   "id": "release-protocol-cold-code",
   "date": "2026-11-29",
-  "who": "Jamarcus, protocol-validation lane",
+  "who": "Protocol validation reviewer",
   "where": "crates/blaze-dist-local/tests/agent.rs and tests/unix.rs",
   "what": "Main source acceptance and a captured-output diagnosis each ran 134 local protocol tests, with the same two failures: ordinary import expired its five-second transport budget before its committed-size assertion; silent-helper expiry failed the initial Submit before any lease assertion. The original JSON log already retained both panic messages.",
   "cost": "The distributed protocol acceptance stopped before its wire and serve packages. Broad timestamped tracing was required because the original execution observer records process lifecycle, not socket or code-publication timing.",

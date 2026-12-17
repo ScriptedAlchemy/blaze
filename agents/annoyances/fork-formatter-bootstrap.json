@@ -1,7 +1,7 @@
 {
   "id": "fork-formatter-bootstrap",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, CI integration lane",
+  "who": "GPT-6 Astra Pro, CI integration lane",
   "where": ".github/workflows/fmt.yaml and crates/blaze-cli/src/main.rs",
   "what": "The formatting workflow installed absent fork release 0.20261105.4 with --no-toolchain, which the current installer explicitly refuses. Its presumed replacement source artifact also lacked a fmt command. The unused legacy Blaze setup action expected the removed blaze-engine executable.",
   "cost": "Post-merge formatting could not bootstrap before the first release, and changing only its download source would still have failed at command dispatch.",

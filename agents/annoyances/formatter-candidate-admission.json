@@ -1,7 +1,7 @@
 {
   "id": "formatter-candidate-admission",
   "date": "2026-11-29",
-  "who": "GPT-6 Astra Pro, Jamarcus, release integration lane",
+  "who": "GPT-6 Astra Pro, release integration lane",
   "where": ".github/workflows/fmt.yaml and .github/scripts/r2.py",
   "what": "The retained whole-workspace diagnostic patch changes 20 formatter source files, 40 blaze-std files, 63 blaze-sys files and 7 library/blaze_inproc_rt files. The removed direct-main writer would have committed those Rust-only changes without their dependent lowering record, packed toolchain identity or library digest.",
   "cost": "A successful formatter fixed point could publish a source tree that fails the repository's generated-record checks, including after otherwise passing main CI.",
