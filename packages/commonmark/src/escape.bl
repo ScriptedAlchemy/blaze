@@ -1,0 +1,356 @@
+// Copyright 2015 Google Inc. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+//! Utility functions for HTML escaping. Only useful when building your own
+//! HTML renderer.
+
+use std::fmt::{self, Arguments};
+use std::str::from_utf8;
+
+#[rustfmt::skip]
+static HREF_SAFE: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0,
+];
+
+static HEX_CHARS: &[u8] = b"0123456789ABCDEF";
+static AMP_ESCAPE: &str = "&amp;";
+static SINGLE_QUOTE_ESCAPE: &str = "&#x27;";
+
+/// Trait that allows writing string slices. This is basically an extension
+/// of `std::io::Write` in order to include `String`.
+pub trait StrWrite {
+    type Error;
+
+    fn write_str(&mut self, s: &str) -> Result<(), Self::Error>;
+    fn write_fmt(&mut self, args: Arguments) -> Result<(), Self::Error>;
+}
+
+impl StrWrite for String {
+    type Error = fmt::Error;
+
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_fmt(&mut self, args: Arguments) -> fmt::Result {
+        fmt::Write::write_fmt(self, args)
+    }
+}
+
+impl<W> StrWrite for &'_ mut W
+where
+    W: StrWrite,
+{
+    type Error = W::Error;
+
+    #[inline]
+    fn write_str(&mut self, s: &str) -> Result<(), Self::Error> {
+        (**self).write_str(s)
+    }
+
+    #[inline]
+    fn write_fmt(&mut self, args: Arguments) -> Result<(), Self::Error> {
+        (**self).write_fmt(args)
+    }
+}
+
+/// Writes an href to the buffer, escaping href unsafe bytes.
+pub fn escape_href<W>(mut w: W, s: &str) -> Result<(), W::Error>
+where
+    W: StrWrite,
+{
+    let bytes = s.as_bytes();
+    let mut mark = 0;
+    for i in 0..bytes.len() {
+        let c = bytes[i];
+        if c >= 0x80 || HREF_SAFE[c as usize] == 0 {
+            // character needing escape
+
+            // write partial substring up to mark
+            if mark < i {
+                w.write_str(&s[mark..i])?;
+            }
+            match c {
+                b'&' => {
+                    w.write_str(AMP_ESCAPE)?;
+                }
+                b'\'' => {
+                    w.write_str(SINGLE_QUOTE_ESCAPE)?;
+                }
+                _ => {
+                    let mut buf = [0u8; 3];
+                    buf[0] = b'%';
+                    buf[1] = HEX_CHARS[((c as usize) >> 4) & 0xF];
+                    buf[2] = HEX_CHARS[(c as usize) & 0xF];
+                    let escaped = from_utf8(&buf).unwrap();
+                    w.write_str(escaped)?;
+                }
+            }
+            mark = i + 1; // all escaped characters are ASCII
+        }
+    }
+    w.write_str(&s[mark..])
+}
+
+struct Escapes {
+    codes: [u8; 256],
+    ascii: blaze_memchr::simd::AsciiSet,
+}
+
+const fn html_escapes(double: bool, single: bool) -> Escapes {
+    let mut table = [0u8; 256];
+    table[b'&' as usize] = 1;
+    table[b'<' as usize] = 2;
+    table[b'>' as usize] = 3;
+    if double {
+        table[b'"' as usize] = 4;
+    }
+    if single {
+        table[b'\'' as usize] = 5;
+    }
+    Escapes { ascii: blaze_memchr::simd::AsciiSet::from_table(&table), codes: table }
+}
+
+static HTML_ESCAPE_TABLE: Escapes = html_escapes(true, true);
+static HTML_BODY_TEXT_ESCAPE_TABLE: Escapes = html_escapes(false, false);
+static HTML_SPECIFIED_ESCAPE_TABLE: Escapes = html_escapes(true, false);
+
+static HTML_ESCAPES: [&str; 6] = ["", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"];
+
+/// Writes the given string to the Write sink, replacing special HTML bytes
+/// (<, >, &, ", ') by escape sequences.
+///
+/// Use this function to write output to quoted HTML attributes.
+/// Since this function doesn't escape spaces, unquoted attributes
+/// cannot be used. For example:
+///
+/// ```rust
+/// let mut value = String::new();
+/// escape_html(&mut value, "two words")
+///     .expect("writing to a string is infallible");
+/// // This is okay.
+/// let ok = format!("<a title='{value}'>test</a>");
+/// // This is not okay.
+/// //let not_ok = format!("<a title={value}>test</a>");
+/// ````
+pub fn escape_html<W: StrWrite>(w: W, s: &str) -> Result<(), W::Error> {
+    escape(w, s, &HTML_ESCAPE_TABLE)
+}
+
+/// For use in HTML body text, writes the given string to the Write sink,
+/// replacing special HTML bytes (<, >, &) by escape sequences.
+///
+/// <div class="warning">
+///
+/// This function should be used for escaping text nodes, not attributes.
+/// In the below example, the word "foo" is an attribute, and the word
+/// "bar" is an text node. The word "bar" could be escaped by this function,
+/// but the word "foo" must be escaped using [`escape_html`].
+///
+/// ```html
+/// <span class="foo">bar</span>
+/// ```
+///
+/// If you aren't sure what the difference is, use [`escape_html`].
+/// It should always be correct, but will produce larger output.
+///
+/// </div>
+pub fn escape_html_body_text<W: StrWrite>(w: W, s: &str) -> Result<(), W::Error> {
+    escape(w, s, &HTML_BODY_TEXT_ESCAPE_TABLE)
+}
+
+/// Which characters of the text become escapes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Quotes {
+    /// `"` and `'` in attributes, where they matter, and none in the text.
+    Needed,
+    /// `"` everywhere and `'` nowhere, as the examples of the CommonMark specification have it.
+    AsSpecified,
+}
+
+impl Quotes {
+    pub(crate) fn text<W: StrWrite>(self, w: W, s: &str) -> Result<(), W::Error> {
+        match self {
+            Quotes::Needed => escape_html_body_text(w, s),
+            Quotes::AsSpecified => escape(w, s, &HTML_SPECIFIED_ESCAPE_TABLE),
+        }
+    }
+
+    pub(crate) fn attribute<W: StrWrite>(self, w: W, s: &str) -> Result<(), W::Error> {
+        match self {
+            Quotes::Needed => escape_html(w, s),
+            Quotes::AsSpecified => escape(w, s, &HTML_SPECIFIED_ESCAPE_TABLE),
+        }
+    }
+}
+
+#[inline]
+fn escape<W: StrWrite>(w: W, s: &str, table: &Escapes) -> Result<(), W::Error> {
+    if s.len() < 16 {
+        return finish(w, s, table, 0, 0);
+    }
+    escape_chunks(w, s, table)
+}
+
+// Short text events should never set up the vector constants or save the chunk loop's registers.
+#[inline(never)]
+fn escape_chunks<W: StrWrite>(mut w: W, s: &str, table: &Escapes) -> Result<(), W::Error> {
+    let mut mark = 0;
+    // A chunk can split a UTF-8 character. Only ASCII matches delimit slices.
+    let mut rest = s.as_bytes();
+    while let Some((chunk, tail)) = rest.split_first_chunk::<16>() {
+        let mut hits = table.ascii.positions(chunk);
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            let code = table.codes[usize::from(chunk[lane])];
+            let at = s.len() - rest.len() + lane;
+            write_escape(&mut w, &s[mark..at], code)?;
+            mark = at + 1;
+        }
+        rest = tail;
+    }
+    finish(w, s, table, s.len() - rest.len(), mark)
+}
+
+// `from` is a byte offset and may split a character. `mark` is the first unwritten character.
+#[inline]
+fn finish<W: StrWrite>(mut w: W, s: &str, table: &Escapes, from: usize, mut mark: usize) -> Result<(), W::Error> {
+    for at in from..s.len() {
+        let code = table.codes[usize::from(s.as_bytes()[at])];
+        if code != 0 {
+            write_escape(&mut w, &s[mark..at], code)?;
+            mark = at + 1;
+        }
+    }
+    w.write_str(&s[mark..])
+}
+
+#[inline]
+fn write_escape<W: StrWrite>(w: &mut W, prefix: &str, code: u8) -> Result<(), W::Error> {
+    w.write_str(prefix)?;
+    w.write_str(HTML_ESCAPES[usize::from(code)])
+}
+
+#[cfg(test)]
+mod test {
+    pub use super::{escape_href, escape_html, escape_html_body_text};
+
+    #[test]
+    fn escaping_across_the_chunk_boundary_preserves_each_write_and_stops_at_errors() {
+        struct Sink<'a> {
+            expected: &'a [&'a str],
+            calls: usize,
+            fail: usize,
+        }
+        impl super::StrWrite for Sink<'_> {
+            type Error = usize;
+
+            fn write_str(&mut self, s: &str) -> Result<(), usize> {
+                let i = self.calls;
+                assert_eq!(s, self.expected[i]);
+                self.calls += 1;
+                if i == self.fail { Err(i) } else { Ok(()) }
+            }
+
+            fn write_fmt(&mut self, _: super::Arguments) -> Result<(), usize> {
+                panic!("unexpected formatted write")
+            }
+        }
+        for len in [15, 16, 17, 31, 32, 33] {
+            let prefix = "x".repeat(len - 2);
+            let input = format!("{prefix}<&");
+            let expected = [prefix.as_str(), "&lt;", "", "&amp;", ""];
+            for fail in 0..=expected.len() {
+                let mut sink = Sink { expected: &expected, calls: 0, fail };
+                let got = escape_html(&mut sink, &input);
+                assert_eq!(got, if fail == expected.len() { Ok(()) } else { Err(fail) });
+                assert_eq!(sink.calls, (fail + 1).min(expected.len()));
+            }
+        }
+    }
+
+    #[test]
+    fn html_escapes_match_the_scalar_definition_at_every_lane_and_tail() {
+        let mixed = "abc<&>\"'é𐍈&0123456789<中>&\"'\n".repeat(4);
+        let dense = "&<>\"'".repeat(18);
+        let plain = "abcdefghijklmnop".repeat(6);
+        for text in [&mixed, &dense, &plain] {
+            for start in 0..16 {
+                for len in 0..=65 {
+                    let Some(s) = text.get(start..start + len) else { continue };
+                    for (double, single) in [(false, false), (true, false), (true, true)] {
+                        let mut expected = String::new();
+                        for c in s.chars() {
+                            match c {
+                                '&' => expected.push_str("&amp;"),
+                                '<' => expected.push_str("&lt;"),
+                                '>' => expected.push_str("&gt;"),
+                                '"' if double => expected.push_str("&quot;"),
+                                '\'' if single => expected.push_str("&#39;"),
+                                _ => expected.push(c),
+                            }
+                        }
+                        let mut actual = String::new();
+                        if single {
+                            escape_html(&mut actual, s).unwrap();
+                        } else if double {
+                            super::Quotes::AsSpecified.text(&mut actual, s).unwrap();
+                        } else {
+                            escape_html_body_text(&mut actual, s).unwrap();
+                        }
+                        assert_eq!(actual, expected, "{start} {len} {s:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_href_escape() {
+        let mut s = String::new();
+        escape_href(&mut s, "&^_").unwrap();
+        assert_eq!(s.as_str(), "&amp;^_");
+    }
+
+    #[test]
+    fn check_attr_escape() {
+        let mut s = String::new();
+        escape_html(&mut s, r##"&^"'_"##).unwrap();
+        assert_eq!(s.as_str(), "&amp;^&quot;&#39;_");
+    }
+
+    #[test]
+    fn check_body_escape() {
+        let mut s = String::new();
+        escape_html_body_text(&mut s, r##"&^"'_"##).unwrap();
+        assert_eq!(s.as_str(), r##"&amp;^"'_"##);
+    }
+}

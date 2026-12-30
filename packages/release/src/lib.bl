@@ -1,0 +1,10 @@
+//! Consumers supply only verified store objects and locally derived build keys.
+#![forbid(unsafe_code)]
+
+pub type Digest = [u8; 32];
+
+pub mod github;
+pub mod index;
+pub mod race;
+pub mod resume;
+pub mod trust;

@@ -1,0 +1,68 @@
+//! The system's temporary directory from values its caller read: the environment-free form of
+//! [`super::base`]. A caller with a world reads `TMPDIR` from its environment capability and
+//! passes it here with the platform's own directory ([`platform`], a fact of the system, not of
+//! the environment), so nothing here reads the process's environment.
+//!
+//! What `std::env::temp_dir` answers on unix (the pinned library's `sys/paths/unix.rs`):
+//! "`TMPDIR` if it is set, else `darwin_temp_dir()` on Apple targets (`confstr` of
+//! `_CS_DARWIN_USER_TEMP_DIR`), `/data/local/tmp` on Android, `/tmp` elsewhere". One change:
+//! a `TMPDIR` that is set and empty is taken as not set, where std answers the empty path (a
+//! path relative to the working directory, so a "temporary" directory would be made wherever
+//! the process stands).
+
+use super::{Path, PathBuf};
+
+/// The temporary directory: `tmpdir` (the value of `TMPDIR`, as a path) when it is given and
+/// not empty, else `platform` (the system's own, [`platform`] for this host).
+pub fn base_in(tmpdir: Option<&Path>, platform: &Path) -> PathBuf {
+    match tmpdir {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        Some(_) | None => platform.to_path_buf(),
+    }
+}
+
+/// The system's own temporary directory, with no variable read: on macOS the user's (`confstr`
+/// of `_CS_DARWIN_USER_TEMP_DIR`, under `/var/folders`), on Android `/data/local/tmp`, else
+/// `/tmp`.
+///
+/// If macOS cannot name a private directory, return a path containing a NUL so every
+/// filesystem operation fails with InvalidInput, without entering a shared directory.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "confstr into a stack buffer it is told the length of")]
+pub fn platform() -> PathBuf {
+    use blaze_sys::posix::thread::{_CS_DARWIN_USER_TEMP_DIR, confstr};
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    // PATH_MAX on macOS: the longest path `confstr` can answer.
+    let mut buffer = [0u8; 1024];
+    // SAFETY: c_char has byte alignment and the buffer is writable for the given byte count.
+    let needed = unsafe { confstr(_CS_DARWIN_USER_TEMP_DIR, buffer.as_mut_ptr().cast(), buffer.len()) };
+    match buffer.get(..needed) {
+        Some([path @ .., 0]) if !path.is_empty() => PathBuf::from(OsStr::from_bytes(path)),
+        Some(_) | None => PathBuf::from("/\0confstr(_CS_DARWIN_USER_TEMP_DIR) failed"),
+    }
+}
+
+/// See the macOS form: `/tmp` on Linux.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn platform() -> PathBuf {
+    PathBuf::from("/tmp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, base_in};
+
+    /// `TMPDIR` given and not empty is the directory; given empty, or not given, the platform's.
+    ///
+    /// Expected line: `test temp::given::tests::base_in_takes_tmpdir_and_refuses_empty ... ok`.
+    #[test]
+    fn base_in_takes_tmpdir_and_refuses_empty() {
+        let platform = Path::new("/tmp");
+        assert_eq!(base_in(Some(Path::new("/x")), platform), Path::new("/x"));
+        assert_eq!(base_in(Some(Path::new("")), platform), platform);
+        assert_eq!(base_in(None, platform), platform);
+        // Control: the platform's directory is the one passed, not a constant.
+        assert_eq!(base_in(None, Path::new("/var/folders/q")), Path::new("/var/folders/q"));
+    }
+}

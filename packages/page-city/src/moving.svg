@@ -1,0 +1,11 @@
+<defs>
+<style>
+  .city-street:hover,.city-street:focus-visible {stroke:#a1b4d0;stroke-opacity:.28;outline:none}
+  .city-street:focus-visible {stroke-opacity:.6;stroke-width:8}
+</style>
+<g id="city-barrier" stroke-width="3">
+ <path d="M1-10V10" stroke="#0d1017"/>
+ <path d="M-1-10V10" stroke="#d2d6dc"/>
+ <path d="M-1-6V-2M-1 2V6" stroke="#252b37"/>
+</g>
+</defs>

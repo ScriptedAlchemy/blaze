@@ -1,125 +1,108 @@
 name: site
 
-# Builds `site/` and deploys it to Cloudflare Workers from `main`: the Rust renderer's two wasm modules
-# (site/renderer/build.py, uploaded as the `site-renderer` artifact that site/renderer/fetch.py downloads), then the
-# site with them (Flecs pages rendered to static HTML, served by a Worker). A pull request builds only. Needs repo secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+# Builds `packages/site-web/` purely with Blaze (`packages/site-wasm` + `packages/site-gen` over `blaze-ecs`,
+# zero TypeScript, zero Bun/Node, zero hand-written CSS/HTML/.flecs) and deploys static assets to Cloudflare
+# Workers from `main` (disabled on pull requests).
 on:
   push:
     branches: [main]
     paths:
-      - "site/**"
-      # The renderer's crates are root workspace members (decisions.json D223): its lock and patches are the root's.
-      - "Cargo.toml"
-      - "Cargo.lock"
+      - "packages/site-web/**"
+      - "packages/site-gen/**"
+      - "packages/site-wasm/**"
+      - "packages/ecs/**"
       - "README.md"
-      - "site/install.sh"
-      - "docs/demo*"
       - ".github/workflows/site.yaml"
-  pull_request:
-    paths:
-      - "site/**"
-      # The renderer's crates are root workspace members (decisions.json D223): its lock and patches are the root's.
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "README.md"
-      - "site/install.sh"
-      - "docs/demo*"
-      - ".github/workflows/site.yaml"
+      - "packages/site-web/verify-wasm.mjs"
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
-# A newer push to main (a newer deploy) or to the pull request cancels the run before it; a run
-# by hand is never cancelled.
 concurrency:
-  group: site-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+  group: site-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
 
 env:
-  # blaze's whole machine: no one sits at a CI runner.
   BLAZE_CORES: all
 
 jobs:
   site:
-    runs-on: ubuntu-24.04-arm
-    defaults:
-      run:
-        working-directory: site
+    permissions:
+      contents: read
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      # The workspace nightly in pins/toolchain, with its wasm32 targets (no clippy).
-      - uses: ./.github/actions/toolchain
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          targets: wasm32-unknown-unknown wasm32-wasip2
-      # The renderer builds with cargo, and no cache, until blaze builds the renderer: what ships
-      # is the pinned nightly's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
-      # still many times rustc's size (docs/platforms.md, "wasm32").
-      # STILL CARGO, a known gap (rule no-rustc): build.py selects pins/toolchain explicitly for
-      # `cargo +<pin> build --locked --profile wasm -p site-wasm`
-      # (and -p site-snapshot) in site/renderer, whose crates are members of the root workspace since D223, so
-      # that cargo loads the root manifest and its Cargo.lock and takes the root's `[profile.wasm]`. Unverified.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      # The release build for the runner's architecture (the ix runners are AArch64; an x86-64
-      # wasm-opt there fails with "Exec format error"), checked by its sha256 (the release's own
-      # .sha256 files).
-      - name: wasm-opt (binaryen version_133)
-        env:
-          BINARYEN: version_133
+          persist-credentials: false
+      - name: Validate installer syntax
+        run: sh -n packages/site-web/install.sh
+      - name: Verify zero TS/CSS/HTML/.flecs sources in packages/site-web/
         run: |
-          case "$RUNNER_ARCH" in
-            X64) arch=x86_64 sum=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489 ;;
-            ARM64) arch=aarch64 sum=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8 ;;
-            *) echo "::error::no pinned binaryen $BINARYEN for $RUNNER_ARCH"; exit 1 ;;
-          esac
-          tgz="$RUNNER_TEMP/binaryen.tar.gz"
-          curl -fsSL --retry 3 -o "$tgz" "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/binaryen-$BINARYEN-$arch-linux.tar.gz"
-          echo "$sum  $tgz" | sha256sum -c -
-          tar -xzf "$tgz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
-      - name: Renderer
+          set -euo pipefail
+          test -z "$(find . \( -name '*.ts' -o -name '*.tsx' \) -not -path './.git/*' -not -path './node_modules/*')"
+          test -z "$(find packages/site-web -name '*.css' -not -path 'packages/site-web/dist/*')"
+          test -z "$(find packages/site-web -name '*.html' -not -path 'packages/site-web/dist/*')"
+          test -z "$(find packages/site-web -name '*.flecs')"
+      - uses: ./.github/actions/zig
+      - name: Build the compiler of this tree
         run: |
-          # The image has clang-18; llvm-ar-18 is in llvm-18 (a no-op when both are there).
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang-18 llvm-18
-          uv run --script renderer/build.py
-          # The retained explorer is a separate workspace member. Its page generator reads
-          # this exact root target path; never depend on a pre-populated runner target directory.
-          timeout -k 30 1800 cargo +"$(cat ../pins/toolchain)" build --locked --profile wasm -p blaze-explore-wasm \
-            --target wasm32-unknown-unknown --target-dir "$GITHUB_WORKSPACE/target"
-        env:
-          # Flecs's C for wasm32 (flecs-c's build.rs): the runner's clang has the wasm32 backend.
-          CC_wasm32_unknown_unknown: clang-18
-          AR_wasm32_unknown_unknown: llvm-ar-18
-      - uses: actions/upload-artifact@v7
+          set -euo pipefail
+          (cd compiler && zig build)
+          echo "$PWD/compiler/zig-out/bin" >> "$GITHUB_PATH"
+      # This fails until the compiler builds a package for wasm32: today it builds one source file.
+      - name: Build Blaze client WASM (`blaze-site-wasm`)
+        run: |
+          set -euo pipefail
+          blaze build packages/site-wasm --target wasm32-unknown-unknown -o packages/site-web/static/blaze_site.wasm
+          node packages/site-web/verify-wasm.mjs packages/site-web/static/blaze_site.wasm
+      - name: Generate site with Blaze (`blaze-site-gen`)
+        run: |
+          set -euo pipefail
+          blaze run ./packages/site-gen -- --out packages/site-web/dist --gen packages/site-web/.gen --wasm packages/site-web/static/blaze_site.wasm
+          cmp packages/site-web/static/blaze_site.wasm packages/site-web/dist/blaze_site.wasm
+          test -s packages/site-web/dist/index.html
+          test -s packages/site-web/dist/blaze_shim.js
+          sha256sum packages/site-web/dist/blaze_site.wasm >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: site-renderer
-          path: |
-            site/renderer/target/site/site.wasm
-            site/renderer/target/site/site-snapshot.wasm
+          name: blaze-site-dist
+          path: packages/site-web/dist
           if-no-files-found: error
-      - uses: oven-sh/setup-bun@v2
-      # The .flecs content mapper runs under node (type stripping, node:wasi).
-      - uses: actions/setup-node@v7
+
+  deploy:
+    needs: site
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 24
-      - run: bun install --frozen-lockfile
-      - run: bun run build
-      - run: bun run check
-      # Without the token there is nothing to deploy with: the build above is still checked, and
-      # the run says what is missing instead of failing every push that touches the site.
+          persist-credentials: false
+          sparse-checkout: packages/site-web/wrangler.jsonc
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blaze-site-dist
+          path: packages/site-web/dist
+      - name: Prepare Wrangler to deploy the verified files without rebuilding
+        run: |
+          set -euo pipefail
+          sed '/^[[:space:]]*\/\//d' packages/site-web/wrangler.jsonc | jq -e 'del(.build)' > packages/site-web/wrangler.ci.json
       - name: Deploy credentials
         id: credentials
-        if: github.event_name != 'pull_request'
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
         run: |
-          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$HAS_TOKEN" = true ]; then echo "present=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           echo "::warning::site not deployed: the secret CLOUDFLARE_API_TOKEN is not set in indexable-inc/blaze's Actions secrets"
       - name: Deploy
         if: steps.credentials.outputs.present == 'true'
-        uses: cloudflare/wrangler-action@v4
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: site
-          command: deploy
+          workingDirectory: packages/site-web
+          command: deploy --config wrangler.ci.json

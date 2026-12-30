@@ -1,0 +1,124 @@
+//! A rounded, instanced mesh lit by one shadow map. The mesh description
+//! and shader read the same vertex and instance layout.
+type Port = (u32, &'static str);
+const VERTEX: [Port; 2] = [(3, "n"), (3, "corner")];
+const INSTANCE: [Port; 4] = [(3, "center"), (3, "radius"), (2, "more"), (4, "col")];
+
+fn widths(out: &mut impl core::fmt::Write, fields: &[Port]) -> core::fmt::Result {
+    for (i, (width, _)) in fields.iter().enumerate() {
+        if i != 0 {
+            out.write_str(",")?;
+        }
+        write!(out, "{width}")?;
+    }
+    Ok(())
+}
+
+fn gpu(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str(
+        r#"struct Frame { camera: vec4f, paint: vec4f, size: vec2f }
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(0) var map: texture_depth_2d;
+@group(1) @binding(1) var compare: sampler_comparison;
+
+struct Piece {
+"#,
+    )?;
+    for (i, (width, name)) in VERTEX.iter().chain(INSTANCE.iter()).enumerate() {
+        writeln!(out, "    @location({i}) {name}: vec{width}f,")?;
+    }
+    out.write_str(
+        r#"}
+
+fn spot(piece: Piece) -> vec3f {
+    let radius = piece.more.x;
+    return piece.center + piece.corner * (piece.radius - vec3(radius)) + piece.n * radius;
+}
+
+fn project(p: vec3f) -> vec2f {
+    return (p.xy+p.z*vec2(.55,-.48))/vec2(frame.camera.x+.6,1.6);
+}
+
+@vertex fn fromSun(piece: Piece) -> @builtin(position) vec4f {
+    let camera=frame.camera;
+    let p=spot(piece);
+    return vec4(project(p),(1.-p.z/camera.w)*.5,1.);
+}
+
+struct Ground { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+
+@vertex fn paper(@builtin(vertex_index) id: u32) -> Ground {
+    let v=vec2f(f32((id<<1u)&2u),f32(id&2u));
+    return Ground(vec4(v*2.-vec2(1.),0.,1.),v);
+}
+
+struct Face { @builtin(position) pos: vec4f, @location(0) p: vec3f, @location(1) n: vec3f, @location(2) col: vec4f }
+
+@vertex fn surface(piece: Piece) -> Face {
+    let camera=frame.camera;
+    let eye=vec3(0.,camera.y,camera.z);
+    let P=spot(piece);
+    let w: f32=(eye.z-P.z)/eye.z;
+    let xy: vec2f=(eye.xy*(w-1.)+P.xy)/vec2(camera.x,1.);
+    return Face(vec4(xy,(1.-P.z/(camera.w*1.1))*.5*w,w),P,piece.n,piece.col);
+}
+
+fn lit(p: vec3f,wide: f32,count: f32,pixel: vec2f) -> f32 {
+    let camera=frame.camera;
+    let projected: vec2f=project(p);
+    let q: vec2f=projected*.5+vec2(.5);
+    let z: f32=(1.-(p.z+.006)/camera.w)*.5;
+    let a: f32=fract(52.9829189*fract(dot(pixel,vec2(.06711056,.00583715))))*6.283;
+    var s=0.;
+    for(var i=.5;i<count;i+=1.) {
+        let r: f32=sqrt(i/count)*wide;
+        let t: f32=i*2.39996+a;
+        let uv: vec2f=q+vec2(cos(t),sin(t))*r/vec2(camera.x+.6,1.6)*.5;
+        s+=textureSampleCompareLevel(map,compare,vec2(uv.x,1.-uv.y),z);
+    }
+    return s/count;
+}
+
+@fragment fn shadow(input: Ground) -> @location(0) vec4f {
+    let camera=frame.camera;
+    let paint=frame.paint.xy;
+    let v=input.uv;
+    let pixel=vec2(input.pos.x,frame.size.y-input.pos.y);
+    let p: vec3f=vec3((v*2.-vec2(1.))*vec2(camera.x,1.),0.);
+    let s: f32=lit(p,.035,18.,pixel);
+    let w: f32=lit(p,.22,18.,pixel);
+    let f: f32=(1.-s)*.24+(1.-w)*.20;
+    let b: vec2f=(vec2(1.)-abs(v*2.-vec2(1.)))*vec2(camera.x,1.);
+    let fade: f32=f*smoothstep(0.,.13,min(b.x,b.y))*mix(1.,1.7,paint.y);
+    return vec4(0.,0.,0.,fade);
+}
+
+@fragment fn finish(input: Face) -> @location(0) vec4f {
+    let camera=frame.camera;
+    let paint=frame.paint.xy;
+    let eye=vec3(0.,camera.y,camera.z);
+    let P=input.p;
+    let Q=input.n;
+    let K=input.col;
+    let pixel=vec2(input.pos.x,frame.size.y-input.pos.y);
+    let sun: vec3f=normalize(vec3(-.55,.48,1.));
+    let n: vec3f=normalize(Q);
+    let d: vec3f=normalize(P-eye);
+    let k: f32=max(dot(n,sun),0.);
+    var s=0.;
+    if(k>0.) {
+        s=lit(P+n*.004,.022,14.,pixel);
+    }
+    let low: f32=mix(.45,1.,smoothstep(.02,.18,P.z+n.z*.05))*(.72+.28*n.z);
+    let a: vec3f=K.rgb;
+    let r: vec3f=reflect(d,n);
+    let win: f32=smoothstep(.70,.80,dot(r,normalize(vec3(-.45,.45,1.))))*smoothstep(-.2,.1,n.z);
+    let fr: f32=.04+.5*pow(1.-max(dot(-d,n),0.),5.);
+    let base: vec3f=a*(vec3(.40,.43,.49)*low+vec3(1.02,.97,.88)*k*s*.78);
+    let shine: f32=paint.x*(win*(.16+fr)*(.35+.65*s)+fr*.25*low+pow(max(dot(r,sun),0.),120.)*s*.5);
+    let c: vec3f=mix((base+vec3(shine))*mix(1.,.86,paint.y),a*1.12+vec3(.10),K.a);
+    return vec4(pow(c,vec3(.90)),1.);
+}
+"#,
+    )
+}

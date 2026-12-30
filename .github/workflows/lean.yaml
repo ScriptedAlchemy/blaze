@@ -1,0 +1,194 @@
+# Lean formal verification proofs (pinned Lean 4 / Lake, zero external bootstrap deps).
+# All of it runs on stable releases (`release/*`, `v*` tags) and `workflow_dispatch`. A pull request runs only the
+# proofs of the optimizer's rewrites, and only when it changes the table, what the operations mean, or the proofs.
+name: lean
+on:
+  push:
+    branches:
+      - 'release/*'
+    tags:
+      - 'v[0-9]*.[0-9]*'
+      - '!v0.20[0-9][0-9][0-9][0-9][0-9][0-9].*'
+  pull_request:
+    paths: ['compiler/src/learned/**', 'compiler/src/ir/opt/rules.zig', 'compiler/src/ir/opt/vector_rules.zig', 'compiler/src/ir/opt/rule_text.zig', 'compiler/src/ir/ssa/meaning.zig', 'compiler/src/ir/ssa/ops.zig', 'compiler/samples.zig', 'packages/proofs/BlazeIr/**', 'packages/proofs/lakefile.toml', 'packages/proofs/lean-toolchain', '.github/actions/lean/**', '.github/workflows/lean.yaml']
+  workflow_dispatch:
+
+concurrency:
+  group: lean-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  BLAZE_CORES: all
+
+jobs:
+  rules:
+    name: rewrite rules
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+      - uses: ./.github/actions/lean
+      - name: Prove every rule, and refuse the planted ones
+        working-directory: packages/proofs
+        run: '"$PINNED_LAKE" build BlazeIr'
+      - name: Compare the meanings in Lean with the compiler's
+        run: |
+          set -euo pipefail
+          (cd compiler && zig run samples.zig) > "$RUNNER_TEMP/samples"
+          cd packages/proofs && "$PINNED_LAKE" env lean --run BlazeIr/Compare.lean < "$RUNNER_TEMP/samples"
+
+  lean:
+    name: lean proofs
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache elan and Mathlib
+        id: restore-elan-mathlib
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            packages/proofs/analysis/.lake
+          key: lean-${{ runner.arch }}-${{ hashFiles('packages/proofs/lean-toolchain', 'packages/proofs/analysis/lakefile.toml', 'packages/proofs/analysis/lake-manifest.json') }}
+      - name: Cache lean core .lake
+        id: restore-lean-core
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/proofs/.lake
+          key: lean-core-${{ runner.arch }}-${{ hashFiles('packages/proofs/lean-toolchain') }}-${{ hashFiles('packages/proofs/**/*.lean', 'packages/**/lean/**/*.lean', 'packages/proofs/lakefile.toml') }}
+          restore-keys: lean-core-${{ runner.arch }}-${{ hashFiles('packages/proofs/lean-toolchain') }}-
+      - uses: ./.github/actions/lean
+      - name: verify Lean proofs
+        run: |
+          set -euo pipefail
+          lake="$PINNED_LAKE"
+
+          check_axioms_output() {
+            local label="$1"
+            local log_file="$2"
+            local expected_count="$3"
+            awk -v label="$label" -v expected="$expected_count" '
+              BEGIN {
+                allowed["propext"] = 1
+                allowed["Classical.choice"] = 1
+                allowed["Quot.sound"] = 1
+                count = 0
+                cur = ""
+              }
+              function flush_cur(    rest, n, i, a, parts) {
+                if (cur == "") return
+                if (match(cur, /^\047[^\047]+\047 does not depend on any axioms/)) {
+                  count++
+                } else if (match(cur, /^\047[^\047]+\047 depends on axioms: \[[^\]]*\]/)) {
+                  count++
+                  rest = cur
+                  sub(/^[^\[]*\[/, "", rest)
+                  sub(/\].*$/, "", rest)
+                  n = split(rest, parts, ",")
+                  for (i = 1; i <= n; i++) {
+                    a = parts[i]
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", a)
+                    if (a != "" && !(a in allowed)) {
+                      printf "::error::%s: disallowed axiom `%s` in line: %s\n", label, a, cur > "/dev/stderr"
+                      bad = 1
+                    }
+                  }
+                }
+                cur = ""
+              }
+              /^\047/ { flush_cur(); cur = $0; next }
+              /^[[:space:]]/ && cur != "" { cur = cur " " $0; next }
+              { flush_cur() }
+              END {
+                flush_cur()
+                if (bad) exit 1
+                if (count < expected) {
+                  printf "::error::%s: expected at least %d checked theorems, saw %d\n", label, expected, count > "/dev/stderr"
+                  exit 1
+                }
+                printf "%s: ok (%d theorems checked; only propext/Classical.choice/Quot.sound)\n", label, count
+              }
+            ' "$log_file"
+          }
+
+          run_theorems_json_axioms() {
+            local pkg="$1"
+            local dir="$2"
+            local tmp_lean="$RUNNER_TEMP/Axioms_${pkg}.lean"
+            local tmp_log="$RUNNER_TEMP/axioms_${pkg}.log"
+            {
+              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "import " + .module' packages/proofs/theorems.json | sort -u
+              echo ""
+              jq -r --arg pkg "$pkg" '.theorems[] | select(.package == $pkg) | "#print axioms " + .name' packages/proofs/theorems.json
+            } > "$tmp_lean"
+            local expected
+            expected=$(jq -r --arg pkg "$pkg" '[.theorems[] | select(.package == $pkg)] | length' packages/proofs/theorems.json)
+            if [ "$expected" -gt 0 ]; then
+              (cd "$dir" && "$lake" env lean "$tmp_lean") > "$tmp_log" 2>&1 || { cat "$tmp_log"; exit 1; }
+              check_axioms_output "theorems.json ($pkg)" "$tmp_log" "$expected"
+            fi
+          }
+
+          echo "=== 1. Build packages/proofs/ (all default targets) ==="
+          core_log="$RUNNER_TEMP/lake-core.log"
+          (cd packages/proofs && "$lake" build) 2>&1 | tee "$core_log"
+          if grep -Eq "declaration uses ['\`]sorry['\`]" "$core_log"; then
+            echo "::error::packages/proofs/ build contains sorry declarations!"
+            exit 1
+          fi
+
+          echo "=== 2a. Audit BlazeSemantics kernel axioms ==="
+          sem_axioms_log="$RUNNER_TEMP/blazesemantics-axioms.log"
+          (cd packages/proofs && "$lake" env lean BlazeSemantics/Axioms.lean) 2>&1 | tee "$sem_axioms_log"
+          sem_expected=$(grep -c '^#print axioms ' packages/proofs/BlazeSemantics/Axioms.lean)
+          check_axioms_output "BlazeSemantics" "$sem_axioms_log" "$sem_expected"
+
+          echo "=== 2b. Audit BlazeCrypto kernel axioms ==="
+          crypto_axioms_log="$RUNNER_TEMP/blazecrypto-axioms.log"
+          (cd packages/proofs && "$lake" env lean BlazeCrypto/Axioms.lean) 2>&1 | tee "$crypto_axioms_log"
+          crypto_expected=$(grep -c '^#print axioms ' packages/proofs/BlazeCrypto/Axioms.lean)
+          check_axioms_output "BlazeCrypto" "$crypto_axioms_log" "$crypto_expected"
+
+          echo "=== 3. Audit packages/proofs/theorems.json (core) ==="
+          run_theorems_json_axioms core packages/proofs
+
+          echo "=== 4. Build packages/proofs/analysis (Mathlib) & audit theorems ==="
+          if ! find packages/proofs/analysis/.lake/packages/mathlib/.lake/build -maxdepth 5 -name '*.olean' -print -quit 2>/dev/null | grep -q .; then
+            (cd packages/proofs/analysis && "$lake" exe cache get)
+          else
+            echo "Mathlib .olean cache already populated in packages/proofs/analysis; skipping lake exe cache get"
+          fi
+          analysis_log="$RUNNER_TEMP/lake-analysis.log"
+          (cd packages/proofs/analysis && "$lake" build) 2>&1 | tee "$analysis_log"
+          if grep -Eq "declaration uses ['\`]sorry['\`]" "$analysis_log"; then
+            echo "::error::packages/proofs/analysis build contains sorry declarations!"
+            exit 1
+          fi
+          run_theorems_json_axioms analysis packages/proofs/analysis
+          echo "ALL LEAN PROOFS VERIFIED WITH ZERO SORRYS AND STANDARD KERNEL AXIOMS ONLY."
+      - name: Save elan and Mathlib cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-elan-mathlib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            packages/proofs/analysis/.lake
+          key: ${{ steps.restore-elan-mathlib.outputs.cache-primary-key }}
+      - name: Save lean core .lake cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-lean-core.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: packages/proofs/.lake
+          key: ${{ steps.restore-lean-core.outputs.cache-primary-key }}

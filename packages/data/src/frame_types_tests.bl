@@ -1,0 +1,110 @@
+//! Compare capability containers with their slice, text and map representations.
+
+use blaze_own::{DropWith, LinearGuard, cap, testing};
+
+use crate::Value;
+
+#[test]
+fn a_cap_vec_writes_what_a_slice_writes() {
+    testing::with_arena(|arena| {
+        let alloc = arena.alloc();
+        with alloc = alloc {
+            let items: [u32; 4] = [3, 0, u32::MAX, 7];
+            let new = cap::Vec::from_slice(&items);
+            let expected = Value::from_in(&items.as_slice(), alloc);
+            assert_eq!(Value::from_in(&new, alloc), expected);
+            new.free();
+            let compact = cap::CompactVec::from_slice(&items);
+            assert_eq!(Value::from_in(&compact, alloc), expected);
+            compact.free();
+            let empty = cap::CompactVec::<u32>::new();
+            let no_items: [u32; 0] = [];
+            assert_eq!(Value::from_in(&empty, alloc), Value::from_in(&no_items.as_slice(), alloc));
+            empty.free();
+        }
+    });
+}
+
+#[test]
+fn a_cap_string_writes_what_a_str_writes() {
+    testing::with_arena(|arena| {
+        let alloc = arena.alloc();
+        with alloc = alloc {
+            for text in ["", "a", "naïve \u{1f525} text"] {
+                let new = cap::String::from_str(text);
+                let expected = Value::from_in(&text, alloc);
+                assert_eq!(Value::from_in(&new, alloc), expected, "{text:?}");
+                new.free();
+                let compact = cap::CompactString::from_str(text);
+                assert_eq!(Value::from_in(&compact, alloc), expected, "{text:?}");
+                compact.free();
+            }
+        }
+    });
+}
+
+#[test]
+fn a_box_writes_what_its_value_writes() {
+    testing::with_arena(|arena| {
+        let alloc = arena.alloc();
+        with alloc = alloc {
+            let text = cap::Box::new("boxed");
+            assert_eq!(Value::from_in(&text, alloc), Value::from_in(&"boxed", alloc));
+            text.free();
+            let mut list = LinearGuard::new(cap::Box::new(cap::Vec::new()), |b: cap::Box<cap::Vec<i64>>| {
+                with alloc = alloc { b.into_inner().drop_with(alloc) }
+            });
+            let empty = Value::from_in(&*list, alloc);
+            list.extend_from_slice(&[1i64, -2]);
+            assert!(empty.as_list().is_some_and(|items| items.is_empty()));
+            assert_eq!(Value::from_in(&*list, alloc), Value::from_in(&[1i64, -2], alloc));
+        }
+    });
+}
+
+#[test]
+fn a_flat_set_writes_its_sorted_values() {
+    testing::with_arena(|arena| {
+        let alloc = arena.alloc();
+        with alloc = alloc {
+            let mut set = cap::FlatSet::new();
+            assert!(Value::from_in(&set, alloc).as_list().is_some_and(|items| items.is_empty()));
+            for value in [5u8, 1, 9, 1, 3] {
+                set.insert(value);
+            }
+
+            assert_eq!(Value::from_in(&set, alloc), Value::from_in(&[1u8, 3, 5, 9], alloc));
+            set.free();
+        }
+    });
+}
+
+#[test]
+fn a_flat_map_writes_a_map_in_key_order() {
+    testing::with_arena(|arena| {
+        let alloc = arena.alloc();
+        with alloc = alloc {
+            let mut map = cap::FlatMap::new();
+            assert!(Value::from_in(&map, alloc).as_map().is_some_and(|m| m.is_empty()));
+            for (key, value) in [("b", 0u32), ("a", 1), ("c", 3)] {
+                assert_eq!(map.insert(key, value), None);
+            }
+            assert_eq!(map.insert("b", 2), Some(0));
+
+            let new = Value::from_in(&map, alloc);
+            map.free();
+            let expected = [("a", 1u32), ("b", 2), ("c", 3)].map(|(k, v)| (k, Value::from_in(&v, alloc)));
+            assert!(new.as_map().is_some_and(|m| m.iter().eq(expected.iter().map(|(k, v)| (*k, v)))));
+            let value = {
+                let key = cap::String::from_str("k");
+                let mut keyed = cap::FlatMap::new();
+                assert_eq!(keyed.insert(key.as_str(), true), None);
+                let value = Value::from_in(&keyed, alloc);
+                keyed.free();
+                key.free();
+                value
+            };
+            assert!(value.as_map().is_some_and(|m| m.iter().eq([("k", &Value::from_in(&true, alloc))])));
+        }
+    });
+}

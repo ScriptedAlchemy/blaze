@@ -1,0 +1,82 @@
+//! Streaming UTF-8. An invalid byte or a sequence cut short yields U+FFFD once
+//! per maximal subpart, as in ghostty's UTF8Decoder.zig test at :141.
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Decoder {
+    code: u32,
+    needed: u8,
+    lower: u8,
+    upper: u8,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decoder {
+    pub(crate) const fn new() -> Decoder {
+        Decoder { code: 0, needed: 0, lower: 0x80, upper: 0xBF }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.needed != 0
+    }
+
+    /// Return a scalar and the unconsumed suffix. Only an incomplete
+    /// sequence at the end of a feed needs to survive to the next call.
+    pub(crate) fn next<'a>(&mut self, mut bytes: &'a [u8]) -> Option<(char, &'a [u8])> {
+        let Decoder { mut code, mut needed, mut lower, mut upper } = *self;
+        if needed != 0 {
+            *self = Decoder::new();
+        } else {
+            let (&b, tail) = bytes.split_first()?;
+            bytes = tail;
+            match b {
+                0x00..=0x7F => return Some((char::from(b), bytes)),
+                0xC2..=0xDF => {
+                    needed = 1;
+                    code = u32::from(b & 0x1F);
+                }
+                0xE0..=0xEF => {
+                    if b == 0xE0 {
+                        lower = 0xA0;
+                    }
+                    if b == 0xED {
+                        upper = 0x9F;
+                    }
+                    needed = 2;
+                    code = u32::from(b & 0x0F);
+                }
+                0xF0..=0xF4 => {
+                    if b == 0xF0 {
+                        lower = 0x90;
+                    }
+                    if b == 0xF4 {
+                        upper = 0x8F;
+                    }
+                    needed = 3;
+                    code = u32::from(b & 0x07);
+                }
+                _ => return Some((char::REPLACEMENT_CHARACTER, bytes)),
+            }
+        }
+        while needed != 0 {
+            let Some((&b, tail)) = bytes.split_first() else {
+                *self = Decoder { code, needed, lower, upper };
+                return None;
+            };
+            // The byte breaking the sequence starts another character or a control.
+            if b < lower || b > upper {
+                return Some((char::REPLACEMENT_CHARACTER, bytes));
+            }
+            code = (code << 6) | u32::from(b & 0x3F);
+            needed -= 1;
+            lower = 0x80;
+            upper = 0xBF;
+            bytes = tail;
+        }
+        Some((char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER), bytes))
+    }
+}

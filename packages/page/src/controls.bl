@@ -1,0 +1,185 @@
+//! Drag distances are CSS pixels. Keyboard steps are independent of screen density.
+/// Each list of choices in the document has an independent cursor.
+#[derive(Default)]
+type Choices(selected: [u32; 6])
+
+impl Choices {
+    /// Clicks and activation keys always advance. In a one-way cycle both
+    /// vertical arrows advance and horizontal arrows stay with the browser.
+    fn advance(mut self, index: usize, count: u32, key: Option<&str>, bidirectional: bool) -> Option<u32> {
+        if count < 2 {
+            return None;
+        }
+        let reverse = match key {
+            None | Some("Enter" | " " | "ArrowUp") => false,
+            Some("ArrowDown") => bidirectional,
+            Some("ArrowLeft") if bidirectional => true,
+            Some("ArrowRight") if bidirectional => false,
+            Some(_) => return None,
+        };
+        let value = self.selected.get_mut(index)?;
+        *value = if reverse {
+            if *value == 0 { count - 1 } else { *value - 1 }
+        } else if *value + 1 < count {
+            *value + 1
+        } else {
+            0
+        };
+        Some(*value)
+    }
+}
+
+#[test]
+fn arrows_cycle_forward_unless_the_list_has_two_directions() {
+    let mut state = Choices::default();
+    for key in ["ArrowUp", "ArrowDown", "Enter", " "] {
+        assert_eq!(state.advance(0, 3, Some(key), false), Some(1));
+        assert_eq!(state.advance(0, 3, Some("ArrowLeft"), false), None);
+        assert_eq!(state.advance(0, 3, Some("ArrowRight"), false), None);
+        assert_eq!(state.advance(0, 3, None, false), Some(2));
+        assert_eq!(state.advance(0, 3, None, false), Some(0));
+    }
+    assert_eq!(state.advance(1, 4, Some("ArrowLeft"), true), Some(3));
+    assert_eq!(state.advance(1, 4, Some("ArrowUp"), true), Some(0));
+    assert_eq!(state.advance(1, 4, Some("ArrowRight"), true), Some(1));
+    assert_eq!(state.advance(1, 4, Some("Tab"), true), None);
+    assert_eq!(state.advance(1, 4, Some("ArrowDown"), true), Some(0));
+    assert_eq!(state.advance(1, 0, None, true), None);
+    assert_eq!(state.advance(6, 3, None, true), None);
+}
+
+#[test]
+fn each_list_of_choices_advances_and_wraps_independently() {
+    let mut state = Choices::default();
+    let mut count = 0;
+    for tag in super::html().split(" data-set=\"").skip(1) {
+        let labels = tag.split_once('"').unwrap().0;
+        let n = labels.split_ascii_whitespace().count() as u32;
+        assert!(n >= 2);
+        assert_eq!(state.advance(count, n, None, false), Some(1));
+        for i in 2..=n {
+            assert_eq!(state.advance(count, n, None, false), Some(i % n));
+        }
+        count += 1;
+    }
+    assert_eq!(count, state.selected.len());
+    assert_eq!(state.advance(0, 4, None, false), Some(1));
+    assert_eq!(state.advance(2, 2, None, false), Some(1));
+    assert_eq!(state.advance(0, 4, None, false), Some(2));
+}
+
+type Slider(min: f64, max: f64, step: f64, dial: bool)
+
+impl Slider {
+    fn adjust(self, start: f64, dx: f64, dy: f64, key: i32) -> f64 {
+        if self.step <= 0.0 || self.min > self.max {
+            return start;
+        }
+        let moved = if self.dial {
+            match key {
+                -2 => self.min,
+                2 => self.max,
+                3 => 0.0,
+                _ => start + dx - dy + key as f64 * 5.0,
+            }
+        } else {
+            if key < -1 || key > 1 {
+                return start;
+            }
+            start + dx / 170.0 * (self.max - self.min) + key as f64 * self.step
+        };
+        let steps = math::floor(moved / self.step + 0.5);
+        (steps * self.step).max(self.min).min(self.max)
+    }
+}
+
+#[test]
+fn dial_and_code_use_different_travel_and_reset() {
+    let dial = Slider { min: -100.0, max: 100.0, step: 1.0, dial: true };
+    assert_eq!(dial.adjust(0.0, 11.0, -20.0, 0), 31.0);
+    assert_eq!(dial.adjust(-10.0, 0.0, 0.0, -1), -15.0);
+    assert_eq!(dial.adjust(-10.0, 0.0, 0.0, 3), 0.0);
+    assert_eq!(dial.adjust(50.0, 0.0, 0.0, -2), -100.0);
+    let code = Slider { min: 0.5, max: 1.1, step: 0.05, dial: false };
+    assert_eq!(code.adjust(0.95, 0.0, 0.0, 3), 0.95);
+    assert_eq!(code.adjust(0.95, 0.0, 0.0, 1), 1.0);
+    assert_eq!(code.adjust(0.5, 85.0, -90.0, 0), 0.8);
+    assert_eq!(code.adjust(0.95, 170.0, 0.0, 0), 1.1);
+}
+
+#[test]
+fn browser_controls_use_the_same_actions_with_touch_and_keys() {
+    assert_eq!(game_button("A"), game_button("ArrowLeft"));
+    assert_eq!(game_button("s"), 4);
+    assert_eq!(game_button("6"), 11);
+    assert_eq!(game_button("0"), 0);
+    assert_eq!(game_button("z"), 0);
+    assert_eq!(slider_button("ArrowDown", false), -1);
+    assert_eq!(slider_button("Enter", true), 3);
+    assert_eq!(slider_button("Enter", false), 0);
+    assert_eq!(digits(0.05), 2);
+    assert_eq!(digits(0.2), 1);
+    assert_eq!(digits(1.0), 0);
+    assert_eq!(hint_left(4.0, 250.0, 390.0), 12.0);
+    assert_eq!(hint_left(380.0, 250.0, 390.0), 128.0);
+    assert_eq!(hint_top(24.0, 50.0, 100.0, 800.0), 62.0);
+    assert_eq!(hint_top(360.0, 380.0, 100.0, 800.0), 248.0);
+    assert!(hint_on_click(true, false));
+    assert!(!hint_on_click(true, true));
+    assert!(!hint_on_click(false, false));
+}
+
+fn game_button(key: &str) -> u32 {
+    match key {
+        "ArrowLeft" | "a" | "A" => 1,
+        "ArrowRight" | "d" | "D" => 2,
+        "ArrowUp" | "w" | "W" => 3,
+        "ArrowDown" | "s" | "S" => 4,
+        " " => 5,
+        "1" => 6,
+        "2" => 7,
+        "3" => 8,
+        "4" => 9,
+        "5" => 10,
+        "6" => 11,
+        _ => 0,
+    }
+}
+
+fn slider_button(key: &str, dial: bool) -> i32 {
+    match key {
+        "ArrowRight" | "ArrowUp" => 1,
+        "ArrowLeft" | "ArrowDown" => -1,
+        "Home" if dial => -2,
+        "End" if dial => 2,
+        "Enter" if dial => 3,
+        _ => 0,
+    }
+}
+
+/// Decimal places needed to show one step, bounded for a malformed step.
+fn digits(step: f64) -> u32 {
+    let mut v = step;
+    for n in 0..6 {
+        if (v - math::floor(v + 0.5)).abs() < 0.00000001 {
+            return n;
+        }
+        v *= 10.0;
+    }
+    6
+}
+
+fn hint_left(left: f64, width: f64, viewport: f64) -> f64 {
+    (left - 18.0).min(viewport - width - 12.0).max(12.0)
+}
+
+fn hint_top(top: f64, bottom: f64, height: f64, viewport: f64) -> f64 {
+    let above = top - height - 12.0;
+    let y = if above > 8.0 { above } else { bottom + 12.0 };
+    y.min(viewport - height - 8.0).max(8.0)
+}
+
+/// On touch the first tap explains the term. The next follows its link.
+fn hint_on_click(touch: bool, open: bool) -> bool {
+    touch && !open
+}

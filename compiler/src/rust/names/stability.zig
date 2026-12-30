@@ -1,0 +1,247 @@
+//! Library items that a crate names without the feature they need (E0658).
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tree = @import("../syntax/tree.zig");
+const defs = @import("defs.zig");
+const tt = @import("tt.zig");
+const Crate = @import("crate.zig").Crate;
+const Start = @import("imports.zig").Start;
+const Def = ids.Def;
+const ArrayList = std.ArrayList;
+const Allocator = std.mem.Allocator;
+
+pub const Use = struct { place: defs.Place, item: Def, feature: ids.Symbol };
+
+pub const Newer = struct {
+    origin: defs.Origin,
+    since: [3]u16,
+    requested: [3]u16,
+
+    pub fn message(n: Newer, a: Allocator, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "`{s}` requires Rust {d}.{d}.{d}. This check requested --rust-version {d}.{d}.{d}", .{
+            name,           n.since[0], n.since[1], n.since[2], n.requested[0], n.requested[1],
+            n.requested[2],
+        });
+    }
+};
+
+/// The first segment that needs a newer library. A named import is
+/// checked where it is written, so its local alias needs no further check.
+pub fn checkPath(c: *Crate, at: defs.Place, names: []const ids.Symbol, route: []const Def) !void {
+    const t = c.ast(at.buffer);
+    for (route, names, 0..) |item, name, i| {
+        if (item == Def.none or item.owner() == c.options.id) continue;
+        const token = switch (t.get(at.node)) {
+            .path => |p| t.token(t.list(p.segments)[i]),
+            .use_tree => t.token(at.node),
+            else => unreachable,
+        };
+        const n = newer(c, item, at, token) orelse continue;
+        if (!c.home(item).enables(try c.intern("staged_api"))) continue;
+        return c.issues.append(c.a, .{
+            .place = at,
+            .token = token,
+            .code = .compile_error,
+            .text = try n.message(c.a, c.text(name)),
+        });
+    }
+}
+
+pub fn associated(c: *const Crate, item: Def, at: defs.Place) ?Newer {
+    if (at.node == .none) return null;
+    const t = c.ast(at.buffer);
+    const token = switch (t.get(at.node)) {
+        .expr_method => |method| method.name,
+        .expr_path => |expr| blk: {
+            const segments = t.list(t.as(.path, expr.path).segments);
+            if (segments.len == 0) return null;
+            break :blk t.token(segments[segments.len - 1]);
+        },
+        else => return null,
+    };
+    return newer(c, item, at, token);
+}
+
+/// In `foreign!(x.m())` the method belongs to the caller, in
+/// `foreign!(x)` the macro can supply its own.
+fn newer(c: *const Crate, item: Def, at: defs.Place, token: tree.Token) ?Newer {
+    const requested = c.options.rust_version orelse return null;
+    if (item.owner() == c.options.id) return null;
+    const since = switch (c.stability(item)) {
+        .stable => |v| v orelse return null,
+        else => return null,
+    };
+    if (std.mem.order(u16, &since, &requested) != .gt) return null;
+    const source = &c.sources()[@backingInt(at.buffer)];
+    if (source.from != .file) {
+        const context = @backingInt(source.tokens.context(@backingInt(token)));
+        if (context != 0 and context <= c.contexts.items.len) {
+            if (c.contexts.items[context - 1].macro.owner() != c.options.id) return null;
+        } else if (!passed(c, source, token)) return null;
+    }
+    return .{ .origin = .{ .place = at, .token = token }, .since = since, .requested = requested };
+}
+
+/// Unstable library paths of `c`, imports last. Methods and associated
+/// items are named by types, so the body check answers for those.
+pub fn uses(a: Allocator, c: *const Crate, out: *ArrayList(Use)) !void {
+    for (c.sources(), 0..) |*source, b| {
+        for (0..source.tree.len()) |i| {
+            const tag = source.tree.tag(@fromBackingInt(@as(u32, @intCast(i))));
+            if (tag != .path and tag != .use_tree) continue;
+            const place: defs.Place = .{
+                .buffer = @fromBackingInt(@as(u32, @intCast(b))),
+                .node = @fromBackingInt(@as(u32, @intCast(i))),
+            };
+            const r = c.path(place) orelse continue;
+            if (r.res != .def) continue;
+            if (c.needs(r.res.def)) |feature| {
+                try note(a, c, out, place, r.res.def, feature);
+            } else if (tag == .path) {
+                const path = source.tree.as(.path, place.node);
+                if (path.segments.len < 2 or r.unresolved >= path.segments.len) continue;
+                const names = try a.alloc(ids.Symbol, path.segments.len - r.unresolved);
+                for (names, source.tree.list(path.segments)[0..names.len]) |*name, n| {
+                    name.* = c.symbol(place, source.tree.token(n));
+                }
+                try through(a, c, out, place, r.res.def, c.owners.get(place) orelse continue, names, c.start(place));
+            }
+        }
+    }
+    for (c.rows.items(.kind), c.rows.items(.place), 0..) |kind, place, i| {
+        if (kind != .use or c.ast(place.buffer).tag(place.node) != .item_use) continue;
+        const root = c.ast(place.buffer).as(.item_use, place.node).tree;
+        try imports(
+            a,
+            c,
+            out,
+            try Def.init(c.options.id, @intCast(i)),
+            .{ .buffer = place.buffer, .node = root },
+            &.{},
+            .scope,
+        );
+    }
+}
+
+fn imports(
+    a: Allocator,
+    c: *const Crate,
+    out: *ArrayList(Use),
+    owner: Def,
+    place: defs.Place,
+    before: []const ids.Symbol,
+    above: Start,
+) !void {
+    const t = c.ast(place.buffer);
+    const use = t.as(.use_tree, place.node);
+    var names = before;
+    var start = above;
+    if (use.prefix != .none) {
+        const path = t.as(.path, use.prefix);
+        if (before.len == 0 and start == .scope) start = c.useStart(.{ .buffer = place.buffer, .node = use.prefix });
+        const all = try a.alloc(ids.Symbol, before.len + path.segments.len);
+        @memcpy(all[0..before.len], before);
+        for (all[before.len..], t.list(path.segments)) |*name, n| name.* = c.symbol(place, t.token(n));
+        names = all;
+    }
+    for (t.list(use.children)) |child| {
+        try imports(a, c, out, owner, .{ .buffer = place.buffer, .node = child }, names, start);
+    }
+    const r = c.path(place) orelse return;
+    if (r.res != .def or c.needs(r.res.def) != null) return;
+    try through(a, c, out, place, r.res.def, owner, names, start);
+}
+
+/// A stable item does not make the unstable modules before it usable.
+fn through(
+    a: Allocator,
+    c: *const Crate,
+    out: *ArrayList(Use),
+    place: defs.Place,
+    item: Def,
+    owner: Def,
+    names: []const ids.Symbol,
+    start: Start,
+) !void {
+    if (item.owner() == c.options.id or attribute(c, item, "rustc_allowed_through_unstable_modules") != null) return;
+    for (1..names.len) |n| {
+        // `$crate` and other marked names stand in library macros, which their own crate judges.
+        const r = c.table.resolve(c.scope(owner), .types, names[0..n], start) orelse return;
+        if (r.res != .def or r.unresolved != 0) return;
+        if (c.needs(r.res.def)) |feature| return note(a, c, out, place, r.res.def, feature);
+    }
+}
+
+fn note(a: Allocator, c: *const Crate, out: *ArrayList(Use), place: defs.Place, item: Def, feature: ids.Symbol) !void {
+    if (allowed(c, place, c.ast(place.buffer).token(place.node), feature)) return;
+    try out.append(a, .{ .place = place, .item = item, .feature = feature });
+}
+
+/// Whether a library macro wrote the token and may use `feature` in the caller.
+pub fn allowed(c: *const Crate, at: defs.Place, token: tree.Token, feature: ids.Symbol) bool {
+    const source = &c.sources()[@backingInt(at.buffer)];
+    if (source.from == .file) return false;
+    // A builtin names this definition itself.
+    if (c.direct.contains(.{ .buffer = at.buffer, .token = @backingInt(token) })) return true;
+    const call = source.from.call;
+    const t = c.ast(call.buffer);
+    switch (t.get(call.node)) {
+        // What `#[global_allocator]` and `#[alloc_error_handler]` write stands at the item. Its tokens take the item's
+        // context, which names the macro that wrote the item if one did, and that macro did not write the shim.
+        .item_static, .item_fn => return true,
+        else => {},
+    }
+    const context = @backingInt(c.view(at.buffer).tokens.context(@backingInt(token)));
+    if (context != 0 and context <= c.contexts.items.len) {
+        return allows(c, c.contexts.items[context - 1].macro, feature);
+    }
+    if (passed(c, source, token)) return false;
+    // An unmarked token is the caller's own, or output of a builtin. A builtin
+    // attribute repeats only what the item itself holds.
+    const path = switch (t.get(call.node)) {
+        .attr => return true,
+        inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.path,
+        else => return false,
+    };
+    const r = c.path(.{ .buffer = call.buffer, .node = path }) orelse return false;
+    if (r.res != .def) return false;
+    return c.home(r.res.def).metadata.items[r.res.def.index].builtin != null and allows(c, r.res.def, feature);
+}
+
+/// Whether an expansion holds this token because the call's arguments do.
+fn passed(c: *const Crate, source: *const defs.Source, token: tree.Token) bool {
+    const i = @backingInt(token);
+    if (source.tokens.origin == .file) return false;
+    const span = source.tokens.origin.at(i).span;
+    const args = switch (c.ast(source.from.call.buffer).get(source.from.call.node)) {
+        inline .item_macro_call, .ty_macro, .pat_macro, .stmt_macro, .expr_macro => |x| x.args,
+        else => return false,
+    };
+    const v = c.view(source.from.call.buffer);
+    for (@backingInt(args.start)..@backingInt(args.end)) |n| {
+        if (std.meta.eql(v.origin(@intCast(n)).span, span)) return v.tokens.text.at(n) == source.tokens.text.at(i);
+    }
+    return false;
+}
+
+fn allows(c: *const Crate, macro: Def, feature: ids.Symbol) bool {
+    const p = attribute(c, macro, "allow_internal_unstable") orelse return false;
+    const h = c.home(macro);
+    const args = h.ast(p.buffer).as(.attr, p.node).args;
+    const v = h.view(p.buffer);
+    for (@backingInt(args.start)..@backingInt(args.end)) |i| {
+        if (tt.ident(v.tokens.tags[i]) and v.tokens.text.at(i) == feature) return true;
+    }
+    return false;
+}
+
+pub fn attribute(c: *const Crate, d: Def, name: []const u8) ?defs.Place {
+    const h = c.home(d);
+    for (c.attrs(d)) |p| {
+        const t = h.ast(p.buffer);
+        if (t.tag(p.node) != .attr) continue;
+        const path = t.list(t.as(.path, t.as(.attr, p.node).path).segments);
+        if (path.len == 1 and std.mem.eql(u8, h.text(h.symbol(p, t.token(path[0]))), name)) return p;
+    }
+    return null;
+}

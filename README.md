@@ -1,146 +1,64 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/fire/header-dark.webp">
-    <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344" height="184">
-  </picture>
-</p>
+# Blaze
 
-<h3 align="center">Rebuild Rust in milliseconds.</h3>
+A programming system for machines that write code. Backed by [Y Combinator](https://www.ycombinator.com).
 
-<p align="center">Type <code>blaze</code> wherever you'd type <code>cargo</code>.<br>Blazingly fast Rust, literally.</p>
+```
+type Blaze(language, compiler, tests, code)
+```
 
-<p align="center">
-  <a href="#install">Install</a> ·
-  <a href="#try-it">Try it</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#learn-more">Docs</a>
-</p>
+Compiles `Blaze | Rust`. No `(rustc | cargo | llvm)`.
 
-## Install
+An edit rechecks what it can reach. A passing test runs again if something it read changed.
+If safe Blaze is slower than the best machine code, that is a bug.
+
+```rust
+add(mut cart, move item);
+let n = total(cart);
+```
+
+`add` changes the cart and keeps the item. `total` only reads.
+
+## Speed
+
+Rebuild after an edit to one function:
+
+```
+            Cargo    Blaze
+helix      6.84 s    82 ms   ████████████████████████████ 83×
+just       1.51 s    43 ms   ████████████ 35×
+bevy      22.81 s   884 ms   █████████ 26×
+nushell    7.20 s   323 ms   ███████ 22×
+bun       10.63 s   486 ms   ███████ 22×
+ripgrep    1.18 s    62 ms   ██████ 19×
+```
+
+Median of five, Linux on ARM64 with 16 cores, October 2026, with Blaze v1. The compiler on `main` is newer and not in this chart yet.
+
+## Use
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh
+curl -fsSL https://blaze-releases.ix.dev/install.sh | sh
 ```
 
-For Apple silicon on macOS 15 and Linux ARM64 with glibc 2.35 or newer and
-Linux 7.3 or a [qualified kernel backport](docs/install.md#what-you-need).
-Python 3.9+ and curl are required; Rust and rustup are not. Each archive from
-[this fork's GitHub Releases](https://github.com/ScriptedAlchemy/blaze/releases) contains all
-five executables and their matching generated toolchain shelf. See [installation](docs/install.md).
-Linux x86-64 is unsupported by the current native image and export paths.
+Then `blaze (check | test | run)`, on `macOS(arm64) | Linux(arm64 | x86_64)`.
 
-The default **stable** channel is selected explicitly by the maintainer. **Canary** follows
-main after full CI and native clean-install checks pass on both platforms. An unavailable
-channel is reported until its first release is published ([releases](docs/release.md)):
+## Not yet
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/ScriptedAlchemy/blaze/main/site/install.sh | sh -s -- --channel canary
-```
+- Every crate. [What works today](packages/site-web/guides/install.md#what-works-today).
+- Skipping tests in the release. `0.20261222.2` runs them all, `main` does not.
+- Windows. It comes with the next release.
+- A stable language. `blaze-2027` changes every day.
+- Code in a database, with `files | git` as views of it. [The design](compiler/design/code-store.md).
 
-## Try it
+## Read
 
-In any Rust project:
+[Use](packages/site-web/guides/usage.md) |
+[REPL](packages/site-web/guides/repl.md) |
+[Ownership](packages/site-web/guides/ownership.md) |
+[Philosophy](packages/site-web/philosophy/philosophy.md) |
+[Compiler](compiler/README.md) |
+[Paper](packages/site-web/paper/blaze.pdf) |
+[Site](https://ix.dev/blaze/) |
+[Discord](https://discord.gg/KWnzdyJpZ3)
 
-```text
-blaze run     # like cargo run
-blaze test    # like cargo test
-blaze check   # check a project without running it
-```
-
-`blaze run` loads the project and compiles the code the program reaches. After an edit,
-run it again to use the changed code. `blaze check` checks the project, `blaze test` runs its
-tests, and `blaze export -p YOUR_PACKAGE -o ./app` writes a standalone native executable.
-`blaze build` provides the upstream JIT-on-call build mode; `--release` selects its standalone
-build. See [usage](docs/usage.md) for the separate build and export commands.
-
-## How fast
-
-Historical comparison rows are Blaze v1 measurements. Schema 2 reports Blaze's own time and
-compares it with stored Blaze runs; every result names its compiler and date.
-
-- <!-- benchheadline:start -->Historical Blaze v1 edits rebuilt **10× faster** on macOS arm64, **24× faster** on Linux aarch64 and **11× faster** on Linux x86-64 than with `cargo build`, on average over real projects.<!-- benchheadline:end -->
-- Historical v1 live-edit measurements reached **about 20 ms** from saving a file to a
-  running program using the new code. They do not qualify the current source CLI.
-
-<!-- benchpick:start -->
-| Edit one function, then build (Linux x86-64) | `cargo build` | `blaze build` |
-|---|---:|---:|
-| ripgrep | 508 ms | **56 ms** (9.1× faster) |
-| nushell | 1.25 s | **236 ms** (5.3× faster) |
-| helix | 2.15 s | **116 ms** (19× faster) |
-| bun (1.25M lines of Rust) | 9.11 s | **451 ms** (20× faster) |
-<!-- benchpick:end -->
-
-Every project, platform, chart, and the memory and disk it takes: [benchmarks](docs/benchmarks.md).
-
-### Over time
-
-<!-- benchtrend:start -->
-How blaze's own numbers move from run to run, each platform on its own benchmark machine: the instructions each merge to main retires, how long an edit takes and how soon a live edit runs, from [the history](docs/benchmarks/history) ([how it is kept](docs/benchmarks.md#history-and-regressions)). Every workflow that adds to the history draws these again and commits them with it.
-
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/charts/trend-macos-arm64-live-dark.svg"><img alt="From saving an edit to the program running it, macOS arm64: 11 runs from Oct 21 to Oct 30, the first to the latest: bevy 83 ms to 3.79 s; egui 15 ms to 219 ms; life 22 ms to 34 ms (Oct 26); probe 7.7 ms to 14 ms" src="docs/benchmarks/charts/trend-macos-arm64-live-light.svg" width="760"></picture>
-
-Not drawn until there are two runs on one machine: macOS arm64 instructions per merge (none yet), macOS arm64 edit times (one run), Linux aarch64 instructions per merge (none yet), Linux aarch64 edit times (one run), Linux x86-64 instructions per merge (none yet), Linux x86-64 edit times (one run), Windows x86-64 live-edit latency (one run).
-<!-- benchtrend:end -->
-## How it works
-
-blaze keeps what it compiled as records written once and read in place, with no cargo or rustc
-under it and no daemon. After an edit it compiles only the functions you changed and links the program again with its own linker.
-[More](docs/v2/plan.md).
-
-## Good to know
-
-- **macOS on Apple silicon and Linux.** Windows has no installer, and v2 has not been run there
-  ([v1 on Windows](docs/platforms.md#windows-x86-64-msvc)).
-- **blaze is its own toolchain.** It builds every project with its own Rust, `blaze-2026-10-27`
-  (today the nightly of that date), whatever the project pins; stable code and
-  `#![feature(...)]` code build. Your toolchain and CI stay the final word
-  ([why](docs/toolchain.md)).
-- **It's young.** Keep `cargo check` or your CI as the final word, and
-  [tell us](https://github.com/indexable-inc/blaze/issues) when something differs from cargo.
-
-All the details: [what works and what doesn't yet](docs/usage.md#what-works-and-what-doesnt-yet).
-
-## Learn more
-
-- [Install](docs/install.md): requirements, GitHub releases, channels and offline installation
-- [Using blaze](docs/usage.md): checking, running, testing, building and exporting a project
-- [Benchmarks](docs/benchmarks.md): every number, how it's measured, and on what machines
-- [How it works](docs/v2/plan.md): the plan of blaze v2, and a map of its crates
-- [CI runner](docs/v2/plan.md) and [roadmap](docs/v2/plan.md): where blaze is going
-- [Distributed compile and cache](docs/distributed.md): one build across several daemons, and what they share
-- [Contributing](docs/contributing.md)
-
-## Updates
-
-[What's new](https://ix.dev/blaze/updates) has every change worth knowing, each as a short lesson on the course,
-with the ones new since your last visit marked. For release news: Watch → Custom → Releases on GitHub.
-
-## Using blaze at work?
-
-We're working with a few teams on fast Rust CI, built on blaze. If your team
-waits on Rust builds, tell us what slows you down: [andrew@ix.dev](mailto:andrew@ix.dev). Teams
-we work with get early access and a direct say in what we build next.
-
-## Contributing
-
-How to build blaze from a checkout, run its tests and send a change:
-[docs/contributing.md](docs/contributing.md). To report a security problem:
-[.github/SECURITY.md](.github/SECURITY.md).
-
-## Credits
-
-blaze stands on the shoulders of giants. Thank you to the people who built:
-
-- [rust-analyzer](https://github.com/rust-lang/rust-analyzer), whose parser and syntax tree blaze reads Rust with
-- [Wasmtime](https://wasmtime.dev) and [Cranelift](https://cranelift.dev) (Bytecode Alliance), which run proc macros and build scripts
-- [object](https://github.com/gimli-rs/object), for reading and writing executables
-- [Rust](https://github.com/rust-lang/rust) and its compiler crates
-- [rustd](https://github.com/DioxusLabs/rustd) (DioxusLabs), whose code blaze includes
-- [Makepad](https://github.com/makepad/makepad), whose live-coding work inspired much of blaze, and
-  its JIT [relax](https://github.com/makepad/makepad/tree/work/libs/relax), behind `makepad run`
-
-None of these projects endorses blaze.
-
-blaze was called ra-jit until 2026-10-24; Made at [ix](https://ix.dev)
-for den's native app. MIT or Apache-2.0.
+[MIT](LICENSE-MIT) | [Apache 2.0](LICENSE-APACHE). Built by [Indexable](https://ix.dev).

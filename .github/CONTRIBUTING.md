@@ -1,48 +1,39 @@
 # Contributing
 
-The repository rules and change guidance are in
-[docs/contributing.md](../docs/contributing.md).
+How we work is in [AGENTS.md](/AGENTS.md). To start:
 
-## Build
-
-```sh
-git clone https://github.com/ScriptedAlchemy/blaze
-cd blaze
-sh site/install.sh --channel canary
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-blaze build --release -p blaze-cli --bin blaze -o target/release/blaze
+```
+git clone https://github.com/indexable-inc/blaze
+cd blaze/compiler
+zig build           # the compiler, in Zig 0.17.1
+zig build quick     # what a pull request must pass
+zig build test      # all tests; main runs them on macOS, Linux and Windows
 ```
 
-The installer selects a qualified GitHub release for this fork and installs its complete,
-matching toolchain shelf. The developer build uses that installed compiler. CI independently
-builds the submitted source with the pinned bootstrap toolchain before issuing acceptance.
-
-## Test
-
-```sh
-blaze test -p blaze-engine -p parser -p syntax
-```
-
-CI (`.github/workflows/blaze.yaml`) runs the canonical gate (`tools/gate.txt`), Lean proofs,
-workflow validation, partitioned workspace checks and tests, and the source compiler's CLI,
-distributed, protocol and migration acceptance. A successful preinstalled compiler does not
-qualify a changed source tree. Preserve the exact source identity and executed-test evidence.
-
-Formatting runs after successful full main CI through the separately verified
-`source-formatter` artifact. [The formatting workflow](../docs/harness.md#ci) retains the
-candidate patch and both pass results; a patch follows the same pull request and exact-tree
-qualification path as every source change.
-
-Native release previews must pass the complete archive verifier and fresh-home installation
-smokes on Linux ARM64 and macOS ARM64 before publication. See
-[docs/harness.md](../docs/harness.md) for the exact-tree smoke and real-project checks.
-Record the commands and platforms used in the pull request.
-
-## Changes
-
-- Add a reduced case or existing real-project check that exercises the changed behavior.
-- Credit anyone whose idea, diagnosis or patch the change carries with a `Co-authored-by:`
-  trailer: [docs/contributing.md#credit](../docs/contributing.md#credit).
+- Add a reduced case that fails before your change and passes after.
+- Say in the pull request what you ran and on which platform.
+- Credit anyone whose idea, diagnosis or patch the change carries ([how](#credit)).
 - Contributions are accepted under MIT OR Apache-2.0, the project's licence.
 
-Security problems go through [SECURITY.md](SECURITY.md).
+Security problems go through [SECURITY.md](SECURITY.md), not public issues.
+
+## Credit
+
+Cite the source issue or comment. After a blank line at the end of the message, add one
+`Co-authored-by: Name <email>` per contributor. Use their commit address, or
+`id+login@users.noreply.github.com` with the ID from `gh api users/<login> -q .id`.
+Keep every trailer through squashes and merges.
+
+## Review and issues
+
+- Reproduce an issue on the reported system, on main and on the latest release. Link duplicates and keep
+  distinct cases open. Say when an assistant did the triage, and separate what was reproduced from what was
+  read in the source.
+- Lead with impact. P0: wrong results, corruption, a sandbox escape, a broken primary install. P1: blocks a
+  project. P2: has a workaround, or affects speed or diagnostics. P3: polish.
+- Get a maintainer's agreement before you close or merge an outside contribution.
+- In a report, link each finding to code or a trace, and label estimates.
+
+## Release
+
+Publish through `release.yaml` only. Report success after `install.yml` passed for that version.

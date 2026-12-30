@@ -1,0 +1,417 @@
+//! The sky and the reflection map share one cloud field and sun direction.
+//! Keep the map linear. Only the screen pass applies the display curve.
+
+// Centre texels stay 24 m wide. Compress each axis of the 192-square
+// shadow field towards its edge to cover the whole visible ocean.
+const SHADOW_RADIUS: f32 = 2304.0;
+const COMPRESSION: f32 = 0.90;
+
+pub fn emit(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    writeln!(out, "const shadowRadius: f32 = {};", SHADOW_RADIUS)?;
+    writeln!(out, "const shadowCompression: f32 = {};", COMPRESSION)
+}
+
+test shadow_projection_preserves_deck_resolution_and_reaches_the_horizon {
+    let step = SHADOW_RADIUS * gpu::volume::compress_distance(2.0 / 192.0, -COMPRESSION);
+    assert!(step >= 24.0 && step < 25.0);
+    let mut previous = -1.0;
+    for metres in [-21000.0, -4100.0, -10.0, 0.0, 10.0, 4100.0, 21000.0] {
+        let x = gpu::volume::compress_distance(metres / SHADOW_RADIUS, COMPRESSION);
+        assert!(x > previous && x < 1.0);
+        assert!((SHADOW_RADIUS * gpu::volume::compress_distance(x, -COMPRESSION) - metres).abs() < 0.05);
+        previous = x;
+    }
+}
+
+test cloud_shader_uses_one_volume_library_with_a_fixed_ray_budget {
+    let mut out = std::string::String::new();
+    crate::wgsl(mut out).unwrap();
+    assert_eq!(out.matches("fn compress_distance(").count(), 1);
+    assert_eq!(out.matches("fn filter_width(").count(), 1);
+    assert!(out.contains("max(filter_width("));
+    assert!(out.contains("densityAt(column,point,h,storm,lod,(hi-lo)*inverseDepth)"));
+    assert!(out.contains("compress_distance(axis.x,-shadowCompression)"));
+    assert!(out.contains("compress_distance(axis.x,shadowCompression)"));
+    assert!(out.contains("let steps = select(8,14,fine>.5);"));
+}
+
+pub const SOURCE: &str = r#"
+fn rnd(p: vec2f) -> f32 {
+    let a = fract(p * vec2f(.1031, .1030));
+    let b = a + dot(a, a.yx + 33.33);
+    return fract(b.x * b.y * 7.13 + b.y * 3.7);
+}
+
+fn val(p: vec2f) -> f32 {
+    let i = floor(p);
+    let a = p - i;
+    let f = a * a * (3. - 2. * a);
+    return mix(mix(rnd(i), rnd(i + vec2f(1., 0.)), f.x),
+               mix(rnd(i + vec2f(0., 1.)), rnd(i + 1.), f.x), f.y);
+}
+
+fn slash(p: vec2f) -> f32 {
+    let q = abs(p - vec2f(0., -.150)) - vec2f(u.A / 1.14, .79);
+    return min(max(q.x, q.y), 0.) + length(max(q, vec2f(0.)));
+}
+
+fn sunColor() -> vec3f {
+    return vec3f(3.55, 3.42, 3.18) * mix(1., .33, u.gale * u.gale);
+}
+
+// Shared by the sea haze, metallic reflections and the skyline.
+fn edge(d: vec2f) -> vec3f {
+    let facing = saturate(dot(d, normalize(u.S.xy)) * inverseSqrt(max(dot(d, d), 1e-6)));
+    let haze = mix(vec3f(.68, .92, 1.21), vec3f(1.35, 1.52, 1.67), pow(facing, 6.));
+    return haze * mix(1., .29, u.gale * u.gale);
+}
+
+// Bake once. The weather, shadow and reflection passes all follow the
+// same periodic columns. Convective cells grow around the nearest seed.
+@group(0) @binding(20) var weatherMap: texture_2d<f32>;
+const bankHeight = 920.;
+const bankTop = 1.68;
+const bankScale = .046;
+const baseSlope = 2.7;
+const earthRadius = 6371000.;
+
+fn cloudBillow(uv: vec2f, count: f32) -> f32 {
+    let p = uv*count;
+    let base = floor(p);
+    var square = .64;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let cell = vec2f(f32(x),f32(y));
+            let seed = .09+.82*foamHash(base+cell,count,29.);
+            let v = cell+seed-fract(p);
+            square = min(square,dot(v,v));
+        }
+    }
+    return 1.-square/.64;
+}
+
+@fragment fn weather(q: Quad) -> @location(0) vec4f {
+    let uv = q.v;
+    let drift = vec2f(foamSoft(uv,9.),foamSoft(uv+.32,9.))-.5;
+    let p = uv+drift*.026;
+    let ridge = foamSoft(p,6.)*.39+foamSoft(p,13.)*.35+foamSoft(p,25.)*.26;
+    let fray = foamSoft(uv,142.)*.49+foamSoft(uv,267.)*.32+foamSoft(uv,479.)*.19;
+    let warp = p+.005*vec2f(fray-.5,foamSoft(uv,79.)-.5);
+    // Height of a hemisphere, not the squared radius of its footprint.
+    let tower = sqrt(cloudBillow(warp,37.));
+    let tuft = .62*cloudBillow(warp,83.)+.38*foamSoft(p,157.);
+    // Signed height above the condensation level. The wettest parts
+    // of a bank build taller towers above neighbouring low cumuli.
+    // Negative heights can still fill in during a squall.
+    let lift = .16*smoothstep(.56,.74,ridge);
+    let top = 2.63*(ridge-.526)+lift+.65*(tower-.76)+.35*(tuft-.57);
+    // Convert the gradient from tile units to metres before taking
+    // the normal. Both dimensions use bankHeight as their length unit.
+    let slope = vec2f(dpdx(top),dpdy(top))/vec2f(dpdx(uv.x),dpdy(uv.y));
+    let normal = normalize(vec3f(-slope*((bankTop-1.)*bankScale),1.));
+    let detail = .62*fray+.38*tuft;
+    return vec4f(.36+.56*top,detail,.5+.5*normal.xy);
+}
+
+// A common condensation level gives neighbouring cumuli a level base.
+// The depth of the humid layer controls how far their tops can rise.
+// A cone towards the sun sees only this low-frequency envelope.
+fn cloudEnvelope(q: vec4f, h: f32, storm: f32) -> f32 {
+    let top = (q.r-.36)/.56+storm*.48-h;
+    let floorGap = (h-.061)*baseSlope+.14*(q.g-.53);
+    return min(top,floorGap);
+}
+
+fn densityAt(q: vec4f, p: vec2f, h: f32, storm: f32, lod: f32, dh: f32) -> f32 {
+    let gap = cloudEnvelope(q,h,storm);
+    // Filter both across the footprint and along the segment. The
+    // base crosses 2.7 density units per unit height. A transition
+    // narrower than a segment reveals the separate distance shells.
+    let slope = mix(baseSlope,1.,smoothstep(.07,.21,h));
+    let width = max(filter_width(lod,.060,.026),.72*dh*slope);
+    let ceiling = 1.-smoothstep(.89,1.,h);
+    // The secondary field cannot move a sample by more than .20.
+    // Cells wholly inside or outside the cloud need no second fetch.
+    if abs(gap)>width+.20 { return select(0.,ceiling,gap>0.); }
+    // Keep the folds smaller than the lobes and the shear within a
+    // single lobe. Integer coefficients preserve both tile seams.
+    let xy = vec2f(2.*p.x-p.y,p.x+2.*p.y)+h*vec2f(.009,-.012);
+    // The rotated second section stretches lengths by sqrt(5).
+    let curl = textureSampleLevel(weatherMap,tileSampler,xy,lod+1.161);
+    let erosion = .25*(curl.g-.53)+.12*(q.g-.53);
+    return smoothstep(-width,width,gap+erosion)*ceiling;
+}
+
+fn cloudOcclusion(p: vec2f, h: f32, storm: f32, lod: f32) -> f32 {
+    if h>=1. { return 0.; }
+    let q = textureSampleLevel(weatherMap,tileSampler,p,lod);
+    let gap = cloudEnvelope(q,h,storm);
+    return smoothstep(-.105,.105,gap)*(1.-smoothstep(.89,1.,h));
+}
+
+// All rays share the same slanted cloud columns. The sea plane is the
+// reference for the low-resolution map of transmitted direct sunlight.
+const shear = vec2f(.004,.002);
+fn weatherOrigin() -> vec2f {
+    return vec2f(.12,.15)+.00125*u.time*vec2f(.61,-.82)+u.run*(bankScale/bankHeight);
+}
+// Positive ray intersections with concentric shells in units of cloud
+// base height. Rationalise the small root for rays near the zenith.
+// Even at sea level a horizontal ray reaches the base about 108 km out.
+fn cloudShell(e: f32) -> vec2f {
+    let h = vec2f(1.,bankTop);
+    let scale = bankHeight/earthRadius;
+    let rise = h*(2.+h*scale);
+    return rise/(sqrt(e*e+rise*scale)+e);
+}
+fn cloudStep(dir: vec2f, distance: vec2f) -> vec2f {
+    return dir*(bankScale*(distance.y-distance.x))+shear;
+}
+@fragment fn sunlight(q: Quad) -> @location(0) vec4f {
+    let distance = cloudShell(u.S.z);
+    let slope = u.S.xy*(bankScale*distance.x);
+    let stepXY = cloudStep(u.S.xy,distance);
+    let axis = q.v*2.-1.;
+    let offset = vec2f(compress_distance(axis.x,-shadowCompression),compress_distance(axis.y,-shadowCompression));
+    let origin = weatherOrigin()+slope+offset*(shadowRadius*bankScale/bankHeight);
+    // Widen the filter with the projected area of one shadow texel.
+    // Otherwise the far corners sparkle as small clouds cross them.
+    let span = vec2f(dpdx(origin.x),dpdy(origin.y))*vec2f(textureDimensions(weatherMap));
+    let lod = max(1.2,.5*log2(abs(span.x*span.y)));
+    let storm = smoothstep(.54,1.,u.gale);
+    var mass = 0.;
+    for (var j=0; j<8; j++) {
+        let h = (f32(j)+.5)*.125;
+        let point = origin+h*stepXY;
+        let column = textureSampleLevel(weatherMap,tileSampler,point,lod);
+        mass += densityAt(column,point,h,storm,lod,.125);
+    }
+    let beam = transmittance(mass*(.4275/(u.S.z+.19)));
+    return vec4f(beam,0.,0.,1.);
+}
+@group(0) @binding(21) var sunMap: texture_2d<f32>;
+fn sunTransmission(p: vec3f) -> f32 {
+    let axis = (p.xy-p.z*u.S.xy/max(.25,u.S.z))/shadowRadius;
+    let uv = .5+.5*vec2f(compress_distance(axis.x,shadowCompression),compress_distance(axis.y,shadowCompression));
+    let beam = textureSampleLevel(sunMap,smoothSampler,saturate(uv),0.).r;
+    return mix(.28,1.,beam);
+}
+fn sunAt(p: vec3f) -> vec3f {
+    return sunColor()*sunTransmission(p);
+}
+
+fn sky(d: vec3f, fine: f32) -> vec3f {
+    let e = max(d.z, 0.);
+    let s = saturate(dot(d, u.S));
+    let storm = smoothstep(.54, 1., u.gale);
+    // A grazing ray above the apparent horizon travels through more
+    // sunlit air than one ending at sea level. Resolve the transition
+    // over one pixel at the tangent to the same sphere as the clouds.
+    // Spray obscures that contrast in a squall.
+    let dip = sqrt(max(0.,u.eye.z)*(2./earthRadius));
+    let pixel = u.T/max(1.,u.view.y);
+    let visible = smoothstep(-pixel,pixel,d.z+dip);
+    let path = mix(.93,mix(1.48,1.,storm),visible);
+    let haze = exp(-e*mix(35.,9.,storm));
+    let blue = mix(vec3f(.021,.155,.52),vec3f(.045,.095,.19),storm);
+    var air = mix(blue, edge(d.xy)*path, haze);
+    air += vec3f(.038,.062,.11)*(1.-haze)*(1.-e)*(1.-storm);
+    air += vec3f(.64,.72,.81)*pow(s,22.)*(1.-.83*storm);
+
+    let drift = .00125*u.time*vec2f(.61,-.82);
+    let veil = textureSampleLevel(weatherMap,tileSampler,d.xy*vec2f(.11,.49)/(e+.19)+drift*.45,1.);
+    let wisps = smoothstep(.46,.81,dot(veil.rg,vec2f(.68,.32)));
+    air += vec3f(.085,.11,.14)*wisps*smoothstep(.04,.36,e)*(1.-storm);
+    var trans = 1.;
+    var scatter = vec3f(0.);
+    let distance = cloudShell(e);
+    if e>.005 {
+        let origin = d.xy*(bankScale*distance.x)+weatherOrigin();
+        let stepXY = cloudStep(d.xy,distance);
+        let lightXY = cloudStep(u.S.xy,cloudShell(u.S.z));
+        // The forward lobe supplies the sunward rim. Diffuse return
+        // from the cloud interior is much less directional.
+        let cosine = dot(d,u.S);
+        let phase = .79*henyey_greenstein(cosine,.58)+.21*henyey_greenstein(cosine,-.20);
+        let light = mix(vec3f(2.72,2.58,2.39),vec3f(.32,.37,.43),storm);
+        let beam = light*(.45+.29*phase);
+        // Intersect the cloud layer with logarithmically spaced shells
+        // around the observer. At grazing angles, adjacent rays now see
+        // the same column at different heights. Sampling at fixed
+        // altitudes would repeat that column in horizontal streaks.
+        // The layer's far/near ratio never exceeds bankTop. Reserve
+        // one extra cell for the two partially covered boundaries.
+        let steps = select(8,14,fine>.5);
+        let interval = log2(bankTop)/f32(steps-1);
+        let growth = exp2(interval);
+        var next = exp2(floor(log2(distance.x)/interval)*interval);
+        let inverseDepth = 1./(distance.y-distance.x);
+        let tau = min(16.,3.64/(e+.19))*inverseDepth;
+        // The ray integrates along its projected path. Keep a narrower
+        // filter across it, or the sidelit folds smear into one another.
+        let texels = vec2f(textureDimensions(weatherMap));
+        let span = length(stepXY*texels)/f32(steps);
+        // Beyond the point where a segment spans a whole tuft, resolve
+        // banks instead of repeating individual highlights on the horizon.
+        let footprint = span*mix(.17,.55,smoothstep(12.,34.,span));
+        let lod = max(1.-fine,log2(max(1.,footprint)));
+        for(var j=0; j<steps; j++) {
+            let lo = max(distance.x,next);
+            next *= growth;
+            let hi = min(distance.y,next);
+            if lo>=distance.y { break; }
+            if hi<=lo { continue; }
+            let h = (.5*(lo+hi)-distance.x)*inverseDepth;
+            let point = origin+h*stepXY;
+            let column = textureSampleLevel(weatherMap,tileSampler,point,lod);
+            let density = densityAt(column,point,h,storm,lod,(hi-lo)*inverseDepth);
+            if density<.003 { continue; }
+            // Aperture grows with the distance travelled towards the
+            // sun, independently of the view ray's slant through the bank.
+            let shadow = cloudOcclusion(point+.071*lightXY,h+.071,storm,.57*lod+.36)*1.49
+                       + cloudOcclusion(point+.27*lightXY,h+.27,storm,.57*lod+1.76)*2.23;
+            // Broadside light grazes the flanks of each cell. Near
+            // the base the observer mainly sees its shaded underside.
+            let slope = column.ba*2.-1.;
+            let normal = vec3f(slope,sqrt(saturate(1.-dot(slope,slope))));
+            let incidence = saturate(dot(normal,u.S));
+            let facing = mix(.19,.31+.92*incidence,smoothstep(.035,.27,h));
+            let direct = transmittance(shadow)*facing;
+            // A second, wider scattering order reaches behind the lit
+            // edge. Preserve the cooler ambient sky in the deep core.
+            let diffuse = transmittance(.33*shadow);
+            let fill = mix(vec3f(.043,.080,.146),vec3f(.34,.51,.71),h*h)*(1.-storm*.78);
+            let returned = light*((.12+.14*h)*diffuse);
+            let lit = fill+beam*direct+returned+u.flash*vec3f(.65,.75,1.);
+            let through = transmittance(density*tau*(hi-lo));
+            scatter += trans*(1.-through)*lit;
+            trans *= through;
+            if trans<.012 { break; }
+        }
+    }
+    // Approximate the atmosphere to the layer midpoint. Far banks lose
+    // contrast first as more air lies between them and the observer.
+    let depth = smoothstep(.005,.016,e)*transmittance((.031+.043*storm)*dot(distance,vec2f(.5)));
+    var k = mix(air,scatter+trans*air,depth);
+    let glare = mix(1.,trans,depth);
+    k += vec3f(1.43,1.37,1.24)*pow(s,315.)*glare;
+    k += sunColor()*smoothstep(.99996,.99999,s)*4.5*fine*glare;
+    return k+vec3f(.13,.16,.19)*u.flash;
+}
+
+fn tone(k: vec3f) -> vec3f {
+    let rgb = mat3x3f(.842479, .0423282, .0423757, .0784336, .8784686, .0784336,
+                     .0792237, .0791661, .879143) * (k * 1.55);
+    let t = saturate((log2(max(rgb, vec3f(1e-10))) + 12.47393) / 16.5);
+    let a = t * t;
+    let b = a * a;
+    let curve = 15.5 * b * a - 40.14 * b * t + 31.96 * b - 6.868 * a * t + .4298 * a + .1191 * t - .00232;
+    let c = pow(max(curve, vec3f(0.)), vec3f(1.22));
+    let l = dot(c, vec3f(.2126, .7152, .0722));
+    return saturate(mat3x3f(1.196879, -.05289685, -.05297163, -.09802088, 1.15190313,
+                            -.09804345, -.09902974, -.09896118, 1.15107367) * (l + (c - l) * 1.32));
+}
+
+@fragment fn dome(pixel: Quad) -> @location(0) vec4f {
+    let a = (pixel.v.x - .5) * 6.2831853;
+    let z = pixel.v.y * pixel.v.y;
+    let d = vec3f(vec2f(cos(a), sin(a)) * sqrt(1. - z * z), z);
+    return vec4f(sky(d, 0.), 1.);
+}
+
+// Invert the dome projection for both the water and the ship. The
+// longitude wraps, and the horizon occupies the first row of texels.
+@group(0) @binding(9) var domeTex: texture_2d<f32>;
+@group(0) @binding(14) var horizonSampler: sampler;
+
+fn domeColor(ray: vec3f, mip: f32) -> vec3f {
+    let longitude = atan2(ray.y, select(ray.x,1.,all(ray.xy==vec2f(0.))));
+    let uv = vec2f(longitude / 6.2831853 + .5, sqrt(saturate(ray.z)));
+    return textureSampleLevel(domeTex, horizonSampler, uv, mip).rgb;
+}
+
+@fragment fn heaven(pixel: Quad) -> @location(0) vec4f {
+    let p = (pixel.v * 2. - 1.) * vec2f(u.A, 1.);
+    if slash(p) > .05 { discard; }
+    let d = normalize(u.F + (p.x * u.Q + p.y * u.U) * u.T);
+    return vec4f(tone(sky(d, 1.)), 1.);
+}
+
+// Linear segments at four scales. Return displacement and slope together,
+// so the core keeps its width on a slant. Every scale starts at zero.
+fn leader(h: f32, seed: f32) -> vec2f {
+    let rates = vec4f(3.7, 12., 43., 153.);
+    let step = max(0.,h)*rates;
+    let k = floor(step);
+    let key = seed+vec4f(.61,3.17,7.91,1.42);
+    let a = fract((key+k)*.1031);
+    let b = fract((key+k+1.)*.1031);
+    let l = select(fract(a*(a+33.33)*31.71),vec4f(.5),k==vec4f(0.));
+    let r = fract(b*(b+33.33)*31.71);
+    let gain = vec4f(.26,.132,.047,.016);
+    return vec2f(dot(gain,mix(l,r,fract(step))-.5), dot(gain*rates,r-l));
+}
+
+fn leaderDistance(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+    let v = b-a;
+    let diff = p-a-v*saturate(dot(p-a,v)/dot(v,v));
+    return dot(diff,diff);
+}
+
+fn leaderPoint(y: f32, seed: f32, lean: f32) -> vec2f {
+    return vec2f(leader(y,seed).x+lean*y,y);
+}
+
+// Final additive pass. The camera basis matches Deck.pointer, including
+// its positive-up y. Never displace the point where the channel touches.
+@fragment fn lightning(pixel: Quad) -> @location(0) vec4f {
+    let bolt = u.bolt;
+    if bolt.w<=0. { discard; }
+    let p = (pixel.v*2.-1.)*vec2f(u.A,1.)-u.bolt_tip;
+    if abs(p.x)>.67 || p.y< -.14 { discard; }
+    let unit = 2./max(1.,u.view.y);
+    let seed = 71.*rnd(floor(bolt.xy*200.)+bolt.z);
+    let lean = .23*(rnd(vec2f(seed,9.))-.5);
+    // Measure distance to finite segments, including either neighbour.
+    // Extending the tangent at each kink would draw horizontal streaks.
+    let gap = 1./128.;
+    let h = max(0.,floor(p.y/gap)-1.)*gap;
+    var a = leaderPoint(h,seed,lean);
+    var d2 = dot(p,p);
+    for(var j=1; j<=3; j++) {
+        let b = leaderPoint(h+gap*f32(j),seed,lean);
+        d2 = min(d2,leaderDistance(p,a,b));
+        a = b;
+    }
+    let width = max(.0025,unit*.82);
+    let main = 1./(1.+d2/(width*width));
+    // One steady, faint marker for reduced motion. No pulse or flare.
+    if bolt.z<=0. { return vec4f(vec3f(.18,.23,.32)*main*bolt.w,0.); }
+    let glow = exp(-sqrt(d2)*64.);
+    var twigs = 0.;
+    for(var i=0; i<6; i++) {
+        let j = f32(i);
+        let u0 = rnd(vec2f(seed+2.,j));
+        let join = max(gap,round((.16+.138*j+.076*u0)*(1.-bolt.y)/gap)*gap);
+        let lengthY = min(.19+.33*u0,join*.89);
+        let down = join-p.y;
+        if down<0. || down>lengthY { continue; }
+        let root = leader(join,seed).x+lean*join;
+        let slope = select(-1.,1.,i%2==0)*(.73+.63*rnd(vec2f(seed,j+7.)));
+        let d = p.x-root-down*slope;
+        if abs(d)>.16 { continue; }
+        let curve = leader(2.*down,seed+13.71+7.53*j);
+        let fade = 1.-smoothstep(.28,1.,down/lengthY);
+        let tilt = clamp(slope+.92*curve.y,-1.9,1.9);
+        let r = (d-.46*curve.x)/(.65*width);
+        twigs += fade/(1.+r*r/(1.+tilt*tilt));
+    }
+    // A short-lived ionized core and a wider, slower-decaying corona.
+    // Geometry is frozen across the discharge, including during a pause.
+    let hot = bolt.w*bolt.w;
+    let touch = exp(-dot(p,p)/.004);
+    let core = vec3f(1.55,1.73,1.95)*(main+.55*twigs)*bolt.w;
+    let aura = vec3f(.38,.56,1.)*(glow*.58+touch*.78)*hot;
+    return vec4f(core+aura,0.);
+}
+"#;

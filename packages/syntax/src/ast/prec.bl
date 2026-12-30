@@ -1,0 +1,133 @@
+//! Precedence of expressions. The questions about an expression where it stands are answered on
+//! its view (`view/prec.bl`); what is here holds for both forms.
+
+use crate::{
+    SyntaxNode,
+    ast::{self, BinaryOp, Expr},
+    view,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub enum ExprPrecedence {
+    // return, break, continue, yield, yeet, become (with or without value)
+    Jump,
+    // = += -= *= /= %= &= |= ^= <<= >>=
+    Assign,
+    // .. ..=
+    Range,
+    // ||
+    LOr,
+    // &&
+    LAnd,
+    // == != < > <= >=
+    Compare,
+    // ?:
+    Coalesce,
+    // |
+    BitOr,
+    // ^
+    BitXor,
+    // &
+    BitAnd,
+    // << >>
+    Shift,
+    // + -
+    Sum,
+    // * / %
+    Product,
+    // as
+    Cast,
+    // unary - * ! & &mut
+    Prefix,
+    // function calls, array indexing, field expressions, method calls
+    Postfix,
+    // paths, loops,
+    Unambiguous,
+}
+
+impl ExprPrecedence {
+    pub fn needs_parentheses_in(self, other: ExprPrecedence) -> bool {
+        match other {
+            ExprPrecedence::Unambiguous => false,
+            // postfix ops have higher precedence than any other operator, so we need to wrap
+            // any inner expression that is below
+            ExprPrecedence::Postfix => self < ExprPrecedence::Postfix,
+            // We need to wrap all binary like things, thats everything below prefix except for
+            // jumps (as those are prefix operations as well)
+            ExprPrecedence::Prefix => ExprPrecedence::Jump < self && self < ExprPrecedence::Prefix,
+            ExprPrecedence::Jump | ExprPrecedence::Assign | ExprPrecedence::Range | ExprPrecedence::LOr
+            | ExprPrecedence::LAnd | ExprPrecedence::Compare | ExprPrecedence::Coalesce | ExprPrecedence::BitOr
+            | ExprPrecedence::BitXor | ExprPrecedence::BitAnd | ExprPrecedence::Shift | ExprPrecedence::Sum
+            | ExprPrecedence::Product | ExprPrecedence::Cast => self <= other,
+        }
+    }
+}
+
+#[derive(PartialEq, Debug)]
+pub enum Fixity {
+    /// The operator is left-associative
+    Left,
+    /// The operator is right-associative
+    Right,
+    /// The operator is not associative
+    None,
+}
+
+pub(crate) const COMPARISON: (ExprPrecedence, (u8, u8)) = (ExprPrecedence::Compare, (13, 13));
+
+// A single row per binary operator keeps its precedence and Pratt powers in sync.
+pub(crate) fn binary_precedence(op: Option<BinaryOp>) -> (ExprPrecedence, (u8, u8)) {
+    use ExprPrecedence as P;
+    use ast::{
+        ArithOp::{Add, BitAnd, BitOr, BitXor, Div, Mul, Rem, Shl, Shr, Sub},
+        BinaryOp::{ArithOp, Assignment, CmpOp, Coalesce, LogicOp},
+        LogicOp::{And, Or},
+    };
+
+    match op {
+        None => (P::Unambiguous, (0, 0)),
+        Some(Assignment { .. }) => (P::Assign, (4, 3)),
+        Some(LogicOp(Or)) => (P::LOr, (9, 10)),
+        Some(LogicOp(And)) => (P::LAnd, (11, 12)),
+        Some(CmpOp(_)) => COMPARISON,
+        Some(Coalesce) => (P::Coalesce, (16, 15)),
+        Some(ArithOp(BitOr)) => (P::BitOr, (17, 18)),
+        Some(ArithOp(BitXor)) => (P::BitXor, (19, 20)),
+        Some(ArithOp(BitAnd)) => (P::BitAnd, (21, 22)),
+        Some(ArithOp(Shl | Shr)) => (P::Shift, (23, 24)),
+        Some(ArithOp(Add | Sub)) => (P::Sum, (25, 26)),
+        Some(ArithOp(Mul | Div | Rem)) => (P::Product, (27, 28)),
+    }
+}
+
+pub fn precedence(expr: &ast::Expr) -> ExprPrecedence {
+    expr.precedence()
+}
+
+impl Expr {
+    pub fn precedence(&self) -> ExprPrecedence {
+        view::of(self).precedence()
+    }
+
+    /// Returns true if self is one of `return`, `break`, `continue` or `yield` with **no associated value**.
+    pub fn is_ret_like_with_no_value(&self) -> bool {
+        view::of(self).is_ret_like_with_no_value()
+    }
+
+    /// Returns `true` if `self` would need to be wrapped in parentheses given that its parent is `parent`.
+    pub fn needs_parens_in(&self, parent: &SyntaxNode) -> bool {
+        view::of(self).needs_parens_in(parent.as_view())
+    }
+
+    /// Returns `true` if `self` would need to be wrapped in parentheses if it replaces `place_of`
+    /// given that `place_of`'s parent is `parent`.
+    pub fn needs_parens_in_place_of(&self, parent: &SyntaxNode, place_of: &SyntaxNode) -> bool {
+        view::of(self).needs_parens_in_place_of(parent.as_view(), place_of.as_view())
+    }
+}
+
+impl ast::Type {
+    pub fn needs_parens_in(&self, parent: &SyntaxNode) -> bool {
+        view::of(self).needs_parens_in(parent.as_view())
+    }
+}

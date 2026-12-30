@@ -1,0 +1,37 @@
+//! Host conversions shared by the GPU examples.
+
+use blaze_int::Int as _;
+
+#[track_caller]
+pub fn u32_from_usize(value: usize) -> u32 {
+    match u32::try_from(value) {
+        Ok(n) => n,
+        Err(error) => panic!("GPU dimension or index {value} exceeds u32: {error}"),
+    }
+}
+
+pub fn f64_from_u64(value: u64) -> f64 {
+    value.round_to()
+}
+
+pub fn f64_from_usize(value: usize) -> f64 {
+    value.round_to()
+}
+
+pub fn f32_from_usize(value: usize) -> f32 {
+    value.round_to()
+}
+
+/// Truncate toward zero, saturating at both endpoints and mapping NaN to zero.
+pub fn u64_from_f64(value: f64) -> u64 {
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    if exponent >= 64 {
+        return u64::MAX;
+    }
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    if exponent >= 52 { significand << (exponent - 52) } else { significand >> (52 - exponent) }
+}

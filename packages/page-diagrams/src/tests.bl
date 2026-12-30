@@ -1,0 +1,386 @@
+use super::*;
+
+fn frame(state: &mut State, id: u32, t: f64) -> std::string::String {
+    let mut out = std::string::String::new();
+    draw(mut out, mut *state, id, t, false).unwrap();
+    assert!(out.len() < 262144);
+    assert!(!out.contains("NaN"));
+    out
+}
+
+#[test]
+fn the_permission_clause_keeps_its_guide_link_while_switches_change() {
+    let mut state = new();
+    for grants in 0..16 {
+        state.grants = grants;
+        let html = frame(mut state, 30, 1.0);
+        let guide = r#"<a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a>"#;
+        assert_eq!(html.matches(guide).count(), (grants != 0) as usize);
+    }
+}
+
+#[test]
+fn permission_text_and_switches_change_together() {
+    let mut state = new();
+    let s = frame(mut state, 30, 0.0);
+    assert_eq!(s.matches(">allowed<").count(), 1);
+    control(mut state, 152, 0, 0.0);
+    pointer(mut state, 30, 1, 0.875, 0.5, 5.0, 0.1);
+    let s = frame(mut state, 30, 0.2);
+    assert_eq!(s.matches(">allowed<").count(), 3);
+    assert!(s.contains("stream microphone audio"));
+    assert!(s.contains("photos") && s.contains("Net") && s.contains("Mic"));
+    assert!(!s.contains("home<span"));
+}
+
+#[test]
+fn race_can_be_restarted() {
+    let mut state = new();
+    assert_eq!(frame(mut state, 31, 55.0).matches(">building<").count(), 2);
+    let result = frame(mut state, 31, 58.1);
+    assert!(result.contains("1.1 s") && result.contains("2.0 s"));
+    control(mut state, 154, 0, 59.0);
+    assert!(frame(mut state, 31, 60.0).contains(">running<"));
+}
+
+#[test]
+fn a_mask_can_reach_only_its_subsets() {
+    let mut state = new();
+    for m in 1..=23 {
+        control(mut state, 155, m, 0.0);
+        let text = frame(mut state, 32, 0.0);
+        assert_eq!(text.contains("out of bounds"), m >= 16);
+        let count = state.scene.count;
+        let begin = scene::HEADER;
+        let pieces = state.scene.data[begin..begin + 12 * (count - 1)].as_chunks::<12>().0.iter();
+        assert_eq!(pieces.filter(|p| p[8] < 0.5 || p[11] > 0.0).count(), 1usize << m.count_ones());
+    }
+}
+
+#[test]
+fn storage_order_preserves_every_field() {
+    let mut state = new();
+    let columns = frame(mut state, 33, 0.0);
+    assert_eq!(state.scene.count, 168);
+    control(mut state, 156, 1, 0.01);
+    let rows = frame(mut state, 33, 0.3);
+    assert!(columns.contains("32 bytes") && rows.contains("56 bytes"));
+    assert_eq!(state.scene.count, 168);
+}
+
+#[test]
+fn live_counts_the_rule_seen_by_each_frame() {
+    let mut s = new();
+    frame(mut s, 34, 0.0);
+    for g in [960, 940, 920, 900, 880] {
+        control(mut s, 157, g, 0.01);
+    }
+    assert!(active(s, 34, 0.01));
+    assert!(frame(mut s, 34, 0.016).contains("1 edit · 0 restarts"));
+    // Reverse one slider adjustment and toggle a line twice before repainting.
+    for (id, n) in [(158, 100), (158, 95), (159, 0), (159, 0)] {
+        control(mut s, id, n, 0.02);
+    }
+    assert!(frame(mut s, 34, 0.032).contains("1 edit · 0 restarts"));
+    control(mut s, 158, 100, 0.04);
+    assert!(frame(mut s, 34, 0.048).contains("2 edits · 0 restarts"));
+    control(mut s, 159, 0, 0.05);
+    assert!(frame(mut s, 34, 0.064).contains("3 edits · 0 restarts"));
+}
+
+#[test]
+fn reduced_live_ball_sleeps_between_clock_updates_and_wakes_at_the_press() {
+    let mut s = new();
+    let mut out = std::string::String::new();
+    draw(mut out, mut s, 34, 2.0, true).unwrap();
+    assert!(out.contains("class=\"ball\""));
+    let (x, y) = (s.live.x, s.live.y);
+    assert!(!active(s, 34, 2.999));
+    assert!(active(s, 34, 3.0));
+    out.clear();
+    draw(mut out, mut s, 34, 3.0, true).unwrap();
+    assert!(out.contains("Running for 1 s"));
+    assert!(!out.contains("class=\"ball\""));
+    assert_eq!((x, y), (s.live.x, s.live.y));
+    assert!(!active(s, 34, 3.8));
+    pointer(mut s, 34, 1, 0.5, 0.5, 3.0, 3.80);
+    assert!(active(s, 34, 3.81));
+    draw(mut out, mut s, 34, 3.81, true).unwrap();
+    assert!((s.live.x - x - 0.42 * 0.01).abs() < 1e-9);
+    assert!(s.live.y > y);
+    leave(mut s, 34);
+    out.clear();
+    draw(mut out, mut s, 34, 42.0, true).unwrap();
+    assert!(out.contains("Running for 1 s"));
+}
+
+#[test]
+fn live_edits_preserve_position_and_velocity() {
+    let mut state = new();
+    frame(mut state, 34, 2.0);
+    pointer(mut state, 34, 1, 0.0, 0.0, 3.0, 2.0);
+    frame(mut state, 34, 2.05);
+    let y = state.live.y;
+    let v = state.live.v;
+    control(mut state, 157, 600, 2.05);
+    assert!(frame(mut state, 34, 2.05).contains("1 edit · 0 restarts"));
+    assert_eq!(y, state.live.y);
+    assert_eq!(v, state.live.v);
+}
+
+#[test]
+fn playback_can_seek_in_either_direction() {
+    let mut state = new();
+    let original = frame(mut state, 35, 1.0);
+    control(mut state, 161, 0, 2.0);
+    assert!(frame(mut state, 35, 2.0).contains("0.00 s · (0.0600, 0.9000)"));
+    control(mut state, 161, 800, 3.0);
+    assert!(frame(mut state, 35, 3.0).contains("8.00 s"));
+    control(mut state, 161, 320, 4.0);
+    assert_eq!(frame(mut state, 35, 4.0), original);
+}
+
+#[test]
+fn keys_ignore_the_margin_and_finish_their_arc_before_the_next_press() {
+    let mut s = new();
+    pointer(mut s, 32, 1, 0.04, 0.5, 10.0, 1.0);
+    assert_eq!(s.to, 5);
+    pointer(mut s, 32, 1, 0.5, 0.5, 10.0, 1.1);
+    assert_eq!(s.to, 12);
+    pointer(mut s, 32, 1, 0.55, 0.5, 10.0, 1.2);
+    assert_eq!(s.to, 12);
+    pointer(mut s, 32, 1, 0.55, 0.5, 10.0, 1.5);
+    assert_eq!(s.to, 13);
+}
+
+#[test]
+fn permission_hit_area_is_in_stage_units() {
+    let mut s = new();
+    pointer(mut s, 30, 1, 0.222, 0.5, 2.5, 1.0);
+    assert_eq!(s.grants, 0);
+    pointer(mut s, 30, 1, 0.19, 0.5, 7.0, 2.0);
+    assert_eq!(s.grants, 0);
+}
+
+#[test]
+fn block_pipeline_draws_the_instanced_mesh_and_filters_shadow_depth() {
+    let mut s = new();
+    let module = frame(mut s, 857, 0.0);
+    for entry in ["fromSun", "paper", "surface"] {
+        assert!(module.contains(&std::format!("@vertex fn {entry}(")));
+    }
+    assert_eq!(module.matches("@fragment fn ").count(), 2);
+    assert!(module.contains("texture_depth_2d") && module.contains("sampler_comparison"));
+    assert!(module.contains("textureSampleCompareLevel"));
+    for (i, (width, name)) in light::VERTEX.iter().chain(light::INSTANCE.iter()).enumerate() {
+        assert!(module.contains(&std::format!("@location({i}) {name}: vec{width}f,")));
+    }
+}
+
+#[test]
+fn camera_and_mesh_fit_the_host() {
+    let mut s = new();
+    let mesh = frame(mut s, 856, 0.0);
+    let (vertices, indices) = mesh
+        .strip_prefix(r#"{"shadow":2048,"paper":3,"vertex":[3,3],"instance":[3,3,2,4],"vertices":["#)
+        .unwrap()
+        .strip_suffix("]}")
+        .unwrap()
+        .split_once(r#"],"indices":["#)
+        .unwrap();
+    assert_eq!(vertices.split(',').count(), 6 * 12 * 12 * 6);
+    assert_eq!(indices.split(',').count(), 6 * 11 * 11 * 6);
+    assert!(indices.split(',').all(|i| i.parse::<usize>().unwrap() < 6 * 12 * 12));
+    for (id, count) in [(30, 36), (31, 10), (32, 17), (33, 168)] {
+        stage(mut s, id, page_cad::canvas(300, 100, 3.0), 850.0, 100.0, 900.0, true, true, true);
+        let captions = frame(mut s, id, 2.0);
+        assert!(captions.starts_with("<template "));
+        let scene = &s.scene;
+        assert_eq!(scene.data[0], 3.0);
+        assert_eq!(scene.data[1], 2.7);
+        assert_eq!(scene.data[5], 1.0);
+        assert_eq!(scene.data[6], count as f32);
+        assert_eq!(&scene.data[8..10], &[600.0, 200.0]);
+        assert_eq!(scene.count, count);
+        assert!(scene.data.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn race_waits_for_the_viewport_and_resets_after_leaving() {
+    let mut s = new();
+    let viewport = page_cad::canvas(300, 100, 1.0);
+    stage(mut s, 31, viewport, 850.0, 100.0, 900.0, false, false, true);
+    frame(mut s, 31, 1.0);
+    assert!(s.race < 0.0);
+    stage(mut s, 31, viewport, 400.0, 100.0, 900.0, false, false, false);
+    assert_eq!(frame(mut s, 31, 15.0).matches(">building<").count(), 2);
+    assert!(frame(mut s, 31, 18.0).contains("2.0 s"));
+    stage(mut s, 31, viewport, 400.0, 100.0, 900.0, false, false, true);
+    assert_eq!(frame(mut s, 31, 20.0).matches(">building<").count(), 2);
+}
+
+#[test]
+fn key_sinks_and_lights_after_landing() {
+    let mut s = new();
+    pointer(mut s, 32, 1, 0.5, 0.5, 8.0, 1.0);
+    frame(mut s, 32, 1.15);
+    assert_eq!(s.press[12], 0.0);
+    frame(mut s, 32, 1.31);
+    assert!(s.press[12] > 0.9 && s.glow[12] > 0.9);
+    frame(mut s, 32, 1.41);
+    assert!(s.glow[12] < 0.7);
+}
+
+#[test]
+fn grants_emit_two_contacts_at_the_pressed_switch() {
+    let mut s = new();
+    assert_eq!(next_effect(mut s), None);
+    control(mut s, 152, 0, 1.0);
+    assert_eq!(next_effect(mut s), Some((5, 0.75, 1.5, 0.25, 0.0)));
+    assert_eq!(next_effect(mut s), Some((3, 0.3, 0.9, 0.25, 0.03)));
+    assert_eq!(next_effect(mut s), None);
+    pointer(mut s, 30, 1, 0.125, 0.5, 4.0, 2.0);
+    assert_eq!(next_effect(mut s), Some((5, 0.75, 1.8, -0.75, 0.0)));
+    assert_eq!(next_effect(mut s), Some((3, 0.3, 1.1, -0.75, 0.03)));
+    pointer(mut s, 30, 1, 0.25, 0.5, 4.0, 3.0);
+    assert_eq!(next_effect(mut s), None);
+}
+
+#[test]
+fn each_race_lane_opens_and_finishes_once_even_after_a_skipped_frame() {
+    let mut s = new();
+    let start = Some((3, 0.5, 1.0, -0.8, 0.0));
+    let fast = Some((4, 0.22, 0.5, 0.8, 0.0));
+    let slow = Some((4, 0.1, 0.8, 0.8, 0.0));
+    frame(mut s, 31, 0.0);
+    frame(mut s, 31, 0.149);
+    assert_eq!(next_effect(mut s), None);
+    frame(mut s, 31, 0.151);
+    assert_eq!(next_effect(mut s), start);
+    frame(mut s, 31, 1.5);
+    assert_eq!(next_effect(mut s), None);
+    frame(mut s, 31, 1.51);
+    assert_eq!(next_effect(mut s), start);
+    frame(mut s, 31, 1.66);
+    assert_eq!(next_effect(mut s), fast);
+    frame(mut s, 31, 3.0);
+    assert_eq!(next_effect(mut s), slow);
+    frame(mut s, 31, 3.1);
+    assert_eq!(next_effect(mut s), None);
+    pointer(mut s, 31, 1, 0.5, 0.5, 5.0, 4.0);
+    frame(mut s, 31, 7.1);
+    for event in [start, fast, start, slow, None] {
+        assert_eq!(next_effect(mut s), event);
+    }
+}
+
+#[test]
+fn reduced_motion_waits_for_a_request_before_running_the_race() {
+    let mut s = new();
+    stage(mut s, 31, page_cad::canvas(300, 100, 1.0), 400.0, 100.0, 900.0, false, true, true);
+    assert!(frame(mut s, 31, 0.0).contains("2.0 s"));
+    assert_eq!(next_effect(mut s), None);
+    assert!(!active(s, 31, 0.1));
+    pointer(mut s, 31, 1, 0.5, 0.5, 3.0, 0.2);
+    assert!(active(s, 31, 0.2));
+    control(mut s, 154, 0, 1.0);
+    assert!(active(s, 31, 1.1));
+    frame(mut s, 31, 1.2);
+    assert_eq!(next_effect(mut s), Some((3, 0.5, 1.0, -0.8, 0.0)));
+    assert!(!active(s, 31, 4.3));
+}
+
+#[test]
+fn proof_contacts_follow_the_ball_and_ignore_idle_motion() {
+    let mut s = new();
+    frame(mut s, 32, 0.0);
+    frame(mut s, 32, 0.31);
+    assert_eq!(next_effect(mut s), None);
+    pointer(mut s, 32, 1, 0.5, 0.5, 5.0, 1.0);
+    frame(mut s, 32, 1.29);
+    assert_eq!(next_effect(mut s), None);
+    pointer(mut s, 32, 3, 0.0, 0.0, 5.0, 1.3);
+    frame(mut s, 32, 1.31);
+    let (material, strength, size, x, delay) = next_effect(mut s).unwrap();
+    assert_eq!((material, strength, delay), (3, 0.34, 0.0));
+    assert!((size - 0.9).abs() < 1e-10);
+    assert!((x - 0.97 / 24.0).abs() < 1e-10);
+    frame(mut s, 32, 1.32);
+    assert_eq!(next_effect(mut s), None);
+    leave(mut s, 32);
+    assert!(!s.selected && !s.hovering);
+    control(mut s, 155, 16, 1.5);
+    pointer(mut s, 32, 1, 0.75, 0.5, 5.0, 1.6);
+    assert_eq!(next_effect(mut s), Some((2, 0.35, 1.2, 0.5, 0.0)));
+    pointer(mut s, 32, 1, 0.04, 0.5, 10.0, 1.7);
+    assert_eq!(next_effect(mut s), None);
+}
+
+#[test]
+fn live_contacts_use_incoming_speed_and_pause_when_out_of_view() {
+    let mut s = new();
+    frame(mut s, 34, 0.0);
+    s.live.y = 0.001;
+    s.live.v = -2.0;
+    frame(mut s, 34, 0.04);
+    assert_eq!(next_effect(mut s), None);
+    pointer(mut s, 34, 1, 0.5, 0.5, 3.0, 0.05);
+    assert_eq!(next_effect(mut s), Some((3, 0.4, 1.3, 0.0, 0.0)));
+    control(mut s, 157, 0, 0.05);
+    assert!(active(s, 34, 0.05));
+    s.live.y = 0.001;
+    s.live.v = -2.0;
+    frame(mut s, 34, 0.08);
+    assert_eq!(next_effect(mut s), Some((3, 0.44, 1.1, 0.0, 0.0)));
+    assert_eq!(s.live.remaining, 4.0);
+    leave(mut s, 34);
+    let remaining = s.live.remaining;
+    frame(mut s, 34, 10.0);
+    assert_eq!(remaining, s.live.remaining);
+    control(mut s, 160, 0, 10.0);
+    assert_eq!(next_effect(mut s), Some((5, 0.5, 1.2, 0.0, 0.0)));
+    s.live.y = 0.001;
+    s.live.v = -3.0;
+    frame(mut s, 34, 10.04);
+    assert_eq!(next_effect(mut s), None);
+    assert_eq!(s.live.v, 0.0);
+    for i in 1..=101 {
+        frame(mut s, 34, 10.04 + i as f64 * 0.04);
+    }
+    assert!(!active(s, 34, 14.1));
+}
+
+#[test]
+fn replay_scrubs_cross_floor_and_wall_ticks_once_in_either_direction() {
+    let mut s = new();
+    let hit = Some((3, 0.35, 1.0, 0.0, 0.0));
+    frame(mut s, 35, 0.0);
+    assert_eq!(next_effect(mut s), None);
+    // First floor and side hits are ticks 191 and 704. Tick 1560 is exactly 6.50 s.
+    for (t, event) in [
+        (0, hit),
+        (79, None),
+        (80, hit),
+        (79, hit),
+        (0, None),
+        (293, hit),
+        (294, hit),
+        (293, hit),
+        (294, hit),
+        (295, None),
+        (649, hit),
+        (650, hit),
+        (651, None),
+        (650, None),
+        (649, hit),
+        (800, hit),
+        (800, None),
+    ] {
+        control(mut s, 161, t, 0.0);
+        assert_eq!(next_effect(mut s), event);
+        assert_eq!(next_effect(mut s), None);
+    }
+    control(mut s, 156, 1, 0.0);
+    assert_eq!(next_effect(mut s), Some((5, 0.4, 1.2, 0.0, 0.0)));
+}

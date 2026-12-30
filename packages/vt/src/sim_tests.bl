@@ -1,0 +1,467 @@
+//! The terminal against the reference model (model.bl) over drawn streams, and the planted
+//! bugs (plant.bl) each caught by the invariant it breaks.
+//!
+//! After every operation: every cell (char and style) and every row's soft wrap of the
+//! scrollback and the screen, the cursor and its pending wrap, and the style refcounts (each
+//! interned style's count is the cells naming it plus the cursor's hold). At the end, maybe a
+//! resize: with DECAWM the soft-wrapped lines must come through the reflow whole; without, each
+//! row cut to the new width.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
+use core::fmt;
+
+use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
+
+use crate::model::{LineRow, MCell, MFg, MRow, MStyle, Model, Op, cut_rows, logical_lines};
+use crate::plant::VtPlant;
+use crate::style::Color;
+use crate::terminal::Terminal;
+use crate::test_support::{heap, opts};
+
+/// What the terminal got wrong against the model.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum VtBroken {
+    /// After operation `op`, the cell at `x` of row `row` (scrollback first) differs.
+    Cell { op: usize, row: usize, x: usize, want: MCell, got: MCell },
+    /// After operation `op`, row `row`'s (soft wrap, wrap continuation) differs.
+    Wrap { op: usize, row: usize, want: (bool, bool) },
+    /// After operation `op`, the scrollback holds `got` rows, not `want`.
+    Rows { op: usize, want: usize, got: usize },
+    /// After operation `op`, the cursor (x, y, pending wrap) differs.
+    Cursor { op: usize, want: (usize, usize, bool), got: (usize, usize, bool) },
+    /// Style `id` holds `refs` references, but `named` cells and the cursor name it.
+    StyleRefs { id: u16, refs: u32, named: u32 },
+    /// After the resize, line `line` differs.
+    Resized { reflow: bool, line: usize, want: Option<String>, got: Option<String> },
+}
+
+impl fmt::Display for VtBroken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VtBroken::Cell { op, row, x, want, got } => {
+                write!(f, "after op {op}, row {row} col {x}: wanted {want:?}, got {got:?}")
+            }
+            VtBroken::Wrap { op, row, want } => {
+                write!(f, "after op {op}, row {row}: (wrap, continuation) should be {want:?}")
+            }
+            VtBroken::Rows { op, want, got } => {
+                write!(f, "after op {op}: {got} scrollback rows, wanted {want}")
+            }
+            VtBroken::Cursor { op, want, got } => {
+                write!(f, "after op {op}: cursor (x, y, pending) {got:?}, wanted {want:?}")
+            }
+            VtBroken::StyleRefs { id, refs, named } => {
+                write!(f, "style {id} holds {refs} references but {named} cells and cursors name it")
+            }
+            VtBroken::Resized { reflow, line, want, got } => {
+                write!(f, "after the resize (reflow {reflow}), line {line}: got {got:?}, wanted {want:?}")
+            }
+        }
+    }
+}
+
+fn style_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>, id: u16) -> MStyle {
+    let st = t.screen().style(id);
+    MStyle {
+        bold: st.flags.bold,
+        italic: st.flags.italic,
+        inverse: st.flags.inverse,
+        fg: match st.fg {
+            Color::None => MFg::None,
+            Color::Palette(n) => MFg::Palette(n),
+            Color::Rgb(c) => MFg::Rgb(c.r, c.g, c.b),
+        },
+    }
+}
+
+/// Every row of the terminal's screen, scrollback first, as model rows.
+fn rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<MRow> {
+    let s = t.screen();
+    (0..s.pages.total())
+        .map(|r| {
+            let cells = s
+                .pages
+                .cells(r)
+                .iter()
+                .map(|c| MCell {
+                    ch: if c.has_text() { char::from_u32(c.codepoint()) } else { None },
+                    style: style_of(t, c.style_id()),
+                })
+                .collect();
+            let row = s.pages.row(r);
+            MRow { cells, wrap: row.wrap, cont: row.wrap_continuation }
+        })
+        .collect()
+}
+
+/// The terminal's rows as they read after a reflow: every row is written, a blank row is a
+/// blank line, and the cursor adds nothing.
+fn plain_rows_of<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> StdVec<LineRow> {
+    rows_of(t).into_iter().map(|r| LineRow { text: r.padded(), wrap: r.wrap, cursor: None }).collect()
+}
+
+fn style_refs<P: Planted<VtPlant>>(t: &Terminal<'_, P>) -> Result<(), Broken<VtBroken>> {
+    let s = t.screen();
+    let mut named: BTreeMap<u16, u32> = BTreeMap::new();
+    for r in 0..s.pages.total() {
+        for c in s.pages.cells(r) {
+            if c.style_id() != 0 {
+                *named.entry(c.style_id()).or_default() += 1;
+            }
+        }
+    }
+    if s.cursor.style_id != 0 {
+        *named.entry(s.cursor.style_id).or_default() += 1;
+    }
+    for (&id, &n) in &named {
+        let refs = s.styles.refs(id);
+        if refs != n {
+            return Err(Broken::Oracle(VtBroken::StyleRefs { id, refs, named: n }));
+        }
+    }
+    if s.styles.live() != named.len() {
+        return Err(Broken::Harness(alloc::format!(
+            "{} styles live but {} named: a style leaked",
+            s.styles.live(),
+            named.len()
+        )));
+    }
+    Ok(())
+}
+
+fn compare<P: Planted<VtPlant>>(op: usize, m: &Model, t: &Terminal<'_, P>) -> Result<(), Broken<VtBroken>> {
+    let got = rows_of(t);
+    let history = t.screen().pages.active_top();
+    if history != m.history.len() || got.len() != m.history.len() + m.rows {
+        return Err(Broken::Oracle(VtBroken::Rows { op, want: m.history.len(), got: history }));
+    }
+    for (row, (want, got)) in m.all_rows().zip(&got).enumerate() {
+        for (x, (w, g)) in want.cells.iter().zip(&got.cells).enumerate() {
+            if w != g {
+                return Err(Broken::Oracle(VtBroken::Cell { op, row, x, want: *w, got: *g }));
+            }
+        }
+        if (want.wrap, want.cont) != (got.wrap, got.cont) {
+            return Err(Broken::Oracle(VtBroken::Wrap { op, row, want: (want.wrap, want.cont) }));
+        }
+    }
+    if !t.screen().pages.used_is_true() {
+        return Err(Broken::Harness(alloc::format!("after op {op}, a row is written past what it says")));
+    }
+    let c = t.screen().cursor;
+    let (want, got) = ((m.x, m.y, m.pending_wrap), (c.x, c.y, c.pending_wrap));
+    if want != got {
+        return Err(Broken::Oracle(VtBroken::Cursor { op, want, got }));
+    }
+    style_refs(t)
+}
+
+fn against_the_model(tape: &Tape, plant: impl Planted<VtPlant>) -> Result<(), Broken<VtBroken>> {
+    let cols = tape.int_in(2..=8u16, "cols");
+    let rows = tape.int_in(2..=7u16, "rows");
+    let ops = tape.vec(0..=40, "ops", |t| Op::draw(t, cols, rows));
+    let mut t = Terminal::new_planted(opts(cols, rows), heap(), plant)
+        .map_err(|e| Broken::Harness(alloc::format!("the test heap refused: {e:?}")))?;
+    let mut m = Model::new(cols.into(), rows.into());
+    let mut bytes = StdVec::new();
+    for (i, op) in ops.iter().enumerate() {
+        bytes.clear();
+        op.bytes(&mut bytes);
+        t.feed(&bytes);
+        m.apply(op);
+        compare(i, &m, &t)?;
+    }
+    if !tape.coin("resize") {
+        return Ok(());
+    }
+    let to = (tape.int_in(1..=10u16, "to cols"), tape.int_in(1..=8u16, "to rows"));
+    let reflow = m.autowrap;
+    let want = if reflow && to.0 == cols {
+        // The width kept: no reflow, the rows as they are.
+        let plain = m.all_rows().map(|r| LineRow { text: r.padded(), wrap: r.wrap, cursor: None });
+        logical_lines(plain)
+    } else if reflow {
+        logical_lines(m.line_rows().into_iter())
+    } else {
+        cut_rows(m.all_rows().map(|r| r.padded()), usize::from(to.0))
+    };
+    t.resize(to.0, to.1);
+    let got = if reflow {
+        logical_lines(plain_rows_of(&t).into_iter())
+    } else {
+        cut_rows(rows_of(&t).iter().map(|r| r.padded()), usize::from(to.0))
+    };
+    if want != got {
+        let line = want.iter().zip(&got).take_while(|(a, b)| a == b).count();
+        return Err(Broken::Oracle(VtBroken::Resized {
+            reflow,
+            line,
+            want: want.get(line).cloned(),
+            got: got.get(line).cloned(),
+        }));
+    }
+    style_refs(&t)
+}
+
+/// A row that continued a wrap and was cleared ends its line when it reflows, so what is printed below stays a line of
+/// its own.
+#[test]
+fn an_erased_continuation_ends_its_line() {
+    let mut t = crate::test_support::fed(2, 2, b"aaaaaa\x1b[2T\x08\x1b[1Sa");
+    t.resize(1, 1);
+    let lines = logical_lines(plain_rows_of(&t).into_iter());
+    assert_eq!(lines, ["aa", "", "a"]);
+}
+
+#[test]
+fn the_terminal_agrees_with_the_model() {
+    check(Config::cases(5000), |tape| against_the_model(tape, NoPlant));
+}
+
+#[test]
+fn direct_row_edits_are_cleared_even_beyond_the_terminals_column_limit() {
+    use crate::page::{Cell, PageList, Wide};
+    let cols = 65538;
+    let mut pages = PageList::new(cols, 2, 2, 0, heap(), NoPlant).unwrap();
+    let ink = Cell::new(97, 1, Wide::Narrow);
+    pages.cells_mut(0).fill(ink);
+    pages.row_and_cells_mut(1).1[cols - 1] = ink;
+    let mut count = 0;
+    for i in 0..2 {
+        pages.fill(i, 0..cols, Cell::BLANK, |_, n| count += n);
+        assert!(pages.cells(i).iter().all(|c| *c == Cell::BLANK));
+    }
+    assert_eq!(count, 65539);
+}
+
+/// What a session is drawn from beside runs of ASCII and numbered sequences: wide characters, marks and joined ones, and
+/// what the state of the terminal makes of the runs between them.
+const FRAGMENTS: [&str; 47] = [
+    "橋",
+    "界x",
+    "e\u{301}",
+    "\u{1F469}\u{200D}\u{1F680}",
+    "─",
+    "\u{301}",
+    "\u{FE0F}",
+    "\u{10EEEE}",
+    "\r",
+    "\r\n",
+    "\n",
+    "\x08",
+    "\t",
+    "\x1bM",
+    "\x1b[K",
+    "\x1b[1K",
+    "\x1b[2K",
+    "\x1b[J",
+    "\x1b[1J",
+    "\x1b[2J",
+    "\x1b[3J",
+    "\x1b[?K",
+    "\x1b[0m",
+    "\x1b[1m",
+    "\x1b[31m",
+    "\x1b[41m",
+    "\x1b[44m",
+    "\x1b[49m",
+    "\x1b[4h",
+    "\x1b[4l",
+    "\x1b[?7h",
+    "\x1b[?7l",
+    "\x1b[?6h",
+    "\x1b[?6l",
+    "\x1b[?2027h",
+    "\x1b(0",
+    "\x1b(B",
+    "\x1b*0",
+    "\x1bN",
+    "\x1b[1\"q",
+    "\x1b[0\"q",
+    "\x1b]8;id=a;http://a/\x07",
+    "\x1b]8;;http://b/\x07",
+    "\x1b]8;;\x07",
+    "\x1b]133;A\x07",
+    "\x1b]133;C\x07",
+    "\x1b#8",
+];
+
+/// A run written at once leaves the state that its characters leave one by one.
+#[test]
+fn a_run_is_its_characters() {
+    check(Config::cases(1000), |tape| {
+        let (cols, rows) = (tape.int_in(2..=20u16, "cols"), tape.int_in(2..=6u16, "rows"));
+        let mut options = opts(cols, rows);
+        options.page_rows = tape.int_in(1..=5usize, "page rows");
+        options.scrollback_bytes = tape.int_in(0..=2000usize, "scrollback");
+        let new = || Terminal::new_in(options, heap()).map_err(|e| Broken::Harness(alloc::format!("{e:?}")));
+        let (mut whole, mut single) = (new()?, new()?);
+        for op in 0..tape.int_in(0..=30usize, "ops") {
+            let text: String = match tape.int_in(0..=7u8, "op") {
+                0..=1 => {
+                    let run: StdVec<u8> =
+                        (0..tape.int_in(1..=30u8, "length")).map(|_| tape.int_in(0x20..=0x7Eu8, "char")).collect();
+                    whole.feed(&run);
+                    for &byte in &run {
+                        crate::Sink::print(&mut single, char::from(byte));
+                    }
+                    String::new()
+                }
+                2 => {
+                    let choices = [
+                        'α', 'я', 'É', 'ы', 'A', ' ', '猫', '界', '🦊', '\u{301}', '\u{200D}', '\u{FE0F}', '\u{10EEEE}',
+                    ];
+                    let run: String =
+                        (0..tape.int_in(1..=80u8, "length")).map(|_| *tape.pick(&choices, "char").unwrap()).collect();
+                    whole.feed(run.as_bytes());
+                    for c in run.chars() {
+                        crate::Sink::print(&mut single, c);
+                    }
+                    String::new()
+                }
+                3..=5 => (*tape.pick(&FRAGMENTS, "fragment").unwrap()).into(),
+                6 => {
+                    let letter = *tape.pick(&['@', 'P', 'X', 'L', 'M', 'S', 'T', 'b', 'G', 'd'], "letter").unwrap();
+                    alloc::format!("\x1b[{}{letter}", tape.int_in(1..=6u8, "count"))
+                }
+                _ if tape.coin("resize") => {
+                    let to = (tape.int_in(2..=20u16, "to cols"), tape.int_in(2..=6u16, "to rows"));
+                    whole.resize(to.0, to.1);
+                    single.resize(to.0, to.1);
+                    String::new()
+                }
+                _ => {
+                    let (from, to) = (tape.int_in(1..=6u8, "from"), tape.int_in(2..=9u8, "to"));
+                    alloc::format!("\x1b[?69h\x1b[{from};{to}s\x1b[{from};{to}r")
+                }
+            };
+            whole.feed(text.as_bytes());
+            single.feed(text.as_bytes());
+            if !whole.screen().pages.used_is_true() {
+                return Err(Broken::Harness(alloc::format!("after op {op}, a row is written past what it says")));
+            }
+            style_refs(&whole)?;
+            same_printed(&whole, &single, op);
+        }
+        Ok::<(), Broken<VtBroken>>(())
+    });
+}
+
+fn same_printed(whole: &Terminal<'_>, single: &Terminal<'_>, op: usize) {
+    assert_eq!(whole.at_rest(), single.at_rest(), "after op {op}");
+    assert_eq!(whole.previous_char(), single.previous_char(), "after op {op}");
+    assert_eq!(whole.stats(), single.stats(), "after op {op}");
+    let (a, b) = (whole.screen(), single.screen());
+    assert_eq!(a.cursor, b.cursor, "after op {op}");
+    assert_eq!(a.pages.total(), b.pages.total());
+    assert_eq!(a.ext.live(), b.ext.live());
+    assert_eq!(a.links.live(), b.links.live());
+    for r in 0..a.pages.total() {
+        assert_eq!(a.pages.row(r), b.pages.row(r), "op {op}, row {r}");
+        for (&x, &y) in a.pages.cells(r).iter().zip(b.pages.cells(r)) {
+            assert_eq!(x.bits(), y.bits(), "op {op}, row {r}");
+            assert_eq!(a.cell_link(x), b.cell_link(y));
+            assert_eq!(a.graphemes(x), b.graphemes(y));
+        }
+    }
+}
+
+#[test]
+fn mixed_text_stops_before_the_first_unhandled_character() {
+    for (cols, text, prefix) in [
+        (7, "éx猫🙂aB".as_bytes(), "éx猫🙂a"),
+        (4, "θa🙂B".as_bytes(), "θa🙂"),
+        (3, "θa🙂B".as_bytes(), "θa"),
+        (3, "猫🙂\x1b[2b".as_bytes(), "猫"),
+        (7, "猫\x1b[2b".as_bytes(), "猫"),
+        (7, "\u{301}x".as_bytes(), ""),
+        (7, "αb\u{301}中".as_bytes(), "αb"),
+        (7, "漢x\x1b[31mβ".as_bytes(), "漢x"),
+        // U+044A, U+4E00 and U+030D occupy the same width cache slot.
+        (7, "ъ一ъ一ъ".as_bytes(), "ъ一ъ一ъ"),
+        (7, "一ъ\u{30D}一".as_bytes(), "一ъ"),
+        (7, "π\u{10EEEE}🙂".as_bytes(), "π"),
+        (7, b"\xc3\xa9\xffx", "é"),
+        (7, b"\xc3\xa9\xe2\x82\x1b[0m", "é"),
+        (7, b"\xc3\xa9\xf0\x90\x80", "é"),
+    ] {
+        let mut direct = crate::test_support::term(cols, 3);
+        let mut single = crate::test_support::term(cols, 3);
+        for t in [&mut direct, &mut single] {
+            t.feed(b"\x1b[1;31m");
+        }
+        let taken = crate::Sink::print_utf8(&mut direct, text);
+        assert_eq!(taken, prefix.len());
+        for byte in prefix.as_bytes() {
+            single.feed(core::slice::from_ref(byte));
+        }
+        same_printed(&direct, &single, taken);
+        style_refs(&direct).unwrap();
+        let tail = &text[taken..];
+        direct.feed(tail);
+        for byte in tail {
+            single.feed(core::slice::from_ref(byte));
+        }
+        same_printed(&direct, &single, taken);
+        style_refs(&direct).unwrap();
+    }
+}
+
+#[test]
+fn mixed_rows_match_bytewise_feeds_at_every_split() {
+    let mut bytes = "\x1b[1;31mαБz猫🙂\rÉθЖ\x1b[3b\x1b[0m🦊\r\n".as_bytes().to_vec();
+    bytes.extend_from_slice(b"\xff\xe2\x82\x1b[44m\xc3\xa9\xc2\n\x1b[0m");
+    bytes.extend_from_slice("\x1b[?2027hηa\u{301}👩\u{200D}🚀\x1b[?2027l".as_bytes());
+    bytes.extend_from_slice("\x1b]8;;http://a/\x07ξΩz\x1b]8;;\x07\u{10EEEE}\x1b[6n".as_bytes());
+    bytes.extend_from_slice(b"\xf0\x90\x80");
+    let mut single = crate::test_support::term(7, 3);
+    for b in &bytes {
+        single.feed(core::slice::from_ref(b));
+    }
+    let replies = crate::test_support::replies(&mut single);
+    for at in 0..=bytes.len() {
+        let mut both = crate::test_support::term(7, 3);
+        both.feed(&bytes[..at]);
+        both.feed(&bytes[at..]);
+        same_printed(&both, &single, at);
+        style_refs(&both).unwrap();
+        assert_eq!(crate::test_support::replies(&mut both), replies);
+    }
+}
+
+blaze_sim::plants! {
+    /// The bugs planted in the page list, the screen and the terminal, each with the
+    /// invariant that must catch it.
+    enum SimPlant breaks VtBroken {
+        /// The code as it is.
+        None,
+        /// SU drops the pending wrap: the next print overwrites the last column.
+        PendingWrapClearedOnScrollUp => VtBroken::Cell { .. } | VtBroken::Cursor { .. },
+        /// Reflow loses the last cell of a soft-wrapped row.
+        ReflowDropsWrappedTail => VtBroken::Resized { reflow: true, .. },
+        /// Overwriting a cell with its own style drops a reference.
+        StyleFreedWhileNamed => VtBroken::StyleRefs { .. },
+        /// Swapping the first row of a page with the last row of the page before it swaps
+        /// within the earlier page: IL/DL/SU/SD move the wrong rows.
+        PageBoundaryOffByOne => VtBroken::Cell { .. } | VtBroken::Wrap { .. },
+    }
+}
+
+impl SimPlant {
+    fn planted(self) -> VtPlant {
+        match self {
+            SimPlant::None => VtPlant::None,
+            SimPlant::PendingWrapClearedOnScrollUp => VtPlant::PendingWrapClearedOnScrollUp,
+            SimPlant::ReflowDropsWrappedTail => VtPlant::ReflowDropsWrappedTail,
+            SimPlant::StyleFreedWhileNamed => VtPlant::StyleFreedWhileNamed,
+            SimPlant::PageBoundaryOffByOne => VtPlant::PageBoundaryOffByOne,
+        }
+    }
+}
+
+#[test]
+fn every_vt_plant_is_caught_by_its_invariant() {
+    controls(Config::cases(1000), |tape, plant: SimPlant| against_the_model(tape, plant.planted()));
+}

@@ -1,0 +1,524 @@
+//! Exact conversion of long decimal tokens, also the tests' oracle for short tokens.
+//! [`Number`] is the scanned token. Rounding is to nearest with ties to even.
+//!
+//! Three paths. The first is Clinger's (1990): at most 19 significant digits whose integer
+//! `w` is exact in the type (`w <= 2^53`, or `2^24` for `f32`) and a power of ten that is
+//! exact too (`|exp10| <= 22`, or 10): one IEEE multiply or divide rounds once, so the result
+//! is correctly rounded. For f32, [`short_f32`] extends it to inexact mantissas by bounding the
+//! rounding error in f64. The second is [`near`], in the manner of Eisel and Lemire: one
+//! multiplication by 125 bits of the power of ten, which gives the value between two bounds,
+//! and an answer when both round to the same float. That is nearly always. The rest takes the
+//! exact one: the "simple decimal conversion"
+//! of Nigel Tao's Wuffs and Go's `strconv` (also `core`'s last resort), a decimal of up to 768
+//! digits shifted by powers of two until the binary exponent is found, then rounded with a
+//! sticky bit for the digits past 768. It is exact and slow (about a microsecond).
+
+use blaze_int::{Int as _, idx};
+
+use crate::float::Float;
+use crate::float::ryu::{POW5, POW5_INV, pow5bits, table_index};
+
+/// The number scanned, borrowed from the text.
+pub(crate) struct Number<'a> {
+    pub(crate) negative: bool,
+    /// Digits before the point.
+    pub(crate) int: &'a [u8],
+    /// Digits after it.
+    pub(crate) frac: &'a [u8],
+    /// The exponent written, clamped to `±EXP_CLAMP`.
+    pub(crate) exp: i128,
+}
+
+/// Exceeds any slice length plus the entire f64 decimal exponent range.
+/// Even the scanner's final multiply by ten and digit addition fit in i128.
+pub(crate) const EXP_CLAMP: i128 = 1 << 65;
+
+/// What the value of `number` is: a float, or out of the type's range.
+pub(crate) fn value<F: Float>(number: &Number<'_>) -> Option<F> {
+    let sign = |x: F| -> F {
+        match number.negative {
+            true => F::from_bits64(x.bits64() | (1u64 << (F::MANTISSA_BITS + F::EXPONENT_BITS))),
+            false => x,
+        }
+    };
+    let mut w = 0u64;
+    let mut significant = 0usize;
+    // The digits behind the 19 that `w` has room for.
+    let mut left_out = 0usize;
+    for &b in number.int.iter().chain(number.frac) {
+        if significant == 19 {
+            left_out += 1;
+        } else if significant > 0 || b != b'0' {
+            significant += 1;
+            w = w * 10 + u64::from(b - b'0');
+        }
+    }
+    if significant == 0 {
+        return Some(sign(F::from_bits64(0)));
+    }
+    let exp10 = number.exp - number.frac.len().widen_to::<i128>() + left_out.widen_to::<i128>();
+    if let Ok(exp10) = i64::try_from(exp10) {
+        if let Some(x) = decimal::<F>(w, exp10) {
+            if left_out == 0 || decimal::<F>(w + 1, exp10).is_some_and(|above| above.bits64() == x.bits64()) {
+                return Some(sign(x));
+            }
+        }
+    }
+    slow::<F>(number).map(|bits| sign(F::from_bits64(bits)))
+}
+
+/// The float nearest to `w * 10^exp10`. `None` says nothing about the value: it may be too near to
+/// the middle of two floats to tell, or out of range, and the exact reading of the text decides.
+/// Digits that are left out of `w` count: if `w` and `w + 1` give the same float, so does what is
+/// between them.
+#[inline]
+pub fn decimal<F: Float>(w: u64, exp10: i64) -> Option<F> {
+    if w <= F::FAST_MAX_MANTISSA && exp10.unsigned_abs() <= F::FAST_MAX_EXP10.cast_unsigned() {
+        return Some(F::fast(w, exp10));
+    }
+    if F::MANTISSA_BITS == f32::MANTISSA_BITS {
+        if let Some(x) = short_f32(w, exp10) {
+            return Some(F::from_bits64(u64::from(x.to_bits())));
+        }
+    }
+    near(w, exp10)
+}
+
+/// Beyond Clinger's range the integer and the product or quotient may each round in f64.
+/// Each relative error is at most 2^-53, since the power of ten is exact. Their combined
+/// error relative to the result is below 3 * 2^-53. Four adjacent f64 steps on either
+/// side cover that even across a power of two. Only accept an unambiguous rounding to f32.
+#[inline]
+fn short_f32(w: u64, exp10: i64) -> Option<f32> {
+    // 1e-22 through u64::MAX * 1e19 are finite normal values in both precisions.
+    if w == 0 || !(-22..=19).contains(&exp10) {
+        return None;
+    }
+    let power = super::POW10_F64[exp10.unsigned_abs().truncate_to::<usize>()];
+    let value = w as f64;
+    let bits = if exp10 < 0 { value / power } else { value * power }.to_bits();
+    let below = f64::from_bits(bits - 4) as f32;
+    let above = f64::from_bits(bits + 4) as f32;
+    (below == above).then_some(below)
+}
+
+/// [`decimal`] by one multiplication.
+///
+/// With `m = w * 2^lz` in `2^63..2^64` and `P` the entry of a table of 125-bit powers of five, let
+/// `product = floor(m * P / 2^64)`. [`POW5`] is rounded down, so the exact product is less than `m`
+/// above `m * P`, which is less than one of `product`, and the bits below it are less than another:
+/// the value is in `product..product + 2`. [`POW5_INV`] is at most one too large, so there the value
+/// is in `product - 1..product + 1`. Rounding to nearest keeps order, so when nothing in the range
+/// can reach the middle of two floats, all of it rounds as its lower end does.
+fn near<F: Float>(w: u64, exp10: i64) -> Option<F> {
+    let exp10 = i32::try_from(exp10).ok()?;
+    if w == 0 || !(-341..=325).contains(&exp10) {
+        return None;
+    }
+    let zeros = w.leading_zeros();
+    let len = pow5bits(exp10.abs());
+    // `scale` is the power of two that one of `product` stands for.
+    let (power, scale) = match exp10 < 0 {
+        false => (POW5[table_index(exp10)], exp10 + len - 125),
+        true => (POW5_INV[table_index(-exp10)], exp10 - len - 124),
+    };
+    let scale = scale + 64 - zeros.cast_signed();
+    let m = w << zeros;
+    let (_, under) = power.truncate_to::<u64>().carrying_mul(m, 0);
+    let (low, high) = (power >> 64).truncate_to::<u64>().carrying_mul(m, under);
+    let below = u64::from(exp10 < 0);
+    let (high, low) = (high - u64::from(low < below), low.wrapping_sub(below));
+
+    // `product` has 123 to 125 bits. They go to the top, and what the value may be above them is
+    // less than `ABOVE`.
+    const ABOVE: u64 = 2 << 5;
+    let lead = high.leading_zeros();
+    if !(1..=5).contains(&lead) {
+        return None;
+    }
+    let exponent = scale + 127 - lead.cast_signed();
+    if exponent > F::BIAS {
+        return None;
+    }
+    let (high, low) = (high << lead | low >> (64 - lead), low << lead);
+    // Below the least normal float the last place stays where it is.
+    let places_lost = (1 - F::BIAS - exponent).max(0).cast_unsigned();
+    let shift = 63 - F::MANTISSA_BITS + places_lost;
+    if shift >= 64 {
+        return None;
+    }
+    let half = 1u64 << (shift - 1);
+    let tail = high & (half * 2 - 1);
+    if tail == half && low == 0 || tail == half - 1 && low > u64::MAX - ABOVE {
+        return None;
+    }
+    // The leading bit adds the last one to the exponent, and so does a mantissa that rounds up past
+    // its width.
+    let steps = u64::from((exponent + F::BIAS - 1).max(0).cast_unsigned());
+    let bits = (steps << F::MANTISSA_BITS) + (high >> shift) + u64::from(tail >= half);
+    (bits < F::INFINITY_BITS).then(|| F::from_bits64(bits))
+}
+
+/// The exact conversion alone.
+#[cfg(test)]
+pub(crate) fn exact<F: Float>(number: &Number<'_>) -> Option<F> {
+    let bits = match number.int.iter().chain(number.frac).all(|&b| b == b'0') {
+        true => 0,
+        false => slow::<F>(number)?,
+    };
+    let sign = u64::from(number.negative) << (F::MANTISSA_BITS + F::EXPONENT_BITS);
+    Some(F::from_bits64(bits | sign))
+}
+
+const MAX_DIGITS: usize = 768;
+const DECIMAL_POINT_RANGE: i32 = 2047;
+const MAX_SHIFT: usize = 60;
+/// The shift that takes a decimal point of `n` digits down most in one step.
+static POWERS: [u8; 19] = [0, 3, 6, 9, 13, 16, 19, 23, 26, 29, 33, 36, 39, 43, 46, 49, 53, 56, 59];
+
+fn get_shift(n: usize) -> usize {
+    match POWERS.get(n) {
+        Some(&shift) => usize::from(shift),
+        None => MAX_SHIFT,
+    }
+}
+
+/// The decimal digits of `5^s` for `s <= 60` (most significant first) and their count.
+static POW5_DIGITS: [([u8; 44], u8); MAX_SHIFT + 1] = {
+    let mut out = [([0u8; 44], 0u8); MAX_SHIFT + 1];
+    // Digits least significant first while multiplying.
+    let mut digits = [0u8; 44];
+    digits[0] = 1;
+    let mut len = 1usize;
+    let mut s = 0;
+    while s <= MAX_SHIFT {
+        let mut row = [0u8; 44];
+        let mut i = 0;
+        while i < len {
+            row[i] = digits[len - 1 - i];
+            i += 1;
+        }
+        out[s] = (row, blaze_int::Cast::<usize, u8>::truncate(len));
+        // digits *= 5
+        let mut carry = 0u8;
+        let mut j = 0;
+        while j < len {
+            let v = digits[j] * 5 + carry;
+            digits[j] = v % 10;
+            carry = v / 10;
+            j += 1;
+        }
+        if carry > 0 {
+            digits[len] = carry;
+            len += 1;
+        }
+        s += 1;
+    }
+    out
+};
+
+/// A decimal `0.d1 d2 .. dn * 10^decimal_point`.
+struct Decimal {
+    num_digits: usize,
+    decimal_point: i32,
+    /// A nonzero digit past `MAX_DIGITS` was dropped.
+    truncated: bool,
+    digits: [u8; MAX_DIGITS],
+}
+
+impl Decimal {
+    fn trim(&mut self) {
+        while self.num_digits != 0 && self.digits[self.num_digits - 1] == 0 {
+            self.num_digits -= 1;
+        }
+    }
+
+    /// The integer part rounded half to even, with the dropped digits as a sticky bit.
+    fn round(&self) -> u64 {
+        if self.num_digits == 0 || self.decimal_point < 0 {
+            return 0;
+        }
+        if self.decimal_point > 18 {
+            return u64::MAX;
+        }
+        let dp = idx(u32::from_ne_bytes(self.decimal_point.to_ne_bytes()));
+        let mut n = 0u64;
+        for i in 0..dp {
+            n *= 10;
+            if i < self.num_digits {
+                n += u64::from(self.digits[i]);
+            }
+        }
+        let mut round_up = false;
+        if dp < self.num_digits {
+            round_up = self.digits[dp] >= 5;
+            if self.digits[dp] == 5 && dp + 1 == self.num_digits {
+                round_up = self.truncated || (dp != 0 && self.digits[dp - 1] & 1 != 0);
+            }
+        }
+        n + u64::from(round_up)
+    }
+
+    /// How many digits `self << shift` gains: those of `2^shift`, less one when the digits
+    /// sort below those of `5^shift`.
+    fn new_digits(&self, shift: usize) -> usize {
+        let delta = digit_count(1u64 << shift);
+        let (cutoff, len) = &POW5_DIGITS[shift];
+        for (i, &want) in cutoff[..usize::from(*len)].iter().enumerate() {
+            if i >= self.num_digits {
+                return delta - 1;
+            }
+            if self.digits[i] != want {
+                return if self.digits[i] < want { delta - 1 } else { delta };
+            }
+        }
+        delta
+    }
+
+    fn left_shift(&mut self, shift: usize) {
+        if self.num_digits == 0 {
+            return;
+        }
+        let num_new_digits = self.new_digits(shift);
+        let mut read_index = self.num_digits;
+        let mut write_index = self.num_digits + num_new_digits;
+        let mut n = 0u64;
+        while read_index != 0 {
+            read_index -= 1;
+            write_index -= 1;
+            n += u64::from(self.digits[read_index]) << shift;
+            let quotient = n / 10;
+            let remainder = n - 10 * quotient;
+            if write_index < MAX_DIGITS {
+                self.digits[write_index] = remainder.truncate_to::<u8>();
+            } else if remainder > 0 {
+                self.truncated = true;
+            }
+            n = quotient;
+        }
+        while n > 0 {
+            write_index -= 1;
+            let quotient = n / 10;
+            let remainder = n - 10 * quotient;
+            if write_index < MAX_DIGITS {
+                self.digits[write_index] = remainder.truncate_to::<u8>();
+            } else if remainder > 0 {
+                self.truncated = true;
+            }
+            n = quotient;
+        }
+        self.num_digits = (self.num_digits + num_new_digits).min(MAX_DIGITS);
+        self.decimal_point += num_new_digits.narrow_or_stop::<i32>();
+        self.trim();
+    }
+
+    fn right_shift(&mut self, shift: usize) {
+        let mut read_index = 0;
+        let mut write_index = 0;
+        let mut n = 0u64;
+        while (n >> shift) == 0 {
+            if read_index < self.num_digits {
+                n = 10 * n + u64::from(self.digits[read_index]);
+                read_index += 1;
+            } else if n == 0 {
+                return;
+            } else {
+                while (n >> shift) == 0 {
+                    n *= 10;
+                    read_index += 1;
+                }
+                break;
+            }
+        }
+        self.decimal_point -= read_index.narrow_or_stop::<i32>() - 1;
+        if self.decimal_point < -DECIMAL_POINT_RANGE {
+            self.num_digits = 0;
+            self.decimal_point = 0;
+            self.truncated = false;
+            return;
+        }
+        let mask = (1u64 << shift) - 1;
+        while read_index < self.num_digits {
+            let new_digit = (n >> shift).truncate_to::<u8>();
+            n = 10 * (n & mask) + u64::from(self.digits[read_index]);
+            read_index += 1;
+            self.digits[write_index] = new_digit;
+            write_index += 1;
+        }
+        while n > 0 {
+            let new_digit = (n >> shift).truncate_to::<u8>();
+            n = 10 * (n & mask);
+            if write_index < MAX_DIGITS {
+                self.digits[write_index] = new_digit;
+                write_index += 1;
+            } else if new_digit > 0 {
+                self.truncated = true;
+            }
+        }
+        self.num_digits = write_index;
+        self.trim();
+    }
+}
+
+fn digit_count(mut n: u64) -> usize {
+    let mut count = 1;
+    while n >= 10 {
+        n /= 10;
+        count += 1;
+    }
+    count
+}
+
+/// The exact path: the float's bits without the sign, or `None` past its range.
+fn slow<F: Float>(number: &Number<'_>) -> Option<u64> {
+    let mut d = Decimal { num_digits: 0, decimal_point: 0, truncated: false, digits: [0; MAX_DIGITS] };
+    // The digits from the first nonzero to the last nonzero, and where the point is.
+    let int = trim_start_zeros(number.int);
+    let (point, digits_int, digits_frac) = match int.is_empty() {
+        false => (int.len().widen_to::<i128>(), int, number.frac),
+        true => {
+            let frac = trim_start_zeros(number.frac);
+            (frac.len().widen_to::<i128>() - number.frac.len().widen_to::<i128>(), &[][..], frac)
+        }
+    };
+    let last_nonzero = digits_int.len() + digits_frac.len() - trailing_zeros(digits_int, digits_frac);
+    let mut count = 0usize;
+    for &b in digits_int.iter().chain(digits_frac).take(last_nonzero) {
+        if count < MAX_DIGITS {
+            d.digits[count] = b - b'0';
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Some(0);
+    }
+    if count > MAX_DIGITS {
+        d.truncated = true;
+        count = MAX_DIGITS;
+    }
+    d.num_digits = count;
+    let decimal_point = point + number.exp;
+    if decimal_point < -324 {
+        return Some(0);
+    }
+    if decimal_point >= 310 {
+        return None;
+    }
+    d.decimal_point = decimal_point.narrow_or_stop::<i32>();
+
+    let minimum_exponent = -F::BIAS;
+    let infinite_power = (1i32 << F::EXPONENT_BITS) - 1;
+    let mantissa_bits = idx(F::MANTISSA_BITS);
+    let mut exp2 = 0i32;
+    // Shift right toward (1/2 .. 1].
+    while d.decimal_point > 0 {
+        let shift = get_shift(idx(u32::from_ne_bytes(d.decimal_point.to_ne_bytes())));
+        d.right_shift(shift);
+        if d.decimal_point < -DECIMAL_POINT_RANGE {
+            return Some(0);
+        }
+        exp2 += shift.narrow_or_stop::<i32>();
+    }
+    // Shift left toward (1/2 .. 1].
+    while d.decimal_point <= 0 {
+        let shift = if d.decimal_point == 0 {
+            match d.digits[0] {
+                5.. => break,
+                0 | 1 => 2,
+                _ => 1,
+            }
+        } else {
+            get_shift(d.decimal_point.unsigned_abs().widen_to::<u64>().truncate_to::<usize>())
+        };
+        d.left_shift(shift);
+        if d.decimal_point > DECIMAL_POINT_RANGE {
+            return None;
+        }
+        exp2 -= shift.narrow_or_stop::<i32>();
+    }
+    // In [1/2, 1); the binary format wants [1, 2).
+    exp2 -= 1;
+    while minimum_exponent + 1 > exp2 {
+        let n = idx(u32::from_ne_bytes((minimum_exponent + 1 - exp2).to_ne_bytes())).min(MAX_SHIFT);
+        d.right_shift(n);
+        exp2 += n.narrow_or_stop::<i32>();
+    }
+    if exp2 - minimum_exponent >= infinite_power {
+        return None;
+    }
+    // The hidden bit and the explicit ones, rounded.
+    d.left_shift(mantissa_bits + 1);
+    let mut mantissa = d.round();
+    if mantissa >= (1u64 << (mantissa_bits + 1)) {
+        // Rounding carried into a new bit.
+        d.right_shift(1);
+        exp2 += 1;
+        mantissa = d.round();
+        if exp2 - minimum_exponent >= infinite_power {
+            return None;
+        }
+    }
+    let mut power2 = exp2 - minimum_exponent;
+    if mantissa < (1u64 << mantissa_bits) {
+        power2 -= 1;
+    }
+    mantissa &= (1u64 << mantissa_bits) - 1;
+    Some(mantissa | (power2.narrow_or_stop::<u64>() << mantissa_bits))
+}
+
+fn trim_start_zeros(digits: &[u8]) -> &[u8] {
+    let zeros = digits.iter().take_while(|&&b| b == b'0').count();
+    &digits[zeros..]
+}
+
+/// Trailing zeros of `a` then `b` read as one sequence.
+fn trailing_zeros(a: &[u8], b: &[u8]) -> usize {
+    let in_b = b.iter().rev().take_while(|&&c| c == b'0').count();
+    if in_b < b.len() {
+        return in_b;
+    }
+    in_b + a.iter().rev().take_while(|&&c| c == b'0').count()
+}
+
+#[test]
+fn long_decimal_exponents_preserve_limits_and_token_boundaries() {
+    use crate::{Parse, parse_all};
+    use alloc::format;
+
+    // Force the decimal converter and cancel the extra digits with the exponent.
+    let zeros = "0".repeat(1000);
+    let max = format!("17976931348623157{zeros}e-708λ");
+    assert_eq!(f64::parse(&max), Ok((f64::MAX, "λ")));
+    let overflow = format!("17976931348623159{zeros}e-708");
+    assert!(parse_all::<f64>(&overflow).is_err());
+    let tiny = format!("-5{zeros}e-1324");
+    assert_eq!(parse_all::<f64>(&tiny).map(f64::to_bits), Ok((1u64 << 63) | 1));
+
+    let exponent = "9".repeat(1000);
+    assert_eq!(parse_all::<f32>(&format!("-1e-{exponent}")).map(f32::to_bits), Ok((-0.0f32).to_bits()));
+    assert!(parse_all::<f32>(&format!("1e{exponent}")).is_err());
+}
+
+#[test]
+fn short_f32_decimals_leave_midpoints_and_subnormals_to_the_exact_reader() {
+    use crate::{parse::parse_float_exact, parse_all};
+
+    // The first midpoint above 1 is 1.000000059604644775390625. Both of these
+    // decimals round to it as f64 but belong to opposite sides as f32.
+    assert_eq!(short_f32(1_000_000_059_604_644_775, -18), None);
+    assert_eq!(short_f32(1_000_000_059_604_644_776, -18), None);
+    assert_eq!(short_f32(16_777_217, 0), None);
+    assert_eq!(short_f32(16_777_219, 0), None);
+    assert_eq!(short_f32(1, -45), None);
+    assert_eq!(short_f32(0, -22), None);
+    assert_eq!(decimal::<f32>(1, i64::MIN), None);
+    assert_eq!(decimal::<f64>(1, i64::MIN), None);
+    assert_eq!(short_f32(1_250_000_000_000_000_000, -18), Some(1.25));
+    for text in [
+        "1.000000059604644775", "1.000000059604644776", "-1.000000059604644775", "-1.000000059604644776", "16777217",
+        "16777219", "1e-45", "7.006492321624085e-46", "7.006492321624086e-46", "-1e-60", "1.1754943508222875e-38",
+        "1e-22", "9999999999999999999e19", "3.4028235e38", "3.4028236e38",
+    ] {
+        assert_eq!(parse_all::<f32>(text).ok().map(f32::to_bits), parse_float_exact::<f32>(text).map(f32::to_bits));
+    }
+}
