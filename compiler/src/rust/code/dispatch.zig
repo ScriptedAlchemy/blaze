@@ -1,0 +1,399 @@
+const std = @import("std");
+const IdMap = @import("../map.zig").Map;
+const g = @import("../flow/graph.zig");
+const ty = @import("../types/ty.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const lower = @import("lower.zig");
+const calls = lower.calls;
+const places = @import("places.zig");
+const eval = @import("eval.zig");
+const memory = @import("memory.zig");
+const testing = std.testing;
+const Drop = @FieldType(g.Terminator, "drop");
+
+// Only the owner of the monomorphic instance graph knows which drops
+// have been proved trivial. An absent entry is never that proof.
+pub const Glue = union(enum) { trivial, item: ty.Ty };
+pub const Table = IdMap(Ended, Glue);
+/// `shell`: a box whose contents are gone.
+pub const End = enum(u32) { whole, shell };
+pub const Ended = struct { t: ty.Ty, end: End = .whole };
+
+/// `t`: the type of the place that `d` ends.
+pub fn resolve(table: ?*const Table, t: ty.Ty, d: Drop) !Glue {
+    const map = table orelse return error.GapDrop;
+    return map.get(.{ .t = t, .end = if (d.shell) .shell else .whole }) orelse error.GapDropGlue;
+}
+
+pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
+    const s = try c.slot(d.place);
+    const glue = try resolve(opts.drops, s.t, d);
+    const target = try c.blockId(d.target);
+    if (glue == .item) {
+        const instances = opts.instances orelse return error.GapInstance;
+        const instance = instances.get(glue.item) orelse return error.GapInstance;
+        if (instance.location() or instance.symbol() != null) return error.InvalidDropSignature;
+        const sig = instance.signature.get(c.ts);
+        const types = c.ts.items(sig.tys);
+        if (sig.abi != .empty or
+            sig.flags.variadic or
+            types.len != 2 or
+            types[0].sort != .ty or
+            types[1].sort != .ty or
+            types[1].term() != ty.Ty.unit)
+        {
+            return error.InvalidDropSignature;
+        }
+        try checkReceiver(c.ts, s.t, types[0].term());
+        try places.thinWith(c.ts, types[0].term(), c.records);
+        const b = c.b;
+        const ptr = try @import("floats.zig").bits(b, try s.address(c), .u64);
+        _ = try b.invoke(.{ .direct = instance.id }, .{ .params = &.{.u64}, .result = .void }, &.{ptr});
+        try @import("unwind.zig").leave(c, d.unwind);
+    }
+    try c.b.jump(target);
+}
+
+pub fn checkReceiver(ts: ty.Types, t: ty.Ty, receiver: ty.Ty) !void {
+    const ok = switch (ts.get(receiver)) {
+        inline .ptr, .ref => |p| p.ty == t and p.mutability == .mut,
+        else => false,
+    };
+    if (!ok) return error.InvalidDropSignature;
+}
+
+/// The address of `item` as a value of a function pointer type.
+pub fn pointer(c: *lower.Context, item: ty.Ty) !ssa.ValueId {
+    const instance = (c.instances orelse return error.GapInstance).get(item) orelse return error.GapInstance;
+    return c.b.reinterpret(
+        if (instance.symbol()) |s| try c.b.externAddr(s) else try c.b.fnPtr(try instance.pointer()),
+        .u64,
+    );
+}
+
+pub const Functions = struct {
+    by_type: IdMap(ty.Ty, memory.Pointer) = .empty,
+    by_address: IdMap(u32, ty.Ty) = .empty,
+    pure: IdMap(u32, void) = .empty,
+
+    pub fn deinit(f: *Functions, a: std.mem.Allocator) void {
+        f.by_type.deinit(a);
+        f.by_address.deinit(a);
+        f.pure.deinit(a);
+    }
+
+    pub fn reify(f: *Functions, frame: *eval.Frame, dst: eval.Slot, op: g.Operand) !void {
+        try calls.checkItem(op);
+        const item = switch (op) {
+            .constant => |k| k.ty,
+            .copy, .move => |p| blk: {
+                const src = try frame.place(p);
+                try frame.consume(op, src);
+                break :blk src.t;
+            },
+        };
+        if (frame.ts.tag(item) != .fn_def or frame.ts.tag(dst.t) != .fn_ptr) return error.GapFunctionItem;
+        const ptr = try f.address(frame, item);
+        if (frame.ts.field(frame.ts.field(dst.t, .fn_ptr, .sig), .sig, .flags).pure) {
+            if (frame.loaded.stage == .running) return error.GapConstPureFunctionPointer;
+            try f.pure.put(frame.a, ptr.id, {});
+        }
+        try frame.mem.writePointer(dst.address, dst.by(frame.mem.word), ptr);
+    }
+
+    pub fn address(f: *Functions, frame: *eval.Frame, item: ty.Ty) !memory.Pointer {
+        if (f.by_type.get(item)) |known| return known;
+        const p = try frame.mem.alloc(frame.a, 0, 1);
+        try frame.mem.freeze(p);
+        try f.by_address.put(frame.a, p.id, item);
+        try f.by_type.put(frame.a, item, p);
+        return p;
+    }
+
+    pub fn callee(f: *Functions, frame: *eval.Frame, op: g.Operand) !ty.Ty {
+        const src = switch (op) {
+            .constant => |k| {
+                if (k.value != .zero_sized) return error.GapFunctionItem;
+                return k.ty;
+            },
+            .copy, .move => |p| try frame.place(p),
+        };
+        if (frame.ts.tag(src.t) == .fn_def) {
+            try frame.consume(op, src);
+            return src.t;
+        }
+        if (frame.ts.tag(src.t) != .fn_ptr) return error.GapCallee;
+        const ptr = try frame.mem.readPointer(src.address, src.by(frame.mem.word));
+        if (ptr.offset != 0) return error.NotAFunction;
+        try frame.consume(op, src);
+        return f.by_address.get(ptr.id) orelse error.NotAFunction;
+    }
+};
+
+test "rust.code drop glue observes fields and mutates the original pointee" {
+    const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
+    const layout = @import("../layout/mod.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const word = ty.Ty.prim(.u64);
+    const ptr = try ts.make(.{ .ptr = .{ .ty = word, .mutability = .mut } });
+    const record = try ts.make(.{ .adt = .{ .def = .fromRaw(4), .args = .no_args } });
+    const receiver = try ts.make(.{ .ptr = .{ .ty = record, .mutability = .mut } });
+    const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(6), .args = .no_args } });
+    const sig = try ts.make(.{ .sig = .{
+        .tys = try ts.list(&.{ .of(.ty, receiver), .of(.ty, .unit) }),
+        .abi = .empty,
+        .flags = .{},
+    } });
+    var records: calls.records_api.Table = .{};
+    try records.put(a, record, .{
+        .info = try layout.held(
+            a,
+            try layout.record(a, &.{ layout.pointer(false, .none, 8), layout.primitive(.u64, 8) }, .{ .c = true }),
+        ),
+        .fields = &.{ ptr, word },
+        .c = true,
+    });
+    var caller = try native.parse(a, "2 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 2; goto 1; 0 copy 1; ret");
+    const locals = try a.dupe(g.LocalInfo, caller.locals);
+    caller.locals = locals;
+    locals[3].ty = ptr;
+    locals[4].ty = record;
+    const stmts = try a.dupe(g.Statement, caller.statements);
+    caller.statements = stmts;
+    stmts[0].assign.value = .{ .raw_ref = .{ .mutability = .mut, .place = .of(@fromBackingInt(1)) } };
+    stmts[1].assign.value = .{ .aggregate = .{
+        .kind = .{ .adt = .{ .def = .fromRaw(4), .variant = 0, .args = .no_args } },
+        .fields = .{ .len = 2 },
+    } };
+    caller.operands = &.{ .{ .copy = .of(@fromBackingInt(3)) }, .{ .copy = .of(@fromBackingInt(2)) } };
+    const blocks = try a.dupe(g.BlockInfo, caller.blocks);
+    caller.blocks = blocks;
+    blocks[0].terminator = .{ .drop = .{
+        .place = .of(@fromBackingInt(4)),
+        .target = @fromBackingInt(1),
+        .unwind = .unreachable_,
+    } };
+    var glue = try native.parse(a, "1 u64 u64 u64; 2 copy 1; 2 sub 2 1; ret");
+    const args = try a.dupe(g.LocalInfo, glue.locals);
+    glue.locals = args;
+    args[0].ty = .unit;
+    args[1].ty = receiver;
+    args[2].ty = ptr;
+    const update = try a.dupe(g.Statement, glue.statements);
+    glue.statements = update;
+    glue.projections = &.{
+        .deref,
+        .{ .field = .{ .index = 0, .ty = ptr } },
+        .deref,
+        .{ .field = .{ .index = 1, .ty = word } },
+    };
+    update[0].assign.value.use.copy.path.len = 2;
+    update[1].assign.place.path.len = 1;
+    update[1].assign.value.binary.lhs.copy.path.len = 1;
+    update[1].assign.value.binary.rhs.copy.path = .{ .start = 2, .len = 2 };
+    var table: Table = .{};
+    var instances: calls.Instances = .{};
+    var module: ssa.Module = .{};
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &glue, .{ .records = &records }));
+    try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
+    try testing.expectError(
+        error.GapDropGlue,
+        lower.lowerWith(a, ts, &caller, .{ .records = &records, .drops = &table }),
+    );
+    try table.put(a, .{ .t = record }, .{ .item = item });
+    const entry = try module.addFunction(
+        a,
+        try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .records = &records, .drops = &table }),
+    );
+    var code = try calling.publish(a, &module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
+    var bodies: eval.Bodies = .{};
+    try bodies.put(a, item, &glue);
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    var random = std.Random.DefaultPrng.init(322);
+    const rng = random.random();
+    for (0..2048) |_| {
+        defer _ = scratch.reset(.retain_capacity);
+        const x = rng.int(u64);
+        const y = rng.int(u64);
+        const result = try eval.program(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, 100, .{
+            .table = &records,
+            .drops = &table,
+        });
+        try testing.expectEqual(@as(u128, x -% y), result);
+        try testing.expectEqual(result, @as(u128, run(x, y)));
+    }
+}
+
+// Each cold shim owns the source location and static payload of one
+// assertion. Only the dynamic fields have to cross the call boundary.
+pub const Assertions = IdMap(g.Block, ty.Ty);
+
+pub fn assertion(
+    c: *lower.Context,
+    block: g.Block,
+    check: @FieldType(g.Terminator, "assert"),
+    opts: calls.Options,
+) !void {
+    const shims = opts.assertions orelse return error.GapAssert;
+    const item = shims.get(block) orelse return error.GapAssert;
+    const instances = opts.instances orelse return error.GapInstance;
+    const instance = instances.get(item) orelse return error.GapInstance;
+    if (c.ts.tag(item) != .fn_def) return error.InvalidAssertSignature;
+    const sig = instance.signature.get(c.ts);
+    const types = c.ts.items(sig.tys);
+    const args: []const g.Operand = switch (check.message) {
+        .bounds => |x| &.{ x.len, x.index },
+        .misaligned => |x| &.{ x.required, x.found },
+        .invalid_enum => |x| &.{x},
+        .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => &.{},
+    };
+    if (sig.abi != .empty or
+        sig.flags.variadic or
+        types.len != args.len + 1 or
+        types[args.len].sort != .ty or
+        types[args.len].term() != ty.Ty.never)
+    {
+        return error.InvalidAssertSignature;
+    }
+    if (try c.operandType(check.cond) != ty.Ty.bool) return error.InvalidAssertCondition;
+    const b = c.b;
+    const success = try c.blockId(check.target);
+    const failure = try b.createBlock();
+    try b.branch(
+        try c.operand(check.cond),
+        if (check.expected) success else failure,
+        if (check.expected) failure else success,
+    );
+    b.switchToBlock(failure);
+    var words: [3]ssa.ValueId = undefined;
+    for (args, 0..) |arg, i| {
+        const t = try c.operandType(arg);
+        if (types[i].sort != .ty or types[i].term() != t) return error.InvalidAssertSignature;
+        _ = try lower.Integer.of(c.ts, t);
+        words[i] = try calls.register(b, try c.operand(arg));
+    }
+    if (instance.location()) words[args.len] = try c.callerLocation();
+    const n = args.len + @intFromBool(instance.location());
+    _ = try b.invoke(
+        try instance.callee(b),
+        .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void },
+        words[0..n],
+    );
+    try @import("unwind.zig").leave(c, check.unwind);
+    try b.trap();
+}
+
+test "rust.code assert shims and diverging calls have no return edge" {
+    const native = @import("native_test.zig");
+    const calling = @import("../../codegen/tests/calling.zig");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const word = ty.Ty.prim(.u64);
+    const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(1), .args = .no_args } });
+    const sig = try ts.make(.{ .sig = .{
+        .abi = .empty,
+        .flags = .{},
+        .tys = try ts.list(&.{ .of(.ty, word), .of(.ty, word), .of(.ty, ty.Ty.never) }),
+    } });
+    var shim = try native.parse(a, "2 u64 u64 u64; ret");
+    const inputs = try a.dupe(g.LocalInfo, shim.locals);
+    shim.locals = inputs;
+    inputs[0].ty = ty.Ty.never;
+    // A generic body's return, in the instance for `!`: it traps.
+    _ = try lower.lower(a, ts, &shim);
+    const cold = try a.dupe(g.BlockInfo, shim.blocks);
+    shim.blocks = cold;
+    cold[0].terminator = .unreachable_;
+    var module: ssa.Module = .{};
+    const id = try module.addFunction(a, try lower.lower(a, ts, &shim));
+    var instances: calls.Instances = .{};
+    try instances.put(a, item, .{ .id = id, .signature = try .ofSig(ts, sig) });
+    var assertions: Assertions = .{};
+    try assertions.put(a, .entry, item);
+    const opts: calls.Options = .{ .assertions = &assertions, .instances = &instances };
+    var caller = try native.parse(a, "2 u64 u64 u64 bool u64; 3 lt 1 2; goto 1; 0 sub 2 1; ret; ret");
+    const locals = try a.dupe(g.LocalInfo, caller.locals);
+    caller.locals = locals;
+    locals[4].ty = ty.Ty.never;
+    const blocks = try a.dupe(g.BlockInfo, caller.blocks);
+    caller.blocks = blocks;
+    const x: g.Operand = .{ .copy = .of(@fromBackingInt(1)) };
+    const y: g.Operand = .{ .copy = .of(@fromBackingInt(2)) };
+    caller.operands = &.{ x, y };
+    blocks[2].terminator = .{ .call = .{
+        .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } },
+        .args = .{ .len = 2 },
+        .dest = .of(@fromBackingInt(4)),
+        .target = null,
+        .unwind = .unreachable_,
+    } };
+    blocks[0].terminator = .{ .assert = .{
+        .cond = .{ .copy = .of(@fromBackingInt(3)) },
+        .expected = true,
+        .target = @fromBackingInt(1),
+        .message = .{ .bounds = .{ .len = y, .index = x } },
+        .unwind = .unreachable_,
+    } };
+    try testing.expectError(error.GapAssert, lower.lower(a, ts, &caller));
+    try testing.expectError(error.AssertionFailed, eval.eval(a, ts, &caller, &.{ 2, 1 }));
+    const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, opts));
+    var code = try calling.publish(a, &module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, entry);
+    var rand = std.Random.DefaultPrng.init(173);
+    const rng = rand.random();
+    for (0..2048) |_| {
+        const i = rng.int(u32);
+        const n = @as(u64, rng.int(u32)) + i + 1;
+        try testing.expectEqual(try eval.eval(a, ts, &caller, &.{ i, n }), @as(u128, run(i, n)));
+    }
+    var bodies: eval.Bodies = .{};
+    try bodies.put(a, item, &shim);
+    blocks[0].terminator = .{ .goto = @fromBackingInt(2) };
+    try testing.expectError(error.UnreachableExecuted, eval.evalProgram(a, ts, &caller, &.{ 1, 2 }, &bodies, 50));
+}
+
+pub fn throughTemporary(a: std.mem.Allocator, ts: ty.Types, native_caller: *g.Body, item: ty.Ty, sig: ty.Sig) !void {
+    const origin = native_caller.locals[0].origin;
+    const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
+    const temp: g.Place = .of(@fromBackingInt(3));
+    const blocks = try a.dupe(g.BlockInfo, native_caller.blocks);
+    const local: g.Place = .of(@fromBackingInt(4));
+    native_caller.locals = try std.mem.concat(
+        a,
+        g.LocalInfo,
+        &.{
+            native_caller.locals,
+            &.{
+                .{ .ty = ptr, .mutable = false, .origin = origin },
+                .{ .ty = item, .mutable = false, .origin = origin },
+            },
+        },
+    );
+    native_caller.statements = try a.dupe(g.Statement, &.{
+        .{ .assign = .{ .place = local, .value = .{ .use = blocks[0].terminator.call.callee } } },
+        .{ .assign = .{
+            .place = temp,
+            .value = .{ .cast = .{ .kind = .reify_fn, .value = .{ .move = local }, .ty = ptr } },
+        } },
+    });
+    native_caller.statement_origins = try a.dupe(@TypeOf(origin), &.{ origin, origin });
+    blocks[0].statements.len = 2;
+    blocks[0].terminator.call.callee = .{ .copy = temp };
+    native_caller.blocks = blocks;
+}

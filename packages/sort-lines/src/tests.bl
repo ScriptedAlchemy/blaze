@@ -1,0 +1,213 @@
+use crate::number::{Number, numeric_image};
+use crate::{Filter, Key, Kind, Order, Ordering, Place, Sorter, key};
+use std::fs::File;
+use std::io::{Seek, Write};
+
+/// A file with this content and no name.
+fn file(text: &[u8]) -> File {
+    let mut file = Sorter { .. }.temporary(0).unwrap();
+    file.write_all(text).unwrap();
+    file.rewind().unwrap();
+    file
+}
+
+/// The order that these options name: letters, and then keys.
+fn order(options: &str) -> Order {
+    let mut words = options.split(' ');
+    let mut general = Ordering::default();
+    for letter in words.next().unwrap().chars() {
+        assert_eq!(general.add(letter), Ok(true));
+    }
+    let keys = words.map(|text| key(text, &general).unwrap()).collect();
+    general.order(move keys, None, true)
+}
+
+fn sorted(sorter: &Sorter, texts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    sorter
+        .sort(texts.iter().map(|text| file(text)).collect(), mut |line: &[u8]| {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+            Ok(())
+        })
+        .unwrap();
+    out
+}
+
+fn by(options: &str, text: &str) -> String {
+    String::from_utf8(sorted(&Sorter { order: order(options), .. }, &[text.as_bytes()])).unwrap()
+}
+
+#[test]
+fn orders_of_a_line() {
+    assert_eq!(by("", "b\nB\n\na b\na"), "\nB\na\na b\nb\n");
+    assert_eq!(by("n", "10\n9\n-1\nx\n1.5\n1.25\n"), "-1\nx\n1.25\n1.5\n9\n10\n");
+    assert_eq!(by("g", "1e3\n5\nx\nnan\n-inf\n0x10\n"), "x\nnan\n-inf\n5\n0x10\n1e3\n");
+    assert_eq!(by("h", "1M\n900K\n2\n-1G\n0M\n"), "-1G\n0M\n2\n900K\n1M\n");
+    assert_eq!(by("M", "feb\nJAN\n dec\nx\n"), "x\nJAN\nfeb\n dec\n");
+    assert_eq!(by("V", "a1.10\na1.9\na1.9.tar.gz\n.b\n"), ".b\na1.9\na1.9.tar.gz\na1.10\n");
+    assert_eq!(by("fr", "a\nB\nc\n"), "c\nB\na\n");
+    assert_eq!(by("d", "-b\na\n"), "a\n-b\n");
+}
+
+#[test]
+fn numbers_are_ordered_by_their_keys_as_by_their_digits() {
+    let nines = "9".repeat(17);
+    let long = ["9".repeat(62), "9".repeat(63), "1".to_owned() + &"0".repeat(63), "9".repeat(100)];
+    let short = [
+        "", "x", "-", "-x", "0", "-0", "00", "-0.0", ".", "-.", ".5", "0.5", "-.5", "0.05", "1", "01", "1.", "1.0",
+        "1.5", "1.50", "1.5.7", "10", "9", "12", "123456", "100000000000000000", "100000000000000001",
+        "0.00000000000000001", "0.000000000000000001", "0.0000000000000000010", "12345678901234567",
+        "12345678901234567.0", "12345678901234567.1", "123456789012345678", "1-2", "--1",
+    ];
+    let mut texts: Vec<String> = short.iter().map(|text| text.to_string()).collect();
+    texts.extend([format!("{nines}.0"), format!("{nines}.000001")]);
+    texts.push(move nines);
+    texts.extend(move long);
+    for at in 0..texts.len() {
+        texts.push(format!(" \t-{}", texts[at]));
+    }
+    for a in &texts {
+        for b in &texts {
+            let (left, right) = (numeric_image(a.as_bytes()), numeric_image(b.as_bytes()));
+            let order = Number::read(a.as_bytes()).0.compare(&Number::read(b.as_bytes()).0);
+            let keys = left.key.cmp(&right.key);
+            assert!(keys == .Equal || keys == order, "{a} and {b}: the keys say {keys:?}, the digits {order:?}");
+            assert!(
+                keys != .Equal || order == .Equal || !(left.exact && right.exact),
+                "{a} and {b} have one key and are not equal"
+            );
+        }
+    }
+    assert!(numeric_image(b"-12345678901234567").exact && !numeric_image(b"123456789012345678").exact);
+}
+
+#[test]
+fn orders_of_a_part() {
+    assert_eq!(by(" 2,2n", "a 10\nb 9\n"), "b 9\na 10\n");
+    assert_eq!(by(" 1.2,1.2", "ab\nba\n"), "ba\nab\n");
+    assert_eq!(by("n 2 1,1", "b 1\na 1\nc 0\n"), "c 0\na 1\nb 1\n");
+    assert_eq!(by("r 1,1n", "1\n2\n"), "1\n2\n");
+}
+
+#[test]
+fn what_is_no_key_is_refused() {
+    for text in ["", "0", "1.0", "1,0", "x", "1x", "1,2x", "1,", "1.", "1nd", "1nM"] {
+        assert!(key(text, &Ordering::default()).is_err(), "{text}");
+    }
+    assert!(key("99999999999999999999.99999999999999999999", &Ordering::default()).is_ok());
+}
+
+/// Lines from few words, so that many are equal or have equal keys.
+fn lines(count: usize, seed: u64) -> Vec<Vec<u8>> {
+    let words =
+        [&b"a"[..], b"B", b"b", b"-3", b"12", b"7.5", b" ", b"\t", b"x9", b"x10", b"2K", b"\0", b"\xff", b"mar"];
+    let mut rng = rng::SplitMix64::new(seed);
+    (0..count)
+        .map(|_| {
+            (0..rng.next_u64() % 5)
+                .flat_map(|_| words[(rng.next_u64() % words.len() as u64) as usize].to_vec())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn every_way_through_gives_what_comparing_two_lines_gives() {
+    let orders = ["", "r", "n", "nr", "g", "h", "M", "V", "f", "di", "b", " 2", " 2,2n 1", "f 1.2,1", " 1,1r 2n"];
+    for (seed, options) in orders.into_iter().enumerate() {
+        let mut lines = lines(9000, seed as u64);
+        // An empty line at the end of a file is none, unless it has an end.
+        lines[3999] = b"a".to_vec();
+        lines[8999] = b"b".to_vec();
+        for (unique, last_resort) in [(false, true), (false, false), (true, false)] {
+            let order = Order { last_resort, ..order(options) };
+            let mut expected = lines.clone();
+            expected.sort_by(|a, b| order.compare(a, b));
+            if unique {
+                expected.dedup_by(|b, a| order.compare(a, b) == .Equal);
+            }
+            let expected: Vec<u8> = expected.into_iter().flat_map(|line| line.into_iter().chain([b'\n'])).collect();
+            let (front, back) = lines.split_at(4000);
+            let texts = [front.join(&b'\n'), back.join(&b'\n')];
+            let texts = [&texts[0][..], &texts[1][..]];
+            // One list, several, files with several lists at the end, and more files than are merged at once.
+            for (threads, memory) in [(1, 1 << 30), (2, 1 << 30), (2, 300_000), (1, 30_000)] {
+                let sorter = Sorter { order: order.clone(), unique, threads, memory, batch: 3, .. };
+                assert!(sorted(&sorter, &texts) == expected, "-{options} {unique} {last_resort} {threads} {memory}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_line_out_of_order_is_found() {
+    let sorter = Sorter { .. };
+    assert_eq!(sorter.check(&b"a\nb\nb\n"[..]).unwrap(), None);
+    let found = sorter.check(&b"a\nc\nb"[..]).unwrap().unwrap();
+    assert_eq!((found.number, &found.line[..]), (3, &b"b"[..]));
+    let strict = Sorter { unique: true, .. };
+    assert_eq!(strict.check(&b"a\nb\nb\n"[..]).unwrap().unwrap().number, 3);
+}
+
+#[test]
+fn a_key_is_the_part_of_the_line_between_its_places() {
+    let part = |from, to, separator| {
+        let line = &b"  ab cd:ef"[..];
+        String::from_utf8(Key { from, to, ..Key::line() }.part(line, separator).to_vec()).unwrap()
+    };
+    let at = |fields, chars, unblanked| Place { fields, chars, unblanked };
+    assert_eq!(part(at(0, 0, false), Some(at(1, 0, false)), None), "  ab");
+    assert_eq!(part(at(0, 0, true), Some(at(1, 0, false)), None), "ab");
+    assert_eq!(part(at(1, 0, false), None, None), " cd:ef");
+    assert_eq!(part(at(1, 1, true), Some(at(1, 2, true)), None), "d");
+    assert_eq!(part(at(1, 0, false), None, Some(b':')), "ef");
+    assert_eq!(part(at(5, 0, false), None, None), "");
+    assert!(Key { kind: Kind::Text, filter: Filter::default(), ..Key::line() }.to.is_none());
+}
+
+#[test]
+fn repeated_lines_preserve_stable_keys_and_run_boundaries() {
+    let data = b"1 first\n1 later\n1 first\n".repeat(32_000);
+    let stable = Sorter { order: Order { last_resort: false, ..order("n") }, .. };
+    assert_eq!(sorted(&stable, &[&data]), data);
+    let mut expected = b"1 first\n".repeat(64_000);
+    expected.extend_from_slice(&b"1 later\n".repeat(32_000));
+    for memory in [300_000, 1 << 30] {
+        let sorter = Sorter { memory, threads: 2, .. };
+        assert!(sorted(&sorter, &[&data]) == expected);
+        let unique = Sorter { unique: true, ..sorter };
+        assert_eq!(sorted(&unique, &[&data]), b"1 first\n1 later\n");
+    }
+}
+
+#[test]
+fn batched_lines_have_one_delimiter_per_copy() {
+    let mut out = pieces::Gather::of_size(Vec::new(), 113);
+    let mut expected = Vec::new();
+    for width in [0, 1, 6, 7, 8, 9, 65, 510, 511, 512, 1024] {
+        let line = vec![b'l'; width];
+        for copies in [0, 1, 2, 3, 23, 1025] {
+            crate::put_copies(mut out, &line, 0, copies).unwrap();
+            for _ in 0..copies {
+                expected.extend_from_slice(&line);
+                expected.push(0);
+            }
+        }
+    }
+    assert!(out.finish().unwrap() == expected);
+}
+
+#[test]
+fn merging_parts_restores_every_copy() {
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    for i in (0..5000).rev() {
+        input.extend_from_slice(format!("record {i:04}\n").as_bytes());
+    }
+    for i in 0..5000 {
+        expected.extend_from_slice(format!("record {i:04}\n").repeat(6).as_bytes());
+    }
+    let sorter = Sorter { threads: 2, .. };
+    assert!(sorted(&sorter, &[&input.repeat(6)]) == expected);
+}

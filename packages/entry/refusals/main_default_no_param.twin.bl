@@ -1,0 +1,9 @@
+// The twin: the default names the parameter.
+
+use blaze_file_system::{Dir, ReadOnly};
+use blaze_runtime::Cx;
+
+#[blaze_entry::main(data = dir("."))]
+pub fn main(_cx: &Cx, data: Dir<ReadOnly>) {
+    let _ = data;
+}

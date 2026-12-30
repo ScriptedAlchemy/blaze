@@ -1,0 +1,949 @@
+//! Streaming inflate (RFC 1951): a sans-IO state machine fed the input in any pieces, every block
+//! type (stored, fixed and dynamic Huffman).
+//!
+//! **Where the output goes** is the one seam ([`Sink`], rule 78), with two strategies:
+//!
+//! - [`Inflate`] appends to the caller's growing vector. What one feed writes is there for its
+//!   later matches to read; the last 32 KiB are copied to a window of its own only when the stream
+//!   goes on in another feed, before which the caller may drain the vector;
+//! - [`InflateInto`] writes into one slice the caller sized in advance (PNG's rows, an object of
+//!   known size): nothing is allocated, and a stream that would write past the slice is
+//!   [`Why::OutputOver`].
+//!
+//! **Bounds.** A hostile stream is bounded before a byte past its bound is written: the output
+//! may not pass [`Limits::most_out`], nor the input used so far times [`Limits::most_ratio`] (plus
+//! [`RATIO_SLACK`] for a stream's first symbols). Either is a typed refusal ([`Why::OutputOver`],
+//! [`Why::RatioOver`]), never a partial answer said whole. [`MAX_RATIO`] is DEFLATE's own
+//! largest ratio: a `most_ratio` at or above it refuses no valid stream for its ratio.
+//!
+//! **Memory.** The decode tables (about 23 KiB) live in the inflater; [`Inflate`] keeps them in a
+//! block of the caller's allocator, and its 32 KiB window in another that it asks for once a
+//! stream goes on in a second feed; [`InflateInto`] keeps them inline (box it if the stack is
+//! short). The caller's vector doubles as the output needs, after what the caller reserved is used up.
+//!
+//! **Decoding** is one function for every output and every piece of input. A 64-bit buffer is
+//! refilled by one 8-byte load, or byte by byte where fewer are left. An 11-bit literal/length
+//! table and an 8-bit distance table with subtables behind them ([`crate::huffman`]) say all that
+//! a code means in one look; once a block has proved long, two literals or a whole match where
+//! their codes fit in 11 bits. An inner loop takes the common steps, and what it cannot take one
+//! general step below it does. A match with its extra bits is taken as one step or not at all, so
+//! a piece's end inside it leaves the state as it was; the buffer holds 56 bits or more whenever
+//! input remains, and one step needs at most 48. One number, the output that the limits and the
+//! buffer are known to allow, is compared at every step, and worked out again only when a step
+//! would pass it.
+//!
+//! **Where a stream ends.** The bit buffer reads up to eight bytes ahead. When the final block
+//! ends, the whole bytes it read past it are kept in [`Inflate::tail`]: they are the next thing's
+//! (a zlib or gzip trailer, the next object of a git pack), and the framings feed them on.
+
+#![blaze::limit(io)]
+
+use core::{alloc::Allocator, hint::select_unpredictable};
+
+use blaze_int::Int;
+use blaze_own::{
+    Erased, Vec, cap, copy_back,
+    planted::{NoPlant, Planted},
+    replace_linear,
+};
+
+use crate::{
+    byte_count,
+    error::{Error, Format, Tree, Why},
+    huffman::{
+        COMMON, Distances, END, LANE, LITERAL, Literals, MATCH, Precode, RESERVED, VALUE, base, code_len, extra_bits,
+        field, step, written,
+    },
+    plant::DeflatePlant,
+    tables::{FIXED_DIST_LENS, FIXED_LIT_LENS, MAX_MATCH, PRECODE_ORDER, WINDOW},
+};
+
+/// A block that has taken this much of one feed's input has its table's entries joined ([`Literals::join`]).
+const LONG_BLOCK: usize = 1024;
+
+/// Output a stream may have before its ratio is held to [`Limits::most_ratio`]: its first
+/// symbols say more than any steady ratio does.
+pub const RATIO_SLACK: u64 = 1 << 12;
+
+/// DEFLATE's largest expansion: output bytes per input byte, in the limit of a long stream.
+///
+/// The most output per bit is a match of the longest length, 258 (literal/length symbol 285, no
+/// extra bits), at a distance whose code has no extra bits (codes 0 to 3), each code one bit
+/// long: a dynamic block may give the literal/length code just two symbols (285 and the
+/// end-of-block, 256), one bit each, and RFC 1951 lets a distance code hold a single one-bit
+/// code. So every 2 bits make 258 bytes: 258 * 8 / 2 = 1032 bytes per input byte. Headers,
+/// the first literal a match copies and the end only lower it. A caller sizing a bomb limit
+/// sets [`Limits::most_ratio`] at or above this to refuse nothing valid, below it to refuse the
+/// most repetitive streams too.
+pub const MAX_RATIO: u64 = 1032;
+
+/// How much a stream may say: every field is the caller's choice, so there is no default.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Limits {
+    /// The most bytes of output.
+    pub most_out: u64,
+    /// The most output per byte of DEFLATE input used, excluding whole bytes of read-ahead.
+    pub most_ratio: u64,
+    /// The most bytes of a gzip header (its extra field, name and comment); unused by deflate
+    /// and zlib, whose headers are two bytes.
+    pub most_header: u32,
+}
+
+/// What one feed did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fed {
+    /// Bytes of this call's input taken (into the output or the bit buffer).
+    pub consumed: usize,
+    /// Whether the stream has ended.
+    pub done: bool,
+}
+
+/// The tables of a block.
+struct Tables {
+    literals: Literals,
+    distances: Distances,
+    precode: Precode,
+    /// The lengths read so far: the precode's 19, then the two codes' together.
+    pre_lens: [u8; 19],
+    lens: [u8; 286 + 32],
+    /// Whether the tables hold the fixed code now (so a fixed block builds nothing).
+    fixed: bool,
+    /// Whether the entries of the literals' table are joined with those after them.
+    joined: bool,
+}
+
+impl Tables {
+    const EMPTY: Tables = Tables {
+        literals: Literals::EMPTY,
+        distances: Distances::EMPTY,
+        precode: Precode::EMPTY,
+        pre_lens: [0; 19],
+        lens: [0; 286 + 32],
+        fixed: false,
+        joined: false,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Header,
+    StoredHeader,
+    Stored { left: u16 },
+    TableHeader,
+    Precode { have: u16 },
+    Lengths { have: u16 },
+    Codes,
+    Done,
+    Failed(Why),
+}
+
+/// Where a step writes: the output from the stream's byte `from` on, and what came before it.
+struct Buffer<'a> {
+    out: &'a mut [u8],
+    from: u64,
+    /// The bytes before `from`, each at its place in the stream modulo [`WINDOW`]. Empty where `from` is 0.
+    window: &'a [u8],
+    /// Whether [`Sink::buffer`] can give one with more room.
+    grows: bool,
+}
+
+/// Where the output is: the seam between the two strategies.
+trait Sink {
+    /// The buffer for a step at the stream's byte `at`, with room for `need` bytes if it grows.
+    fn buffer(&mut self, at: u64, need: usize) -> Result<Buffer<'_>, Why>;
+}
+
+/// [`Inflate`]'s: what this feed appends to the caller's vector.
+struct Appended<'a, B: Allocator> {
+    out: &'a mut Vec<u8, B>,
+    /// The vector's length when the feed began, and the stream's.
+    base: usize,
+    from: u64,
+    window: &'a [u8],
+    most: usize,
+}
+
+/// The least that a vector grows by, if the caller allows as much.
+const GROWTH: usize = 1024;
+
+impl<B: Allocator> Sink for Appended<'_, B> {
+    fn buffer(&mut self, at: u64, need: usize) -> Result<Buffer<'_>, Why> {
+        let made = from_start(at, self.from);
+        let (least, room) = (made.saturating_add(need), self.out.len() - self.base);
+        if room < least {
+            let mut grown = made.saturating_mul(2).max(GROWTH).min(self.most).max(least);
+            // What the caller has reserved is used up before more is asked for.
+            let reserved = self.out.capacity() - self.base;
+            if reserved >= least {
+                grown = grown.min(reserved);
+            }
+            self.out.try_extend_zeroed(grown - room).map_err(Why::Alloc)?;
+        }
+        let out = self.out.as_mut_slice().get_mut(self.base..).unwrap_or_default();
+        Ok(Buffer { out, from: self.from, window: self.window, grows: true })
+    }
+}
+
+/// [`InflateInto`]'s: the caller's slice, all of the output.
+struct Whole<'a> {
+    out: &'a mut [u8],
+}
+
+impl Sink for Whole<'_> {
+    fn buffer(&mut self, _at: u64, _need: usize) -> Result<Buffer<'_>, Why> {
+        Ok(Buffer { out: self.out, from: 0, window: &[], grows: false })
+    }
+}
+
+/// How far the stream's byte `at` is past `from`. Both are in one buffer, so it is below the buffer's length.
+fn from_start(at: u64, from: u64) -> usize {
+    at.saturating_sub(from).saturate::<usize>()
+}
+
+/// Why the symbols of a block stopped. The step at hand is not taken then, but for a block's end.
+enum Pause {
+    /// The block ended.
+    Block,
+    /// The input did, perhaps inside a step.
+    Input,
+    /// The next step needs this much room, and the buffer can grow.
+    Room(usize),
+    /// The block is long and the table's entries are not joined yet.
+    Long,
+}
+
+/// The decoder's state, whatever the output: see the module. `P` is the plant seam.
+struct Core<P> {
+    tables: Tables,
+    /// Bytes written: the output's length so far.
+    written: u64,
+    bits: u64,
+    nbits: u32,
+    state: State,
+    last_block: bool,
+    hlit: u16,
+    hdist: u16,
+    hclen: u16,
+    /// Bytes of input taken.
+    taken: u64,
+    window: usize,
+    limits: Limits,
+    /// Whole bytes the bit buffer read past the final block.
+    tail: [u8; 8],
+    tail_len: usize,
+    /// The plant seam: [`NoPlant`] where it ships.
+    plant: P,
+}
+
+impl<P: Planted<DeflatePlant>> Core<P> {
+    const fn new(limits: Limits, plant: P) -> Core<P> {
+        Core {
+            plant,
+            tables: Tables::EMPTY,
+            written: 0,
+            bits: 0,
+            nbits: 0,
+            state: State::Header,
+            last_block: false,
+            hlit: 0,
+            hdist: 0,
+            hclen: 0,
+            taken: 0,
+            window: WINDOW,
+            limits,
+            tail: [0; 8],
+            tail_len: 0,
+        }
+    }
+
+    fn finish(&self) -> Result<(), Error> {
+        match self.state {
+            State::Done => Ok(()),
+            State::Failed(why) => Err(Error::new(Format::Deflate, self.taken, why)),
+            State::Header
+            | State::StoredHeader
+            | State::Stored { .. }
+            | State::TableHeader
+            | State::Precode { .. }
+            | State::Lengths { .. }
+            | State::Codes => Err(Error::new(Format::Deflate, self.taken, Why::Truncated)),
+        }
+    }
+
+    fn fail(&mut self, why: Why) -> Error {
+        self.state = State::Failed(why);
+        Error::new(Format::Deflate, self.taken, why)
+    }
+
+    fn tail(&self) -> &[u8] {
+        // end_block counts only bytes present in this array.
+        self.tail.split_at(self.tail_len).0
+    }
+
+    fn refill(&mut self, input: &[u8], at: &mut usize) {
+        while self.nbits < 56 {
+            let Some(&byte) = input.get(*at) else { break };
+            self.bits |= u64::from(byte) << self.nbits;
+            self.nbits += 8;
+            *at += 1;
+            self.taken = self.taken.saturating_add(1);
+        }
+    }
+
+    fn skip(&mut self, n: u32) {
+        self.bits >>= n;
+        self.nbits -= n;
+    }
+
+    fn take(&mut self, n: u32) -> u16 {
+        let value = field(self.bits, n).truncate_to::<u16>();
+        self.skip(n);
+        value
+    }
+
+    fn end_block(&mut self) -> Result<(), Why> {
+        if !self.last_block {
+            self.state = State::Header;
+            return Ok(());
+        }
+        self.state = State::Done;
+        let partial = self.nbits % 8;
+        self.skip(partial);
+        self.tail = self.bits.to_le_bytes();
+        let Ok(whole) = usize::try_from(self.nbits / 8) else {
+            return Err(Why::Truncated);
+        };
+        self.tail_len = self.tail.get(..whole).ok_or(Why::Truncated)?.len();
+        self.bits = 0;
+        self.nbits = 0;
+        Ok(())
+    }
+
+    /// Whether `more` bytes fit after consuming their symbol. Whole bytes still
+    /// buffered can belong to a trailer or another stream.
+    fn room(&self, more: u64) -> Result<(), Why> {
+        let output = self.written.checked_add(more).ok_or(Why::OutputOver { most: self.limits.most_out })?;
+        if output > self.limits.most_out {
+            return Err(Why::OutputOver { most: self.limits.most_out });
+        }
+        let input = self.taken - u64::from(self.nbits / 8);
+        let most = input.saturating_mul(self.limits.most_ratio).saturating_add(RATIO_SLACK);
+        if output > most && !self.plant.has(DeflatePlant::RatioUnchecked) {
+            return Err(Why::RatioOver { input, output, most_ratio: self.limits.most_ratio });
+        }
+        Ok(())
+    }
+
+    fn run<S: Sink>(&mut self, input: &[u8], at: &mut usize, sink: &mut S) -> Result<(), Why> {
+        // The room that the next step is known to need.
+        let mut need = 0;
+        loop {
+            match self.state {
+                State::Done => return Ok(()),
+                State::Failed(why) => return Err(why),
+                State::Header => {
+                    self.refill(input, at);
+                    if self.nbits < 3 {
+                        return Ok(());
+                    }
+                    let header = self.take(3);
+                    self.last_block = header & 1 != 0;
+                    self.state = match header >> 1 {
+                        0 => State::StoredHeader,
+                        1 => {
+                            let t = &mut self.tables;
+                            if !t.fixed {
+                                t.literals.build(&FIXED_LIT_LENS, Tree::Literals)?;
+                                t.distances.build(&FIXED_DIST_LENS, Tree::Distances)?;
+                                t.fixed = true;
+                                t.joined = false;
+                            }
+                            State::Codes
+                        }
+                        2 => State::TableHeader,
+                        _ => return Err(Why::BlockType),
+                    };
+                }
+                State::StoredHeader => {
+                    let partial = self.nbits % 8;
+                    self.skip(partial);
+                    self.refill(input, at);
+                    if self.nbits < 32 {
+                        return Ok(());
+                    }
+                    let len = self.take(16);
+                    let nlen = self.take(16);
+                    if len != !nlen {
+                        return Err(Why::StoredLength { len, nlen });
+                    }
+                    self.state = State::Stored { left: len };
+                }
+                State::Stored { left } => {
+                    if left == 0 {
+                        self.end_block()?;
+                        continue;
+                    }
+                    let buffer = sink.buffer(self.written, usize::from(left))?;
+                    let w = from_start(self.written, buffer.from);
+                    let (_, free) = buffer.out.split_at_mut_checked(w).unwrap_or_default();
+                    if self.nbits >= 8 {
+                        // The bytes the bit buffer read ahead come first, one by one.
+                        let [byte, ..] = self.take(8).to_le_bytes();
+                        self.room(1)?;
+                        *free.first_mut().ok_or(Why::OutputOver { most: self.written })? = byte;
+                        self.written += 1;
+                        self.state = State::Stored { left: left - 1 };
+                        continue;
+                    }
+                    if free.is_empty() {
+                        // A buffer that can grow has room: this output is full.
+                        self.room(1)?;
+                        return Err(Why::OutputOver { most: self.written });
+                    }
+                    let rest = input.get(*at..).unwrap_or_default();
+                    let n = usize::from(left).min(rest.len()).min(free.len());
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    self.taken = self.taken.saturating_add(byte_count(n));
+                    self.room(byte_count(n))?;
+                    if let (Some(to), Some(from)) = (free.get_mut(..n), rest.get(..n)) {
+                        to.copy_from_slice(from);
+                    }
+                    self.written += byte_count(n);
+                    *at += n;
+                    self.state = State::Stored { left: left - n.truncate_to::<u16>() };
+                }
+                State::TableHeader => {
+                    self.refill(input, at);
+                    if self.nbits < 14 {
+                        return Ok(());
+                    }
+                    self.hlit = self.take(5) + 257;
+                    self.hdist = self.take(5) + 1;
+                    self.hclen = self.take(4) + 4;
+                    // HDIST spans 1..=32. Symbols 30 and 31 are illegal only if used.
+                    if self.hlit > 286 {
+                        return Err(Why::TooManyCodes { literals: self.hlit, distances: self.hdist });
+                    }
+                    self.tables.pre_lens = [0; 19];
+                    self.state = State::Precode { have: 0 };
+                }
+                State::Precode { mut have } => {
+                    while have < self.hclen {
+                        self.refill(input, at);
+                        if self.nbits < 3 {
+                            self.state = State::Precode { have };
+                            return Ok(());
+                        }
+                        let bad = Why::BadCode(Tree::Precode);
+                        let index = *PRECODE_ORDER.get(usize::from(have)).ok_or(bad)?;
+                        let Ok(value) = u8::try_from(self.take(3)) else {
+                            return Err(bad);
+                        };
+                        *self.tables.pre_lens.get_mut(index).ok_or(bad)? = value;
+                        have += 1;
+                    }
+                    let t = &mut self.tables;
+                    t.precode.build(&t.pre_lens, Tree::Precode)?;
+                    self.state = State::Lengths { have: 0 };
+                }
+                State::Lengths { mut have } => {
+                    let total = self.hlit + self.hdist;
+                    while have < total {
+                        self.refill(input, at);
+                        let entry = self.tables.precode.find(self.bits);
+                        let len = step(entry);
+                        if len > self.nbits {
+                            self.state = State::Lengths { have };
+                            return Ok(());
+                        }
+                        let [_, _, _, _, symbol, ..] = entry.to_le_bytes();
+                        if symbol < 16 {
+                            self.skip(len);
+                            *self.tables.lens.get_mut(usize::from(have)).ok_or(Why::RepeatPastEnd)? = symbol;
+                            have += 1;
+                            continue;
+                        }
+                        let (extra, least) = match symbol {
+                            16 => (2, 3),
+                            17 => (3, 3),
+                            _ => (7, 11),
+                        };
+                        if self.nbits < len + extra {
+                            self.state = State::Lengths { have };
+                            return Ok(());
+                        }
+                        if symbol == 16 && have == 0 {
+                            return Err(Why::RepeatFirst);
+                        }
+                        self.skip(len);
+                        let count = least + self.take(extra);
+                        if have + count > total {
+                            return Err(Why::RepeatPastEnd);
+                        }
+                        let value = match symbol {
+                            16 => *self.tables.lens.get(usize::from(have) - 1).ok_or(Why::RepeatFirst)?,
+                            _ => 0,
+                        };
+                        let from = usize::from(have);
+                        self.tables
+                            .lens
+                            .get_mut(from..from + usize::from(count))
+                            .ok_or(Why::RepeatPastEnd)?
+                            .fill(value);
+                        have += count;
+                    }
+                    let t = &mut self.tables;
+                    if *t.lens.get(256).ok_or(Why::NoEndOfBlock)? == 0 {
+                        return Err(Why::NoEndOfBlock);
+                    }
+                    let lens = t.lens.get(..usize::from(total)).ok_or(Why::RepeatPastEnd)?;
+                    let hlit = usize::from(self.hlit);
+                    if hlit > lens.len() {
+                        return Err(Why::RepeatPastEnd);
+                    }
+                    let (lit, dist) = lens.split_at(hlit);
+                    t.literals.build(lit, Tree::Literals)?;
+                    t.distances.build(dist, Tree::Distances)?;
+                    t.fixed = false;
+                    t.joined = false;
+                    self.state = State::Codes;
+                }
+                State::Codes => {
+                    let mut buffer = sink.buffer(self.written, need)?;
+                    match self.symbols(input, at, &mut buffer)? {
+                        Pause::Input => return Ok(()),
+                        Pause::Block => self.end_block()?,
+                        Pause::Room(more) => need = more,
+                        Pause::Long => {
+                            let t = &mut self.tables;
+                            t.literals.join(&t.distances);
+                            t.joined = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The symbols of a Huffman block until there is a reason to stop, see [`Pause`].
+    #[inline(never)]
+    fn symbols(&mut self, input: &[u8], at: &mut usize, buffer: &mut Buffer<'_>) -> Result<Pause, Why> {
+        let (literals, distances) = (&self.tables.literals, &self.tables.distances);
+        let (mut bits, mut nbits, mut pos) = (self.bits, self.nbits, *at);
+        let out = &mut *buffer.out;
+        let (mut w, window) = (from_start(self.written, buffer.from), self.window);
+        // The input taken before this feed's, so `taken` is `before + pos` throughout.
+        let before = self.taken - byte_count(pos);
+        // The output known to be allowed. Input only adds to it, so it stays true.
+        let mut allowed = 0;
+        // A long block stops where its table is to be joined.
+        let long = if self.tables.joined { input.len() } else { pos.saturating_add(LONG_BLOCK).min(input.len()) };
+        let near = input.get(..long).unwrap_or_default();
+        let ended = loop {
+            // The bits above `nbits` are the input's next ones, or zero, so OR-ing them in again changes nothing.
+            if let Some(word) = input.get(pos..).and_then(|rest| rest.first_chunk::<8>()) {
+                (bits, pos, nbits) = filled(bits, pos, nbits, word);
+            } else {
+                while nbits < 56 {
+                    let Some(&byte) = input.get(pos) else { break };
+                    bits |= u64::from(byte) << nbits;
+                    nbits += 8;
+                    pos += 1;
+                }
+            }
+            if pos > long {
+                break Ok(Pause::Long);
+            }
+            if nbits >= 56 {
+                // With eight bytes still ahead, the last refill loaded a full word.
+                // Only 56 to 63 bits count as taken, but all 64 are available to look at.
+                // Two joined steps use at most 2 * (11 + 13) bits, leaving at least
+                // 16 for the next 11-bit prefix before the next refill. Neither
+                // subtraction below can wrap even with just 56 counted bits.
+                let open = out.get_mut(..allowed).unwrap_or_default();
+                let mut entry = literals.look(bits);
+                while let Some(word) = near.get(pos..).and_then(|rest| rest.first_chunk::<8>()) {
+                    let rest = bits >> step(entry);
+                    let second = literals.look(rest);
+                    let Some(next) = common_step(open, w, window, bits, entry) else { break };
+                    w = next;
+                    nbits = nbits.wrapping_sub(step(entry));
+                    bits = rest;
+                    let rest = bits >> step(second);
+                    entry = literals.look(rest);
+                    let Some(next) = common_step(open, w, window, bits, second) else {
+                        (bits, pos, nbits) = filled(bits, pos, nbits, word);
+                        break;
+                    };
+                    w = next;
+                    nbits = nbits.wrapping_sub(step(second));
+                    (bits, pos, nbits) = filled(rest, pos, nbits, word);
+                }
+            }
+            // Any step.
+            let entry = literals.find(bits);
+            let len = step(entry);
+            if entry & LITERAL != 0 {
+                // The first alone.
+                let len = code_len(entry);
+                if len > nbits {
+                    break Ok(Pause::Input);
+                }
+                let [_, _, _, _, byte, ..] = entry.to_le_bytes();
+                if w >= allowed {
+                    match self.allow(
+                        buffer.from,
+                        w + 1,
+                        before + byte_count(pos) - u64::from((nbits - len) / 8),
+                        out.len(),
+                        buffer.grows,
+                    ) {
+                        Ok(Some(more)) => allowed = more,
+                        Ok(None) => break Ok(Pause::Room(1)),
+                        Err(why) => break Err(why),
+                    }
+                }
+                bits >>= len;
+                nbits -= len;
+                if let Some(slot) = out.get_mut(w) {
+                    *slot = byte;
+                }
+                w += 1;
+                continue;
+            }
+            if len > nbits {
+                break Ok(Pause::Input);
+            }
+            let (length, distance, used) = if entry & MATCH != 0 {
+                (written(entry), base(entry) + extra_bits(bits, entry), len)
+            } else if entry & VALUE != 0 {
+                let rest = bits >> len;
+                let after = distances.find(rest);
+                let used = len + step(after);
+                if used > nbits {
+                    break Ok(Pause::Input);
+                }
+                if after & VALUE == 0 {
+                    break Err(no_value(after, Tree::Distances));
+                }
+                (base(entry) + extra_bits(bits, entry), base(after) + extra_bits(rest, after), used)
+            } else if entry & END != 0 {
+                bits >>= len;
+                nbits -= len;
+                break Ok(Pause::Block);
+            } else {
+                break Err(no_value(entry, Tree::Literals));
+            };
+            if distance > w || distance > window {
+                let have = (buffer.from + byte_count(w)).min(byte_count(window));
+                if byte_count(distance) > have {
+                    break Err(Why::TooFar { distance: distance.truncate_to::<u32>(), have });
+                }
+            }
+            if w + length > allowed {
+                match self.allow(
+                    buffer.from,
+                    w + length,
+                    before + byte_count(pos) - u64::from((nbits - used) / 8),
+                    out.len(),
+                    buffer.grows,
+                ) {
+                    Ok(Some(more)) => allowed = more,
+                    Ok(None) => break Ok(Pause::Room(length)),
+                    Err(why) => break Err(why),
+                }
+            }
+            bits >>= used;
+            nbits -= used;
+            let distance = distance + usize::from(distance < w && self.plant.has(DeflatePlant::MatchOffByOne));
+            copy_match(out, buffer.window, buffer.from, w, distance, length);
+            w += length;
+        };
+        self.bits = bits & ((1 << nbits) - 1);
+        self.nbits = nbits;
+        self.taken = before.saturating_add(byte_count(pos));
+        self.written = buffer.from.saturating_add(byte_count(w));
+        *at = pos;
+        ended
+    }
+
+    /// The output that `input` bytes allow, counted from `from`, if it may hold `need` bytes. None where only the
+    /// buffer has to grow for it.
+    #[cold]
+    #[inline(never)]
+    fn allow(&self, from: u64, need: usize, input: u64, room: usize, grows: bool) -> Result<Option<usize>, Why> {
+        let (output, most_out) = (from.saturating_add(byte_count(need)), self.limits.most_out);
+        let by_ratio = match self.plant.has(DeflatePlant::RatioUnchecked) {
+            true => u64::MAX,
+            false => input.saturating_mul(self.limits.most_ratio).saturating_add(RATIO_SLACK),
+        };
+        if output > most_out {
+            return Err(Why::OutputOver { most: most_out });
+        }
+        if output > by_ratio {
+            return Err(Why::RatioOver { input, output, most_ratio: self.limits.most_ratio });
+        }
+        match need <= room {
+            true => Ok(Some(from_start(most_out.min(by_ratio), from).min(room))),
+            false if grows => Ok(None),
+            false => Err(Why::OutputOver { most: from.saturating_add(byte_count(room)) }),
+        }
+    }
+}
+
+/// Write a literal, a pair or a short match wholly in the allowed output.
+#[inline(always)]
+fn common_step(open: &mut [u8], w: usize, window: usize, bits: u64, entry: u64) -> Option<usize> {
+    if entry & COMMON == 0 {
+        return None;
+    }
+    let literal = entry & LITERAL != 0;
+    let count = written(entry);
+    let distance = select_unpredictable(literal, LANE, base(entry) + extra_bits(bits, entry));
+    if distance < LANE || distance > window {
+        return None;
+    }
+    let (history, free) = open.split_at_mut_checked(w)?;
+    let to = free.first_chunk_mut::<{ LANE + 2 }>()?;
+    let from = history.get(w.checked_sub(distance)?..)?.first_chunk::<LANE>()?;
+    // A literal keeps the first two bytes. A match covers them with the copy.
+    // Both stores stay in the allowed space. Only the first count bytes advance
+    // the history, and COMMON guarantees count <= LANE, so w + count fits.
+    *to.first_chunk_mut::<2>()? = base(entry).truncate_to::<u16>().to_le_bytes();
+    let offset = 2 * usize::from(literal);
+    *to.get_mut(offset..)?.first_chunk_mut::<LANE>()? = *from;
+    Some(w.wrapping_add(count))
+}
+
+/// The bit buffer, the input's place and the count of bits after `word`, the input's next eight bytes, is put behind
+/// the `nbits` there are: 56 to 63 whole bits of whole bytes.
+#[inline(always)]
+fn filled(bits: u64, pos: usize, nbits: u32, word: &[u8; 8]) -> (u64, usize, u32) {
+    let bytes = ((nbits & 63) ^ 63) >> 3;
+    (bits | (u64::from_le_bytes(*word) << (nbits & 63)), pos + bytes.widen_to::<usize>(), nbits | 56)
+}
+
+/// What an entry says that is neither literal, end nor value.
+#[cold]
+fn no_value(entry: u64, tree: Tree) -> Why {
+    if entry & RESERVED == 0 {
+        return Why::BadCode(tree);
+    }
+    Why::BadSymbol { tree, symbol: base(entry).truncate_to::<u16>() }
+}
+
+/// Copies the match of a step, which the caller found to be in the history and in the room.
+#[inline(always)]
+fn copy_match(out: &mut [u8], window: &[u8], from: u64, w: usize, distance: usize, length: usize) {
+    if distance > w {
+        return copy_across(out, window, from, w, distance, length);
+    }
+    copy_back(out, w, distance, length);
+}
+
+/// A match that begins in the window, before the buffer, and may go on in the buffer's first bytes.
+#[cold]
+#[inline(never)]
+fn copy_across(out: &mut [u8], window: &[u8], from: u64, w: usize, distance: usize, length: usize) {
+    let before = (distance - w).min(length);
+    let start = from.wrapping_sub(byte_count(distance - w));
+    for (at, to) in (start..).zip(out.iter_mut().skip(w).take(before)) {
+        *to = window.get(window_offset(at)).copied().unwrap_or_default();
+    }
+    if length > before {
+        copy_back(out, w + before, distance, length - before);
+    }
+}
+
+/// Where the window keeps the stream's byte `at`.
+fn window_offset(at: u64) -> usize {
+    field(at, WINDOW.trailing_zeros())
+}
+
+/// A streaming inflater appending to the caller's vector: see the module. `P` is the plant seam
+/// (D165): shipped code names [`Inflate`], this with [`NoPlant`].
+pub struct PlantedInflate<A: Allocator, P> {
+    // A failed allocation is terminal and reported by both feed and finish.
+    core: Result<cap::Box<Core<P>>, Error>,
+    window: cap::Vec<u8>,
+    storage: Erased<A>,
+    /// Bytes appended to the caller's vectors by the feeds so far, the last of which the window holds.
+    appended: u64,
+}
+
+impl<A: Allocator, P> Drop for PlantedInflate<A, P> {
+    #[blaze::consumes]
+    fn drop(&mut self) {
+        with alloc = self.storage.handle() {
+            replace_linear(&mut self.window, cap::Vec::new()).free();
+            let ended = Error::new(Format::Deflate, 0, Why::Truncated);
+            if let Ok(core) = replace_linear(&mut self.core, Err(ended)) {
+                core.free();
+            }
+        }
+    }
+}
+
+/// The inflater as it ships: [`PlantedInflate`] with no plant.
+pub type Inflate<A> = PlantedInflate<A, NoPlant>;
+
+impl<A: Allocator> PlantedInflate<A, NoPlant> {
+    /// An inflater held to `limits`, its window and tables in `alloc`.
+    pub fn new_in(limits: Limits, alloc: A) -> Inflate<A> {
+        PlantedInflate::new_planted(limits, alloc, NoPlant)
+    }
+}
+
+impl<A: Allocator, P: Planted<DeflatePlant>> PlantedInflate<A, P> {
+    /// [`Inflate::new_in`] with its plant seam: `plant` is a control's [`DeflatePlant`].
+    pub fn new_planted(limits: Limits, alloc: A, plant: P) -> PlantedInflate<A, P> {
+        let storage = Erased::new(alloc);
+        let core = with alloc = storage.handle() { cap::Box::try_new(Core::new(limits, plant)) };
+        let core = core.map_err(|refused| Error::new(Format::Deflate, 0, Why::Alloc(refused.why)));
+        PlantedInflate { core, window: cap::Vec::new(), storage, appended: 0 }
+    }
+
+    pub(crate) fn set_window(&mut self, window: usize) {
+        if let Ok(core) = &mut self.core {
+            core.window = window;
+        }
+    }
+
+    /// Takes what it can of `input`, appending the output it makes to `out`. Once the stream has
+    /// ended nothing more is taken. On an error the stream is refused for good: `out` holds what
+    /// was made before it, which the caller must not take as the stream's output.
+    pub fn feed<B: Allocator>(&mut self, input: &[u8], out: &mut Vec<u8, B>) -> Result<Fed, Error> {
+        let mut at = 0usize;
+        let core = self.core.as_mut().map_err(|error| *error)?;
+        if let State::Failed(why) = core.state {
+            return Err(Error::new(Format::Deflate, core.taken, why));
+        }
+        let (base, from) = (out.len(), self.appended);
+        let most = from_start(core.limits.most_out, from);
+        let ran = core.run(input, &mut at, &mut Appended { out, base, from, window: &self.window, most });
+        let made = from_start(core.written, from);
+        out.truncate(base + made);
+        ran.map_err(|why| core.fail(why))?;
+        self.appended = core.written;
+        let done = core.state == State::Done;
+        if !done && made != 0 {
+            if self.window.is_empty() {
+                with alloc = self.storage.handle() {
+                    let window = cap::Vec::try_from_elem(0u8, WINDOW).map_err(|why| core.fail(Why::Alloc(why)))?;
+                    replace_linear(&mut self.window, window).free();
+                }
+            }
+            // The next feed's matches read them there.
+            let last = out.as_slice().get(base + made.saturating_sub(WINDOW)..).unwrap_or_default();
+            let start = window_offset(core.written - byte_count(last.len()));
+            let (head, tail) = last.split_at(last.len().min(WINDOW - start));
+            if let Some(to) = self.window.get_mut(start..start + head.len()) {
+                to.copy_from_slice(head);
+            }
+            if let Some(to) = self.window.get_mut(..tail.len()) {
+                to.copy_from_slice(tail);
+            }
+        }
+        Ok(Fed { consumed: at, done })
+    }
+
+    /// Whether the final block has ended.
+    pub fn is_done(&self) -> bool {
+        matches!(&self.core, Ok(core) if core.state == State::Done)
+    }
+
+    /// The input ended: an error unless the stream did.
+    pub fn finish(&self) -> Result<(), Error> {
+        self.core.as_ref().map_err(|error| *error)?.finish()
+    }
+
+    /// The whole bytes read past the final block: the next thing's (see the module).
+    pub fn tail(&self) -> &[u8] {
+        match &self.core {
+            Ok(core) => core.tail(),
+            Err(_) => &[],
+        }
+    }
+
+    /// Bytes of output so far.
+    pub fn written(&self) -> u64 {
+        self.appended
+    }
+
+    /// Bytes of input taken so far, the bit buffer's included.
+    pub fn taken(&self) -> u64 {
+        match &self.core {
+            Ok(core) => core.taken,
+            Err(_) => 0,
+        }
+    }
+}
+
+/// A streaming inflater writing into one slice the caller sized: see the module. `P` is the
+/// plant seam (D165): shipped code names [`InflateInto`], this with [`NoPlant`].
+pub struct PlantedInflateInto<P> {
+    core: Core<P>,
+}
+
+/// The slice inflater as it ships: [`PlantedInflateInto`] with no plant.
+pub type InflateInto = PlantedInflateInto<NoPlant>;
+
+impl PlantedInflateInto<NoPlant> {
+    /// An inflater held to `limits` (and to the slice it is fed: the lesser bound wins).
+    pub const fn new(limits: Limits) -> InflateInto {
+        PlantedInflateInto { core: Core::new(limits, NoPlant) }
+    }
+}
+
+impl<P: Planted<DeflatePlant>> PlantedInflateInto<P> {
+    pub(crate) fn set_window(&mut self, window: usize) {
+        self.core.window = window;
+    }
+
+    /// [`InflateInto::new`] with its plant seam: `plant` is a control's
+    /// [`DeflatePlant`].
+    pub const fn new_planted(limits: Limits, plant: P) -> PlantedInflateInto<P> {
+        PlantedInflateInto { core: Core::new(limits, plant) }
+    }
+
+    /// Takes what it can of `input`, writing the output into `out` after the
+    /// [`InflateInto::written`] bytes already there. `out` must be the same buffer on every
+    /// feed, its written bytes untouched: a match reads them back. The bytes after the written ones
+    /// may change too. A stream that would write past `out`'s end is [`Why::OutputOver`].
+    pub fn feed(&mut self, input: &[u8], out: &mut [u8]) -> Result<Fed, Error> {
+        let mut at = 0usize;
+        if let State::Failed(why) = self.core.state {
+            return Err(Error::new(Format::Deflate, self.core.taken, why));
+        }
+        if self.core.written > byte_count(out.len()) {
+            return Err(self.core.fail(Why::OutputOver { most: byte_count(out.len()) }));
+        }
+        if let Err(why) = self.core.run(input, &mut at, &mut Whole { out }) {
+            return Err(self.core.fail(why));
+        }
+        Ok(Fed { consumed: at, done: self.core.state == State::Done })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.core.state == State::Done
+    }
+
+    pub fn finish(&self) -> Result<(), Error> {
+        self.core.finish()
+    }
+
+    pub fn tail(&self) -> &[u8] {
+        self.core.tail()
+    }
+
+    /// Bytes written into the slice: the output is its first this many.
+    pub fn written(&self) -> u64 {
+        self.core.written
+    }
+
+    pub fn taken(&self) -> u64 {
+        self.core.taken
+    }
+}

@@ -1,0 +1,251 @@
+# Run the parts of quick in parallel. main gets every test on every system afterwards.
+# One run on main at a time: it always ends, and only the newest commit waits for it, so a queue never grows.
+# Before a merge: cd compiler && zig build quick
+name: ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  what:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      text: ${{ steps.files.outputs.text }}
+      systems: ${{ steps.files.outputs.systems }}
+      green: ${{ steps.files.outputs.green }}
+    steps:
+      - id: files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PULL: ${{ github.event.pull_request.number }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          SYSTEMS: >-
+            [{"system":"macos-arm64","runner":"macos-15"},
+             {"system":"linux-arm64","runner":"ubuntu-24.04-arm"},
+             {"system":"linux-x86_64","runner":"ubuntu-24.04"},
+             {"system":"windows-x86_64","runner":"windows-2025"}]
+        run: |
+          # Whether a page of changed files holds only text and pictures. Both paths of a rename count.
+          only='length > 0 and length < 300 and all(.[] | .filename, (.previous_filename // empty);
+            (test("[[:cntrl:]]") | not) and test("^(packages/site-web/(guides|philosophy)/.*|[^/]+)\\.(md|svg|png|webp|avif|jpg|gif|pdf)$"))'
+          pages=''
+          green=''
+          if [[ $EVENT == pull_request ]]; then
+            pages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL/files?per_page=100" --jq "$only") || pages=
+          elif [[ $EVENT == push ]]; then
+            # Commits that waited and were overtaken had no run, so compare with the last commit that passed.
+            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty') || green=
+            if [[ $green ]]; then
+              pages=$(gh api "repos/$GITHUB_REPOSITORY/compare/$green...$GITHUB_SHA" --jq ".files | $only") || pages=
+            fi
+          fi
+          # An answer that is missing or incomplete counts as code.
+          text=false
+          if [[ $pages && $pages != *false* ]]; then text=true; fi
+          systems=$(jq -ce --arg event "$EVENT" --arg text "$text" --argjson labels "$LABELS" '
+            ($labels // [] | map(ascii_downcase)) as $tags |
+            def tagged($name): $tags | index("ci:" + $name) != null;
+            map(select(if $event != "pull_request" then $text == "false"
+              else tagged("all") or tagged(.system) or tagged(.system | split("-")[0]) end)) |
+            # Windows spends most of its time compiling. Elsewhere split the long integration tests.
+            map((if .system == "windows-x86_64" then 1 else 2 end) as $count |
+              . + {part:"tools", shard:""},
+              (range(1; $count + 1) as $i | . + {part:"suite", shard:"\($i)/\($count)"}))' <<< "$SYSTEMS")
+          printf "text=%s\nsystems=%s\ngreen=%s\n" "$text" "$systems" "$green" | tee -a "$GITHUB_OUTPUT"
+
+  quick:
+    needs: what
+    if: github.event_name == 'pull_request' && needs.what.outputs.text == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [native, cross, tools]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # A red main belongs to nobody, so every pull request shows it. It is no fault of the pull request: never fail here.
+      - name: Is main red?
+        if: matrix.part == 'native'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in ci.yml archive.yml; do
+            # A cancelled run says nothing, so take the newest that came to a result.
+            last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$file/runs?branch=main&event=push&status=completed&per_page=50" --jq '
+              [.workflow_runs[] | select(.conclusion | IN("success", "failure", "timed_out", "startup_failure"))][0]
+              | if . then "\(.conclusion) \(.head_sha[0:10]) \(.html_url)" else empty end') || last=
+            read -r result commit link <<< "$last" || true
+            case $result in
+              success) echo "$file passed on main at $commit: $link" ;;
+              '') echo "::warning title=main is not known::No result of $file on main could be read" ;;
+              *) echo "::warning title=main is red::$file failed on main at $commit, not in this pull request: $link" ;;
+            esac
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+        with:
+          bootstrap: ${{ matrix.part == 'tools' && !contains(needs.what.outputs.systems, 'linux-x86_64') && 'seed' || 'restore' }}
+      - run: zig build quick-${{ matrix.part }} -j8 --summary all
+        working-directory: compiler
+
+  test:
+    needs: what
+    if: needs.what.outputs.systems != '[]'
+    name: test (${{ matrix.system }}, ${{ matrix.shard || matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.what.outputs.systems) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: compiler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+        with:
+          bootstrap: ${{ matrix.part == 'tools' && 'seed' || 'restore' }}
+      # For the tests that build and run a program with std.
+      - uses: ./.github/actions/library
+        with:
+          cache: 'true'
+      # A package edit can leave the compiler suite unchanged. Both shards link the same
+      # binary. A manifest hit opens its build configuration in c/ directly.
+      # Restore it together with the manifest and the generated builtin.zig inputs.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: suite-cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.system == 'macos-arm64' && matrix.part == 'suite'
+        with:
+          path: &suite-paths |
+            ${{ runner.temp }}/zig-global/b
+            compiler/.zig-cache/c
+            compiler/.zig-cache/h
+            compiler/.zig-cache/o/*/*
+            !compiler/.zig-cache/o/*/*_zcu.o
+          key: mac-suite-stripped-v3-${{ matrix.runner }}-${{ hashFiles('.github/actions/zig/action.yml', 'compiler/src/**', 'compiler/*.zig', 'compiler/*.zon', 'compiler/library.patch', 'project.bl', 'packages/*/package.bl', 'packages/session/src/**', 'packages/rows/src/**', 'packages/channel/src/**', 'packages/view/src/**') }}
+      # LLVM takes 13 GB there for the tests alone, and what does not fit stops the whole machine.
+      - run: sudo sh -c 'fallocate -l 16G /mnt/more && chmod 600 /mnt/more && mkswap /mnt/more && swapon /mnt/more' && free -g
+        if: matrix.system == 'linux-arm64'
+      # Each Linux integration test builds std with two compiler threads on a four-core runner.
+      - env:
+          PART: ${{ matrix.part }}
+          SHARD: ${{ matrix.shard }}
+          BLAZE_TEST_TIMES: '1'
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then export BLAZE_TEST_JOBS=2; fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            export BLAZE_SEED="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+            export BLAZE_EDIT_FUEL=1000
+            echo "BLAZE_SEED=$BLAZE_SEED BLAZE_EDIT_FUEL=$BLAZE_EDIT_FUEL"
+          fi
+          # Zig expects its scratch directory to exist when restoring a local cache.
+          if [[ -d .zig-cache ]]; then mkdir -p .zig-cache/tmp; fi
+          args=("test-$PART" --summary all)
+          if [[ -n "$SHARD" ]]; then args+=("-Dshard=$SHARD"); fi
+          # Linux ARM suite links have reached 14 GiB. Keep Debug checks,
+          # and replay failures with symbols and the original seed.
+          if [[ "$PART" == suite && -n "$SHARD" && ( "$RUNNER_OS" == macOS || "$RUNNER_OS" == Linux ) ]]; then
+            zig build "${args[@]}" -Dstrip=true || {
+              first_status=$?
+              echo "Repeating shard $SHARD with debug information for diagnostics."
+              zig build "${args[@]}" || true
+              exit "$first_status"
+            }
+          else
+            zig build "${args[@]}"
+          fi
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: startsWith(matrix.shard, '1/') && steps.suite-cache.outputs.cache-primary-key != '' && steps.suite-cache.outputs.cache-hit != 'true'
+        with:
+          path: *suite-paths
+          key: ${{ steps.suite-cache.outputs.cache-primary-key }}
+
+  # Each pass of the optimizer on many more random programs than `test` has. main tries new ones every time.
+  random:
+    needs: what
+    if: contains(needs.what.outputs.systems, 'linux-x86_64')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zig
+        with:
+          bootstrap: restore
+      - working-directory: compiler
+        env:
+          BLAZE_RANDOM_SEEDS: 20000
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            export BLAZE_SEED="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}"
+            echo "BLAZE_SEED=$BLAZE_SEED BLAZE_RANDOM_SEEDS=$BLAZE_RANDOM_SEEDS"
+          fi
+          zig build test-ir -Doptimize=safe -Dfilter="random programs do" --summary all
+
+  archive:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive')
+    uses: ./.github/workflows/archive.yml
+    with:
+      version: "0.0.0"
+
+  ci:
+    if: always()
+    needs: [what, quick, test, random, archive]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          WHAT: ${{ needs.what.result }}
+          TEXT: ${{ needs.what.outputs.text }}
+          SYSTEMS: ${{ needs.what.outputs.systems }}
+          GREEN: ${{ needs.what.outputs.green }}
+          QUICK: ${{ needs.quick.result }}
+          TEST: ${{ needs.test.result }}
+          RANDOM_PROGRAMS: ${{ needs.random.result }}
+          ARCHIVE: ${{ needs.archive.result }}
+          REQUESTED: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:archive') }}
+        run: |
+          # A job may be skipped only where nothing asked for it.
+          quick=skipped test=success random=skipped archive=skipped
+          if [[ $REQUESTED == true ]]; then archive=success; fi
+          if [[ $EVENT == pull_request && $TEXT == false ]]; then quick=success; fi
+          if [[ $SYSTEMS == '[]' ]]; then test=skipped; fi
+          if [[ $SYSTEMS == *linux-x86_64* ]]; then random=success; fi
+          if [[ $WHAT == success && $QUICK == "$quick" && $TEST == "$test" && $RANDOM_PROGRAMS == "$random" && $ARCHIVE == "$archive" ]]; then exit 0; fi
+          echo "what: $WHAT, quick: $QUICK (expected $quick), test: $TEST (expected $test), random: $RANDOM_PROGRAMS (expected $random), archive: $ARCHIVE (expected $archive)"
+          if [[ $EVENT == push && $GREEN ]]; then
+            {
+              echo "### Merged since the last commit that passed"
+              gh api "repos/$GITHUB_REPOSITORY/compare/$GREEN...$GITHUB_SHA" --jq '.commits[] | "- \(.sha[0:10]) \(.commit.message | split("\n")[0])"'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 1

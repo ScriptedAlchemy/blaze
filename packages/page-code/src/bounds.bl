@@ -1,0 +1,3 @@
+fn hex(digits: [u8; 16], x: usize) -> u8 {
+    digits[x & 15]
+}

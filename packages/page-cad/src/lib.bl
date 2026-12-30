@@ -1,0 +1,588 @@
+//! A radial impeller drawn from the same blade sections in two views.
+//! The interactive view casts rays into a signed field. The SVG projection
+//! sorts the strips along the viewing axis for a flat drawing.
+#![no_std]
+#![forbid(unsafe_code)]
+
+mod shader;
+pub use shader::wgsl;
+
+type V = math::Vec3;
+const STRIPS: usize = 18;
+
+#[derive(Clone, Copy, Default)]
+type Point(x: i32, y: i32)
+
+impl core::fmt::Display for Point {
+    fn fmt(self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}", self.x, self.y)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+type Tile(depth: i32, a: Point, b: Point, c: Point, d: Point, e: Point, f: Point, light: i32, gloss: i32)
+
+#[derive(Clone, Copy)]
+type Camera(cos: f64, sin: f64)
+
+impl Camera {
+    fn turn(self, p: V) -> V {
+        V::new(self.cos * p.x - self.sin * p.y, self.sin * p.x + self.cos * p.y, p.z)
+    }
+}
+
+// Project in tenths of a pixel. Axis points towards the viewer and up.
+fn project(p: V) -> Point {
+    Point(x: 3200 + (2490.0 * p.x) as i32, y: 2910 + (1770.0 * p.y - 1751.0 * p.z) as i32)
+}
+
+fn tile(camera: Camera, first: cad_impeller::Section, last: cad_impeller::Section) -> Tile {
+    let a = camera.turn(first.root);
+    let b = camera.turn(last.root);
+    let c = camera.turn(last.crown);
+    let d = camera.turn(first.crown);
+    let tangent = c - d;
+    let normal = tangent.cross(d - a).normalized().unwrap_or(V::ZERO);
+    let sign = if normal.y + normal.z >= 0.0 { 1.0 } else { -1.0 };
+    let n = normal * sign;
+    let lit = n.dot(V::new(-0.74, 0.22, 0.63)).max(0.0);
+    let shine = n.dot(V::new(0.62, 0.74, 0.25)).abs();
+    let shine = shine * shine * shine * shine;
+    let shine = shine * shine * shine;
+    let light = (56.0 + 130.0 * lit + 107.0 * shine).min(236.0) as i32;
+    let gloss = (180.0 + 74.0 * (0.45 * n.x + 0.85 * n.y).abs()) as i32;
+    let s = if tangent.cross(d - a).dot(camera.turn(first.half)) * sign > 0.0 { 1.0 } else { -1.0 };
+    let h = camera.turn(first.half) * s;
+    let k = camera.turn(last.half) * s;
+    let depth = (a.y + b.y + c.y + d.y + a.z + b.z + c.z + d.z) * 2500.0;
+    Tile {
+        depth: depth as i32,
+        a: project(a + h),
+        b: project(b + k),
+        c: project(c + k),
+        d: project(d + h),
+        e: project(c - k),
+        f: project(d - h),
+        light,
+        gloss,
+    }
+}
+
+const BASE: &str = r##"<defs>
+<linearGradient id="cad-rim">
+<stop stop-color="#363b43"/><stop offset=".06" stop-color="#eff2f4"/><stop offset=".15" stop-color="#93989d"/><stop offset=".35" stop-color="#424751"/><stop offset=".6" stop-color="#d2d6da"/><stop offset=".78" stop-color="#787f89"/><stop offset=".93" stop-color="#e9edf1"/><stop offset="1" stop-color="#282d35"/>
+</linearGradient>
+<radialGradient id="cad-lathe" fx=".32" fy=".31"><stop stop-color="#f8f9fa"/><stop offset=".38" stop-color="#a0a7ae"/><stop offset=".7" stop-color="#656b72"/><stop offset=".98" stop-color="#b9bfc4"/><stop offset="1" stop-color="#f2f5f6"/></radialGradient>
+<radialGradient id="cad-shade"><stop stop-color="#131923" stop-opacity=".66"/><stop offset=".77" stop-color="#131923" stop-opacity=".42"/><stop offset="1" stop-color="#131923" stop-opacity="0"/></radialGradient>
+</defs>
+<g transform="scale(.1)" stroke-linejoin="round">
+<ellipse cx="3300" cy="2940" rx="2930" ry="1810" fill="url(#cad-shade)"/>
+<path d="M710 2665v178a2490 1770 0 0 0 4980 0v-178Z" fill="url(#cad-rim)" stroke="#454b51" stroke-width="6"/>
+<ellipse cx="3200" cy="2665" rx="2490" ry="1770" fill="url(#cad-lathe)" stroke="#e4e6e9" stroke-width="12"/>
+<g fill="none" stroke="#242932" stroke-width="6" opacity=".32">"##;
+
+const HUB: &str = r##"<path d="M2770 1509V2030L2510 2370Q3200 2790 3890 2370L3630 2030V1509Z" fill="url(#cad-rim)" stroke="#454b51" stroke-width="7"/>
+<ellipse cx="3200" cy="1509" rx="430" ry="305" fill="url(#cad-lathe)" stroke="#f9fafb" stroke-width="14"/>
+<ellipse cx="3200" cy="1509" rx="372" ry="264" fill="none" stroke="#e9edf0" stroke-width="6"/>
+<ellipse cx="3200" cy="1509" rx="235" ry="167" fill="#222830" stroke="#e7e9eb" stroke-width="12"/>
+<path d="M2970 1515Q3200 1380 3430 1515A230 165 0 0 1 2970 1515" fill="url(#cad-rim)" opacity=".42"/>"##;
+
+fn draw(out: &mut impl core::fmt::Write, blades: u32, twist: u32, angle: f64) -> core::fmt::Result {
+    let Some(rotor) = cad_impeller::impeller(blades, twist) else {
+        return Err(core::fmt::Error);
+    };
+    if !angle.is_finite() {
+        return Err(core::fmt::Error);
+    }
+    let camera = Camera(cos: math::cos(angle), sin: math::sin(angle));
+    let mut tiles = [Tile::default(); 26 * STRIPS];
+    let mut used = 0;
+    for index in 0..rotor.blades * 2 {
+        let mut first = rotor.blade(index, 0.0).ok_or(core::fmt::Error)?;
+        for i in 1..=STRIPS {
+            let last = rotor.blade(index, i as f64 / STRIPS as f64).ok_or(core::fmt::Error)?;
+            *tiles.get_mut(used).ok_or(core::fmt::Error)? = tile(camera, first, last);
+            used += 1;
+            first = last;
+        }
+    }
+    let visible = &mut tiles[..used];
+    visible.sort_unstable_by_key(|face| face.depth);
+    out.write_str(BASE)?;
+    for i in 1..=33 {
+        let r = 2490 - 56 * i;
+        write!(out, r#"<ellipse cx="3200" cy="2665" rx="{r}" ry="{}"/>"#, r * 177 / 249)?;
+    }
+    out.write_str("</g>")?;
+    let mut hub = false;
+    for face in visible.iter() {
+        if !hub && face.depth > 5100 {
+            out.write_str(HUB)?;
+            hub = true;
+        }
+        let Tile { a, b, c, d, e, f, light: l, gloss: g, .. } = *face;
+        write!(
+            out,
+            r#"<path d="M{a}L{b} {c} {d}Z" fill="rgb({l},{},{})" stroke="rgb({l},{},{})" stroke-width="4"/>"#,
+            l + 5,
+            l + 11,
+            l + 5,
+            l + 11
+        )?;
+        write!(out, r#"<path d="M{d}L{c} {e} {f}Z" fill="rgb({g},{g},{})" stroke="white" stroke-width="3"/>"#, g + 1)?;
+    }
+    if !hub {
+        out.write_str(HUB)?;
+    }
+    out.write_str("</g>")
+}
+
+#[cfg(test)]
+extern crate std;
+
+#[test]
+fn all_blades_have_a_splitter_and_both_faces_fit_the_display() {
+    for (n, degrees) in [(3u32, 0u32), (7, 58), (13, 90)] {
+        let mut svg = std::string::String::new();
+        draw(&mut svg, n, degrees, 0.3).unwrap();
+        assert_eq!(svg.matches("rgb(").count(), n as usize * 2 * STRIPS * 3);
+        assert!(svg.len() < 256 * 1024);
+    }
+}
+
+#[test]
+fn the_rotor_tracks_a_drag_on_either_side_and_coasts_on_release() {
+    let mut state = Motion::default();
+    let mut out = std::string::String::new();
+    state.frame(&mut out, 7, 58, 1.0, false).unwrap();
+    assert!(out.starts_with("[7,"));
+    let start = state.angle;
+    state.pointer(0, 0.5, 0.5, 1.0);
+    assert_eq!(state.angle, start);
+    state.pointer(1, 0.1, 0.5, 1.0);
+    state.pointer(0, 0.2, 0.5, 1.0);
+    let moved = state.angle;
+    assert!(moved > start);
+    state.pointer(2, 0.2, 0.5, 1.0);
+    state.frame(&mut out, 7, 58, 1.016, false).unwrap();
+    assert!(state.angle > moved);
+    state.pointer(1, 0.1, 0.1, 1.0);
+    state.pointer(0, 0.3, 0.1, 1.0);
+    assert!(state.angle < moved);
+}
+
+#[test]
+fn reduced_motion_holds_the_wheel_and_the_model_rejects_bad_inputs() {
+    let mut state = Motion::default();
+    let mut out = std::string::String::new();
+    state.frame(&mut out, 3, 0, 0.0, true).unwrap();
+    assert_eq!(state.angle, 0.3);
+    state.frame(&mut out, 13, 90, 1.0, true).unwrap();
+    assert_eq!(state.angle, 0.3);
+    assert!(state.twist > 0.0 && state.twist < 90.0);
+    for i in 1..=50 {
+        out.clear();
+        state.frame(&mut out, 13, 90, 1.0 + i as f64 / 60.0, true).unwrap();
+    }
+    assert_eq!(state.angle, 0.3);
+    assert_eq!(state.twist, 90.0);
+    assert!(state.frame(&mut out, 14, 0, 1.0, true).is_err());
+    assert!(state.frame(&mut out, 3, 91, 1.0, true).is_err());
+}
+
+#[test]
+fn a_horizontal_swipe_turns_the_wheel_and_the_frame_settles() {
+    let mut state = Motion::default();
+    let mut out = std::string::String::new();
+    state.frame(&mut out, 7, 58, 0.0, true).unwrap();
+    state.pointer(3, 0.25, 0.5, 1.0);
+    state.frame(&mut out, 7, 58, 0.01, false).unwrap();
+    assert!((state.angle - 0.625).abs() < 1e-8);
+    for i in 1..=300 {
+        out.clear();
+        state.frame(&mut out, 7, 90, i as f64 / 30.0, false).unwrap();
+    }
+    assert_eq!(state.speed, 0.0);
+    assert_eq!(state.twist, 90.0);
+    let mut next = std::string::String::new();
+    state.frame(&mut next, 7, 90, 10.01, false).unwrap();
+    assert_eq!(out, next);
+}
+
+#[test]
+fn wheel_gestures_keep_the_first_axis_and_leave_pinch_zoom_alone() {
+    let mut state = Motion::default();
+    let mut wheel = |ms, dx, dy, mode, ctrl| state.scroll(ms, dx, dy, mode, ctrl, 75.0, 100.0);
+    assert!(!wheel(0.0, 1.0, 1.0, 0, false));
+    assert!(!wheel(180.0, 8.0, 0.0, 0, false));
+    assert!(!wheel(360.0, 8.0, 0.0, 0, true));
+    assert!(wheel(361.0, -1.0, 0.0, 1, false));
+    assert!(wheel(541.0, -4.0, 9.0, 0, false));
+    assert!(!wheel(722.0, -4.0, 9.0, 0, false));
+    assert!((state.wheel - 0.52).abs() < 1e-8);
+}
+
+#[test]
+fn the_last_sample_sleeps_until_the_scene_or_surface_changes() {
+    let mut rotor = Motion::default();
+    let mut target = Surface { width: 201, height: 50, density: 1.5, dark: false, still: true, fresh: false };
+    let mut draw = |surface, blades, twist| {
+        let mut out = std::string::String::new();
+        rotor.render(&mut out, blades, twist, 0.0, surface).unwrap();
+        out
+    };
+    let first = draw(target, 7, 58);
+    assert!(first.contains(r#""size":[302,75]"#));
+    assert!(first.contains(r#""model":[7,"#));
+    let second = draw(target, 7, 58);
+    assert!(second.starts_with(r#"{"pass":2,"weight":0.5,"jit":[-0.25,0.16"#));
+    assert!(!second.contains("model"));
+    for _ in 3..=24 {
+        assert!(!draw(target, 7, 58).is_empty());
+    }
+    assert!(draw(target, 7, 58).is_empty());
+    target.dark = true;
+    assert!(draw(target, 7, 58).contains(r#""night":1"#));
+    assert!(draw(target, 8, 58).contains(r#""model":[8,"#));
+    assert!(draw(target, 8, 90).contains(r#""pass":1,"#));
+    target.density = 3.0;
+    assert!(draw(target, 8, 90).contains(r#""size":[402,100]"#));
+    target.fresh = true;
+    assert!(draw(target, 8, 90).contains(r#""size":[402,100]"#));
+}
+
+#[test]
+fn the_typed_fullscreen_pass_and_field_share_the_webgpu_frame_layout() {
+    let mut gpu = std::string::String::new();
+    wgsl(&mut gpu).unwrap();
+    let compact: std::string::String = gpu.split_whitespace().collect();
+    assert!(compact.contains("@vertexfntriangle("));
+    assert!(compact.contains("@fragmentfnpaste("));
+    assert!(compact.contains("@fragmentfnlook("));
+    assert!(compact.contains("@group(0)@binding(1)var<uniform>frame:Frame;"));
+    assert_eq!(compact.matches("@binding(0)").count(), 1);
+    assert!(compact.contains("textureLoad("));
+    assert!(compact.contains("structFrame{blades:f32,twist:f32,angle:f32,inlet:f32,splitter:f32,outlet:f32,rootWidth:f32,tipWidth:f32,res:vec2f,jit:vec2f,night:f32,}"));
+    assert!(gpu.contains("joinRound(body, fins, .055)"));
+    assert!(gpu.contains("metal(p, ray, light, turn)"));
+    assert!(gpu.contains("bevel(crown,"));
+    assert!(gpu.contains("studio(world,"));
+    assert_eq!(gpu.matches("pow(r / .40, 2.2)").count(), 1);
+    assert!(!gpu.contains("hub(r +"));
+    assert!(gpu.contains("i < 130"));
+}
+
+#[test]
+fn the_flat_surface_draws_a_drag_and_sleeps_while_the_picture_is_unchanged() {
+    let mut rotor = Motion::default();
+    let mut out = std::string::String::new();
+    rotor.flat(&mut out, 7, 58, 1.0, true).unwrap();
+    assert!(out.starts_with("<svg "));
+    assert!(out.ends_with("</svg>"));
+    let first = out.clone();
+    out.clear();
+    rotor.flat(&mut out, 7, 58, 1.02, true).unwrap();
+    assert!(out.is_empty());
+    rotor.pointer(1, 0.3, 0.7, 1.0);
+    rotor.pointer(0, 0.4, 0.7, 1.0);
+    rotor.flat(&mut out, 7, 58, 1.04, true).unwrap();
+    assert_ne!(out, first);
+    assert!(rotor.speed() > 0.0);
+    rotor.pointer(2, 0.4, 0.7, 1.0);
+    out.clear();
+    rotor.flat(&mut out, 13, 90, 1.06, true).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+    assert_eq!(out.matches("rgb(").count(), 26 * STRIPS * 3);
+    assert!(out.len() < 256 * 1024);
+}
+
+#[test]
+fn only_returning_to_view_wakes_a_stopped_rotor() {
+    let mut rotor = Motion::default();
+    rotor.advance(7, 58, 1.0, true).unwrap();
+    rotor.advance(7, 58, 8.0, false).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+    rotor.leave();
+    rotor.advance(7, 58, 8.02, false).unwrap();
+    assert!(rotor.speed() > 3.0);
+    rotor.leave();
+    rotor.advance(7, 58, 9.0, true).unwrap();
+    assert_eq!(rotor.speed(), 0.0);
+}
+
+#[test]
+fn zoom_rounds_the_canvas_before_computing_the_camera() {
+    let p = canvas(201, 51, 1.5);
+    assert_eq!((p.width, p.height), (302, 77));
+    assert_eq!(p.aspect(), 302.0 / 77.0);
+    assert_eq!(canvas(0, 1, 0.0).height, 2);
+    assert_eq!(canvas(390, 200, 0.0).width, 390);
+    assert_eq!(canvas(390, 200, 3.0).density, 2.0);
+}
+
+/// CSS dimensions, screen density, and browser preferences for this paint.
+/// A fresh GPU device has no texture, even if the dimensions are unchanged.
+#[derive(Clone, Copy)]
+type Surface(width: u32, height: u32, density: f64, dark: bool, still: bool, fresh: bool)
+
+/// The rotor, block diagrams and hill use the same display limit. The
+/// projection sees the rounded backing store, even at fractional zoom.
+#[derive(Clone, Copy)]
+type Canvas(width: u32, height: u32, density: f64)
+
+fn canvas(width: u32, height: u32, density: f64) -> Canvas {
+    let scale = if density > 0.0 { density.min(2.0) } else { 1.0 };
+    let pixels = |n: u32| ((n as f64 * scale + 0.5) as u32).max(2);
+    Canvas(width: pixels(width), height: pixels(height), density: scale)
+}
+
+impl Canvas {
+    fn aspect(self) -> f64 {
+        self.width as f64 / self.height as f64
+    }
+}
+
+#[derive(Default, PartialEq)]
+type Scene(width: u32, height: u32, dark: bool, blades: u32, sweep: u32, angle: f64, twist: f64)
+
+/// The pointer moves in units of the viewport height, so the angular velocity
+/// stays the same when the canvas changes shape. All-zero storage starts idle.
+#[derive(Default)]
+type Motion(
+    ready: bool,
+    resume: bool,
+    down: bool,
+    x: f64,
+    angle: f64,
+    speed: f64,
+    twist: f64,
+    time: f64,
+    wheel: f64,
+    coast: f64,
+    scrolling: bool,
+    horizontal: bool,
+    last_ms: f64,
+    scene: Scene,
+    samples: u32,
+)
+
+/// Subpixel offset in one dimension of the Halton sequence. Compute it
+/// once per frame. The moving picture always uses the centre of each pixel.
+fn jitter(pass: u32, base: u32) -> f64 {
+    if pass < 2 || base < 2 {
+        return 0.0;
+    }
+    let mut pass = pass;
+    let mut f = 1.0;
+    let mut r = 0.0;
+    while pass != 0 {
+        f /= base as f64;
+        r += f * (pass % base) as f64;
+        pass /= base;
+    }
+    r - 0.5
+}
+
+impl Motion {
+    fn speed(self) -> f64 {
+        self.speed
+    }
+
+    fn leave(mut self) {
+        self.resume = true;
+    }
+
+    /// The first delta after a gap chooses the axis for the whole gesture.
+    /// Return true only if the canvas consumed it. Leave pinch zoom to the page.
+    fn scroll(mut self, ms: f64, dx: f64, dy: f64, mode: u32, ctrl: bool, y: f64, height: f64) -> bool {
+        if ctrl || height <= 0.0 {
+            return false;
+        }
+        if !self.scrolling || ms - self.last_ms > 180.0 {
+            self.horizontal = dx.abs() > dy.abs();
+            self.scrolling = true;
+        }
+        self.last_ms = ms;
+        if !self.horizontal {
+            return false;
+        }
+        let unit = if mode == 0 { 1.0 } else { 16.0 };
+        let pixels = ((height + 0.5) as u32).max(1) as f64;
+        self.pointer(3, -dx * unit * 2.0 / pixels, y / height, 1.0);
+        self.coast = ms * 0.001 + 0.09;
+        true
+    }
+
+    fn pointer(mut self, event: u32, u: f64, v: f64, aspect: f64) {
+        if !u.is_finite() || !v.is_finite() || !aspect.is_finite() {
+            return;
+        }
+        let sign = if v < 0.44 { -1.0 } else { 1.0 };
+        match event {
+            1 => {
+                self.down = true;
+                self.x = u;
+                self.speed = 0.0;
+                self.wheel = 0.0;
+                self.coast = 0.0;
+            }
+            2 => self.down = false,
+            0 if self.down => {
+                let turn = (u - self.x) * aspect * 2.6 * sign;
+                self.x = u;
+                self.angle += turn;
+                self.speed = self.speed * 0.6 + turn * 24.0;
+            }
+            3 => {
+                self.wheel += u * 1.3 * sign;
+                self.coast = self.time + 0.09;
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(
+        mut self,
+        out: &mut impl core::fmt::Write,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        still: bool,
+    ) -> core::fmt::Result {
+        let rotor = self.advance(blades, twist, t, still)?;
+        self.model(mut *out, rotor)
+    }
+
+    /// Keep the same controls and pose while the GPU is unavailable. A zero
+    /// backing size distinguishes this projection from a restored GPU surface.
+    fn flat(
+        mut self,
+        out: &mut impl core::fmt::Write,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        still: bool,
+    ) -> core::fmt::Result {
+        self.advance(blades, twist, t, still)?;
+        let sweep = (self.twist + 0.5) as u32;
+        let scene = Scene { blades, sweep, angle: self.angle, ..Scene::default() };
+        if self.scene == scene {
+            return Ok(());
+        }
+        out.write_str(r#"<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" viewBox="0 0 640 540" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none">"#)?;
+        draw(mut *out, blades, sweep, self.angle)?;
+        out.write_str("</svg>")?;
+        self.scene = scene;
+        self.samples = 0;
+        Ok(())
+    }
+
+    /// Blend 24 samples for a still image. Only send the changed uniforms,
+    /// and send nothing once the image settles. Keep the motion clock current.
+    fn render(
+        mut self,
+        out: &mut impl core::fmt::Write,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        surface: Surface,
+    ) -> core::fmt::Result {
+        let rotor = self.advance(blades, twist, t, surface.still)?;
+        let size = canvas(surface.width, surface.height, surface.density);
+        let (width, height) = (size.width, size.height);
+        let scene =
+            Scene { width, height, dark: surface.dark, blades, sweep: twist, angle: self.angle, twist: self.twist };
+        let resize = surface.fresh || width != self.scene.width || height != self.scene.height;
+        let pass = if resize || scene != self.scene { 1 } else { self.samples + 1 };
+        if pass > 24 {
+            return Ok(());
+        }
+        write!(out, r#"{{"pass":{pass},"weight":{}"#, 1.0 / pass as f64)?;
+        write!(out, r#","jit":[{},{}]"#, jitter(pass, 2), jitter(pass, 3))?;
+        if resize {
+            write!(out, r#","size":[{width},{height}]"#)?;
+        }
+        if pass == 1 {
+            write!(out, r#","night":{},"model":"#, surface.dark as u32)?;
+            self.model(mut *out, rotor)?;
+        }
+        out.write_str("}")?;
+        self.scene = scene;
+        self.samples = pass;
+        Ok(())
+    }
+
+    fn advance(
+        mut self,
+        blades: u32,
+        twist: u32,
+        t: f64,
+        still: bool,
+    ) -> Result<cad_impeller::Impeller, core::fmt::Error> {
+        let rotor = cad_impeller::impeller(blades, twist).ok_or(core::fmt::Error)?;
+        if !t.is_finite() {
+            return Err(core::fmt::Error);
+        }
+        let elapsed = t - self.time;
+        let dt = if self.ready && !self.resume { elapsed.clamp(0.0, 0.034) } else { 0.016 };
+        if !self.ready {
+            self.ready = true;
+            self.angle += 0.3;
+            self.twist = 58.0;
+            if !self.down {
+                self.speed = 3.4;
+            }
+        } else if self.resume && !self.down && self.speed.abs() < 0.4 {
+            self.speed = 3.2;
+        }
+        self.resume = false;
+        self.time = t;
+        if still && !self.down {
+            self.speed = 0.0;
+        }
+        if self.wheel != 0.0 || t < self.coast {
+            self.angle += self.wheel;
+            self.speed = self.speed * 0.6 + self.wheel / dt.max(0.004) * 0.4;
+            self.wheel = 0.0;
+        } else if !self.down && self.speed != 0.0 {
+            self.angle += self.speed * dt;
+            self.speed *= math::exp(-dt);
+            if self.speed.abs() < 0.03 {
+                self.speed = 0.0;
+            }
+        }
+        let target = rotor.twist as f64;
+        // Reduced motion stops free rotation. A direct slider gesture still
+        // eases into the chosen shape, just like a drag turns the wheel.
+        if self.twist != target {
+            self.twist += (target - self.twist) * (1.0 - math::exp(-dt * 14.0));
+            if (target - self.twist).abs() < 0.05 {
+                self.twist = target;
+            }
+        }
+        self.angle %= core::f64::consts::TAU;
+        Ok(rotor)
+    }
+
+    fn model(self, out: &mut impl core::fmt::Write, rotor: cad_impeller::Impeller) -> core::fmt::Result {
+        // The same centre sections that make the mesh determine the field's
+        // inlet, splitter, outlet and gauge. The shader rounds their junctions.
+        let inlet = rotor.blade(0, 0.0).ok_or(core::fmt::Error)?;
+        let splitter = rotor.blade(1, 0.0).ok_or(core::fmt::Error)?;
+        let outlet = rotor.blade(0, 1.0).ok_or(core::fmt::Error)?;
+        let radians = self.twist * core::f64::consts::PI / 180.0;
+        let gauge = outlet.half.length();
+        write!(
+            out,
+            "[{},{},{},{},{},{},{},{}]",
+            rotor.blades,
+            radians,
+            self.angle,
+            math::hypot(inlet.root.x, inlet.root.y) + 0.02,
+            math::hypot(splitter.root.x, splitter.root.y),
+            math::hypot(outlet.root.x, outlet.root.y),
+            gauge + 0.008,
+            gauge - 0.001
+        )
+    }
+}

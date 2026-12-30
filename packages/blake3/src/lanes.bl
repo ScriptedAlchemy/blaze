@@ -1,0 +1,477 @@
+//! BLAKE3's compression over `N` independent lanes, transposed: one vector for each word of
+//! the state, kept across the seven rounds.
+//!
+//! What uses it: [`crate::Hasher`]'s whole chunks side by side, [`crate::hash_many`]'s
+//! independent short inputs, and `blaze_ids`' (`ContentId::of_many`).
+
+use core::simd::Simd;
+use core::simd::ToBytes as _;
+
+use crate::{BLOCK_LEN, IV};
+
+/// `x` rotated right by `by` in each lane: a shift and a shift-insert on NEON (`ushr`, `sli`),
+/// `vprord` on AVX-512.
+#[inline(always)]
+fn rotate<const N: usize>(x: Simd<u32, N>, by: u32) -> Simd<u32, N> {
+    (x >> Simd::<u32, N>::splat(by)) | (x << Simd::<u32, N>::splat(32u32.wrapping_sub(by)))
+}
+
+#[inline(always)]
+pub(crate) fn lane_mix<const N: usize>(
+    [a, b, c, d]: [Simd<u32, N>; 4],
+    x: Simd<u32, N>,
+    y: Simd<u32, N>,
+) -> [Simd<u32, N>; 4] {
+    let a = a + b + x;
+    let d = rotate(d ^ a, 16);
+    let c = c + d;
+    let b = rotate(b ^ c, 12);
+    let a = a + b + y;
+    let d = rotate(d ^ a, 8);
+    let c = c + d;
+    let b = rotate(b ^ c, 7);
+    [a, b, c, d]
+}
+
+/// BLAKE3's compression of one block in each of `N` lanes: each lane its own chaining value,
+/// message, counter (`counter_low`, `counter_high`: the low and high words of the 64-bit
+/// counter) and block length, all under one `flags`. Gives each lane's next chaining value, the
+/// first 32 bytes of the output when `flags` has [`ROOT`](crate::ROOT).
+#[inline(always)]
+pub fn compress<const N: usize>(
+    cv: &[[u32; N]; 8],
+    message: &[[u32; N]; 16],
+    counter_low: [u32; N],
+    counter_high: [u32; N],
+    block_len: [u32; N],
+    flags: u32,
+) -> [[u32; N]; 8] {
+    compress_each::<N>(cv, message, counter_low, counter_high, block_len, [flags; N])
+}
+
+/// [`compress`] with flags of each lane's own: a lane starting its chunk beside one ending its
+/// own, as [`crate::hash_many`] runs them.
+#[inline(always)]
+pub fn compress_each<const N: usize>(
+    cv: &[[u32; N]; 8],
+    message: &[[u32; N]; 16],
+    counter_low: [u32; N],
+    counter_high: [u32; N],
+    block_len: [u32; N],
+    flags: [u32; N],
+) -> [[u32; N]; 8] {
+    let next = compress_in_registers::<N>(
+        vectors::<N, 8>(cv),
+        &vectors::<N, 16>(message),
+        Simd::from_array(counter_low),
+        Simd::from_array(counter_high),
+        Simd::from_array(block_len),
+        Simd::from_array(flags),
+    );
+    arrays::<N>(&next)
+}
+
+#[inline(always)]
+pub(crate) fn vectors<const N: usize, const W: usize>(words: &[[u32; N]; W]) -> [Simd<u32, N>; W] {
+    let mut out = [Simd::<u32, N>::splat(0); W];
+    for (dst, src) in out.iter_mut().zip(words) {
+        *dst = Simd::from_array(*src);
+    }
+    out
+}
+
+#[inline(always)]
+pub(crate) fn arrays<const N: usize>(cv: &[Simd<u32, N>; 8]) -> [[u32; N]; 8] {
+    let mut out = [[0u32; N]; 8];
+    for (dst, src) in out.iter_mut().zip(cv) {
+        *dst = src.to_array();
+    }
+    out
+}
+
+/// [`compress_each`] on vectors, the form a loop over a chunk's blocks keeps its chaining value
+/// in: taken and given by value, so nothing goes through memory between blocks. The array forms
+/// put each block's chaining value on the stack and back (eight `stp q` and eight `ldp q` a
+/// block at four lanes), and a `[64; L]` block length was built by a `memset_pattern16` call
+/// each block (the coordinator's 2026-11-20 build of `examples/cost`, `chunks_lanes::<4>`).
+#[inline(always)]
+pub(crate) fn compress_in_registers<const N: usize>(
+    cv: [Simd<u32, N>; 8],
+    m: &[Simd<u32, N>; 16],
+    counter_low: Simd<u32, N>,
+    counter_high: Simd<u32, N>,
+    block_len: Simd<u32, N>,
+    flags: Simd<u32, N>,
+) -> [Simd<u32, N>; 8] {
+    let [c0, c1, c2, c3, c4, c5, c6, c7] = cv;
+    let [i0, i1, i2, i3, ..] = IV;
+    let state = [
+        c0,
+        c1,
+        c2,
+        c3,
+        c4,
+        c5,
+        c6,
+        c7,
+        Simd::splat(i0),
+        Simd::splat(i1),
+        Simd::splat(i2),
+        Simd::splat(i3),
+        counter_low,
+        counter_high,
+        block_len,
+        flags,
+    ];
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] =
+        crate::word_rounds(state, m, lane_mix::<N>);
+    [s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15]
+}
+
+/// Read the first block in little-endian words, zero-padding short inputs.
+/// Bytes beyond the first block belong to the next call.
+#[inline(always)]
+pub fn padded_words(bytes: &[u8]) -> [u32; 16] {
+    if let Ok(block) = <&[u8; BLOCK_LEN]>::try_from(bytes) {
+        return block_words(block);
+    }
+    let mut words = [0u32; 16];
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
+        let mut tail = [0u8; 4];
+        for (dst, src) in tail.iter_mut().zip(chunk) {
+            *dst = *src;
+        }
+        *word = u32::from_le_bytes(tail);
+    }
+    words
+}
+
+/// A block's sixteen little-endian words.
+#[inline(always)]
+pub fn block_words(block: &[u8; BLOCK_LEN]) -> [u32; 16] {
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+        b20,
+        b21,
+        b22,
+        b23,
+        b24,
+        b25,
+        b26,
+        b27,
+        b28,
+        b29,
+        b30,
+        b31,
+        b32,
+        b33,
+        b34,
+        b35,
+        b36,
+        b37,
+        b38,
+        b39,
+        b40,
+        b41,
+        b42,
+        b43,
+        b44,
+        b45,
+        b46,
+        b47,
+        b48,
+        b49,
+        b50,
+        b51,
+        b52,
+        b53,
+        b54,
+        b55,
+        b56,
+        b57,
+        b58,
+        b59,
+        b60,
+        b61,
+        b62,
+        b63,
+    ] = *block;
+    [
+        u32::from_le_bytes([b0, b1, b2, b3]),
+        u32::from_le_bytes([b4, b5, b6, b7]),
+        u32::from_le_bytes([b8, b9, b10, b11]),
+        u32::from_le_bytes([b12, b13, b14, b15]),
+        u32::from_le_bytes([b16, b17, b18, b19]),
+        u32::from_le_bytes([b20, b21, b22, b23]),
+        u32::from_le_bytes([b24, b25, b26, b27]),
+        u32::from_le_bytes([b28, b29, b30, b31]),
+        u32::from_le_bytes([b32, b33, b34, b35]),
+        u32::from_le_bytes([b36, b37, b38, b39]),
+        u32::from_le_bytes([b40, b41, b42, b43]),
+        u32::from_le_bytes([b44, b45, b46, b47]),
+        u32::from_le_bytes([b48, b49, b50, b51]),
+        u32::from_le_bytes([b52, b53, b54, b55]),
+        u32::from_le_bytes([b56, b57, b58, b59]),
+        u32::from_le_bytes([b60, b61, b62, b63]),
+    ]
+}
+
+/// Walk equal-length rows in lockstep. Every cursor starts with C words,
+/// and every output row consumes one word from every cursor.
+#[inline(always)]
+fn scalar_transpose<const R: usize, const C: usize>(rows: &[[u32; C]; R]) -> [[u32; R]; C] {
+    let mut cursors: [&[u32]; R] = [&[]; R];
+    for (cursor, row) in cursors.iter_mut().zip(rows) {
+        *cursor = row;
+    }
+    let mut out = [[0u32; R]; C];
+    for column in &mut out {
+        for (slot, cursor) in column.iter_mut().zip(cursors.iter_mut()) {
+            if let Some((word, rest)) = (*cursor).split_first() {
+                *slot = *word;
+                *cursor = rest;
+            }
+        }
+    }
+    out
+}
+
+/// Each lane's sixteen message words as sixteen columns of `S` lanes.
+#[inline(always)]
+pub fn columns<const S: usize>(rows: &[[u32; 16]; S]) -> [[u32; S]; 16] {
+    const { assert!(S.is_power_of_two() && S <= 16) };
+    let mut out = [[0u32; S]; 16];
+    for (at, tile) in out.chunks_exact_mut(S).enumerate() {
+        let mut input = [Simd::<u32, S>::splat(0); S];
+        for (lane, row) in input.iter_mut().zip(rows) {
+            if let Some(words) = row.get(at * S..).and_then(|rest| rest.first_chunk::<S>()) {
+                *lane = Simd::from_array(*words);
+            }
+        }
+        for (dst, column) in tile.iter_mut().zip(transpose::<S>(input).iter()) {
+            *dst = column.to_array();
+        }
+    }
+    out
+}
+
+/// A block as four registers of four little-endian words.
+#[inline(always)]
+fn registers(block: &[u8; BLOCK_LEN]) -> [Simd<u32, 4>; 4] {
+    let words = |bytes: &[u8; 16]| Simd::<u32, 4>::from_le_bytes(Simd::from_array(*bytes));
+    match block.as_chunks::<16>().0 {
+        [a, b, c, d] => [words(a), words(b), words(c), words(d)],
+        _ => [Simd::splat(0); 4],
+    }
+}
+
+/// [`transpose`] of four rows, by value: no row goes through memory.
+#[inline(always)]
+fn square([a, b, c, d]: [Simd<u32, 4>; 4]) -> [Simd<u32, 4>; 4] {
+    let (ac, bd) = (a.interleave(c), b.interleave(d));
+    let (left, right) = (ac.0.interleave(bd.0), ac.1.interleave(bd.1));
+    [left.0, left.1, right.0, right.1]
+}
+
+/// The sixteen columns of four blocks. `S` is 4: `resize` changes no lane, it only says so.
+#[inline(always)]
+fn columns_of_four<const S: usize>([a, b, c, d]: [[Simd<u32, 4>; 4]; 4]) -> [Simd<u32, S>; 16] {
+    let [a0, a1, a2, a3] = a;
+    let [b0, b1, b2, b3] = b;
+    let [c0, c1, c2, c3] = c;
+    let [d0, d1, d2, d3] = d;
+    let [m0, m1, m2, m3] = square([a0, b0, c0, d0]);
+    let [m4, m5, m6, m7] = square([a1, b1, c1, d1]);
+    let [m8, m9, m10, m11] = square([a2, b2, c2, d2]);
+    let [m12, m13, m14, m15] = square([a3, b3, c3, d3]);
+    let same = |column: Simd<u32, 4>| column.resize::<S>(0);
+    [
+        same(m0),
+        same(m1),
+        same(m2),
+        same(m3),
+        same(m4),
+        same(m5),
+        same(m6),
+        same(m7),
+        same(m8),
+        same(m9),
+        same(m10),
+        same(m11),
+        same(m12),
+        same(m13),
+        same(m14),
+        same(m15),
+    ]
+}
+
+/// The columns of the parents' blocks: a left child's eight words, then its right child's.
+/// With `flags` (a keyed mode) no copy of the blocks is left behind.
+#[inline(always)]
+pub(crate) fn child_columns<const S: usize>(pairs: &[&[[u32; 8]; 2]; S], flags: u32) -> [Simd<u32, S>; 16] {
+    if let [a, b, c, d] = pairs.as_slice() {
+        let half = |child: &[u32; 8]| match child.as_chunks::<4>().0 {
+            [low, high] => (Simd::from_array(*low), Simd::from_array(*high)),
+            _ => (Simd::splat(0), Simd::splat(0)),
+        };
+        let block = |[left, right]: &[[u32; 8]; 2]| {
+            let (left, right) = (half(left), half(right));
+            [left.0, left.1, right.0, right.1]
+        };
+        return columns_of_four([block(a), block(b), block(c), block(d)]);
+    }
+    let mut blocks = pairs.map(parent_block);
+    let out = vectors::<S, 16>(&columns::<S>(&blocks));
+    if flags != 0 {
+        crate::scrub(&mut blocks, [0; 16]);
+    }
+    out
+}
+
+/// A parent's block: its left child's eight words, then its right child's.
+#[inline(always)]
+pub(crate) fn parent_block([left, right]: &[[u32; 8]; 2]) -> [u32; 16] {
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = *left;
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = *right;
+    [l0, l1, l2, l3, l4, l5, l6, l7, r0, r1, r2, r3, r4, r5, r6, r7]
+}
+
+/// Read a square of `S` little-endian words per lane at a time, transposing
+/// directly into the register layout consumed by [`compress_in_registers`].
+#[inline(always)]
+pub(crate) fn message_columns<const S: usize>(blocks: &[&[u8; BLOCK_LEN]; S]) -> [Simd<u32, S>; 16] {
+    const { assert!(S.is_power_of_two() && S <= 16) };
+    if let [a, b, c, d] = blocks.as_slice() {
+        return columns_of_four([registers(a), registers(b), registers(c), registers(d)]);
+    }
+    let mut out = [Simd::<u32, S>::splat(0); 16];
+    for (at, tile) in out.chunks_exact_mut(S).enumerate() {
+        let mut input = [Simd::<u32, S>::splat(0); S];
+        for (lane, block) in input.iter_mut().zip(blocks) {
+            let mut words = [0u32; S];
+            for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4).skip(at * S)) {
+                if let [a, b, c, d] = bytes {
+                    *word = u32::from_le_bytes([*a, *b, *c, *d]);
+                }
+            }
+            *lane = Simd::from_array(words);
+        }
+        tile.copy_from_slice(&transpose::<S>(input));
+    }
+    out
+}
+
+/// Eight words of `S` lanes as each lane's eight words. For sixteen lanes,
+/// pad the lower half of the square and keep only the first eight output words.
+#[inline(always)]
+pub fn rows_of<const S: usize>(columns: &[[u32; S]; 8]) -> [[u32; 8]; S] {
+    const { assert!(S.is_power_of_two() && S <= 16) };
+    let mut out = [[0u32; 8]; S];
+    if let (4, [c0, c1, c2, c3, c4, c5, c6, c7]) = (S, columns) {
+        let four = |column: &[u32; S]| Simd::from_array(column.first_chunk::<4>().copied().unwrap_or_default());
+        let low = square([four(c0), four(c1), four(c2), four(c3)]);
+        let high = square([four(c4), four(c5), four(c6), four(c7)]);
+        for (row, (low, high)) in out.iter_mut().zip(low.iter().zip(&high)) {
+            let (first, second) = row.split_at_mut(4);
+            first.copy_from_slice(low.as_array());
+            second.copy_from_slice(high.as_array());
+        }
+        return out;
+    }
+    for (at, group) in columns.chunks(S).enumerate() {
+        let mut input = [Simd::<u32, S>::splat(0); S];
+        for (row, column) in input.iter_mut().zip(group) {
+            *row = Simd::from_array(*column);
+        }
+        for (dst, row) in out.iter_mut().zip(transpose::<S>(input).iter()) {
+            for (word, value) in dst.iter_mut().skip(at * S).zip(row.as_array()) {
+                *word = *value;
+            }
+        }
+    }
+    out
+}
+
+/// An `S` by `S` transpose: interleaving row `i` with row `i + S / 2` into rows `2i` and `2i + 1`
+/// rotates each element's address (row bits, then column bits) left by one bit, so
+/// `log2(S)` rounds swap rows and columns. Each interleave is two shuffles (`vpermt2d` on
+/// AVX-512, `zip1`/`zip2` on NEON).
+#[inline(always)]
+fn transpose<const S: usize>(mut v: [Simd<u32, S>; S]) -> [Simd<u32, S>; S] {
+    for _ in 0..S.trailing_zeros() {
+        let mut next = v;
+        let halves = v.iter().zip(v.iter().skip(S / 2));
+        for (pair, (left, right)) in next.chunks_exact_mut(2).zip(halves) {
+            let (lo, hi) = (*left).interleave(*right);
+            pair.copy_from_slice(&[lo, hi]);
+        }
+        v = next;
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use core::simd::Simd;
+
+    use blaze_sim::{Config, Tape, check};
+
+    use super::{block_words, columns, message_columns, rows_of, scalar_transpose};
+    use crate::BLOCK_LEN;
+
+    /// `S` drawn blocks read by [`message_columns`] are the columns of their scalar words
+    /// ([`block_words`], then [`columns`]): the twin, at every width the crate runs.
+    fn at<const S: usize>(tape: &Tape) {
+        let mut blocks = [[0; BLOCK_LEN]; S];
+        let mut words = [[0; 16]; S];
+        for lane in 0..S {
+            tape.fill(&mut blocks[lane], "block");
+            words[lane] = block_words(&blocks[lane]);
+        }
+        let mut refs = [&blocks[0]; S];
+        for lane in 1..S {
+            refs[lane] = &blocks[lane];
+        }
+        let got = message_columns(&refs);
+        let want = scalar_transpose(&words);
+        assert_eq!(columns(&words), want);
+        let mut first = [[0u32; S]; 8];
+        for (slot, column) in first.iter_mut().zip(&want) {
+            *slot = *column;
+        }
+        assert_eq!(rows_of(&first), scalar_transpose(&first));
+        for word in 0..16 {
+            assert_eq!(got[word], Simd::from_array(want[word]), "{S} lanes at word {word}");
+        }
+    }
+
+    #[test]
+    fn message_columns_are_the_columns_of_block_words() {
+        check(Config::cases(500), |tape: &Tape| {
+            at::<1>(tape);
+            at::<2>(tape);
+            at::<4>(tape);
+            at::<8>(tape);
+            at::<16>(tape);
+        });
+    }
+}

@@ -1,0 +1,94 @@
+//! A deep-water wave profile. Sampling a position never advances the sea.
+//! Heights in metres above mean water, positions in metres and time in seconds.
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod flood;
+
+/// Wind along the surface, in metres per second. Negative wind reverses the waves.
+#[derive(Clone, Copy)]
+type Sea(wind: f64)
+
+impl Sea {
+    /// Add a swell, two shorter trains and wind ripples. Each travels at its own
+    /// deep-water phase speed. Wind sets the amplitude, with an upper limit for breaking waves.
+    fn height(self, x: f64, seconds: f64) -> f64 {
+        let speed = self.wind.abs().min(40.0);
+        let distance = if self.wind < 0.0 { -x } else { x };
+        let mut surface = 0.0;
+        // Wavelength, fraction of the total amplitude, initial phase.
+        for (length, part, phase) in [(73.0, 0.56, 0.0), (39.0, 0.26, 1.7), (15.0, 0.13, 4.3), (6.0, 0.05, 2.2)] {
+            let k = core::f64::consts::TAU / length;
+            let angle = k * distance - math::sqrt(9.81 * k) * seconds + phase;
+            surface += part * math::sin(angle);
+        }
+        surface * speed * 0.16
+    }
+}
+
+/// Least-squares water level at the origin and rise per metre along each axis.
+type Surface(height: f64, slope: [f64; 2])
+
+/// Sample a footprint from buoys or a height field. Collinear sites cannot
+/// determine a surface. Center first so the fit also works in world coordinates.
+fn surface<const N: usize>(sites: [[f64; 2]; N], heights: [f64; N]) -> Option<Surface> {
+    if N < 3 {
+        return None;
+    }
+    let (mut x0, mut y0, mut z0) = (0.0, 0.0, 0.0);
+    for i in 0..N {
+        x0 += sites[i][0];
+        y0 += sites[i][1];
+        z0 += heights[i];
+    }
+    x0 /= N as f64;
+    y0 /= N as f64;
+    z0 /= N as f64;
+    let (mut xx, mut yy, mut xy, mut xz, mut yz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for i in 0..N {
+        let x = sites[i][0] - x0;
+        let y = sites[i][1] - y0;
+        let z = heights[i] - z0;
+        xx += x * x;
+        yy += y * y;
+        xy += x * y;
+        xz += x * z;
+        yz += y * z;
+    }
+    let determinant = xx * yy - xy * xy;
+    if determinant <= xx * yy * (16.0 * f64::EPSILON) {
+        return None;
+    }
+    let a = (xz * yy - yz * xy) / determinant;
+    let b = (yz * xx - xz * xy) / determinant;
+    let height = z0 - a * x0 - b * y0;
+    if !height.is_finite() || !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    Some(Surface(height: height, slope: [a, b]))
+}
+
+#[test]
+fn sample_a_tilted_patch_away_from_the_origin() {
+    let sites = [[2.0, 1.0], [3.0, 2.0], [2.0, 4.0], [4.0, 6.0]];
+    let wave = surface(sites, sites.map(|[x, y]| 5.0 + x * 0.5 - y * 0.25)).unwrap();
+    assert!((wave.height - 5.0).abs() < 1e-10);
+    assert!((wave.slope[0] - 0.5).abs() < 1e-10);
+    assert!((wave.slope[1] + 0.25).abs() < 1e-10);
+    assert!(surface([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]], [1.0; 3]).is_none());
+    assert!(surface(sites, [0.0, f64::NAN, 1.0, 0.0]).is_none());
+}
+
+#[test]
+fn two_buoys_sample_the_same_sea() {
+    let sea = Sea(wind: 18.0);
+    let height = sea.height(12.0, 3.0);
+    assert_ne!(height, sea.height(13.0, 3.0));
+    assert_ne!(height, sea.height(12.0, 3.1));
+    assert_eq!(height, sea.height(12.0, 3.0));
+    assert_eq!(height, Sea(wind: -18.0).height(-12.0, 3.0));
+    assert_eq!(Sea(wind: 0.0).height(12.0, 3.0), 0.0);
+    for i in 0..500 {
+        assert!(Sea(wind: 200.0).height(i as f64, 3.0).abs() <= 6.4);
+    }
+}

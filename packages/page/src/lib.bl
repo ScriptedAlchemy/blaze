@@ -1,0 +1,192 @@
+//! The browser page. Build and check the preview as described in packages/page-web/README.md.
+#![no_std]
+#![forbid(unsafe_code)]
+mod controls;
+mod document;
+mod play;
+fn html() -> &'static str {
+    document::HTML
+}
+
+/// The largest text or SVG frame that the browser can read in one call.
+const FRAME_BYTES: usize = 2097152;
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod next;
+
+#[cfg(test)]
+fn example(section: &str) -> std::string::String {
+    let example = html().split_once(section).unwrap().1.split_once("<pre>").unwrap().1.split_once("</pre>").unwrap().0;
+    let mut code = std::string::String::new();
+    for part in example.split('<') {
+        code.push_str(part.split_once('>').map_or(part, |(_, text)| text));
+    }
+    code.replace("&gt;", ">").replace("&amp;", "&")
+}
+
+#[test]
+fn the_masked_lookup_is_the_function_we_compile() {
+    assert_eq!(example(r#"id="proof""#).trim(), page_code::BOUNDS.trim());
+}
+
+#[test]
+fn the_default_promise_is_the_function_we_compile() {
+    assert_eq!(example(r#"id="promise""#).trim(), include_str!("next.bl").trim());
+    assert_eq!(next::next(0), 1);
+    assert_eq!(next::next(99), 100);
+}
+
+#[cfg(test)]
+mod commute;
+
+#[test]
+fn the_displayed_route_visits_the_stops_and_handles_disconnection() {
+    let source = include_str!("commute.bl");
+    let shown = example(r#"id="route""#);
+    let body = source.split_once("{\n").unwrap().1.split_once("Some(way.cost)").unwrap().0;
+    // The page breaks its lines where it likes.
+    assert!(shown.split_whitespace().eq(body.split_whitespace()), "{shown}");
+    let city = [[0, 3, 9], [0, 0, 2], [0, 0, 0]];
+    let mut stops = std::vec::Vec::new();
+    assert_eq!(commute::trip(city, 0, 2, mut |stop| stops.push(stop)), Some(5));
+    assert_eq!(stops, [0, 1, 2]);
+    assert_eq!(commute::trip(city, 2, 0, mut |_| panic!()), None);
+}
+
+#[test]
+fn every_dotted_word_has_an_explanation_and_a_source() {
+    let mut card = std::string::String::new();
+    for tag in html().split("data-more=\"").skip(1) {
+        let name = tag.split_once('"').unwrap().0;
+        card.clear();
+        page_lessons::hint(mut card, name).unwrap();
+        assert!(card.contains("<b>") && card.contains("href=\"https://github.com/indexable-inc/blaze/"), "{name}");
+        if !card.contains("/design/") {
+            assert!(card.contains(" lines, ") && (card.contains(" tests, ") || card.contains(" 1 test, ")));
+        }
+    }
+    card.clear();
+    page_lessons::hint(mut card, "<img onerror=alert(1)>").unwrap();
+    assert!(card.is_empty());
+}
+
+#[test]
+fn the_ship_frames_fit_the_browser() {
+    let pool = own::Inline::<81920>::new();
+    let store = own::Erased::new(&pool);
+    let room = with alloc = store.handle() { page_ship::cabin::Interior::new().unwrap() };
+    let mut ship = page_ocean::Voyage::furnished(move room);
+    let mut out = std::string::String::new();
+    for t in [-1.0, 0.0, 0.03] {
+        out.clear();
+        page_ocean::render(&mut out, mut ship, t, 32, 40, 1.0, 1.0, 1200.0, 600.0, 0, 0.0, 0.0, false, 0).unwrap();
+        assert!(out.len() <= FRAME_BYTES && !out.is_empty());
+    }
+}
+
+#[test]
+fn the_page_examples_fit_the_browser_and_use_the_listed_packages() {
+    let mut out = std::string::String::new();
+    page_directory::draw(&mut out, "").unwrap();
+    assert!(out.len() <= FRAME_BYTES);
+    for name in [
+        "cloth", "xpbd", "math", "cad-impeller", "route", "ocean", "own", "rng", "ecs", "physics", "npc", "grain",
+        "replay",
+    ] {
+        out.clear();
+        page_directory::draw(&mut out, name).unwrap();
+        assert!(out.split("/packages/").any(|link| link.split('"').next() == Some(name)));
+    }
+    out.clear();
+    page_relations::draw(&mut out, 0.0, 40, 0).unwrap();
+    assert!(out.len() <= FRAME_BYTES && out.matches("data-sailor=").count() == 40);
+    out.clear();
+    let mut rotor = page_cad::Motion::default();
+    rotor.frame(&mut out, 13, 90, 2.0, false).unwrap();
+    assert!(out.len() <= FRAME_BYTES && out.starts_with('['));
+    out.clear();
+    let mut closed = [false; 128];
+    closed[88] = true;
+    page_city::map(&mut out, 0.0, 10, 48, &closed).unwrap();
+    assert!(out.len() <= FRAME_BYTES && out.contains("aria-pressed=\"true\""));
+    out.clear();
+    let mut lessons = page_lessons::Lessons::default();
+    lessons.ask(&mut out, r#"code.item("total").rename("amount")"#).unwrap();
+    assert!(out.len() <= FRAME_BYTES && out.contains("amount"));
+}
+
+#[test]
+fn every_game_preview_fits_the_browser() {
+    let mut out = std::string::String::new();
+    let mut games = page_games::Arcade::default();
+    for id in 0..7 {
+        out.clear();
+        page_games::draw(mut games, &mut out, id, 0.0, 1.0, true).unwrap();
+        assert!(out.len() <= FRAME_BYTES && out.contains("<rect"));
+    }
+}
+
+#[test]
+fn the_query_counts_every_entry_in_the_directory() {
+    let mut names: std::vec::Vec<_> = page_directory::INDEX
+        .lines()
+        .map(|row| row.split('\t').next().unwrap().strip_prefix("packages/").unwrap())
+        .collect();
+    names.sort_unstable();
+    assert!(names.into_iter().eq(page_lessons::packages::DATA.lines().map(|row| row.split(',').next().unwrap())));
+    let mut lessons = page_lessons::Lessons::default();
+    let mut html = std::string::String::new();
+    lessons.ask(&mut html, "packages.count()").unwrap();
+    assert!(html.contains(&std::format!(">{}</p>", page_directory::INDEX.lines().count())));
+}
+
+#[test]
+fn the_document_declares_graphics_input_and_idle_work() {
+    let source = html();
+    for markup in source.split("data-surface=").skip(1) {
+        let tag = markup.split('>').next().unwrap();
+        let id = tag.split('"').nth(1).unwrap();
+        let renderer = match id {
+            "1" => "ocean",
+            "4" => "city",
+            "6" => "cloth",
+            "8" => "cad",
+            "22" => "hill",
+            "30" | "31" | "32" | "33" => "blocks",
+            _ => "",
+        };
+        if !renderer.is_empty() {
+            assert!(tag.contains(&std::format!("data-render=\"{}\"", renderer)));
+        }
+        assert_eq!(
+            tag.contains("data-prepare"),
+            matches!(id, "6" | "8" | "40" | "41" | "42" | "43" | "44" | "45" | "46")
+        );
+        assert_eq!(tag.contains("data-leave"), matches!(id, "1" | "2" | "6" | "32"));
+    }
+}
+
+#[test]
+fn every_section_is_reachable_and_only_the_shim_runs() {
+    let source = html();
+    assert_eq!(source.matches("<script").count(), 1);
+    assert!(source.contains("packages/site-web/guides/install.md\""));
+    assert!(source.contains(r#"<script type="module" src="shim.js"></script>"#));
+    assert_eq!(source.matches("class=\"card\"").count(), 7);
+    assert_eq!(source.matches("data-ask=\"").count(), 4);
+    assert!(source.contains("data-of=\"ocean.wind\""));
+    for id in [
+        "ocean", "relations", "ask", "turns", "change", "promise", "finish", "signature", "errors", "grants", "speed",
+        "live", "replay", "units", "early", "proof", "columns", "hill", "cloth", "cad", "audio", "route", "made",
+        "rest", "play", "packages", "install",
+    ] {
+        assert!(source.split("id=\"").any(|part| part.split('"').next() == Some(id)));
+    }
+    for link in source.split("href=\"#").skip(1) {
+        let name = link.split('"').next();
+        assert!(source.split("id=\"").any(|part| part.split('"').next() == name));
+    }
+}

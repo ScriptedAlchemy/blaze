@@ -1,0 +1,370 @@
+#![blaze::limit(panic, alloc)]
+//! [`Errno`]: the kernel's error numbers as a typed enum, with each target's numbers as data.
+
+/// The number of a target: Linux's (the same on aarch64 and x86-64) or macOS's.
+#[cfg(not(target_os = "macos"))]
+#[blaze::may(panic, alloc)]
+const fn pick(linux: u16, _macos: u16) -> u16 {
+    linux
+}
+
+/// The number of a target: Linux's (the same on aarch64 and x86-64) or macOS's.
+#[cfg(target_os = "macos")]
+#[blaze::may(panic, alloc)]
+const fn pick(_linux: u16, macos: u16) -> u16 {
+    macos
+}
+
+/// A system call's error. A number the table does not list is [`Errno::Unlisted`]
+/// with the number, so no error is lost or renamed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Errno {
+    /// `EPERM` — the operation is not permitted.
+    Perm,
+    /// `ENOENT` — no such file or directory.
+    NoEnt,
+    /// `ESRCH` — no such process.
+    Srch,
+    /// `EINTR` — a signal interrupted the call.
+    Intr,
+    /// `EIO` — the device failed.
+    Io,
+    /// `ENXIO` — no such device or address.
+    Nxio,
+    /// `E2BIG` — the argument list is too long.
+    TooBig,
+    /// `ENOEXEC` — not an executable.
+    NoExec,
+    /// `EBADF` — not an open descriptor, or not open for this.
+    BadF,
+    /// `ECHILD` — no such child.
+    Child,
+    /// `EAGAIN` — nothing now: try again.
+    Again,
+    /// `ENOMEM` — out of memory.
+    NoMem,
+    /// `EACCES` — permission denied.
+    Acces,
+    /// `EFAULT` — a bad address.
+    Fault,
+    /// `EBUSY` — busy.
+    Busy,
+    /// `EEXIST` — it exists already.
+    Exist,
+    /// `EXDEV` — across file systems, or out of a beneath-only resolution.
+    XDev,
+    /// `ENODEV` — no such device.
+    NoDev,
+    /// `ENOTDIR` — not a directory.
+    NotDir,
+    /// `EISDIR` — a directory.
+    IsDir,
+    /// `EINVAL` — an invalid argument.
+    Inval,
+    /// `ENFILE` — the system's file table is full.
+    NFile,
+    /// `EMFILE` — the process has too many descriptors open.
+    MFile,
+    /// `ENOTTY` — the descriptor does not take this ioctl.
+    NoTty,
+    /// `ETXTBSY` — the file is being executed.
+    TxtBsy,
+    /// `EFBIG` — the file would be too large.
+    FBig,
+    /// `ENOSPC` — no space left on the device.
+    NoSpc,
+    /// `ESPIPE` — the descriptor cannot seek.
+    SPipe,
+    /// `EROFS` — the file system is read-only.
+    RoFs,
+    /// `EMLINK` — too many links.
+    MLink,
+    /// `EPIPE` — the other end is closed.
+    Pipe,
+    /// `ERANGE` — the result does not fit.
+    Range,
+    /// `EDEADLK` — the lock would deadlock.
+    Deadlk,
+    /// `ENAMETOOLONG` — the name is too long.
+    NameTooLong,
+    /// `ENOLCK` — no locks left.
+    NoLck,
+    /// `ENOSYS` — the kernel has no such call, or a filter refused it.
+    NoSys,
+    /// `ENOTEMPTY` — the directory is not empty.
+    NotEmpty,
+    /// `ELOOP` — too many symbolic links, or one where none may be.
+    Loop,
+    /// `EOVERFLOW` — the value does not fit its field.
+    Overflow,
+    /// `ENOTSOCK` — not a socket.
+    NotSock,
+    /// `EMSGSIZE` — the message is too long.
+    MsgSize,
+    /// `EPROTONOSUPPORT` — the protocol is not supported.
+    ProtoNoSupport,
+    /// `EOPNOTSUPP` — the operation is not supported here.
+    OpNotSupp,
+    /// `EAFNOSUPPORT` — the address family is not supported.
+    AfNoSupport,
+    /// `EADDRINUSE` — the address is in use.
+    AddrInUse,
+    /// `EADDRNOTAVAIL` — the address is not available.
+    AddrNotAvail,
+    /// `ENETDOWN` — the network is down.
+    NetDown,
+    /// `ENETUNREACH` — the network is unreachable.
+    NetUnreach,
+    /// `ECONNABORTED` — the connection was aborted.
+    ConnAborted,
+    /// `ECONNRESET` — the peer reset the connection.
+    ConnReset,
+    /// `ENOBUFS` — no buffer space.
+    NoBufs,
+    /// `EISCONN` — the socket is connected already.
+    IsConn,
+    /// `ENOTCONN` — the socket is not connected.
+    NotConn,
+    /// `ETIMEDOUT` — the time ran out.
+    TimedOut,
+    /// `ECONNREFUSED` — the peer refused the connection.
+    ConnRefused,
+    /// `EHOSTUNREACH` — the host is unreachable.
+    HostUnreach,
+    /// `EALREADY` — the operation is under way already.
+    Already,
+    /// `EINPROGRESS` — the operation is now under way.
+    InProgress,
+    /// `ESTALE` — a stale file handle.
+    Stale,
+    /// `EDQUOT` — over the disk quota.
+    DQuot,
+    /// `ECANCELED` — the operation was cancelled.
+    Canceled,
+    /// `ENODATA` — no data: no such attribute.
+    NoData,
+    /// `EPROTO` — a protocol error.
+    Proto,
+    /// `ENOPROTOOPT` — the protocol has no such option.
+    NoProtoOpt,
+    /// `EHOSTDOWN` — the host is down.
+    HostDown,
+    /// `ENONET` — the machine is not on the network.
+    NoNet,
+    /// `ENOTSUP` — the operation is not supported.
+    NotSup,
+    /// A number this table does not list.
+    Unlisted(u16),
+}
+
+// One list supplies both the decoding table and the spelling of the variants.
+macro_rules! listed_errors {
+    ($($variant:ident,)+) => {
+        impl Errno {
+            /// Every listed error with its C name and its number on this target.
+            pub const LISTED: &[(Errno, &str, u16)] = &[$(Self::$variant.listed(),)+];
+        }
+
+        impl core::fmt::Debug for Errno {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    $(Self::$variant => f.write_str(stringify!($variant)),)+
+                    Self::Unlisted(code) => unlisted(*code, f),
+                }
+            }
+        }
+    };
+}
+
+listed_errors! {
+    Perm, NoEnt, Srch, Intr, Io, Nxio, TooBig, NoExec, BadF, Child, Again, NoMem, Acces, Fault, Busy,
+    Exist, XDev, NoDev, NotDir, IsDir, Inval, NFile, MFile, NoTty, TxtBsy, FBig, NoSpc, SPipe, RoFs, MLink,
+    Pipe, Range, Deadlk, NameTooLong, NoLck, NoSys, NotEmpty, Loop, Overflow, NotSock, MsgSize,
+    ProtoNoSupport, OpNotSupp, AfNoSupport, AddrInUse, AddrNotAvail, NetDown, NetUnreach, ConnAborted,
+    ConnReset, NoBufs, IsConn, NotConn, TimedOut, ConnRefused, HostUnreach, Already, InProgress, Stale,
+    DQuot, Canceled, NoData, Proto, NoProtoOpt, HostDown, NoNet, NotSup,
+}
+
+impl Errno {
+    #[blaze::may(panic, alloc)]
+    const fn listed(self) -> (Self, &'static str, u16) {
+        let (number, name, _) = self.details();
+        (self, name, number)
+    }
+
+    #[inline]
+    const fn details(self) -> (u16, &'static str, &'static str) {
+        match self {
+            Self::Perm => (pick(1, 1), "EPERM", "the operation is not permitted"),
+            Self::NoEnt => (pick(2, 2), "ENOENT", "no such file or directory"),
+            Self::Srch => (pick(3, 3), "ESRCH", "no such process"),
+            Self::Intr => (pick(4, 4), "EINTR", "a signal interrupted the call"),
+            Self::Io => (pick(5, 5), "EIO", "the device failed"),
+            Self::Nxio => (pick(6, 6), "ENXIO", "no such device or address"),
+            Self::TooBig => (pick(7, 7), "E2BIG", "the argument list is too long"),
+            Self::NoExec => (pick(8, 8), "ENOEXEC", "not an executable"),
+            Self::BadF => (pick(9, 9), "EBADF", "not an open descriptor, or not open for this"),
+            Self::Child => (pick(10, 10), "ECHILD", "no such child"),
+            Self::Again => (pick(11, 35), "EAGAIN", "nothing now: try again"),
+            Self::NoMem => (pick(12, 12), "ENOMEM", "out of memory"),
+            Self::Acces => (pick(13, 13), "EACCES", "permission denied"),
+            Self::Fault => (pick(14, 14), "EFAULT", "a bad address"),
+            Self::Busy => (pick(16, 16), "EBUSY", "busy"),
+            Self::Exist => (pick(17, 17), "EEXIST", "it exists already"),
+            Self::XDev => (pick(18, 18), "EXDEV", "across file systems, or out of a beneath-only resolution"),
+            Self::NoDev => (pick(19, 19), "ENODEV", "no such device"),
+            Self::NotDir => (pick(20, 20), "ENOTDIR", "not a directory"),
+            Self::IsDir => (pick(21, 21), "EISDIR", "a directory"),
+            Self::Inval => (pick(22, 22), "EINVAL", "an invalid argument"),
+            Self::NFile => (pick(23, 23), "ENFILE", "the system's file table is full"),
+            Self::MFile => (pick(24, 24), "EMFILE", "the process has too many descriptors open"),
+            Self::NoTty => (pick(25, 25), "ENOTTY", "the descriptor does not take this ioctl"),
+            Self::TxtBsy => (pick(26, 26), "ETXTBSY", "the file is being executed"),
+            Self::FBig => (pick(27, 27), "EFBIG", "the file would be too large"),
+            Self::NoSpc => (pick(28, 28), "ENOSPC", "no space left on the device"),
+            Self::SPipe => (pick(29, 29), "ESPIPE", "the descriptor cannot seek"),
+            Self::RoFs => (pick(30, 30), "EROFS", "the file system is read-only"),
+            Self::MLink => (pick(31, 31), "EMLINK", "too many links"),
+            Self::Pipe => (pick(32, 32), "EPIPE", "the other end is closed"),
+            Self::Range => (pick(34, 34), "ERANGE", "the result does not fit"),
+            Self::Deadlk => (pick(35, 11), "EDEADLK", "the lock would deadlock"),
+            Self::NameTooLong => (pick(36, 63), "ENAMETOOLONG", "the name is too long"),
+            Self::NoLck => (pick(37, 77), "ENOLCK", "no locks left"),
+            Self::NoSys => (pick(38, 78), "ENOSYS", "the kernel has no such call, or a filter refused it"),
+            Self::NotEmpty => (pick(39, 66), "ENOTEMPTY", "the directory is not empty"),
+            Self::Loop => (pick(40, 62), "ELOOP", "too many symbolic links, or one where none may be"),
+            Self::Overflow => (pick(75, 84), "EOVERFLOW", "the value does not fit its field"),
+            Self::NotSock => (pick(88, 38), "ENOTSOCK", "not a socket"),
+            Self::MsgSize => (pick(90, 40), "EMSGSIZE", "the message is too long"),
+            Self::ProtoNoSupport => (pick(93, 43), "EPROTONOSUPPORT", "the protocol is not supported"),
+            Self::OpNotSupp => (pick(95, 102), "EOPNOTSUPP", "the operation is not supported here"),
+            Self::AfNoSupport => (pick(97, 47), "EAFNOSUPPORT", "the address family is not supported"),
+            Self::AddrInUse => (pick(98, 48), "EADDRINUSE", "the address is in use"),
+            Self::AddrNotAvail => (pick(99, 49), "EADDRNOTAVAIL", "the address is not available"),
+            Self::NetDown => (pick(100, 50), "ENETDOWN", "the network is down"),
+            Self::NetUnreach => (pick(101, 51), "ENETUNREACH", "the network is unreachable"),
+            Self::ConnAborted => (pick(103, 53), "ECONNABORTED", "the connection was aborted"),
+            Self::ConnReset => (pick(104, 54), "ECONNRESET", "the peer reset the connection"),
+            Self::NoBufs => (pick(105, 55), "ENOBUFS", "no buffer space"),
+            Self::IsConn => (pick(106, 56), "EISCONN", "the socket is connected already"),
+            Self::NotConn => (pick(107, 57), "ENOTCONN", "the socket is not connected"),
+            Self::TimedOut => (pick(110, 60), "ETIMEDOUT", "the time ran out"),
+            Self::ConnRefused => (pick(111, 61), "ECONNREFUSED", "the peer refused the connection"),
+            Self::HostUnreach => (pick(113, 65), "EHOSTUNREACH", "the host is unreachable"),
+            Self::Already => (pick(114, 37), "EALREADY", "the operation is under way already"),
+            Self::InProgress => (pick(115, 36), "EINPROGRESS", "the operation is now under way"),
+            Self::Stale => (pick(116, 70), "ESTALE", "a stale file handle"),
+            Self::DQuot => (pick(122, 69), "EDQUOT", "over the disk quota"),
+            Self::Canceled => (pick(125, 89), "ECANCELED", "the operation was cancelled"),
+            // D180 (replaces libc::ENODATA, libc::EPROTO, libc::ENOPROTOOPT, libc::EHOSTDOWN,
+            // libc::ENONET, libc::ENOTSUP). An error a target does not have is given a number above
+            // 4095, which no call there returns (the kernel's errors are 1 to 4095): macOS has no
+            // `ENONET`, and Linux's `ENOTSUP` is `EOPNOTSUPP`'s number, so on Linux a caller that meant
+            // `ENOTSUP` matches [`Errno::OpNotSupp`].
+            Self::NoData => (pick(61, 96), "ENODATA", "no data: no such attribute"),
+            Self::Proto => (pick(71, 100), "EPROTO", "a protocol error"),
+            Self::NoProtoOpt => (pick(92, 42), "ENOPROTOOPT", "the protocol has no such option"),
+            Self::HostDown => (pick(112, 64), "EHOSTDOWN", "the host is down"),
+            Self::NoNet => (pick(64, 65534), "ENONET", "the machine is not on the network"),
+            Self::NotSup => (pick(65535, 45), "ENOTSUP", "the operation is not supported"),
+            Self::Unlisted(code) => (code, "E?", "an error this table does not list"),
+        }
+    }
+
+    /// The error's number on this target.
+    pub const fn raw(self) -> u16 {
+        self.details().0
+    }
+
+    /// The error's C name, or `"E?"` for an unlisted number.
+    pub const fn name(self) -> &'static str {
+        self.details().1
+    }
+
+    /// What the error says.
+    pub const fn what(self) -> &'static str {
+        self.details().2
+    }
+
+    /// Decode a target number, preserving unknown numbers for a lossless round trip.
+    pub const fn from_raw(code: u16) -> Errno {
+        let mut rest = Self::LISTED;
+        while let [(error, _, number), tail @ ..] = rest {
+            if code == *number {
+                return *error;
+            }
+            rest = tail;
+        }
+        Self::Unlisted(code)
+    }
+}
+
+// The generic integer and tuple formatters can reach a panic. Keep the
+// checked module contract even for an unknown number and a failing writer.
+fn unlisted(mut code: u16, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    use core::fmt::{Alignment, DebugAsHex, Error, Write};
+    let (base, digits): (u16, &[u8]) = match f.options().get_debug_as_hex() {
+        Some(DebugAsHex::Lower) => (16, b"0123456789abcdef"),
+        Some(DebugAsHex::Upper) => (16, b"0123456789ABCDEF"),
+        None => (10, b"0123456789"),
+    };
+    // Five decimal digits or four hex digits fit every u16, including zero.
+    let mut buf = [0u8; 5];
+    let mut free = &mut buf[..];
+    loop {
+        let (slot, rest) = free.split_last_mut().ok_or(Error)?;
+        let digit = code.checked_rem(base).ok_or(Error)?;
+        *slot = *digits.get(usize::from(digit)).ok_or(Error)?;
+        free = rest;
+        code = code.checked_div(base).ok_or(Error)?;
+        if code == 0 {
+            break;
+        }
+    }
+    let start = free.len();
+    let used = buf.get(start..).ok_or(Error)?;
+    let sign = if f.sign_plus() { "+" } else { "" };
+    let prefix = if base == 16 && f.alternate() { "0x" } else { "" };
+    let width = used.len().saturating_add(sign.len()).saturating_add(prefix.len());
+    let pad = f.width().unwrap_or(0).saturating_sub(width);
+    let (left, zeros) = if f.sign_aware_zero_pad() {
+        (0, pad)
+    } else {
+        (
+            match f.align() {
+                Some(Alignment::Left) => 0,
+                Some(Alignment::Center) => pad / 2,
+                Some(Alignment::Right) | None => pad,
+            },
+            0,
+        )
+    };
+    f.write_str(if f.alternate() { "Unlisted(\n    " } else { "Unlisted(" })?;
+    let padding = f.fill();
+    fill(f, padding, left)?;
+    f.write_str(sign)?;
+    f.write_str(prefix)?;
+    fill(f, '0', zeros)?;
+    for &byte in used {
+        f.write_char(char::from(byte))?;
+    }
+    fill(f, padding, pad.saturating_sub(left).saturating_sub(zeros))?;
+    f.write_str(if f.alternate() { ",\n)" } else { ")" })
+}
+
+fn fill(f: &mut core::fmt::Formatter<'_>, c: char, count: usize) -> core::fmt::Result {
+    use core::fmt::Write;
+    for _ in 0..count {
+        f.write_char(c)?;
+    }
+    Ok(())
+}
+
+impl core::fmt::Display for Errno {
+    #[blaze::may(panic, alloc)]
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} ({}): {}", self.name(), self.raw(), self.what())
+    }
+}
+
+impl core::error::Error for Errno {}

@@ -1,0 +1,227 @@
+//! The least, mean and greatest temperature of each weather station: the One Billion Row Challenge.
+//!
+//! A row is `NAME;NUMBER`, where the number is from -99.9 to 99.9 with one digit after the point.
+//! [`summarize`] reads any number of rows with any number of threads into a [`Stations`], which is
+//! written as `{Abha=-23.0/18.0/59.2, ...}` in the order of the names.
+
+use blaze_file_lines::{Failed, Input, for_pieces};
+use blaze_short_map::{Short, ShortMap};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{self, Write},
+    num::NonZeroUsize,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// Look for the delimiter in two blocks, with a word left to read the number.
+const BLOCK: usize = Short::MOST + 1;
+const ROW: usize = 2 * BLOCK + 8;
+
+/// Temperatures, extrema and totals use the same unit and width. The wider
+/// extrema still fit the same short-map slot alongside the key and count.
+type Tenths = i64;
+
+/// What is known of one station.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub type Summary(least: Tenths, most: Tenths, sum: Tenths, count: u64)
+
+impl Summary {
+    /// Of no number at all. Keep the displayed empty extrema stable.
+    pub const NONE: Summary = Summary { least: i32::MAX as Tenths, most: i32::MIN as Tenths, sum: 0, count: 0 };
+
+    fn add(mut self, value: Tenths) {
+        self.least = self.least.min(value);
+        self.most = self.most.max(value);
+        self.sum += value;
+        self.count += 1;
+    }
+
+    fn join(mut self, other: &Summary) {
+        self.least = self.least.min(other.least);
+        self.most = self.most.max(other.most);
+        self.sum += other.sum;
+        self.count += other.count;
+    }
+
+    /// The mean, and of two as near the greater, as the challenge asks for.
+    fn mean(self) -> Tenths {
+        let twice = 2 * i128::from(self.count);
+        ((2 * i128::from(self.sum) + i128::from(self.count)).div_euclid(twice.max(1))) as Tenths
+    }
+}
+
+/// `least/mean/most`.
+impl fmt::Display for Summary {
+    fn fmt(self, mut f: fmt::Formatter<'_>) -> fmt::Result {
+        for (value, end) in [(self.least, "/"), (self.mean(), "/"), (self.most, "")] {
+            let sign = if value < 0 { "-" } else { "" };
+            write!(f, "{sign}{}.{}{end}", value.unsigned_abs() / 10, value.unsigned_abs() % 10)?;
+        }
+        Ok(())
+    }
+}
+
+/// A row that is not `NAME;NUMBER`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub type BadRow(text: String)
+
+impl fmt::Display for BadRow {
+    fn fmt(self, mut f: fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "this row is not a name, `;` and a number from -99.9 to 99.9 with one digit after the point: {:?}",
+            self.text
+        )
+    }
+}
+
+impl std::error::Error for BadRow {}
+
+/// The stations by name. A name is any bytes but `;` and the end of a line.
+#[derive(Clone, Debug)]
+pub type Stations(short: ShortMap<Summary>, long: BTreeMap<Vec<u8>, Summary>)
+
+impl Stations {
+    /// The challenge allows 10,000 stations, and real files have some hundreds.
+    pub fn new() -> Stations {
+        Stations { short: ShortMap::with_capacity(1 << 10), long: BTreeMap::new() }
+    }
+
+    /// Borrow the key on a hit. Only a new station needs its own copy of the name.
+    fn update_long(mut self, name: &[u8], move update: impl FnOnce(&mut Summary)) {
+        if let Some(summary) = self.long.get_mut(name) {
+            update(mut summary);
+        } else {
+            let mut summary = Summary::NONE;
+            update(mut summary);
+            self.long.insert(name.to_vec(), summary);
+        }
+    }
+
+    /// Adds all rows of `rows`, each with its `\n`, which the last may lack.
+    pub fn add_rows(mut self, rows: &[u8]) -> Result<(), BadRow> {
+        let mut rest = rows;
+        while !rest.is_empty() {
+            if let Some(ahead) = rest.first_chunk() {
+                // A known name contains neither a semicolon nor a newline. A delimiter
+                // from a later row cannot produce a match in either map.
+                if let Some(len) = self.add_known_short(ahead) {
+                    rest = &rest[len..];
+                    continue;
+                }
+                if let Some(len) = self.add_known_long(ahead) {
+                    rest = &rest[len..];
+                    continue;
+                }
+            }
+            let end = blaze_memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+            self.add_row(&rest[..end])?;
+            rest = rest.get(end + 1..).unwrap_or(&[]);
+        }
+        Ok(())
+    }
+
+    fn add_known_short(mut self, ahead: &[u8; ROW]) -> Option<usize> {
+        let name = Short::until(ahead.first_chunk().unwrap(), b';')?;
+        let (value, len) = reading(ahead, name.len() + 1)?;
+        self.short.get_mut(name)?.add(value);
+        Some(len)
+    }
+
+    fn add_known_long(mut self, ahead: &[u8; ROW]) -> Option<usize> {
+        let end = BLOCK + blaze_memchr::memchr(b';', &ahead[BLOCK..2 * BLOCK])?;
+        let (value, len) = reading(ahead, end + 1)?;
+        self.long.get_mut(&ahead[..end])?.add(value);
+        Some(len)
+    }
+
+    fn add_row(mut self, row: &[u8]) -> Result<(), BadRow> {
+        let parts = blaze_memchr::memchr(b';', row).filter(|&at| at > 0).map(|at| (&row[..at], tenths(&row[at + 1..])));
+        let Some((name, Some(value))) = parts else {
+            return Err(BadRow { text: String::from_utf8_lossy(row).into_owned() });
+        };
+        match Short::new(name) {
+            Some(key) => self.short.get_or_insert_with(key, || Summary::NONE).add(value),
+            None => self.update_long(name, |summary| summary.add(value)),
+        }
+        Ok(())
+    }
+
+    /// Adds all that `other` knows.
+    pub fn join(mut self, other: &Stations) {
+        for (name, summary) in other.short.iter() {
+            self.short.get_or_insert_with(name, || Summary::NONE).join(summary);
+        }
+        for (name, summary) in &other.long {
+            self.update_long(name, |total| total.join(summary));
+        }
+    }
+
+    /// Writes `{NAME=least/mean/most, ...}` in the order of the bytes of the names.
+    pub fn write(self, mut out: impl Write) -> io::Result<()> {
+        let mut all: BTreeMap<Vec<u8>, Summary> = self.long.clone();
+        all.extend(self.short.iter().map(|(name, summary)| (name.bytes()[..name.len()].to_vec(), *summary)));
+        out.write_all(b"{")?;
+        for (n, (name, summary)) in all.iter().enumerate() {
+            out.write_all(if n == 0 { &b""[..] } else { b", " })?;
+            out.write_all(name)?;
+            write!(out, "={summary}")?;
+        }
+        out.write_all(b"}")
+    }
+}
+
+/// The value of `-?D?D.D`.
+fn tenths(text: &[u8]) -> Option<Tenths> {
+    let (sign, digits) = match text.strip_prefix(b"-") {
+        Some(digits) => (-1, digits),
+        None => (1, text),
+    };
+    let digit = |byte: u8| byte.is_ascii_digit().then(|| Tenths::from(byte - b'0'));
+    let (tens, ones, tenth) = match *digits {
+        [ones, b'.', tenth] => (0, digit(ones)?, digit(tenth)?),
+        [tens, ones, b'.', tenth] => (digit(tens)?, digit(ones)?, digit(tenth)?),
+        _ => return None,
+    };
+    Some(sign * (tens * 100 + ones * 10 + tenth))
+}
+
+/// The temperature and the length of the whole row, including the newline.
+fn reading(ahead: &[u8; ROW], number: usize) -> Option<(Tenths, usize)> {
+    let (value, len) = tenths_line(u64::from_le_bytes(*ahead.get(number..)?.first_chunk()?))?;
+    Some((value, number + len))
+}
+
+/// The value of `-?D?D.D\n` in the low bytes of `text`, and its length with the `\n`.
+fn tenths_line(text: u64) -> Option<(Tenths, usize)> {
+    let below = text as u8 == b'-';
+    let text = text >> (u32::from(below) * 8);
+    let short = (text >> 8) as u8 == b'.';
+    // Prepend a zero and keep it only for a single digit, so both forms are DD.D\n.
+    let text = (text << 8 | u64::from(b'0')) >> (u32::from(!short) * 8);
+    let digits = text ^ u64::from_le_bytes(*b"00.0\n\0\0\0");
+    // A digit is at most 9, and the other two bytes must match exactly.
+    // A carry out of a malformed digit cannot hide its original high bit.
+    if (digits.wrapping_add(0x76_00_76_76) | digits) & 0xff_80_ff_80_80 != 0 {
+        return None;
+    }
+    // Multiply bytes 0, 1 and 3 by 100, 10 and 1 into bits 24..34. Lower
+    // products sum to less than 1 << 24. The nearest higher product is
+    // 100 * ones << 32, a multiple of 1 << 34, so it cannot change the sum.
+    let value = (digits.wrapping_mul(0x64_0a_00_01) >> 24) as Tenths & 1023;
+    let sign = 1 - 2 * Tenths::from(below);
+    Some((sign * value, 5 + usize::from(below) - usize::from(short)))
+}
+
+/// All rows of `input`, read by `threads` threads.
+pub fn summarize(input: &Input, threads: NonZeroUsize) -> Result<Stations, Failed<BadRow>> {
+    let parts = for_pieces(input, threads, Stations::new, |stations: &mut Stations, rows| stations.add_rows(rows))?;
+    let mut all = Stations::new();
+    for part in &parts {
+        all.join(part);
+    }
+    Ok(all)
+}

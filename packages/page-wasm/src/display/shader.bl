@@ -1,0 +1,189 @@
+//! Clip Y is inverted only for offscreen passes. This keeps the positions
+//! used by the linen weave and the shadow map in bottom-left coordinates.
+#![forbid(unsafe_code)]
+
+const WGSL: &str = r#"struct Frame {
+    phase:f32, night:f32, at:vec2f, by:vec2f, height:f32, pad:f32,
+}
+@group(0) @binding(0) var<uniform> frame:Frame;
+@group(0) @binding(1) var up:texture_2d<f32>;
+@group(0) @binding(2) var soft:texture_2d<f32>;
+@group(0) @binding(3) var linearFilter:sampler;
+
+struct Varyings {
+    @builtin(position) pos:vec4f,
+    @location(0) surface:vec4f,
+    @location(1) weave:vec4f,
+    @location(2) shadow:vec2f,
+    @location(3) @interpolate(flat) layer:i32,
+}
+
+fn fall(p:vec3f)->vec2f {
+    let at = frame.at;
+    return (p.xy+p.z*vec2(0.52,-0.50))*at;
+}
+
+@vertex fn vertex(@location(0) point:vec4f,@location(1) facing:vec4f,
+                  @location(2) detail:vec4f,@builtin(vertex_index) id:u32)->Varyings {
+    let phase = i32(frame.phase);
+    let at = frame.at;
+    let layer = i32(point.w);
+    var surface:vec4f;
+    var weave:vec4f;
+    var shadow:vec2f;
+    var pos:vec4f;
+    surface = facing;
+    weave = vec4(detail.xyz,point.z);
+    shadow = fall(point.xyz + facing.xyz * 0.004) * 0.5 + vec2(0.5);
+    if (phase == 0) {
+        pos = vec4(fall(point.xyz),0.0,1.0);
+    } else if (phase < 6) {
+        shadow = vec2f(vec2u((id << 1u) & 2u,id & 2u));
+        pos=vec4(shadow*2.0-vec2(1.0),0.0,1.0);
+    } else {
+        var p:vec2f=point.xy/(1.0-point.z*0.16);
+        var z:f32=-point.z*0.8;
+        if(layer==2){
+            p+=detail.xy/30.0; z=-0.95;
+        }
+        pos=vec4(p*at,z,1.0);
+    }
+    if (phase < 5) { pos.y = -pos.y; }
+    pos.z = pos.z * 0.5 + 0.5;
+    return Varyings(pos,surface,weave,shadow,layer);
+}
+
+fn lightAt(p:vec2f)->vec2f {
+    return textureSampleLevel(up,linearFilter,p,0.0).rg;
+}
+
+fn softAt(p:vec2f)->vec2f {
+    return textureSampleLevel(soft,linearFilter,p,0.0).rg;
+}
+
+fn size()->vec2f {
+    return vec2f(textureDimensions(up));
+}
+
+fn scalar(i:i32)->f32 {
+    return f32(i);
+}
+
+fn noise1(x:f32)->f32 {
+    return fract(sin(x*91.7)*43758.5);
+}
+
+fn band(y:f32,lo:f32,hi:f32,w:f32)->f32 {
+    return smoothstep(lo-w,lo+w,y)*(1.0-smoothstep(hi-w,hi+w,y));
+}
+
+@fragment fn fragment(input:Varyings,@builtin(front_facing) front:bool)->@location(0) vec4f {
+    let phase = i32(frame.phase);
+    let night = frame.night;
+    let by = frame.by;
+    let shadow = input.shadow;
+    let weave = input.weave;
+    let surface = input.surface;
+    let layer = input.layer;
+    let pixel = vec2(input.pos.x,frame.height-input.pos.y);
+    if(phase==0){
+        return vec4(1.0,weave.w,0.0,1.0);
+    }
+    if(phase<5){
+        var sum:vec2f=vec2(0.0);
+        var total:f32=0.0;
+        for(var i=-9;i<=9;i++){
+            let weight:f32=exp(-scalar(i*i)/28.0);
+            sum += lightAt(shadow+by*scalar(i))*weight;
+            total += weight;
+        }
+        return vec4(sum/total,0.0,1.0);
+    }
+    if(phase==5){
+        let a:vec2f=lightAt(shadow);
+        let b:vec2f=softAt(shadow);
+        let h:f32=b.g/max(b.r,0.02);
+        var amount:f32=mix(a.r,b.r,smoothstep(0.03,0.34,h));
+        let e:vec2f=min(shadow,vec2(1.0)-shadow);
+        amount *= smoothstep(0.0,0.05,min(e.x,e.y));
+        return vec4(0.0,0.0,0.0,amount*mix(0.42,0.62,night)*mix(1.0,0.72,smoothstep(0.1,0.9,h)));
+    }
+    let u:vec2f=weave.xy;
+    let ed:vec2f=u*vec2(228.0,201.0);
+    let cut:f32=weave.z;
+    let cutWidth:f32=fwidth(cut);
+    let t:vec2f=ed*3.14159;
+    let fine:f32=1.0-smoothstep(0.7,2.2,max(fwidth(t.x),fwidth(t.y)));
+    let y:f32=u.y;
+    let w:f32=fwidth(y)*0.7;
+    let edge:vec2f=min(u,vec2(1.0)-u);
+    let hem:f32=min(edge.x,edge.y);
+    let wh:f32=fwidth(hem);
+    if(layer==2){
+        let r:f32=dot(u,u);
+        if(r>1.0){
+            discard;
+        }
+        let n:vec3f=vec3(u,sqrt(1.0-r));
+        let d:f32=max(dot(n,normalize(vec3(-0.52,0.5,1.0))),0.0);
+        let specular:f32=pow(max(dot(n,normalize(vec3(-0.3,0.3,1.0))),0.0),60.0)*0.8;
+        return vec4(vec3(1.0,0.40,0.03)*(0.32+d*0.8)+vec3(specular),1.0)*(1.0-smoothstep(0.86,1.0,r));
+    }
+    if(cut>0.02 && cutWidth>1e-5) {
+        let fray:f32=max(noise1(floor(ed.x)+3.0),noise1(floor(ed.y)+71.0));
+        if(cut>0.62+0.38*fray){
+            discard;
+        } }
+    var m:vec3f=normalize(surface.xyz);
+    if(!front){
+        m=-m;
+    }
+    if(m.z<0.0){
+        m.z*=0.3;
+    }
+    m=normalize(m);
+    let face:vec3f=m;
+    let light:vec3f=normalize(vec3(-0.52,0.50,1.0));
+    let over:f32=sign(sin(t.x*0.5+1.57)*sin(t.y*0.5+1.57)+1e-4);
+    let raised:f32=mix(abs(sin(t.y)),abs(sin(t.x)),over*0.5+0.5);
+    let slub:f32=noise1(floor(ed.x))*0.5+noise1(floor(ed.y)+40.0)*0.5;
+    var threadSlope:vec2f=vec2(0.0);
+    if(over>0.0){
+        threadSlope.x=cos(t.x)*0.15;
+    }
+    if(over<0.0){
+        threadSlope.y=-cos(t.y)*0.15;
+    }
+    m=normalize(m+vec3(threadSlope,0.0)*fine);
+    var k:vec3f=vec3(0.905,0.875,0.81)*(1.0-(slub-0.5)*0.075);
+    k=mix(k,vec3(0.055,0.27,0.33),band(y,0.795,0.875,w));
+    let line:f32=band(y,0.76,0.772,w)+band(y,0.898,0.910,w)+band(y,0.09,0.102,w);
+    k=mix(k,vec3(1.0,0.40,0.02),min(line,1.0));
+    if(!front){
+        k=mix(k,vec3(0.8),0.12);
+    }
+    k*=1.0-0.16*(1.0-smoothstep(0.0,0.0015+wh,abs(hem-0.014)));
+    k*=1.0+0.03*step(hem,0.014);
+    // Sample height along the light ray to find which folds block the sun.
+    var sum:f32=0.0;
+    let start:f32=fract(sin(dot(pixel,vec2(12.9,78.2)))*43758.5)*6.283;
+    let px:vec2f=vec2(1.5)/size();
+    for(var i=0;i<10;i++){
+        let a:f32=start+scalar(i)*2.4;
+        let r:f32=sqrt((scalar(i)+0.5)/10.0)*3.6;
+        let h:f32=lightAt(shadow+vec2(cos(a),sin(a))*r*px).g;
+        sum+=1.0-smoothstep(0.030,0.075,h-weave.w);
+    }
+    let sun:f32=sum/10.0;
+    let d:f32=dot(m,light);
+    let lit:f32=max(d*0.90+0.10,0.0)*sun;
+    let back:f32=max(-d,0.0)*0.35*sun;
+    var ao:f32=exp(-max(surface.w,0.0)*15.0)*(1.0+clamp(-surface.w,0.0,0.03)*3.0);
+    ao*=mix(0.80,1.0,sun);
+    let sheen:f32=pow(1.0-abs(m.z),3.0)*0.18;
+    var r:vec3f=k*(mix(vec3(0.23,0.22,0.21),vec3(0.33,0.36,0.41),face.y*0.5+0.5)*ao
+        +vec3(1.04,0.985,0.91)*(lit*mix(0.6,1.0,ao)+back)*0.84)+sheen*lit*k;
+    r*=1.0-(1.0-raised)*0.20*fine;
+    return vec4(pow(r*mix(1.0,0.86,night),vec3(0.88)),1.0);
+}
+"#;

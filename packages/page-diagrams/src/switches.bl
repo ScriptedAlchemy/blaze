@@ -1,0 +1,110 @@
+//! One bit per switch. The example, results and warning all use the same bits.
+const PARAMETERS: [(&str, &str); 4] = [("photos", "Dir"), ("home", "Dir"), ("net", "Net"), ("mic", "Mic")];
+const TRIES: [(&str, u32); 4] =
+    [("Read your photos", 0), ("Read your home folder", 1), ("Record audio", 3), ("Send data online", 2)];
+
+fn arguments(out: &mut impl core::fmt::Write, grants: u32, typed: bool) -> core::fmt::Result {
+    let mut comma = false;
+    for (i, (name, ty)) in PARAMETERS.iter().enumerate() {
+        if grants & (1 << i) == 0 {
+            continue;
+        }
+        if comma {
+            out.write_str(r#"<span class="q">,</span> "#)?;
+        }
+        out.write_str(name)?;
+        if typed {
+            write!(out, r#"<span class="q">:</span> {ty}"#)?;
+        }
+        comma = true;
+    }
+    Ok(())
+}
+
+fn explain(out: &mut impl core::fmt::Write, grants: u32) -> core::fmt::Result {
+    out.write_str(r##"<template data-target="#grants pre"><span class="q">fn</span> main<span class="q">()</span>"##)?;
+    if grants != 0 {
+        out.write_str(r#"
+    <a class="m more" data-more="using" href="https://github.com/indexable-inc/blaze/blob/main/compiler/design/effects.md">using</a> "#)?;
+        arguments(mut *out, grants, true)?;
+    }
+    out.write_str(
+        r#"
+<span class="q">{</span>
+    <span class="p">thumbs</span><span class="q">::</span>make<span class="q">(</span>"#,
+    )?;
+    arguments(mut *out, grants, false)?;
+    out.write_str(
+        r##"<span class="q">)</span>
+<span class="q">}</span></template><template data-target="#grants ul">"##,
+    )?;
+    for (name, i) in TRIES {
+        if grants & (1 << i) != 0 {
+            write!(out, "<li>{name}<span>allowed</span></li>")?;
+        } else {
+            write!(out, r#"<li class="cut">{name}<span>blocked</span></li>"#)?;
+        }
+    }
+    out.write_str("</template>")?;
+    for i in 0..4 {
+        let pressed = grants & (1 << i) != 0;
+        write!(
+            out,
+            r##"<template data-target="#grants .tags button:nth-child({})" data-attr="aria-pressed">{pressed}</template>"##,
+            i + 1
+        )?;
+    }
+    let risk = grants & 4 != 0 && grants & 10 != 0;
+    let status = if grants & 1 == 0 {
+        "Enable Photos to make thumbnails."
+    } else if risk && grants & 2 != 0 {
+        "The package could upload files from your home folder."
+    } else if risk {
+        "The package could stream microphone audio."
+    } else if grants != 1 {
+        "Only Photos is necessary. Try switching the other permissions off."
+    } else {
+        "The package can make thumbnails. All three extra requests are blocked."
+    };
+    super::say(mut *out, "#grants", !risk, status)
+}
+
+fn draw(out: &mut impl core::fmt::Write, s: &mut super::State, t: f64) -> core::fmt::Result {
+    let b = &mut s.scene;
+    let ease = if b.still { 1.0 } else { 1.0 - math::exp(-20.0 * (t - s.switch_time).max(0.0)) };
+    s.switch_time = t;
+    b.start(11.0, 0.5, 0.5, b.over);
+    let scale = (b.aspect / 3.0).min(1.0);
+    let body = if b.dark { [0.20, 0.20, 0.205] } else { [0.84, 0.83, 0.80] };
+    let frame = if b.dark { [0.27, 0.27, 0.275] } else { super::scene::CREAM };
+    let slider = if b.dark { [0.72, 0.72, 0.71] } else { [0.96, 0.95, 0.93] };
+    let grip = if b.dark { [0.50; 3] } else { [0.78, 0.77, 0.74] };
+    let w = 0.66 * scale;
+    let h = 0.40 * scale;
+    let edge = 0.075 * scale;
+    for (i, at) in s.switches.iter_mut().enumerate() {
+        let active = s.grants & (1 << i) != 0;
+        *at += (active as u32 as f64 - *at) * ease;
+        let x = (i as f64 - 1.5) * b.aspect * 0.5;
+        let fill = if i != 0 && *at > 0.5 { super::scene::HOT } else { super::scene::TEAL };
+        let mix = |a: f64, b: f64| a * 0.72 * (1.0 - *at) + b * *at;
+        let inset = [mix(body[0], fill[0]), mix(body[1], fill[1]), mix(body[2], fill[2])];
+        for d in [-1.0, 1.0] {
+            b.add([x, d * (h - edge), 0.12 * scale], [w, edge, 0.12 * scale], 0.05 * scale, frame, 0.0)?;
+            b.add([x + d * (w - edge), 0.0, 0.12 * scale], [edge, h, 0.12 * scale], 0.05 * scale, frame, 0.0)?;
+        }
+        b.add([x, 0.0, 0.02 * scale], [w - edge, h - edge, 0.02 * scale], 0.01, inset, 0.0)?;
+        let dx = x + (*at * 2.0 - 1.0) * 0.27 * scale;
+        b.add([dx, 0.0, 0.15 * scale], [0.29 * scale, 0.29 * scale, 0.12 * scale], 0.10 * scale, slider, 0.0)?;
+        for d in [-1.0, 0.0, 1.0] {
+            b.add(
+                [dx + d * 0.07 * scale, 0.0, 0.268 * scale],
+                [0.014 * scale, 0.15 * scale, 0.012 * scale],
+                0.01 * scale,
+                grip,
+                0.0,
+            )?;
+        }
+    }
+    explain(mut *out, s.grants)
+}

@@ -1,0 +1,414 @@
+//! Hardware-specific byte scanning and the memchr-compatible search API.
+//!
+//! The [`simd`] module picks NEON, AVX2, SSE2, or SWAR at compile time. The
+//! substring search uses its byte chunks to reject starts whose first or last
+//! byte differs before comparing the interior. Dense candidates for long
+//! needles switch to linear-time Two-Way search.
+
+#![no_std]
+#![blaze::limit(io)]
+#![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
+#![deny(unsafe_code)]
+#![cfg_attr(
+    not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),)),
+    forbid(unsafe_code)
+)]
+#![blaze::trust(
+    unsafe,
+    reason = "audited NEON/SSE2/AVX2 SIMD intrinsics isolated inside simd::{neon, x86} with explicit SAFETY invariants"
+)]
+
+#[cfg(test)]
+extern crate alloc;
+
+pub mod simd;
+
+#[cfg(test)]
+mod tests;
+
+pub use blaze_int;
+
+/// Entry points for comparing the selected backend and portable SWAR.
+#[doc(hidden)]
+pub mod paths {
+    #[inline(never)]
+    pub fn native(needle: u8, haystack: &[u8]) -> Option<usize> {
+        crate::simd::find_byte(haystack, needle)
+    }
+
+    #[inline(never)]
+    pub fn word(needle: u8, haystack: &[u8]) -> Option<usize> {
+        crate::simd::swar::find_byte(haystack, needle)
+    }
+
+    /// Compatibility entry point for the former 16-lane portable search.
+    /// Uses the canonical portable SWAR scanner.
+    #[inline(never)]
+    pub fn portable_16(needle: u8, haystack: &[u8]) -> Option<usize> {
+        crate::simd::swar::find_byte(haystack, needle)
+    }
+
+    /// Compatibility entry point for the former 32-lane portable search.
+    /// Uses the canonical portable SWAR scanner.
+    #[inline(never)]
+    pub fn portable_32(needle: u8, haystack: &[u8]) -> Option<usize> {
+        crate::simd::swar::find_byte(haystack, needle)
+    }
+}
+
+/// Start and period of the maximal suffix under one of the two byte orders.
+/// Both starts advance monotonically. Equal runs reuse the known period.
+fn maximal_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
+    let (mut best, mut candidate, mut offset, mut period) = (0, 1, 0, 1);
+    while let (Some(&a), Some(&b)) = (needle.get(best + offset), needle.get(candidate + offset)) {
+        if a == b {
+            offset += 1;
+            if offset == period {
+                candidate += period;
+                offset = 0;
+            }
+        } else if (a < b) != reverse {
+            best = candidate;
+            candidate += 1;
+            offset = 0;
+            period = 1;
+        } else {
+            candidate += offset + 1;
+            offset = 0;
+            period = candidate - best;
+        }
+    }
+    (best, period)
+}
+
+/// Crochemore–Perrin Two-Way search, with constant auxiliary space.
+fn find_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let last = haystack.len().checked_sub(needle.len())?;
+    // The later maximal suffix gives a critical split. If its period extends
+    // across the left half, shifting by it preserves a known prefix. Each
+    // suffix period is at most the suffix length, so cut + period fits.
+    let forward = maximal_suffix(needle, false);
+    let reverse = maximal_suffix(needle, true);
+    let (cut, period) = if forward.0 >= reverse.0 { forward } else { reverse };
+    let (shift, overlap) = if needle.get(..cut)? == needle.get(period..period + cut)? {
+        (period, needle.len() - period)
+    } else {
+        (cut.max(needle.len() - cut) + 1, 0)
+    };
+
+    let mut start = 0;
+    let mut known = 0;
+    while start <= last {
+        let window = haystack.get(start..start + needle.len())?;
+        let right = cut.max(known);
+        let end = right + simd::common_prefix_len(window.get(right..)?, needle.get(right..)?);
+        if end < needle.len() {
+            // A right-side mismatch rules out all intervening starts.
+            start += end - cut + 1;
+            known = 0;
+        } else if known >= cut || window.get(known..cut)? == needle.get(known..cut)? {
+            return Some(start);
+        } else {
+            start += shift;
+            known = overlap;
+        }
+    }
+    None
+}
+
+/// How often a byte is met in text and code, roughly.
+const fn commonness(byte: u8) -> u8 {
+    match byte {
+        b' ' | b'e' | b't' => 6,
+        b'a' | b'i' | b'n' | b'o' | b'r' | b's' | 0 => 5,
+        b'c' | b'd' | b'h' | b'l' | b'm' | b'p' | b'u' | b'0' | b'1' | b'\n' => 4,
+        b'b'
+        | b'f'
+        | b'g'
+        | b'v'
+        | b'w'
+        | b'y'
+        | b'2'..=b'9'
+        | b'.'
+        | b','
+        | b'-'
+        | b'_'
+        | b'/'
+        | b'"'
+        | b'('
+        | b')'
+        | b':'
+        | b'=' => 3,
+        b'A'..=b'Z' | b'j' | b'k' | b'q' | b'x' | b'z' | b';' | b'<' | b'>' | b'\'' | b'\t' => 2,
+        _ => 1,
+    }
+}
+
+// Each search returns at its first match. Classify bytes once so repeated
+// searches can load the ranks of both ends in constant time.
+const RANK: [u8; 256] = {
+    let mut ranks = [0; 256];
+    let mut i = 0;
+    while i < ranks.len() {
+        ranks[i] = commonness(i as u8);
+        i += 1;
+    }
+    ranks
+};
+
+/// The [`commonness`] up to which most blocks of 64 bytes do not have a byte.
+const RARE: u8 = 2;
+
+/// The first start of the needle in the haystack, or 0 for an empty needle.
+#[inline]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let Some(&first) = needle.first() else { return Some(0) };
+    if let [byte] = needle {
+        return simd::find_byte(haystack, *byte);
+    }
+    let last = needle.len() - 1;
+    let last_byte = *needle.last()?;
+    // A start is where the first byte is, and the last one as far behind it as in the needle.
+    let firsts = haystack.get(..haystack.len().checked_sub(last)?)?;
+    let lasts = haystack.get(last..)?;
+    let second = needle.get(1);
+    // Of a byte that is in few blocks it is worth asking for it alone. For others the answer cannot be foreseen,
+    // and a wrong guess costs more than to look for both.
+    let swapped = RANK[last_byte as usize] < RANK[first as usize];
+    let (ones, others, one, other) =
+        if swapped { (lasts, firsts, last_byte, first) } else { (firsts, lasts, first, last_byte) };
+    let rare = RANK[one as usize] <= RARE;
+
+    // For a needle longer than a chunk the comparisons that fail are bounded, too.
+    let mut most_failed = if needle.len() > simd::ByteChunk::WIDTH { simd::ByteChunk::WIDTH } else { usize::MAX };
+    let mut at = 0;
+    while at < firsts.len() {
+        let mut starts;
+        if let (Some(a), Some(b)) = (ones.get(at..)?.first_chunk::<64>(), others.get(at..)?.first_chunk::<64>()) {
+            if rare && !simd::holds(a, one) {
+                at += 64;
+                continue;
+            }
+            starts = simd::pair_positions(a, one, b, other);
+        } else if let (Some(a), Some(b)) = (ones.last_chunk::<64>(), others.last_chunk::<64>()) {
+            // The last 64 again: the lower bits are of starts that were looked at.
+            starts = simd::pair_positions(a, one, b, other);
+            let from = firsts.len() - 64;
+            starts &= u64::MAX << (at - from);
+            at = from;
+        } else {
+            // Zeros behind the end may match, and those do not count.
+            let (mut a, mut b) = ([0; 64], [0; 64]);
+            a.get_mut(..ones.len())?.copy_from_slice(ones);
+            b.get_mut(..others.len())?.copy_from_slice(others);
+            starts = simd::pair_positions(&a, one, &b, other) & ((1 << firsts.len()) - 1);
+        }
+        while starts != 0 {
+            let start = at + starts.trailing_zeros() as usize;
+            if haystack.get(start + 1) == second && haystack.get(start..start + needle.len()) == Some(needle) {
+                return Some(start);
+            }
+            starts &= starts - 1;
+            most_failed -= 1;
+            if most_failed == 0 {
+                return Some(start + 1 + find_two_way(haystack.get(start + 1..)?, needle)?);
+            }
+        }
+        at += 64;
+    }
+    None
+}
+
+/// The first `needle` in `haystack`.
+#[inline]
+pub fn memchr(needle: u8, haystack: &[u8]) -> Option<usize> {
+    simd::find_byte(haystack, needle)
+}
+
+/// The first byte of `haystack` that is `a` or `b`.
+#[inline]
+pub fn memchr2(a: u8, b: u8, haystack: &[u8]) -> Option<usize> {
+    simd::find_byte2(haystack, a, b)
+}
+
+/// The first byte of `haystack` that is `a`, `b` or `c`.
+#[inline]
+pub fn memchr3(a: u8, b: u8, c: u8, haystack: &[u8]) -> Option<usize> {
+    simd::find_byte3(haystack, a, b, c)
+}
+
+/// The first byte of `haystack` that is one of `first` and has one of `second` after it. A set of
+/// fewer than three bytes names one of them again.
+#[inline]
+pub fn mempair(first: (u8, u8, u8), second: (u8, u8, u8), haystack: &[u8]) -> Option<usize> {
+    simd::find_pair(haystack, first, second)
+}
+
+/// The last `needle` in `haystack`.
+#[inline]
+pub fn memrchr(needle: u8, haystack: &[u8]) -> Option<usize> {
+    simd::rfind_byte(haystack, needle)
+}
+
+/// The last byte of `haystack` that is `a` or `b`.
+#[inline]
+pub fn memrchr2(a: u8, b: u8, haystack: &[u8]) -> Option<usize> {
+    simd::rfind_byte2(haystack, a, b)
+}
+
+/// The last byte of `haystack` that is `a`, `b` or `c`.
+#[inline]
+pub fn memrchr3(a: u8, b: u8, c: u8, haystack: &[u8]) -> Option<usize> {
+    simd::rfind_byte3(haystack, a, b, c)
+}
+
+/// Every `needle` in `haystack`, by position, from either end.
+#[inline]
+pub fn memchr_iter(needle: u8, haystack: &[u8]) -> Memchr<'_> {
+    Memchr { needle, haystack, found: 0, block: 0, start: 0, end: haystack.len() }
+}
+
+/// The iterator of [`memchr_iter`]. It reads each block once, however many matches are in it.
+#[derive(Clone, Debug)]
+pub struct Memchr<'h> {
+    needle: u8,
+    haystack: &'h [u8],
+    /// The matches in the 64 bytes from `block` on that were not yielded yet, a bit for each byte.
+    found: u64,
+    block: usize,
+    /// What no one looked at yet is `start..end`.
+    start: usize,
+    end: usize,
+}
+
+impl Memchr<'_> {
+    /// Looks at the next block. False if there is none.
+    #[inline]
+    fn advance(&mut self) -> bool {
+        let Some(rest) = self.haystack.get(self.start..self.end) else { return false };
+        self.block = self.start;
+        if let Some(block) = rest.first_chunk::<64>() {
+            self.found = simd::positions(block, self.needle);
+            self.start += 64;
+            return true;
+        }
+        // Zeros behind the end may match, and those do not count.
+        let mut block = [0; 64];
+        for (to, &byte) in block.iter_mut().zip(rest) {
+            *to = byte;
+        }
+        self.found = simd::positions(&block, self.needle) & ((1 << rest.len()) - 1);
+        self.start = self.end;
+        !rest.is_empty()
+    }
+}
+
+impl Iterator for Memchr<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.found == 0 {
+            if !self.advance() {
+                return None;
+            }
+        }
+        let at = self.block + self.found.trailing_zeros() as usize;
+        self.found &= self.found - 1;
+        Some(at)
+    }
+}
+
+impl DoubleEndedIterator for Memchr<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<usize> {
+        if let Some(offset) = memrchr(self.needle, self.haystack.get(self.start..self.end)?) {
+            self.end = self.start + offset;
+            return Some(self.end);
+        }
+        self.start = self.end;
+        // The last ones are in the block that `next` is in.
+        let last = self.found.checked_ilog2()?;
+        self.found ^= 1 << last;
+        Some(self.block + last as usize)
+    }
+}
+
+impl core::iter::FusedIterator for Memchr<'_> {}
+
+/// Byte strings in byte strings.
+pub mod memmem {
+    use crate::find_bytes;
+
+    /// The first start of `needle` in `haystack`; an empty needle is at 0.
+    #[inline]
+    pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        find_bytes(haystack, needle)
+    }
+
+    /// The starts of `needle` in `haystack` that do not overlap, first to last; an empty needle
+    /// is at every position, the end included.
+    #[inline]
+    pub fn find_iter<'h, 'n, N: ?Sized + AsRef<[u8]>>(haystack: &'h [u8], needle: &'n N) -> FindIter<'h, 'n> {
+        FindIter { haystack, needle: needle.as_ref(), at: 0 }
+    }
+
+    /// The iterator of [`find_iter`]; `at` is where the next search starts.
+    #[derive(Clone, Debug)]
+    pub struct FindIter<'h, 'n> {
+        haystack: &'h [u8],
+        needle: &'n [u8],
+        at: usize,
+    }
+
+    impl Iterator for FindIter<'_, '_> {
+        type Item = usize;
+
+        #[inline]
+        fn next(&mut self) -> Option<usize> {
+            let rest = self.haystack.get(self.at..)?;
+            let Some(offset) = find(rest, self.needle) else {
+                // A byte slice is at most isize::MAX bytes long.
+                self.at = self.haystack.len() + 1;
+                return None;
+            };
+            let found = self.at + offset;
+            self.at = found + self.needle.len().max(1);
+            Some(found)
+        }
+    }
+
+    impl core::iter::FusedIterator for FindIter<'_, '_> {}
+
+    /// One needle, searched for in many haystacks.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Finder<'n> {
+        needle: &'n [u8],
+    }
+
+    impl<'n> Finder<'n> {
+        #[inline]
+        pub fn new<N: ?Sized + AsRef<[u8]>>(needle: &'n N) -> Finder<'n> {
+            Finder { needle: needle.as_ref() }
+        }
+
+        #[inline]
+        pub fn needle(&self) -> &'n [u8] {
+            self.needle
+        }
+
+        /// The first start of the needle in `haystack`.
+        #[inline]
+        pub fn find(&self, haystack: &[u8]) -> Option<usize> {
+            find(haystack, self.needle)
+        }
+
+        #[inline]
+        pub fn find_iter<'h>(&self, haystack: &'h [u8]) -> FindIter<'h, 'n> {
+            find_iter(haystack, self.needle)
+        }
+    }
+}

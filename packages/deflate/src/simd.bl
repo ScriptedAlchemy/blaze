@@ -1,0 +1,94 @@
+//! The crate's vector routines in `core::simd` (packages/runtime/std.md, "SIMD"), each with
+//! its scalar twin, which the tests hold equal on random input at every alignment and which
+//! `examples/cost.bl` measures against:
+//!
+//! - [`match_len`]: how far two positions of the deflater's input agree, 16 bytes a compare;
+//! - [`adler_run`]: Adler-32's two sums over a run, 16 bytes a step in lanes of 16 bits, summed up once every 128 bytes.
+//!
+//! Both are public only so the cost example can time each against its twin.
+//!
+//! CRC-32 is not here: its step is the CPU's or a table's, never a vector's ([`crate::Crc32`]).
+
+#![blaze::limit(io)]
+
+use core::simd::{Simd, ToBytes, cmp::SimdPartialEq, num::SimdUint};
+
+const LANES: usize = 16;
+
+/// The length of the common prefix of `data[a..]` and `data[b..]`, from `from` up to `most`
+/// with both limits clipped to the available suffixes. A missing suffix is empty.
+#[inline]
+pub fn match_len(data: &[u8], a: usize, b: usize, from: usize, most: usize) -> usize {
+    let Some((left, right)) = data.get(a..).zip(data.get(b..)) else { return 0 };
+    let most = most.min(left.len()).min(right.len());
+    let mut l = from.min(most);
+    while most - l >= LANES {
+        let Some((x, y)) = left.get(l..l + LANES).zip(right.get(l..l + LANES)) else { break };
+        let differ = Simd::<u8, LANES>::from_slice(x).simd_ne(Simd::from_slice(y)).to_bitmask();
+        if differ != 0 {
+            let [lane, ..] = differ.trailing_zeros().to_le_bytes();
+            return l + usize::from(lane);
+        }
+        l += LANES;
+    }
+    match_len_scalar(data, a, b, l, most)
+}
+
+/// [`match_len`]'s scalar twin.
+pub fn match_len_scalar(data: &[u8], a: usize, b: usize, from: usize, most: usize) -> usize {
+    let Some((left, right)) = data.get(a..).zip(data.get(b..)) else { return 0 };
+    let most = most.min(left.len()).min(right.len());
+    let start = from.min(most);
+    let pairs = left.iter().skip(start).zip(right.iter().skip(start)).take(most - start);
+    start + pairs.take_while(|(x, y)| x == y).count()
+}
+
+/// The bytes between two reductions: as many steps of 16 as keep each lane below 2^16.
+const BLOCK: usize = 128;
+
+type Lanes = Simd<u16, 8>;
+
+/// The weights of a step's bytes in `b`: 16 for the first, down to 1 for the last.
+const FIRST: Lanes = Simd::from_array([16, 15, 14, 13, 12, 11, 10, 9]);
+const LAST: Lanes = Simd::from_array([8, 7, 6, 5, 4, 3, 2, 1]);
+
+/// Adler-32's sums `(a, b)` after `run`, unreduced: the caller keeps `run` at most zlib's NMAX
+/// (5552) bytes so neither overflows, and reduces after. Outside those bounds sums wrap mod 2^32.
+#[inline]
+pub fn adler_run(mut a: u32, mut b: u32, run: &[u8]) -> (u32, u32) {
+    let (blocks, rest) = run.as_chunks::<BLOCK>();
+    for block in blocks {
+        // After the last step a lane of `sums` is at most 8 * 510, of `before` 28 * 510 and of `weighted` 8 * 24 * 255.
+        let (mut sums, mut before, mut weighted) = (Lanes::splat(0), Lanes::splat(0), Lanes::splat(0));
+        for step in block.as_chunks::<LANES>().0 {
+            let (first, last) = step.split_at(LANES / 2);
+            let first: Lanes = Simd::<u8, 8>::from_slice(first).cast();
+            let last: Lanes = Simd::<u8, 8>::from_slice(last).cast();
+            before += sums;
+            sums += first + last;
+            weighted += first * FIRST + last * LAST;
+        }
+        b = b
+            .wrapping_add(a.wrapping_mul(128))
+            .wrapping_add(total(before).wrapping_mul(16))
+            .wrapping_add(total(weighted));
+        a = a.wrapping_add(total(sums));
+    }
+    adler_run_scalar(a, b, rest)
+}
+
+/// The sum of all lanes, which 16 bits may not hold.
+fn total(lanes: Lanes) -> u32 {
+    let pairs = Simd::<u32, 4>::from_ne_bytes(lanes.to_ne_bytes());
+    ((pairs & Simd::splat(0xffff)) + (pairs >> Simd::splat(16))).reduce_sum()
+}
+
+/// [`adler_run`]'s scalar twin.
+#[inline]
+pub fn adler_run_scalar(mut a: u32, mut b: u32, run: &[u8]) -> (u32, u32) {
+    for &byte in run {
+        a = a.wrapping_add(u32::from(byte));
+        b = b.wrapping_add(a);
+    }
+    (a, b)
+}
